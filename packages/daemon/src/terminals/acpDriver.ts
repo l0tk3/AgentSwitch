@@ -59,8 +59,9 @@ const CONTROL = "\x1b]7502;";
 
 // ---- the service -------------------------------------------------------------------------------------------------
 
-function post(path: string, body: Json, waitMs: number): Promise<{ status: number; body: Json }> {
+function post(path: string, body: Json, waitMs: number, signal?: AbortSignal): Promise<{ status: number; body: Json }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error("given up")); return; }
     const data = JSON.stringify(body);
     const req = request(`${URL_}${path}`, { method: "POST", agent: false, headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data), authorization: `Bearer ${TOKEN}`, "x-agentswitch-terminal": ID } }, (res) => {
       let text = "";
@@ -69,6 +70,8 @@ function post(path: string, body: Json, waitMs: number): Promise<{ status: numbe
       res.on("end", () => { let parsed: Json = {}; try { parsed = JSON.parse(text) as Json; } catch { /* no body */ } resolve({ status: res.statusCode ?? 0, body: parsed }); });
     });
     req.setTimeout(waitMs, () => req.destroy(new Error("no answer")));
+    // Given up (a turn stopped while its permission waited): the request is closed, and the service takes its card away.
+    signal?.addEventListener("abort", () => req.destroy(new Error("given up")), { once: true });
     req.on("error", reject);
     req.end(data);
   });
@@ -76,10 +79,10 @@ function post(path: string, body: Json, waitMs: number): Promise<{ status: numbe
 
 let sessionId = "";
 /** One thing told to the service; its answer (`output`), or null when it gave none or could not be reached. */
-async function tell(event: string, payload: Json = {}, waitMs = TELL_MS): Promise<Json | null> {
+async function tell(event: string, payload: Json = {}, waitMs = TELL_MS, signal?: AbortSignal): Promise<Json | null> {
   if (!URL_ || !ID || !TOKEN) return null;
   try {
-    const res = await post("/terminals/hook", { event, payload: { ...(sessionId ? { session_id: sessionId } : {}), ...payload } }, waitMs);
+    const res = await post("/terminals/hook", { event, payload: { ...(sessionId ? { session_id: sessionId } : {}), ...payload } }, waitMs, signal);
     return res.status === 200 && res.body.output && typeof res.body.output === "object" ? (res.body.output as Json) : null;
   } catch { return null; }
 }
@@ -114,7 +117,7 @@ class Agent {
   constructor(spec: AcpSpec) {
     const own = { ...process.env };
     delete own.AGENTSWITCH_ACP_SPEC;
-    this.child = spawn(spec.command[0]!, spec.command.slice(1), { cwd: process.cwd(), env: { ...own, ...(spec.env ?? {}) }, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    this.child = spawn(spec.command[0]!, spec.command.slice(1), { cwd: process.cwd(), env: { ...own, ...(spec.env ?? {}) }, stdio: ["pipe", "pipe", "pipe"] });
     const quiet = spec.quirks?.quietStderr ? new RegExp(spec.quirks.quietStderr) : null;
     this.child.stdout!.setEncoding("utf8");
     this.child.stdout!.on("data", (d: string) => this.read(d));
@@ -187,13 +190,18 @@ class Agent {
 
   notify(method: string, params: Json): void { this.send({ jsonrpc: "2.0", method, params }); }
 
-  /** The agent and all it started (its own group), ended. */
-  kill(): void {
-    const pid = this.child.pid;
-    if (!pid) return;
-    try { process.kill(-pid, "SIGTERM"); } catch { try { this.child.kill("SIGTERM"); } catch { /* gone */ } }
-    const t = setTimeout(() => { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } }, 2000);
-    t.unref();
+  /** The agent ended: asked to, and killed if it has not gone within two seconds (Claude Code's adapter does not
+   *  always). Resolves once it is gone. It is in this driver's own process group — the terminal's — so the service's
+   *  ending of the terminal, which signals the group, ends it and what it started even when this driver is killed
+   *  outright. */
+  kill(): Promise<void> {
+    return new Promise((resolve) => {
+      if (this.ended || !this.child.pid) { resolve(); return; }
+      const hard = setTimeout(() => { try { this.child.kill("SIGKILL"); } catch { /* gone */ } }, 2000);
+      this.child.once("exit", () => { clearTimeout(hard); resolve(); });
+      try { this.child.stdin!.end(); } catch { /* closed */ }
+      try { this.child.kill("SIGTERM"); } catch { /* gone */ }
+    });
   }
 }
 
@@ -373,10 +381,10 @@ async function main(): Promise<void> {
     const { tool, input } = toolOf(call);
     section = "";
     line(`${YELLOW}?${OFF} ${plain(call.title || tool, 200)} ${DIM}— answer on the card${OFF}`);
-    let stop: () => void = () => undefined;
-    const stopped = new Promise<null>((r) => { stop = () => r(null); });
+    const given = new AbortController();
+    const stop = () => given.abort();
     asks.add(stop);
-    const answer = await Promise.race([tell("AcpPermission", { tool_name: tool, tool_input: input, tool_use_id: String(call.toolCallId ?? ""), title: plain(call.title, 200) }, ASK_MS), stopped]);
+    const answer = await tell("AcpPermission", { tool_name: tool, tool_input: input, tool_use_id: String(call.toolCallId ?? ""), title: plain(call.title, 200) }, ASK_MS, given.signal);
     asks.delete(stop);
     if (stopping) return { outcome: { outcome: "cancelled" } };
     const allow = answer?.decision === "allow";
@@ -388,11 +396,10 @@ async function main(): Promise<void> {
   const finish = (code: number) => {
     if (exiting) return;
     exiting = true;
-    agent.kill();
     process.stdout.write("\x1b[?2004l");
     try { process.stdin.setRawMode?.(false); } catch { /* not a terminal */ }
     process.stdin.pause();
-    setTimeout(() => process.exit(code), 300);
+    void agent.kill().then(() => process.exit(code));
   };
   agent.onExit = (code, signal) => {
     if (exiting) return;
@@ -401,6 +408,32 @@ async function main(): Promise<void> {
     void (running ? tell("AcpTurnEnd", { error: why }) : Promise.resolve(null)).then(() => finish(code ?? 1));
   };
   for (const sig of ["SIGHUP", "SIGTERM", "SIGINT"] as const) process.on(sig, () => finish(129));
+
+  // What is typed is read from the start — a terminal not yet in raw mode cuts a long line and takes ^C for its own —
+  // and kept until the session is there.
+  const early: string[] = [];
+  let submit = (text: string): void => { if (text.trim()) early.push(text); };
+  let stopTurn = (): void => undefined;
+  let control = async (_body: string): Promise<void> => undefined;
+  let prompt = (): void => undefined;
+  // What is typed.
+  const keys = new Keys();
+  let typed = "";
+  let endAsked = 0;
+  try { process.stdin.setRawMode?.(true); } catch { /* not a terminal: lines as they come */ }
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (d: string) => {
+    for (const k of keys.feed(d)) {
+      if (k.kind === "control") { void control(k.body); continue; }
+      if (k.kind === "text") { typed += k.text; out(k.text); continue; }
+      if (k.kind === "erase") { if (typed) { typed = [...typed].slice(0, -1).join(""); process.stdout.write("\b \b"); column = Math.max(0, column - 1); } continue; }
+      if (k.kind === "enter") { const t = typed; typed = ""; if (t.trim()) { out("\n"); submit(t); } continue; }
+      if (k.kind === "stop") { if (running) stopTurn(); else if (typed) { typed = ""; out("\n"); prompt(); } continue; }
+      if (k.kind === "end") { if (running || typed) continue; const now = Date.now(); if (now - endAsked < 2000) finish(0); else { endAsked = now; line(`${DIM}^D again to end this session${OFF}`); prompt(); } }
+    }
+  });
+  process.stdin.on("end", () => finish(0));
+
 
   // The handshake, and the session.
   const optionId = (want: "model" | "effort"): string | null => {
@@ -452,7 +485,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const prompt = () => { if (!running && !exiting) out(`${column ? "\n" : ""}${BOLD}›${OFF} `); };
+  prompt = () => { if (!running && !exiting) out(`${column ? "\n" : ""}${BOLD}›${OFF} `); };
 
   const turn = async (text: string): Promise<void> => {
     running = true; stopping = false; said = ""; thought = ""; tools = 0; section = "";
@@ -475,8 +508,8 @@ async function main(): Promise<void> {
     const more = queue.shift();
     if (more !== undefined && !exiting) { line(`${BOLD}›${OFF} ${plain(more, 2000)}`); void turn(more); } else prompt();
   };
-  const submit = (text: string) => { if (!text.trim() || exiting) return; if (running) queue.push(text); else void turn(text); };
-  const stopTurn = () => {
+  submit = (text: string) => { if (!text.trim() || exiting) return; if (running) queue.push(text); else void turn(text); };
+  stopTurn = () => {
     if (!running || stopping) return;
     stopping = true;
     queue.length = 0;
@@ -484,34 +517,16 @@ async function main(): Promise<void> {
     agent.notify("session/cancel", { sessionId });
   };
 
-  const control = async (body: string): Promise<void> => {
+  control = async (body: string): Promise<void> => {
     let c: Json;
     try { c = JSON.parse(body) as Json; } catch { return; }
     try {
       if (typeof c.model === "string") await setOption("model", c.model);
       if (typeof c.effort === "string") await setOption("effort", c.effort);
-      if (typeof c.mode === "string") await agent.call("session/set_mode", { sessionId, modeId: c.mode });
-      if (typeof c.say === "string") submit(c.say);
+      // (How it asks is set when the terminal is opened and not here: what can be written into a terminal must not
+      // be able to lift it.)
     } catch (e) { line(`${YELLOW}${plain(e instanceof Error ? e.message : e)}${OFF}`); if (!running) prompt(); }
   };
-
-  // What is typed.
-  const keys = new Keys();
-  let typed = "";
-  let endAsked = 0;
-  try { process.stdin.setRawMode?.(true); } catch { /* not a terminal: lines as they come */ }
-  process.stdin.setEncoding("utf8");
-  process.stdin.on("data", (d: string) => {
-    for (const k of keys.feed(d)) {
-      if (k.kind === "control") { void control(k.body); continue; }
-      if (k.kind === "text") { typed += k.text; out(k.text); continue; }
-      if (k.kind === "erase") { if (typed) { typed = [...typed].slice(0, -1).join(""); process.stdout.write("\b \b"); column = Math.max(0, column - 1); } continue; }
-      if (k.kind === "enter") { const t = typed; typed = ""; if (t.trim()) { out("\n"); submit(t); } continue; }
-      if (k.kind === "stop") { if (running) stopTurn(); else if (typed) { typed = ""; out("\n"); prompt(); } continue; }
-      if (k.kind === "end") { if (running || typed) continue; const now = Date.now(); if (now - endAsked < 2000) finish(0); else { endAsked = now; line(`${DIM}^D again to end this session${OFF}`); prompt(); } }
-    }
-  });
-  process.stdin.on("end", () => finish(0));
 
   // A room's messages for this session, while it sits in one: each a message to the agent, after the turn at work.
   void (async () => {
@@ -528,7 +543,9 @@ async function main(): Promise<void> {
     }
   })();
 
-  prompt();
+  const first = early.shift();
+  for (const more of early.splice(0)) queue.push(more);
+  if (first !== undefined) void turn(first); else prompt();
 }
 
 if (process.argv[1] && /acpDriver\.(?:ts|js)$/.test(process.argv[1])) void main();

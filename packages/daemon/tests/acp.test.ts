@@ -64,7 +64,7 @@ describe("the agent's words in the service's", () => {
 describe("the switch per agent and its adapters", () => {
   const made = (binaries: Record<string, string>, installer?: (dir: string, spec: string) => { file: string; args: string[] }) => {
     const home = mkdtempSync(join(tmpdir(), "as-acp-"));
-    return { home, acp: () => new AcpAgents({ home, binaries, node: process.execPath, ...(installer ? { installer } : {}) }) };
+    return { home, acp: (unfinished: string[] = []) => new AcpAgents({ home, binaries, node: process.execPath, unfinished: new Set(unfinished), ...(installer ? { installer } : {}) }) };
   };
   it("is off at first; an agent with its own `acp` is ready when it is installed; one that needs an adapter is not until that is", () => {
     const { home, acp } = made({ agy: "/bin/agy", "claude-code": "/bin/claude" });
@@ -79,6 +79,9 @@ describe("the switch per agent and its adapters", () => {
     expect(() => a.set("codex", true)).toThrow("先安装");
     expect(() => a.set("opencode", true)).toThrow("没有装");
     expect(() => a.set("grok", true)).toThrow();
+    // One not finished over ACP is not to be turned on, whatever is installed.
+    expect(acp(["agy"]).state().agents.agy).toMatchObject({ on: false, ready: false, needs: "later" });
+    expect(() => acp(["agy"]).set("agy", true)).toThrow("还没有接完");
     // Kept: another service on the same folder has it on, and off once turned off.
     expect(acp().command("agy")).toEqual(["/bin/agy", "acp"]);
     expect(JSON.parse(readFileSync(join(home, "acp.json"), "utf8"))).toEqual({ v: 1, agents: { agy: true } });
@@ -213,6 +216,12 @@ describe("a terminal over ACP, through the service", () => {
     await until(() => info().permissions.length === 1);
     await call("POST", `/terminals/${id}/permissions/${info().permissions[0]!.id}`, { decision: "deny" });
     await until(() => screen().includes("was not allowed") && info().status === "idle");
+
+    // A turn stopped while its card waits: the card is taken away, not left for its half hour.
+    await say("tool three");
+    await until(() => info().permissions.length === 1);
+    expect((await call("POST", `/terminals/${id}/keys`, { keys: ["esc"] })).status).toBe(200);
+    await until(() => info().permissions.length === 0 && info().status === "idle");
 
     // A turn that ends on the API's error: as a JSON-RPC error, as an answer that is an error's words, as nothing.
     await say("fail");

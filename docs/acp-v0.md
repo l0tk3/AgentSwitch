@@ -20,12 +20,14 @@ It is still a terminal of the service's: the same list, status, simple view, car
 | Counts | When a terminal is opened. Terminals already open stay what they were until they end. |
 | Routes | `GET /settings/acp` → `{"agents":{"<agent>":{"on","ready","needs","version","installing"?,"error"?}}}`.<br>`PUT /settings/acp {"agent","on"}`.<br>`POST /settings/acp/install {"agent"}` (in the background; the state says `installing`, then `ready` or `error`).<br>Open to a paired node (Settings › Agents with another node picked). |
 | Ready | agy, OpenCode: the agent is installed (their `acp` is their own).<br>Claude Code, Codex, pi: the adapter is installed too. `needs` says `install` (the adapter) or `agent`. |
+| Held back | Claude Code and pi cannot be switched on yet (`ACP_UNFINISHED`, `needs: "later"`): they ask for nothing they read, and what holds the protected paths on their own screens (Claude Code's PreToolUse hook, pi's extension) is not carried over. |
+| Who may change it | The Mac, and another paired node. A phone reads it and gets 403 on a change or an install. |
 | Not over ACP even when on | A fork, and a sign-in terminal: ACP has neither; they open the agent's own screen. |
 | Mac | Settings › Agents › New Sessions Use ACP (`AcpSection.swift`). |
 
 ## The adapters
 
-Installed by npm into `<data>/acp/<agent>/`, one pinned version each (`ACP_ADAPTERS` in `terminals/acp.ts`), run by the runtime's node from there. Nothing is installed globally and nothing is written into an agent's own configuration; removing the folder removes it.
+Installed by npm into `<data>/acp/<agent>/`, one pinned version each (`ACP_ADAPTERS` in `terminals/acp.ts`), run by the runtime's node from there. npm runs without the user's own npm settings. The adapter's version is pinned; what it depends on is not locked yet. Nothing is installed globally and nothing is written into an agent's own configuration; removing the folder removes it.
 
 | Agent | Package | Version |
 |---|---|---|
@@ -53,7 +55,8 @@ Per agent: Claude Code's adapter is pointed at the Mac's own `claude` (`CLAUDE_C
 
 - **Nothing is read off its screen**: no choices, suggestions, progress, compaction, trouble, commands list, no input-box check. The screen is AgentSwitch's own text.
 - **A message** is written into the terminal as it always is (a paste, then Enter). The driver takes one at any time; one sent during a turn waits for its end. Esc (or ^C) stops the turn (`session/cancel`). ^D twice at rest ends the session.
-- **Model and level**: written to the driver as a control (`ESC ] 7502 ; {"model": …} BEL`), which asks the agent and says what it is on (`PostModelSwitch`, `AcpEffort`).
+- **Model and level**: written to the driver as a control (`ESC ] 7502 ; {"model": …} BEL`), which asks the agent and says what it is on (`PostModelSwitch`, `AcpEffort`). The control takes a model and a level only: how the agent asks is set when the terminal is opened, and nothing written into a terminal can lift it.
+- **Ending**: the agent runs in the driver's own process group, the terminal's, so ending the terminal ends both even if the driver is killed outright. The driver asks the agent to end and kills it after two seconds.
 - **A permission** (`session/request_permission` → `AcpPermission`): refused at once where it touches a protected path; else a card, and the driver picks the agent's own option of that kind (once before always). Nobody answering is a refusal: there is no screen of the agent's to ask on.
 - **A room's messages** are waited for by the driver (`/terminals/room` `wait`) and given to the agent as a message, after the turn at work.
 - **Events** the driver sends: `AcpSession`, `AcpTurnStart`, `AcpTurnEnd {error?, cancelled?, text}`, `AcpWriting {text, thinking?} | {done}`, `AcpTool`, `AcpToolEnd`, `AcpPermission`, `AcpEffort`. The first four are read as pi's (`PiSession`, `PiAgentStart`, `PiAgentEnd`, `PiWriting`).

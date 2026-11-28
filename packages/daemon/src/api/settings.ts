@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, rmdirSync } from "node:fs";
 import { z } from "zod";
 import { checkCwd } from "./cwdPolicy.js";
 import { issues, parseBody, type ApiDeps } from "./shared.js";
+import { fromNode, remoteCaller } from "../core/caller.js";
 import { defaultWorkdir, expandWorkdir, loadWorkdir, saveWorkdir } from "../files/workdir.js";
 import { loadTrustList, saveTrustList, trustState } from "../terminals/trustedFolders.js";
 
@@ -18,6 +19,9 @@ export function mountSettings(app: Hono, deps: ApiDeps): void {
   if (deps.acp) {
     const acp = deps.acp;
     const said = (c: Context, err: unknown) => c.json({ error: err instanceof Error ? err.message : "failed" }, 409);
+    // Read from anywhere; changed on the Mac or from another node, not from a phone (an install runs npm here).
+    app.use("/settings/acp/*", async (c, next) => { const caller = remoteCaller(c.env); return caller && !fromNode(caller) ? c.json({ error: "ACP 的开关在 Mac 上改，手机上不能改。" }, 403) : next(); });
+    app.use("/settings/acp", async (c, next) => { const caller = remoteCaller(c.env); return c.req.method !== "GET" && caller && !fromNode(caller) ? c.json({ error: "ACP 的开关在 Mac 上改，手机上不能改。" }, 403) : next(); });
     app.get("/settings/acp", (c) => c.json(acp.state()));
     app.put("/settings/acp", async (c) => {
       const body = await parseBody(c, z.object({ agent: z.string().min(1).max(40), on: z.boolean() }).strict());

@@ -22,7 +22,13 @@ export const ACP_ADAPTERS: Partial<Record<AcpAgentId, { readonly pkg: string; re
   pi: { pkg: "pi-acp", version: "0.0.35", bin: "pi-acp" },
 };
 
-export type AcpAgentState = { readonly on: boolean; readonly ready: boolean; readonly needs: "install" | "agent" | null; readonly version: string | null; readonly installing?: true; readonly error?: string };
+/** Agents whose terminals over ACP are not finished: the switch cannot be turned on for them yet. Over ACP the
+ *  protected paths are held only where the agent asks leave (docs/acp-v0.md "Known limits"); these two ask for
+ *  nothing they read, and what holds them on their own screen — Claude Code's PreToolUse hook, pi's extension — is
+ *  not carried over yet (review r152). Taken off this list as each is. */
+export const ACP_UNFINISHED: ReadonlySet<AcpAgentId> = new Set<AcpAgentId>(["claude-code", "pi"]);
+
+export type AcpAgentState = { readonly on: boolean; readonly ready: boolean; readonly needs: "install" | "agent" | "later" | null; readonly version: string | null; readonly installing?: true; readonly error?: string };
 export type AcpState = { readonly agents: Record<string, AcpAgentState> };
 
 export type AcpOptions = {
@@ -30,6 +36,8 @@ export type AcpOptions = {
   /** Where each agent's own program is (absent: not installed here). */
   readonly binaries: Partial<Record<TerminalHarness, string>>;
   readonly node?: string;
+  /** Agents held back as unfinished (tests: none); `ACP_UNFINISHED` otherwise. */
+  readonly unfinished?: ReadonlySet<string>;
   /** npm's command line for an install into `dir` (tests); the runtime's own npm otherwise. */
   readonly installer?: (dir: string, spec: string) => { readonly file: string; readonly args: readonly string[] };
   readonly log?: (line: string) => void;
@@ -70,11 +78,12 @@ export class AcpAgents {
     // Claude Code's and Codex's adapters carry the agent's core themselves; the Claude one is pointed at the Mac's
     // own `claude` all the same (its own is older and goes round a profile's address), so that has to be there too.
     const agentThere = !!binary || agent === "codex";
-    const ready = agentThere && (!needsAdapter || !!adapter);
+    const later = (this.o.unfinished ?? ACP_UNFINISHED).has(agent);
+    const ready = !later && agentThere && (!needsAdapter || !!adapter);
     const error = this.errors.get(agent);
     return {
       on: this.on[agent] === true && ready, ready,
-      needs: ready ? null : !agentThere ? "agent" : "install",
+      needs: ready ? null : later ? "later" : !agentThere ? "agent" : "install",
       version: adapter?.version ?? null,
       ...(this.installing.has(agent) ? { installing: true as const } : {}), ...(error ? { error } : {}),
     };
@@ -85,7 +94,8 @@ export class AcpAgents {
   /** Turned on or off for `agent`'s terminals opened from now on. Throws with a sentence for a screen. */
   set(agent: string, on: boolean): AcpState {
     if (!isAcpAgent(agent)) throw new Error("没有这个 agent。");
-    if (on && !this.stateOf(agent).ready) throw new Error(this.stateOf(agent).needs === "agent" ? "这台机器上没有装这个 agent。" : "先安装它的 ACP 适配程序。");
+    const needs = this.stateOf(agent).needs;
+    if (on && needs) throw new Error(needs === "agent" ? "这台机器上没有装这个 agent。" : needs === "later" ? "这个 agent 走 ACP 还没有接完，暂时不能打开。" : "先安装它的 ACP 适配程序。");
     if (on) this.on[agent] = true; else delete this.on[agent];
     mkdirSync(this.o.home, { recursive: true });
     const tmp = `${this.file}.${process.pid}.tmp`;
@@ -116,7 +126,9 @@ export class AcpAgents {
     try {
       // npm with the runtime's node first in PATH, a home of its own for its cache, and nothing of the user's npm
       // configuration but the proxy the service itself goes out by.
-      const env: Record<string, string> = { PATH: `${dirname(this.node)}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: process.env.HOME ?? dir, npm_config_cache: join(this.o.home, "acp", ".npm"), npm_config_update_notifier: "false" };
+      const env: Record<string, string> = { PATH: `${dirname(this.node)}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: process.env.HOME ?? dir, npm_config_cache: join(this.o.home, "acp", ".npm"), npm_config_update_notifier: "false",
+        // Not the user's own npm settings (a registry or a script of theirs is none of this install's).
+        npm_config_userconfig: join(dir, ".npmrc"), npm_config_globalconfig: join(dir, ".npmrc-global") };
       for (const k of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"]) if (process.env[k]) env[k] = process.env[k]!;
       const child = spawn(cmd.file, [...cmd.args], { cwd: dir, env, stdio: ["ignore", "ignore", "pipe"] });
       child.stderr!.setEncoding("utf8");
