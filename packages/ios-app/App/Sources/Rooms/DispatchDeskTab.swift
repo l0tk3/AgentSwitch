@@ -27,7 +27,7 @@ struct DispatchDeskTab: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.base)
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if model.connection.endpoint == nil { ConnectionBanner().padding(.horizontal, Theme.Space.l) }
+                    if model.showsConnectionLine { ConnectionBanner().padding(.horizontal, Theme.Space.l) }
                 }
                 .navigationTitle("Dispatch")
                 .navigationBarTitleDisplayMode(.inline)

@@ -137,6 +137,7 @@ final class AppModel {
         stopConnection()
         resetSession()
         try? vault.delete(account: old.tokenAccount)
+        ResponseCache(fingerprint: old.fingerprint)?.clear()
         save(macs.removing(old.fingerprint))
         sheet = nil
         connectCurrent()
@@ -213,7 +214,11 @@ final class AppModel {
         let manager = ConnectionManager(book: profile, token: token, discovery: BonjourDiscovery(),
                                         prober: HTTPEndpointProber(transport: transport))
         self.manager = manager
-        api = AgentSwitchAPI(endpoints: manager, transport: transport, token: token)
+        var api = AgentSwitchAPI(endpoints: manager, transport: transport, token: token)
+        // The pages' first reads kept for the next start and for no network; the same read asked twice shares one.
+        api.cache = ResponseCache(fingerprint: profile.fingerprint)
+        api.coalescer = ReadCoalescer()
+        self.api = api
         watcher = Task { [weak self] in
             await manager.startMonitoring(NetworkPathMonitor())
             for await state in await manager.states() {
@@ -251,6 +256,9 @@ final class AppModel {
     }
 
     /// What the connection line says now (连接中 · 重连中 · 无法连接（第 N 次）· 未找到 Mac · 配对已失效).
+    /// The connection line is shown: no address in use, or a slow one.
+    var showsConnectionLine: Bool { connection.endpoint == nil || connectionSlow }
+
     var connectionPhase: ConnectionPhase { connectionProgress.phase(connection, slow: connectionSlow) }
 
     /// Back in the foreground (control-v0 §5): the address in use is checked at once, since it may have gone while the

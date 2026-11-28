@@ -32,7 +32,7 @@ public struct WidgetLink: Codable, Sendable, Hashable {
     }
 
     /// The rooms read from the first address that answers, as the widget's copy; nil where none does.
-    public func readRooms(timeout: TimeInterval = 6, tries: Int = 4) async -> ChannelsSnapshot? {
+    public func readRooms(timeout: TimeInterval = 10, tries: Int = 4) async -> ChannelsSnapshot? {
         let config = PinnedSessionTransport.defaultConfiguration()
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout

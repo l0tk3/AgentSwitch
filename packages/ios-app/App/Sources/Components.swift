@@ -7,6 +7,13 @@ import UIKit
 /// it now.
 struct ConnectionBanner: View {
     @Environment(AppModel.self) private var model
+    /// The page shows what was kept from an earlier run, from then (ResponseCache): said after the state.
+    var kept: Date? = nil
+
+    private func said(_ phase: ConnectionPhase) -> String {
+        guard let kept else { return phase.text }
+        return "\(phase.text) · Saved \(kept.formatted(Calendar.current.isDateInToday(kept) ? .dateTime.hour().minute() : .dateTime.month().day().hour().minute()))"
+    }
 
     var body: some View {
         let phase = model.connectionPhase
@@ -16,13 +23,13 @@ struct ConnectionBanner: View {
         case .slow:
             HStack(spacing: 6) {
                 PixelSprite(rows: PixelArt.square, pixel: 2, color: Theme.waiting)
-                Text(phase.text).mono(12).foregroundStyle(Theme.waiting)
+                Text(said(phase)).mono(12).foregroundStyle(Theme.waiting)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         case .connecting, .reconnecting:
             HStack(spacing: 6) {
                 BrailleSpinner(color: .secondary)
-                Text(phase.text).mono(12).foregroundStyle(.secondary)
+                Text(said(phase)).mono(12).foregroundStyle(.secondary)
             }
             // As wide as the page, like the other lines: alone in a scroll view this one line made the whole list as
             // narrow as itself, a grey band down the middle of the Terminals tab (2026-11-11, user: 这是个啥玩意).
@@ -31,7 +38,7 @@ struct ConnectionBanner: View {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 HStack(spacing: 6) {
                     PixelSprite(rows: PixelArt.square, pixel: 2, color: Theme.waiting)
-                    Text(phase.text).mono(12).foregroundStyle(Theme.waiting)
+                    Text(said(phase)).mono(12).foregroundStyle(Theme.waiting)
                     Spacer()
                     Button("Retry") { model.reconnect() }.mono(12)
                 }
@@ -42,7 +49,7 @@ struct ConnectionBanner: View {
         case .unpaired:
             HStack(spacing: 6) {
                 PixelSprite(rows: PixelArt.square, pixel: 2, color: Theme.failed)
-                Text(phase.text).mono(12).foregroundStyle(Theme.failed)
+                Text(said(phase)).mono(12).foregroundStyle(Theme.failed)
                 Spacer()
                 Button("Pair Again") { model.pairAgain() }.mono(12)
             }

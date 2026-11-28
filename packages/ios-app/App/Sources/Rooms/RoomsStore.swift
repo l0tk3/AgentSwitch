@@ -14,6 +14,8 @@ final class RoomsStore {
     private(set) var unsupported = false
     /// The last read failed (kept list shown); cleared by the next good one.
     var error: String?
+    /// The list shown is the one kept from an earlier run (ResponseCache), from then; nil once a read came.
+    private(set) var keptAt: Date?
     @ObservationIgnored private var etag: String?
     /// Bumped by `reset` (another Mac): a read that started before it is dropped.
     @ObservationIgnored private var generation = 0
@@ -64,10 +66,15 @@ final class RoomsStore {
     func refresh(_ api: AgentSwitchAPI?) async {
         guard let api else { return }
         let asked = generation
+        if list == nil, let kept = api.cached(["rooms"], as: RoomList.self) {
+            list = kept.value
+            keptAt = kept.at
+        }
         do {
             let fresh = try await api.rooms(etag: etag)
             guard asked == generation else { return }
             if let fresh { list = fresh.list; etag = fresh.etag; ChannelsWidgetFeed.save(fresh.list) }
+            keptAt = nil
             unsupported = false
             error = nil
             // Read again when the count changed — and when the list did while something waits: one item can take
@@ -88,6 +95,7 @@ final class RoomsStore {
         generation += 1
         ChannelsWidgetFeed.forget()
         list = nil
+        keptAt = nil
         etag = nil
         attention = []
         attentionAt = nil
@@ -207,6 +215,8 @@ final class RoomPageModel {
             #endif
             return
         }
+        // The room as it was last time, while this read is on its way (ResponseCache).
+        if detail == nil, let kept = api.cached(["rooms", id], as: RoomDetail.self) { take(kept.value) }
         do {
             let before = detail?.room.lastSeq
             if let fresh = try await api.room(id, etag: etag) { take(fresh.room); etag = fresh.etag }
