@@ -324,6 +324,17 @@ enum DesignPreview {
     private static func renderAgents(model: AppModel, appearance: NSAppearance?, suffix: String, into directory: URL) async throws {
         func file(_ name: String) -> URL { directory.appendingPathComponent("\(name)\(suffix).png") }
         model.loadDemo()
+        // New Sessions Use ACP (acp-build/brief.md): one on, one ready, one whose adapter is being installed, one not
+        // installed, one whose install failed.
+        AcpSection.demo = AcpSettings(agents: [
+            "claude-code": AcpAgent(on: false, ready: true, needs: nil, version: "0.30.0"),
+            "codex": AcpAgent(on: false, ready: false, needs: "install", version: nil, installing: true),
+            "opencode": AcpAgent(on: false, ready: true, needs: nil, version: nil),
+            "pi": AcpAgent(on: false, ready: false, needs: "install", version: nil, error: "下载失败：没有网络连接。"),
+            "agy": AcpAgent(on: true, ready: true, needs: nil, version: nil),
+        ])
+        defer { AcpSection.demo = nil }
+        try await renderSheet(Form { AcpSection() }.formStyle(.grouped).frame(width: 640, height: 420), model: model, appearance: appearance, to: file("settings-agents-acp"))
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents"))
         model.loadDemoAgents(fresh: true)
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents-fresh"))

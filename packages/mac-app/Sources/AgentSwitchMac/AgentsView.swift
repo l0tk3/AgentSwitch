@@ -130,6 +130,8 @@ struct AgentsView: View {
                     act(AgentsAction(.update, extra: extra.id))
                 }
             }
+            // Whether each one's new sessions run over ACP (acp-build/brief.md, user #145), on the node shown.
+            AcpSection()
             }
 
             if !profilesOnly {
