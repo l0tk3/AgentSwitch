@@ -103,6 +103,9 @@ export type TerminalInfo = {
   readonly forked: boolean;
   /** Status and permissions come from the agent's hooks or its companion (else status is guessed from output). */
   readonly hooks: boolean;
+  /** The agent is spoken to over ACP by AgentSwitch's driver: the terminal shows the conversation as plain text, not
+   *  the agent's own screen (docs/acp-v0.md). */
+  readonly acp?: boolean;
   readonly permissions: readonly PermissionAsk[];
   /** The tool it is using now (the last one it reported before use, PreToolUse / pi's tool_call) and what on, until
    *  it is idle again; null when it has reported none (the Live Activity's step, assistant-v0 §4). */
@@ -222,6 +225,9 @@ export type LaunchRequest = {
   readonly hookToken: string;
 };
 export type LaunchPlan = { readonly file: string; readonly args: readonly string[]; readonly env: Record<string, string>; readonly hooks: boolean; readonly companion?: Companion;
+  /** The program is AgentSwitch's own ACP driver (acpDriver.ts), which speaks to the agent for this terminal: nothing
+   *  is read off its screen, and what it is told goes to it as it is (docs/acp-v0.md). */
+  readonly acp?: true;
   /** The browser session the agent's bridge was given (kept by a held terminal for the next daemon). */
   readonly browser?: { readonly session: string; readonly token: string; readonly key?: string } };
 export type Launcher = (req: LaunchRequest) => LaunchPlan;
@@ -426,6 +432,7 @@ export type KeptTerminal = {
   readonly cols: number;
   readonly rows: number;
   readonly hooks: boolean;
+  readonly acp?: boolean;
   readonly program: string;
   readonly effort: string | null;
   readonly customName: string | null;
@@ -894,6 +901,13 @@ export function answerText(pick: QuestionPick): string {
   return parts.map((p) => (p.includes(", ") || p.includes('"') ? JSON.stringify(p) : p)).join(", ");
 }
 
+/** The ACP driver's own words for a turn (acpDriver.ts), in the ones this host already reads from pi's extension:
+ *  a turn begun, ended (with its error), and what is being written. */
+function acpCall(said: HookCall): HookCall {
+  const event = said.event === "AcpTurnStart" ? "PiAgentStart" : said.event === "AcpTurnEnd" ? "PiAgentEnd" : said.event === "AcpWriting" ? "PiWriting" : said.event === "AcpSession" ? "PiSession" : said.event;
+  return event === said.event ? said : { event, payload: said.payload };
+}
+
 class Session {
   readonly term: InstanceType<typeof headless.Terminal>;
   readonly ser: InstanceType<typeof serialize.SerializeAddon>;
@@ -968,6 +982,8 @@ class Session {
   /** The session this terminal started (a new one, or a fork's): the only record closing it may delete. */
   ownSessionId: string | null = null;
   hooks = false;
+  /** Its program is the ACP driver (LaunchPlan.acp). */
+  acp = false;
   companion: Companion | null = null;
   /** The agent said something on its screen waits for you (Codex's notification: an approval, an app's form, a
    *  question); until it goes on (a hook event) or, without hooks, until you type. */
@@ -1097,6 +1113,7 @@ export class TerminalHost {
     }
     const s = new Session(id, req.harness, req.cwd, req.model ?? null, req.mode ?? "manual", hookToken, this.o.now(), req.cols ?? 120, req.rows ?? 36, this.o.scrollback);
     s.hooks = plan.hooks;
+    s.acp = plan.acp === true;
     // (Only a pi whose extension is loaded can say it is through: one without is not waited for.)
     if (req.harness === "pi" && plan.hooks) { let done = () => {}; const through = new Promise<void>((r) => { done = r; }); s.starting = { through, done }; }
     s.profile = req.profile ? { id: req.profile.id, name: req.profile.name, ...(req.profile.exit ? { exit: req.profile.exit } : {}), ...(req.profile.color ? { color: req.profile.color } : {}) } : null;
@@ -1110,7 +1127,7 @@ export class TerminalHost {
     if (s.agentSessionId) s.customName = this.opts.customTitle?.(s.harness, s.agentSessionId) ?? null;
     s.givenName = req.name?.replace(/\s+/g, " ").trim().slice(0, MAX_NAME) || null;
     // Codex's notifications (OSC 9) are only those for what waits for you (launch.ts CODEX_ATTENTION).
-    if (req.harness === "codex") {
+    if (req.harness === "codex" && !s.acp) {
       s.term.parser.registerOscHandler(9, () => { s.attention = true; this.setStatus(s, "waiting"); return true; });
       s.term.parser.registerOscHandler(CODEX_STATE_OSC, (data) => this.codexState(s, data));
     }
@@ -1201,7 +1218,7 @@ export class TerminalHost {
     if (!hold || !s.hold) return;
     const kept: KeptTerminal = {
       v: 1, id: s.id, harness: s.harness, cwd: s.cwd, model: s.model, mode: s.mode, hookToken: s.hookToken, createdAt: s.createdAt,
-      cols: s.cols, rows: s.rows, hooks: s.hooks, program: s.program, effort: s.effort, customName: s.customName, givenName: s.givenName,
+      cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, effort: s.effort, customName: s.customName, givenName: s.givenName,
       resumedFrom: s.resumedFrom, forked: s.forked, agentSessionId: s.agentSessionId, ownSessionId: s.ownSessionId, sessionByHook: s.sessionByHook,
       profile: s.profile, browserKey: s.browserKey, given: s.given, hold: s.hold, companion: s.companion?.keep?.() ?? null,
     };
@@ -1255,7 +1272,7 @@ export class TerminalHost {
     await hold.restoring?.(kept);
     const held = await attachHeld(kept.hold, 0);
     const s = new Session(kept.id, kept.harness, kept.cwd, kept.model, kept.mode, kept.hookToken, kept.createdAt, kept.cols, kept.rows, this.o.scrollback);
-    s.hooks = kept.hooks; s.program = kept.program; s.effort = kept.effort; s.customName = kept.customName; s.givenName = kept.givenName;
+    s.hooks = kept.hooks; s.acp = kept.acp === true; s.program = kept.program; s.effort = kept.effort; s.customName = kept.customName; s.givenName = kept.givenName;
     s.resumedFrom = kept.resumedFrom; s.forked = kept.forked; s.ownSessionId = kept.ownSessionId; s.sessionByHook = kept.sessionByHook;
     s.profile = kept.profile; s.browserKey = kept.browserKey; s.given = kept.given; s.hold = kept.hold;
     s.device = this.device(s);
@@ -1415,6 +1432,7 @@ export class TerminalHost {
   async askModel(id: string, model: string): Promise<void> {
     const s = this.need(id);
     if (s.companion?.setModel) { await this.switched(s, { model }); return; }
+    if (s.acp) { this.acpControl(s, { model }); return; }
     if (!DIRECT.has(s.harness)) throw new TerminalError("invalid", "this agent chooses its model in its own picker");
     if (s.status === "exited") throw new TerminalError("exited", `terminal ${id} has ended`);
     if (s.status !== "idle" || s.pending.size) throw new TerminalError("busy", "the agent is at work or waits for an answer");
@@ -1436,7 +1454,7 @@ export class TerminalHost {
   /** One of the agent's own commands typed into terminal `id` and entered. */
   async command(id: string, text: string): Promise<void> {
     const s = this.need(id);
-    const wait = s.harness === "agy" && /^\s*\/\S+\s+\S/.test(text) ? TerminalHost.AGY_COMMAND_MS : 0;
+    const wait = s.harness === "agy" && !s.acp && /^\s*\/\S+\s+\S/.test(text) ? TerminalHost.AGY_COMMAND_MS : 0;
     if (!wait) { this.write(id, replyBytes(text, this.bracketedPaste(id), true)); return; }
     this.write(id, replyBytes(text, this.bracketedPaste(id), false));
     await new Promise((r) => setTimeout(r, wait));
@@ -1450,6 +1468,7 @@ export class TerminalHost {
   async askEffort(id: string, effort: string): Promise<void> {
     const s = this.need(id);
     if (s.companion?.setModel) { await this.switched(s, { variant: effort }); return; }
+    if (s.acp) { this.acpControl(s, { effort }); s.effort = effort; return; }
     if (!DIRECT.has(s.harness)) throw new TerminalError("invalid", "this agent chooses its level in its own picker");
     if (s.status === "exited") throw new TerminalError("exited", `terminal ${id} has ended`);
     if (s.status === "waiting" || s.pending.size) throw new TerminalError("busy", "the agent waits for an answer");
@@ -1589,7 +1608,7 @@ export class TerminalHost {
 
   /** The list its screen shows now to choose from, if any. */
   private choicesNow(s: Session): ScreenChoices | null {
-    return s.status === "exited" ? null : choicesOnScreen(this.screenAll(s), s.term.cols, s.harness);
+    return s.status === "exited" || s.acp ? null : choicesOnScreen(this.screenAll(s), s.term.cols, s.harness);
   }
 
   /** A screen asks the Claude Code in terminal `id` to ask in another way (docs/simple-view-v0.md §5.4 “换模式”). It
@@ -1599,7 +1618,7 @@ export class TerminalHost {
    *  rests only: the key would go to whatever else has the screen. Resolves to the mode it is in afterwards. */
   async askMode(id: string, mode: ClaudeMode, o: { stepMs?: number; waitMs?: number } = {}): Promise<ClaudeMode> {
     const s = this.need(id);
-    if (s.harness !== "claude-code") throw new TerminalError("invalid", "this agent chooses how it asks on its own screen");
+    if (s.harness !== "claude-code" || s.acp) throw new TerminalError("invalid", "this agent chooses how it asks on its own screen");
     if (s.status === "exited") throw new TerminalError("exited", `terminal ${id} has ended`);
     if (s.status !== "idle" || s.pending.size) throw new TerminalError("busy", "the agent is at work or waits for an answer");
     const step = o.stepMs ?? 80, wait = o.waitMs ?? 1500;
@@ -1655,7 +1674,7 @@ export class TerminalHost {
     if (s.starting) this.started(s);
     // Grok's hooks are Claude Code's, in its own words for its tools and with its sub-agents as sessions of their
     // own: read here in the terms the rest of this reads (grokHooks.ts). Some of what it says the terminal does not follow.
-    const call = s.harness === "grok" ? grokCall(said) : said;
+    const call = s.harness === "grok" && !s.acp ? grokCall(said) : s.acp ? acpCall(said) : said;
     if (!call) return null;
     const p = call.payload;
     if (typeof p.session_id === "string" && p.session_id) {
@@ -1877,6 +1896,22 @@ export class TerminalHost {
         if (p.type === "agent-turn-complete") { this.turnEnded(s, true, p["last-assistant-message"]); this.setStatus(s, "idle"); if (!s.hooks) this.opts.mail?.(s.id, false); }
         return null;
       }
+      // The ACP driver (acpDriver.ts). A tool the agent begins: what the terminal is doing. One it asks leave for
+      // (`session/request_permission`): refused at once where it touches a protected path, else a card, and the
+      // driver picks the agent's own option by the answer; nobody answering is a refusal — the driver has no screen
+      // of the agent's to ask on.
+      case "AcpTool": this.using(s, String(p.tool_name ?? ""), p.tool_input ?? null); this.setStatus(s, "working"); return null;
+      case "AcpToolEnd": return null;
+      case "AcpEffort": if (typeof p.effort === "string" && p.effort) { s.effort = p.effort.slice(0, 40); this.persist(s); } return null;
+      case "AcpPermission": {
+        const tool = String(p.tool_name ?? "tool");
+        const input = p.tool_input ?? null;
+        const refused = this.opts.floor?.(tool, (input ?? {}) as Record<string, unknown>, s.cwd) ?? null;
+        if (refused) return { decision: "deny", reason: refused };
+        const reply = await this.ask(s, tool, input, signal);
+        if (reply && this.sessions.get(s.id) === s && s.status === "waiting" && !s.pending.size) this.setStatus(s, "working");
+        return { decision: reply?.decision === "allow" ? "allow" : "deny" };
+      }
       case "PermissionRequest": {
         const tool = String(p.tool_name ?? "tool");
         const input = p.tool_input ?? null;
@@ -1923,6 +1958,7 @@ export class TerminalHost {
     const s = this.sessions.get(id);
     if (!s || s.status !== "idle" || s.pending.size || s.attention) return false;
     if (s.companion?.say && await s.companion.say(text).catch(() => false)) return true;
+    if (s.acp) { this.write(id, replyBytes(text, true, true)); return true; }
     if (s.harness !== "codex" && s.harness !== "opencode" && s.harness !== "grok" && s.harness !== "agy") return false;
     if (this.sessions.get(id) !== s || s.status !== "idle" || this.choicesNow(s) || !this.inputClear(s)) return false;
     this.write(id, replyBytes(text, this.bracketedPaste(id), true));
@@ -1930,7 +1966,15 @@ export class TerminalHost {
   }
 
   /** Its input line is there with nothing typed in it (Antigravity marks its own with `>`). */
+  /** A control of the service's for the ACP driver, written into its terminal as an OSC of AgentSwitch's own
+   *  (acpDriver.ts `CONTROL`): another model, another level. The driver says what the agent is on afterwards. */
+  private acpControl(s: Session, control: Record<string, string>): void {
+    if (s.status === "exited") throw new TerminalError("exited", `terminal ${s.id} has ended`);
+    s.proc?.write(`\x1b]7502;${JSON.stringify(control).replace(/[\x00-\x1f\x7f]/g, "")}\x07`);
+  }
+
   private inputClear(s: Session): boolean {
+    if (s.acp) return true;   // the driver takes a message whenever: one sent during a turn waits for its end
     const rows = screenRows(s.term, s.rows);
     return s.harness === "agy" ? agyInputEmpty(rows) : inputEmpty(rows);
   }
@@ -1966,7 +2010,7 @@ export class TerminalHost {
   async aside(id: string, question: string, o: { stepMs?: number; waitMs?: number; stillMs?: number } = {}): Promise<{ readonly ok: boolean; readonly answer?: string; readonly why?: string }> {
     const s = this.sessions.get(id);
     if (!s || s.status === "exited") return { ok: false, why: "它的终端已经结束" };
-    if (s.harness !== "claude-code") return { ok: false, why: "这个 agent 的旁路提问还没有接" };
+    if (s.harness !== "claude-code" || s.acp) return { ok: false, why: "这个 agent 的旁路提问还没有接" };
     if (s.status !== "working") return { ok: false, why: "它此刻不在干活" };
     if (s.pending.size || s.attention || this.choicesNow(s)) return { ok: false, why: "它在等你回答或批准" };
     if (!this.inputClear(s)) return { ok: false, why: "它的输入框里有没发出的字" };
@@ -2123,7 +2167,8 @@ export class TerminalHost {
     s.chunks.push({ seq, data });
     s.bytes += data.length;
     while (s.bytes > this.o.bufferBytes && s.chunks.length > 1) s.bytes -= s.chunks.shift()!.data.length;
-    s.term.write(data, () => { if (seq > s.parsedSeq) s.parsedSeq = seq; this.suggests(s); this.compactLooks(s); this.progressLooks(s); this.choiceLooks(s); });
+    // (The ACP driver's screen is AgentSwitch's own plain text: nothing is read off it.)
+    s.term.write(data, () => { if (seq > s.parsedSeq) s.parsedSeq = seq; if (s.acp) return; this.suggests(s); this.compactLooks(s); this.progressLooks(s); this.choiceLooks(s); });
     // Codex names its Daybreak switch on its screen when it is turned there and when a session begins with it on:
     // the word is only the cue, its server says how it stands.
     if (s.companion?.daybreak && data.includes("Daybreak")) this.daybreakLooks(s);
@@ -2408,7 +2453,7 @@ export class TerminalHost {
    *  when its input is not positively empty; whatever goes wrong, the input is left as it was found. */
   async learnCommands(id: string): Promise<void> {
     const s = this.sessions.get(id);
-    if (!s || s.learning || !s.program || this.learned.has(`${s.harness}\n${s.program}`)) return;
+    if (!s || s.acp || s.learning || !s.program || this.learned.has(`${s.harness}\n${s.program}`)) return;
     const ready = () => s.status === "idle" && !s.pending.size && !s.attention && !this.choicesNow(s) && inputEmpty(screenRows(s.term, s.rows));
     if (!ready()) return;
     s.learning = true;
@@ -2447,7 +2492,7 @@ export class TerminalHost {
     // At work its screen keeps changing — the answer it writes, its spinner, what you queued — and a command typed then
     // waits for the turn's end: what is new on it is not the command's answer (2026-10-14, user: a `/clear` sent while
     // Claude Code worked left the end of its last answer and its spinner in the record).
-    if (s.status === "exited" || s.status === "working") return;
+    if (s.status === "exited" || s.status === "working" || s.acp) return;
     const before = this.screenTail(id, s.rows), record = s.agentSessionId;
     let told = "";
     for (const ms of NOTICE_LOOKS_MS) {
@@ -2659,10 +2704,10 @@ export class TerminalHost {
 
   private info(s: Session): TerminalInfo {
     return {
-      id: s.id, harness: s.harness, cwd: s.cwd, workdir: s.agentCwd ?? s.cwd, model: s.model, modelNow: s.modelNow, modeNow: s.modeNow, suggestion: s.suggestion, meter: s.meter, sets: DIRECT.has(s.harness) || !!s.companion?.setModel, daybreak: s.daybreak, effort: s.effort, mode: s.mode, name: this.nameOf(s), customName: s.customName !== null, title: s.title,
+      id: s.id, harness: s.harness, cwd: s.cwd, workdir: s.agentCwd ?? s.cwd, model: s.model, modelNow: s.modelNow, modeNow: s.modeNow, suggestion: s.suggestion, meter: s.meter, sets: s.acp || DIRECT.has(s.harness) || !!s.companion?.setModel, daybreak: s.daybreak, effort: s.effort, mode: s.mode, name: this.nameOf(s), customName: s.customName !== null, title: s.title,
       status: s.status, pid: s.proc?.pid ?? null,
       cols: s.cols, rows: s.rows, createdAt: s.createdAt, lastOutputAt: s.lastOutputAt, exitCode: s.exitCode,
-      agentSessionId: s.agentSessionId, resumedFrom: s.resumedFrom, forked: s.forked, hooks: s.hooks, permissions: [...s.pending.values()].map((p) => p.ask),
+      agentSessionId: s.agentSessionId, resumedFrom: s.resumedFrom, forked: s.forked, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), permissions: [...s.pending.values()].map((p) => p.ask),
       activity: s.activity, progress: s.progress, subagents: [...s.subagents.values()].map((a) => ({ ...a })), statusSince: s.statusSince, device: s.device, sent: [...s.sent], choices: s.choices, notices: [...s.notices], profile: s.profile, seq: s.seq,
     };
   }

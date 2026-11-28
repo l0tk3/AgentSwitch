@@ -1,0 +1,212 @@
+/** Agents spoken to over the Agent Client Protocol (docs/acp-v0.md): which agents' new terminals run AgentSwitch's ACP
+ *  driver (acpDriver.ts) instead of the agent's own screen — a switch per agent, off at first, kept in `acp.json` of
+ *  the data folder — what each needs for it (its own `acp` command, or an adapter installed under `<data>/acp/`,
+ *  never anywhere of the agent's own), and how a terminal's plan is turned into the driver's.
+ *
+ *  The switch counts when a terminal is opened; those already open stay as they were. */
+
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { AcpSpec } from "./acpDriver.js";
+import type { LaunchPlan, LaunchRequest, TerminalHarness } from "./host.js";
+
+export const ACP_AGENTS = ["claude-code", "codex", "opencode", "pi", "agy"] as const;
+export type AcpAgentId = (typeof ACP_AGENTS)[number];
+const isAcpAgent = (x: string): x is AcpAgentId => (ACP_AGENTS as readonly string[]).includes(x);
+
+/** The adapters: a package of npm's at one version, installed into a folder of its own, and the program it has. */
+export const ACP_ADAPTERS: Partial<Record<AcpAgentId, { readonly pkg: string; readonly version: string; readonly bin: string }>> = {
+  "claude-code": { pkg: "@zed-industries/claude-agent-acp", version: "0.23.1", bin: "claude-agent-acp" },
+  codex: { pkg: "@zed-industries/codex-acp", version: "0.16.0", bin: "codex-acp" },
+  pi: { pkg: "pi-acp", version: "0.0.35", bin: "pi-acp" },
+};
+
+export type AcpAgentState = { readonly on: boolean; readonly ready: boolean; readonly needs: "install" | "agent" | null; readonly version: string | null; readonly installing?: true; readonly error?: string };
+export type AcpState = { readonly agents: Record<string, AcpAgentState> };
+
+export type AcpOptions = {
+  readonly home: string;
+  /** Where each agent's own program is (absent: not installed here). */
+  readonly binaries: Partial<Record<TerminalHarness, string>>;
+  readonly node?: string;
+  /** npm's command line for an install into `dir` (tests); the runtime's own npm otherwise. */
+  readonly installer?: (dir: string, spec: string) => { readonly file: string; readonly args: readonly string[] };
+  readonly log?: (line: string) => void;
+};
+
+export class AcpAgents {
+  private on: Record<string, boolean> = {};
+  private readonly installing = new Set<AcpAgentId>();
+  private readonly errors = new Map<AcpAgentId, string>();
+  private readonly node: string;
+
+  constructor(private readonly o: AcpOptions) {
+    this.node = o.node ?? process.execPath;
+    try {
+      const kept = JSON.parse(readFileSync(this.file, "utf8")) as { agents?: Record<string, unknown> };
+      for (const [k, v] of Object.entries(kept.agents ?? {})) if (isAcpAgent(k) && v === true) this.on[k] = true;
+    } catch { /* none kept: all off */ }
+  }
+
+  private get file(): string { return join(this.o.home, "acp.json"); }
+  private dirOf(agent: AcpAgentId): string { return join(this.o.home, "acp", agent); }
+
+  /** The adapter's program as node runs it, or null while it is not installed. */
+  private adapter(agent: AcpAgentId): { readonly script: string; readonly version: string | null } | null {
+    const a = ACP_ADAPTERS[agent];
+    if (!a) return null;
+    const link = join(this.dirOf(agent), "node_modules", ".bin", a.bin);
+    if (!existsSync(link)) return null;
+    let version: string | null = null;
+    try { version = String((JSON.parse(readFileSync(join(this.dirOf(agent), "node_modules", ...a.pkg.split("/"), "package.json"), "utf8")) as { version?: unknown }).version ?? "") || null; } catch { /* unknown */ }
+    try { return { script: realpathSync(link), version }; } catch { return null; }
+  }
+
+  private stateOf(agent: AcpAgentId): AcpAgentState {
+    const binary = this.o.binaries[agent];
+    const needsAdapter = !!ACP_ADAPTERS[agent];
+    const adapter = needsAdapter ? this.adapter(agent) : null;
+    // Claude Code's and Codex's adapters carry the agent's core themselves; the Claude one is pointed at the Mac's
+    // own `claude` all the same (its own is older and goes round a profile's address), so that has to be there too.
+    const agentThere = !!binary || agent === "codex";
+    const ready = agentThere && (!needsAdapter || !!adapter);
+    const error = this.errors.get(agent);
+    return {
+      on: this.on[agent] === true && ready, ready,
+      needs: ready ? null : !agentThere ? "agent" : "install",
+      version: adapter?.version ?? null,
+      ...(this.installing.has(agent) ? { installing: true as const } : {}), ...(error ? { error } : {}),
+    };
+  }
+
+  state(): AcpState { return { agents: Object.fromEntries(ACP_AGENTS.map((a) => [a, this.stateOf(a)])) }; }
+
+  /** Turned on or off for `agent`'s terminals opened from now on. Throws with a sentence for a screen. */
+  set(agent: string, on: boolean): AcpState {
+    if (!isAcpAgent(agent)) throw new Error("没有这个 agent。");
+    if (on && !this.stateOf(agent).ready) throw new Error(this.stateOf(agent).needs === "agent" ? "这台机器上没有装这个 agent。" : "先安装它的 ACP 适配程序。");
+    if (on) this.on[agent] = true; else delete this.on[agent];
+    mkdirSync(this.o.home, { recursive: true });
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ v: 1, agents: this.on }, null, 2), { mode: 0o600 });
+    renameSync(tmp, this.file);
+    return this.state();
+  }
+
+  /** The agent's adapter installed into `<data>/acp/<agent>/` (npm, the one version named here), in the background:
+   *  the state says `installing` until it is there or failed (`error`). */
+  install(agent: string): AcpState {
+    if (!isAcpAgent(agent) || !ACP_ADAPTERS[agent]) throw new Error("这个 agent 不需要安装适配程序。");
+    if (this.installing.has(agent)) return this.state();
+    const a = ACP_ADAPTERS[agent]!;
+    const dir = this.dirOf(agent);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!existsSync(join(dir, "package.json"))) writeFileSync(join(dir, "package.json"), JSON.stringify({ name: `agentswitch-acp-${agent}`, private: true }, null, 2));
+    const npm = join(dirname(this.node), "npm");
+    const cmd = this.o.installer?.(dir, `${a.pkg}@${a.version}`) ?? { file: existsSync(npm) ? npm : "npm", args: ["install", "--prefix", dir, "--no-audit", "--no-fund", "--omit=dev", "--save-exact", `${a.pkg}@${a.version}`] };
+    this.installing.add(agent);
+    this.errors.delete(agent);
+    let said = "";
+    const done = (error: string | null) => {
+      if (!this.installing.delete(agent)) return;
+      if (error) this.errors.set(agent, error.slice(0, 400)); else this.errors.delete(agent);
+      this.o.log?.(`acp: ${a.pkg}@${a.version} ${error ? `not installed: ${error.slice(0, 200)}` : "installed"}`);
+    };
+    try {
+      // npm with the runtime's node first in PATH, a home of its own for its cache, and nothing of the user's npm
+      // configuration but the proxy the service itself goes out by.
+      const env: Record<string, string> = { PATH: `${dirname(this.node)}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: process.env.HOME ?? dir, npm_config_cache: join(this.o.home, "acp", ".npm"), npm_config_update_notifier: "false" };
+      for (const k of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"]) if (process.env[k]) env[k] = process.env[k]!;
+      const child = spawn(cmd.file, [...cmd.args], { cwd: dir, env, stdio: ["ignore", "ignore", "pipe"] });
+      child.stderr!.setEncoding("utf8");
+      child.stderr!.on("data", (d: string) => { said = (said + d).slice(-2000); });
+      child.on("error", (e) => done(`npm 没有运行起来：${e.message}`));
+      child.on("exit", (code) => done(code === 0 && this.adapter(agent) ? null : `安装没有成功（npm 退出 ${code ?? "?"}）：${said.trim().split("\n").filter((l) => /ERR!|error/i.test(l)).slice(-2).join(" ") || said.trim().slice(-200)}`));
+    } catch (e) { done(e instanceof Error ? e.message : String(e)); }
+    return this.state();
+  }
+
+  /** The ACP program of `agent` when its terminals run over ACP now, as a command line; null: they run its own screen. */
+  command(agent: TerminalHarness): readonly string[] | null {
+    if (!isAcpAgent(agent) || this.on[agent] !== true || !this.stateOf(agent).ready) return null;
+    const binary = this.o.binaries[agent];
+    if (agent === "agy" || agent === "opencode") return binary ? [binary, "acp"] : null;
+    const adapter = this.adapter(agent);
+    return adapter ? [this.node, adapter.script] : null;
+  }
+}
+
+/** What a hook program prints of a profile's key (`hookClient key`), put into `name` for the agent alone:
+ *  `sh -c <this> sh <node> <hook script> <NAME> <program> <its arguments>`. Without a key nothing is started. */
+export const ACP_KEYED = 'k="$("$1" "$2" key)" || exit 1; n="$3"; shift 3; export "$n=$k"; exec "$@"';
+
+export type AcpPlanContext = {
+  readonly node: string;
+  readonly driver: string;
+  readonly hookScript: string;
+  readonly roomKitScript: string;
+  readonly binaries: Partial<Record<TerminalHarness, string>>;
+};
+
+/** The `key=value` of each `-c` of a Codex command line. */
+const configValues = (args: readonly string[]): string[] => args.flatMap((a, i) => (a === "-c" && typeof args[i + 1] === "string" ? [args[i + 1]!] : []));
+
+/** A terminal's plan (launch.ts) as the ACP driver's: the same environment — the profile's folder, its proxy or the
+ *  model gateway and its certificate, the terminal's three variables — the driver as the program, and what the
+ *  driver is to start and set, per agent. */
+export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly string[], ctx: AcpPlanContext): LaunchPlan {
+  const env: Record<string, string> = { ...plan.env };
+  const agentEnv: Record<string, string> = {};
+  let cmd = [...command];
+  let auth: string | undefined;
+  let mode: string | undefined;
+  const quirks: { errorText?: string; emptyIsError?: boolean } = {};
+  const keyed = (name: string) => { if (req.api) cmd = ["/bin/sh", "-c", ACP_KEYED, "sh", ctx.node, ctx.hookScript, name, ...cmd]; };
+
+  switch (req.harness) {
+    case "agy":
+      // Its sign-in over ACP is by name: a key profile's key is in its environment (as its own screen is started).
+      if (req.api) { auth = "gemini-api-key"; keyed("GEMINI_API_KEY"); }
+      mode = req.mode === "manual" ? undefined : req.mode === "bypass" ? "bypass" : "auto";
+      // An error of the model's API is said as an answer that ends well.
+      quirks.errorText = "^\\s*⚠\\s*agent executor error";
+      break;
+    case "opencode":
+      break;
+    case "claude-code":
+      // The adapter's own Claude Code is older and goes round a profile's address under a proxy: the Mac's own is used.
+      if (ctx.binaries["claude-code"]) agentEnv.CLAUDE_CODE_EXECUTABLE = ctx.binaries["claude-code"]!;
+      if (req.api?.baseUrl) agentEnv.ANTHROPIC_BASE_URL = req.api.baseUrl;
+      keyed("ANTHROPIC_API_KEY");
+      mode = req.mode === "bypass" ? "bypassPermissions" : req.mode === "auto" ? "acceptEdits" : "default";
+      break;
+    case "codex":
+      // What the terminal's own Codex is given as `-c` settings — a key profile's provider and its key's command, the
+      // permission profile with the protected paths — goes to the adapter the same way.
+      // (Not what is its screen's alone, its hooks, nor its MCP servers: the session is given those of its own.)
+      cmd.push(...configValues(plan.args).filter((v) => !/^(?:notify|tui\.|hooks\.|mcp_servers\.)/.test(v)).flatMap((v) => ["-c", v]));
+      mode = req.mode === "bypass" ? "full-access" : req.mode === "auto" ? "auto" : "read-only";
+      break;
+    case "pi":
+      // pi itself says an API's error as a turn that ends well with nothing said.
+      quirks.emptyIsError = true;
+      break;
+    default: break;
+  }
+
+  const kit = { name: "chatroom", command: ctx.node, args: [ctx.roomKitScript], env: ["AGENTSWITCH_TERMINAL_ID", "AGENTSWITCH_TERMINAL_URL", "AGENTSWITCH_TERMINAL_HOOK_TOKEN"].map((name) => ({ name, value: env[name] ?? "" })) };
+  const spec: AcpSpec = {
+    command: cmd,
+    ...(Object.keys(agentEnv).length ? { env: agentEnv } : {}),
+    ...(auth ? { auth } : {}),
+    ...(req.resume && !req.fork ? { resume: req.resume } : {}),
+    ...(mode ? { mode } : {}),
+    ...(req.model ? { model: req.model } : {}),
+    ...(req.effort ? { effort: req.effort } : {}),
+    mcp: [kit],
+    ...(Object.keys(quirks).length ? { quirks } : {}),
+  };
+  env.AGENTSWITCH_ACP_SPEC = JSON.stringify(spec);
+  return { file: ctx.node, args: [ctx.driver], env, hooks: true, acp: true, ...(plan.browser ? { browser: plan.browser } : {}) };
+}

@@ -1,0 +1,85 @@
+# Agents over ACP (v0)
+
+2026-11-29, user #143–#145: a switch per agent, "new sessions use ACP", that can be turned off again at any time.
+
+## What it is
+
+With an agent's switch on, a terminal opened for that agent does not run the agent's own screen. It runs AgentSwitch's **ACP driver** (`packages/daemon/src/terminals/acpDriver.ts`), which:
+
+- starts the agent's ACP program as a child (`agy acp`, `opencode acp`, or an adapter for Claude Code, Codex, pi) and speaks the Agent Client Protocol with it (JSON-RPC, a line a message, on the child's stdin and stdout);
+- writes the conversation on the terminal as plain text: your message, what the agent thinks (dim) and says, each tool call and how it ended, its plan;
+- tells the service over the terminal's own hook channel (`POST /terminals/hook`, as pi's extension does) the session, each turn's start and end, the error a turn ended on, what is being written, each tool call, and each permission the agent asks for.
+
+It is still a terminal of the service's: the same list, status, simple view, cards, rooms, profile folder, proxy and model traffic gateway. Nothing of the old path is changed; with the switch off a new terminal is the agent's own screen as before.
+
+## The switch
+
+| | |
+|---|---|
+| Kept | `<data>/acp.json`: `{"v":1,"agents":{"codex":true}}`. Off for every agent until turned on. |
+| Counts | When a terminal is opened. Terminals already open stay what they were until they end. |
+| Routes | `GET /settings/acp` → `{"agents":{"<agent>":{"on","ready","needs","version","installing"?,"error"?}}}`.<br>`PUT /settings/acp {"agent","on"}`.<br>`POST /settings/acp/install {"agent"}` (in the background; the state says `installing`, then `ready` or `error`).<br>Open to a paired node (Settings › Agents with another node picked). |
+| Ready | agy, OpenCode: the agent is installed (their `acp` is their own).<br>Claude Code, Codex, pi: the adapter is installed too. `needs` says `install` (the adapter) or `agent`. |
+| Not over ACP even when on | A fork, and a sign-in terminal: ACP has neither; they open the agent's own screen. |
+| Mac | Settings › Agents › New Sessions Use ACP (`AcpSection.swift`). |
+
+## The adapters
+
+Installed by npm into `<data>/acp/<agent>/`, one pinned version each (`ACP_ADAPTERS` in `terminals/acp.ts`), run by the runtime's node from there. Nothing is installed globally and nothing is written into an agent's own configuration; removing the folder removes it.
+
+| Agent | Package | Version |
+|---|---|---|
+| Claude Code | `@zed-industries/claude-agent-acp` | 0.23.1 |
+| Codex | `@zed-industries/codex-acp` | 0.16.0 |
+| pi | `pi-acp` | 0.0.35 |
+
+## How a terminal's plan becomes the driver's
+
+`acpPlan` (`terminals/acp.ts`) takes the plan `launch.ts` made for the agent's own screen and keeps its **environment** — the profile's folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, …), the proxy or the gateway with its certificate, the terminal's three variables — so a session over ACP is in the same store as the same profile's terminals, and its model traffic goes the same way. The program becomes node with the driver, and `AGENTSWITCH_ACP_SPEC` says what the driver starts and sets:
+
+| | |
+|---|---|
+| `command` | The agent's ACP program. Under a profile that pays by a key it is wrapped so the key is asked of the service (`hookClient key`) and put in the agent's environment alone; it is never in the plan. |
+| `auth` | The `authenticate` method, where the agent wants one (agy with a key: `gemini-api-key`). |
+| `resume` | A session to go on with (`session/load`). |
+| `mode` | The agent's own mode for manual / auto / bypass. |
+| `model`, `effort` | Set once the session is there (`session/set_config_option`, or `session/set_model`). |
+| `mcp` | The Chat Room's tools, as an MCP server of this session alone. |
+| `quirks` | Where an agent departs from the protocol: agy says an API error as an answer that ends well (`errorText`), pi as an ending with nothing said (`emptyIsError`). |
+
+Per agent: Claude Code's adapter is pointed at the Mac's own `claude` (`CLAUDE_CODE_EXECUTABLE`; its own copy is older and goes round a profile's address under a proxy). Codex's adapter gets the `-c` settings the terminal's own Codex would get (a key profile's provider, the permission profile with the protected paths), without those of its screen, hooks and MCP servers.
+
+## What the service does differently for such a terminal (`Session.acp`)
+
+- **Nothing is read off its screen**: no choices, suggestions, progress, compaction, trouble, commands list, no input-box check. The screen is AgentSwitch's own text.
+- **A message** is written into the terminal as it always is (a paste, then Enter). The driver takes one at any time; one sent during a turn waits for its end. Esc (or ^C) stops the turn (`session/cancel`). ^D twice at rest ends the session.
+- **Model and level**: written to the driver as a control (`ESC ] 7502 ; {"model": …} BEL`), which asks the agent and says what it is on (`PostModelSwitch`, `AcpEffort`).
+- **A permission** (`session/request_permission` → `AcpPermission`): refused at once where it touches a protected path; else a card, and the driver picks the agent's own option of that kind (once before always). Nobody answering is a refusal: there is no screen of the agent's to ask on.
+- **A room's messages** are waited for by the driver (`/terminals/room` `wait`) and given to the agent as a message, after the turn at work.
+- **Events** the driver sends: `AcpSession`, `AcpTurnStart`, `AcpTurnEnd {error?, cancelled?, text}`, `AcpWriting {text, thinking?} | {done}`, `AcpTool`, `AcpToolEnd`, `AcpPermission`, `AcpEffort`. The first four are read as pi's (`PiSession`, `PiAgentStart`, `PiAgentEnd`, `PiWriting`).
+- **The record** is the agent's own session file, as for any terminal: ACP and the agent's screen write the same store.
+
+## Known limits
+
+1. **The protected paths are held only where the agent asks.** Over ACP there is no hook before every tool call. A tool the agent runs without asking (auto and bypass modes; OpenCode and pi by default) is not checked by the service. Codex keeps its own sandbox profile; the others have nothing in its place yet.
+2. No fork, no sign-in, no change of permission mode after the start, none of the agent's own slash commands.
+3. Codex and OpenCode end the whole turn when a permission is refused; Claude Code's adapter loses the reply after a cancel (see the room's `acp/summary.md`).
+4. On the Mac a terminal does not outlive the service (holding is the Linux keeper's): an ACP session ends with it like any other terminal.
+5. The adapters lag behind the agents' own versions.
+
+## Tested
+
+- `tests/acp.test.ts`: the driver's input reading; the switch, its file, an adapter's install (a stand-in for npm); the plan per agent; and a terminal over ACP through the real service against a stand-in agent (`tests/fixtures/fakeAcpAgent.mjs`) — session, turns, the three ways an error is said, a card allowed and refused, Esc, another model and level, a message of several lines, removal ending the agent.
+- Each real agent against a made-up model endpoint: see "Verified per agent" below, filled as each is run.
+
+## Verified per agent
+
+| Agent | Started through the service | A turn | A card | An error | Stop | Model / level | Key profile | Notes |
+|---|---|---|---|---|---|---|---|---|
+| agy | not yet | | | | | | | |
+| Codex | not yet | | | | | | | |
+| Claude Code | not yet | | | | | | | |
+| OpenCode | not yet | | | | | | | |
+| pi | not yet | | | | | | | |
+
+Not tested anywhere: a real model, a real sign-in.

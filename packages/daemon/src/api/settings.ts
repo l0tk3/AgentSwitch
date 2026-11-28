@@ -1,11 +1,11 @@
 /** Whether the service is up, and the settings every screen shares: the default work folder and the folders trusted
  *  once in AgentSwitch. */
 
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { existsSync, mkdirSync, rmdirSync } from "node:fs";
 import { z } from "zod";
 import { checkCwd } from "./cwdPolicy.js";
-import { issues, type ApiDeps } from "./shared.js";
+import { issues, parseBody, type ApiDeps } from "./shared.js";
 import { defaultWorkdir, expandWorkdir, loadWorkdir, saveWorkdir } from "../files/workdir.js";
 import { loadTrustList, saveTrustList, trustState } from "../terminals/trustedFolders.js";
 
@@ -13,6 +13,24 @@ const WorkdirBody = z.object({ path: z.string().min(1).max(1024) });
 const TrustedFoldersBody = z.object({ folders: z.array(z.string().min(1).max(4096)).max(500), only: z.array(z.string().min(1).max(4096)).max(500).optional() });
 
 export function mountSettings(app: Hono, deps: ApiDeps): void {
+  // Which agents' new terminals run over ACP (docs/acp-v0.md): a switch per agent, and its adapter's install. Another
+  // paired node's Settings › Agents sets them too (remote/routes.ts).
+  if (deps.acp) {
+    const acp = deps.acp;
+    const said = (c: Context, err: unknown) => c.json({ error: err instanceof Error ? err.message : "failed" }, 409);
+    app.get("/settings/acp", (c) => c.json(acp.state()));
+    app.put("/settings/acp", async (c) => {
+      const body = await parseBody(c, z.object({ agent: z.string().min(1).max(40), on: z.boolean() }).strict());
+      if (!body.ok) return c.json({ error: body.error }, 400);
+      try { return c.json(acp.set(body.data.agent, body.data.on)); } catch (err) { return said(c, err); }
+    });
+    app.post("/settings/acp/install", async (c) => {
+      const body = await parseBody(c, z.object({ agent: z.string().min(1).max(40) }).strict());
+      if (!body.ok) return c.json({ error: body.error }, 400);
+      try { return c.json(acp.install(body.data.agent)); } catch (err) { return said(c, err); }
+    });
+  }
+
   // `pendingApprovals`: the old Dispatch's count, always 0 since it was removed (2026-11-25), for the apps that read it.
   app.get("/healthz", (c) => c.json({ ok: true, version: deps.version, pendingApprovals: 0 }));
 

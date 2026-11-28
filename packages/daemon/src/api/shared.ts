@@ -31,6 +31,8 @@ export type ApiDeps = {
   /** The words the model never sees, and the gateway that replaces them (vault/; api/redaction.ts). */
   /** A value sealed under the vault's key (vault/seal.ts): what a screen sends of a profile's API key, a proxy's
    *  password or a session key, in place of a gate's ciphertext. */
+  /** Which agents' new terminals run over ACP, and their adapters (terminals/acp.ts; docs/acp-v0.md). */
+  readonly acp?: import("../terminals/acp.js").AcpAgents;
   readonly seal?: (value: string, use?: string) => string;
   /** What `seal` made for `use`, opened again: a word another node sends for this one's replacement comes sealed
    *  for `redaction` (api/redaction.ts). Throws when it is not this vault's, or was sealed for something else. */

@@ -199,6 +199,10 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/dispatch/desk"],
   ["PUT", "/dispatch/desk"],
   ["GET", "/settings/workdir"],
+  // Which agents' new terminals run over ACP on this node, set from another node's Settings › Agents (docs/acp-v0.md).
+  ["GET", "/settings/acp"],
+  ["PUT", "/settings/acp"],
+  ["POST", "/settings/acp/install"],
   ["GET", "/update"],
   ["GET", "/update/release"],
   ["POST", "/update/release/check"],

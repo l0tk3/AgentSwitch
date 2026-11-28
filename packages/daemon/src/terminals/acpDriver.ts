@@ -1,0 +1,534 @@
+/** The program of a terminal whose agent is spoken to over the Agent Client Protocol (docs/acp-v0.md) instead of
+ *  through its own screen. It starts the agent as a child (`agy acp`, `opencode acp`, an adapter for Claude Code,
+ *  Codex or pi), speaks JSON-RPC with it on the child's stdin and stdout, writes the conversation as plain text on
+ *  this terminal, and tells the service — over the terminal's own hook channel, as pi's extension does — the session,
+ *  when a turn starts and ends (and on what error), what is being written, each tool call, and each permission the
+ *  agent asks for (answered by a card). What is typed into the terminal is a message to the agent; Esc stops a turn.
+ *
+ *  Run by node as it is (as hookClient.ts and piExtension.ts are): node's own modules, erasable types, no imports of
+ *  other modules here.
+ *
+ *  What it is told, in the environment: AGENTSWITCH_TERMINAL_URL / _ID / _HOOK_TOKEN (the hook channel) and
+ *  AGENTSWITCH_ACP_SPEC, a JSON `Spec`. */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { request } from "node:http";
+
+type Json = Record<string, unknown>;
+
+export type AcpSpec = {
+  /** The agent's ACP program and its arguments. */
+  readonly command: readonly string[];
+  /** More environment for the agent alone (not for this driver). */
+  readonly env?: Readonly<Record<string, string>>;
+  /** The `authenticate` method to call after the handshake (agy: `gemini-api-key`), if any. */
+  readonly auth?: string;
+  /** A session to go on with (`session/load`); none: a new one. */
+  readonly resume?: string;
+  /** Set once the session is there: its mode, model and level, by the names the agent gave. */
+  readonly mode?: string;
+  readonly model?: string;
+  readonly effort?: string;
+  /** The MCP servers of the session (the Chat Room's tools). */
+  readonly mcp?: readonly Json[];
+  /** Sent with `session/new` and `session/load` beside the rest (`_meta`, an agent's own fields). */
+  readonly sessionExtra?: Json;
+  /** Where an agent departs from the protocol. */
+  readonly quirks?: {
+    /** A turn whose text matches this ended on an error, though it said `end_turn` (agy). */
+    readonly errorText?: string;
+    /** A turn that said `end_turn` with no text and no tool call ended on an error (pi). */
+    readonly emptyIsError?: boolean;
+    /** The config options that are the model and the level, where their ids do not say so. */
+    readonly modelOption?: string;
+    readonly effortOption?: string;
+    /** Lines of the agent's stderr not worth showing. */
+    readonly quietStderr?: string;
+  };
+};
+
+const URL_ = process.env.AGENTSWITCH_TERMINAL_URL ?? "";
+const ID = process.env.AGENTSWITCH_TERMINAL_ID ?? "";
+const TOKEN = process.env.AGENTSWITCH_TERMINAL_HOOK_TOKEN ?? "";
+/** How long a permission's card may take to be answered: the service's own limit is 30 minutes. */
+const ASK_MS = 31 * 60_000;
+const TELL_MS = 10_000;
+const WRITING_MS = 150;
+/** The service's control of this driver, written into the terminal as an OSC of AgentSwitch's own. */
+const CONTROL = "\x1b]7502;";
+
+// ---- the service -------------------------------------------------------------------------------------------------
+
+function post(path: string, body: Json, waitMs: number): Promise<{ status: number; body: Json }> {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const req = request(`${URL_}${path}`, { method: "POST", agent: false, headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data), authorization: `Bearer ${TOKEN}`, "x-agentswitch-terminal": ID } }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (d: string) => { text += d; });
+      res.on("end", () => { let parsed: Json = {}; try { parsed = JSON.parse(text) as Json; } catch { /* no body */ } resolve({ status: res.statusCode ?? 0, body: parsed }); });
+    });
+    req.setTimeout(waitMs, () => req.destroy(new Error("no answer")));
+    req.on("error", reject);
+    req.end(data);
+  });
+}
+
+let sessionId = "";
+/** One thing told to the service; its answer (`output`), or null when it gave none or could not be reached. */
+async function tell(event: string, payload: Json = {}, waitMs = TELL_MS): Promise<Json | null> {
+  if (!URL_ || !ID || !TOKEN) return null;
+  try {
+    const res = await post("/terminals/hook", { event, payload: { ...(sessionId ? { session_id: sessionId } : {}), ...payload } }, waitMs);
+    return res.status === 200 && res.body.output && typeof res.body.output === "object" ? (res.body.output as Json) : null;
+  } catch { return null; }
+}
+
+// ---- the screen --------------------------------------------------------------------------------------------------
+
+const DIM = "\x1b[2m", BOLD = "\x1b[1m", RED = "\x1b[31m", YELLOW = "\x1b[33m", CYAN = "\x1b[36m", OFF = "\x1b[0m";
+let column = 0;
+function out(text: string): void {
+  if (!text) return;
+  process.stdout.write(text.replace(/\r?\n/g, "\r\n"));
+  const last = text.lastIndexOf("\n");
+  column = last < 0 ? column + text.length : text.length - last - 1;
+}
+/** A line of its own: what was being written is ended first. */
+function line(text: string): void { out(`${column ? "\n" : ""}${text}\n`); }
+const plain = (s: unknown, max = 400): string => String(s ?? "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, " ").slice(0, max);
+
+// ---- the agent ---------------------------------------------------------------------------------------------------
+
+type Pending = { resolve: (v: Json) => void; reject: (e: Error & { data?: unknown }) => void };
+
+class Agent {
+  private readonly child: ChildProcess;
+  private buf = "";
+  private next = 1;
+  private readonly waiting = new Map<number, Pending>();
+  onUpdate: (update: Json) => void = () => undefined;
+  onAsk: (method: string, params: Json) => Promise<Json> = async () => { throw new Error("not supported"); };
+  onExit: (code: number | null, signal: string | null) => void = () => undefined;
+
+  constructor(spec: AcpSpec) {
+    const own = { ...process.env };
+    delete own.AGENTSWITCH_ACP_SPEC;
+    this.child = spawn(spec.command[0]!, spec.command.slice(1), { cwd: process.cwd(), env: { ...own, ...(spec.env ?? {}) }, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    const quiet = spec.quirks?.quietStderr ? new RegExp(spec.quirks.quietStderr) : null;
+    this.child.stdout!.setEncoding("utf8");
+    this.child.stdout!.on("data", (d: string) => this.read(d));
+    this.child.stderr!.setEncoding("utf8");
+    let err = "";
+    this.child.stderr!.on("data", (d: string) => {
+      err += d;
+      for (let i = err.indexOf("\n"); i >= 0; i = err.indexOf("\n")) {
+        const l = err.slice(0, i).trim();
+        err = err.slice(i + 1);
+        if (l && !quiet?.test(l)) line(`${DIM}${plain(l, 300)}${OFF}`);
+      }
+    });
+    this.child.on("error", (e) => { line(`${RED}${plain(e.message)}${OFF}`); this.gone(null, null); });
+    this.child.on("exit", (code, signal) => this.gone(code, signal));
+    this.child.stdin!.on("error", () => undefined);
+  }
+
+  private ended = false;
+  private gone(code: number | null, signal: string | null): void {
+    if (this.ended) return;
+    this.ended = true;
+    for (const p of this.waiting.values()) p.reject(new Error("the agent ended"));
+    this.waiting.clear();
+    this.onExit(code, signal);
+  }
+
+  private read(data: string): void {
+    this.buf += data;
+    for (let i = this.buf.indexOf("\n"); i >= 0; i = this.buf.indexOf("\n")) {
+      const raw = this.buf.slice(0, i).trim();
+      this.buf = this.buf.slice(i + 1);
+      if (!raw) continue;
+      let m: Json;
+      try { m = JSON.parse(raw) as Json; } catch { continue; }   // not the protocol's: a stray line of its own
+      if (typeof m.method === "string" && m.id !== undefined && m.id !== null) void this.asked(m.id, m.method, (m.params ?? {}) as Json);
+      else if (typeof m.method === "string") { if (m.method === "session/update") this.onUpdate((((m.params ?? {}) as Json).update ?? {}) as Json); }
+      else if (typeof m.id === "number") {
+        const p = this.waiting.get(m.id);
+        if (!p) continue;
+        this.waiting.delete(m.id);
+        if (m.error) {
+          const e = m.error as Json;
+          const data = (e.data ?? null) as Json | string | null;
+          const more = typeof data === "string" ? data : data && typeof data === "object" && typeof data.message === "string" ? data.message : "";
+          p.reject(Object.assign(new Error([e.message, more].filter((x) => typeof x === "string" && x).join(": ") || "error"), { data: e }));
+        } else p.resolve((m.result ?? {}) as Json);
+      }
+    }
+  }
+
+  private async asked(id: unknown, method: string, params: Json): Promise<void> {
+    try { this.send({ jsonrpc: "2.0", id, result: await this.onAsk(method, params) }); }
+    catch (e) { this.send({ jsonrpc: "2.0", id, error: { code: -32601, message: e instanceof Error ? e.message : "not supported" } }); }
+  }
+
+  private send(message: Json): void {
+    if (this.ended) return;
+    try { this.child.stdin!.write(`${JSON.stringify(message)}\n`); } catch { /* it ended */ }
+  }
+
+  call(method: string, params: Json): Promise<Json> {
+    const id = this.next++;
+    return new Promise((resolve, reject) => {
+      if (this.ended) { reject(new Error("the agent ended")); return; }
+      this.waiting.set(id, { resolve, reject });
+      this.send({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  notify(method: string, params: Json): void { this.send({ jsonrpc: "2.0", method, params }); }
+
+  /** The agent and all it started (its own group), ended. */
+  kill(): void {
+    const pid = this.child.pid;
+    if (!pid) return;
+    try { process.kill(-pid, "SIGTERM"); } catch { try { this.child.kill("SIGTERM"); } catch { /* gone */ } }
+    const t = setTimeout(() => { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } }, 2000);
+    t.unref();
+  }
+}
+
+// ---- a tool call in the words the service reads (Claude Code's tools) ----------------------------------------------
+
+/** ACP's kind of a tool call and what it was given, as the tool and input the service's activity line and its
+ *  protected paths read. */
+export function toolOf(call: Json): { tool: string; input: Json } {
+  const raw = (call.rawInput && typeof call.rawInput === "object" ? call.rawInput : {}) as Json;
+  const locations = Array.isArray(call.locations) ? (call.locations as Json[]) : [];
+  const path = [raw.file_path, raw.path, raw.filePath, raw.abs_path, locations[0]?.path].find((x) => typeof x === "string" && x) as string | undefined;
+  const command = [raw.command, raw.cmd, raw.CommandLine].map((x) => (Array.isArray(x) ? x.join(" ") : x)).find((x) => typeof x === "string" && x) as string | undefined;
+  const title = plain(call.title, 200);
+  switch (call.kind) {
+    case "execute": return { tool: "Bash", input: { command: command ?? title } };
+    case "read": return { tool: "Read", input: { file_path: path ?? title } };
+    case "edit": case "delete": case "move": return { tool: "Edit", input: { file_path: path ?? title } };
+    case "search": return { tool: "Grep", input: { pattern: plain(raw.pattern ?? raw.query ?? title, 200), ...(path ? { path } : {}) } };
+    case "fetch": return { tool: "WebFetch", input: { url: plain(raw.url ?? title, 400) } };
+    default: return command ? { tool: "Bash", input: { command } } : { tool: title || "Tool", input: path ? { file_path: path } : raw };
+  }
+}
+
+/** The option of a permission request that says `allow` or not, by its kind: once before always. */
+export function optionFor(options: readonly Json[], allow: boolean): string | null {
+  const kinds = allow ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"];
+  for (const k of kinds) { const o = options.find((x) => x.kind === k); if (o && typeof o.optionId === "string") return o.optionId; }
+  return null;
+}
+
+// ---- what is typed -------------------------------------------------------------------------------------------------
+
+type Typed = { readonly kind: "text"; readonly text: string } | { readonly kind: "enter" | "stop" | "end" | "erase" } | { readonly kind: "control"; readonly body: string };
+
+/** The terminal's input, cut into what it means here: text (a paste whole, its line ends kept), Enter, Esc or ^C
+ *  (stop), ^D (end), backspace, and a control of the service's (`ESC ] 7502 ; json BEL`). Other escape sequences —
+ *  arrows, reports — mean nothing here. A sequence cut by the end of a chunk is kept for the next. */
+export class Keys {
+  private rest = "";
+  private pasting = false;
+  feed(chunk: string): Typed[] {
+    const out: Typed[] = [];
+    let s = this.rest + chunk;
+    this.rest = "";
+    const text = (t: string) => { if (t) { const last = out[out.length - 1]; if (last?.kind === "text") out[out.length - 1] = { kind: "text", text: last.text + t }; else out.push({ kind: "text", text: t }); } };
+    while (s) {
+      if (this.pasting) {
+        const end = s.indexOf("\x1b[201~");
+        if (end < 0) {
+          // The end mark may be cut: what could be its start is kept back.
+          const keep = Math.max(0, s.length - 5), cut = s.indexOf("\x1b", keep);
+          if (cut >= 0) { text(s.slice(0, cut).replace(/\r\n?/g, "\n")); this.rest = s.slice(cut); } else text(s.replace(/\r\n?/g, "\n"));
+          return out;
+        }
+        text(s.slice(0, end).replace(/\r\n?/g, "\n"));
+        s = s.slice(end + 6);
+        this.pasting = false;
+        continue;
+      }
+      const c = s[0]!;
+      if (c === "\x1b") {
+        if (s.startsWith("\x1b[200~")) { this.pasting = true; s = s.slice(6); continue; }
+        if (s.startsWith(CONTROL)) {
+          const end = s.indexOf("\x07");
+          if (end < 0) { this.rest = s; return out; }
+          out.push({ kind: "control", body: s.slice(CONTROL.length, end) });
+          s = s.slice(end + 1);
+          continue;
+        }
+        if (s.length === 1) { out.push({ kind: "stop" }); return out; }   // Esc alone, as it is typed
+        if ("\x1b[200~".startsWith(s) || CONTROL.startsWith(s)) { this.rest = s; return out; }
+        const csi = /^\x1b\[[0-9;?<>=]*[ -/]*[@-~]/.exec(s) ?? /^\x1b[O][@-~]/.exec(s) ?? /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(s);
+        if (csi) { s = s.slice(csi[0].length); continue; }
+        if (/^\x1b[\[\]O][0-9;?<>=]*$/.test(s)) { this.rest = s; return out; }   // one cut short
+        out.push({ kind: "stop" });
+        s = s.slice(1);
+        continue;
+      }
+      if (c === "\r" || c === "\n") { out.push({ kind: "enter" }); s = s.slice(c === "\r" && s[1] === "\n" ? 2 : 1); continue; }
+      if (c === "\x03") { out.push({ kind: "stop" }); s = s.slice(1); continue; }
+      if (c === "\x04") { out.push({ kind: "end" }); s = s.slice(1); continue; }
+      if (c === "\x7f" || c === "\b") { out.push({ kind: "erase" }); s = s.slice(1); continue; }
+      if (c < " " && c !== "\t") { s = s.slice(1); continue; }
+      const m = /^[^\x00-\x08\x0a-\x1f\x7f]+/.exec(s)!;
+      text(m[0]);
+      s = s.slice(m[0].length);
+    }
+    return out;
+  }
+}
+
+// ---- the conversation ---------------------------------------------------------------------------------------------
+
+async function main(): Promise<void> {
+  let spec: AcpSpec;
+  try { spec = JSON.parse(process.env.AGENTSWITCH_ACP_SPEC ?? "") as AcpSpec; if (!Array.isArray(spec.command) || !spec.command.length) throw new Error("no command"); }
+  catch { process.stderr.write("acpDriver: AGENTSWITCH_ACP_SPEC is missing or not a spec\n"); process.exit(2); }
+  const quirks = spec.quirks ?? {};
+  const errorText = quirks.errorText ? new RegExp(quirks.errorText) : null;
+
+  process.stdout.write("\x1b[?2004h");   // a pasted message comes marked, its line ends kept
+  line(`${DIM}AgentSwitch · ACP · ${plain(spec.command.map((a) => a.split("/").pop()).slice(0, 3).join(" "), 80)}${OFF}`);
+
+  const agent = new Agent(spec);
+  let options: Json[] = [];          // the session's config options, as last told
+  let hasSetModel = false;           // `session/set_model`, where the model is no config option
+  let running = false, stopping = false, exiting = false;
+  let said = "", thought = "", tools = 0;
+  const queue: string[] = [];
+  const asks = new Set<() => void>();   // permission requests open now: each ended when the turn is stopped
+
+  // What is being written, to the service: its text so far, at most so often.
+  let writingTimer: NodeJS.Timeout | null = null;
+  let writingDue: Json | null = null;
+  const writing = (w: Json | null) => {
+    if (w === null) { if (writingTimer) clearTimeout(writingTimer); writingTimer = null; writingDue = null; void tell("AcpWriting", { done: true }); return; }
+    writingDue = w;
+    if (writingTimer) return;
+    writingTimer = setTimeout(() => { writingTimer = null; const due = writingDue; writingDue = null; if (due) void tell("AcpWriting", due); }, WRITING_MS);
+  };
+
+  let section: "" | "said" | "thought" = "";
+  let loading = false;
+  agent.onUpdate = (u) => {
+    if (loading) return;   // a session gone on with replays what was said in it: it is in its record already
+    const content = (u.content ?? {}) as Json;
+    switch (u.sessionUpdate) {
+      case "agent_message_chunk": {
+        const t = typeof content.text === "string" ? content.text : "";
+        if (!t) return;
+        if (section !== "said") { if (column) out("\n"); section = "said"; thought = ""; }
+        said += t;
+        out(t);
+        writing({ text: said.slice(-60_000) });
+        return;
+      }
+      case "agent_thought_chunk": {
+        const t = typeof content.text === "string" ? content.text : "";
+        if (!t) return;
+        if (section !== "thought") { if (column) out("\n"); section = "thought"; thought = ""; }
+        thought += t;
+        out(`${DIM}${t}${OFF}`);
+        writing({ text: thought.slice(-60_000), thinking: true });
+        return;
+      }
+      case "tool_call": {
+        tools++;
+        section = "";
+        const { tool, input } = toolOf(u);
+        line(`${CYAN}●${OFF} ${plain(u.title || tool, 200)}`);
+        void tell("AcpTool", { tool_name: tool, tool_input: input, tool_use_id: String(u.toolCallId ?? "") });
+        return;
+      }
+      case "tool_call_update": {
+        if (u.status === "completed" || u.status === "failed") {
+          section = "";
+          line(`  ${u.status === "failed" ? `${RED}✗` : `${DIM}✓`}${OFF}${u.title ? ` ${DIM}${plain(u.title, 160)}${OFF}` : ""}`);
+          void tell("AcpToolEnd", { tool_use_id: String(u.toolCallId ?? ""), failed: u.status === "failed" });
+        }
+        return;
+      }
+      case "plan": {
+        section = "";
+        for (const e of Array.isArray(u.entries) ? (u.entries as Json[]) : []) line(`${DIM}${e.status === "completed" ? "☑" : e.status === "in_progress" ? "▸" : "☐"} ${plain(e.content, 200)}${OFF}`);
+        return;
+      }
+      case "config_option_update": case "config_options_update": if (Array.isArray(u.configOptions)) options = u.configOptions as Json[]; return;
+      case "session_info_update": if (typeof u.title === "string" && u.title.trim()) process.stdout.write(`\x1b]2;${plain(u.title, 120)}\x07`); return;
+      default: return;
+    }
+  };
+
+  agent.onAsk = async (method, params) => {
+    if (method !== "session/request_permission") throw new Error(`${method}: not supported by this client`);
+    const call = (params.toolCall ?? {}) as Json;
+    const offered = Array.isArray(params.options) ? (params.options as Json[]) : [];
+    const { tool, input } = toolOf(call);
+    section = "";
+    line(`${YELLOW}?${OFF} ${plain(call.title || tool, 200)} ${DIM}— answer on the card${OFF}`);
+    let stop: () => void = () => undefined;
+    const stopped = new Promise<null>((r) => { stop = () => r(null); });
+    asks.add(stop);
+    const answer = await Promise.race([tell("AcpPermission", { tool_name: tool, tool_input: input, tool_use_id: String(call.toolCallId ?? ""), title: plain(call.title, 200) }, ASK_MS), stopped]);
+    asks.delete(stop);
+    if (stopping) return { outcome: { outcome: "cancelled" } };
+    const allow = answer?.decision === "allow";
+    const optionId = optionFor(offered, allow);
+    line(`  ${allow ? `${DIM}allowed` : `${RED}not allowed`}${OFF}`);
+    return optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } };
+  };
+
+  const finish = (code: number) => {
+    if (exiting) return;
+    exiting = true;
+    agent.kill();
+    process.stdout.write("\x1b[?2004l");
+    try { process.stdin.setRawMode?.(false); } catch { /* not a terminal */ }
+    process.stdin.pause();
+    setTimeout(() => process.exit(code), 300);
+  };
+  agent.onExit = (code, signal) => {
+    if (exiting) return;
+    const why = `the agent ended${signal ? ` (${signal})` : code ? ` (exit ${code})` : ""}`;
+    line(`${RED}${why}${OFF}`);
+    void (running ? tell("AcpTurnEnd", { error: why }) : Promise.resolve(null)).then(() => finish(code ?? 1));
+  };
+  for (const sig of ["SIGHUP", "SIGTERM", "SIGINT"] as const) process.on(sig, () => finish(129));
+
+  // The handshake, and the session.
+  const optionId = (want: "model" | "effort"): string | null => {
+    const named = want === "model" ? quirks.modelOption : quirks.effortOption;
+    const find = (test: (o: Json) => boolean) => options.find(test)?.id;
+    const id = named ? find((o) => o.id === named) : want === "model"
+      ? find((o) => o.category === "model") ?? find((o) => o.id === "model")
+      : find((o) => o.category === "thought_level") ?? find((o) => typeof o.id === "string" && /effort|thought|reasoning|thinking/i.test(o.id));
+    return typeof id === "string" ? id : null;
+  };
+  const setOption = async (want: "model" | "effort", value: string): Promise<void> => {
+    const id = optionId(want);
+    if (id) { const r = await agent.call("session/set_config_option", { sessionId, configId: id, value }); if (Array.isArray(r.configOptions)) options = r.configOptions as Json[]; }
+    else if (want === "model" && hasSetModel) await agent.call("session/set_model", { sessionId, modelId: value });
+    else throw new Error(want === "model" ? "this agent takes no other model over ACP" : "this agent takes no level over ACP");
+    if (want === "model") void tell("PostModelSwitch", { to_model: value });
+    else void tell("AcpEffort", { effort: value });
+  };
+
+  try {
+    const hello = await agent.call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentswitch", title: "AgentSwitch", version: "1" } });
+    const can = (hello.agentCapabilities ?? {}) as Json;
+    if (spec.auth) await agent.call("authenticate", { methodId: spec.auth });
+    const base = { cwd: process.cwd(), mcpServers: spec.mcp ?? [], ...(spec.sessionExtra ?? {}) };
+    let made: Json;
+    if (spec.resume) {
+      if (can.loadSession !== true) throw new Error("this agent cannot go on with a session over ACP");
+      loading = true;
+      made = await agent.call("session/load", { sessionId: spec.resume, ...base });
+      loading = false;
+      sessionId = spec.resume;
+    } else {
+      made = await agent.call("session/new", base);
+      sessionId = String(made.sessionId ?? "");
+      if (!sessionId) throw new Error("the agent gave no session");
+    }
+    if (Array.isArray(made.configOptions)) options = made.configOptions as Json[];
+    hasSetModel = !!made.models && typeof made.models === "object";
+    await tell("AcpSession", {});
+    const modes = (((made.modes ?? {}) as Json).availableModes ?? []) as Json[];
+    if (spec.mode && modes.some((m) => m.id === spec.mode) && ((made.modes ?? {}) as Json).currentModeId !== spec.mode) await agent.call("session/set_mode", { sessionId, modeId: spec.mode });
+    if (spec.model) await setOption("model", spec.model).catch((e: Error) => line(`${YELLOW}model ${plain(spec.model)}: ${plain(e.message)}${OFF}`));
+    if (spec.effort) await setOption("effort", spec.effort).catch((e: Error) => line(`${YELLOW}level ${plain(spec.effort)}: ${plain(e.message)}${OFF}`));
+  } catch (e) {
+    loading = false;
+    line(`${RED}ACP: ${plain(e instanceof Error ? e.message : e, 600)}${OFF}`);
+    await tell("AcpTurnEnd", { error: `ACP: ${plain(e instanceof Error ? e.message : e, 600)}`, start: true });
+    finish(1);
+    return;
+  }
+
+  const prompt = () => { if (!running && !exiting) out(`${column ? "\n" : ""}${BOLD}›${OFF} `); };
+
+  const turn = async (text: string): Promise<void> => {
+    running = true; stopping = false; said = ""; thought = ""; tools = 0; section = "";
+    await tell("AcpTurnStart", { prompt: text.slice(0, 4000) });
+    let error: string | null = null, stop = "";
+    try {
+      const r = await agent.call("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+      stop = typeof r.stopReason === "string" ? r.stopReason : "";
+      if (stop === "refusal") error = "the model refused";
+      else if (stop === "end_turn" && errorText && errorText.test(said)) error = said.trim().slice(0, 2000);
+      else if (stop === "end_turn" && quirks.emptyIsError && !said.trim() && !tools) error = "the turn ended without an answer";
+    } catch (e) { error = plain(e instanceof Error ? e.message : e, 2000); }
+    for (const s of [...asks]) s();
+    writing(null);
+    if (error && error !== said.trim().slice(0, 2000)) line(`${RED}${plain(error, 600)}${OFF}`);
+    else if (stop === "cancelled") line(`${DIM}stopped${OFF}`);
+    else if (stop && stop !== "end_turn") line(`${DIM}${plain(stop, 40)}${OFF}`);
+    await tell("AcpTurnEnd", { ...(error ? { error } : {}), ...(stop === "cancelled" ? { cancelled: true } : {}), text: said.slice(-4000) });
+    running = false;
+    const more = queue.shift();
+    if (more !== undefined && !exiting) { line(`${BOLD}›${OFF} ${plain(more, 2000)}`); void turn(more); } else prompt();
+  };
+  const submit = (text: string) => { if (!text.trim() || exiting) return; if (running) queue.push(text); else void turn(text); };
+  const stopTurn = () => {
+    if (!running || stopping) return;
+    stopping = true;
+    queue.length = 0;
+    for (const s of [...asks]) s();
+    agent.notify("session/cancel", { sessionId });
+  };
+
+  const control = async (body: string): Promise<void> => {
+    let c: Json;
+    try { c = JSON.parse(body) as Json; } catch { return; }
+    try {
+      if (typeof c.model === "string") await setOption("model", c.model);
+      if (typeof c.effort === "string") await setOption("effort", c.effort);
+      if (typeof c.mode === "string") await agent.call("session/set_mode", { sessionId, modeId: c.mode });
+      if (typeof c.say === "string") submit(c.say);
+    } catch (e) { line(`${YELLOW}${plain(e instanceof Error ? e.message : e)}${OFF}`); if (!running) prompt(); }
+  };
+
+  // What is typed.
+  const keys = new Keys();
+  let typed = "";
+  let endAsked = 0;
+  try { process.stdin.setRawMode?.(true); } catch { /* not a terminal: lines as they come */ }
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (d: string) => {
+    for (const k of keys.feed(d)) {
+      if (k.kind === "control") { void control(k.body); continue; }
+      if (k.kind === "text") { typed += k.text; out(k.text); continue; }
+      if (k.kind === "erase") { if (typed) { typed = [...typed].slice(0, -1).join(""); process.stdout.write("\b \b"); column = Math.max(0, column - 1); } continue; }
+      if (k.kind === "enter") { const t = typed; typed = ""; if (t.trim()) { out("\n"); submit(t); } continue; }
+      if (k.kind === "stop") { if (running) stopTurn(); else if (typed) { typed = ""; out("\n"); prompt(); } continue; }
+      if (k.kind === "end") { if (running || typed) continue; const now = Date.now(); if (now - endAsked < 2000) finish(0); else { endAsked = now; line(`${DIM}^D again to end this session${OFF}`); prompt(); } }
+    }
+  });
+  process.stdin.on("end", () => finish(0));
+
+  // A room's messages for this session, while it sits in one: each a message to the agent, after the turn at work.
+  void (async () => {
+    if (!URL_ || !ID || !TOKEN) return;
+    const sleep = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms).unref?.(); });
+    while (!exiting) {
+      try {
+        const res = await post("/terminals/room", { op: "wait" }, 4 * 60_000);
+        if (res.status === 403) return;
+        if (res.status !== 200) { await sleep(4000); continue; }
+        if (typeof res.body.text === "string" && res.body.text) { if (!running) line(`${DIM}${plain(res.body.text, 300)}${OFF}`); submit(res.body.text); }
+        else if (res.body.again !== true) await sleep(2000);
+      } catch { await sleep(4000); }
+    }
+  })();
+
+  prompt();
+}
+
+if (process.argv[1] && /acpDriver\.(?:ts|js)$/.test(process.argv[1])) void main();

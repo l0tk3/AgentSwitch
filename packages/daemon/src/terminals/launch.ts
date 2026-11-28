@@ -3,6 +3,7 @@
  *  executors', and the hooks go into this terminal's own settings — the user's global agent configuration is never
  *  touched, so agents they start in iTerm are unaffected. */
 
+import { acpPlan } from "./acp.js";
 import { profileEnvironment } from "./profileEnvironment.js";
 import { EFFORT, effortArgs } from "../harness/efforts.js";
 import { codexHookArgs } from "./codexHooks.js";
@@ -33,6 +34,8 @@ export const ROOM_SERVER = "chatroom";
 export const HOOK_SCRIPT = fileURLToPath(new URL(`./hookClient.${EXT}`, import.meta.url));
 /** pi's extension (piExtension.ts; pi loads TypeScript itself). */
 export const PI_EXTENSION = fileURLToPath(new URL(`./piExtension.${EXT}`, import.meta.url));
+/** The program of a terminal whose agent is spoken to over ACP (acpDriver.ts, docs/acp-v0.md). */
+export const ACP_DRIVER = fileURLToPath(new URL(`./acpDriver.${EXT}`, import.meta.url));
 
 /** Seconds Claude Code waits for the permission hook: a screen has this long to answer before the terminal asks. */
 export const PERMISSION_HOOK_TIMEOUT_S = 30 * 60;
@@ -50,6 +53,10 @@ export type LauncherOptions = {
   readonly node?: string;
   readonly hookScript?: string;
   readonly piExtension?: string;
+  /** The ACP program of an agent whose new terminals run over ACP now (acp.ts `AcpAgents.command`), or null: its own
+   *  screen. Asked at each start. */
+  readonly acp?: (harness: TerminalHarness) => readonly string[] | null;
+  readonly acpDriver?: string;
   readonly env?: NodeJS.ProcessEnv;
   /** The protected paths (terminals: only the credentials at rest, `terminalProtected`): each agent gets them refused its
    *  own way (docs/terminal-v0.md §3). */
@@ -594,8 +601,13 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
   };
   return (req: LaunchRequest): LaunchPlan => {
     minted = null;
-    const plan = plans(req);
-    return minted ? { ...plan, browser: minted } : plan;
+    const own = plans(req);
+    const made = minted ? { ...own, browser: minted } : own;
+    // Over ACP where the agent's switch is on (docs/acp-v0.md): the same environment, AgentSwitch's driver as the
+    // program. A fork and a sign-in are the agent's own screen's: ACP has neither.
+    const acp = req.fork || req.signIn ? null : opts.acp?.(req.harness) ?? null;
+    if (!acp) return made;
+    return acpPlan(req, made, acp, { node, driver: opts.acpDriver ?? ACP_DRIVER, hookScript: script, roomKitScript: opts.roomKitScript ?? ROOM_KIT_SCRIPT, binaries: opts.binaries });
   };
 }
 
