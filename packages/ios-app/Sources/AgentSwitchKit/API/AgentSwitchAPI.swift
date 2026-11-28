@@ -118,16 +118,32 @@ public struct AgentSwitchAPI: Sendable {
 
     func perform<T: Decodable>(_ method: String, _ path: [String], query: [URLQueryItem], body: Data?,
                                        timeout: TimeInterval? = nil, contentType: String = "application/json") async throws -> T {
+        try Self.decode(try await exchange(method, path, query: query, body: body, timeout: timeout, contentType: contentType))
+    }
+
+    /// One request and its answer, as raw bytes. The wait grows with how slow the path is (LinkHealth); an ordinary
+    /// request's time is reported back, a long one's (an upload, a slow write) is not, as its time is the Mac's work.
+    func exchange(_ method: String, _ path: [String], query: [URLQueryItem], body: Data?,
+                  timeout: TimeInterval? = nil, contentType: String = "application/json") async throws -> (Data, HTTPURLResponse) {
         let endpoint = try await endpoints.endpoint()
-        let (data, response): (Data, HTTPURLResponse)
+        let base = timeout ?? requestTimeout
+        let wait = await endpoints.timeout(base)
+        let clock = ContinuousClock()
+        let start = clock.now
         do {
-            (data, response) = try await transport.send(request(method, endpoint, path, query: query, body: body, timeout: timeout, contentType: contentType))
+            let answer = try await transport.send(request(method, endpoint, path, query: query, body: body, timeout: wait, contentType: contentType))
+            if base <= requestTimeout {
+                let took = clock.now - start
+                await endpoints.reportAnswer(endpoint, seconds: Double(took.components.seconds) + Double(took.components.attoseconds) / 1e18)
+            }
+            return answer
         } catch let error as APIError {
             if error.isNetworkFailure { await endpoints.reportFailure(endpoint) }
             throw error
         }
-        return try Self.decode(data, response)
     }
+
+    static func decode<T: Decodable>(_ answer: (Data, HTTPURLResponse)) throws -> T { try decode(answer.0, answer.1) }
 
     static func decode<T: Decodable>(_ data: Data, _ response: HTTPURLResponse) throws -> T {
         try check(data, response)

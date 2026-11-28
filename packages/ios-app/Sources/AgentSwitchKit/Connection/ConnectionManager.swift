@@ -55,11 +55,14 @@ public actor ConnectionManager: EndpointProviding {
     /// After `stop()` nothing starts again (a selection that was running when it stopped schedules no retry).
     private var stopped = false
     private var observers: [UUID: AsyncStream<ConnectionState>.Continuation] = [:]
+    /// How the address in use fares (LinkHealth): its answers' times, the failures since the last answer.
+    public private(set) var health = LinkHealth()
+    private var slowObservers: [UUID: AsyncStream<Bool>.Continuation] = [:]
     /// The last selection: when it ended and how each address fared (settings › Mac shows it).
     public private(set) var lastReport: (at: Date, reports: [ProbeReport])?
 
-    /// Retry delays while unreachable: 2 s doubling to 30 s, then every 30 s for as long as it takes.
-    public static let standardRetry = ReconnectPolicy(initial: .seconds(2), maximum: .seconds(30))
+    /// Retry delays while unreachable: 1 s doubling to 30 s, then every 30 s for as long as it takes.
+    public static let standardRetry = ReconnectPolicy(initial: .seconds(1), maximum: .seconds(30))
 
     public init(book: any ServerAddressBook, token: String?, discovery: (any ServiceDiscovery)?, prober: any EndpointProber,
                 discoveryTimeout: Duration = .milliseconds(1500), settleDelay: Duration = .milliseconds(500),
@@ -106,9 +109,46 @@ public actor ConnectionManager: EndpointProviding {
         self.book = book
     }
 
+    /// A request to `endpoint` got no answer. The address is kept — the next request tries it again — until
+    /// LinkHealth gives it up (three in a row, or 45 s of them); meanwhile the line says Slow.
     public func reportFailure(_ endpoint: APIEndpoint) {
-        if state.endpoint == endpoint { set(.idle) }
+        guard state.endpoint == endpoint else { return }
+        let drop = health.failed()
+        if drop {
+            health = LinkHealth()
+            set(.idle)
+        }
+        tellSlow()
     }
+
+    public func reportAnswer(_ endpoint: APIEndpoint, seconds: TimeInterval) async {
+        guard state.endpoint == endpoint else { return }
+        health.answered(in: seconds)
+        tellSlow()
+    }
+
+    public func timeout(_ base: TimeInterval) async -> TimeInterval { health.timeout(base) }
+
+    /// Whether the line is to say Slow, starting with now.
+    public func slowness() -> AsyncStream<Bool> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.yield(health.slow)
+        slowObservers[id] = continuation
+        continuation.onTermination = { _ in Task { await self.removeSlowObserver(id) } }
+        return stream
+    }
+
+    private var toldSlow = false
+
+    private func tellSlow() {
+        let now = state.endpoint != nil && health.slow
+        guard now != toldSlow else { return }
+        toldSlow = now
+        for continuation in slowObservers.values { continuation.yield(now) }
+    }
+
+    private func removeSlowObserver(_ id: UUID) { slowObservers.removeValue(forKey: id) }
 
     /// Runs a selection (or joins the one in progress).
     @discardableResult
@@ -131,7 +171,13 @@ public actor ConnectionManager: EndpointProviding {
         inflight = task
         let result = await task.value
         inflight = nil
+        if let endpoint = result.endpoint, endpoint != state.endpoint || health.strikes > 0 {
+            // A probe is two requests (/healthz, /me): half its time is one answer's.
+            let probe = lastReport?.reports.first { $0.endpoint == endpoint }?.seconds
+            health = LinkHealth(rtt: probe.map { $0 / 2 })
+        }
         set(result)
+        tellSlow()
         scheduleRetry(after: result)
         return result
     }
@@ -143,7 +189,10 @@ public actor ConnectionManager: EndpointProviding {
     public func verify() async -> ConnectionState {
         if state == .unauthorized { return state }
         guard let endpoint = state.endpoint else { return await reselect() }
-        guard await prober.probe(endpoint, token: nil) != .ok else { return state }
+        // Asked twice before it is given up: one probe lost on a slow path is not a gone Mac.
+        for _ in 0..<2 where state.endpoint == endpoint {
+            if await prober.probe(endpoint, token: nil) == .ok { return state }
+        }
         if state.endpoint == endpoint { set(.idle) }
         return await reselect()
     }
@@ -195,6 +244,8 @@ public actor ConnectionManager: EndpointProviding {
         inflight?.cancel()
         for continuation in observers.values { continuation.finish() }
         observers.removeAll()
+        for continuation in slowObservers.values { continuation.finish() }
+        slowObservers.removeAll()
     }
 
     private func set(_ new: ConnectionState) {

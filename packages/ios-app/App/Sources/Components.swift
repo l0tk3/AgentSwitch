@@ -13,6 +13,12 @@ struct ConnectionBanner: View {
         switch phase {
         case .connected:
             EmptyView()
+        case .slow:
+            HStack(spacing: 6) {
+                PixelSprite(rows: PixelArt.square, pixel: 2, color: Theme.waiting)
+                Text(phase.text).mono(12).foregroundStyle(Theme.waiting)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .connecting, .reconnecting:
             HStack(spacing: 6) {
                 BrailleSpinner(color: .secondary)

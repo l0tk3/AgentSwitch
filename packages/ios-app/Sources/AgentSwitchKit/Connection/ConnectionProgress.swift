@@ -5,6 +5,8 @@ import Foundation
 /// Mac being gone for good.
 public enum ConnectionPhase: Sendable, Equatable {
     case connected(APIEndpoint)
+    /// Connected, but answers come late or one was lost (LinkHealth): not Offline, the same address is kept.
+    case slow(APIEndpoint)
     /// The first connection since the app started.
     case connecting
     /// Connected before; looking for a way back, nothing failed yet.
@@ -20,6 +22,7 @@ public enum ConnectionPhase: Sendable, Equatable {
     public var text: String {
         switch self {
         case .connected(let endpoint): return "Connected · \(endpoint.kind.lineTitle)"
+        case .slow(let endpoint): return "Slow · \(endpoint.kind.lineTitle)"
         case .connecting: return "Connecting"
         case .reconnecting: return "Reconnecting"
         case .failing(let n): return "Unreachable · Try \(n)"
@@ -73,9 +76,9 @@ public struct ConnectionProgress: Sendable, Equatable {
         }
     }
 
-    public func phase(_ state: ConnectionState, now: Date = Date()) -> ConnectionPhase {
+    public func phase(_ state: ConnectionState, slow: Bool = false, now: Date = Date()) -> ConnectionPhase {
         switch state {
-        case .connected(let endpoint): return .connected(endpoint)
+        case .connected(let endpoint): return slow ? .slow(endpoint) : .connected(endpoint)
         case .unauthorized: return .unpaired
         case .pinMismatch: return .certificateChanged
         case .idle, .selecting, .unreachable:

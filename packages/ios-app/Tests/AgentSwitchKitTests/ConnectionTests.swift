@@ -85,8 +85,32 @@ final class ConnectionManagerTests: XCTestCase {
         XCTAssertEqual(first.kind, .lan)
         prober.set("192.168.1.5", .unreachable("left home"))
         await manager.reportFailure(first)
+        let kept = try await manager.endpoint()
+        XCTAssertEqual(kept, first, "one lost answer: the same address is tried again")
+        let slow = await manager.health.slow
+        XCTAssertTrue(slow, "and the line says Slow")
+        await manager.reportFailure(first)
+        await manager.reportFailure(first)
         let second = try await manager.endpoint()
-        XCTAssertEqual(second.host, "100.101.102.103")
+        XCTAssertEqual(second.host, "100.101.102.103", "the third in a row gives it up")
+    }
+
+    /// User #801: a Tailscale path relayed through DERP answers in a second or more. Waits grow with it, and an answer
+    /// clears the failures.
+    func testASlowPathWaitsLongerAndAnAnswerClearsTheFailures() async throws {
+        let prober = FakeProber(["192.168.1.5": .ok])
+        let manager = ConnectionManager(book: book, token: "t", discovery: nil, prober: prober)
+        let e = try await manager.endpoint()
+        for _ in 0..<6 { await manager.reportAnswer(e, seconds: 3) }
+        let wait = await manager.timeout(15)
+        XCTAssertGreaterThan(wait, 15)
+        XCTAssertLessThanOrEqual(wait, 60)
+        await manager.reportFailure(e)
+        await manager.reportFailure(e)
+        await manager.reportAnswer(e, seconds: 0.05)
+        await manager.reportFailure(e)
+        let still = try await manager.endpoint()
+        XCTAssertEqual(still, e, "two failures, an answer, one more: not three in a row")
     }
 
     /// 2026-09-26: a phone paired while the Mac had no Tailscale address could not connect on mobile data. Once
@@ -102,7 +126,7 @@ final class ConnectionManagerTests: XCTestCase {
         XCTAssertEqual(learned.tailnet, ["100.101.102.103", "mac.tail1234.ts.net"])
         await manager.update(book: learned)
         prober.set("192.168.1.5", .unreachable("mobile data"))
-        await manager.reportFailure(home)
+        for _ in 0..<LinkHealth.strikesToDrop { await manager.reportFailure(home) }
         let away = try await manager.endpoint()
         XCTAssertEqual(away, APIEndpoint(host: "100.101.102.103", port: 4713, kind: .tailnet))
     }
@@ -191,5 +215,37 @@ final class ConnectionManagerTests: XCTestCase {
         let manager = ConnectionManager(book: book, token: "t", discovery: discovery, prober: prober)
         let endpoint = try await manager.endpoint()
         XCTAssertEqual(endpoint, APIEndpoint(host: "192.168.1.77", port: 4713, kind: .bonjour))
+    }
+}
+
+final class LinkHealthTests: XCTestCase {
+    func testTimeoutsGrowWithTheRoundTripAndStopAtAMinute() {
+        XCTAssertEqual(LinkHealth().timeout(15), 15, "nothing known: the base")
+        XCTAssertEqual(LinkHealth(rtt: 0.05).timeout(15), 15)
+        XCTAssertEqual(LinkHealth(rtt: 2.5).timeout(15), 20, "eight round trips")
+        XCTAssertEqual(LinkHealth(rtt: 20).timeout(15), 60)
+        XCTAssertEqual(LinkHealth(rtt: 20).timeout(100), 100, "a longer base stays")
+    }
+
+    func testGivenUpAfterThreeInARowOrFortyFiveSeconds() {
+        var h = LinkHealth()
+        let t = Date(timeIntervalSince1970: 1000)
+        XCTAssertFalse(h.failed(at: t))
+        XCTAssertFalse(h.failed(at: t.addingTimeInterval(1)))
+        XCTAssertTrue(h.failed(at: t.addingTimeInterval(2)))
+        var slow = LinkHealth()
+        XCTAssertFalse(slow.failed(at: t))
+        XCTAssertTrue(slow.failed(at: t.addingTimeInterval(46)), "failing for longer than 45 s")
+    }
+
+    func testSlowWhileFailingOrWhenAnswersTakeLong() {
+        var h = LinkHealth()
+        XCTAssertFalse(h.slow)
+        h.answered(in: 2)
+        XCTAssertTrue(h.slow)
+        for _ in 0..<10 { h.answered(in: 0.05) }
+        XCTAssertFalse(h.slow)
+        _ = h.failed()
+        XCTAssertTrue(h.slow)
     }
 }
