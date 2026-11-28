@@ -258,6 +258,7 @@ describe("a terminal over ACP, through the service", () => {
     await say("fail");
     await until(() => host.lastTurn(id)?.ok === false && info().status === "idle");
     expect(JSON.stringify(host.lastTurn(id))).toContain("E400");
+    expect(JSON.stringify(host.lastTurn(id))).not.toContain("Internal error");
     await say("hello again");
     await until(() => host.lastTurn(id)?.ok === true && screen().includes("hello again"));
     await say("softfail");

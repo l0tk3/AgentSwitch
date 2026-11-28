@@ -163,7 +163,9 @@ class Agent {
           const e = m.error as Json;
           const data = (e.data ?? null) as Json | string | null;
           const more = typeof data === "string" ? data : data && typeof data === "object" && typeof data.message === "string" ? data.message : "";
-          p.reject(Object.assign(new Error([e.message, more].filter((x) => typeof x === "string" && x).join(": ") || "error"), { data: e }));
+          // (JSON-RPC's own name for the kind of error says nothing beside what the agent says went wrong.)
+          const kind = typeof e.message === "string" && !(more && /^(?:internal error|server error)$/i.test(e.message.trim())) ? e.message : "";
+          p.reject(Object.assign(new Error([kind, more].filter((x) => x).join(": ") || "error"), { data: e }));
         } else p.resolve((m.result ?? {}) as Json);
       }
     }
