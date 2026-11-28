@@ -23,10 +23,10 @@ export const ACP_ADAPTERS: Partial<Record<AcpAgentId, { readonly pkg: string; re
 };
 
 /** Agents whose terminals over ACP are not finished: the switch cannot be turned on for them yet. Over ACP the
- *  protected paths are held only where the agent asks leave (docs/acp-v0.md "Known limits"); these two ask for
- *  nothing they read, and what holds them on their own screen — Claude Code's PreToolUse hook, pi's extension — is
- *  not carried over yet (review r152). Taken off this list as each is. */
-export const ACP_UNFINISHED: ReadonlySet<AcpAgentId> = new Set<AcpAgentId>(["claude-code", "pi"]);
+ *  protected paths are held only where the agent asks leave (docs/acp-v0.md "Known limits"); pi asks for nothing it
+ *  reads, and what holds it on its own screen — its extension — is not carried over yet (review r152). Claude Code's
+ *  PreToolUse hook and deny rules are (`claudeAcpSettings`, 2026-11-29). Taken off this list as each is. */
+export const ACP_UNFINISHED: ReadonlySet<AcpAgentId> = new Set<AcpAgentId>(["pi"]);
 
 export type AcpAgentState = { readonly on: boolean; readonly ready: boolean; readonly needs: "install" | "agent" | "later" | null; readonly version: string | null; readonly installing?: true; readonly error?: string };
 export type AcpState = { readonly agents: Record<string, AcpAgentState> };
@@ -114,7 +114,10 @@ export class AcpAgents {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!existsSync(join(dir, "package.json"))) writeFileSync(join(dir, "package.json"), JSON.stringify({ name: `agentswitch-acp-${agent}`, private: true }, null, 2));
     const npm = join(dirname(this.node), "npm");
-    const cmd = this.o.installer?.(dir, `${a.pkg}@${a.version}`) ?? { file: existsSync(npm) ? npm : "npm", args: ["install", "--prefix", dir, "--no-audit", "--no-fund", "--omit=dev", "--save-exact", `${a.pkg}@${a.version}`] };
+    // No package's own install scripts: none of the three adapters' packages has one (claude-agent-acp 0.23.1,
+    // codex-acp 0.16.0, pi-acp 0.0.35, each with all it depends on, `hasInstallScript` in npm's lock), and each runs
+    // installed without them (measured 2026-11-29).
+    const cmd = this.o.installer?.(dir, `${a.pkg}@${a.version}`) ?? { file: existsSync(npm) ? npm : "npm", args: ["install", "--prefix", dir, "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev", "--save-exact", `${a.pkg}@${a.version}`] };
     this.installing.add(agent);
     this.errors.delete(agent);
     let said = "";
@@ -178,6 +181,18 @@ export function openCodeAsking(file: string): string {
   return out;
 }
 
+/** Claude Code's settings of a terminal (launch.ts `--settings`) as its session over ACP has them: its permission rules
+ *  and its PreToolUse hook — the protected paths' floor — alone, beside it as `settings-acp.json`; null where the file
+ *  cannot be read. */
+export function claudeAcpSettings(file: string): string | null {
+  let cfg: Record<string, unknown>;
+  try { cfg = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>; } catch { return null; }
+  const hooks = cfg.hooks && typeof cfg.hooks === "object" ? (cfg.hooks as Record<string, unknown>) : {};
+  const out = join(dirname(file), "settings-acp.json");
+  writeFileSync(out, JSON.stringify({ ...(cfg.permissions ? { permissions: cfg.permissions } : {}), ...(hooks.PreToolUse ? { hooks: { PreToolUse: hooks.PreToolUse } } : {}) }, null, 2), { mode: 0o600 });
+  return out;
+}
+
 /** The `key=value` of each `-c` of a Codex command line. */
 const configValues = (args: readonly string[]): string[] => args.flatMap((a, i) => (a === "-c" && typeof args[i + 1] === "string" ? [args[i + 1]!] : []));
 
@@ -192,6 +207,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
   let mode: string | undefined;
   const quirks: { errorText?: string; emptyIsError?: boolean } = {};
   let kitEnv = true;
+  let sessionExtra: Record<string, unknown> | undefined;
   const keyed = (name: string) => { if (req.api) cmd = ["/bin/sh", "-c", ACP_KEYED, "sh", ctx.node, ctx.hookScript, name, ...cmd]; };
 
   switch (req.harness) {
@@ -225,6 +241,19 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       if (req.api?.baseUrl) agentEnv.ANTHROPIC_BASE_URL = req.api.baseUrl;
       keyed("ANTHROPIC_API_KEY");
       mode = req.mode === "bypass" ? "bypassPermissions" : req.mode === "auto" ? "acceptEdits" : "default";
+      {
+        // The protected paths as on its own screen: its deny rules and the PreToolUse hook the service answers, in
+        // settings of this terminal's that the adapter hands to Claude Code (`_meta.claudeCode.options` is laid over
+        // the SDK's options, `extraArgs` its flags: `--settings <file>`; claude-agent-acp 0.23.1). Not its other
+        // hooks: the driver says the turns, and asks for permissions itself.
+        const at = plan.args.indexOf("--settings");
+        const file = at >= 0 ? plan.args[at + 1] : undefined;
+        const own = file ? claudeAcpSettings(file) : null;
+        const options: Record<string, unknown> = { ...(own ? { extraArgs: { settings: own } } : {}) };
+        // An isolated profile reads only the user's settings, as its terminal does (`--setting-sources user`).
+        if (plan.args.includes("--setting-sources")) options.settingSources = ["user"];
+        if (Object.keys(options).length) sessionExtra = { _meta: { claudeCode: { options } } };
+      }
       break;
     case "codex":
       // What the terminal's own Codex is given as `-c` settings — a key profile's provider and its key's command, the
@@ -250,6 +279,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
     ...(req.model ? { model: req.model } : {}),
     ...(req.effort ? { effort: req.effort } : {}),
     mcp: [kit],
+    ...(sessionExtra ? { sessionExtra } : {}),
     ...(Object.keys(quirks).length ? { quirks } : {}),
   };
   env.AGENTSWITCH_ACP_SPEC = JSON.stringify(spec);

@@ -164,6 +164,19 @@ describe("a terminal's plan over ACP", () => {
     // agy keeps a session's MCP servers with their env in the conversation's file: the token is inherited instead.
     expect(plan({}).mcp).toEqual([{ name: "chatroom", command: "/n/node", args: ["/d/roomKit.js"], env: [] }]);
   });
+  it("Claude Code keeps its protected paths' rules and PreToolUse hook, in settings of its own the adapter hands to it", () => {
+    const root = mkdtempSync(join(tmpdir(), "as-acp-cl-"));
+    const file = join(root, "settings.json");
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ["Read(//v/**)"], allow: ["Read(//r/**)"] }, hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "h" }] }], Stop: [{}], PermissionRequest: [{}] }, statusLine: {}, apiKeyHelper: "h key" }));
+    const plan = (args: string[]) => specOf(acpPlan(req({ harness: "claude-code" }), { file: "/bin/claude", args, env, hooks: true }, ["/n/node", "/a/claude.js"], ctx));
+    const spec = plan(["--settings", file, "--setting-sources", "user", "--mcp-config", "/m.json"]);
+    const own = join(root, "settings-acp.json");
+    expect(spec.sessionExtra).toEqual({ _meta: { claudeCode: { options: { extraArgs: { settings: own }, settingSources: ["user"] } } } });
+    // Only the rules and the floor's hook: the driver says the turns and asks for permissions itself.
+    expect(JSON.parse(readFileSync(own, "utf8"))).toEqual({ permissions: { deny: ["Read(//v/**)"], allow: ["Read(//r/**)"] }, hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "h" }] }] } });
+    expect(plan(["--settings", file]).sessionExtra).toEqual({ _meta: { claudeCode: { options: { extraArgs: { settings: own } } } } });
+    expect(plan([]).sessionExtra).toBeUndefined();
+  });
   it("OpenCode in manual asks for commands, edits and fetches, the protected paths still denied by its own rules", () => {
     const root = mkdtempSync(join(tmpdir(), "as-acp-oc-"));
     const file = join(root, "opencode.json");
