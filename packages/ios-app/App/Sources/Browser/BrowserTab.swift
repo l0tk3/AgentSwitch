@@ -28,7 +28,7 @@ struct BrowserTab: View {
         NavigationStack(path: $path) {
             List {
                 Group {
-                    if model.connection.endpoint == nil { ConnectionBanner() }
+                    if model.showsConnectionLine { ConnectionBanner() }
                     if store.unsupported {
                         Text("此 Mac 上的 AgentSwitch 未提供浏览器：版本过旧，或浏览器已关闭。").font(.footnote).foregroundStyle(.secondary)
                     } else if let error = store.error {

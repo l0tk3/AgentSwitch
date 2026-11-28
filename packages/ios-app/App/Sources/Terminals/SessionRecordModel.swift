@@ -58,6 +58,8 @@ final class SessionRecordModel {
                 #endif
                 return
             }
+            // The record as it was last time, while this read is on its way (ResponseCache).
+            if !loaded, let kept = api.cached(["sessions", harness, id, "record"], as: SessionRecord.self) { take(kept.value) }
             do {
                 let page = try await api.sessionRecord(harness: harness, id: id)
                 guard id == sessionId else { return }

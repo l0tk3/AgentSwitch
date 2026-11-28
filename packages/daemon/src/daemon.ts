@@ -51,6 +51,7 @@ import { mountRemoteAdmin } from "./remote/admin.js";
 import { mountNodes } from "./api/nodes.js";
 import { NodeBook, NODES_DIR } from "./nodes/book.js";
 import { Dialer } from "./nodes/dial.js";
+import { tailnetPaths } from "./remote/tailscale.js";
 import { Nodes } from "./nodes/nodes.js";
 import { loadMesh, scopeOf, setScope } from "./nodes/settings.js";
 import { FileAudit, type FileAccess } from "./api/browse.js";
@@ -636,6 +637,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // docs/mesh-v0.md: this node among the others. What it has is what its screens would show of it.
   const nodes = new Nodes({
     book: new NodeBook(join(cfg.home, NODES_DIR)), dialer: new Dialer(), store: devices, remote,
+    // Direct or through a relay, as the tailnet says (not in the tests, which make their own listeners).
+    ...(overrides.remote === undefined ? { tailnetPaths: tailnetPaths() } : {}),
     info: () => ({
       name: remote?.name ?? macName(), kind: process.platform === "darwin" ? "mac" : "linux", version: VERSION, home: process.env.HOME ?? homedir(),
       // `dispatch`: the dispatch desk (api/dispatchDesk.ts), a session in a terminal here.

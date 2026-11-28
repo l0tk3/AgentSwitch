@@ -60,16 +60,7 @@ extension AgentSwitchAPI: MacFileSource {
 
     /// A JSON GET sent with the version the screen has (`If-None-Match`): nil when the Mac says it is unchanged.
     func versioned<T: Decodable>(_ path: [String], query: [URLQueryItem], etag: String?) async throws -> (folder: T, etag: String?)? {
-        let endpoint = try await endpoints.endpoint()
-        var req = request("GET", endpoint, path, query: query, body: nil)
-        if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-        let (data, response): (Data, HTTPURLResponse)
-        do {
-            (data, response) = try await transport.send(req)
-        } catch let error as APIError {
-            if error.isNetworkFailure { await endpoints.reportFailure(endpoint) }
-            throw error
-        }
+        let (data, response) = try await exchange("GET", path, query: query, body: nil, headers: etag.map { ["If-None-Match": $0] } ?? [:])
         if response.statusCode == 304 { return nil }
         let value: T = try Self.decode(data, response)
         return (value, response.value(forHTTPHeaderField: "ETag"))

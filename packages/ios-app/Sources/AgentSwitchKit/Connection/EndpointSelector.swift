@@ -120,15 +120,21 @@ public enum EndpointSelector {
 /// The real prober: short-timeout requests through the pinned transport.
 public struct HTTPEndpointProber: EndpointProber {
     public let transport: any HTTPTransport
+    /// For an address on the local network.
     public let timeout: TimeInterval
+    /// For a Tailscale one: a path relayed through DERP takes a second or more for each round trip, and a probe is a
+    /// TCP, a TLS and two HTTP exchanges (user #801).
+    public let tailnetTimeout: TimeInterval
 
-    public init(transport: any HTTPTransport, timeout: TimeInterval = 4) {
+    public init(transport: any HTTPTransport, timeout: TimeInterval = 4, tailnetTimeout: TimeInterval = 10) {
         self.transport = transport
         self.timeout = timeout
+        self.tailnetTimeout = tailnetTimeout
     }
 
     public func probe(_ endpoint: APIEndpoint, token: String?) async -> ProbeOutcome {
         let api = AgentSwitchAPI(endpoints: FixedEndpoint(endpoint), transport: transport, token: token)
+        let timeout = endpoint.kind == .tailnet ? tailnetTimeout : self.timeout
         do {
             var health = api.request("GET", endpoint, ["healthz"], query: [], body: nil, timeout: timeout)
             health.setValue(nil, forHTTPHeaderField: "Authorization")

@@ -119,6 +119,9 @@ async function forward(c: Context, nodes: Nodes, peer: Peer): Promise<Response> 
     try { res = await ask(true); } catch (again) { nodes.dialer.forget(peer.fingerprint); return unreachable((again as Error).message); }
   }
   if (!res) return unreachable(await nodes.dialer.whyNot(where));
+  // In use: its connection kept warm while it is (Dialer.using).
+  const at = nodes.dialer.reachedAt(peer.fingerprint);
+  if (at) nodes.dialer.using({ host: at, port: peer.port, fingerprint: peer.fingerprint });
   const status = res.statusCode ?? 502;
   const out = new Headers({ [NODE_HEADER]: peer.id });
   for (const name of RESPONSE_HEADERS) { const v = res.headers[name]; if (typeof v === "string") out.set(name, v); }

@@ -25,6 +25,8 @@ final class AppModel {
     private(set) var connection: ConnectionState = .idle
     /// How the attempts went since the last connection: the tiers of the connection line (control-v0 §5).
     private(set) var connectionProgress = ConnectionProgress()
+    /// Answers from the Mac come late, or one was lost (LinkHealth): the line says Slow.
+    private(set) var connectionSlow = false
     private(set) var api: AgentSwitchAPI?
     /// `api` for the Browser tab: its browser routes are those of the browser the tab shows (docs/profiles-v0.md §5.4).
     var browserAPI: AgentSwitchAPI? { browser.scoped(api) }
@@ -83,6 +85,7 @@ final class AppModel {
     /// Bumped whenever the current Mac changes: an answer that arrives later from the one before is dropped.
     private var session = 0
     private var watcher: Task<Void, Never>?
+    private var slowWatcher: Task<Void, Never>?
 
     init(store: LocalStore?, vault: any TokenVault) {
         self.store = store
@@ -134,6 +137,7 @@ final class AppModel {
         stopConnection()
         resetSession()
         try? vault.delete(account: old.tokenAccount)
+        ResponseCache(fingerprint: old.fingerprint)?.clear()
         save(macs.removing(old.fingerprint))
         sheet = nil
         connectCurrent()
@@ -210,12 +214,19 @@ final class AppModel {
         let manager = ConnectionManager(book: profile, token: token, discovery: BonjourDiscovery(),
                                         prober: HTTPEndpointProber(transport: transport))
         self.manager = manager
-        api = AgentSwitchAPI(endpoints: manager, transport: transport, token: token)
+        var api = AgentSwitchAPI(endpoints: manager, transport: transport, token: token)
+        // The pages' first reads kept for the next start and for no network; the same read asked twice shares one.
+        api.cache = ResponseCache(fingerprint: profile.fingerprint)
+        api.coalescer = ReadCoalescer()
+        self.api = api
         watcher = Task { [weak self] in
             await manager.startMonitoring(NetworkPathMonitor())
             for await state in await manager.states() {
                 self?.connectionChanged(state)
             }
+        }
+        slowWatcher = Task { [weak self] in
+            for await slow in await manager.slowness() { self?.connectionSlow = slow }
         }
         Task { await manager.reselect() }
     }
@@ -223,6 +234,9 @@ final class AppModel {
     private func stopConnection() {
         watcher?.cancel()
         watcher = nil
+        slowWatcher?.cancel()
+        slowWatcher = nil
+        connectionSlow = false
         if let manager { Task { await manager.stop() } }
         manager = nil
     }
@@ -242,7 +256,10 @@ final class AppModel {
     }
 
     /// What the connection line says now (连接中 · 重连中 · 无法连接（第 N 次）· 未找到 Mac · 配对已失效).
-    var connectionPhase: ConnectionPhase { connectionProgress.phase(connection) }
+    /// The connection line is shown: no address in use, or a slow one.
+    var showsConnectionLine: Bool { connection.endpoint == nil || connectionSlow }
+
+    var connectionPhase: ConnectionPhase { connectionProgress.phase(connection, slow: connectionSlow) }
 
     /// Back in the foreground (control-v0 §5): the address in use is checked at once, since it may have gone while the
     /// phone slept (another Wi-Fi, Tailscale off), and a new one chosen if it does not answer. A connection that comes

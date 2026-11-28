@@ -40,6 +40,11 @@ export async function listenRemote(opts: ListenOptions): Promise<RemoteListener>
     errorHandler: (err) => { log(`remote listener: ${(err as Error).message}`); return new Response(JSON.stringify({ error: "internal error" }), { status: 500, headers: { "content-type": "application/json" } }); },
   });
   const server = createServer({ key: opts.tls.key, cert: opts.tls.cert, minVersion: "TLSv1.2" }, listener);
+  // A connection left open between requests stays open a minute (Node's own default is 5 s): a node on a slow link
+  // (docs/mesh-v0.md §5.2, user #801) and its heartbeat every 15 s keep one connection instead of making a new TCP and
+  // TLS one — three round trips — for each request.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
   // Ahead of the TLS server's own listener: a refused socket never starts a handshake.
   server.prependListener("connection", (socket: Socket) => { guardConnection(socket, allow); });
   // Handshake failures (a refused socket, a scanner, a phone that does not pin this certificate) are not our errors, but

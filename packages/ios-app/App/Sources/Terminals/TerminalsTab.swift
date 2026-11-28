@@ -75,8 +75,8 @@ struct TerminalsTab: View {
                 // connection's — left the lazy stack drawing nothing at all until the list was emptied (2026-10-17,
                 // user: 有的时候手机终端会白屏; TerminalsListProbe). Laziness bought nothing there: the item is built whole.
                 VStack(alignment: .leading, spacing: 0) {
-                    if model.connection.endpoint == nil {
-                        ConnectionBanner().padding(.bottom, Theme.Space.m)
+                    if model.showsConnectionLine {
+                        ConnectionBanner(kept: store.keptAt).padding(.bottom, Theme.Space.m)
                     }
                     if let error = store.error {
                         Text(error).font(.footnote).foregroundStyle(Theme.failed).padding(.bottom, Theme.Space.m)

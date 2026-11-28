@@ -8,6 +8,10 @@ public struct AgentSwitchAPI: Sendable {
     public let transport: any HTTPTransport
     public let token: String?
     public var requestTimeout: TimeInterval = 15
+    /// Where a page's first read is kept (ResponseCache); nil, nothing kept.
+    public var cache: ResponseCache?
+    /// Reads asked for again while one is on its way share it; nil, each goes out.
+    public var coalescer: ReadCoalescer?
     /// Which browser the browser routes are asked of (docs/profiles-v0.md §5.4): nil, the shared one; else a profile's
     /// own, by its key (`forBrowser`).
     public internal(set) var browserKey: String?
@@ -118,16 +122,47 @@ public struct AgentSwitchAPI: Sendable {
 
     func perform<T: Decodable>(_ method: String, _ path: [String], query: [URLQueryItem], body: Data?,
                                        timeout: TimeInterval? = nil, contentType: String = "application/json") async throws -> T {
-        let endpoint = try await endpoints.endpoint()
-        let (data, response): (Data, HTTPURLResponse)
-        do {
-            (data, response) = try await transport.send(request(method, endpoint, path, query: query, body: body, timeout: timeout, contentType: contentType))
-        } catch let error as APIError {
-            if error.isNetworkFailure { await endpoints.reportFailure(endpoint) }
-            throw error
-        }
-        return try Self.decode(data, response)
+        try Self.decode(try await exchange(method, path, query: query, body: body, timeout: timeout, contentType: contentType))
     }
+
+    /// One request and its answer, as raw bytes. The wait grows with how slow the path is (LinkHealth); an ordinary
+    /// request's time is reported back, a long one's (an upload, a slow write) is not, as its time is the Mac's work.
+    func exchange(_ method: String, _ path: [String], query: [URLQueryItem], body: Data?, headers: [String: String] = [:],
+                  timeout: TimeInterval? = nil, contentType: String = "application/json") async throws -> (Data, HTTPURLResponse) {
+        let endpoint = try await endpoints.endpoint()
+        let base = timeout ?? requestTimeout
+        let wait = await endpoints.timeout(base)
+        var req = request(method, endpoint, path, query: query, body: body, timeout: wait, contentType: contentType)
+        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
+        let (transport, endpoints, ordinary) = (self.transport, self.endpoints, base <= requestTimeout)
+        let send: @Sendable () async throws -> ReadCoalescer.Answer = { [req] in
+            let clock = ContinuousClock()
+            let start = clock.now
+            do {
+                let (data, response) = try await transport.send(req)
+                if ordinary {
+                    let took = clock.now - start
+                    await endpoints.reportAnswer(endpoint, seconds: Double(took.components.seconds) + Double(took.components.attoseconds) / 1e18)
+                }
+                return ReadCoalescer.Answer(data: data, response: response)
+            } catch let error as APIError {
+                if error.isNetworkFailure { await endpoints.reportFailure(endpoint) }
+                throw error
+            }
+        }
+        let answer: ReadCoalescer.Answer
+        if method == "GET", body == nil, let coalescer {
+            answer = try await coalescer.run("\(req.url?.absoluteString ?? "")|\(headers.sorted { $0.key < $1.key })", send)
+        } else {
+            answer = try await send()
+        }
+        if method == "GET", answer.response.statusCode == 200, let cache, ResponseCache.keeps(path, query: query) {
+            cache.save(answer.data, for: path)
+        }
+        return (answer.data, answer.response)
+    }
+
+    static func decode<T: Decodable>(_ answer: (Data, HTTPURLResponse)) throws -> T { try decode(answer.0, answer.1) }
 
     static func decode<T: Decodable>(_ data: Data, _ response: HTTPURLResponse) throws -> T {
         try check(data, response)

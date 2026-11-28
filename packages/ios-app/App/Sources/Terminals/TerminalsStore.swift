@@ -18,6 +18,8 @@ final class TerminalsStore {
     private(set) var style: TerminalStyle?
     /// The last read failed (kept list shown); cleared by the next good one.
     var error: String?
+    /// The list shown is the one kept from an earlier run (ResponseCache), from then; nil once a read came.
+    private(set) var keptAt: Date?
     /// Bumped by `reset` (another Mac): a read that started before it is dropped.
     @ObservationIgnored private var generation = 0
 
@@ -36,10 +38,16 @@ final class TerminalsStore {
     func refreshList(_ api: AgentSwitchAPI?) async {
         guard let api else { return }
         let asked = generation
+        if list == nil, let kept = api.cached(["terminals"], as: TerminalList.self) {
+            list = kept.value
+            keptAt = kept.at
+            if sessions.isEmpty, let old = api.cachedSessions() { sessions = old }
+        }
         do {
             let fresh = try await api.terminals()
             guard asked == generation else { return }
             list = fresh
+            keptAt = nil
             error = nil
         } catch {
             if asked == generation { self.error = error.localizedDescription }
@@ -78,6 +86,7 @@ final class TerminalsStore {
     func reset() {
         generation += 1
         list = nil
+        keptAt = nil
         sessions = []
         git = [:]
         style = nil

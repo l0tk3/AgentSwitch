@@ -63,6 +63,15 @@ public struct APIEndpoint: Codable, Sendable, Hashable {
 public protocol EndpointProviding: Sendable {
     func endpoint() async throws -> APIEndpoint
     func reportFailure(_ endpoint: APIEndpoint) async
+    /// An answer from `endpoint` that took `seconds` (a request of the ordinary kind; LinkHealth).
+    func reportAnswer(_ endpoint: APIEndpoint, seconds: TimeInterval) async
+    /// How long to wait for a request whose own limit is `base`, on the path as it fares now.
+    func timeout(_ base: TimeInterval) async -> TimeInterval
+}
+
+extension EndpointProviding {
+    public func reportAnswer(_ endpoint: APIEndpoint, seconds: TimeInterval) async {}
+    public func timeout(_ base: TimeInterval) async -> TimeInterval { base }
 }
 
 /// Always the same endpoint (pairing, tests).

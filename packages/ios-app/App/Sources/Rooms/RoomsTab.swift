@@ -21,8 +21,8 @@ struct RoomsTab: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if model.connection.endpoint == nil {
-                        ConnectionBanner().padding(.horizontal, Theme.Space.l).padding(.bottom, Theme.Space.m)
+                    if model.showsConnectionLine {
+                        ConnectionBanner(kept: store.keptAt).padding(.horizontal, Theme.Space.l).padding(.bottom, Theme.Space.m)
                     }
                     if let error = store.error {
                         Text(error).font(.footnote).foregroundStyle(Theme.failed).padding(.horizontal, Theme.Space.l).padding(.bottom, Theme.Space.m)

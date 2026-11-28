@@ -51,3 +51,35 @@ export async function tailnetAddresses(bin: string | null = tailscaleBin(), run:
   const ips = await run(bin, ["ip", "-4"]).then(parseIps, () => [] as string[]);
   return [...new Set([...ips, ...(status.dnsName ? [status.dnsName] : [])])];
 }
+
+/** How the tailnet reaches a peer (docs/mesh-v0.md §5.2 慢网络): `direct` (a path of its own, `CurAddr`), or `relay`
+ *  through one of Tailscale's DERP servers (named, `hkg`); unknown while the peer is idle (no traffic, no path yet). */
+export type TailnetPath = { readonly via: "direct" | "relay"; readonly relay?: string };
+
+/** Each peer's path, by its tailnet addresses and MagicDNS name. */
+export function parsePeerPaths(json: string): Map<string, TailnetPath> {
+  const out = new Map<string, TailnetPath>();
+  try {
+    const status = JSON.parse(json) as { Peer?: Record<string, { TailscaleIPs?: unknown; DNSName?: unknown; CurAddr?: unknown; Relay?: unknown; Active?: unknown }> };
+    for (const p of Object.values(status.Peer ?? {})) {
+      const direct = typeof p.CurAddr === "string" && p.CurAddr !== "";
+      const relay = typeof p.Relay === "string" && p.Relay ? p.Relay : undefined;
+      if (!direct && p.Active !== true) continue;
+      const path: TailnetPath = direct ? { via: "direct" } : { via: "relay", ...(relay ? { relay } : {}) };
+      const names = [...(Array.isArray(p.TailscaleIPs) ? p.TailscaleIPs : []), ...(typeof p.DNSName === "string" ? [p.DNSName.replace(/\.$/, "")] : [])];
+      for (const n of names) if (typeof n === "string" && n) out.set(n.toLowerCase(), path);
+    }
+  } catch { /* not the CLI's JSON */ }
+  return out;
+}
+
+/** The paths of the tailnet's peers, asked of the CLI at most once in `ttlMs`; empty without one. */
+export function tailnetPaths(bin: string | null = tailscaleBin(), run: CommandRunner = execRunner, ttlMs = 30_000, now: () => number = Date.now): () => Promise<Map<string, TailnetPath>> {
+  let kept: { at: number; value: Promise<Map<string, TailnetPath>> } | null = null;
+  return () => {
+    if (!bin) return Promise.resolve(new Map());
+    if (kept && now() - kept.at < ttlMs) return kept.value;
+    kept = { at: now(), value: run(bin, ["status", "--json"]).then(parsePeerPaths, () => new Map<string, TailnetPath>()) };
+    return kept.value;
+  };
+}
