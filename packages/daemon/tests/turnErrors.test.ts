@@ -111,6 +111,8 @@ describe("a turn that ended on the API's error, in the record", () => {
     expect(agyErrorOf(errorStep(at, AGY_DETAIL))).toEqual({ at, text: "Error: 400 bench: request refused (E400)" });
     // Another shape of detail: without the program's own lead-in; nothing that is not a payload of that shape.
     expect(agyErrorOf(errorStep(at, "agent executor error: model unreachable"))?.text).toBe("Error: model unreachable");
+    // A turn stopped with Esc is written as an error step too (1.5.18): a note that it was interrupted, not a failure.
+    expect(agyErrorOf(errorStep(at, "API error (attempt 1): context canceled by user"))).toEqual({ at, text: "Interrupted", cancelled: true });
     expect(agyErrorOf(new Uint8Array([8, 17]))).toBeNull();
     expect(agyErrorOf(new Uint8Array([0xff, 0xff]))).toBeNull();
     expect(agyErrors(home, A)).toEqual([{ n: 3, at, text: "Error: 400 bench: request refused (E400)" }]);

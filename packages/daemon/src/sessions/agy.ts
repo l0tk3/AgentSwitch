@@ -161,7 +161,10 @@ const ERROR_STEP = 17;
 /** The error steps read, the latest last: more is not shown. */
 const ERRORS_READ = 50;
 
-export type AgyError = { /** Its step, the transcript's `step_index` beside it. */ readonly n: number; /** When it was written (ms). */ readonly at: number; readonly text: string };
+export type AgyError = { /** Its step, the transcript's `step_index` beside it. */ readonly n: number; /** When it was written (ms). */ readonly at: number; readonly text: string;
+  /** A turn you stopped (Esc, an ACP cancel): written as an error step too, `API error (attempt 1): context canceled by
+   *  user` (1.5.18) — an `Interrupted` note, not a failed turn. */
+  readonly cancelled?: true };
 
 /** Protobuf's fields, as `[field, value]`: a number for a varint, bytes for anything length-delimited. Throws on what
  *  is not protobuf. */
@@ -195,7 +198,7 @@ const number = (b: Uint8Array, n: number): number => { const f = protoFields(b).
 /** An error step's words: `Error: 400 <the API's message>` where its detail has that shape (`… Error 400, Message: …,
  *  Status: …`), else the detail without the program's own lead-in (`agent executor error: …: `), else its headline.
  *  The payload (seen): 5 its metadata (1 when: seconds, nanos), 24 → 3 the error (1 headline, 2 detail, 7 status). */
-export function agyErrorOf(payload: Uint8Array): { at: number; text: string } | null {
+export function agyErrorOf(payload: Uint8Array): { at: number; text: string; cancelled?: true } | null {
   try {
     const error = field(field(payload, 24) ?? new Uint8Array(), 3);
     if (!error) return null;
@@ -205,6 +208,7 @@ export function agyErrorOf(payload: Uint8Array): { at: number; text: string } | 
     const said = api ? `${api[1]} ${api[2]!.trim()}` : detail.replace(/^(?:[a-z][a-z ]*: )+/, "") || headline;
     const when = field(field(payload, 5) ?? new Uint8Array(), 1);
     const at = when ? number(when, 1) * 1000 + Math.floor(number(when, 2) / 1e6) : 0;
+    if (/\bcontext canceled by user\b/.test(detail)) return { at, text: "Interrupted", cancelled: true };
     return { at, text: errorNote(said) };
   } catch {
     return null;

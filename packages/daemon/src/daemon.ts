@@ -519,7 +519,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       mail: (id, takes) => (!roomKit.has(id) ? null : seatRewind?.refused(id) ? null : roomDelivery.atTurnEnd(id, takes)),
       failed: (id) => { if (roomKit.has(id)) setTimeout(() => seatRewind?.refused(id), 800).unref(); },
       // Antigravity's turn that ended on an error: in its conversation's own file alone (sessions/agy.ts).
-      agyError: (conversation) => agyErrors(agyHome(), conversation, 1)[0] ?? null,
+      // The latest error step, unless it is a turn you stopped (an `Interrupted` note of the record, not a failure).
+      agyError: (conversation) => agyErrors(agyHome(), conversation, 1).find((e) => !e.cancelled) ?? null,
       mailNow: (id) => (roomKit.has(id) ? roomDelivery.duringTurn(id) : null),
       prompted: (id, prompt) => roomDelivery.userTyped(id, prompt),
       floor: (tool, input, cwd) => { const d = decideTool(tool, input, canonical(cwd), new Set(), termProt); return d.kind === "deny" ? d.reason : null; },
