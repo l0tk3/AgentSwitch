@@ -26,7 +26,7 @@ export const ACP_ADAPTERS: Partial<Record<AcpAgentId, { readonly pkg: string; re
  *  protected paths are held only where the agent asks leave (docs/acp-v0.md "Known limits"); pi asks for nothing it
  *  reads, and what holds it on its own screen — its extension — is not carried over yet (review r152). Claude Code's
  *  PreToolUse hook and deny rules are (`claudeAcpSettings`, 2026-11-29). Taken off this list as each is. */
-export const ACP_UNFINISHED: ReadonlySet<AcpAgentId> = new Set<AcpAgentId>(["pi"]);
+export const ACP_UNFINISHED: ReadonlySet<AcpAgentId> = new Set<AcpAgentId>([]);
 
 export type AcpAgentState = { readonly on: boolean; readonly ready: boolean; readonly needs: "install" | "agent" | "later" | null; readonly version: string | null; readonly installing?: true; readonly error?: string };
 export type AcpState = { readonly agents: Record<string, AcpAgentState> };
@@ -162,6 +162,8 @@ export type AcpPlanContext = {
   readonly hookScript: string;
   readonly roomKitScript: string;
   readonly binaries: Partial<Record<TerminalHarness, string>>;
+  /** The terminal's own folder (launch.ts `<stateDir>/<id>`), for a file of its own. */
+  readonly dir?: string;
 };
 
 /** OpenCode's configuration `file` (launch.ts) with its commands, edits and fetches asking — `*` first, what the file
@@ -192,6 +194,9 @@ export function claudeAcpSettings(file: string): string | null {
   writeFileSync(out, JSON.stringify({ ...(cfg.permissions ? { permissions: cfg.permissions } : {}), ...(hooks.PreToolUse ? { hooks: { PreToolUse: hooks.PreToolUse } } : {}) }, null, 2), { mode: 0o600 });
   return out;
 }
+
+/** A word for sh, in single quotes. */
+const shWord = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
 
 /** The `key=value` of each `-c` of a Codex command line. */
 const configValues = (args: readonly string[]): string[] => args.flatMap((a, i) => (a === "-c" && typeof args[i + 1] === "string" ? [args[i + 1]!] : []));
@@ -262,10 +267,24 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       cmd.push(...configValues(plan.args).filter((v) => !/^(?:notify|tui\.|hooks\.|mcp_servers\.)/.test(v)).flatMap((v) => ["-c", v]));
       mode = req.mode === "bypass" ? "full-access" : req.mode === "auto" ? "auto" : "read-only";
       break;
-    case "pi":
+    case "pi": {
       // pi itself says an API's error as a turn that ends well with nothing said.
       quirks.emptyIsError = true;
+      // Our extension, as on its own screen (`--extension`): the protected paths' check before each tool, the Chat
+      // Room's tools. The adapter starts pi by one program's name and no arguments of ours (`PI_ACP_PI_COMMAND`,
+      // pi-acp 0.0.35): a two-line program of this terminal's that starts pi with it.
+      const at = plan.args.indexOf("--extension");
+      const extension = at >= 0 ? plan.args[at + 1] : undefined;
+      const pi = ctx.binaries.pi;
+      if (extension && pi && ctx.dir) {
+        const file = join(ctx.dir, "pi-acp-pi");
+        writeFileSync(file, `#!/bin/sh\nexec ${shWord(pi)} --extension ${shWord(extension)} "$@"\n`, { mode: 0o700 });
+        agentEnv.PI_ACP_PI_COMMAND = file;
+        // The extension then leaves the session, the turns, the writing and the room's messages to the driver.
+        agentEnv.AGENTSWITCH_PI_ACP = "1";
+      }
       break;
+    }
     default: break;
   }
 

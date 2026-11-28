@@ -607,7 +607,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
     // program. A fork and a sign-in are the agent's own screen's: ACP has neither.
     const acp = req.fork || req.signIn ? null : opts.acp?.(req.harness) ?? null;
     if (!acp) return made;
-    return acpPlan(req, made, acp, { node, driver: opts.acpDriver ?? ACP_DRIVER, hookScript: script, roomKitScript: opts.roomKitScript ?? ROOM_KIT_SCRIPT, binaries: opts.binaries });
+    return acpPlan(req, made, acp, { node, driver: opts.acpDriver ?? ACP_DRIVER, hookScript: script, roomKitScript: opts.roomKitScript ?? ROOM_KIT_SCRIPT, binaries: opts.binaries, dir: join(opts.stateDir, req.id) });
   };
 }
 

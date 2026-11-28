@@ -177,6 +177,16 @@ describe("a terminal's plan over ACP", () => {
     expect(plan(["--settings", file]).sessionExtra).toEqual({ _meta: { claudeCode: { options: { extraArgs: { settings: own } } } } });
     expect(plan([]).sessionExtra).toBeUndefined();
   });
+  it("pi is started with our extension (the protected paths' check), which leaves the turns to the driver", () => {
+    const root = mkdtempSync(join(tmpdir(), "as-acp-pi-"));
+    const spec = specOf(acpPlan(req({ harness: "pi" }), { file: "/bin/pi", args: ["--extension", "/d/piExt'n.ts", "--model", "m"], env, hooks: true }, ["/n/node", "/a/pi-acp.js"], { ...ctx, binaries: { pi: "/bin/pi" }, dir: root }));
+    const file = join(root, "pi-acp-pi");
+    expect(spec.env).toEqual({ PI_ACP_PI_COMMAND: file, AGENTSWITCH_PI_ACP: "1" });
+    expect(readFileSync(file, "utf8")).toBe(`#!/bin/sh\nexec '/bin/pi' --extension '/d/piExt'\\''n.ts' "$@"\n`);
+    expect(spec.quirks).toEqual({ emptyIsError: true });
+    // No folder of its own (or no extension): pi as the adapter finds it.
+    expect(specOf(acpPlan(req({ harness: "pi" }), { file: "/bin/pi", args: [], env, hooks: true }, ["/n/node", "/a/pi-acp.js"], { ...ctx, dir: root })).env).toBeUndefined();
+  });
   it("OpenCode in manual asks for commands, edits and fetches, the protected paths still denied by its own rules", () => {
     const root = mkdtempSync(join(tmpdir(), "as-acp-oc-"));
     const file = join(root, "opencode.json");

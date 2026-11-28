@@ -59,6 +59,10 @@ export default function agentswitch(pi: Pi): void {
       return { block: true, reason: NO_ANSWER };
     }
   });
+  // Under AgentSwitch's ACP driver (acp.ts sets this): the driver says the session, the turns and what is being
+  // written, and takes the Chat Room's messages; this extension keeps the check above and the room's tools alone.
+  const underAcp = process.env.AGENTSWITCH_PI_ACP === "1";
+  if (underAcp) { room(pi, false); return; }
   const say = (event: string) => (_event: PiEvent, ctx?: PiContext) => { void call(event, session(ctx)).catch(() => undefined); };
   pi.on("session_start", say("PiSession"));
   pi.on("agent_start", say("PiAgentStart"));
@@ -88,7 +92,7 @@ export function runError(event: PiEvent): string | null {
  *  away when it sits in none (and registered anew when its tools change), and a message for this session is put into
  *  it as a message of this extension's own — never as the user's — which starts a turn when pi rests. A pi that can do
  *  neither (before 1.6) is left as it is: it gets no messages it could not answer. */
-function room(pi: Pi): void {
+function room(pi: Pi, messages = true): void {
   const { AGENTSWITCH_TERMINAL_URL: url, AGENTSWITCH_TERMINAL_ID: id, AGENTSWITCH_TERMINAL_HOOK_TOKEN: token, AGENTSWITCH_ROOM_KIT_NODE: node, AGENTSWITCH_ROOM_KIT_SCRIPT: script } = process.env;
   if (!url || !id || !token || !node || !script || !pi.sendMessage || !pi.registerMcpServer || !pi.unregisterMcpServer) return;
   const SERVER = "chatroom";
@@ -121,8 +125,8 @@ function room(pi: Pi): void {
     }
   })();
 
-  // The messages.
-  void (async () => {
+  // The messages (not under the ACP driver, which waits for them itself).
+  if (messages) void (async () => {
     for (;;) {
       try {
         const res = await ask({ op: "wait" }, 4 * 60_000);
