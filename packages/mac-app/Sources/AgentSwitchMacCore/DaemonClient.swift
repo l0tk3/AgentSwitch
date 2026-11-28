@@ -193,6 +193,8 @@ public struct DaemonClient: Sendable {
         let full = nodePrefix + (scoped ? browserPrefix : "") + path
         var request = URLRequest(url: URL(string: baseURL.absoluteString + full) ?? baseURL)
         request.httpMethod = method
+        // Another node's, through this Mac's service: the session's 5 s is too short over a slow link (user #801).
+        if isRemote { request.timeoutInterval = Self.remoteTimeout }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if full.hasPrefix("/nodes"), let nodesKeyFile, let key = try? String(contentsOf: nodesKeyFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             request.setValue(key, forHTTPHeaderField: Self.nodesKeyHeader)
@@ -208,7 +210,7 @@ public struct DaemonClient: Sendable {
     func call(_ method: String, _ path: String, body: Data? = nil, timeout: TimeInterval? = nil) async throws -> Data {
         guard URL(string: baseURL.absoluteString + path) != nil else { throw DaemonError.unreachable("无效路径 \(path)") }
         var request = request(method, path)
-        if let timeout { request.timeoutInterval = timeout }
+        if let timeout { request.timeoutInterval = isRemote ? max(timeout, Self.remoteTimeout) : timeout }
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -230,7 +232,24 @@ public struct DaemonClient: Sendable {
         return Versioned(value: try DaemonClient.body(data, response, of: "GET \(path)"), version: response.value(forHTTPHeaderField: "ETag"))
     }
 
+    /// The least a call to another node waits (docs/mesh-v0.md §5.2 慢网络): the service itself waits longer on a link
+    /// whose round trip is long, and says a node is gone only after it failed three times running.
+    public static let remoteTimeout: TimeInterval = 20
+
     private func answer(to request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            return try await transport.send(request)
+        } catch let error as URLError where error.code == .timedOut && isRemote && ["GET", "HEAD"].contains(request.httpMethod ?? "GET") {
+            // A read from another node that timed out is asked once more; a change is never sent twice.
+            return try await retried(request)
+        } catch let error as DaemonError {
+            throw error
+        } catch {
+            throw DaemonError.unreachable("\(baseURL.host() ?? "127.0.0.1"):\(baseURL.port ?? 0) \(error.localizedDescription)")
+        }
+    }
+
+    private func retried(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
             return try await transport.send(request)
         } catch let error as DaemonError {

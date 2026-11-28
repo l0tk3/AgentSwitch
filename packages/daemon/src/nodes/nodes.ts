@@ -5,15 +5,17 @@
 import type { Devices } from "../remote/deviceStore.js";
 import { normalizeCode, pairPayload, parsePairLink, type PairPayload } from "../remote/pairing.js";
 import { macName, type RemoteRuntime } from "../remote/runtime.js";
+import type { TailnetPath } from "../remote/tailscale.js";
 import { peerView, rememberLan, type NodeBook, type Peer, type PeerView } from "./book.js";
-import { dialable, type Dialer, type Reachable } from "./dial.js";
+import { dialable, MISSES_TO_DROP, SLOW_RTT_MS, type Dialer, type Reachable } from "./dial.js";
 
 /** The other node holds its answer to a pairing while it pairs back; this is how long this one waits for both. */
 const PAIR_TIMEOUT_MS = 20_000;
 /** The way back, made inside the other node's own request. */
 const BACK_TIMEOUT_MS = 8_000;
-const TELL_TIMEOUT_MS = 5_000;
-const ASK_TIMEOUT_MS = 4_000;
+const TELL_TIMEOUT_MS = 8_000;
+/** A look at a node (`GET /live`): longer on a slow link (Dialer.waitFor). */
+const ASK_TIMEOUT_MS = 8_000;
 /** How long one look at the nodes serves every screen that asks. */
 const STATUS_TTL_MS = 2_000;
 /** What a node said of its Live Activity is listed beside this node's own for this long after it was heard. */
@@ -54,7 +56,10 @@ export function steadyAhead(held: number | undefined, measured: number): number 
   return held !== undefined && Math.abs(measured - held) <= CLOCK_SLACK_MS ? held : measured;
 }
 
-export type NodeStatus = PeerView & { readonly state: "online" | "offline" | "revoked"; readonly address: string | null; readonly waiting: number | null };
+/** `slow`: it answers, but slowly or not every time — a long round trip, or a look or two that failed since it last
+ *  answered (user #801); it is said `offline` only after `MISSES_TO_DROP` failures running, or when it never answered.
+ *  `rttMs`: its round trip as last measured. */
+export type NodeStatus = PeerView & { readonly state: "online" | "offline" | "revoked"; readonly address: string | null; readonly waiting: number | null; readonly slow?: boolean; readonly rttMs?: number; readonly path?: TailnetPath };
 
 export type NodesOptions = {
   readonly book: NodeBook;
@@ -65,6 +70,8 @@ export type NodesOptions = {
   readonly info: () => NodeInfo;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
+  /** How the tailnet reaches its peers (remote/tailscale.ts `tailnetPaths`); none: not said. */
+  readonly tailnetPaths?: () => Promise<ReadonlyMap<string, TailnetPath>>;
 };
 
 /** What this node is called in another's device list. */
@@ -83,6 +90,8 @@ export class Nodes {
   private statusCache: { readonly at: number; readonly value: Promise<NodeStatus[]> } | null = null;
   /** Each node's last answer to `GET /live`, by its id (docs/mesh-v0.md §5.2 跨节点的提醒). */
   private readonly heard = new Map<string, NodeLive>();
+  /** What a node's last good look showed (where it answered, what waited there): kept through a look or two that fail. */
+  private readonly shown = new Map<string, { readonly address: string; readonly waiting: number | null }>();
   /** How far this node's clock is ahead of each node's, as last taken (`steadyAhead`). */
   private readonly ahead = new Map<string, number>();
   /** When `lives` was last read, and whether the nodes are being looked at for it. */
@@ -257,19 +266,36 @@ export class Nodes {
     look();
   }
 
+  /** A look that failed: `offline` once it failed `MISSES_TO_DROP` times running (or never answered); until then
+   *  `online` and `slow`, at the address it answered at last, with what it said then. */
+  private missed(peer: Peer, address: string | null): NodeStatus {
+    const rtt = this.dialer.rttOf(peer.fingerprint);
+    const last = this.shown.get(peer.id);
+    if (!last || this.dialer.missesOf(peer.fingerprint) >= MISSES_TO_DROP) {
+      this.heard.delete(peer.id);
+      this.shown.delete(peer.id);
+      return { ...peerView(peer), state: "offline", address: null, waiting: null };
+    }
+    return { ...peerView(peer), state: "online", address: address ?? last.address, waiting: last.waiting, slow: true, ...(rtt !== undefined ? { rttMs: rtt } : {}) };
+  }
+
   private async status(peer: Peer): Promise<NodeStatus> {
     const host = await this.dialer.reach(reachable(peer)).catch(() => null);
-    if (!host) { this.heard.delete(peer.id); return { ...peerView(peer), state: "offline", address: null, waiting: null }; }
+    if (!host) return this.missed(peer, null);
     const target = { host, port: peer.port, fingerprint: peer.fingerprint };
     // What waits for the user there, by the count the node's own Live Activity shows; a node that does not offer it
     // (404) still says whether it knows this device.
     const live = await this.dialer.json(target, "GET", "/live", { token: peer.token, timeoutMs: ASK_TIMEOUT_MS }).catch(() => null);
-    if (!live) { this.dialer.forget(peer.fingerprint); this.heard.delete(peer.id); return { ...peerView(peer), state: "offline", address: null, waiting: null }; }
+    if (!live) { this.dialer.forget(peer.fingerprint); return this.missed(peer, host); }
     if (live.status === 401) { this.heard.delete(peer.id); return { ...peerView(peer), state: "revoked", address: host, waiting: null }; }
     const now = this.book.patch(peer.id, { last: host }) ?? peer;
     if (live.status === 200) this.heard.set(peer.id, this.hear(now, live.body)); else this.heard.delete(peer.id);
     void this.learn(now, host);
-    return { ...peerView(now), state: "online", address: host, waiting: live.status === 200 && typeof live.body.waiting === "number" ? live.body.waiting : null };
+    const waiting = live.status === 200 && typeof live.body.waiting === "number" ? live.body.waiting : null;
+    this.shown.set(peer.id, { address: host, waiting });
+    const rtt = this.dialer.rttOf(peer.fingerprint);
+    const path = await this.o.tailnetPaths?.().then((m) => m.get(host.toLowerCase()), () => undefined);
+    return { ...peerView(now), state: "online", address: host, waiting, ...(rtt !== undefined ? { rttMs: rtt, ...(rtt >= SLOW_RTT_MS ? { slow: true } : {}) } : {}), ...(path ? { path } : {}) };
   }
 
   /** A node's answer to `GET /live` as kept: with how far its clock stands from this one's, held steady from one
