@@ -480,6 +480,8 @@ async function main(): Promise<void> {
   } catch (e) {
     loading = false;
     line(`${RED}ACP: ${plain(e instanceof Error ? e.message : e, 600)}${OFF}`);
+    // Not signed in: over ACP there is no sign-in screen of the agent's. Said, so the terminal's end is understood.
+    if (/authenticat|sign.?in|log.?in|unauthori/i.test(String(e instanceof Error ? e.message : e))) line("这个 agent 还没有登录。ACP 下没有它自己的登录界面：先在「设置 › Profiles」里为这个配置登录（或关掉它的 ACP 开关开一个终端登录），再开会话。");
     await tell("AcpTurnEnd", { error: `ACP: ${plain(e instanceof Error ? e.message : e, 600)}`, start: true });
     finish(1);
     return;
