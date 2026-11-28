@@ -79,7 +79,7 @@ Per agent: Claude Code's adapter is pointed at the Mac's own `claude` (`CLAUDE_C
 
 | Agent | Started through the service | A turn | A card | An error | Stop | Model / level | Key profile | Notes |
 |---|---|---|---|---|---|---|---|---|
-| agy | not yet | | | | | | | |
+| agy 1.5.18 | yes (key profile; manual, auto, bypass) | yes: streamed, `/live` ok, the record's answer | manual: a command's card, allow ran it, deny did not; auto (`accept-edits`): a write without asking, a command still a card; bypass: none | 400: `/live` ok:false, the record's note `Error: 400 …` | Esc: the turn stopped, the record's note `Interrupted`, the next turn whole | `/model gemini-4-neon-high` and `/effort low`: the next request went to `gemini-4-neon` with `thinkingLevel` HIGH, then LOW | yes: the key asked of the service, sent as `x-goog-api-key` | Its reads never ask and its `permissions.deny` is not read over ACP (launch-spec §agy 4). The Chat Room's server is given no env: agy keeps a session's MCP servers in the conversation's file, the hook token with them when given (seen); inherited, its tools are there all the same. |
 | Codex | not yet | | | | | | | |
 | Claude Code | not yet | | | | | | | |
 | OpenCode | not yet | | | | | | | |

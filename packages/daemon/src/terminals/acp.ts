@@ -174,15 +174,26 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
   let auth: string | undefined;
   let mode: string | undefined;
   const quirks: { errorText?: string; emptyIsError?: boolean } = {};
+  let kitEnv = true;
   const keyed = (name: string) => { if (req.api) cmd = ["/bin/sh", "-c", ACP_KEYED, "sh", ctx.node, ctx.hookScript, name, ...cmd]; };
 
   switch (req.harness) {
     case "agy":
+      // Its own folder where the terminal names one (`--gemini_dir`, AgentSwitch's AGENTSWITCH_AGY_HOME): the same store.
+      for (const a of plan.args) if (a.startsWith("--gemini_dir=")) cmd.push(a);
+      // Its modes over ACP are default / accept-edits / plan (1.5.18): its own `auto` is refused there ("needs the OS
+      // terminal sandbox"), so auto is accept-edits — edits without asking, a command still asks; bypass is no mode
+      // but its flag. (Measured, acp-build/launch-spec.md §agy 4.)
+      if (req.mode === "bypass") cmd.push("--dangerously-skip-permissions");
+      else if (req.mode === "auto") mode = "accept-edits";
       // Its sign-in over ACP is by name: a key profile's key is in its environment (as its own screen is started).
       if (req.api) { auth = "gemini-api-key"; keyed("GEMINI_API_KEY"); }
-      mode = req.mode === "manual" ? undefined : req.mode === "bypass" ? "bypass" : "auto";
       // An error of the model's API is said as an answer that ends well.
       quirks.errorText = "^\\s*⚠\\s*agent executor error";
+      // Its MCP servers are kept with the conversation, their `env` too: the Chat Room's server is given none, and has
+      // the terminal's variables from agy's own environment, which it inherits (seen: the token was in the
+      // conversation's file when given, not when inherited).
+      kitEnv = false;
       break;
     case "opencode":
       break;
@@ -207,7 +218,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
     default: break;
   }
 
-  const kit = { name: "chatroom", command: ctx.node, args: [ctx.roomKitScript], env: ["AGENTSWITCH_TERMINAL_ID", "AGENTSWITCH_TERMINAL_URL", "AGENTSWITCH_TERMINAL_HOOK_TOKEN"].map((name) => ({ name, value: env[name] ?? "" })) };
+  const kit = { name: "chatroom", command: ctx.node, args: [ctx.roomKitScript], env: kitEnv ? ["AGENTSWITCH_TERMINAL_ID", "AGENTSWITCH_TERMINAL_URL", "AGENTSWITCH_TERMINAL_HOOK_TOKEN"].map((name) => ({ name, value: env[name] ?? "" })) : [] };
   const spec: AcpSpec = {
     command: cmd,
     ...(Object.keys(agentEnv).length ? { env: agentEnv } : {}),

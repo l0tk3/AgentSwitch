@@ -151,6 +151,19 @@ describe("a terminal's plan over ACP", () => {
     // The Mac's own profile: no key asked, no sign-in named.
     expect(specOf(acpPlan(req({ harness: "agy" }), { file: "/bin/agy", args: [], env, hooks: true }, ["/bin/agy", "acp"], ctx)).command).toEqual(["/bin/agy", "acp"]);
   });
+  it("agy: accept-edits for auto (its own auto is refused over ACP), its flag for bypass, its folder, a Chat Room server with no env of its own", () => {
+    const plan = (over: Partial<LaunchRequest>, args: string[] = []) => specOf(acpPlan(req({ harness: "agy", ...over }), { file: "/bin/agy", args, env, hooks: true }, ["/bin/agy", "acp"], ctx));
+    expect(plan({ mode: "manual" }).mode).toBeUndefined();
+    expect(plan({ mode: "auto" }).mode).toBe("accept-edits");
+    const bypass = plan({ mode: "bypass" });
+    expect(bypass.mode).toBeUndefined();
+    expect(bypass.command).toEqual(["/bin/agy", "acp", "--dangerously-skip-permissions"]);
+    // Under a key profile the flag goes to agy itself, after the key is asked for.
+    expect(plan({ mode: "bypass", api: { name: "k" } }).command.slice(-3)).toEqual(["/bin/agy", "acp", "--dangerously-skip-permissions"]);
+    expect(plan({}, ["--gemini_dir=/g", "--settings", "{}"]).command).toEqual(["/bin/agy", "acp", "--gemini_dir=/g"]);
+    // agy keeps a session's MCP servers with their env in the conversation's file: the token is inherited instead.
+    expect(plan({}).mcp).toEqual([{ name: "chatroom", command: "/n/node", args: ["/d/roomKit.js"], env: [] }]);
+  });
   it("the launcher makes it where the agent's switch is on, and the agent's own screen for a fork or a sign-in", () => {
     const root = mkdtempSync(join(tmpdir(), "as-acp-launch-"));
     let on = false;
