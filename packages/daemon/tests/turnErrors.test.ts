@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { basicAuth, type StdioServe } from "../src/harness/opencodeStdio.js";
 import { spawnOwned } from "../src/harness/processes.js";
 import { agyErrorOf, agyErrors, agyMessages, agyTranscript } from "../src/sessions/agy.js";
+import { codexMessages } from "../src/sessions/codex.js";
 import { SessionMonitor, type SessionSources } from "../src/sessions/monitor.js";
 import { openCodeMessages } from "../src/sessions/opencode.js";
 import { piMessages } from "../src/sessions/pi.js";
@@ -154,6 +155,24 @@ describe("a turn that ended on the API's error, in the record", () => {
     ].join("\n") + "\n");
     expect(ITEMS(recordFromMessages(piMessages(file, 50), "r").items)).toEqual([
       ["user", "BENCH-r0 answer"], ["answer", "c00 c01"], ["note", "Interrupted"], ["user", "BENCH-E400 answer"], ["note", "Error: 400 bench: request refused (E400)"]]);
+  });
+
+  it("Codex's older core (codex-acp's 0.137): a turn stopped is a note in its rollout's old shape; its 400 says nothing there", () => {
+    const file = join(tmp("codex137"), "rollout.jsonl");
+    const msg = (role: string, text: string, ts: string) => line({ timestamp: ts, type: "response_item", payload: { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] } });
+    writeFileSync(file, [
+      line({ timestamp: "2026-11-28T18:01:17Z", type: "session_meta", payload: { id: "c1", cwd: "/w" } }),
+      msg("user", "BENCH-E400 answer", "2026-11-28T18:01:19.000Z"),
+      line({ timestamp: "2026-11-28T18:01:19.010Z", type: "event_msg", payload: { type: "task_complete", turn_id: "t1", last_agent_message: null } }),
+      msg("user", "BENCH-esc1 slow", "2026-11-28T18:01:20.000Z"),
+      line({ timestamp: "2026-11-28T18:01:20.800Z", type: "event_msg", payload: { type: "turn_aborted", turn_id: "t2", reason: "interrupted" } }),
+      msg("user", "BENCH-p2 answer", "2026-11-28T18:01:21.000Z"),
+      msg("assistant", "c00 c01", "2026-11-28T18:01:22.000Z"),
+      // Codex 0.171 says an error in its task_complete: the same note here.
+      line({ timestamp: "2026-11-28T18:01:23.000Z", type: "event_msg", payload: { type: "task_complete", error: { message: API_JSON } } }),
+    ].join("\n") + "\n");
+    expect(ITEMS(recordFromMessages(codexMessages(file, 50), "r").items)).toEqual([
+      ["user", "BENCH-E400 answer"], ["user", "BENCH-esc1 slow"], ["note", "Interrupted"], ["user", "BENCH-p2 answer"], ["answer", "c00 c01"], ["note", "Error: bench: request refused (E400)"]]);
   });
 
   it("Claude Code: what it wrote as its own answer of an API error is a note, not an answer of the model's", () => {

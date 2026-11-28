@@ -6,7 +6,7 @@ import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, st
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { headLines, isTypedText, obj, str, tailLines, time, type Json } from "./jsonl.js";
-import { clipText, MESSAGE_CHARS, type SessionMessage, type SessionMode } from "./types.js";
+import { clipText, errorNote, MESSAGE_CHARS, type SessionMessage, type SessionMode } from "./types.js";
 import { movedFolder } from "./moved.js";
 
 export type CodexFacts = { readonly id: string; readonly cwd: string; readonly title: string; readonly lastText: string; readonly updatedAt: number; readonly origin?: string; readonly model?: string; readonly mode?: SessionMode; readonly forkedFrom?: string };
@@ -80,6 +80,16 @@ export function codexFacts(path: string, mtime: number): CodexFacts | null {
 export function codexMessages(path: string, limit: number, chars = MESSAGE_CHARS): SessionMessage[] {
   const out: SessionMessage[] = [];
   for (const line of tailLines(path).map(obj)) {
+    // How a turn ended, for the record (the messages leave notes out): stopped (`turn_aborted`), or on the API's error
+    // where it says so (`task_complete.error`, 0.171). The rollout of Codex's older core — codex-acp 0.16.0's, 0.137 —
+    // is read only this way (no `item_completed`): its stop is said, but a 400 is not (its `task_complete` has no error
+    // and no word of it is anywhere in the file; measured 2026-11-29).
+    if (line.type === "event_msg") {
+      const event = obj(line.payload);
+      if (event.type === "turn_aborted") out.push({ role: "note", text: "Interrupted", ts: time(line.timestamp) });
+      else if (event.type === "task_complete" && event.error) out.push({ role: "note", text: errorNote(str(obj(event.error).message) || (typeof event.error === "string" ? event.error : "")), ts: time(line.timestamp) });
+      continue;
+    }
     if (line.type !== "response_item") continue;
     const payload = obj(line.payload);
     const ts = time(line.timestamp);
