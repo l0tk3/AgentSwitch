@@ -244,7 +244,9 @@ describe("a terminal over ACP, through the service", () => {
     await until(() => host.lastTurn(id)?.ok === true && screen().includes("hello again"));
     await say("softfail");
     await until(() => host.lastTurn(id)?.ok === false && info().status === "idle");
-    expect(JSON.stringify(host.lastTurn(id))).toContain("agent executor error");
+    // The agent's own lead-in to it is not part of what is said went wrong.
+    expect(JSON.stringify(host.lastTurn(id))).toContain("Error 400 refused");
+    expect(JSON.stringify(host.lastTurn(id))).not.toContain("agent executor error");
     await say("hello thrice");
     await until(() => host.lastTurn(id)?.ok === true);
     await say("empty");

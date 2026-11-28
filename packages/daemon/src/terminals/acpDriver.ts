@@ -495,12 +495,13 @@ async function main(): Promise<void> {
       const r = await agent.call("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
       stop = typeof r.stopReason === "string" ? r.stopReason : "";
       if (stop === "refusal") error = "the model refused";
-      else if (stop === "end_turn" && errorText && errorText.test(said)) error = said.trim().slice(0, 2000);
+      // (What marks it as an error is the agent's own lead-in, not the error: said without it.)
+      else if (stop === "end_turn" && errorText && errorText.test(said)) error = (said.replace(errorText, "").replace(/^[\s:：]+/, "").trim() || said.trim()).slice(0, 2000);
       else if (stop === "end_turn" && quirks.emptyIsError && !said.trim() && !tools) error = "the turn ended without an answer";
     } catch (e) { error = plain(e instanceof Error ? e.message : e, 2000); }
     for (const s of [...asks]) s();
     writing(null);
-    if (error && error !== said.trim().slice(0, 2000)) line(`${RED}${plain(error, 600)}${OFF}`);
+    if (error && !said.includes(error)) line(`${RED}${plain(error, 600)}${OFF}`);
     else if (stop === "cancelled") line(`${DIM}stopped${OFF}`);
     else if (stop && stop !== "end_turn") line(`${DIM}${plain(stop, 40)}${OFF}`);
     await tell("AcpTurnEnd", { ...(error ? { error } : {}), ...(stop === "cancelled" ? { cancelled: true } : {}), text: said.slice(-4000) });
