@@ -22,10 +22,10 @@ export const ACP_ADAPTERS: Partial<Record<AcpAgentId, { readonly pkg: string; re
   pi: { pkg: "pi-acp", version: "0.0.35", bin: "pi-acp" },
 };
 
-/** Agents whose terminals over ACP are not finished: the switch cannot be turned on for them yet. Over ACP the
- *  protected paths are held only where the agent asks leave (docs/acp-v0.md "Known limits"); pi asks for nothing it
- *  reads, and what holds it on its own screen — its extension — is not carried over yet (review r152). Claude Code's
- *  PreToolUse hook and deny rules are (`claudeAcpSettings`, 2026-11-29). Taken off this list as each is. */
+/** Agents whose terminals over ACP are not finished: the switch cannot be turned on for them. None now: Claude
+ *  Code and pi were held back until what holds the protected paths on their own screens — Claude Code's deny rules
+ *  and PreToolUse hook, pi's extension — was carried over (`claudeAcpSettings`, the pi case of `acpPlan`;
+ *  2026-11-29, review r152). An agent found wanting later is named here. */
 export const ACP_UNFINISHED: ReadonlySet<AcpAgentId> = new Set<AcpAgentId>([]);
 
 export type AcpAgentState = { readonly on: boolean; readonly ready: boolean; readonly needs: "install" | "agent" | "later" | null; readonly version: string | null; readonly installing?: true; readonly error?: string };
