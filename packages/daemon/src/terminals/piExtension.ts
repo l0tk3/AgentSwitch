@@ -62,7 +62,13 @@ export default function agentswitch(pi: Pi): void {
   // Under AgentSwitch's ACP driver (acp.ts sets this): the driver says the session, the turns and what is being
   // written, and takes the Chat Room's messages; this extension keeps the check above and the room's tools alone.
   const underAcp = process.env.AGENTSWITCH_PI_ACP === "1";
-  if (underAcp) { room(pi, false); return; }
+  // A run that ended on the API's error still says so, once: the adapter ends that turn well with nothing said, so
+  // the driver could only say that it ended without an answer; this comes first and the turn ends on what pi wrote.
+  if (underAcp) {
+    pi.on("agent_end", (event, ctx) => { const error = runError(event); if (error) void call("PiAgentEnd", { ...session(ctx), error }).catch(() => undefined); });
+    room(pi, false);
+    return;
+  }
   const say = (event: string) => (_event: PiEvent, ctx?: PiContext) => { void call(event, session(ctx)).catch(() => undefined); };
   pi.on("session_start", say("PiSession"));
   pi.on("agent_start", say("PiAgentStart"));

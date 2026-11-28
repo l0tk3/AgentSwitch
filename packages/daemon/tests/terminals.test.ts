@@ -2255,6 +2255,32 @@ describe("terminal pieces", () => {
     expect(calls.length).toBe(before);
   });
 
+  it("pi's extension under the ACP driver keeps its check, and says a run only when it ended on the API's error", async () => {
+    const saved = { ...process.env };
+    closers.push(() => { process.env = saved; });
+    const calls: { event: string; payload: Record<string, unknown> }[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => { body += d; });
+      req.on("end", () => { calls.push(JSON.parse(body)); res.setHeader("content-type", "application/json"); res.end("{}"); });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    closers.push(() => server.close());
+    Object.assign(process.env, { AGENTSWITCH_TERMINAL_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}`, AGENTSWITCH_TERMINAL_ID: "p1", AGENTSWITCH_TERMINAL_HOOK_TOKEN: "tok", AGENTSWITCH_PI_ACP: "1" });
+    const { default: extension } = await import("../src/terminals/piExtension.js");
+    const handlers = new Map<string, (event: Record<string, unknown>, ctx?: object) => unknown>();
+    extension({ on: (event, handler) => handlers.set(event, handler) });
+    // The driver says the session, the turns and the writing: none of those is listened to.
+    expect([...handlers.keys()].sort()).toEqual(["agent_end", "tool_call"]);
+    await handlers.get("tool_call")!({ toolName: "read", input: { path: "/x" } });
+    handlers.get("agent_end")!({ messages: [{ role: "assistant", stopReason: "stop" }] });
+    handlers.get("agent_end")!({ messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "400: refused" }] });
+    await until(() => calls.some((c) => c.event === "PiAgentEnd"));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(calls.map((c) => c.event)).toEqual(["PiToolCall", "PiAgentEnd"]);
+    expect(calls[1]!.payload).toEqual({ error: "400: refused" });
+  });
+
   it("pi's extension blocks what the service refuses, and everything when the service does not answer", async () => {
     const { default: extension } = await import("../src/terminals/piExtension.js");
     const handlers = new Map<string, (event: Record<string, unknown>, ctx?: { sessionManager?: { getSessionId?: () => unknown } }) => unknown>();
