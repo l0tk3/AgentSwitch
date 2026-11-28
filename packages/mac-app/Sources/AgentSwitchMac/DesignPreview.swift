@@ -324,10 +324,10 @@ enum DesignPreview {
     private static func renderAgents(model: AppModel, appearance: NSAppearance?, suffix: String, into directory: URL) async throws {
         func file(_ name: String) -> URL { directory.appendingPathComponent("\(name)\(suffix).png") }
         model.loadDemo()
-        // New Sessions Use ACP (acp-build/brief.md): one on, one ready, one whose adapter is being installed, one not
-        // installed, one whose install failed.
+        // New Sessions Use ACP (acp-build/brief.md): one on, one built in, one whose adapter is being installed, one not offered
+        // yet (its protected paths unchecked over ACP), one whose install failed.
         AcpSection.demo = AcpSettings(agents: [
-            "claude-code": AcpAgent(on: false, ready: true, needs: nil, version: "0.30.0"),
+            "claude-code": AcpAgent(on: false, ready: false, needs: "later", version: "0.23.1"),
             "codex": AcpAgent(on: false, ready: false, needs: "install", version: nil, installing: true),
             "opencode": AcpAgent(on: false, ready: true, needs: nil, version: nil),
             "pi": AcpAgent(on: false, ready: false, needs: "install", version: nil, error: "下载失败：没有网络连接。"),

@@ -65,8 +65,14 @@ struct AcpSection: View {
     }
 
     private func caption(_ agent: AcpAgent) -> String {
+        switch agent.needs {
+        case "install": return "需要先安装 ACP 适配程序。"
+        case "agent": return "这台机器上没有装这个 agent。"
+        // Its protected paths are not yet checked over ACP (review r152): not offered until they are.
+        case "later": return "还不能用：经 ACP 时的禁区检查还没接上。"
+        default: break
+        }
         if let version = agent.version { return "Adapter \(version)" }
-        if agent.needsInstall { return "需要先安装 ACP 适配程序。" }
         return agent.ready ? "Built In" : "暂时不能用 ACP。"
     }
 
