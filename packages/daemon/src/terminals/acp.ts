@@ -161,6 +161,23 @@ export type AcpPlanContext = {
   readonly binaries: Partial<Record<TerminalHarness, string>>;
 };
 
+/** OpenCode's configuration `file` (launch.ts) with its commands, edits and fetches asking — `*` first, what the file
+ *  denies after it — written beside it as `opencode-acp.json`; the file itself where it cannot be read. */
+export function openCodeAsking(file: string): string {
+  let cfg: Record<string, unknown>;
+  try { cfg = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>; } catch { return file; }
+  const had = cfg.permission && typeof cfg.permission === "object" && !Array.isArray(cfg.permission) ? cfg.permission as Record<string, unknown> : {};
+  const permission: Record<string, unknown> = { ...had };
+  for (const key of ["bash", "edit", "webfetch"]) {
+    const rules = had[key];
+    if (rules === "deny") continue;
+    permission[key] = { "*": "ask", ...(rules && typeof rules === "object" && !Array.isArray(rules) ? Object.fromEntries(Object.entries(rules as Record<string, unknown>).filter(([k]) => k !== "*")) : {}) };
+  }
+  const out = join(dirname(file), "opencode-acp.json");
+  writeFileSync(out, JSON.stringify({ ...cfg, permission }, null, 2), { mode: 0o600 });
+  return out;
+}
+
 /** The `key=value` of each `-c` of a Codex command line. */
 const configValues = (args: readonly string[]): string[] => args.flatMap((a, i) => (a === "-c" && typeof args[i + 1] === "string" ? [args[i + 1]!] : []));
 
@@ -196,6 +213,11 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       kitEnv = false;
       break;
     case "opencode":
+      // Over ACP it asks nothing unless its configuration says so (2.3.2, measured: in manual a command ran with no
+      // request at all). In manual its commands, edits and fetches ask — in a configuration of this terminal's beside
+      // the one launch.ts wrote, `*` first and the protected paths' own deny patterns after it, as OpenCode lets the
+      // last matching pattern decide (an `ask` of its own, without them, was seen to lift the deny).
+      if (req.mode === "manual" && plan.env.OPENCODE_CONFIG) env.OPENCODE_CONFIG = openCodeAsking(plan.env.OPENCODE_CONFIG);
       break;
     case "claude-code":
       // The adapter's own Claude Code is older and goes round a profile's address under a proxy: the Mac's own is used.

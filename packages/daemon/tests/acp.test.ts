@@ -2,7 +2,7 @@
  *  service — a session, turns and their errors, a permission's card, stopping, another model and level — and the
  *  switch per agent with its adapters. */
 
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -163,6 +163,24 @@ describe("a terminal's plan over ACP", () => {
     expect(plan({}, ["--gemini_dir=/g", "--settings", "{}"]).command).toEqual(["/bin/agy", "acp", "--gemini_dir=/g"]);
     // agy keeps a session's MCP servers with their env in the conversation's file: the token is inherited instead.
     expect(plan({}).mcp).toEqual([{ name: "chatroom", command: "/n/node", args: ["/d/roomKit.js"], env: [] }]);
+  });
+  it("OpenCode in manual asks for commands, edits and fetches, the protected paths still denied by its own rules", () => {
+    const root = mkdtempSync(join(tmpdir(), "as-acp-oc-"));
+    const file = join(root, "opencode.json");
+    writeFileSync(file, JSON.stringify({ $schema: "s", permission: { read: { "/v/*": "deny" }, bash: { "*/v/*": "deny" }, edit: { "/v/*": "deny" }, external_directory: { "*": "allow", "/v": "deny" } }, mcp: { chatroom: {} } }));
+    const plan = (mode: LaunchRequest["mode"]) => acpPlan(req({ harness: "opencode", mode }), { file: "/bin/opencode", args: [], env: { ...env, OPENCODE_CONFIG: file }, hooks: true }, ["/bin/opencode", "acp"], ctx);
+    const manual = plan("manual");
+    expect(manual.env.OPENCODE_CONFIG).toBe(join(root, "opencode-acp.json"));
+    const cfg = JSON.parse(readFileSync(manual.env.OPENCODE_CONFIG!, "utf8")) as { permission: Record<string, Record<string, string>>; mcp: unknown };
+    // `*` first: OpenCode's last matching pattern decides, so the deny after it holds.
+    expect(Object.entries(cfg.permission.bash!)).toEqual([["*", "ask"], ["*/v/*", "deny"]]);
+    expect(Object.entries(cfg.permission.edit!)).toEqual([["*", "ask"], ["/v/*", "deny"]]);
+    expect(cfg.permission.webfetch).toEqual({ "*": "ask" });
+    expect(cfg.permission.read).toEqual({ "/v/*": "deny" });
+    expect(cfg.mcp).toEqual({ chatroom: {} });
+    // Auto and bypass: OpenCode's own way over ACP, which asks nothing but what is denied.
+    expect(plan("auto").env.OPENCODE_CONFIG).toBe(file);
+    expect(plan("bypass").env.OPENCODE_CONFIG).toBe(file);
   });
   it("the launcher makes it where the agent's switch is on, and the agent's own screen for a fork or a sign-in", () => {
     const root = mkdtempSync(join(tmpdir(), "as-acp-launch-"));
