@@ -1959,7 +1959,10 @@ export class TerminalHost {
     if (!s || s.status !== "idle" || s.pending.size || s.attention) return false;
     if (s.companion?.say && await s.companion.say(text).catch(() => false)) return true;
     if (s.acp) { this.write(id, replyBytes(text, true, true)); return true; }
-    if (s.harness !== "codex" && s.harness !== "opencode" && s.harness !== "grok" && s.harness !== "agy") return false;
+    // Claude Code is woken by the program its turn's end left waiting (hookClient `wait`); typed in only when that
+    // program is gone — ended by Claude Code, or lost while the service restarted (user #847: a member at rest across
+    // an update was never woken, its messages said `idle: it gets the message now` and stayed `sent`).
+    if (s.harness !== "codex" && s.harness !== "opencode" && s.harness !== "grok" && s.harness !== "agy" && s.harness !== "claude-code") return false;
     if (this.sessions.get(id) !== s || s.status !== "idle" || this.choicesNow(s) || !this.inputClear(s)) return false;
     this.write(id, replyBytes(text, this.bracketedPaste(id), true));
     return true;
