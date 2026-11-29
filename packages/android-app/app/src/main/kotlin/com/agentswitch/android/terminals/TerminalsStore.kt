@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.storage.cachedSessions
 import com.agentswitch.kit.api.GitSummary
 import com.agentswitch.kit.api.ProfileChoices
 import com.agentswitch.kit.api.SessionSummary
@@ -45,6 +46,10 @@ class TerminalsStore {
     /** The last read failed (kept list shown); cleared by the next good one. */
     var error: String? by mutableStateOf(null)
 
+    /** The list shown is the one kept from an earlier run (ResponseCache), from then (ms); null once a read came. */
+    var keptAt: Long? by mutableStateOf(null)
+        private set
+
     /** Bumped by `reset` (another Mac): a read that started before it is dropped. */
     private var generation = 0
 
@@ -65,10 +70,17 @@ class TerminalsStore {
     suspend fun refreshList(api: AgentSwitchAPI?) {
         if (api == null) return
         val asked = generation
+        // The list as it was last time, while this read is on its way (ResponseCache).
+        if (list == null) api.cached(listOf("terminals"), TerminalList.serializer())?.let { kept ->
+            list = kept.first
+            keptAt = kept.second
+            if (sessions.isEmpty()) api.cachedSessions()?.let { sessions = it }
+        }
         try {
             val fresh = api.terminals()
             if (asked != generation) return
             list = fresh
+            keptAt = null
             error = null
         } catch (e: CancellationException) {
             throw e
@@ -107,6 +119,7 @@ class TerminalsStore {
     fun reset() {
         generation += 1
         list = null
+        keptAt = null
         sessions = emptyList()
         git = emptyMap()
         style = null

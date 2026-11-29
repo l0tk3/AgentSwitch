@@ -132,8 +132,18 @@ object EndpointSelector {
 }
 
 /** The real prober: short-timeout requests through the pinned transport. */
-class HTTPEndpointProber(val transport: HTTPTransport, val timeout: Duration = 4.seconds) : EndpointProber {
+class HTTPEndpointProber(
+    val transport: HTTPTransport,
+    /** For an address on the local network. */
+    val timeout: Duration = 4.seconds,
+    /**
+     * For a Tailscale one: a path relayed through DERP takes a second or more for each round trip, and a probe is a
+     * TCP, a TLS and two HTTP exchanges (user #801).
+     */
+    val tailnetTimeout: Duration = 10.seconds,
+) : EndpointProber {
     override suspend fun probe(endpoint: APIEndpoint, token: String?): ProbeOutcome {
+        val timeout = if (endpoint.kind == EndpointKind.Tailnet) tailnetTimeout else this.timeout
         val api = AgentSwitchAPI(endpoints = FixedEndpoint(endpoint), transport = transport, token = token)
         return try {
             val request = api.request("GET", endpoint, listOf("healthz"), emptyList(), null, timeout = timeout)

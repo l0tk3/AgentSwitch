@@ -128,20 +128,27 @@ fun ProfileDot(color: ProfileColor, modifier: Modifier = Modifier, side: Dp = 7.
 fun ConnectionBanner(modifier: Modifier = Modifier) {
     val model = LocalAppModel.current
     val phase = model.connectionPhase
+    // The state, and when what the pages show was read when it is the copy kept from an earlier run.
+    val said = phase.text + (model.keptAt?.let { " · Saved " + savedTime(it) } ?: "")
     when (phase) {
         is ConnectionPhase.Connected -> Unit
+        is ConnectionPhase.Slow ->
+            Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                PixelSprite(PixelArt.square, pixel = 2.dp, color = Theme.waiting)
+                Text(said, color = Theme.waiting, style = mono(12))
+            }
         ConnectionPhase.Connecting, ConnectionPhase.Reconnecting ->
             // As wide as the page, like the other lines: alone in a scroll view this one line made the whole list as
             // narrow as itself (2026-11-11, user: 这是个啥玩意).
             Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 BrailleSpinner(color = Theme.secondaryInk)
-                Text(lookWord(phase.text), color = Theme.secondaryInk, style = mono(12))
+                Text(lookWord(phase.text) + said.removePrefix(phase.text), color = Theme.secondaryInk, style = mono(12))
             }
         is ConnectionPhase.Failing, ConnectionPhase.Lost ->
             Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Theme.Space.xs)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     PixelSprite(PixelArt.square, pixel = 2.dp, color = Theme.waiting)
-                    Text(phase.text, color = Theme.waiting, style = mono(12))
+                    Text(said, color = Theme.waiting, style = mono(12), modifier = Modifier.weight(1f, fill = false), maxLines = 1)
                     Spacer(Modifier.weight(1f))
                     Text("Retry", Modifier.clickable(role = Role.Button) { model.reconnect() }.padding(horizontal = 6.dp, vertical = 4.dp), color = Theme.signal, style = mono(12))
                 }
@@ -162,6 +169,15 @@ fun ConnectionBanner(modifier: Modifier = Modifier) {
                 Text("Mac 的证书与配对时不一致，已拒绝连接。", color = Theme.failed, style = plain(13))
             }
     }
+}
+
+/** When a kept copy was read: `12:03` today, `11/27 12:03` before. */
+internal fun savedTime(at: Long, now: Long = System.currentTimeMillis()): String {
+    val zone = java.time.ZoneId.systemDefault()
+    val then = java.time.Instant.ofEpochMilli(at).atZone(zone)
+    val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+    val hm = "%02d:%02d".format(then.hour, then.minute)
+    return if (then.toLocalDate() == today) hm else "${then.monthValue}/${then.dayOfMonth} $hm"
 }
 
 /** The system symbols the classic look uses in place of the pixel look's glyphs, drawn as lines. */

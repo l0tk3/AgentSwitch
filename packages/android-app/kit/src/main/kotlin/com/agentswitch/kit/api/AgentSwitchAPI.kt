@@ -28,6 +28,11 @@ class AgentSwitchAPI(
 ) {
     var requestTimeout: Duration = 15.seconds
 
+    /** Where a page's first read is kept (ResponseCache); null, nothing kept. */
+    var cache: com.agentswitch.kit.storage.ResponseCache? = null
+    /** Reads asked for again while one is on its way share it; null, each goes out. */
+    var coalescer: com.agentswitch.kit.storage.ReadCoalescer? = null
+
     /**
      * Which browser the browser routes are asked of (docs/profiles-v0.md §5.4): null, the shared one; else a profile's
      * own, by its key (`forBrowser`).
@@ -40,6 +45,8 @@ class AgentSwitchAPI(
         AgentSwitchAPI(endpoints, transport, token).also {
             it.requestTimeout = requestTimeout
             it.browserKey = browserKey
+            it.cache = cache
+            it.coalescer = coalescer
         }
 
     companion object {
@@ -190,14 +197,58 @@ class AgentSwitchAPI(
         timeout: Duration? = null,
         contentType: String = "application/json",
     ): T {
-        val endpoint = endpoints.endpoint()
-        val (data, response) = try {
-            transport.send(request(method, endpoint, path, query, body, timeout = timeout, contentType = contentType))
-        } catch (error: APIError) {
-            if (error.isNetworkFailure) endpoints.reportFailure(endpoint)
-            throw error
-        }
+        val (data, response) = exchange(method, path, query, body, timeout = timeout, contentType = contentType)
         return decode(data, response, reply)
+    }
+
+    /**
+     * One request and its answer, as raw bytes. The wait grows with how slow the path is (LinkHealth); an ordinary
+     * request's time is reported back, a long one's (an upload, a slow write) is not, as its time is the Mac's work.
+     * A GET asked while the same one is on its way shares it (ReadCoalescer); a page's first read is kept (ResponseCache).
+     */
+    suspend fun exchange(
+        method: String,
+        path: List<String>,
+        query: List<URLQueryItem>,
+        body: ByteArray?,
+        headers: Map<String, String> = emptyMap(),
+        timeout: Duration? = null,
+        contentType: String = "application/json",
+    ): Pair<ByteArray, HTTPResponse> {
+        val endpoint = endpoints.endpoint()
+        val base = timeout ?: requestTimeout
+        val wait = endpoints.timeout(base)
+        var req = request(method, endpoint, path, query, body, timeout = wait, contentType = contentType)
+        if (headers.isNotEmpty()) req = req.copy(headers = req.headers + headers)
+        val ordinary = base <= requestTimeout
+        val send: suspend () -> Pair<ByteArray, HTTPResponse> = {
+            val start = System.nanoTime()
+            try {
+                val answer = transport.send(req)
+                if (ordinary) endpoints.reportAnswer(endpoint, (System.nanoTime() - start) / 1e9)
+                answer
+            } catch (error: APIError) {
+                if (error.isNetworkFailure) endpoints.reportFailure(endpoint)
+                throw error
+            }
+        }
+        val coalescer = coalescer
+        val answer = if (method == "GET" && body == null && coalescer != null) {
+            coalescer.run("${req.url}|${headers.toSortedMap()}", send)
+        } else {
+            send()
+        }
+        val cache = cache
+        if (method == "GET" && answer.second.statusCode == 200 && cache != null && com.agentswitch.kit.storage.ResponseCache.keeps(path, query)) {
+            cache.save(answer.first, path)
+        }
+        return answer
+    }
+
+    /** What the cache kept for a page's first read, decoded, and when it came (ms); null where nothing is kept or it no longer reads. */
+    fun <T> cached(path: List<String>, reply: KSerializer<T>): Pair<T, Long>? {
+        val kept = cache?.load(path) ?: return null
+        return try { KitJson.decodeFromString(reply, String(kept.first, Charsets.UTF_8)) to kept.second } catch (_: Exception) { null }
     }
 }
 

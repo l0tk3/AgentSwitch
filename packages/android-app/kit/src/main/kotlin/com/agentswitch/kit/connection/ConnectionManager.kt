@@ -80,8 +80,8 @@ class ConnectionManager(
     data class LastReport(val at: Long, val reports: List<ProbeReport>)
 
     companion object {
-        /** Retry delays while unreachable: 2 s doubling to 30 s, then every 30 s for as long as it takes. */
-        val standardRetry = ReconnectPolicy(initial = 2.seconds, maximum = 30.seconds)
+        /** Retry delays while unreachable: 1 s doubling to 30 s, then every 30 s for as long as it takes. */
+        val standardRetry = ReconnectPolicy(initial = 1.seconds, maximum = 30.seconds)
     }
 
     private val lock = Any()
@@ -104,6 +104,32 @@ class ConnectionManager(
         private set
 
     val current: ConnectionState get() = synchronized(lock) { state }
+
+    /** How the address in use fares (LinkHealth): its answers' times, the failures since the last answer. */
+    var health: LinkHealth = LinkHealth()
+        get() = synchronized(lock) { field }
+        private set
+    private val slowObservers = LinkedHashMap<UUID, Channel<Boolean>>()
+    private var toldSlow = false
+
+    /** Whether the line is to say Slow, starting with now (the newest kept for a slow collector). Collect it once. */
+    fun slowness(): Flow<Boolean> {
+        val id = UUID.randomUUID()
+        val channel = Channel<Boolean>(1, BufferOverflow.DROP_OLDEST)
+        synchronized(lock) {
+            channel.trySend(state.endpoint != null && health.slow)
+            if (stopped) channel.close() else slowObservers[id] = channel
+        }
+        return channel.consumeAsFlow().onCompletion { synchronized(lock) { slowObservers.remove(id) } }
+    }
+
+    /** Called with the lock held. */
+    private fun tellSlow() {
+        val now = state.endpoint != null && health.slow
+        if (now == toldSlow) return
+        toldSlow = now
+        for (channel in slowObservers.values) channel.trySend(now)
+    }
 
     /** State changes, starting with the current one (the newest 8 kept for a slow collector). Collect it once. */
     fun states(): Flow<ConnectionState> {
@@ -135,9 +161,33 @@ class ConnectionManager(
         synchronized(lock) { this.book = book }
     }
 
+    /**
+     * A request to [endpoint] got no answer. The address is kept — the next request tries it again — until LinkHealth
+     * gives it up (three in a row, or 45 s of them); meanwhile the line says Slow.
+     */
     override suspend fun reportFailure(endpoint: APIEndpoint) {
-        synchronized(lock) { if (state.endpoint == endpoint) set(ConnectionState.Idle) }
+        synchronized(lock) {
+            if (state.endpoint != endpoint) return
+            val (next, drop) = health.failed(now())
+            if (drop) {
+                health = LinkHealth()
+                set(ConnectionState.Idle)
+            } else {
+                health = next
+            }
+            tellSlow()
+        }
     }
+
+    override suspend fun reportAnswer(endpoint: APIEndpoint, seconds: Double) {
+        synchronized(lock) {
+            if (state.endpoint != endpoint) return
+            health = health.answered(seconds)
+            tellSlow()
+        }
+    }
+
+    override suspend fun timeout(base: Duration): Duration = health.timeout(base)
 
     /** Runs a selection (or joins the one in progress). */
     suspend fun reselect(): ConnectionState {
@@ -178,7 +228,14 @@ class ConnectionManager(
     private fun finish(result: ConnectionState) {
         synchronized(lock) {
             inflight = null
+            val endpoint = result.endpoint
+            if (endpoint != null && (endpoint != state.endpoint || health.strikes > 0)) {
+                // A probe is two requests (/healthz, /me): half its time is one answer's.
+                val probe = lastReport?.reports?.firstOrNull { it.endpoint == endpoint }?.seconds
+                health = LinkHealth(rtt = probe?.let { it / 2 })
+            }
             set(result)
+            tellSlow()
             scheduleRetry(result)
         }
     }
@@ -192,7 +249,11 @@ class ConnectionManager(
         val before = current
         if (before == ConnectionState.Unauthorized) return before
         val endpoint = before.endpoint ?: return reselect()
-        if (prober.probe(endpoint, token = null) == ProbeOutcome.Ok) return current
+        // Asked twice before it is given up: one probe lost on a slow path is not a gone Mac.
+        repeat(2) {
+            if (current.endpoint != endpoint) return@repeat
+            if (prober.probe(endpoint, token = null) == ProbeOutcome.Ok) return current
+        }
         synchronized(lock) { if (state.endpoint == endpoint) set(ConnectionState.Idle) }
         return reselect()
     }
@@ -250,6 +311,8 @@ class ConnectionManager(
             running = inflight
             for (channel in observers.values) channel.close()
             observers.clear()
+            for (channel in slowObservers.values) channel.close()
+            slowObservers.clear()
         }
         running?.cancel()
     }

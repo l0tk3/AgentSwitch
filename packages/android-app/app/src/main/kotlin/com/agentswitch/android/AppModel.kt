@@ -74,6 +74,8 @@ class AppModel(
     /** Where files wait on their way to the Mac or to be shared (the cache directory); null: the JVM's temporary one. */
     tempDir: java.io.File? = null,
 ) {
+    /** The app's cache directory: the pages' kept first reads go under it (ResponseCache); null in a preview. */
+    private val cacheDir: java.io.File? = tempDir
     /** Every paired Mac; the app talks to the current one only (app-v0 §5 多台 Mac). */
     var macs: PairedMacs by mutableStateOf(PairedMacs())
         private set
@@ -200,7 +202,17 @@ class AppModel(
     val deviceName: String get() = services?.deviceName ?: "Android"
 
     /** What the connection line says now (连接中 · 重连中 · 无法连接（第 N 次）· 未找到 Mac · 配对已失效). */
-    val connectionPhase: ConnectionPhase get() = connectionProgress.phase(connection)
+    val connectionPhase: ConnectionPhase get() = connectionProgress.phase(connection, slow = connectionSlow)
+
+    /** Answers come late or one was lost (LinkHealth): the line says Slow, not Unreachable. */
+    var connectionSlow: Boolean by mutableStateOf(false)
+        private set
+
+    /** The connection line is shown: no address in use, or a slow one. */
+    val showsConnectionLine: Boolean get() = connection.endpoint == null || connectionSlow
+
+    /** The pages show what was kept from an earlier run (ResponseCache), from then (ms): said after the state. */
+    val keptAt: Long? get() = terminals.keptAt ?: rooms.keptAt
 
     /** Reads what was saved and connects to the current Mac. Once, when the process starts. */
     fun start() {
@@ -249,6 +261,7 @@ class AppModel(
         stopConnection()
         resetSession()
         try { vault.delete(old.tokenAccount) } catch (_: Exception) { /* nothing was kept */ }
+        cacheDir?.let { com.agentswitch.kit.storage.ResponseCache.forMac(it, old.fingerprint).clear() }
         save(macs.removing(old.fingerprint))
         connectCurrent()
     }
@@ -311,10 +324,16 @@ class AppModel(
         stopConnection()
         val manager = ConnectionManager(book = profile, token = token, discovery = services?.discovery(), prober = HTTPEndpointProber(transport))
         this.manager = manager
-        api = AgentSwitchAPI(endpoints = manager, transport = transport, token = token)
+        api = AgentSwitchAPI(endpoints = manager, transport = transport, token = token).also {
+            // The pages' first reads kept for the next start and for no network; the same read asked twice shares one.
+            it.cache = cacheDir?.let { dir -> com.agentswitch.kit.storage.ResponseCache.forMac(dir, profile.fingerprint) }
+            it.coalescer = com.agentswitch.kit.storage.ReadCoalescer()
+        }
+        connectionSlow = false
         watcher = scope.launch {
             services?.paths()?.let { manager.startMonitoring(it) }
             launch { manager.states().collect { connectionChanged(manager, it) } }
+            launch { manager.slowness().collect { if (manager === this@AppModel.manager) connectionSlow = it } }
             manager.reselect()
         }
     }

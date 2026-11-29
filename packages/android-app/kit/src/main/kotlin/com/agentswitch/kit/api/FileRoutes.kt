@@ -84,15 +84,7 @@ internal suspend fun <T> AgentSwitchAPI.versioned(
     etag: String?,
     reply: KSerializer<T>,
 ): Pair<T, String?>? {
-    val endpoint = endpoints.endpoint()
-    var req = request("GET", endpoint, path, query, null)
-    if (etag != null) req = req.copy(headers = req.headers + ("If-None-Match" to etag))
-    val (data, response) = try {
-        transport.send(req)
-    } catch (error: APIError) {
-        if (error.isNetworkFailure) endpoints.reportFailure(endpoint)
-        throw error
-    }
+    val (data, response) = exchange("GET", path, query, null, headers = if (etag != null) mapOf("If-None-Match" to etag) else emptyMap())
     if (response.statusCode == 304) return null
     val value = AgentSwitchAPI.decode(data, response, reply)
     return value to response.header("ETag")

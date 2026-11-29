@@ -121,7 +121,7 @@ fun RoomsTab() {
                 LazyColumn(Modifier.fillMaxSize()) {
                     item("top") {
                         Column(Modifier.fillMaxWidth().padding(top = Theme.Space.m)) {
-                            if (model.connection.endpoint == null) ConnectionBanner(Modifier.padding(horizontal = Theme.Space.l).padding(bottom = Theme.Space.m))
+                            if (model.showsConnectionLine) ConnectionBanner(Modifier.padding(horizontal = Theme.Space.l).padding(bottom = Theme.Space.m))
                             store.error?.let { Text(it, Modifier.padding(horizontal = Theme.Space.l).padding(bottom = Theme.Space.m), color = Theme.failed, style = plain(13)) }
                             if (store.unsupported) {
                                 Text("这台 Mac 上的 AgentSwitch 还没有 Chat Room。请先在 Mac 上更新。", Modifier.padding(horizontal = Theme.Space.l).padding(top = 40.dp), color = Theme.secondaryInk, style = plain(13))

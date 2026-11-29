@@ -158,6 +158,7 @@ private fun MacHeader(modifier: Modifier) {
     val phase = model.connectionPhase
     val color = when (phase) {
         is ConnectionPhase.Connected -> Theme.done
+        is ConnectionPhase.Slow -> Theme.waiting
         ConnectionPhase.Connecting, ConnectionPhase.Reconnecting -> Theme.secondaryInk
         is ConnectionPhase.Failing, ConnectionPhase.Lost -> Theme.waiting
         ConnectionPhase.Unpaired, ConnectionPhase.CertificateChanged -> Theme.failed

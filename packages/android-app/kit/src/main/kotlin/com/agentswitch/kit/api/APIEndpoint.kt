@@ -103,6 +103,10 @@ data class APIEndpoint(val host: String, val port: Int, val kind: EndpointKind) 
 interface EndpointProviding {
     suspend fun endpoint(): APIEndpoint
     suspend fun reportFailure(endpoint: APIEndpoint)
+    /** An answer from [endpoint] that took [seconds] (a request of the ordinary kind; LinkHealth). */
+    suspend fun reportAnswer(endpoint: APIEndpoint, seconds: Double) {}
+    /** How long to wait for a request whose own limit is [base], on the path as it fares now. */
+    suspend fun timeout(base: kotlin.time.Duration): kotlin.time.Duration = base
 }
 
 /** Always the same endpoint (pairing, tests). */

@@ -119,8 +119,29 @@ class ConnectionManagerTests {
         assertEquals(EndpointKind.Lan, first.kind)
         prober.set("192.168.1.5", ProbeOutcome.Unreachable("left home"))
         manager.reportFailure(first)
+        assertEquals(first, manager.endpoint(), "one lost answer: the same address is tried again")
+        assertTrue(manager.health.slow, "and the line says Slow")
+        manager.reportFailure(first)
+        manager.reportFailure(first)
         val second = manager.endpoint()
-        assertEquals("100.101.102.103", second.host)
+        assertEquals("100.101.102.103", second.host, "the third in a row gives it up")
+    }
+
+    /** User #801: a Tailscale path relayed through DERP answers in a second or more. Waits grow with it, and an answer clears the failures. */
+    @Test
+    fun aSlowPathWaitsLongerAndAnAnswerClearsTheFailures() = runTest {
+        val prober = FakeProber(mapOf("192.168.1.5" to ProbeOutcome.Ok))
+        val manager = manager(book, prober)
+        val e = manager.endpoint()
+        repeat(6) { manager.reportAnswer(e, 3.0) }
+        val wait = manager.timeout(kotlin.time.Duration.parse("15s"))
+        assertTrue(wait > kotlin.time.Duration.parse("15s"))
+        assertTrue(wait <= kotlin.time.Duration.parse("60s"))
+        manager.reportFailure(e)
+        manager.reportFailure(e)
+        manager.reportAnswer(e, 0.05)
+        manager.reportFailure(e)
+        assertEquals(e, manager.endpoint(), "two failures, an answer, one more: not three in a row")
     }
 
     /**
@@ -139,7 +160,7 @@ class ConnectionManagerTests {
         assertEquals(listOf("100.101.102.103", "mac.tail1234.ts.net"), learned.tailnet)
         manager.update(book = learned)
         prober.set("192.168.1.5", ProbeOutcome.Unreachable("mobile data"))
-        manager.reportFailure(home)
+        repeat(LinkHealth.strikesToDrop) { manager.reportFailure(home) }
         val away = manager.endpoint()
         assertEquals(APIEndpoint(host = "100.101.102.103", port = 4713, kind = EndpointKind.Tailnet), away)
     }

@@ -12,6 +12,9 @@ import kotlin.time.Duration.Companion.minutes
 sealed class ConnectionPhase {
     data class Connected(val endpoint: APIEndpoint) : ConnectionPhase()
 
+    /** Connected, but answers come late or one was lost (LinkHealth): not Offline, the same address is kept. */
+    data class Slow(val endpoint: APIEndpoint) : ConnectionPhase()
+
     /** The first connection since the app started. */
     data object Connecting : ConnectionPhase()
 
@@ -31,6 +34,7 @@ sealed class ConnectionPhase {
     val text: String
         get() = when (this) {
             is Connected -> "Connected · ${endpoint.kind.lineTitle}"
+            is Slow -> "Slow · ${endpoint.kind.lineTitle}"
             Connecting -> "Connecting"
             Reconnecting -> "Reconnecting"
             is Failing -> "Unreachable · Try $attempt"
@@ -65,8 +69,8 @@ data class ConnectionProgress(
         ConnectionState.Idle, ConnectionState.Selecting, ConnectionState.Unauthorized, is ConnectionState.PinMismatch -> this
     }
 
-    fun phase(state: ConnectionState, now: Long = System.currentTimeMillis()): ConnectionPhase = when (state) {
-        is ConnectionState.Connected -> ConnectionPhase.Connected(state.value)
+    fun phase(state: ConnectionState, slow: Boolean = false, now: Long = System.currentTimeMillis()): ConnectionPhase = when (state) {
+        is ConnectionState.Connected -> if (slow) ConnectionPhase.Slow(state.value) else ConnectionPhase.Connected(state.value)
         ConnectionState.Unauthorized -> ConnectionPhase.Unpaired
         is ConnectionState.PinMismatch -> ConnectionPhase.CertificateChanged
         ConnectionState.Idle, ConnectionState.Selecting, ConnectionState.Unreachable -> {

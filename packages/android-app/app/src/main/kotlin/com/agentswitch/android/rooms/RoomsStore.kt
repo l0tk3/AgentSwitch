@@ -52,6 +52,10 @@ class RoomsStore {
 
     private var etag: String? = null
 
+    /** The list shown is the one kept from an earlier run (ResponseCache), from then (ms); null once a read came. */
+    var keptAt: Long? by mutableStateOf(null)
+        private set
+
     /** Told of each list read from the Mac (null: none to show — another Mac, or one without Chat Room): the home
      *  screen's Channels widget keeps its copy by it (widget/ChannelsFeed.kt). The sample screens' lists are not told. */
     var onList: ((RoomList?) -> Unit)? = null
@@ -107,9 +111,12 @@ class RoomsStore {
     suspend fun refresh(api: AgentSwitchAPI?) {
         if (api == null) return
         val asked = generation
+        // The list as it was last time, while this read is on its way (ResponseCache).
+        if (list == null) api.cached(listOf("rooms"), RoomList.serializer())?.let { list = it.first; keptAt = it.second }
         try {
             val fresh = api.rooms(etag)
             if (asked != generation) return
+            keptAt = null
             if (fresh != null) { list = fresh.first; etag = fresh.second; onList?.invoke(fresh.first) }
             unsupported = false
             error = null
@@ -167,6 +174,7 @@ class RoomsStore {
         generation += 1
         if (list != null) onList?.invoke(null)
         list = null
+        keptAt = null
         attention = null
         avatars = null
         attentionTracker.reset()
@@ -432,6 +440,8 @@ class RoomPageModel(val id: String, detail: RoomDetail? = null, files: RoomFiles
 
     suspend fun refresh(api: AgentSwitchAPI?) {
         if (api == null || gone) return
+        // The room as it was last time, while this read is on its way (ResponseCache).
+        if (detail == null) api.cached(listOf("rooms", id), RoomDetail.serializer())?.let { detail = it.first; keep(it.first.messages) }
         try {
             val fresh = api.room(id, etag)
             if (fresh != null) {

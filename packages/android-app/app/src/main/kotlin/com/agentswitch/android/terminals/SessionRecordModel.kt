@@ -85,6 +85,8 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
                     demo?.let { take(it(harness, id)) }
                     return
                 }
+                // The record as it was last time, while this read is on its way (ResponseCache).
+                if (!loaded) api.cached(listOf("sessions", harness, id, "record"), com.agentswitch.kit.api.SessionRecord.serializer())?.let { take(it.first) }
                 try {
                     val page = api.sessionRecord(harness, id)
                     if (id != sessionId) return

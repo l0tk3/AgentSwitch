@@ -670,7 +670,7 @@ fun TerminalsTab() {
                 },
             ) {
                 LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(horizontal = Theme.Space.l, vertical = Theme.Space.m)) {
-                    if (model.connection.endpoint == null) item(key = "banner") { ConnectionBanner(Modifier.padding(bottom = Theme.Space.m)) }
+                    if (model.showsConnectionLine) item(key = "banner") { ConnectionBanner(Modifier.padding(bottom = Theme.Space.m)) }
                     store.error?.let { item(key = "error") { Text(it, Modifier.padding(bottom = Theme.Space.m), color = Theme.failed, style = plain(13)) } }
                     if (store.list != null && folders.isEmpty() && state.query.isEmpty()) {
                         item(key = "empty") { Text("尚无终端。点 New 在 Mac 上启动 agent。", Modifier.padding(top = 40.dp), color = Theme.secondaryInk, style = plain(13)) }
