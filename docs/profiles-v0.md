@@ -15,6 +15,23 @@
 
 **Codex 的隔离 Profile（2026-11-22）。** 此前 Codex 的账号配置只隔了登录：`config.toml`、`AGENTS.md`、技能、规则、提示词、插件和会话都链接到 `~/.codex`（§6.2）。现在 `POST /profiles` 新建的 Codex 账号配置和 Claude Code 的一样有一个完全自己的目录（`isolated`）：什么都不链接，`sessions`、`archived_sessions` 是它自己的；新建时可以从这台机器自己的 Codex 复制一份 `config.toml`、`AGENTS.md`、`skills`、`rules`、`prompts`、`plugins`（`copyCodex`，可选项由 `GET /profiles/codex/copy-options` 给出名字；只复制普通文件和目录，链接不跟、不带；登录、会话、状态库从不复制），之后不随 Default 变化，启动前也不再补链接（`keepLinked`）；导入 auth.json 同样不链接任何东西。终端的环境只留基础变量（与 Claude Code 的隔离配置同一份白名单，`HOME` 仍是用户自己的）。会话列表把这些目录一并读（`codexProfileSessions`），线程名按记录所在的那个家目录的状态库读。跨 Profile 继续且有一边是隔离的：线程的记录文件（一个线程可能有几个）原样移到目标的 `sessions` 下同样的日期目录里，**ID 不变**——Codex 的 ID 在文件名、记录头和它自己的库里，换了就成了另一个线程；实测 0.171：全新的家目录里放进一个别处的 rollout，`thread/read` 按 ID 读得到。已有的 Codex 配置不迁移（仍是链接的那种）；按 key 付费的 Codex 配置仍在 `~/.codex` 里运行，没有隔离。
 
+**Codex 的 key 配置也隔离，旧配置可改成独立（2026-11-29，用户 #858：AGENTS.md、skills、rules、prompts、plugins 和会话记录也按照 Claude 的方式做）。**
+- **新建 key 配置**：和账号配置一样有自己的目录（`isolated`）。`sessions`、`archived_sessions` 是它自己的，`AGENTS.md`、`skills`、`rules`、`prompts`、`plugins`、`config.toml` 都不链接。新建时可以勾「从本机 Codex 复制」（`copyCodex`，默认都不勾）。
+  - key 照旧由它自己向服务取，地址和中转模型目录（§3.6.1 的 `model_catalog_json`）也照旧带上。
+  - 在自己的目录里启动时，不再强制用 OpenAI 自己的 provider，用的是 key 的那个。
+  - 新目录里还没有 Codex 自己的 `models_cache.json` 时，模型目录的格式取本机 `~/.codex` 的那份。
+  - 旧版界面不传 `copyCodex` 时，仍和以前一样在 `~/.codex` 里运行。
+- **旧配置改成独立**（`POST /profiles/codex/:id/isolate`，Mac 上配置行菜单里的 `Make Independent…`，确认一次）：适用于 2026-11-22 以前建的链接型账号配置，以及在 `~/.codex` 里运行的 key 配置。不自动迁移，用户点了才改。
+  - 每个指向 `~/.codex` 的链接只删链接本身（`unlinkSync`），从不删它指向的东西。
+  - 勾中的项（`carry`，确认框里默认全勾，免得突然少了东西）复制一份当前内容过去；没勾的就空着。
+  - `sessions`、`archived_sessions` 变成它自己的空目录。
+  - 服务记下的「在这个配置下开过的线程」（`sessionProfiles`），把记录从 `~/.codex/sessions` 移到它自己的 `sessions` 下同样的日期目录，**ID 不变**（`moveCodexSession`，和跨配置继续时的移动是同一套）。拿不准归属的线程留在原处。
+  - `~/.codex` 里除了这些被移走的线程，别的都不改、不删。
+  - 有 Codex 终端在这个配置下运行时拒绝（409），因为它正写着线程。确认框里可以先结束这些终端再改（`endTerminals`）。
+  - 已经独立的配置再点一次，什么也不做。
+- 改完以后：会话列表读它自己的 `sessions`（`codexSessionRoots` 按 `isolated` 收），Add-Ons 页按它自己的目录列，Resume As / Continue As 跨配置时照常移动线程。
+- 验证：daemon `tests/codexIsolate.test.ts`，全部用临时目录：新建 key 配置的目录和复制、启动参数（provider 和模型目录）、链接型配置改独立后的链接、复制、线程移动，以及 `~/.codex` 原样、key 配置改独立、接口拒绝未知配置和不认识的复制项。Mac `CodexIsolateTests`，图 `-designPreviewOnly profiles` 里的 `codex-isolate*.png`。
+
 **非 Default 配置下 agent 不上报自己的情况（2026-11-22）。** 查过 Claude Code 2.1.330 的二进制与 Codex 0.171.0 的源码：两家默认都不把取自硬件的标识发给厂商，各自的随机标识（`userID`、`installation_id`）在配置目录里、已按配置分开；能把同一台机器上的两个配置连起来的是遥测里的机器特征和仓库信息。能用开关关掉的现在都关：Claude Code 在任何有自己目录的配置下设 `DISABLE_ERROR_REPORTING=1`（进程环境与叠加的 settings 的 `env` 各一份，同 `DISABLE_TELEMETRY`；遥测本身仍由 §3.7 的开关管）；Codex 在任何非 Default 配置下带 `-c analytics.enabled=false -c feedback.enabled=false -c check_for_update_on_startup=false`（`launch.ts` `CODEX_QUIET`；用启动参数而不写 config.toml，因为旧配置的 config.toml 是链接到本机那一份的）。Default 不动。开关管不到的仍然会发：每次请求里的当前目录（含用户名）、Claude Code 提示词里的 git 用户名与分支和提交、Codex 请求元数据里的仓库根路径与远程地址和提交哈希、系统版本与架构。
 
 **Add-Ons：每个配置装了什么（2026-11-22，第一版，仅 Mac、仅本机）。** 用户：每个agent的 mcp和skill 有什么管理方式吗……可以选中profile输入安装mcp的命令给指定profile安装mcp然后可以指定profile禁用 删除mcp。样子见 `docs/design/concepts/profile-addons.html`（三稿：一稿是对比表，配置一多就排不下；现在左边是可过滤、可勾选的配置列表，右边勾一个是带开关的清单，勾多个或不勾是每项一行、写明在几个配置里）。设置侧栏 `Add-Ons`（`AddonsView.swift`），服务 `profiles/addons.ts` 与 `GET /profiles/addons?agent=`、`POST /profiles/addons/{mcp/install,mcp/remove,mcp/switch,copy,remove}`（改动只收本机请求）。

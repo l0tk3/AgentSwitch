@@ -59,6 +59,24 @@ export function mountProfiles(app: Hono<any>, deps: ApiDeps): void {
     try { store.setCodexAuth(id, body.data.content); return c.json({ agents: store.all() }); }
     catch (err) { const f = failed(err); return c.json({ error: f.error }, f.status); }
   });
+  // A Codex profile made before profiles had folders of their own, given one now (user #858): only when the user asks,
+  // and with no terminal running under it — its thread is being written where it is. `carry`: what of the Mac's own
+  // Codex it takes a copy of; `endTerminals` as above.
+  app.post("/profiles/codex/:id/isolate", async (c) => {
+    const body = await parseBody(c, z.object({ carry: z.array(z.enum(CODEX_COPYABLE)).max(CODEX_COPYABLE.length).default([]), endTerminals: z.boolean().optional() }));
+    if (!body.ok) return c.json({ error: body.error }, 400);
+    const id = c.req.param("id");
+    if (!store.nameOf("codex", id)) return c.json({ error: "no such profile" }, 404);
+    const host = deps.terminals?.host;
+    const using = () => host?.list().filter((t) => t.harness === "codex" && (t.profile?.id ?? DEFAULT_PROFILE) === id && t.status !== "exited") ?? [];
+    if (using().length && body.data.endTerminals) {
+      await Promise.all(using().map((t) => host!.stopped(t.id).catch(() => undefined)));
+      if (using().length) return c.json({ error: "终端尚未退出，请稍后重试。", terminalsInUse: using().length }, 409);
+    }
+    if (using().length) return c.json({ error: "请先结束使用这个 Profile 的 Codex 终端，再改成独立目录。", terminalsInUse: using().length }, 409);
+    try { const { moved } = store.isolateCodex(id, body.data.carry); return c.json({ moved, agents: store.all() }); }
+    catch (err) { const f = failed(err); return c.json({ error: f.error }, f.status); }
+  });
   app.get("/profiles/health", (c) => c.json({ health: deps.profileHealth?.current() ?? {} }));
   app.post("/profiles/:agent/:id/health", async (c) => {
     const agent = Agent.safeParse(c.req.param("agent"));
@@ -105,7 +123,8 @@ export function mountProfiles(app: Hono<any>, deps: ApiDeps): void {
       if (body.data.kind === "api") {
         if (!body.data.api?.key) return c.json({ error: "a profile that pays by a key needs the key" }, 400);
         if (!deps.apiKeys) return c.json({ error: "this service cannot keep an API key" }, 503);
-        const profile = await deps.apiKeys.create(body.data.agent, body.data.name, { key: body.data.api.key.trim(), baseUrl: body.data.api.baseUrl?.trim() || undefined, model: body.data.api.model?.trim() || undefined }, body.data.api.force === true, isolation);
+        // Codex's has a folder of its own too (user #858), given the copies asked for (none unless asked).
+        const profile = await deps.apiKeys.create(body.data.agent, body.data.name, { key: body.data.api.key.trim(), baseUrl: body.data.api.baseUrl?.trim() || undefined, model: body.data.api.model?.trim() || undefined }, body.data.api.force === true, isolation, body.data.agent === "codex" ? body.data.copyCodex ?? [] : undefined);
         return c.json(made(profile.id), 201);
       }
       // A Codex profile that signs in with an account is made with a folder all its own (2026-11-22), as Claude Code's are.

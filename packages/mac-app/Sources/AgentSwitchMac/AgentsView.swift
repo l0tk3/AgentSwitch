@@ -77,6 +77,8 @@ struct AgentsView: View {
     @State private var proxying: ProfileProxyTarget?
     @State private var renaming: ProfileProxyTarget?
     @State private var importingAuth: AgentProfile?
+    /// A Codex profile without a folder of its own, being given one (user #858).
+    @State private var isolating: AgentProfile?
     @State private var keying: ProfileProxyTarget?
     @State private var copying: AgentProfile?
     @State private var paying: ProfileProxyTarget?
@@ -203,6 +205,9 @@ struct AgentsView: View {
         .sheet(item: $importingAuth) { profile in
             CodexAuthSheet(profile: profile) { profiles = $0 }
         }
+        .sheet(item: $isolating) { profile in
+            CodexIsolateSheet(profile: profile) { profiles = $0 }
+        }
         .sheet(item: $proxying) { target in
             ProfileProxySheet(agent: target.agent, profile: target.profile) { agents in profiles = agents }
         }
@@ -286,7 +291,7 @@ struct AgentsView: View {
                             copies: { profile in copying = profile },
                             apiKey: { profile in paying = ProfileProxyTarget(agent: agent, profile: profile) },
                             resetIdentity: profileNodeID == nil ? { change(.claude) { try await $0.resetDefaultClaudeIdentity() } } : nil,
-                            authJSON: { importingAuth = $0 }, health: health, checkingHealth: checkingHealth,
+                            authJSON: { importingAuth = $0 }, makeIndependent: { isolating = $0 }, health: health, checkingHealth: checkingHealth,
                             checkHealth: { profile in
                                 let key = "\(agent.id).\(profile.id)"
                                 guard checkingHealth.insert(key).inserted else { return }
@@ -373,6 +378,67 @@ struct CodexAuthSheet: View {
                 Button(busy ? "Saving…" : "Save") { save(endTerminals: false) }.keyboardShortcut(.defaultAction).disabled(busy || empty)
             }
         }.padding(20).frame(width: 580)
+    }
+}
+
+/// A Codex profile given a folder of its own (docs/profiles-v0.md, user #858): what of the Mac's own Codex it takes a
+/// copy of (all, unless unticked: nothing it uses now goes missing), its threads moved into its own sessions. Asked
+/// once; while terminals run under it, they can be ended with it.
+struct CodexIsolateSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.profileNodeID) private var profileNodeID
+    private var profileClient: DaemonClient { model.client(on: profileNodeID) }
+    @Environment(\.dismiss) private var dismiss
+    let profile: AgentProfile
+    let done: ([String: AgentProfiles]) -> Void
+    @State private var options: [String]?
+    @State private var carry: Set<String> = []
+    @State private var problem: String?
+    @State private var busy = false
+    @State private var inUse = false
+
+    private func go(endTerminals: Bool) {
+        let client = profileClient, chosen = (options ?? []).filter(carry.contains)
+        busy = true
+        problem = nil
+        Task {
+            defer { busy = false }
+            do { done(try await client.isolateCodexProfile(id: profile.id, carry: chosen, endTerminals: endTerminals).agents); dismiss() }
+            catch {
+                if case DaemonError.http(status: 409, _) = error { inUse = true }
+                problem = (error as? DaemonError)?.reason ?? error.localizedDescription
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Make Independent · \(profile.name)").font(.headline)
+            Text("Copy from Default").font(.callout.weight(.semibold))
+            if let options {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(options, id: \.self) { item in
+                        Toggle(item, isOn: Binding(get: { carry.contains(item) }, set: { if $0 { carry.insert(item) } else { carry.remove(item) } }))
+                    }
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+            if let problem { Text(problem).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
+                if inUse { Button("End Terminals and Make Independent") { go(endTerminals: true) }.disabled(busy || options == nil) }
+                Button("Make Independent") { go(endTerminals: false) }.keyboardShortcut(.defaultAction).disabled(busy || options == nil)
+            }
+        }
+        .padding(20).frame(width: 520)
+        .task {
+            let got = (try? await profileClient.codexProfileCopyOptions()) ?? []
+            options = got
+            carry = Set(got)
+        }
     }
 }
 
@@ -694,7 +760,8 @@ struct ProfileNewSheet: View {
             }
             .formStyle(.columns)
             if agent.isClaude { copyChoices }
-            if agent.isCodex, !byKey, !codexOptions.isEmpty {
+            // Codex's profiles that pay by a key have a folder of their own too (user #858): the same choices.
+            if agent.isCodex, !codexOptions.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Copy from Default").font(.callout.weight(.semibold))
                     VStack(alignment: .leading, spacing: 6) {
@@ -756,7 +823,8 @@ struct ProfileNewSheet: View {
             do {
                 if byKey, let site = draft.site(agent: agent) {
                     let ciphertext = try await model.sealProfile(GateSealRequest(label: "profile/api-key", sites: site, value: draft.cleanKey), on: profileNodeID)
-                    done(try await client.createKeyProfile(agent: agent, name: name, ciphertext: ciphertext, baseUrl: draft.cleanBaseUrl, model: draft.cleanModel, telemetry: asked, copyFromDefault: selection))
+                    done(try await client.createKeyProfile(agent: agent, name: name, ciphertext: ciphertext, baseUrl: draft.cleanBaseUrl, model: draft.cleanModel, telemetry: asked, copyFromDefault: selection,
+                                                           copyCodex: agent == "codex" ? codexOptions.filter(codexCopies.contains) : nil))
                 } else {
                     done(try await client.createProfile(agent: agent, name: name, telemetry: asked, copyFromDefault: selection, copyCodex: agent == "codex" ? codexOptions.filter(codexCopies.contains) : nil))
                 }
@@ -929,6 +997,9 @@ struct ProfilesSection: View {
     var apiKey: ((AgentProfile) -> Void)? = nil
     var resetIdentity: (() -> Void)? = nil
     var authJSON: ((AgentProfile) -> Void)? = nil
+    /// A Codex profile made before profiles had folders of their own (linked to the Mac's own, or one paying by a
+    /// key that ran in it) given one (user #858).
+    var makeIndependent: ((AgentProfile) -> Void)? = nil
     var health: [String: ProfileHealth] = [:]
     var checkingHealth: Set<String> = []
     var checkHealth: ((AgentProfile) -> Void)? = nil
@@ -962,6 +1033,10 @@ struct ProfilesSection: View {
             if !profile.isDefault, let telemetry {
                 Toggle("Telemetry", isOn: Binding(get: { !profile.telemetryOff }, set: { telemetry(profile, $0) }))
             }
+        }
+        if agent.isCodex, !profile.isDefault, profile.isolated != true, let makeIndependent {
+            Divider()
+            Button("Make Independent…") { makeIndependent(profile) }
         }
         if profile.isDefault && agent.isClaude, resetIdentity != nil {
             Divider()

@@ -170,6 +170,11 @@ enum DesignPreview {
                     let dark = NSAppearance(named: .darkAqua)
                     let checked = AgentProfile(id: "abc123def0", name: "work", proxy: BrowserProxy(server: "http://proxy.example:8080", username: "me", sealed: true), exit: ProfileExit(ip: "203.0.113.9", place: "Tokyo"))
                     try await renderSheet(ProfileProxySheet(agent: .claude, profile: checked) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-proxy.png"))
+                    // A Codex profile without a folder of its own, given one (user #858): every copy ticked to begin with.
+                    for (suffix, look) in [("-dark", dark), ("", NSAppearance(named: .aqua))] {
+                        try await renderSheet(CodexIsolateSheet(profile: AgentProfile(id: "c0dex00001", name: "team")) { _ in }, model: model, appearance: look,
+                                              to: directory.appendingPathComponent("codex-isolate\(suffix).png"))
+                    }
                     let down = AgentProfile(id: "abc123def0", name: "work", proxy: BrowserProxy(server: "socks5://10.0.0.2:1080"))
                     try await renderSheet(ProfileProxySheet(agent: .claude, profile: down, problem: "经这个代理连不出去（the proxy answered 502）。") { _ in }, model: model, appearance: dark,
                                           to: directory.appendingPathComponent("profile-proxy-down.png"))

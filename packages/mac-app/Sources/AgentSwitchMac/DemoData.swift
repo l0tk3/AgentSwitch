@@ -254,6 +254,7 @@ struct DemoTransport: HTTPTransport {
         case ("POST", "/local/console-link"): body = ["path": "/"]
         // Settings › Add-Ons (AddonsView): a few made-up profiles and what each has.
         case ("GET", "/profiles"): body = DemoData.profilesJSON
+        case ("GET", "/profiles/codex/copy-options"): body = ["items": ["config.toml", "AGENTS.md", "skills", "rules", "prompts", "plugins"]]
         case ("GET", "/profiles/addons"): body = DemoData.addonsJSON(agent: URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "agent" }?.value ?? "claude-code")
         // The Dispatch page: the dispatch as a fresh install has it, turned off.
         case ("GET", "/dispatch/desk"):

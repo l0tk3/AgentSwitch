@@ -10,7 +10,7 @@ import type { ClaudeCopies } from "./claudeCopies.js";
  *  settings. What the gate adds is that the key at rest is a ciphertext, and that it opens for one address only. */
 
 import { fetchVia, type ProxyWay } from "../util/viaProxy.js";
-import { API_HOME, apiSite, type Profile, type ProfileAgent, type ProfileApi, type ProfileKind } from "./store.js";
+import { API_HOME, apiSite, type CodexCopy, type Profile, type ProfileAgent, type ProfileApi, type ProfileKind } from "./store.js";
 
 /** The gate's answer for a ciphertext it may open for one of `sites` (browser/fill.ts `FillResolver`, as the service
  *  wires it). */
@@ -22,7 +22,7 @@ const CIPHERTEXT = /^(?:asv:1:|enc:v1:)[A-Za-z0-9_=-]{16,}$/;
 export type ApiKeyStore = {
   apiOf(agent: ProfileAgent, id: string): ProfileApi | null;
   setApi(agent: ProfileAgent, id: string, api: ProfileApi): void;
-  create(agent: ProfileAgent, name: string, kind: ProfileKind, api?: ProfileApi, isolation?: ClaudeCopies): Profile;
+  create(agent: ProfileAgent, name: string, kind: ProfileKind, api?: ProfileApi, isolation?: ClaudeCopies, codexCopies?: readonly CodexCopy[]): Profile;
 };
 
 export class ApiKeyError extends Error {}
@@ -157,12 +157,12 @@ export class ApiKeys {
 
   /** A new profile that pays by `api.key`, a ciphertext sealed for where the key is sent. Refused before anything is
    *  made when the gate will not open it for that address. */
-  async create(agent: ProfileAgent, name: string, api: ProfileApi, force = false, isolation?: ClaudeCopies): Promise<Profile> {
+  async create(agent: ProfileAgent, name: string, api: ProfileApi, force = false, isolation?: ClaudeCopies, codexCopies?: readonly CodexCopy[]): Promise<Profile> {
     const key = await this.open(agent, api.key, api.baseUrl);
-    if (force) return this.o.store.create(agent, name, "api", api, isolation);
+    if (force) return this.o.store.create(agent, name, "api", api, isolation, codexCopies);
     const at = await this.address(agent, api.baseUrl, key, null);
     await this.offered(agent, at.models, api.model);
-    return this.o.store.create(agent, name, "api", { ...api, baseUrl: at.baseUrl, ...(at.models ? { models: at.models } : {}) }, isolation);
+    return this.o.store.create(agent, name, "api", { ...api, baseUrl: at.baseUrl, ...(at.models ? { models: at.models } : {}) }, isolation, codexCopies);
   }
 
   /** What the address says before it is kept: refused when it answers with a web page; the address with `/v1` added

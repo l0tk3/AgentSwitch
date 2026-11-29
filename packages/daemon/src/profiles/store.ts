@@ -12,10 +12,11 @@
  *  rules. No account identity is copied into a new profile. See docs/profiles-v0.md for the isolation boundary. */
 
 import type { AddonPlace } from "./addons.js";
+import { moveCodexSession } from "./context.js";
 import { DEFAULT_DIRECT, directRule } from "../util/directRules.js";
 import { changeClaudeCopies, claudeCopyOptions, claudeCopyState, prepareClaudeCopies, type ClaudeCopies, type ClaudeCopyList } from "./claudeCopies.js";
 import { randomBytes } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -407,7 +408,7 @@ export class ProfileStore {
    *  kind made until 2026-11-22, whose settings and sessions are the Mac's own, linked. */
   create(agent: ProfileAgent, name: string, kind: ProfileKind, api?: ProfileApi, isolation?: ClaudeCopies, codexCopies?: readonly CodexCopy[]): Profile {
     if (isolation && agent !== "claude-code") throw new ProfileError("invalid", "these copies are Claude Code's");
-    if (codexCopies && (agent !== "codex" || kind !== "subscription")) throw new ProfileError("invalid", "only a Codex profile that signs in with an account has a folder of its own");
+    if (codexCopies && agent !== "codex") throw new ProfileError("invalid", "these copies are Codex's");
     if (codexCopies?.some((name) => !CODEX_COPYABLE.includes(name))) throw new ProfileError("invalid", "not something a Codex profile can be given a copy of");
     const copyConfiguration = isolation ? prepareClaudeCopies(this.userHome, isolation) : null;
     if (!PROFILE_KINDS[agent]?.includes(kind)) throw new ProfileError("invalid", PROFILE_KINDS[agent] ? `a ${agent} profile cannot sign in that way yet` : "this agent has `Default` alone so far");
@@ -435,7 +436,10 @@ export class ProfileStore {
         } else this.claudeHome(join(root, "home"));
       } catch (error) { writableDirectories(root); rmSync(root, { recursive: true, force: true }); throw error; }
     }
-    if (agent === "codex" && kind === "subscription") {
+    // A Codex profile that pays by a key has a folder of its own too since 2026-11-29 (user #858): its sessions, its
+    // AGENTS.md, skills and the rest — the key and the address still given when it starts (§3.6). One made without
+    // copies asked for (an older screen) runs in the Mac's own folder as before.
+    if (agent === "codex" && (kind === "subscription" || codexCopies)) {
       const root = join(this.dir, agent, profile.id), home = join(root, "home");
       if (!codexCopies) this.codexHome(home);
       else {
@@ -648,6 +652,42 @@ export class ProfileStore {
     writeFileSync(join(home, ".claude.json"), JSON.stringify(seed, null, 2), { mode: 0o600 });
   }
 
+  /** A Codex profile made before profiles had folders of their own — linked to the Mac's own `~/.codex`, or one that
+   *  pays by a key and runs in it — given one now (user #858), when the user asks: each link replaced by a copy of what
+   *  it points to (`carry`: which; the rest left empty), and the threads this profile ran moved from the Mac's own
+   *  `sessions` into its own, under the ids they have (`moveCodexSession`). A thread nothing says is this profile's
+   *  stays where it is. Nothing of the Mac's own is changed but for those threads, moved. Says how many were moved. */
+  isolateCodex(id: string, carry: readonly CodexCopy[]): { moved: number } {
+    if (carry.some((name) => !CODEX_COPYABLE.includes(name))) throw new ProfileError("invalid", "not something a Codex profile can be given a copy of");
+    const profile = this.all().codex.profiles.find((p) => p.id === id);
+    if (!profile || id === DEFAULT_PROFILE) throw new ProfileError("not_found", "no such profile");
+    if (profile.isolated) return { moved: 0 };
+    const own = join(this.userHome, ".codex"), home = join(this.dir, "codex", id, "home");
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    // The links go, each replaced by a copy where one is asked for; what the profile has of its own stays.
+    for (const name of [...CODEX_LINKED, ...CODEX_SESSIONS]) {
+      const at = join(home, name);
+      let link = false;
+      try { link = lstatSync(at).isSymbolicLink(); } catch { /* not there */ }
+      // The link alone goes (never what it points to).
+      if (link) unlinkSync(at);
+      if (present(at)) continue;
+      if ((CODEX_SESSIONS as readonly string[]).includes(name)) mkdirSync(at, { recursive: true, mode: 0o700 });
+      else if ((carry as readonly string[]).includes(name)) copyOwn(join(own, name), at);
+    }
+    // The threads it ran, by what the service noted when they started under it.
+    let moved = 0;
+    const threads = [...this.sessionProfiles("codex")].filter(([, p]) => p === id).map(([thread]) => thread);
+    for (const thread of threads) {
+      const file = findCodexRollout(join(own, "sessions"), thread);
+      if (!file) continue;
+      const mine = (name: string) => name.startsWith("rollout-") && name.endsWith(".jsonl") && (name.endsWith(`-${thread}.jsonl`) || name.includes(`-${thread}_`));
+      try { moveCodexSession(file, join(home, "sessions"), mine); moved += 1; } catch { /* already there, or gone: left as it is */ }
+    }
+    this.change("codex", id, (p) => ({ ...p, isolated: true }));
+    return { moved };
+  }
+
   /** A Codex home for an account profile (made or kept): the links, nothing else — Codex makes the rest on its first
    *  run there. Where the Mac's own has no such file the profile's own stands; a profile's own file is never replaced. */
   private codexHome(home: string): void {
@@ -685,6 +725,16 @@ export class ProfileStore {
     writeFileSync(tmp, JSON.stringify(file, null, 2), { mode: 0o600 });
     renameSync(tmp, this.file);
   }
+}
+
+/** One of a Codex thread's records under `sessions/<y>/<m>/<d>/`; null when it has none there. */
+function findCodexRollout(sessions: string, thread: string): string | null {
+  const list = (dir: string): string[] => { try { return readdirSync(dir); } catch { return []; } };
+  for (const y of list(sessions)) for (const m of list(join(sessions, y))) for (const d of list(join(sessions, y, m))) {
+    const name = list(join(sessions, y, m, d)).find((n) => n.startsWith("rollout-") && (n.endsWith(`-${thread}.jsonl`) || n.includes(`-${thread}_`)));
+    if (name) return join(sessions, y, m, d, name);
+  }
+  return null;
 }
 
 /** A file or a folder of the user's own copied as it is; a link, or anything else, is not followed and not copied. */

@@ -489,9 +489,20 @@ extension DaemonClient {
     private struct ApiBody: Encodable { let key: String?; let baseUrl: String?; let model: String? }
 
     /// A new profile that pays by a key (§3.6): `ciphertext` is the key sealed for the site it is sent to.
-    public func createKeyProfile(agent: String, name: String, ciphertext: String, baseUrl: String?, model: String?, telemetry: Bool? = nil, sharedSkills: [String] = [], copyFromDefault: ClaudeProfileCopies? = nil) async throws -> [String: AgentProfiles] {
-        struct Body: Encodable { let agent: String; let name: String; let kind = "api"; let api: ApiBody; let telemetry: Bool?; let sharedSkills: [String]; let copyFromDefault: ClaudeProfileCopies? }
-        return try decode(ProfilesReply.self, try await call("POST", "/profiles", body: try JSONEncoder().encode(Body(agent: agent, name: name, api: ApiBody(key: ciphertext, baseUrl: baseUrl, model: model), telemetry: telemetry, sharedSkills: sharedSkills, copyFromDefault: copyFromDefault)))).agents
+    /// `copyCodex`: a Codex one has a folder of its own (user #858), given a copy of these of the Mac's own Codex.
+    public func createKeyProfile(agent: String, name: String, ciphertext: String, baseUrl: String?, model: String?, telemetry: Bool? = nil, sharedSkills: [String] = [], copyFromDefault: ClaudeProfileCopies? = nil, copyCodex: [String]? = nil) async throws -> [String: AgentProfiles] {
+        struct Body: Encodable { let agent: String; let name: String; let kind = "api"; let api: ApiBody; let telemetry: Bool?; let sharedSkills: [String]; let copyFromDefault: ClaudeProfileCopies?; let copyCodex: [String]? }
+        return try decode(ProfilesReply.self, try await call("POST", "/profiles", body: try JSONEncoder().encode(Body(agent: agent, name: name, api: ApiBody(key: ciphertext, baseUrl: baseUrl, model: model), telemetry: telemetry, sharedSkills: sharedSkills, copyFromDefault: copyFromDefault, copyCodex: copyCodex)))).agents
+    }
+
+    /// A Codex profile made before profiles had folders of their own, given one (user #858): each link replaced by a
+    /// copy of `carry`, its threads moved into its own sessions. `endTerminals`: those running under it ended first.
+    /// Says how many threads were moved.
+    public func isolateCodexProfile(id: String, carry: [String], endTerminals: Bool = false) async throws -> (moved: Int, agents: [String: AgentProfiles]) {
+        struct Body: Encodable { let carry: [String]; let endTerminals: Bool }
+        struct Reply: Decodable { let moved: Int; let agents: [String: AgentProfiles] }
+        let r = try decode(Reply.self, try await call("POST", "/profiles/codex/\(Self.segment(id))/isolate", body: try JSONEncoder().encode(Body(carry: carry, endTerminals: endTerminals)), timeout: 60))
+        return (r.moved, r.agents)
     }
 
     /// The models to choose from for a key (`POST /profiles/models`): `ciphertext`, a key just sealed for the address's

@@ -420,7 +420,8 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // itself to be reached over SSH — which, seen from another node or a phone, it is.
         env.SSH_TTY ??= "/dev/tty";
         // `notify` runs a program with the event JSON as its last argument when a turn ends.
-        const args = [...(req.configHome ? [...CODEX_FILE_STORE, "-c", 'model_provider="openai"'] : []), "-c", `notify=${JSON.stringify([node, script, "codex"])}`];
+        // (One that pays by a key has a folder of its own too since 2026-11-29: its provider is the key's, below.)
+        const args = [...(req.configHome ? [...CODEX_FILE_STORE, ...(req.api ? [] : ["-c", 'model_provider="openai"'])] : []), "-c", `notify=${JSON.stringify([node, script, "codex"])}`];
         // The Mac's own Codex going on with a thread a key profile's ran last: under the user's own provider.
         if (req.ownProvider && !req.api && !req.configHome) args.push("-c", `model_provider=${JSON.stringify(codexOwnProvider(env))}`);
         // Under any profile but the Mac's own, what Codex sends besides the work itself is off (2026-11-22): its
@@ -460,7 +461,9 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // The relay's models as Codex's catalog (codexCatalog.ts): without it, Codex refuses a name it does not know.
         if (req.api?.models?.length) {
           const names = [...(req.model ? [req.model] : []), ...(req.api.model ? [req.api.model] : []), ...req.api.models];
-          const catalog = writeCodexCatalog(dir, names, [join(env.CODEX_HOME || join(env.HOME ?? homedir(), ".codex"), "models_cache.json")]);
+          // The shape from Codex's own catalog: the profile's folder's, else the Mac's own (a new folder has none yet).
+          const mac = join(env.HOME ?? homedir(), ".codex", "models_cache.json");
+          const catalog = writeCodexCatalog(dir, names, [...(env.CODEX_HOME ? [join(env.CODEX_HOME, "models_cache.json")] : []), mac]);
           if (catalog) args.push("-c", `model_catalog_json=${JSON.stringify(catalog)}`);
         }
         if (req.model ?? req.api?.model) args.push("-m", (req.model ?? req.api?.model)!);
