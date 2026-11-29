@@ -152,9 +152,10 @@ struct TerminalCreatePanel: View {
     /// `Default · Opus 5.5`, the agent's current models, then the ones a newer model superseded under `Older`.
     private var modelMenu: some View {
         // Codex: the models that run as its new sessions start (its Daybreak switch, docs/simple-view-v0.md §5.8).
-        let all = TerminalDaybreak.offered(model.models[model.pickedAgent] ?? [], on: model.daybreakDefaults[model.pickedAgent])
+        // Under a profile that pays by a key: its address's models (user #839), with no Daybreak filter (a relay's).
+        let all = model.keyModels != nil ? model.offeredModels : TerminalDaybreak.offered(model.offeredModels, on: model.daybreakDefaults[model.pickedAgent])
         let picked = model.pickedModels[model.pickedAgent].flatMap { id in all.first { $0.id == id } }
-        let fallback = model.modelDefaults[model.pickedAgent].map { "Default · \($0)" } ?? "Default"
+        let fallback = model.offeredDefault.map { "Default · \($0)" } ?? "Default"
         return Menu {
             Button(fallback) { model.pickedModels = model.pickedModels.filter { $0.key != model.pickedAgent } }
             ForEach(all.filter { !$0.older }) { option in

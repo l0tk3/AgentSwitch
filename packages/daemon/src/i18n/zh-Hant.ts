@@ -40,6 +40,7 @@ export const zhHant: Messages = {
     probeModels: (n: number) => `已連線：此位址列出 ${n} 個模型。`,
     probeRefused: (status: number) => `此位址已拒絕此 key（${status}）。`,
     probeUnlisted: "此位址有回應，但未提供模型清單：請輸入模型名稱。",
+    probePage: "此位址回傳的是網頁，不是 API。請檢查位址（OpenAI 風格的位址通常以 /v1 結尾）。",
     probeStatus: (status: number) => `此位址回傳 ${status}。`,
     probeUnreachable: (why: string) => `無法連線此位址：${why}`,
     proxyHint: "http://user:pass@host:port、socks5://host:port，或 host:port:user:pass。留空表示不使用代理。",

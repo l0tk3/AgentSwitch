@@ -73,6 +73,8 @@ final class TerminalsModel {
     private(set) var effortDefaults: [String: String] = [:]
     /// Per agent with a Daybreak switch (Codex), how its new sessions start: a new terminal's models are listed by it.
     private(set) var daybreakDefaults: [String: Bool] = [:]
+    /// The models of each profile that pays by a key, as its address listed them (TerminalList.profileModels).
+    private(set) var profileModels: [String: [String: TerminalList.ProfileModelList]] = [:]
     /// The first list has come: from now on a terminal that goes takes its pane with it.
     private(set) var settled = false
     /// A count a terminal, raised each time it starts waiting for you or ends with an error: its row flashes once.
@@ -340,6 +342,7 @@ final class TerminalsModel {
         if efforts != list.efforts { efforts = list.efforts }
         if effortDefaults != list.effortDefaults { effortDefaults = list.effortDefaults }
         if daybreakDefaults != list.daybreak { daybreakDefaults = list.daybreak }
+        if profileModels != list.profileModels { profileModels = list.profileModels }
         let next = TerminalPanes.settle(layout, terminals, closing: settled)
         if next != layout { setLayout(next) }
         let first = !settled
@@ -539,14 +542,24 @@ final class TerminalsModel {
         setSimple(!simpleMode, pane: pane)
     }
 
-    /// The model picked for a new terminal of the agent picked, when the agent still lists it.
+    /// The models a new terminal of the agent picked can start on: under a profile that pays by a key, the ones its
+    /// address listed (user #839: a relay serves models the agent itself does not name); else the agent's own.
+    var offeredModels: [TerminalModelOption] { keyModels?.models ?? models[pickedAgent] ?? [] }
+    /// The picked profile's own list, when it pays by a key and its address listed any.
+    var keyModels: TerminalList.ProfileModelList? { pickedProfile.flatMap { profileModels[pickedAgent]?[$0.id] } }
+    /// What `Default` starts on: the model the key profile names, else the agent's own default.
+    var offeredDefault: String? { keyModels.map { $0.default } ?? modelDefaults[pickedAgent] }
+
+    /// The model picked for a new terminal of the agent picked, when it is still offered.
     var pickedModel: String? {
-        pickedModels[pickedAgent].flatMap { id in (models[pickedAgent] ?? []).contains { $0.id == id } ? id : nil }
+        pickedModels[pickedAgent].flatMap { id in offeredModels.contains { $0.id == id } ? id : nil }
     }
 
     /// The thinking levels a new terminal may be started at: the picked model's, else the agent's default model's.
     var effortLevels: [String] {
-        TerminalEffort.levels(models: models, any: efforts, harness: pickedAgent, model: pickedModel)
+        var offered = models
+        offered[pickedAgent] = offeredModels
+        return TerminalEffort.levels(models: offered, any: efforts, harness: pickedAgent, model: pickedModel)
     }
 
     /// The level picked, while the model picked takes it.

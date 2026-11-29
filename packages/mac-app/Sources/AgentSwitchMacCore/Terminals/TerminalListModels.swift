@@ -247,10 +247,20 @@ public struct TerminalList: Decodable, Sendable, Equatable {
     public let effortDefaults: [String: String]
     /// Per agent with a Daybreak switch (Codex), how its new sessions start; an agent without one is not named.
     public let daybreak: [String: Bool]
+    /// Per agent, per profile that pays by a key: the models its address listed for the key and the one it names
+    /// (docs/profiles-v0.md §3.6, user #839) — a new terminal under it chooses among those, not the agent's own.
+    public let profileModels: [String: [String: ProfileModelList]]
+
+    public struct ProfileModelList: Decodable, Sendable, Equatable {
+        public let models: [TerminalModelOption]
+        public let `default`: String?
+        public init(models: [TerminalModelOption], default: String? = nil) { self.models = models; self.default = `default` }
+    }
 
     public init(terminals: [TerminalInfo], agents: [String], models: [String: [TerminalModelOption]] = [:], defaults: [String: String] = [:],
-                efforts: [String: [String]] = [:], effortDefaults: [String: String] = [:], daybreak: [String: Bool] = [:]) {
+                efforts: [String: [String]] = [:], effortDefaults: [String: String] = [:], daybreak: [String: Bool] = [:], profileModels: [String: [String: ProfileModelList]] = [:]) {
         self.daybreak = daybreak
+        self.profileModels = profileModels
         self.terminals = terminals
         self.agents = agents
         self.models = models
@@ -259,7 +269,7 @@ public struct TerminalList: Decodable, Sendable, Equatable {
         self.effortDefaults = effortDefaults
     }
 
-    private enum CodingKeys: String, CodingKey { case terminals, agents, models, defaults, efforts, effortDefaults, daybreak }
+    private enum CodingKeys: String, CodingKey { case terminals, agents, models, defaults, efforts, effortDefaults, daybreak, profileModels }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -270,6 +280,7 @@ public struct TerminalList: Decodable, Sendable, Equatable {
         efforts = (try? c.decodeIfPresent([String: [String]].self, forKey: .efforts)) ?? [:]
         effortDefaults = (try? c.decodeIfPresent([String: String].self, forKey: .effortDefaults)) ?? [:]
         daybreak = (try? c.decodeIfPresent([String: Bool].self, forKey: .daybreak)) ?? [:]
+        profileModels = (try? c.decodeIfPresent([String: [String: ProfileModelList]].self, forKey: .profileModels)) ?? [:]
     }
 }
 

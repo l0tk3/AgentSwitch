@@ -248,6 +248,26 @@ Codex
   - 中转的地址须支持各家自己的接口（Anthropic Messages；OpenAI Responses），界面只说明、不探测。
   - 按配置分开的用量；调度任务用配置（第 6 步）。
 
+#### 3.6.1 经中转站的 key（2026-11-29，用户 #836、#839）
+
+**地址少写 `/v1`**
+- 现象：中转站（New API 这一类）的地址填成 `https://<host>/` 时，Codex 把 `/responses` 直接接在后面，请求的是 `https://<host>/responses`。这类站点对不认识的路径一律回 200 的网页，Codex 拿到网页就失败。原来添加时的检查也把这个网页当成「地址没列模型」放过了。
+- 现在问一次地址的模型（`probeModels`）时：
+  - 回答是网页（`content-type: text/html`，或内容以 `<` 开头），就报「这个地址返回的是网页，不是 API」，不再当成没列模型。Claude Code（`/v1/models`）和 Antigravity（`/v1beta/models`）也一样。
+  - OpenAI 风格的地址（Codex），如果没给出列表、地址路径里又没有版本号，就再问 `<地址>/v1/models`。那里有列表，就回报应该用 `<地址>/v1`（回答里的 `baseUrl`）。
+- 新建、修改 key 配置时（`ApiKeys.create` / `set`）：用纠正后的地址保存；回答是网页的直接拒绝。之前已经存下的配置，下次在设置里点 `List Models` 时同样纠正一次。
+- Mac 的表单：地址框直接变成带 `/v1` 的那个，旁边只写一个状态 `/v1 Added`。
+
+**用中转站列出的模型**
+- 现象：key 配置下，Codex 里报「Model 'gpt-daybreak-blue-latest' is unavailable. Use /model to see available models.」。
+- 原因：这句是 Codex 自己说的（codex-rs `tui/src/chatwidget/model_command.rs`）。它的 `/model`、模型选单和 app-server 的 `model/list` 只认它自带模型目录里的名字，目录外的名字在本地就被拦下，请求根本没发出去。服务通过 app-server 切模型时（`codexTerminal.ts setModel`）也按同一份目录挡。中转站本身和 key 都没问题。
+- 现在：
+  - key 配置在问模型时，把地址列出的模型名记在配置上（`ProfileApi.models`）。
+  - 在这个配置下开 Codex 终端，就写一份 Codex 自己格式的模型目录，用 `-c model_catalog_json=<文件>` 带上（`terminals/codexCatalog.ts`）。目录里的条目：Codex 自己认识的名字，用它自己那条；别的名字，复制它目录里的一条，只换名字。复制时保留 `model_messages` 里的说明：少了它，Codex 会拒绝整个目录、根本起不来。Codex 自己的目录在 `models_cache.json`，没有这个文件时就不带目录，和以前一样启动。
+  - 新建终端的模型菜单：选了 key 配置时，列这个配置的中转模型（`GET /terminals` 的 `profileModels`），`Default` 是配置里设的那个模型。
+- 2026-11-29 对 Codex 0.172 实测（本地假中转，没用真 key）：带上这份目录后，`model/list` 列出的就是中转的模型；用 `gpt-daybreak-blue-latest` 和一个 Codex 完全不认识的名字各发一轮，请求都到了中转的 `/v1/responses`，带的就是这个名字。
+- 测试：daemon `tests/codexKeyRelay.test.ts`，覆盖只认 `/v1` 的中转（根路径一律回网页）、本来就带 `/v1` 的、真的不列模型的（404）、目录的生成和终端的启动参数；Mac `KeyRelayTests`。
+
 ### 3.7 关掉 Claude Code 的遥测（2026-10-14）
 
 用户：要求新profile可以选择是否关闭cc的遥测（一个环境变量）。

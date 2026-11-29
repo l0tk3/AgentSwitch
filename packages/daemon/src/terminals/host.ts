@@ -215,7 +215,7 @@ export type LaunchRequest = {
   readonly signIn?: true;
   /** Its profile pays by a key (docs/profiles-v0.md §3.6): the agent asks this service for the key when it needs it
    *  (hookClient.ts `key`), and is told here where to send it and the model to start on when none is chosen. */
-  readonly api?: { readonly name: string; readonly baseUrl?: string; readonly model?: string };
+  readonly api?: { readonly name: string; readonly baseUrl?: string; readonly model?: string; /** What the address listed for the key (Codex's catalog, codexCatalog.ts). */ readonly models?: readonly string[] };
   /** Its profile has Claude Code's telemetry off (docs/profiles-v0.md §3.7): `DISABLE_TELEMETRY=1`. */
   readonly telemetryOff?: true;
   /** Codex: the thread it goes on with last ran under a profile that pays by a key (its model provider is

@@ -902,7 +902,8 @@ describe("a profile that pays by a key (§3.6)", () => {
     };
     expect(await post({ agent: "claude-code", baseUrl: "https://relay.example/v1/", key: OTHER })).toEqual({ status: 200, json: { models: ["m1", "m2"] } });
     expect(await post({ agent: "claude-code", profile: own.id })).toEqual({ status: 200, json: { models: ["m1", "m2"] } });
-    expect(asked).toEqual([{ agent: "claude-code", baseUrl: "https://relay.example/v1", key: "sk-relay-made-up" }, { agent: "claude-code", baseUrl: undefined, key: "sk-ant-api03-made-up" }]);
+    // The first: the profile made, its address asked (user #836); then the two lists.
+    expect(asked).toEqual([{ agent: "claude-code", baseUrl: undefined, key: "sk-ant-api03-made-up" }, { agent: "claude-code", baseUrl: "https://relay.example/v1", key: "sk-relay-made-up" }, { agent: "claude-code", baseUrl: undefined, key: "sk-ant-api03-made-up" }]);
     // The key a profile keeps opens for its own site only; a key for another site is not opened.
     expect((await post({ agent: "claude-code", profile: own.id, baseUrl: "https://relay.example" })).json.error).toMatch(/另一个站点/);
     expect((await post({ agent: "claude-code", key: SEALED, baseUrl: "https://relay.example" })).status).toBe(400);

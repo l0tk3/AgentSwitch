@@ -106,7 +106,11 @@ public struct ProfileApiInfo: Decodable, Equatable, Sendable {
 
 /// What `POST /profiles/models` said: the models to choose from, or why there are none.
 public enum ProfileModelsAnswer: Decodable, Equatable, Sendable {
-    case models([String])
+    /// `corrected`: the address the list came from, when it is not the one asked — the one asked with `/v1` added
+    /// (user #836); the sheet takes it as its address.
+    case models([String], corrected: String? = nil)
+    /// The address answers with a web page, not the API.
+    case page
     /// The address refused the key (401, 403).
     case refused(Int)
     /// The address keeps no list.
@@ -114,11 +118,12 @@ public enum ProfileModelsAnswer: Decodable, Equatable, Sendable {
     case status(Int)
     case unreachable(String)
 
-    private enum Keys: String, CodingKey { case models, refused, unlisted, status, unreachable }
+    private enum Keys: String, CodingKey { case models, refused, unlisted, status, unreachable, page, baseUrl }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
-        if let list = try? c.decode([String].self, forKey: .models) { self = .models(list.filter { !$0.isEmpty }) }
+        if let list = try? c.decode([String].self, forKey: .models) { self = .models(list.filter { !$0.isEmpty }, corrected: try? c.decodeIfPresent(String.self, forKey: .baseUrl)) }
+        else if (try? c.decode(Bool.self, forKey: .page)) == true { self = .page }
         else if let code = try? c.decode(Int.self, forKey: .refused) { self = .refused(code) }
         else if (try? c.decode(Bool.self, forKey: .unlisted)) == true { self = .unlisted }
         else if let code = try? c.decode(Int.self, forKey: .status) { self = .status(code) }
@@ -126,12 +131,15 @@ public enum ProfileModelsAnswer: Decodable, Equatable, Sendable {
     }
 
     /// The models, or nil with what to say instead.
-    public var models: [String]? { if case .models(let list) = self, !list.isEmpty { return list }; return nil }
+    public var models: [String]? { if case .models(let list, _) = self, !list.isEmpty { return list }; return nil }
+    /// The address to use instead of the one asked (`/v1` added), when the service found the list there.
+    public var corrected: String? { if case .models(_, let to) = self { return to }; return nil }
 
     /// What the sheet says when there is no list.
     public var problem: String? {
         switch self {
-        case .models(let list): list.isEmpty ? "这个地址没有列出模型，可以直接填写。" : nil
+        case .models(let list, _): list.isEmpty ? "这个地址没有列出模型，可以直接填写。" : nil
+        case .page: "这个地址返回的是网页，不是 API。请检查地址（OpenAI 风格的地址通常以 /v1 结尾）。"
         case .refused(let code): "地址拒绝了这个 API key（\(code)）。"
         case .unlisted: "这个地址没有列出模型，可以直接填写。"
         case .status(let code): "地址回答了 \(code)，没有列出模型。"

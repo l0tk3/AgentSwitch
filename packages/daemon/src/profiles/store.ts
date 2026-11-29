@@ -27,7 +27,9 @@ export const DEFAULT_PROFILE = "default";
 export type ProfileProxy = { readonly server: string; readonly username?: string | undefined; readonly password?: string | undefined };
 /** How a profile that pays by a key reaches its model (§3.6): the key, a ciphertext of the gate's sealed for the
  *  address it is sent to; that address when it is not the vendor's own; the model it starts on when none is chosen. */
-export type ProfileApi = { readonly key: string; readonly baseUrl?: string | undefined; readonly model?: string | undefined };
+/** `models`: what the address listed for the key when it was last asked (user #839) — the new terminal's model menu
+ *  under this profile, and the model catalog its Codex is started with (terminals/codexCatalog.ts). Names only. */
+export type ProfileApi = { readonly key: string; readonly baseUrl?: string | undefined; readonly model?: string | undefined; readonly models?: readonly string[] | undefined };
 /** The vendor's own address for each agent that can pay by a key: where a key goes when the profile names no other. */
 export const API_HOME: Partial<Record<ProfileAgent, string>> = { "claude-code": "https://api.anthropic.com", codex: "https://api.openai.com/v1", agy: "https://generativelanguage.googleapis.com" };
 /** The ways a profile of each agent can sign in (absent: `Default` alone). A Codex account profile has a home folder of
@@ -721,7 +723,8 @@ function checkedApi(agent: ProfileAgent, api: ProfileApi): ProfileApi {
   if (baseUrl === null) throw new ProfileError("invalid", "the address is not an http(s) address");
   const model = api.model?.trim() || undefined;
   if (model && !API_MODEL.test(model)) throw new ProfileError("invalid", "the model's name is not one");
-  return { key: api.key, ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}) };
+  const models = [...new Set((api.models ?? []).filter((m) => API_MODEL.test(m)))].slice(0, 500);
+  return { key: api.key, ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}), ...(models.length ? { models } : {}) };
 }
 
 const present = (path: string): boolean => { try { lstatSync(path); return true; } catch { return false; } };

@@ -96,6 +96,7 @@ export const en = {
     probeModels: (n: number) => `Connected: the address lists ${n} ${n === 1 ? "model" : "models"}.`,
     probeRefused: (status: number) => `The address refused the key (${status}).`,
     probeUnlisted: "The address answered but gives no list of models: type the model's name.",
+    probePage: "The address answers with a web page, not the API. Check it (an OpenAI-style address usually ends in /v1).",
     probeStatus: (status: number) => `The address answered ${status}.`,
     probeUnreachable: (why: string) => `The address could not be reached: ${why}`,
     proxyTitle: "Proxy",

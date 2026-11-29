@@ -11,6 +11,8 @@ import { GROK_HOOK_NODE, GROK_HOOK_SCRIPT } from "./grokHooks.js";
 import { claudeStatusLine, ownStatusLine } from "./meter.js";
 import { AGY_HOME_VAR, agyDenyRules, agySettings } from "./agy.js";
 import { CodexCompanion } from "./codexTerminal.js";
+import { writeCodexCatalog } from "./codexCatalog.js";
+import { homedir } from "node:os";
 import { codexLayerArgs, codexNamesOwnProfile, codexTakesLayer } from "./codexLayer.js";
 import { CODEX_DAYBREAK_FEATURE } from "../harness/codexFeatures.js";
 import { OpenCodeCompanion } from "./opencodeTerminal.js";
@@ -455,6 +457,12 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         const daybreak = opts.codexDaybreak?.() ?? false;
         if (daybreak) args.push("-c", `features.${CODEX_DAYBREAK_FEATURE}=true`);
         if (req.api) args.push(...codexKeyProviderArgs(node, script, req.api));
+        // The relay's models as Codex's catalog (codexCatalog.ts): without it, Codex refuses a name it does not know.
+        if (req.api?.models?.length) {
+          const names = [...(req.model ? [req.model] : []), ...(req.api.model ? [req.api.model] : []), ...req.api.models];
+          const catalog = writeCodexCatalog(dir, names, [join(env.CODEX_HOME || join(env.HOME ?? homedir(), ".codex"), "models_cache.json")]);
+          if (catalog) args.push("-c", `model_catalog_json=${JSON.stringify(catalog)}`);
+        }
         if (req.model ?? req.api?.model) args.push("-m", (req.model ?? req.api?.model)!);
         args.push(...effortArgs("codex", req.effort, req.model).args);
         if (req.mode === "bypass") args.push("--dangerously-bypass-approvals-and-sandbox");

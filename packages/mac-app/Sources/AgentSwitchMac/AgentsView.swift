@@ -839,6 +839,10 @@ private struct ApiKeyFields: View {
     @State private var offered: [String]?
     @State private var listing = false
     @State private var listProblem: String?
+    /// The address was corrected to the one the list came from (`/v1` added, user #836): said once, beside the list.
+    @State private var corrected = false
+    /// The address is being set from the answer: the change is not a new address to clear the list for.
+    @State private var settingAddress = false
 
     /// Antigravity takes its own model ids under a key (`gemini-4-neon-high`), not the address's names.
     private var modelPrompt: String { agent.id == "agy" ? "Optional · Antigravity 的模型 id" : "Optional" }
@@ -867,9 +871,10 @@ private struct ApiKeyFields: View {
                         .help(agent.id == "agy" ? "用这个 key 问一次地址；列出的是 Antigravity 在 key 模式下认的模型 id。" : "用这个 key 问一次地址有哪些模型，不生成内容。")
                 }
                 if let listProblem { Text(listProblem).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                else if corrected { Text("/v1 Added").font(.caption).foregroundStyle(.secondary) }
             }
         }
-        .onChange(of: draft.baseUrl) { offered = nil; listProblem = nil }
+        .onChange(of: draft.baseUrl) { if settingAddress { settingAddress = false } else { offered = nil; listProblem = nil; corrected = false } }
         .onChange(of: draft.key) { offered = nil; listProblem = nil }
     }
 
@@ -884,6 +889,8 @@ private struct ApiKeyFields: View {
                     ciphertext = try await model.sealProfile(GateSealRequest(label: "profile/api-key", sites: site, value: draft.cleanKey), on: node)
                 }
                 let answer = try await client.profileModels(agent: agent, id: id, ciphertext: ciphertext, baseUrl: draft.cleanBaseUrl)
+                // The list came from the address with `/v1` added: that is the address from now on.
+                if let to = answer.corrected, to != draft.cleanBaseUrl { settingAddress = true; self.draft.baseUrl = to; corrected = true }
                 offered = answer.models
                 listProblem = answer.problem
             } catch { listProblem = (error as? DaemonError)?.reason ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }

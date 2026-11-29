@@ -41,6 +41,7 @@ export const zhHans: Messages = {
     probeModels: (n: number) => `已连接：此地址列出 ${n} 个模型。`,
     probeRefused: (status: number) => `此地址已拒绝此 key（${status}）。`,
     probeUnlisted: "此地址有应答，但未给出模型列表：请输入模型名称。",
+    probePage: "这个地址返回的是网页，不是 API。请检查地址（OpenAI 风格的地址通常以 /v1 结尾）。",
     probeStatus: (status: number) => `此地址返回 ${status}。`,
     probeUnreachable: (why: string) => `无法连接此地址：${why}`,
     proxyHint: "http://user:pass@host:port、socks5://host:port，或 host:port:user:pass。留空表示不使用代理。",

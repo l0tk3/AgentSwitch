@@ -25,6 +25,7 @@ export function describeProbe(t: Messages, probe: ModelProbe): { text: string; t
   if ("refused" in probe) return { text: t.agents.probeRefused(probe.refused), tone: "error" };
   if ("unlisted" in probe) return { text: t.agents.probeUnlisted, tone: "warn" };
   if ("status" in probe) return { text: t.agents.probeStatus(probe.status), tone: "error" };
+  if ("page" in probe) return { text: t.agents.probePage, tone: "error" };
   return { text: t.agents.probeUnreachable(probe.unreachable), tone: "error" };
 }
 

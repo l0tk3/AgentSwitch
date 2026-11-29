@@ -54,11 +54,20 @@ const fetching = (via: ProxyWay | null | undefined): typeof fetch => (via ? (fet
 /** What an address said when asked for its models with a key: the models; that it refused the key (401, 403); that it
  *  has no list (404, or an answer without one); another status; or that it could not be reached at all. */
 export type ModelProbe =
-  | { readonly models: readonly string[]; /** With the program's own names (Antigravity): the address itself listed none. */ readonly unlisted?: true }
+  | { readonly models: readonly string[]; /** With the program's own names (Antigravity): the address itself listed none. */ readonly unlisted?: true;
+      /** The address the list came from when it is not the one given: the given one with `/v1` after it (user #836). */ readonly baseUrl?: string }
   | { readonly refused: number }
   | { readonly unlisted: true }
   | { readonly status: number }
-  | { readonly unreachable: string };
+  | { readonly unreachable: string }
+  /** It answered with a web page, not the API (a relay's site answers every path it does not know with its page). */
+  | { readonly page: true };
+
+/** Two ways of writing the same address: with a slash at its end or without. */
+const sameUrl = (a: string | undefined, b: string | undefined): boolean => (a ?? "").replace(/\/+$/, "") === (b ?? "").replace(/\/+$/, "");
+
+/** Said of an address that answers with a web page. */
+export const PAGE_NOT_API = "这个地址返回的是网页，不是 API。请检查地址（OpenAI 风格的地址通常以 /v1 结尾）。";
 
 /** The models an address lists for a key — Anthropic's `GET /v1/models` (`x-api-key` and a bearer, as Claude Code sends
  *  the key), OpenAI's `GET <base>/models` — or what it said instead (the settings screen's model list and its
@@ -67,6 +76,18 @@ export async function probeModels(agent: ProfileAgent, baseUrl: string | undefin
   const fetchImpl = typeof via === "function" ? via : fetching(via);
   const base = (baseUrl ?? API_HOME[agent] ?? "").replace(/\/+$/, "");
   if (!base) return { unlisted: true };
+  const said = await probeAt(agent, base, key, fetchImpl);
+  // An OpenAI-style address written without its `/v1` (user #836: `https://relay.example/`): Codex adds `/responses` to
+  // what it is given, which such a relay answers with its web page. Where the address gave no list and its path names
+  // no version, the same with `/v1` is asked; a list there is the address to use.
+  if (agent !== "claude-code" && agent !== "agy" && ("page" in said || "unlisted" in said || ("status" in said && said.status === 405)) && !/\/v\d+[a-z0-9]*$/i.test(new URL(base).pathname)) {
+    const again = await probeAt(agent, `${base}/v1`, key, fetchImpl);
+    if ("models" in again) return { ...again, baseUrl: `${base}/v1` };
+  }
+  return said;
+}
+
+async function probeAt(agent: ProfileAgent, base: string, key: string, fetchImpl: typeof fetch): Promise<ModelProbe> {
   // Gemini's: `GET <base>/v1beta/models`, the key in `x-goog-api-key` as Antigravity sends it; `{ models: [{ name: "models/<id>" }] }`.
   const url = agent === "claude-code" ? `${base}/v1/models?limit=1000` : agent === "agy" ? `${base}/v1beta/models?pageSize=1000` : `${base}/models`;
   const headers: Record<string, string> = agent === "claude-code" ? { "x-api-key": key, authorization: `Bearer ${key}`, "anthropic-version": "2023-06-01" }
@@ -79,8 +100,12 @@ export async function probeModels(agent: ProfileAgent, baseUrl: string | undefin
   if (res.status === 401 || res.status === 403) return { refused: res.status };
   if (res.status === 404) return { unlisted: true };
   if (!res.ok) return { status: res.status };
+  let text: string;
+  try { text = await res.text(); } catch { return { unlisted: true }; }
+  // A page, not the API: by what it says it is, or by what it starts with.
+  if (/text\/html/i.test(res.headers.get("content-type") ?? "") || /^\s*</.test(text)) return { page: true };
   try {
-    const body = (await res.json()) as { data?: unknown; models?: unknown };
+    const body = JSON.parse(text) as { data?: unknown; models?: unknown };
     const data = agent === "agy" ? body.models : body.data;
     if (!Array.isArray(data)) return { unlisted: true };
     const ids = data.map((m) => (m && typeof m === "object" ? (agent === "agy" ? (m as { name?: unknown }).name : (m as { id?: unknown }).id) : null))
@@ -134,17 +159,30 @@ export class ApiKeys {
    *  made when the gate will not open it for that address. */
   async create(agent: ProfileAgent, name: string, api: ProfileApi, force = false, isolation?: ClaudeCopies): Promise<Profile> {
     const key = await this.open(agent, api.key, api.baseUrl);
-    if (!force) await this.offered(agent, api.baseUrl, key, api.model, null);
-    return this.o.store.create(agent, name, "api", api, isolation);
+    if (force) return this.o.store.create(agent, name, "api", api, isolation);
+    const at = await this.address(agent, api.baseUrl, key, null);
+    await this.offered(agent, at.models, api.model);
+    return this.o.store.create(agent, name, "api", { ...api, baseUrl: at.baseUrl, ...(at.models ? { models: at.models } : {}) }, isolation);
+  }
+
+  /** What the address says before it is kept: refused when it answers with a web page; the address with `/v1` added
+   *  when that is where the API is (`probeModels`); and the models it lists, when it lists them. An address that could
+   *  not be asked (down, a status) is kept as it was given, as before. */
+  private async address(agent: ProfileAgent, baseUrl: string | undefined, key: string, via: ProxyWay | null): Promise<{ baseUrl: string | undefined; models: readonly string[] | undefined }> {
+    if (this.o.models && !this.o.probe) return { baseUrl, models: (await this.o.models(agent, baseUrl, key, via)) ?? undefined };
+    const said = await (this.o.probe ?? probeModels)(agent, baseUrl, key, via);
+    if ("page" in said) throw new ApiKeyError(PAGE_NOT_API);
+    if (!("models" in said)) return { baseUrl, models: undefined };
+    return { baseUrl: said.baseUrl ?? baseUrl, models: said.unlisted ? undefined : said.models };
   }
 
   /** A model the address does not list is refused when it is plainly another spelling of one it lists, or a few
    *  characters off one (`nearModel`), saying which; one nothing like any of them is kept — an alias (`opus`), a dated
    *  name, one a relay serves without listing: the Mac's and the iPhone's screens send no `force`, and a check that
    *  refuses what works is no help. `force`: kept whatever the list. Not checked when the address lists none. */
-  private async offered(agent: ProfileAgent, baseUrl: string | undefined, key: string, model: string | undefined, via: ProxyWay | null): Promise<void> {
+  private async offered(agent: ProfileAgent, listed: readonly string[] | undefined, model: string | undefined): Promise<void> {
     if (!model) return;
-    const list = (await this.o.own?.(agent).catch(() => null)) ?? await (this.o.models ?? listModels)(agent, baseUrl, key, via);
+    const list = (await this.o.own?.(agent).catch(() => null)) ?? listed ?? null;
     if (list && !list.includes(model) && nearModel(model, list)) throw new ApiKeyError(unknownModel(model, list));
   }
 
@@ -157,8 +195,16 @@ export class ApiKeys {
     if (!key) throw new ApiKeyError("这个配置还没有 API key。");
     if (!next.key && apiSite(agent, next.baseUrl) !== apiSite(agent, kept?.baseUrl)) throw new ApiKeyError("地址换到了另一个站点，原来的 API key 是为原站点加密的，请一并填入新的。");
     const plain = await this.open(agent, key, next.baseUrl);
-    if (!force && next.model && (next.model !== kept?.model || apiSite(agent, next.baseUrl) !== apiSite(agent, kept?.baseUrl))) await this.offered(agent, next.baseUrl, plain, next.model, await this.way(agent, id));
-    this.o.store.setApi(agent, id, { key, baseUrl: next.baseUrl, model: next.model });
+    if (force) { const same = sameUrl(kept?.baseUrl, next.baseUrl); this.o.store.setApi(agent, id, { key, baseUrl: next.baseUrl, model: next.model, ...(same && kept?.models ? { models: kept.models } : {}) }); return; }
+    // The address asked when the model or the address changes, or no list of it is kept yet (a key rotated alone is
+    // not): corrected to `/v1` where that is the API, its list kept.
+    const sameAddress = sameUrl(kept?.baseUrl, next.baseUrl);
+    const modelChanged = !!next.model && next.model !== kept?.model;
+    const ask = modelChanged || !sameAddress || !kept?.models?.length;
+    const at = ask ? await this.address(agent, next.baseUrl, plain, await this.way(agent, id)) : { baseUrl: next.baseUrl, models: undefined };
+    if (next.model && (modelChanged || apiSite(agent, next.baseUrl) !== apiSite(agent, kept?.baseUrl))) await this.offered(agent, at.models, next.model);
+    const models = at.models ?? (sameAddress ? kept?.models : undefined);
+    this.o.store.setApi(agent, id, { key, baseUrl: at.baseUrl, model: next.model, ...(models ? { models } : {}) });
   }
 
   private async way(agent: ProfileAgent, id: string): Promise<ProxyWay | null> {
@@ -179,6 +225,12 @@ export class ApiKeys {
     if (!sealed) throw new ApiKeyError("没有 API key。");
     const plain = await this.open(agent, sealed, ask.baseUrl);
     const said = await (this.o.probe ?? probeModels)(agent, ask.baseUrl, plain, ask.profile ? await this.way(agent, ask.profile) : null);
+    // A profile asked at the address it keeps: its list kept for its terminals, and the address corrected to `/v1`
+    // where the list came from there (a profile saved before this check, user #836).
+    if (ask.profile && "models" in said && !said.unlisted) {
+      const kept = this.o.store.apiOf(agent, ask.profile);
+      if (kept && sameUrl(kept.baseUrl, ask.baseUrl)) this.o.store.setApi(agent, ask.profile, { ...kept, baseUrl: said.baseUrl ?? kept.baseUrl, models: said.models });
+    }
     // The address answered (its list, or none): the models to choose from are the program's own names where it has them.
     if ("models" in said || "unlisted" in said) { const own = await this.o.own?.(agent).catch(() => null); if (own?.length) return { models: own, ...("unlisted" in said ? { unlisted: true as const } : {}) }; }
     return said;

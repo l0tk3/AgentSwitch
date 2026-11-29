@@ -96,6 +96,7 @@ export const ja: Messages = {
     probeModels: (n: number) => `接続できました：このアドレスは ${n} 個のモデルを提示しています。`,
     probeRefused: (status: number) => `アドレスがキーを拒否しました（${status}）。`,
     probeUnlisted: "アドレスは応答しましたが、モデル一覧がありません：モデル名を入力してください。",
+    probePage: "このアドレスは API ではなくウェブページを返しています。アドレスを確認してください（OpenAI 形式のアドレスは通常 /v1 で終わります）。",
     probeStatus: (status: number) => `アドレスの応答：${status}。`,
     probeUnreachable: (why: string) => `アドレスに接続できません：${why}`,
     proxyTitle: "プロキシ",

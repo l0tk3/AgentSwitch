@@ -24,7 +24,7 @@ import { slashCommands, withCommand } from "../terminals/commands.js";
 import { BrowserError, YOU } from "../browser/types.js";
 import { moveClaudeSession, moveCodexSession } from "../profiles/context.js";
 import { codexFileOf } from "../sessions/monitor.js";
-import { DEFAULT_PROFILE } from "../profiles/store.js";
+import { DEFAULT_PROFILE, type ProfileAgent } from "../profiles/store.js";
 import { browserExitProblem, exitFor } from "./profiles.js";
 import { folderFiles, matchFiles } from "../terminals/files.js";
 import { CLICK, droppedPath, KEY_NAMES, type KeyName, keySequence, replyBytes } from "../terminals/keys.js";
@@ -320,7 +320,18 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     // Codex's Daybreak switch, where it has one: how its new sessions start (a new terminal's models are listed by it,
     // docs/simple-view-v0.md §5.8). An agent without the switch is not named.
     const daybreak = Object.fromEntries(Object.entries(offers).flatMap(([a, o]) => (o?.daybreak !== undefined ? [[a, o.daybreak]] : [])));
-    return { models, defaults, efforts, effortDefaults, daybreak };
+    // A profile that pays by a key (user #839): the models its address listed for the key, the one it names first — a
+    // new terminal under it chooses among those, not among the agent's own (a relay serves others).
+    const profileModels: Record<string, Record<string, { models: readonly ModelOffer[]; default?: string }>> = {};
+    const all = deps.profiles?.all();
+    for (const a of agents) for (const p of (all as Record<string, { profiles: readonly { id: string; kind: string }[] }> | undefined)?.[a]?.profiles ?? []) {
+      if (p.kind !== "api") continue;
+      const api = deps.profiles?.apiOf(a as ProfileAgent, p.id);
+      if (!api?.models?.length) continue;
+      const names = [...new Set([...(api.model ? [api.model] : []), ...api.models])];
+      (profileModels[a] ??= {})[p.id] = { models: names.map((id) => ({ id, name: id })), ...(api.model ? { default: api.model } : {}) };
+    }
+    return { models, defaults, efforts, effortDefaults, daybreak, profileModels };
   };
   /** What a new terminal may be started at, from the same lists the screens were given. */
   const effortOffers = (): EffortOffers => {
@@ -459,9 +470,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (wanted !== DEFAULT_PROFILE && !profileHome && !paid) return c.json({ error: "no such profile" }, 400);
     const color = wanted !== DEFAULT_PROFILE ? deps.profiles!.colorOf(body.data.harness, wanted) : null;
     const quiet = wanted !== DEFAULT_PROFILE && deps.profiles!.telemetryOff(body.data.harness, wanted);
-    let profile: { id: string; name: string; home?: string; isolated?: true; proxy?: string; exit?: { ip: string; place: string | null }; browserKey?: string; color?: string; api?: { baseUrl?: string; model?: string }; telemetryOff?: true } | null =
+    let profile: { id: string; name: string; home?: string; isolated?: true; proxy?: string; exit?: { ip: string; place: string | null }; browserKey?: string; color?: string; api?: { baseUrl?: string; model?: string; models?: readonly string[] }; telemetryOff?: true } | null =
       wanted !== DEFAULT_PROFILE ? { id: wanted, name: deps.profiles!.nameOf(body.data.harness, wanted) ?? wanted, ...(target?.isolated ? { isolated: true as const } : {}), ...(profileHome ? { home: profileHome } : {}), ...(color ? { color } : {}), ...(quiet ? { telemetryOff: true as const } : {}),
-        ...(paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}) } } : {}) } : null;
+        ...(paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}) } } : {}) } : null;
     // A profile with a proxy of its own: before anything is started under it, the proxy is asked where it lets
     if (!profile && (profileHome || deps.profiles?.proxyOf(body.data.harness, wanted) || deps.profiles?.sessionKeyOf(body.data.harness, wanted)))
       profile = { id: wanted, name: "Default", ...(profileHome ? { home: profileHome } : {}) };

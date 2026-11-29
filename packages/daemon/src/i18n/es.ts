@@ -97,6 +97,7 @@ export const es: Messages = {
     probeModels: (n: number) => `Conectado: la dirección ofrece ${n} ${n === 1 ? "modelo" : "modelos"}.`,
     probeRefused: (status: number) => `La dirección rechazó la clave (${status}).`,
     probeUnlisted: "La dirección respondió pero no da una lista de modelos: escribe el nombre del modelo.",
+    probePage: "La dirección responde con una página web, no con la API. Revísala (una dirección de estilo OpenAI suele terminar en /v1).",
     probeStatus: (status: number) => `La dirección respondió ${status}.`,
     probeUnreachable: (why: string) => `No se pudo llegar a la dirección: ${why}`,
     proxyTitle: "Proxy",
