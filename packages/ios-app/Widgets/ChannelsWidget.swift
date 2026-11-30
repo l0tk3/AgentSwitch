@@ -72,7 +72,7 @@ struct ChannelsIntent: WidgetConfigurationIntent {
     var look: ChannelsLookChoice
 
     static var parameterSummary: some ParameterSummary {
-        When(\.$show, .equalTo, .chosen) {
+        When(\ChannelsIntent.$show, .equalTo, .chosen) {
             Summary { \.$show; \.$channels; \.$look }
         } otherwise: {
             Summary { \.$show; \.$look }
