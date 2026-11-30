@@ -177,6 +177,20 @@ export class ModelGate {
   /** Words, settings or a terminal's rooms changed. */
   changed(): void { if (this.child) this.send(); }
 
+  /** Whether terminal `terminal`'s model traffic goes through the gateway now: replacing on, the gateway running, the
+   *  terminal one of its scopes (started through it). */
+  covers(terminal: string): boolean {
+    return this.o.store.settings().enabled && this.scopes.has(terminal) && !!this.child && this.child.exitCode === null;
+  }
+
+  /** The placeholder the gateway puts in place of `value` in terminal `terminal`'s traffic, and puts back as `value`
+   *  on the way in; null when it does not cover the terminal, or `value` is not one it replaces and puts back. */
+  placeholderOf(terminal: string, value: string): string | null {
+    if (!this.covers(terminal)) return null;
+    const pair = this.pairsOf(terminal).find((p) => p.value === value);
+    return pair?.restore ? pair.ref : null;
+  }
+
   /** What a terminal has replaced now (for its card, and the tests). */
   pairsOf(terminal: string): Pair[] {
     const s = this.scopes.get(terminal);

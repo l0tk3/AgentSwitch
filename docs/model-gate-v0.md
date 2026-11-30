@@ -23,6 +23,42 @@ Feasibility check: room-files `feasibility-model-gateway.md`. Design: `design-re
 
 `vault/` is read-denied to terminals and executors (`executors/protected.ts`).
 
+## The password book for the agents (2026-11-30, user #865)
+
+The user's words: once a login is in the password book, the AI should be able to use it directly — description included — and never see the password itself.
+
+**Tools.** Every AgentSwitch terminal has two tools on the Chatroom Kit's server (`vault/passwordTools.ts`, given to `RoomKit` as its `extra`), in a room or not:
+- **`passwords`** lists each entry the terminal may see: name, sites, account, note, tags, and whether it has 2FA. The password is given as the **placeholder** the gateway puts in its place. `query` filters by name, site, account or tag.
+- **`password_code`** gives an entry's current 2FA code, also as a placeholder.
+
+Every agent sees the tools on its own (Claude Code, Codex, OpenCode, Grok and Antigravity start with the Kit's server; pi's extension registers it whenever the service lists tools). The tools' descriptions say to use the placeholder exactly as written.
+
+**Why the placeholder works.**
+- The placeholder is the gateway's own: the pair it replaces and puts back (`ModelGate.placeholderOf`, from the same `pairs` the gateway is sent).
+- Whatever the model sends back with it — a shell command, a tool's arguments, a form field for the browser tool — reaches the agent on this Mac with the real password: the gateway puts it back on the way in, streamed tool-call arguments included.
+- Filling a browser form needs nothing more: the browser tool's arguments come from the model's answer, which passes the gateway.
+
+**What is given.**
+- Never the password, never the 2FA seed.
+- The note is given as written. If it holds the password itself, the gateway replaces that too: every password is a replacement word.
+- A password shorter than four characters is not a replacement word, so it is not given ("ask the user").
+
+**2FA codes.** A code that was asked for becomes a replacement word for two minutes. It goes into the table the gateway is sent, beside the passwords, and the gateway is told before the placeholder is returned.
+
+**When nothing is given.** Only a terminal the gateway covers gets anything (`ModelGate.covers`): replacing is on, the gateway is running, and the terminal was started through it. Otherwise each call answers that Settings › Redaction › Replace Words in Model Traffic must be turned on and the terminal started again — and gives nothing.
+
+**Scope.** The global book goes to every terminal; a room's own book (`entry.room`) only to the terminals sitting in that room.
+
+**Tests.** daemon `tests/passwordTools.test.ts`, with made-up entries:
+- what is listed (placeholders, never passwords or seeds);
+- a room's book only in that room;
+- nothing while the gateway does not cover the terminal;
+- a 2FA code's placeholder and its two minutes;
+- the tools in the Kit outside a room;
+- the gateway's `covers` and `placeholderOf`.
+
+**Not done.** A `Shared with Agents` state in the Mac's password window (optional in the task).
+
 ## Regular expressions (2026-11-26, user #596)
 
 A word, global or a room's, can be a regular expression: tick `Regex` beside the word field. Lists show it as `/pattern/` with a `Regex` tag.

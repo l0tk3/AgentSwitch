@@ -98,6 +98,7 @@ import { fileKey, vaultKey } from "./vault/key.js";
 import { openValue, sealValue, vaultOpener, type Opener } from "./vault/seal.js";
 import { moveSealed } from "./sealedMove.js";
 import { RedactionStore, saltKey } from "./vault/words.js";
+import { PasswordTools } from "./vault/passwordTools.js";
 import { ModelGate } from "./vault/modelGate.js";
 import { PasswordBook } from "./vault/passwords.js";
 import { exitLookup } from "./browser/exit.js";
@@ -453,7 +454,12 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // The model traffic gateway and the words it replaces (vault/; user #320-#332): with real terminals only.
   const vault = vaultKeys ? new RedactionStore(cfg.home, vaultKeys) : null;
   const passwords = vaultKeys ? new PasswordBook(cfg.home, vaultKeys) : null;
-  const modelGate = vault ? new ModelGate({ home: cfg.home, bin: gateBin(), store: vault, roomsOf: (t) => rooms.roomsOf(t).map((x) => x.room.id), more: () => passwords?.words() ?? [], log: (line) => console.error(line) }) : null;
+  // The password book for the agents (vault/passwordTools.ts, user #865): its placeholders are the gateway's own, a
+  // 2FA code asked for a replacement word for a while.
+  let passwordTools: PasswordTools | null = null;
+  const modelGate = vault ? new ModelGate({ home: cfg.home, bin: gateBin(), store: vault, roomsOf: (t) => rooms.roomsOf(t).map((x) => x.room.id), more: () => [...(passwords?.words() ?? []), ...(passwordTools?.codes() ?? [])], log: (line) => console.error(line) }) : null;
+  passwordTools = modelGate && passwords ? new PasswordTools({ book: () => passwords, covers: (t) => modelGate.covers(t), placeholder: (t, v) => modelGate.placeholderOf(t, v),
+    roomsOf: (t) => rooms.roomsOf(t).map((x) => x.room.id), changed: () => modelGate.changed() }) : null;
   const roomPolicy = new RoomPolicy(cfg.home);
   const roomFilesDir = filesRoot(cfg.home);
   mkdirSync(roomFilesDir, { recursive: true, mode: 0o700 });
@@ -467,7 +473,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   let roomAsk: Ask | null = null;
   // The new dispatch (api/dispatchDesk.ts): a session at the 调度台 room; it may start more sessions than an admin.
   const dispatchDesk = new DispatchDesk({ home: cfg.home, rooms, ask: (method, path, body) => (roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } })), changed: () => roomDelivery.look() });
-  const roomKit: RoomKit = new RoomKit({ store: rooms, seat: (terminal) => roomSeat(terminal), delivery: roomDelivery, org: () => (roomAsk ? roomOrg(roomAsk, roomPolicy) : null), startLimit: (terminal) => dispatchDesk.limitOf(terminal) ?? MAX_STARTED });
+  const roomKit: RoomKit = new RoomKit({ store: rooms, seat: (terminal) => roomSeat(terminal), delivery: roomDelivery, org: () => (roomAsk ? roomOrg(roomAsk, roomPolicy) : null), startLimit: (terminal) => dispatchDesk.limitOf(terminal) ?? MAX_STARTED,
+    ...(passwordTools ? { extra: passwordTools } : {}) });
   let seatRewind: SeatRewind | null = null;
   const terminalHost = cfg.terminals || overrides.terminalLauncher
     ? new TerminalHost({

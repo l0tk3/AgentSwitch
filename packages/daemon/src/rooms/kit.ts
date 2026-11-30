@@ -292,7 +292,9 @@ export async function closeSeat(o: { readonly store: RoomStore; readonly stop: (
 
 export class RoomKit {
   constructor(private readonly o: { readonly store: RoomStore; readonly seat: SeatLookup; readonly delivery: RoomDelivery; readonly changed?: (roomId: string) => void; readonly org?: () => KitOrg | null; readonly now?: () => number; /** Tests: how long a started session is waited for. */ readonly kitWaitMs?: number;
-    /** How many sessions a session may start (MAX_STARTED; the dispatch its own, 2026-11-24). */ readonly startLimit?: (terminal: string) => number; }) {}
+    /** How many sessions a session may start (MAX_STARTED; the dispatch its own, 2026-11-24). */ readonly startLimit?: (terminal: string) => number;
+    /** More tools every terminal has, in a room or not (the password book's, vault/passwordTools.ts, user #865). */
+    readonly extra?: { tools(): readonly KitTool[]; has(name: string): boolean; call(terminal: string, name: string, args: Record<string, unknown>): KitAnswer | Promise<KitAnswer> }; }) {}
 
   private readonly seen = new Set<string>();
 
@@ -307,9 +309,10 @@ export class RoomKit {
     // `always`: for an agent that lists its tools once, when it starts, and never again (Codex): it is seated long
     // after, and would sit in the room with no way to speak. Outside every room a call is answered with why not.
     const sits = this.o.store.roomsOf(terminal);
-    if (!sits.length) return always ? TOOLS : [];
+    const extra = this.o.extra?.tools() ?? [];
+    if (!sits.length) return always ? [...TOOLS, ...extra] : extra;
     const own = TOOLS;
-    return this.o.store.mayAdd(terminal) && this.o.org?.() ? [...own, ...ORG_TOOLS] : own;
+    return [...(this.o.store.mayAdd(terminal) && this.o.org?.() ? [...own, ...ORG_TOOLS] : own), ...extra];
   }
 
   /** What changes when the tools a terminal has change: a session's agent is told to list them again. */
@@ -325,6 +328,7 @@ export class RoomKit {
    *  is refused whatever the agent still lists. */
   async call(terminal: string, asked: string, given: Record<string, unknown>): Promise<KitAnswer> {
     const [name, args] = ALIASES[asked]?.(given) ?? [asked, given];
+    if (this.o.extra?.has(name)) return this.o.extra.call(terminal, name, args);
     try {
       if (name === "room_admin") {
         const org = this.o.org?.();

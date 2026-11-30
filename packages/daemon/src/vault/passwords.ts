@@ -30,6 +30,10 @@ export type PasswordEntry = {
   readonly room?: string;
 };
 
+/** An entry as an agent reads it (`forAgents`): its password a placeholder, never the value; no seed. */
+export type AgentEntry = { readonly id: string; readonly name: string; readonly sites: readonly string[]; readonly account: string; readonly note?: string; readonly tags: readonly string[];
+  readonly room?: string; readonly password: string | null; readonly hasTotp: boolean };
+
 /** An entry as the list shows it: no password, no seed, no note — only whether there is one. */
 export type ShownEntry = Omit<PasswordEntry, "password" | "totp" | "note"> & { readonly hasTotp: boolean; readonly hasNote: boolean; readonly length: number };
 
@@ -226,6 +230,26 @@ export class PasswordBook {
     if (kept.length === this.entries.length) return;
     this.entries = kept;
     this.save();
+  }
+
+  /** The book as an agent may read it (user #865: 添加了密码本之后 ai 应该可以直接看到替换后的直接用): the global
+   *  book and the books of `rooms`, each entry's name, sites, account, note and tags as they are, and its password as
+   *  the placeholder `placeholder` gives (the one the gateway puts in its place) — or null where it has none (one too
+   *  short to be a replacement word). Matched against `query` (name, site, account, tag; any case) when one is given. */
+  forAgents(rooms: readonly string[], placeholder: (value: string) => string | null, query?: string): AgentEntry[] {
+    const q = query?.trim().toLowerCase();
+    return this.entries
+      .filter((e) => e.room === undefined || rooms.includes(e.room))
+      .filter((e) => !q || [e.name, e.account, ...e.sites, ...e.tags].some((x) => x.toLowerCase().includes(q)))
+      .sort((a, b) => a.name.localeCompare(b.name, "zh"))
+      .map((e) => ({ id: e.id, name: e.name, sites: e.sites, account: e.account, ...(e.note ? { note: e.note } : {}), tags: e.tags, ...(e.room ? { room: e.room } : {}),
+        password: e.password.length >= 4 ? placeholder(e.password) : null, hasTotp: !!e.totp }));
+  }
+
+  /** An entry's current 2FA code, when it has a seed and is one `rooms` may see. */
+  codeFor(id: string, rooms: readonly string[]): { code: string; left: number } | null {
+    const e = this.entries.find((x) => x.id === id && (x.room === undefined || rooms.includes(x.room)));
+    return e?.totp ? totpNow(e.totp, this.now()) : null;
   }
 
   /** What the model never sees of the books, the rooms' own too: every password (four characters at least, a shorter one would hit plain
