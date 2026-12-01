@@ -30,6 +30,9 @@ export type DeliveryOptions = {
   readonly aside?: (terminal: string, question: string) => Promise<{ readonly ok: boolean; readonly answer?: string }>;
   readonly home?: string;
   readonly now?: () => number;
+  /** A seat said to be at work whose session's own screen has been at rest a while (terminals/host.ts
+   *  `restingOnScreen`): its state is put right, and true — the message is given now (user #878). */
+  readonly settle?: (terminal: string) => boolean;
 };
 
 /** What the program an agent left waiting is told: a text to wake up with; `again`: nothing yet, ask again; `stop`:
@@ -238,7 +241,8 @@ export class RoomDelivery {
           if (room.paused) continue;
           // A muted seat is not woken to say nothing (§6.2): what is for it waits until it is unmuted.
           if (seat.muted) { this.o.store.setReceipt(room.id, Number(seq), handle, "queued"); continue; }
-          if (LATER.has(live.state)) { this.o.store.setReceipt(room.id, Number(seq), handle, "queued"); continue; }
+          // At work by its state, at rest on its own screen (the turn's end was lost): its state is put right first.
+          if (LATER.has(live.state) && !(live.state === "busy" && this.o.settle?.(seat.terminal))) { this.o.store.setReceipt(room.id, Number(seq), handle, "queued"); continue; }
           idle.add(seat.terminal);
         }
       }
@@ -256,6 +260,7 @@ export class RoomDelivery {
     }
     if (!this.o.push || this.pushing.has(terminal)) return;
     // One that can be woken by its own program is left to it — while that program is there, or has only just gone.
+    // (Every ask of the program's is given what waits at once: one counted as there and given nothing does not happen.)
     if (this.wakes.has(terminal) && this.now() - (this.seen.get(terminal) ?? 0) < GONE_MS) return;
     const waiting = this.waitingFor(terminal);
     if (!waiting.length) return;

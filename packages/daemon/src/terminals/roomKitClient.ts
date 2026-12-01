@@ -21,6 +21,9 @@ type Rpc = { readonly jsonrpc?: string; readonly id?: string | number; readonly 
 const AWAY = "AgentSwitch's Chat Room did not answer (its service may be restarting). Try again in a moment.";
 /** A watch is held by the service for minutes; a call is answered at once. */
 const WATCH_WAIT_MS = 7 * 60_000, CALL_WAIT_MS = 60_000, RETRY_MS = 4000;
+/** A service that does not know this terminal (yet: it is starting again and has not taken its terminals up) is asked
+ *  again this often, for as long as the agent runs (user #878: one 403 across an update ended the watch for good). */
+const UNKNOWN_RETRY_MS = 30_000;
 
 function ask(body: unknown, waitMs: number): Promise<{ status: number; body: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
@@ -52,7 +55,7 @@ async function watch(): Promise<void> {
   while (!over) {
     try {
       const res = await ask({ op: "watch", version: known }, WATCH_WAIT_MS);
-      if (res.status === 403) return;   // the terminal is not one the service knows any more
+      if (res.status === 403) { await sleep(UNKNOWN_RETRY_MS); continue; }   // not one the service knows — or not yet
       if (res.status !== 200) { await sleep(RETRY_MS); continue; }
       const now = String(res.body.version ?? "");
       if (now !== known) { known = now; say({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }); }

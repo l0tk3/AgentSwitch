@@ -125,6 +125,9 @@ async function mail(): Promise<string> {
     let res: { status: number; text: string };
     try { res = await post(`${url}/terminals/room`, { "content-type": "application/json", authorization: `Bearer ${token}`, "x-agentswitch-terminal": id }, JSON.stringify({ op: "wait" })); }
     catch { away += 1; await sleep(4000); continue; }   // the service is restarting: asked again for a few minutes
+    // A service starting again answers before it has taken its terminals up (user #878: a 403 then ended this program,
+    // and the session at rest was never woken): asked again too, as above.
+    if (res.status === 403 || res.status >= 500) { away += 1; await sleep(4000); continue; }
     if (res.status !== 200) return "";
     away = 0;
     const body = JSON.parse(res.text || "{}") as { text?: unknown; again?: unknown };

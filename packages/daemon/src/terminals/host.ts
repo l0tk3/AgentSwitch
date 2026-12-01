@@ -487,6 +487,9 @@ const DAYBREAK_POLL_MS = 250;
 const DAYBREAK_WAIT_MS = 5000;
 /** After a hook said a compaction is over, a compacting line still on the screen is not believed for this long. */
 const COMPACT_GRACE_MS = 1500;
+/** How long Claude Code's screen must look at rest, and its state have said "working", before the state is put right
+ *  (`restingOnScreen`): longer than any pause between its working lines. */
+const RESTING_MS = 20_000;
 const DEFAULTS = { scrollback: 5000, snapshotScrollback: 1000, idleAfterMs: 3000, compactLookMs: 400, progressLookMs: 1000, choiceLookMs: 250, sentRestMs: 5000, permissionTimeoutMs: 30 * 60_000, killGraceMs: 3000, sizeReleaseMs: 3000 };
 const MAX_TITLE = 200;
 /** A split escape sequence is held this long at most, and never more than this much of it. */
@@ -928,6 +931,8 @@ class Session {
   given: KeptTerminal["given"] = {};
   status: TerminalStatus = "idle";
   statusSince: number;
+  /** Since when its screen has looked at rest while its state says it works (`restingOnScreen`); null: not so. */
+  quietSince: number | null = null;
   activity: { tool: string; target: string; note?: string } | null = null;
   /** What it is writing now (docs/simple-view-v0.md §5.14): never stored, gone when it rests. */
   writing: Writing | null = null;
@@ -1965,6 +1970,25 @@ export class TerminalHost {
     if (s.harness !== "codex" && s.harness !== "opencode" && s.harness !== "grok" && s.harness !== "agy" && s.harness !== "claude-code") return false;
     if (this.sessions.get(id) !== s || s.status !== "idle" || this.choicesNow(s) || !this.inputClear(s)) return false;
     this.write(id, replyBytes(text, this.bracketedPaste(id), true));
+    return true;
+  }
+
+  /** Claude Code at work by its state, at rest on its own screen — its turn's end was lost (user #878: a member at
+   *  rest was never given what the room wrote it, the room saying it would get it when its turn ended): no working line
+   *  (`workingOnScreen`), nothing in its input, nothing asked of the user, no list, for `RESTING_MS` running, its state
+   *  having said "working" for longer than that. Then its state is put right (idle) and true. Asked every little while
+   *  by the rooms' delivery; each look that does not see it at rest starts the count again. */
+  restingOnScreen(id: string): boolean {
+    const s = this.sessions.get(id);
+    if (!s || s.harness !== "claude-code" || s.acp || s.status !== "working") { if (s) s.quietSince = null; return false; }
+    const now = this.o.now();
+    const quiet = now - s.statusSince >= RESTING_MS && !s.pending.size && !s.attention && !this.choicesNow(s) && this.inputClear(s)
+      && !workingOnScreen(this.screenTail(s.id, s.rows));
+    if (!quiet) { s.quietSince = null; return false; }
+    s.quietSince ??= now;
+    if (now - s.quietSince < RESTING_MS) return false;
+    s.quietSince = null;
+    this.setStatus(s, "idle");
     return true;
   }
 
