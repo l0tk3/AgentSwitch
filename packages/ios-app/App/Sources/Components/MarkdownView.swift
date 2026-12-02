@@ -41,23 +41,7 @@ private struct BlockView: View {
         case .code(let language, let text):
             CodeBlock(code: text, language: language)
         case .table(let header, let rows):
-            ScrollView(.horizontal, showsIndicators: false) {
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
-                    GridRow {
-                        ForEach(header.indices, id: \.self) { c in Text(inline(header[c])).bold() }
-                    }
-                    Divider()
-                    ForEach(rows.indices, id: \.self) { r in
-                        GridRow {
-                            ForEach(rows[r].indices, id: \.self) { c in Text(inline(rows[r][c])) }
-                        }
-                    }
-                }
-                .font(.callout)
-                .padding(10)
-            }
-            .background(Theme.raised)
-            .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
+            MarkdownTable(header: header, rows: rows)
         case .rule:
             Divider()
         }
@@ -75,6 +59,35 @@ private struct BlockView: View {
         default: return .subheadline.bold()
         }
     }
+}
+
+/// A pipe table: the header bold over a line, each cell's inline Markdown with its code on the code wash; as wide as it
+/// needs, scrolled sideways when wider than the screen. A room's message draws its tables with it too (user #191).
+struct MarkdownTable: View {
+    let header: [String]
+    let rows: [[String]]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                GridRow {
+                    ForEach(header.indices, id: \.self) { c in Text(inline(header[c])).bold() }
+                }
+                Divider()
+                ForEach(rows.indices, id: \.self) { r in
+                    GridRow {
+                        ForEach(rows[r].indices, id: \.self) { c in Text(inline(rows[r][c])) }
+                    }
+                }
+            }
+            .font(.callout)
+            .padding(10)
+        }
+        .background(Theme.raised)
+        .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
+    }
+
+    private func inline(_ text: String) -> AttributedString { Markdown.inline(text).codeWashed() }
 }
 
 #Preview {

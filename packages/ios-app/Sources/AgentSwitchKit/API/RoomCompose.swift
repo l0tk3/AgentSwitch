@@ -134,3 +134,57 @@ public enum RoomMarkdown {
         return (String(indent), rest.dropFirst(space.count))
     }
 }
+
+/// A message's text in stretches, its pipe tables apart (user #191, 2026-12-02; the Mac's and Android's the same rule):
+/// outside a ``` block, a line holding `|` whose next line is a separator (`|---|:--:|`) starts a table, and every
+/// line after it holding `|` is a row of it; the first line without one ends it. The rest stays as written.
+public enum RoomTable {
+    public enum Stretch: Equatable, Sendable {
+        case text(String)
+        case table(header: [String], rows: [[String]])
+    }
+
+    public static func stretches(_ text: String) -> [Stretch] {
+        let lines = text.components(separatedBy: "\n")
+        var out: [Stretch] = []
+        var plain: [String] = []
+        var fenced = false
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { fenced.toggle() }
+            else if !fenced, line.contains("|"), i + 1 < lines.count, isSeparator(lines[i + 1]) {
+                if !plain.isEmpty { out.append(.text(plain.joined(separator: "\n"))); plain = [] }
+                let header = cells(line)
+                var rows: [[String]] = []
+                i += 2
+                while i < lines.count, lines[i].contains("|") { rows.append(cells(lines[i])); i += 1 }
+                out.append(.table(header: header, rows: rows))
+                continue
+            }
+            plain.append(line)
+            i += 1
+        }
+        if !plain.isEmpty { out.append(.text(plain.joined(separator: "\n"))) }
+        return out
+    }
+
+    /// `|---|:--:|`, `--- | ---`; not a bare `---` (a rule).
+    static func isSeparator(_ line: String) -> Bool {
+        guard line.contains("|"), line.contains("-") else { return false }
+        let row = cells(line)
+        return !row.isEmpty && row.allSatisfy { cell in
+            var c = Substring(cell)
+            if c.hasPrefix(":") { c = c.dropFirst() }
+            if c.hasSuffix(":") { c = c.dropLast() }
+            return !c.isEmpty && c.allSatisfy { $0 == "-" }
+        }
+    }
+
+    static func cells(_ line: String) -> [String] {
+        var row = line.trimmingCharacters(in: .whitespaces)
+        if row.hasPrefix("|") { row.removeFirst() }
+        if row.hasSuffix("|") { row.removeLast() }
+        return row.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+}

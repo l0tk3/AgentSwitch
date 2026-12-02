@@ -262,3 +262,39 @@ enum RoomWords {
         return out
     }
 }
+
+/// What a message says (RoomPage): as RoomWords.text draws it, and its pipe tables as tables (RoomTable, user #191) —
+/// the words around them as before. `fold`: the lines it is cut to while folded; a message with a table is cut to as
+/// high as those lines would be.
+struct RoomSaidText: View {
+    let text: String
+    let handles: Set<String>
+    let look: InterfaceLook
+    let fold: Int?
+
+    var body: some View {
+        let stretches = RoomTable.stretches(text)
+        if stretches.count == 1, case .text = stretches[0] {
+            words(text).lineLimit(fold)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(stretches.indices, id: \.self) { i in
+                    switch stretches[i] {
+                    case .text(let s): if !s.isEmpty { words(s) }
+                    case .table(let header, let rows): MarkdownTable(header: header, rows: rows)
+                    }
+                }
+            }
+            .frame(maxHeight: fold.map { CGFloat($0) * 21 }, alignment: .top)
+            .clipped()
+        }
+    }
+
+    private func words(_ s: String) -> some View {
+        Text(RoomWords.text(s, handles: handles, look: look))
+            .font(.system(size: 15)).foregroundStyle(Theme.ink).lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+}
+

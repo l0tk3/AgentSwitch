@@ -829,4 +829,35 @@ final class RoomTests: XCTestCase {
         XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "") \($0.url?.query ?? "")" },
                        ["DELETE /rooms/r/messages/4 tell=1", "DELETE /rooms/r/messages/5 "])
     }
+
+    // MARK: - tables (user #191)
+
+    func testATableBetweenWordsIsItsOwnStretch() {
+        let text = "结果如下：\n| 模型 | 结果 |\n|---|:--:|\n| `opus` | **ok** |\n| sonnet | [日志](https://example.com) |\n以上。"
+        XCTAssertEqual(RoomTable.stretches(text), [
+            .text("结果如下："),
+            .table(header: ["模型", "结果"], rows: [["`opus`", "**ok**"], ["sonnet", "[日志](https://example.com)"]]),
+            .text("以上。"),
+        ])
+    }
+
+    func testTwoTables() {
+        let text = "a | b\n--- | ---\n1 | 2\n\n|x|\n|:---:|\n|y|"
+        XCTAssertEqual(RoomTable.stretches(text), [
+            .table(header: ["a", "b"], rows: [["1", "2"]]),
+            .text(""),
+            .table(header: ["x"], rows: [["y"]]),
+        ])
+    }
+
+    func testPipesInACodeBlockAreNoTable() {
+        let text = "看这段：\n```\n| a | b |\n|---|---|\n```\n完"
+        XCTAssertEqual(RoomTable.stretches(text), [.text(text)])
+    }
+
+    func testAHeaderWithoutItsSeparatorIsNoTable() {
+        for text in ["| a | b |\n| 1 | 2 |", "| a | b |", "a | b\n---", "@you 用 `a|b` 就行\n- 一\n> 引用"] {
+            XCTAssertEqual(RoomTable.stretches(text), [.text(text)], text)
+        }
+    }
 }

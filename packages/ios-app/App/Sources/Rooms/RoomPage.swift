@@ -458,11 +458,7 @@ private struct RoomMessageRow: View {
                         Text("这条消息已删除").font(.system(size: 14)).italic().foregroundStyle(Theme.inkDim)
                     } else {
                         let long = RoomMessage.isLong(m.text, lines: Self.foldLines)
-                        Text(RoomWords.text(m.text, handles: handles, look: look))
-                            .font(.system(size: 15)).foregroundStyle(Theme.ink).lineSpacing(3)
-                            .lineLimit(long && !expanded ? Self.foldLines : nil)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                        RoomSaidText(text: m.text, handles: handles, look: look, fold: long && !expanded ? Self.foldLines : nil)
                         if long {
                             Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
                                 Text(expanded ? "收起" : "展开全文").font(.system(size: 13)).foregroundStyle(Theme.signal)
