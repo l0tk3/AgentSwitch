@@ -17,6 +17,8 @@ struct RoomFaceView: View {
     var avatar: RoomAvatar? = nil
     /// Whose it is: the classic look's initials when no emoji was chosen.
     var handle: String? = nil
+    /// Taken back on Claude's safeguard or by a recall (user #288): an orange `↺` until the user has seen it on its card.
+    var rewound = false
     @Environment(\.interfaceLook) private var look
 
     private static let fallback = RoomFace(rows: ["#.#.#", ".###.", "##.##", ".###.", "#.#.#"], color: 5)
@@ -32,9 +34,22 @@ struct RoomFaceView: View {
     /// A seat's own: its face, its avatars, its handle (`you` for the user's).
     init(seat: RoomSeat?, handle: String, side: CGFloat = 26) {
         self.init(face: seat?.face, you: handle == RoomSeat.you, side: side, avatar: seat?.avatar, handle: handle)
+        rewound = seat?.rewound?.marked == true
     }
 
     var body: some View {
+        drawn.overlay(alignment: .topTrailing) {
+            if rewound {
+                Text("↺").font(.system(size: max(side * 0.32, 8), weight: .bold)).foregroundStyle(.white)
+                    .frame(width: max(side * 0.44, 11), height: max(side * 0.44, 11))
+                    .background(Circle().fill(Theme.waiting))
+                    .offset(x: side * 0.16, y: -side * 0.16)
+                    .accessibilityLabel("已退回")
+            }
+        }
+    }
+
+    @ViewBuilder private var drawn: some View {
         if you, look.isClassic ? avatar?.classic == nil : avatar?.pixel == nil { youMark }
         else if look.isClassic {
             if let classic = avatar?.classic { emoji(classic) } else if let handle { initials(handle) } else { pattern(face ?? Self.fallback) }

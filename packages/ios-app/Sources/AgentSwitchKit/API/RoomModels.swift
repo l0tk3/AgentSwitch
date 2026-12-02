@@ -158,6 +158,24 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     public let mutedBy: String?
     /// Its session's two avatars (2026-11-24), the same in every room; nil for the user and when neither was chosen.
     public let avatar: RoomAvatar?
+    /// Taken back to before a message (user #288): by a recall, or on its own when Claude's safeguard refused its reply.
+    /// `marked` until the user has seen it on its card. nil: never.
+    public let rewound: Rewound?
+
+    /// How a member was taken back (the Mac's `RoomSeat.Rewound`).
+    public struct Rewound: Decodable, Sendable, Hashable {
+        public let at: Int64
+        /// `recall` or `safeguard`.
+        public let why: String
+        public let seq: Int
+        public let marked: Bool
+        public init(at: Int64 = 0, why: String, seq: Int, marked: Bool) { self.at = at; self.why = why; self.seq = seq; self.marked = marked }
+        public var bySafeguard: Bool { why == "safeguard" }
+        public var says: String {
+            bySafeguard ? "回复 #\(seq) 时触发了 Claude 的 safeguard，已自动退回到收到 #\(seq) 之前，那条消息不会再送给它。"
+                : "#\(seq) 撤回后，它的对话已退回到这条消息之前。"
+        }
+    }
 
     public var id: String { handle }
     public var here: Bool { left == nil }
@@ -168,10 +186,12 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     /// What the user has to do for a seat without the Kit.
     public static let noKitSays = "这个会话在 Chat Room 上线之前就已开着，身上没有 Chatroom Kit：它不能在房间里发言，也不会被消息唤醒。请将它恢复一次（记录不丢）。"
 
-    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar }
+    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound }
 
     public init(handle: String, isUser: Bool = false, terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = RoomSeat.you,
-                canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, muted: Bool = false, mutedBy: String? = nil, avatar: RoomAvatar? = nil) {
+                canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, muted: Bool = false, mutedBy: String? = nil, avatar: RoomAvatar? = nil,
+                rewound: Rewound? = nil) {
+        self.rewound = rewound
         self.avatar = avatar
         self.muted = muted
         self.mutedBy = mutedBy
@@ -206,7 +226,21 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
         state = (try? c.decodeIfPresent(String.self, forKey: .state)).flatMap { $0 }.flatMap(SeatState.init(rawValue:))
         card = (try? c.decodeIfPresent(SeatCard.self, forKey: .card)).flatMap { $0 }
         avatar = (try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)).flatMap { $0 }
+        rewound = (try? c.decodeIfPresent(Rewound.self, forKey: .rewound)).flatMap { $0 }
     }
+}
+
+/// A file a member changed after the moment it was taken back to (退代码, user #290): what putting it back would do.
+public struct RewindFile: Decodable, Sendable, Hashable, Identifiable {
+    public let path: String
+    /// `restore`, or `remove` (it was made after that moment).
+    public let action: String
+    /// Changed since by someone else: left as it is unless forced.
+    public let changed: Bool
+    /// Its content from before is not known: it can not be put back.
+    public let unknown: Bool?
+    public var id: String { path }
+    public init(path: String, action: String, changed: Bool, unknown: Bool? = nil) { self.path = path; self.action = action; self.changed = changed; self.unknown = unknown }
 }
 
 public struct RoomMessage: Decodable, Sendable, Hashable, Identifiable {
@@ -228,6 +262,8 @@ public struct RoomMessage: Decodable, Sendable, Hashable, Identifiable {
     public let deleted: Bool
     /// A member's answer beside its turn (its own `/btw`, docs/chatroom-v0.md §13): marked `Aside` by its name.
     public let aside: Bool
+    /// Said by a member that was taken back to before it (user #288): it no longer remembers saying it.
+    public let rewound: Bool
 
     public var id: Int { seq }
     public var date: Date { Date(timeIntervalSince1970: TimeInterval(at) / 1000) }
@@ -246,9 +282,10 @@ public struct RoomMessage: Decodable, Sendable, Hashable, Identifiable {
         ["png", "jpg", "jpeg", "gif", "heic", "webp"].contains((fileName(path) as NSString).pathExtension.lowercased())
     }
 
-    private enum CodingKeys: String, CodingKey { case seq, from, to, replyTo, text, at, files, task, expects, deleted, aside }
+    private enum CodingKeys: String, CodingKey { case seq, from, to, replyTo, text, at, files, task, expects, deleted, aside, rewound }
 
-    public init(seq: Int, from: String, to: [String] = [], replyTo: Int? = nil, text: String, at: Int64 = 0, files: [String] = [], task: Int? = nil, expects: String? = nil, deleted: Bool = false, aside: Bool = false) {
+    public init(seq: Int, from: String, to: [String] = [], replyTo: Int? = nil, text: String, at: Int64 = 0, files: [String] = [], task: Int? = nil, expects: String? = nil, deleted: Bool = false, aside: Bool = false, rewound: Bool = false) {
+        self.rewound = rewound
         self.aside = aside
         self.expects = expects
         self.deleted = deleted
@@ -275,7 +312,11 @@ public struct RoomMessage: Decodable, Sendable, Hashable, Identifiable {
         expects = (try? c.decodeIfPresent(String.self, forKey: .expects)).flatMap { $0 }
         deleted = c.contains(.deleted) && !((try? c.decodeNil(forKey: .deleted)) ?? true)
         aside = (try? c.decodeIfPresent(Bool.self, forKey: .aside)) == true
+        rewound = c.contains(.rewound) && !((try? c.decodeNil(forKey: .rewound)) ?? true)
     }
+
+    /// Who may be taken back by recalling it (the Mac's rule): its sender if a member, or the members it was for.
+    public var recallable: Bool { !deleted && (from != RoomSeat.you || to.contains { $0 != RoomSeat.you }) }
 
     /// Folded in the timeline (user #280): more than `lines` lines, or more characters than that many wide lines hold.
     public static func isLong(_ text: String, lines: Int = 12) -> Bool {

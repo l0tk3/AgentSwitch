@@ -400,6 +400,21 @@ final class RoomPageModel {
         await refresh(api)
     }
 
+    /// 撤回 (user #288, on the phone #888): deleted, and its sender and those who had it taken back to before it. Who
+    /// could not be is said (they were told to leave it aside instead).
+    func recallMessage(_ seq: Int, api: AgentSwitchAPI?) async {
+        guard let api else { return }
+        do {
+            let missed = try await api.recallRoomMessage(room: id, seq: seq)
+            if replyTo == seq { replyTo = nil }
+            if !missed.isEmpty { self.error = "这些成员没能退回，已发消息让它们忽略：" + missed.map { "@\($0.handle)：\($0.why)" }.joined(separator: "；") }
+        } catch {
+            self.error = error.localizedDescription
+        }
+        etag = nil
+        await refresh(api)
+    }
+
     func delete(_ api: AgentSwitchAPI?) async {
         guard let api else { return }
         do { try await api.deleteRoom(id); gone = true } catch { self.error = error.localizedDescription }

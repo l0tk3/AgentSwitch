@@ -122,6 +122,8 @@ private struct SeatCardPage: View {
     /// The avatar picker is up.
     @State private var pickingAvatar = false
     @State private var confirmResetAvatar = false
+    /// 退代码 (user #290): what putting its own edits back would do, while that is being asked.
+    @State private var filesBack: [RewindFile]?
 
     var body: some View {
         let seat = model.detail?.seat(handle)
@@ -175,6 +177,21 @@ private struct SeatCardPage: View {
                         }
                     }
                 }
+                // Taken back to before a message (user #288, on the phone #888): what happened; its own edits put back to
+                // that moment, asked first (Claude Code's: the others keep no record of them); the mark seen.
+                if let r = seat.rewound {
+                    Section {
+                        Text(r.says).font(.footnote).foregroundStyle(r.marked ? Theme.waiting : Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
+                        if seat.card?.agent == "claude-code" {
+                            Button("Rewind Files…") { Task { await lookAtFilesBack() } }.disabled(busy)
+                        }
+                        if r.marked {
+                            Button("Got It") { Task { await act { try await $0.rewindSeen(handle, in: model.id) } } }.disabled(busy)
+                        }
+                    } header: {
+                        SectionLabel("Rewound")
+                    }
+                }
                 if seat.left == nil {
                     Section {
                         Toggle("Admin", isOn: Binding(get: { seat.canAdd }, set: { on in
@@ -226,6 +243,15 @@ private struct SeatCardPage: View {
         }
         .navigationTitle("@\(handle)")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: Binding(get: { filesBack != nil }, set: { if !$0 { filesBack = nil } })) {
+            if let files = filesBack {
+                FilesBackPage(handle: handle, files: files, put: { force in
+                    filesBack = nil
+                    Task { await act { try await $0.putRewindFiles(handle, in: model.id, force: force) } }
+                }, cancel: { filesBack = nil })
+                .followsLook()
+            }
+        }
         .sheet(isPresented: $pickingAvatar) {
             RoomAvatarPicker(model: model, handle: handle).followsLook()
         }
@@ -264,6 +290,15 @@ private struct SeatCardPage: View {
     }
 
     /// Something done to the member, then the room read again.
+    /// What putting its files back would do, read before anything is done.
+    private func lookAtFilesBack() async {
+        guard let api = app.api else { return }
+        busy = true
+        defer { busy = false }
+        do { filesBack = try await api.rewindFiles(handle, in: model.id); model.error = nil }
+        catch { model.error = error.localizedDescription }
+    }
+
     private func act(_ work: @escaping (AgentSwitchAPI) async throws -> Void) async {
         busy = true
         defer { busy = false }
@@ -648,4 +683,54 @@ struct RoomNotesSheet: View {
         .presentationDetents([.medium, .large])
         .interactiveDismissDisabled(editing && text != (notes?.text ?? ""))
     }
+}
+
+/// 退代码 (user #290; on the phone #888): what putting a member's own edits back to the moment it was taken back to
+/// would do — each file restored or removed — asked before it is done. One changed since by someone else is left
+/// unless the user chooses to put back all (the Mac's `FilesBackSheet`).
+struct FilesBackPage: View {
+    let handle: String
+    let files: [RewindFile]
+    let put: (Bool) -> Void
+    let cancel: () -> Void
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        NavigationStack {
+            LookForm {
+                Section {
+                    if files.isEmpty {
+                        Text("它在那之后没有改过文件。").foregroundStyle(Theme.secondaryInk)
+                    }
+                    ForEach(files) { f in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(Self.word(f)).font(.system(size: 12, weight: .semibold)).foregroundStyle(Self.tint(f)).frame(width: 56, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(f.path).code(13).lineLimit(2).truncationMode(.middle)
+                                if f.changed { Text("之后被改过").font(.system(size: 12)).foregroundStyle(Theme.waiting) }
+                            }
+                        }
+                    }
+                } header: {
+                    SectionLabel("@\(handle)")
+                }
+                if files.contains(where: { $0.changed && $0.unknown != true }) {
+                    Section {
+                        Button("Restore All, Including Changed", role: .destructive) { put(true) }
+                    }
+                }
+            }
+            .navigationTitle("Rewind Files")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: cancel) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Restore") { put(false) }.disabled(files.allSatisfy { $0.changed || $0.unknown == true })
+                }
+            }
+        }
+    }
+
+    private static func word(_ f: RewindFile) -> String { f.unknown == true ? "无法恢复" : f.action == "remove" ? "删除" : "恢复" }
+    private static func tint(_ f: RewindFile) -> Color { f.unknown == true ? Theme.secondaryInk : f.action == "remove" ? Theme.failed : Theme.signal }
 }

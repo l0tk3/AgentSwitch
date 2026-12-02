@@ -829,4 +829,40 @@ final class RoomTests: XCTestCase {
         XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "") \($0.url?.query ?? "")" },
                        ["DELETE /rooms/r/messages/4 tell=1", "DELETE /rooms/r/messages/5 "])
     }
+
+    /// 撤回与退回 on the phone (user #888; the Mac's user #288, #290): what the service says of taken-back members and
+    /// messages, and the calls as it takes them.
+    func testRecallAndRewindOnThePhone() async throws {
+        let seat = try JSONDecoder().decode(RoomSeat.self, from: Data(#"{"handle":"api","kind":"session","rewound":{"at":5,"why":"safeguard","seq":7,"marked":true}}"#.utf8))
+        XCTAssertEqual(seat.rewound, RoomSeat.Rewound(at: 5, why: "safeguard", seq: 7, marked: true))
+        XCTAssertTrue(seat.rewound?.says.contains("safeguard") == true)
+        XCTAssertNil(try JSONDecoder().decode(RoomSeat.self, from: Data(#"{"handle":"api","rewound":null}"#.utf8)).rewound)
+        XCTAssertTrue(try JSONDecoder().decode(RoomMessage.self, from: Data(#"{"seq":3,"from":"api","text":"x","rewound":{"at":2}}"#.utf8)).rewound)
+        XCTAssertFalse(try JSONDecoder().decode(RoomMessage.self, from: Data(#"{"seq":3,"from":"api","text":"x"}"#.utf8)).rewound)
+        XCTAssertTrue(RoomMessage(seq: 1, from: "api", text: "x").recallable)
+        XCTAssertTrue(RoomMessage(seq: 1, from: RoomSeat.you, to: ["api"], text: "x").recallable)
+        XCTAssertFalse(RoomMessage(seq: 1, from: RoomSeat.you, text: "x").recallable, "the user's own, for nobody: nothing to take back")
+
+        let transport = FakeTransport { req, _ in
+            switch (req.httpMethod ?? "", req.url?.path ?? "") {
+            case ("DELETE", _): return (Data(#"{"ok":true,"reached":["api"],"withdrawn":[],"rewound":[{"handle":"api","ok":true},{"handle":"web","ok":false,"error":"没有记录"}]}"#.utf8), httpResponse(req.url))
+            case ("GET", _): return (Data(#"{"files":[{"path":"/w/a.ts","action":"restore","changed":false},{"path":"/w/b.ts","action":"remove","changed":true}]}"#.utf8), httpResponse(req.url))
+            case ("POST", _): return (Data(#"{"restored":["/w/a.ts"]}"#.utf8), httpResponse(req.url))
+            default: return (Data(#"{"seat":{"handle":"api"}}"#.utf8), httpResponse(req.url))
+            }
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        let missed = try await api.recallRoomMessage(room: "r", seq: 4)
+        XCTAssertEqual(missed, [RoomRecallMiss(handle: "web", why: "没有记录")])
+        try await api.rewindSeen("api", in: "r")
+        let files = try await api.rewindFiles("api", in: "r")
+        XCTAssertEqual(files.map(\.path), ["/w/a.ts", "/w/b.ts"])
+        XCTAssertEqual(files[1].changed, true)
+        let restored = try await api.putRewindFiles("api", in: "r", force: false)
+        XCTAssertEqual(restored, ["/w/a.ts"])
+        XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "") \($0.url?.query ?? "")" },
+                       ["DELETE /rooms/r/messages/4 rewind=1", "PATCH /rooms/r/seats/api ", "GET /rooms/r/seats/api/rewind/files ", "POST /rooms/r/seats/api/rewind/files "])
+        XCTAssertEqual(String(data: transport.requests[1].httpBody ?? Data(), encoding: .utf8), #"{"rewindSeen":true}"#)
+        XCTAssertEqual(String(data: transport.requests[3].httpBody ?? Data(), encoding: .utf8), #"{"force":false}"#)
+    }
 }
