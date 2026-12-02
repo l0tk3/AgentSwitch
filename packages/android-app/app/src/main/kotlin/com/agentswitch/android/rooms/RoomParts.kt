@@ -3,6 +3,16 @@ package com.agentswitch.android.rooms
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import com.agentswitch.android.components.LocalOpenLink
+import com.agentswitch.android.components.TableView
+import com.agentswitch.android.design.plain
+import com.agentswitch.kit.api.RoomTables
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -261,6 +271,41 @@ object RoomWords {
                 is RoomText.Piece.Code -> piece.text.endsWith("\n")
                 is RoomText.Piece.Mention -> false
             }
+        }
+    }
+}
+
+/**
+ * What a message says (user #191: tables in the room): its stretches of text as `RoomWords.text` draws them, its tables
+ * (RoomTables) as the Markdown view's, their cells' inline Markdown, `code` and links as anywhere. With no table it is
+ * the one text it always was. `folded`: a long message's first 12 lines — a text's lines, or that height cut off when
+ * it holds a table.
+ */
+@Composable
+fun RoomMessageText(text: String, handles: Set<String>, classic: Boolean, folded: Boolean) {
+    val segments = androidx.compose.runtime.remember(text) { RoomTables.segments(text) }
+    val onLink = LocalOpenLink.current
+    val style = plain(15).copy(lineHeight = 21.sp)
+    val only = segments.singleOrNull() as? RoomTables.Segment.Text
+    if (only != null) {
+        Text(
+            RoomWords.text(only.text, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, onLink),
+            color = Theme.ink, style = style,
+            maxLines = if (folded) RoomText.foldLines else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis,
+        )
+        return
+    }
+    val fold = with(LocalDensity.current) { (21.sp * RoomText.foldLines).toDp() }
+    Column(
+        (if (folded) Modifier.heightIn(max = fold).clipToBounds() else Modifier),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        for (segment in segments) when (segment) {
+            is RoomTables.Segment.Text -> Text(
+                RoomWords.text(segment.text, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, onLink),
+                color = Theme.ink, style = style,
+            )
+            is RoomTables.Segment.Table -> TableView(segment.table, size = 15)
         }
     }
 }

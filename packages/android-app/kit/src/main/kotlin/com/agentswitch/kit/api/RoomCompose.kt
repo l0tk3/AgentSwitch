@@ -174,3 +174,63 @@ object RoomSearch {
         return Snippet(shown, hits)
     }
 }
+
+/**
+ * A message cut into the stretches it is drawn in (user #191: tables in the room): outside ``` fences, a line with a
+ * `|` whose next line is a separator row (`|---|:--:|`) begins a table, every following line with a `|` belongs to it,
+ * and the first line without one ends it. The rest is text, drawn as before. A message with no table is one `Text`
+ * holding it unchanged. The Mac's and the iPhone's room tables.
+ */
+object RoomTables {
+    sealed class Segment {
+        data class Text(val text: String) : Segment()
+        data class Table(val table: com.agentswitch.kit.feed.MarkdownBlock.Table) : Segment()
+    }
+
+    private val separatorCell = Regex("^:?-+:?$")
+
+    private fun cells(line: String): List<String> {
+        var row = line.trim()
+        if (row.startsWith("|")) row = row.drop(1)
+        if (row.endsWith("|")) row = row.dropLast(1)
+        return row.split("|").map { it.trim() }
+    }
+
+    /** A separator row: a `|`, and every cell dashes with an optional `:` at either end (`---`, `:--:`, `-:`). */
+    internal fun isSeparator(line: String): Boolean =
+        line.contains("|") && cells(line).all { separatorCell.matches(it) }
+
+    fun segments(text: String): List<Segment> {
+        val lines = text.split("\n")
+        val out = ArrayList<Segment>()
+        val plain = ArrayList<String>()
+        var tables = false
+        var fence: com.agentswitch.kit.feed.MarkdownFence? = null
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val open = fence
+            if (open != null) {
+                if (open.closes(line)) fence = null
+                plain += line; i++; continue
+            }
+            val opening = com.agentswitch.kit.feed.MarkdownFence.opening(line)
+            if (opening != null) { fence = opening; plain += line; i++; continue }
+            if (line.contains("|") && i + 1 < lines.size && isSeparator(lines[i + 1])) {
+                var end = i + 2
+                while (end < lines.size && lines[end].contains("|")) end++
+                if (plain.isNotEmpty()) { out += Segment.Text(plain.joinToString("\n")); plain.clear() }
+                out += Segment.Table(com.agentswitch.kit.feed.MarkdownBlock.Table(cells(line), lines.subList(i + 2, end).map(::cells)))
+                tables = true
+                i = end
+                continue
+            }
+            plain += line
+            i++
+        }
+        if (!tables) return listOf(Segment.Text(text))
+        if (plain.isNotEmpty()) out += Segment.Text(plain.joinToString("\n"))
+        // The line breaks around a table are its own edges: text that only ends or starts with one loses it.
+        return out.mapNotNull { s -> if (s is Segment.Text) s.text.trim('\n').takeIf { it.isNotBlank() }?.let { Segment.Text(it) } else s }
+    }
+}

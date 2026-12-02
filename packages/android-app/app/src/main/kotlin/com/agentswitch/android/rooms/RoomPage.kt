@@ -672,11 +672,7 @@ private fun MessageRow(
                         if (m.deleted) {
                             Text("这条消息已删除", color = Theme.inkDim, style = plain(14).copy(fontStyle = FontStyle.Italic))
                         } else {
-                            Text(
-                                RoomWords.text(m.text, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, LocalOpenLink.current),
-                                Modifier, color = Theme.ink, style = plain(15).copy(lineHeight = 21.sp),
-                                maxLines = if (long && !expanded) RoomText.foldLines else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis,
-                            )
+                            RoomMessageText(m.text, handles, classic, folded = long && !expanded)
                             if (long) Text(
                                 if (expanded) "收起" else "展开全文",
                                 Modifier.clickable(role = Role.Button) { expanded = !expanded }.padding(vertical = 2.dp),

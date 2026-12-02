@@ -120,9 +120,12 @@ private fun BlockView(block: MarkdownBlock) {
     }
 }
 
-/** A table: columns as wide as their widest cell, the header bold over a rule, scrolling sideways when wider than the page. */
+/**
+ * A table: columns as wide as their widest cell, the header bold over a rule, scrolling sideways when wider than the
+ * page. `size`: its text's (a room message's is 15).
+ */
 @Composable
-private fun TableView(table: MarkdownBlock.Table) {
+fun TableView(table: MarkdownBlock.Table, size: Int = 16) {
     val columns = table.header.size
     Row(
         Modifier.fillMaxWidth().background(Theme.raised).border(1.dp, Theme.line, RectangleShape)
@@ -132,10 +135,10 @@ private fun TableView(table: MarkdownBlock.Table) {
             val last = c == columns - 1
             Column(Modifier.width(Max)) {
                 val pad = Modifier.padding(end = if (last) 0.dp else 14.dp)
-                Text(inline(table.header[c]), pad.padding(vertical = 3.dp), color = Theme.ink, style = plain(16, FontWeight.Bold), softWrap = false)
+                Text(inline(table.header[c]), pad.padding(vertical = 3.dp), color = Theme.ink, style = plain(size, FontWeight.Bold), softWrap = false)
                 Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(1.dp).background(Theme.line))
                 for (row in table.rows) {
-                    Text(inline(row.getOrElse(c) { "" }), pad.padding(vertical = 3.dp), color = Theme.ink, style = plain(16), softWrap = false)
+                    Text(inline(row.getOrElse(c) { "" }), pad.padding(vertical = 3.dp), color = Theme.ink, style = plain(size), softWrap = false)
                 }
             }
         }
