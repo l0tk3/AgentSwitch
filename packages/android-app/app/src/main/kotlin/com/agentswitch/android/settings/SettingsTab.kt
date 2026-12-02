@@ -78,6 +78,12 @@ fun SettingsTab() {
             is DemoSettingsRoute.ProxyProfile -> proxyNav.openProxy(ProxyTarget.Profile(r.agent, r.profile))
             else -> Unit // the proxies' pages are theirs
         }
+        // Profiles (ProfilesScreen.kt): the list, an older Codex profile, a key profile through a relay.
+        when (screen) {
+            "profiles" -> proxyNav.openProfiles()
+            "profile" -> { proxyNav.openProfiles(); proxyNav.openProfile("codex", "c0dex00002") }
+            "keyprofile" -> { proxyNav.openProfiles(); proxyNav.openProfile("codex", "c0dex00001") }
+        }
     }
 
     PixelBoxEffect(confirmForget, { confirmForget = false }) {
@@ -109,6 +115,8 @@ fun SettingsTab() {
             }
         }
         AppearanceSection()
+        // Profiles (user #888: 在移动设备上管理配置): each agent's, and what each has installed (ProfilesScreen.kt).
+        if (connected) FormSection { NavRow("Profiles", first = true, monoValue = false) { proxyNav.openProfiles() } }
         if (connected) Column(Modifier.onGloballyPositioned { proxiesTop = it.positionInParent().y.toInt() }) { ProxiesSection() }
         FeedbackSection(open)
         if (connected) MacAppSection()

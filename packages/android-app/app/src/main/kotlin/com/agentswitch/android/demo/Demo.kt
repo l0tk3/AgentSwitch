@@ -148,7 +148,7 @@ object Demo {
     )
     private val settingsScreens = setOf(
         "settings", "mac", "offlinemac", "sessions", "transcript", "transcriptfiles", "proxies", "clash", "clashservice",
-        "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "proxybrowser", "proxyprofile",
+        "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile",
     )
     private val terminalPageScreens = setOf(
         "terminal", "terminalsealed", "terminalslash", "terminalclose", "terminalkeyboard", "terminalquestion", "terminallink", "terminalpath",
