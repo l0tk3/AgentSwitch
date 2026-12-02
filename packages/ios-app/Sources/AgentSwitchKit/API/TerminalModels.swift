@@ -194,8 +194,18 @@ public struct ProfileChoice: Decodable, Sendable, Hashable, Identifiable {
     public let exit: ProxyExit?
     /// It pays by a key (`kind` is `api`): nobody signs in to it.
     public let paysByKey: Bool
+    /// It has a folder all its own, nothing linked to the Mac's (docs/profiles-v0.md; user #888: managed on the phone).
+    public let isolated: Bool
+    /// One that pays by a key: where the key is sent, when not the vendor's own (the key itself is never told).
+    public let baseUrl: String?
+    /// …and the model it starts on.
+    public let model: String?
 
-    public init(id: String, name: String, account: String? = nil, color: ProfileColor? = nil, proxy: ProxySetting? = nil, exit: ProxyExit? = nil, paysByKey: Bool = false, workspace: String? = nil) {
+    public init(id: String, name: String, account: String? = nil, color: ProfileColor? = nil, proxy: ProxySetting? = nil, exit: ProxyExit? = nil, paysByKey: Bool = false, workspace: String? = nil,
+                isolated: Bool = false, baseUrl: String? = nil, model: String? = nil) {
+        self.isolated = isolated
+        self.baseUrl = baseUrl
+        self.model = model
         self.workspace = workspace
         self.paysByKey = paysByKey
         self.id = id
@@ -206,7 +216,8 @@ public struct ProfileChoice: Decodable, Sendable, Hashable, Identifiable {
         self.exit = exit
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, account, color, proxy, exit, kind, workspace }
+    private enum CodingKeys: String, CodingKey { case id, name, account, color, proxy, exit, kind, workspace, isolated, api }
+    private struct Api: Decodable { let baseUrl: String?; let model: String? }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -218,6 +229,10 @@ public struct ProfileChoice: Decodable, Sendable, Hashable, Identifiable {
         proxy = (try? c.decodeIfPresent(ProxySetting.self, forKey: .proxy)).flatMap { $0 }
         exit = (try? c.decodeIfPresent(ProxyExit.self, forKey: .exit)).flatMap { $0 }
         paysByKey = (try? c.decodeIfPresent(String.self, forKey: .kind)) == "api"
+        isolated = (try? c.decodeIfPresent(Bool.self, forKey: .isolated)) == true
+        let api = (try? c.decodeIfPresent(Api.self, forKey: .api)).flatMap { $0 }
+        baseUrl = api?.baseUrl.flatMap { $0.isEmpty ? nil : $0 }
+        model = api?.model.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     public var isDefault: Bool { id == "default" }
@@ -233,10 +248,25 @@ public struct ProfileChoice: Decodable, Sendable, Hashable, Identifiable {
 public struct ProfileChoices: Decodable, Sendable, Hashable {
     public let current: String
     public let profiles: [ProfileChoice]
+    /// More than `Default` can be made for this agent, and how each new one may sign in (`subscription`, `api`).
+    public let creatable: Bool
+    public let kinds: [String]
 
-    public init(current: String, profiles: [ProfileChoice]) {
+    public init(current: String, profiles: [ProfileChoice], creatable: Bool = false, kinds: [String] = []) {
         self.current = current
         self.profiles = profiles
+        self.creatable = creatable
+        self.kinds = kinds
+    }
+
+    private enum CodingKeys: String, CodingKey { case current, profiles, creatable, kinds }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        current = (try? c.decode(String.self, forKey: .current)) ?? "default"
+        profiles = try c.decode([ProfileChoice].self, forKey: .profiles)
+        creatable = (try? c.decodeIfPresent(Bool.self, forKey: .creatable)) == true
+        kinds = (try? c.decodeIfPresent([String].self, forKey: .kinds)).flatMap { $0 } ?? []
     }
 
     /// There is something to choose between: more than the Mac's own.

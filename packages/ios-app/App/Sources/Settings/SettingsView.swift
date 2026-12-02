@@ -9,6 +9,10 @@ enum SettingsRoute: Hashable {
     /// Proxies: the Clash page, and a proxy's form (the shared browser's or a profile's).
     case clash
     case proxy(ProxyTarget)
+    /// Profiles (user #888): the list, a profile's page, what it has installed.
+    case profiles
+    case profile(agent: String, id: String)
+    case addons(agent: String, id: String)
 }
 
 /// The Settings tab (app-v0 §5, docs/ui-v0.md): the Mac and its connection on top; the look (Appearance, docs/ui-v0.md
@@ -50,6 +54,9 @@ struct SettingsView: View {
                     }
                 }
                 AppearanceSection()
+                if connected {
+                    Section { NavigationLink("Profiles", value: SettingsRoute.profiles) }
+                }
                 if connected, !proxies.isEmpty { ProxiesSection(overview: proxies).id("proxies") }
                 FeedbackSection()
                 if connected { MacAppSection() }
@@ -98,6 +105,9 @@ struct SettingsView: View {
         case .session(let session): SessionTranscriptView(session: session)
         case .clash: ClashScreen()
         case .proxy(let target): ProxyFormView(target: target)
+        case .profiles: ProfilesView()
+        case .profile(let agent, let id): ProfileDetailView(agent: agent, id: id)
+        case .addons(let agent, let id): ProfileAddonsView(agent: agent, id: id)
         }
     }
 
