@@ -1285,8 +1285,9 @@ const folderTree = () => buildTree(terminals, sessions);
 /** A folder folded by its path; `parent:<path>` is how a folder that only gathered others was kept before 2026-10-03. */
 const folded = (cwd) => collapsed.has(cwd) || collapsed.has(`parent:${cwd}`);
 
-/** Terminals in the order they were opened: ⌘1–9 follow it, wherever the tree puts them (a new terminal in an earlier
- *  folder does not renumber the others). */
+/** Terminals in the order the list shows them, top to bottom: ⌘1–9 and the numbers beside them follow it (2026-12-03,
+ *  user: the numbers went 01, 04, 02, 03 down the list when they followed the order of opening). A terminal opened in
+ *  an earlier folder moves the numbers below it on. */
 let terminalOrder = [];
 
 /** A terminal's status mark: the spinner while busy, a square while idle or waiting, hollow once ended. */
@@ -1505,7 +1506,7 @@ const chevron = (closed) => (classic()
 
 function renderSidebar() {
   if (renaming) return;
-  terminalOrder = [...terminals].sort((a, b) => a.createdAt - b.createdAt).map((t) => t.id);
+  terminalOrder = folderTree().flatMap(everyTerminal).map((t) => t.id);
   const q = query.trim().toLowerCase();
   if (q) { $("groups").replaceChildren(...renderSearch(q)); return; }
   const toggle = (cwd) => {

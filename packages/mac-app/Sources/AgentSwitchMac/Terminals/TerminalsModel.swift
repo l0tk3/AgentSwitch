@@ -257,7 +257,7 @@ final class TerminalsModel {
     var current: TerminalInfo? { creating ? nil : terminal(TerminalPanes.pane(layout, focusPane)?.term) }
     /// The pane in focus's screen and terminal model.
     var focused: TerminalPaneState? { panes[focusPane] }
-    var order: [String] { TerminalListRows.order(terminals) }
+    var order: [String] { TerminalListRows.order(tree) }
     func here(_ id: String) -> Bool { !detached.contains(id) }
 
     var tree: [TerminalTree.Folder] { TerminalTree.build(terminals: terminals, sessions: sessions, git: gits, also: folders.shown) }

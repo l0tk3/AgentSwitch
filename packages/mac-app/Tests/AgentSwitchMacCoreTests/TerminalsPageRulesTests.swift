@@ -79,8 +79,8 @@ final class TerminalsPageRulesTests: XCTestCase {
 
     func testAFoldersTerminalsThenItsFirstSessionsThenTheRest() {
         let (folders, terminals) = tree
-        let order = TerminalListRows.order(terminals)
-        XCTAssertEqual(order, ["t1", "t2"], "as they were opened")
+        let order = TerminalListRows.order(folders)
+        XCTAssertEqual(order, ["t1", "t2"], "as the list shows them")
         XCTAssertEqual(lines(TerminalListRows.build(folders, order: order)), [
             "Work/ open live 2! sessions 6",
             " api/ open live 2! sessions 5",
@@ -115,9 +115,9 @@ final class TerminalsPageRulesTests: XCTestCase {
     }
 
     func testASearchKeepsTheTreesOrderAndShowsTheWordsThatMatched() {
-        let (folders, terminals) = tree
+        let (folders, _) = tree
         let said = ["claude-code:s2": "…先看了一下配置文件，发现连接池太小"]
-        let rows = TerminalListRows.found(TerminalSearch.run(folders, query: "连接池", said: said), query: "连接池", order: TerminalListRows.order(terminals))
+        let rows = TerminalListRows.found(TerminalSearch.run(folders, query: "连接池", said: said), query: "连接池", order: TerminalListRows.order(folders))
         XCTAssertEqual(lines(rows), ["// 1 in text", "Work/api/ open live 0 sessions 1", "└─ s2", "\u{a0}\u{a0}└─ “…置文件，发现连接池太小”"])
         XCTAssertEqual(lines(TerminalListRows.found(TerminalSearch.run(folders, query: "zzz"), query: " zzz ")), ["没有找到与“zzz”相关的文件夹或会话。"])
         let byFolder = TerminalListRows.found(TerminalSearch.run(folders, query: "web"), query: "web")
@@ -281,5 +281,19 @@ final class TerminalsPageRulesTests: XCTestCase {
         let long = TerminalListText.brief(String(repeating: "账号管理、", count: 24))
         XCTAssertTrue(long.hasSuffix("…"))
         XCTAssertLessThanOrEqual(long.count, 18)
+    }
+
+    /// ⌘1–9 and the numbers beside the terminals go down the list (2026-12-03, user: they went 01, 04, 02, 03 when they
+    /// followed the order of opening): a terminal opened later in an earlier folder is numbered before the others.
+    func testTheNumbersGoDownTheList() {
+        let terminals = [term("a", "/Users/u/Work/zeta", created: 1), term("b", "/Users/u/Work/alpha", created: 2),
+                         term("c", "/Users/u/Work/zeta", created: 3), term("d", "/Users/u/Work/alpha", created: 4)]
+        let folders = TerminalTree.build(terminals: terminals, sessions: [])
+        let order = TerminalListRows.order(folders)
+        let numbered = TerminalListRows.build(folders, order: order).compactMap { row -> String? in
+            if case .terminal(let t, _, _, let index) = row { return "\(t.id)\(index.map { " #\($0 + 1)" } ?? "")" } else { return nil }
+        }
+        XCTAssertEqual(numbered.map { $0.split(separator: " ").last.map(String.init) ?? "" }, ["#1", "#2", "#3", "#4"])
+        XCTAssertEqual(Set(order), ["a", "b", "c", "d"])
     }
 }

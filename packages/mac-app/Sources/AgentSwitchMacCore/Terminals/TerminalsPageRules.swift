@@ -102,9 +102,11 @@ public enum TerminalListRows {
     /// The filter left nothing.
     public static let noneKept = "没有符合筛选条件的会话。"
 
-    /// The terminals in the order they were opened: ⌘1–9 follow it, wherever the tree puts them.
-    public static func order(_ terminals: [TerminalInfo]) -> [String] {
-        terminals.enumerated().sorted { ($0.element.createdAt, $0.offset) < ($1.element.createdAt, $1.offset) }.map(\.element.id)
+    /// The terminals in the order the list shows them, top to bottom: ⌘1–9 and the numbers beside them follow it
+    /// (2026-12-03, user: the numbers went 01, 04, 02, 03 down the list when they followed the order of opening). The
+    /// whole tree's order, a filter or a folded folder notwithstanding, so a terminal keeps its number while it is hidden.
+    public static func order(_ tree: [TerminalTree.Folder]) -> [String] {
+        TerminalTree.order(tree).map(\.id)
     }
 
     /// The tree as rows: a folder's line, its terminals (each with its sub-agents), its first sessions (`expanded`: all
