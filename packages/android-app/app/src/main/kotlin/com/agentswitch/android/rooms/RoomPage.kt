@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
@@ -318,10 +319,13 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
         PixelBox(
             head = "删除 #${m.seq}", tone = PixelBox.Tone.Red, cancel = "取消",
             message = "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到；已经收到的成员看过了，删不掉它记得的内容" +
-                if (toMembers) "——选「删除并告诉成员」会发一句让它们忽略这条。" else "。",
+                (if (toMembers) "——选「删除并告诉成员」会发一句让它们忽略这条。" else "。") +
+                (if (m.recallable) "「撤回并退回成员」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动），退不回的成员会收到一句让它忽略。" else ""),
             actions = listOfNotNull(
                 PixelBox.Action("删除", PixelBox.Action.Role.Destructive) { scope.launch { model.deleteMessage(app.api, m.seq, tell = false) } },
                 if (toMembers) PixelBox.Action("删除并告诉成员", PixelBox.Action.Role.Destructive) { scope.launch { model.deleteMessage(app.api, m.seq, tell = true) } } else null,
+                // 撤回 (user #288; on the phone #888): the members taken back to before it, where they can be.
+                if (m.recallable) PixelBox.Action("撤回并退回成员", PixelBox.Action.Role.Destructive) { scope.launch { model.recallMessage(app.api, m.seq) } } else null,
             ),
         )
     }
@@ -672,7 +676,9 @@ private fun MessageRow(
                         if (m.deleted) {
                             Text("这条消息已删除", color = Theme.inkDim, style = plain(14).copy(fontStyle = FontStyle.Italic))
                         } else {
-                            RoomMessageText(m.text, handles, classic, folded = long && !expanded)
+                            // Said by a member since taken back to before it (user #288): faint, it no longer remembers it.
+                            Box(Modifier.alpha(if (m.rewound) 0.55f else 1f)) { RoomMessageText(m.text, handles, classic, folded = long && !expanded) }
+                            if (m.rewound) Text("已退回 · 它退回到这之前了，不记得说过这条", color = Theme.inkDim, style = plain(12))
                             if (long) Text(
                                 if (expanded) "收起" else "展开全文",
                                 Modifier.clickable(role = Role.Button) { expanded = !expanded }.padding(vertical = 2.dp),

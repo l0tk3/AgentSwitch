@@ -193,6 +193,12 @@ data class ProfileChoice(
     val exit: ProxyExit? = null,
     /** It pays by a key (`kind` is `api`): nobody signs in to it. */
     val paysByKey: Boolean = false,
+    /** It has a folder all its own, nothing linked to the Mac's (docs/profiles-v0.md; user #888). */
+    val isolated: Boolean = false,
+    /** One that pays by a key: where the key is sent, when not the vendor's own (the key itself is never told). */
+    val baseUrl: String? = null,
+    /** …and the model it starts on. */
+    val model: String? = null,
 ) {
     val isDefault: Boolean get() = id == "default"
 
@@ -220,6 +226,9 @@ internal object ProfileChoiceSerializer : ObjectReader<ProfileChoice>("ProfileCh
             proxy = o.lenient("proxy", ProxySetting.serializer()),
             exit = o.lenient("exit", ProxyExit.serializer()),
             paysByKey = o.lenientString("kind") == "api",
+            isolated = o.lenientBool("isolated") == true,
+            baseUrl = (o["api"] as? JsonObject)?.lenientString("baseUrl")?.takeIf { it.isNotEmpty() },
+            model = (o["api"] as? JsonObject)?.lenientString("model")?.takeIf { it.isNotEmpty() },
         )
     }
 }
@@ -229,6 +238,9 @@ internal object ProfileChoiceSerializer : ObjectReader<ProfileChoice>("ProfileCh
 data class ProfileChoices(
     val current: String,
     val profiles: List<ProfileChoice>,
+    /** More than `Default` can be made for this agent, and how each new one may sign in (`subscription`, `api`). */
+    val creatable: Boolean = false,
+    val kinds: List<String> = emptyList(),
 ) {
     /** There is something to choose between: more than the Mac's own. */
     val several: Boolean get() = profiles.size > 1
@@ -242,7 +254,8 @@ internal object ProfileChoicesSerializer : ObjectReader<ProfileChoices>("Profile
     override fun read(o: JsonObject): ProfileChoices {
         val current = o.requireString("current")
         val list = o["profiles"] ?: throw SerializationException("profiles missing")
-        return ProfileChoices(current, KitJson.decodeFromJsonElement(ListSerializer(ProfileChoice.serializer()), list))
+        val kinds = (o["kinds"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content } ?: emptyList()
+        return ProfileChoices(current, KitJson.decodeFromJsonElement(ListSerializer(ProfileChoice.serializer()), list), creatable = o.lenientBool("creatable") == true, kinds = kinds)
     }
 }
 

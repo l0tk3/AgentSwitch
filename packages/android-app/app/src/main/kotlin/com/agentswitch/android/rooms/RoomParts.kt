@@ -1,5 +1,7 @@
 package com.agentswitch.android.rooms
 
+import com.agentswitch.android.design.plain
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -112,6 +114,21 @@ fun RoomFaceView(face: RoomFace?, modifier: Modifier = Modifier, you: Boolean = 
  */
 @Composable
 fun RoomAvatarView(seat: RoomSeat?, modifier: Modifier = Modifier, you: Boolean = false, side: Dp = 26.dp, handle: String = seat?.handle ?: "") {
+    // Taken back on Claude's safeguard or by a recall (user #288; on the phone #888): an amber `↺` until seen on its card.
+    if (seat?.rewound?.marked != true) { AvatarDrawn(seat, modifier, you, side, handle); return }
+    Box(modifier) {
+        AvatarDrawn(seat, Modifier, you, side, handle)
+        val mark = maxOf(side * 0.44f, 11.dp)
+        Box(
+            Modifier.align(Alignment.TopEnd).offset(x = side * 0.16f, y = -side * 0.16f).size(mark)
+                .background(Theme.waiting, androidx.compose.foundation.shape.CircleShape),
+            contentAlignment = Alignment.Center,
+        ) { Text("↺", color = Color.White, style = plain(maxOf((side.value * 0.32f).toInt(), 8), FontWeight.Bold)) }
+    }
+}
+
+@Composable
+private fun AvatarDrawn(seat: RoomSeat?, modifier: Modifier, you: Boolean, side: Dp, handle: String) {
     // The user's own: `YOU`, until they choose one for this look (the Mac's, user #495).
     val classicLook = LocalLook.current.isClassic
     if ((you || seat?.isUser == true) && (if (classicLook) seat?.avatar?.classic == null else seat?.avatar?.pixel == null)) { RoomFaceView(null, modifier, you = true, side = side); return }

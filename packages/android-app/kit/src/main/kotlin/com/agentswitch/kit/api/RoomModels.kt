@@ -138,7 +138,21 @@ data class RoomSeat(
     val asks: SeatAsks? = null,
     /** Its session's avatar, one for each look, the same in every room (RoomAvatars.kt); null: none chosen. */
     val avatar: RoomAvatar? = null,
+    /**
+     * Taken back to before a message (user #288): by a recall, or on its own when Claude's safeguard refused its reply.
+     * `marked` until the user has seen it on its card. Null: never.
+     */
+    val rewound: Rewound? = null,
 ) {
+    /** How a member was taken back (the iPhone's `RoomSeat.Rewound`). */
+    @Serializable
+    data class Rewound(val at: Long = 0, val why: String = "recall", val seq: Int = 0, val marked: Boolean = false) {
+        val bySafeguard: Boolean get() = why == "safeguard"
+        val says: String
+            get() = if (bySafeguard) "回复 #$seq 时触发了 Claude 的 safeguard，已自动退回到收到 #$seq 之前，那条消息不会再送给它。"
+            else "#$seq 撤回后，它的对话已退回到这条消息之前。"
+    }
+
     val isUser: Boolean get() = kind == "user"
     val here: Boolean get() = left == null
 
@@ -201,13 +215,33 @@ data class RoomMessage(
     /** A member's quick answer through its own `/btw` while the user's message waits for its main line
      *  (docs/chatroom-v0.md §13): a small `Aside` beside its name. */
     val aside: Boolean = false,
+    /** `{at}` when a member that said it was taken back to before it (user #288): it no longer remembers saying it. */
+    @SerialName("rewound") private val rewoundMark: JsonElement? = null,
 ) {
     /** Deleted by the user: drawn as 「这条消息已删除」 in its place. */
     val deleted: Boolean get() = deletion != null && deletion !is JsonNull
 
+    /** Said by a member that was taken back to before it: drawn faint, with 已退回. */
+    val rewound: Boolean get() = rewoundMark != null && rewoundMark !is JsonNull
+
+    /** Who may be taken back by recalling it (the Mac's rule): its sender if a member, or the members it was for. */
+    val recallable: Boolean get() = !deleted && (from != RoomSeat.you || to.any { it != RoomSeat.you })
+
     /** As the Mac keeps it once deleted: no words, no files, its place. */
     fun asDeleted(): RoomMessage = copy(text = "", files = emptyList(), deletion = JsonPrimitive(true))
 }
+
+/** A file a member changed after the moment it was taken back to (退代码, user #290): what putting it back would do. */
+@Serializable
+data class RewindFile(
+    val path: String,
+    /** `restore`, or `remove` (it was made after that moment). */
+    val action: String = "restore",
+    /** Changed since by someone else: left as it is unless forced. */
+    val changed: Boolean = false,
+    /** Its content from before is not known: it can not be put back. */
+    val unknown: Boolean? = null,
+)
 
 /** Where a message is on its way to a seat (§5). Dealt with, there is no receipt. */
 enum class RoomReceipt(val rawValue: String, val word: String, val tick: String) {

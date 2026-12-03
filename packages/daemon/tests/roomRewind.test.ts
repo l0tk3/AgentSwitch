@@ -254,3 +254,13 @@ describe("the other agents (user #296)", () => {
     expect(() => rewind.filesOf(room.id, oc)).toThrow(/Claude Code/);
   });
 });
+
+describe("from a paired phone (user #888: recall and rewind on the phone)", () => {
+  it("recall, delete, the seat's mark and its files back are on the remote allowlist", async () => {
+    const { remoteAllowed } = await import("../src/remote/routes.js");
+    expect(remoteAllowed("DELETE", "/rooms/a1b2c3d4e5/messages/12")).toBe(true);
+    expect(remoteAllowed("PATCH", "/rooms/a1b2c3d4e5/seats/api")).toBe(true);
+    expect(remoteAllowed("GET", "/rooms/a1b2c3d4e5/seats/api/rewind/files")).toBe(true);
+    expect(remoteAllowed("POST", "/rooms/a1b2c3d4e5/seats/api/rewind/files")).toBe(true);
+  });
+});

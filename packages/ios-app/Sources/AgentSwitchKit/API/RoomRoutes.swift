@@ -13,6 +13,20 @@ private struct UpdateRoomBody: Encodable { let name: String?; let topic: String?
 private struct AddSeatBody: Encodable { let terminal: String; let canAdd: Bool? }
 private struct SetSeatBody: Encodable { let canAdd: Bool }
 private struct MuteSeatBody: Encodable { let muted: Bool }
+private struct RewindSeenBody: Encodable { let rewindSeen = true }
+private struct ForceBody: Encodable { let force: Bool }
+private struct RewindFilesReply: Decodable { let files: [RewindFile] }
+private struct RestoredReply: Decodable { let restored: [String]? }
+private struct RecallReply: Decodable {
+    struct Row: Decodable { let handle: String; let ok: Bool?; let error: String? }
+    let rewound: [Row]?
+}
+
+/// A member a recall could not take back, and why (it was told to leave the message aside instead).
+public struct RoomRecallMiss: Sendable, Hashable {
+    public let handle: String
+    public let why: String
+}
 private struct ResumedSeat: Decodable { let seat: RoomSeat }
 private struct SayBody: Encodable { let text: String; let replyTo: Int?; let files: [String]?; let task: Int? }
 private struct ReadBody: Encodable { let seq: Int }
@@ -216,6 +230,30 @@ extension AgentSwitchAPI {
     @discardableResult
     public func deleteRoomMessage(room: String, seq: Int, tell: Bool = false) async throws -> RoomMessageDeleted {
         try await perform("DELETE", ["rooms", room, "messages", String(seq)], query: tell ? [URLQueryItem(name: "tell", value: "1")] : [], body: nil)
+    }
+
+    /// 撤回 (user #288): deleted, and its sender and those who had it taken back to before it, where they can be (Claude
+    /// Code, Codex and pi in a new terminal, OpenCode in place). Those that could not be are returned.
+    @discardableResult
+    public func recallRoomMessage(room: String, seq: Int) async throws -> [RoomRecallMiss] {
+        let reply: RecallReply = try await perform("DELETE", ["rooms", room, "messages", String(seq)], query: [URLQueryItem(name: "rewind", value: "1")], body: nil, timeout: 120)
+        return (reply.rewound ?? []).compactMap { $0.ok == true ? nil : RoomRecallMiss(handle: $0.handle, why: $0.error ?? "没退回") }
+    }
+
+    /// The mark on a taken-back member's face is seen.
+    public func rewindSeen(_ handle: String, in room: String) async throws {
+        _ = try await send("PATCH", ["rooms", room, "seats", handle], body: RewindSeenBody()) as SeatReply
+    }
+
+    /// 退代码 (user #290): what putting a member's own edits back to the moment it was taken back to would do.
+    public func rewindFiles(_ handle: String, in room: String) async throws -> [RewindFile] {
+        (try await perform("GET", ["rooms", room, "seats", handle, "rewind", "files"], query: [], body: nil, timeout: 20) as RewindFilesReply).files
+    }
+
+    /// Puts them back; `force`: also those changed since by someone else. The ones put back.
+    @discardableResult
+    public func putRewindFiles(_ handle: String, in room: String, force: Bool) async throws -> [String] {
+        (try await send("POST", ["rooms", room, "seats", handle, "rewind", "files"], body: ForceBody(force: force), timeout: 30) as RestoredReply).restored ?? []
     }
 
     /// The pinned notes, whole, in place of what was there; nil: they are empty now.

@@ -1,5 +1,8 @@
 package com.agentswitch.android.rooms
 
+import com.agentswitch.kit.api.putRewindFiles
+import com.agentswitch.kit.api.rewindSeen
+import com.agentswitch.kit.api.rewindFiles
 import com.agentswitch.kit.api.createTerminal
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -226,6 +229,28 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
                 FormRow {
                     Text("Until", color = Theme.ink, style = plain(16), maxLines = 1)
                     Text(RoomWords.time(claim.until), Modifier.weight(1f), color = Theme.secondaryInk, style = plain(16), textAlign = TextAlign.End, maxLines = 1)
+                }
+            }
+        }
+        // Taken back to before a message (user #288; on the phone #888): what happened; its own edits put back to that
+        // moment, asked first (Claude Code's: the others keep no record of them); the mark seen.
+        seat.rewound?.let { r ->
+            FormSection("Rewound") {
+                FormRow(first = true) { Text(r.says, Modifier.weight(1f), color = if (r.marked) Theme.waiting else Theme.secondaryInk, style = plain(14)) }
+                if (seat.card?.agent == "claude-code") FormRow(Modifier.alpha(if (busy) 0.4f else 1f), onClick = if (busy) null else ({
+                    scope.launch {
+                        busy = true
+                        var files: List<com.agentswitch.kit.api.RewindFile>? = null
+                        model.run(app.api) { files = it.rewindFiles(handle, model.id) }
+                        busy = false
+                        files?.let { list -> nav.present("rewindfiles:${model.id}:$handle") { FilesBackPage(model, handle, list) } }
+                    }
+                })) {
+                    Text("Rewind Files…", Modifier.weight(1f), color = Theme.ink, style = plain(16))
+                    Text("›", color = Theme.inkDim, style = plain(18))
+                }
+                if (r.marked) FormRow(Modifier.alpha(if (busy) 0.4f else 1f), onClick = if (busy) null else ({ act { it.rewindSeen(handle, model.id) } })) {
+                    Text("Got It", color = Theme.signal, style = plain(16))
                 }
             }
         }
@@ -530,5 +555,55 @@ fun RoomNotesSheet(model: RoomPageModel) {
             }
         }
         model.error?.let { Text(it, Modifier.padding(horizontal = Theme.Space.l, vertical = Theme.Space.m), color = Theme.failed, style = plain(13)) }
+    }
+}
+
+/**
+ * 退代码 (user #290; on the phone #888): what putting a member's own edits back to the moment it was taken back to
+ * would do — each file restored or removed — asked before it is done. One changed since by someone else is left unless
+ * the user chooses to put back all (the Mac's `FilesBackSheet`).
+ */
+@Composable
+fun FilesBackPage(model: RoomPageModel, handle: String, files: List<com.agentswitch.kit.api.RewindFile>) {
+    val app = LocalAppModel.current
+    val nav = LocalNav.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    val key = "rewindfiles:${model.id}:$handle"
+    fun put(force: Boolean) {
+        scope.launch {
+            busy = true
+            val done = model.run(app.api) { it.putRewindFiles(handle, model.id, force) }
+            busy = false
+            if (done) nav.dismiss(key)
+        }
+    }
+    val canPut = !busy && files.any { !it.changed && it.unknown != true }
+    FormPage(
+        "Rewind Files",
+        leading = { BarWord("Cancel", onClick = { nav.dismiss(key) }) },
+        trailing = { BarWord("Restore", onClick = { put(false) }, enabled = canPut, color = Theme.signal) },
+    ) {
+        FormSection("@$handle") {
+            if (files.isEmpty()) FormRow(first = true) { Text("它在那之后没有改过文件。", color = Theme.secondaryInk, style = plain(15)) }
+            files.forEachIndexed { i, f ->
+                FormRow(first = i == 0) {
+                    Text(
+                        if (f.unknown == true) "无法恢复" else if (f.action == "remove") "删除" else "恢复",
+                        Modifier.width(56.dp), style = plain(12, FontWeight.SemiBold),
+                        color = if (f.unknown == true) Theme.secondaryInk else if (f.action == "remove") Theme.failed else Theme.signal,
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(f.path, color = Theme.ink, style = code(13), maxLines = 2, overflow = TextOverflow.MiddleEllipsis)
+                        if (f.changed) Text("之后被改过", color = Theme.waiting, style = plain(12))
+                    }
+                }
+            }
+        }
+        if (files.any { it.changed && it.unknown != true }) FormSection {
+            FormRow(first = true, onClick = if (busy) null else ({ put(true) })) {
+                Text("Restore All, Including Changed", color = Theme.failed, style = plain(16))
+            }
+        }
     }
 }

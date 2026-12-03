@@ -138,7 +138,7 @@ describe("a profile's add-ons", () => {
 });
 
 describe("the routes", () => {
-  it("list every profile of an agent, and change nothing for a paired device", async () => {
+  it("list every profile of an agent; a paired device may change all but install a server (user #888)", async () => {
     const root = mkdtempSync(join(tmpdir(), "agentswitch-addons-api-"));
     const userHome = join(root, "user");
     mkdirSync(join(userHome, ".claude", "skills", "pdf"), { recursive: true });
@@ -153,10 +153,13 @@ describe("the routes", () => {
     expect(listed.profiles.map((p: { id: string; items: { name: string }[] }) => [p.id, p.items.map((i) => i.name)])).toEqual([["default", ["db", "pdf"]], [own.id, []]]);
     expect((await app.request("/profiles/addons?agent=gemini")).status).toBe(400);
     const post = (path: string, body: object, env: object = {}) => app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }, env);
-    for (const [path, body] of [["/profiles/addons/mcp/install", { agent: "claude-code", command: "claude mcp add x -- y", profiles: [own.id] }], ["/profiles/addons/mcp/remove", { agent: "claude-code", name: "x", profiles: [own.id] }],
-      ["/profiles/addons/mcp/switch", { agent: "claude-code", name: "x", on: false, profiles: [own.id] }], ["/profiles/addons/copy", { agent: "claude-code", kind: "skills", name: "pdf", from: "default", profiles: [own.id] }],
-      ["/profiles/addons/remove", { agent: "claude-code", kind: "skills", name: "pdf", profiles: [own.id] }]] as const)
-      expect((await post(path, body, markRemote({}, { deviceId: "phone" }))).status, path).toBe(403);
+    const phone = () => markRemote({}, { deviceId: "phone" });
+    // Installing names a program this Mac will run: from the Mac only.
+    expect((await post("/profiles/addons/mcp/install", { agent: "claude-code", command: "claude mcp add x -- y", profiles: [own.id] }, phone())).status).toBe(403);
+    for (const [path, body] of [["/profiles/addons/mcp/remove", { agent: "claude-code", name: "x", profiles: [own.id] }],
+      ["/profiles/addons/mcp/switch", { agent: "claude-code", name: "x", on: false, profiles: [own.id] }],
+      ["/profiles/addons/remove", { agent: "claude-code", kind: "skills", name: "nothing-there", profiles: [own.id] }]] as const)
+      expect((await post(path, body, phone())).status, path).not.toBe(403);
     expect((await post("/profiles/addons/copy", { agent: "claude-code", kind: "skills", name: "pdf", from: "default", profiles: [own.id] })).status).toBe(200);
     expect(existsSync(join(store.homeOf("claude-code", own.id)!, "skills", "pdf"))).toBe(true);
     expect((await post("/profiles/addons/mcp/install", { agent: "claude-code", command: "rm -rf /", profiles: [own.id] })).status).toBe(400);

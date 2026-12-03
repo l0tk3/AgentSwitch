@@ -341,6 +341,20 @@ enum DemoData {
         ])]
     }
 
+    /// 设置 › Profiles (user #888): the proxies' profiles, a Codex key profile through a relay and one made before
+    /// profiles had folders of their own.
+    static var profiles: [String: ProfileChoices] {
+        var all = proxyProfiles
+        all["claude-code"] = ProfileChoices(current: all["claude-code"]!.current, profiles: all["claude-code"]!.profiles, creatable: true, kinds: ["subscription", "api"])
+        all["codex"] = ProfileChoices(current: "default", profiles: [
+            ProfileChoice(id: "default", name: "Default", account: "me@example.com"),
+            ProfileChoice(id: "c0dex00001", name: "relay", color: .sand, paysByKey: true, isolated: true, baseUrl: "https://relay.example/v1", model: "gpt-daybreak-blue-latest"),
+            ProfileChoice(id: "c0dex00002", name: "team", account: "team@example.com", color: .orchid),
+        ], creatable: true, kinds: ["subscription", "api"])
+        all["grok"] = ProfileChoices(current: "default", profiles: [ProfileChoice(id: "default", name: "Default")], creatable: true, kinds: ["subscription"])
+        return all
+    }
+
     static var proxies: ProxiesOverview {
         ProxiesOverview(clash: clash, browser: BrowserProxyState(fingerprint: "macOS · Firefox 156"), profiles: proxyProfiles)
     }
@@ -361,6 +375,9 @@ enum DemoData {
         case "proxyprofile": return proxies.owned.first.map { [.proxy(.profile(agent: $0.agent, profile: $0.profile))] } ?? []
         case "mac", "offlinemac": return [.mac]
         case "sessions": return [.sessions]
+        case "profiles": return [.profiles]
+        case "profile": return [.profiles, .profile(agent: "codex", id: "c0dex00002")]
+        case "keyprofile": return [.profiles, .profile(agent: "codex", id: "c0dex00001")]
         case "transcript", "transcriptfiles": return sessions.first.map { [.sessions, .session($0)] } ?? [.sessions]
         default: return []
         }

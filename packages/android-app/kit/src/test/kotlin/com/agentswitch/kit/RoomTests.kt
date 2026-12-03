@@ -652,4 +652,38 @@ class RoomTests {
         assertEquals(KitJson.decodeFromString(RoomDetail.serializer(), """{"room":{"id":"a"}}"""), with)
         assertEquals("a", with.room.id)
     }
+
+    /** 撤回与退回 on the phone (user #888; the Mac's #288, #290); the iPhone's testRecallAndRewindOnThePhone. */
+    @Test
+    fun testRecallAndRewindOnThePhone() = runTest {
+        val seat = KitJson.decodeFromString(RoomSeat.serializer(), """{"handle":"api","kind":"session","rewound":{"at":5,"why":"safeguard","seq":7,"marked":true}}""")
+        assertEquals(RoomSeat.Rewound(at = 5, why = "safeguard", seq = 7, marked = true), seat.rewound)
+        assertTrue(seat.rewound!!.says.contains("safeguard"))
+        assertNull(KitJson.decodeFromString(RoomSeat.serializer(), """{"handle":"api","rewound":null}""").rewound)
+        assertTrue(KitJson.decodeFromString(RoomMessage.serializer(), """{"seq":3,"from":"api","text":"x","rewound":{"at":2}}""").rewound)
+        assertFalse(KitJson.decodeFromString(RoomMessage.serializer(), """{"seq":3,"from":"api","text":"x"}""").rewound)
+        assertTrue(RoomMessage(seq = 1, from = "api", text = "x").recallable)
+        assertTrue(RoomMessage(seq = 1, from = RoomSeat.you, to = listOf("api"), text = "x").recallable)
+        assertFalse(RoomMessage(seq = 1, from = RoomSeat.you, text = "x").recallable, "the user's own, for nobody: nothing to take back")
+
+        val transport = FakeTransport({ req, _ ->
+            when (req.method) {
+                "DELETE" -> """{"ok":true,"reached":["api"],"withdrawn":[],"rewound":[{"handle":"api","ok":true},{"handle":"web","ok":false,"error":"没有记录"}]}"""
+                "GET" -> """{"files":[{"path":"/w/a.ts","action":"restore","changed":false},{"path":"/w/b.ts","action":"remove","changed":true}]}"""
+                "POST" -> """{"restored":["/w/a.ts"]}"""
+                else -> """{"seat":{"handle":"api"}}"""
+            }.toByteArray() to httpResponse(req.url)
+        })
+        val api = api(transport)
+        assertEquals(listOf(RoomRecallMiss("web", "没有记录")), api.recallRoomMessage("r", 4))
+        api.rewindSeen("api", "r")
+        val files = api.rewindFiles("api", "r")
+        assertEquals(listOf("/w/a.ts", "/w/b.ts"), files.map { it.path })
+        assertTrue(files[1].changed)
+        assertEquals(listOf("/w/a.ts"), api.putRewindFiles("api", "r", force = false))
+        assertEquals(listOf("DELETE /rooms/r/messages/4 rewind=1", "PATCH /rooms/r/seats/api ", "GET /rooms/r/seats/api/rewind/files ", "POST /rooms/r/seats/api/rewind/files "),
+            transport.requests.map { "${it.method} ${it.path} ${java.net.URI(it.url).rawQuery ?: ""}" })
+        assertEquals("""{"rewindSeen":true}""", String(transport.requests[1].body!!))
+        assertEquals("""{"force":false}""", String(transport.requests[3].body!!))
+    }
 }

@@ -1,5 +1,6 @@
-/** `Settings › Add-Ons` (profiles/addons.ts): what each profile of an agent has installed, and changing it. On this
- *  node only: installing an MCP server is naming a program this Mac will run. */
+/** `Settings › Add-Ons` (profiles/addons.ts): what each profile of an agent has installed, and changing it. A paired
+ *  phone may look and change too (user #888: 在移动设备上管理配置) — switch or remove a server, copy or remove a skill —
+ *  but installing an MCP server stays on this node: it is naming a program this Mac will run. */
 
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -47,7 +48,6 @@ export function mountAddons(app: Hono<any>, deps: ApiDeps): void {
   });
 
   app.post("/profiles/addons/mcp/remove", async (c) => {
-    if (!local(c)) return c.json({ error: "on the Mac only" }, 403);
     const body = await parseBody(c, z.object({ agent: Agent, name: z.string().min(1).max(64), profiles: Profiles }));
     if (!body.ok) return c.json({ error: body.error }, 400);
     if (!ADDON_KINDS[body.data.agent].includes("mcp")) return c.json({ error: "this agent has no MCP servers" }, 400);
@@ -57,7 +57,6 @@ export function mountAddons(app: Hono<any>, deps: ApiDeps): void {
   });
 
   app.post("/profiles/addons/mcp/switch", async (c) => {
-    if (!local(c)) return c.json({ error: "on the Mac only" }, 403);
     const body = await parseBody(c, z.object({ agent: Agent, name: z.string().min(1).max(64), on: z.boolean(), profiles: Profiles }));
     if (!body.ok) return c.json({ error: body.error }, 400);
     if (!ADDON_KINDS[body.data.agent].includes("mcp")) return c.json({ error: "this agent has no MCP servers" }, 400);
@@ -68,7 +67,6 @@ export function mountAddons(app: Hono<any>, deps: ApiDeps): void {
 
   const Kind = z.enum(["skills", "agents", "commands", "prompts", "rules", "extensions", "workflows"]);
   app.post("/profiles/addons/copy", async (c) => {
-    if (!local(c)) return c.json({ error: "on the Mac only" }, 403);
     const body = await parseBody(c, z.object({ agent: Agent, kind: Kind, name: z.string().min(1).max(80), from: z.string().min(1).max(40), profiles: Profiles }));
     if (!body.ok) return c.json({ error: body.error }, 400);
     if (!ADDON_KINDS[body.data.agent].includes(body.data.kind) || !FILE_KINDS.has(body.data.kind)) return c.json({ error: "not a kind this agent keeps as files" }, 400);
@@ -78,7 +76,6 @@ export function mountAddons(app: Hono<any>, deps: ApiDeps): void {
   });
 
   app.post("/profiles/addons/remove", async (c) => {
-    if (!local(c)) return c.json({ error: "on the Mac only" }, 403);
     const body = await parseBody(c, z.object({ agent: Agent, kind: Kind, name: z.string().min(1).max(80), profiles: Profiles }));
     if (!body.ok) return c.json({ error: body.error }, 400);
     if (!ADDON_KINDS[body.data.agent].includes(body.data.kind)) return c.json({ error: "not a kind this agent keeps as files" }, 400);

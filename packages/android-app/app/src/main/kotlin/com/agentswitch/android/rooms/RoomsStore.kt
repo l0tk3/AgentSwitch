@@ -23,6 +23,7 @@ import com.agentswitch.kit.api.deleteRoom
 import com.agentswitch.kit.api.markRoomRead
 import com.agentswitch.kit.api.pokeRoom
 import com.agentswitch.kit.api.deleteRoomMessage
+import com.agentswitch.kit.api.recallRoomMessage
 import com.agentswitch.kit.api.putRoomFile
 import com.agentswitch.kit.api.room
 import com.agentswitch.kit.api.roomAttention
@@ -582,6 +583,20 @@ class RoomPageModel(val id: String, detail: RoomDetail? = null, files: RoomFiles
         if (run(api) { it.deleteRoomMessage(id, seq, tell) }) {
             kept[seq]?.let { keep(listOf(it.asDeleted())) }
             taskMessages = taskMessages?.map { if (it.seq == seq) it.asDeleted() else it }
+        }
+    }
+
+    /**
+     * 撤回 (user #288; on the phone #888): deleted, and its sender and those who had it taken back to before it. Who could
+     * not be is said in [error] (they were told to leave it aside instead).
+     */
+    suspend fun recallMessage(api: AgentSwitchAPI?, seq: Int) {
+        deleting = null
+        var missed: List<com.agentswitch.kit.api.RoomRecallMiss> = emptyList()
+        if (run(api) { missed = it.recallRoomMessage(id, seq) }) {
+            kept[seq]?.let { keep(listOf(it.asDeleted())) }
+            taskMessages = taskMessages?.map { if (it.seq == seq) it.asDeleted() else it }
+            if (missed.isNotEmpty()) error = "这些成员没能退回，已发消息让它们忽略：" + missed.joinToString("；") { "@${it.handle}：${it.why}" }
         }
     }
 

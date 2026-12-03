@@ -195,9 +195,14 @@ struct RoomPage: View {
             if m.to.contains(where: { $0 != RoomSeat.you }) {
                 Button("删除并告诉成员", role: .destructive) { deletingMessage = nil; Task { await model.deleteMessage(m.seq, tell: true, api: app.api) } }
             }
+            if m.recallable {
+                Button("撤回并退回成员", role: .destructive) { deletingMessage = nil; Task { await model.recallMessage(m.seq, api: app.api) } }
+            }
             Button("Cancel", role: .cancel) { deletingMessage = nil }
-        } message: { _ in
-            Text("文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到；已经收到的成员看过了，删不掉它记得的内容")
+        } message: { m in
+            Text(m.recallable
+                 ? "文字和附件链接会删掉，原位置留「这条消息已删除」。「撤回并退回成员」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动），退不回的成员会收到一句让它忽略。"
+                 : "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到；已经收到的成员看过了，删不掉它记得的内容")
         }
         .pixelBox(isPresented: $confirmDelete) {
             PixelBox(head: "Dissolve Room", tone: .red, message: "解散“\(detail?.room.name ?? "")”？房间、消息和共享文件夹一并删除。为这个房间新开的会话一起结束，对话记录留着可以恢复；原本就在跑的会话不受影响。",
@@ -459,6 +464,10 @@ private struct RoomMessageRow: View {
                     } else {
                         let long = RoomMessage.isLong(m.text, lines: Self.foldLines)
                         RoomSaidText(text: m.text, handles: handles, look: look, fold: long && !expanded ? Self.foldLines : nil)
+                            .opacity(m.rewound ? 0.55 : 1)
+                        if m.rewound {
+                            Text("已退回 · 它退回到这之前了，不记得说过这条").font(.system(size: 12)).foregroundStyle(Theme.inkDim)
+                        }
                         if long {
                             Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
                                 Text(expanded ? "收起" : "展开全文").font(.system(size: 13)).foregroundStyle(Theme.signal)

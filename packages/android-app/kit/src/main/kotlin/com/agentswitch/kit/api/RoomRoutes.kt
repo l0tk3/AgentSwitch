@@ -24,6 +24,16 @@ class RoomsUnsupported : Exception("这台 Mac 上的 AgentSwitch 还没有 Chat
 @Serializable private class ReadBody(val seq: Int)
 @Serializable private class NotesBody(val text: String)
 @Serializable private class SeatReply(val seat: RoomSeat)
+@Serializable private class RewindSeenBody(val rewindSeen: Boolean)
+@Serializable private class ForceBody(val force: Boolean)
+@Serializable private class RewindFilesReply(val files: List<RewindFile> = emptyList())
+@Serializable private class RestoredReply(val restored: List<String> = emptyList())
+@Serializable private class RecallReply(val rewound: List<Row> = emptyList()) {
+    @Serializable class Row(val handle: String, val ok: Boolean? = null, val error: String? = null)
+}
+
+/** A member a recall could not take back, and why (it was told to leave the message aside instead). */
+data class RoomRecallMiss(val handle: String, val why: String)
 @Serializable private class SummaryReply(val room: RoomSummary)
 @Serializable private class ReadReply(val readSeq: Int = 0)
 @Serializable private class NotesReply(val notes: RoomNotes? = null)
@@ -149,6 +159,30 @@ data class RoomMessageDeleted(val ok: Boolean = false, val reached: List<String>
 /** A message deleted (user #278): its words and files gone, its place kept; `tell`: those who had it are told to leave it aside. */
 suspend fun AgentSwitchAPI.deleteRoomMessage(room: String, seq: Int, tell: Boolean = false): RoomMessageDeleted =
     perform("DELETE", listOf("rooms", room, "messages", seq.toString()), if (tell) listOf(URLQueryItem("tell", "1")) else emptyList(), null, RoomMessageDeleted.serializer())
+
+/**
+ * 撤回 (user #288; on the phone #888): deleted, and its sender and those who had it taken back to before it, where they
+ * can be (Claude Code, Codex and pi in a new terminal, OpenCode in place). Those that could not be are returned.
+ */
+suspend fun AgentSwitchAPI.recallRoomMessage(room: String, seq: Int): List<RoomRecallMiss> =
+    perform("DELETE", listOf("rooms", room, "messages", seq.toString()), listOf(URLQueryItem("rewind", "1")), null, RecallReply.serializer(),
+        timeout = kotlin.time.Duration.parse("120s"))
+        .rewound.filter { it.ok != true }.map { RoomRecallMiss(it.handle, it.error ?: "没退回") }
+
+/** The mark on a taken-back member's face is seen. */
+suspend fun AgentSwitchAPI.rewindSeen(handle: String, room: String) {
+    send("PATCH", listOf("rooms", room, "seats", handle), RewindSeenBody(true), RewindSeenBody.serializer(), SeatReply.serializer())
+}
+
+/** 退代码 (user #290): what putting a member's own edits back to the moment it was taken back to would do. */
+suspend fun AgentSwitchAPI.rewindFiles(handle: String, room: String): List<RewindFile> =
+    perform("GET", listOf("rooms", room, "seats", handle, "rewind", "files"), emptyList(), null, RewindFilesReply.serializer(),
+        timeout = kotlin.time.Duration.parse("20s")).files
+
+/** Puts them back; `force`: also those changed since by someone else. The ones put back. */
+suspend fun AgentSwitchAPI.putRewindFiles(handle: String, room: String, force: Boolean): List<String> =
+    send("POST", listOf("rooms", room, "seats", handle, "rewind", "files"), ForceBody(force), ForceBody.serializer(), RestoredReply.serializer(),
+        timeout = kotlin.time.Duration.parse("30s")).restored
 
 /** The user has seen up to `seq`. */
 suspend fun AgentSwitchAPI.markRoomRead(room: String, seq: Int): Int =

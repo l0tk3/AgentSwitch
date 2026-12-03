@@ -81,6 +81,16 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   // Profile management is available to authenticated paired devices; identity reset stays local.
   ["PUT", "/profiles/:agent/:id/proxy"],
   ["POST", "/profiles/:agent/:id/check"],
+  // The phones' Profiles page (user #888: 在移动设备上管理配置): a name changed, a Codex profile given a folder of its
+  // own, and Settings › Add-Ons — what each profile has, an MCP server switched or removed, a skill copied or removed.
+  // Installing an MCP server stays on the Mac (api/addons.ts): it names a program this Mac will run.
+  ["PUT", "/profiles/:agent/:id/name"],
+  ["POST", "/profiles/codex/:id/isolate"],
+  ["GET", "/profiles/addons"],
+  ["POST", "/profiles/addons/mcp/remove"],
+  ["POST", "/profiles/addons/mcp/switch"],
+  ["POST", "/profiles/addons/copy"],
+  ["POST", "/profiles/addons/remove"],
   ["POST", "/terminals/:id/mode"],
   ["GET", "/terminals/:id/files"],
   ["POST", "/terminals/:id/resize"],

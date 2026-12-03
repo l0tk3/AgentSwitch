@@ -285,6 +285,26 @@ Codex
 - 2026-11-29 对 Codex 0.172 实测（本地假中转，没用真 key）：带上这份目录后，`model/list` 列出的就是中转的模型；用 `gpt-daybreak-blue-latest` 和一个 Codex 完全不认识的名字各发一轮，请求都到了中转的 `/v1/responses`，带的就是这个名字。
 - 测试：daemon `tests/codexKeyRelay.test.ts`，覆盖只认 `/v1` 的中转（根路径一律回网页）、本来就带 `/v1` 的、真的不列模型的（404）、目录的生成和终端的启动参数；Mac `KeyRelayTests`。
 
+### 3.6.2 在手机上管理配置（2026-12-02，用户 #888：在移动设备上管理配置）
+
+iPhone（`App/Sources/Settings/ProfilesScreen.swift`）和安卓（`settings/ProfilesScreen.kt`，逐页照 iPhone）的设置里都多了 `Profiles`：
+- **列表**：各家 agent 的配置一组，每行写配置名、登录的账号或 API Key、是否 Isolated、是否是新终端默认用的那个，以及上次检查的健康状态（Warning 或 Unhealthy 时标色）。
+- **配置详情**：
+  - Check Now 现查一次健康；Use for New Terminals 设为新终端默认；
+  - 改名、改颜色；
+  - key 配置可以改地址、模型，或填一个新 key。新 key 先由 Mac 用自己的 vault 密钥加密（`POST /vault/seal`），手机上不保留也不显示原文；
+  - 代理（沿用原来的代理页）；
+  - Add-Ons：MCP 可以开关和移除，skills 等文件可以移除，移除时确认一次；
+  - 旧 Codex 配置的 Make Independent，复制项默认全勾，有终端在跑时可以先结束它们；
+  - 删除，确认一次。
+- **新建配置**：账号型或 API key 型都可以。账号型的登录在第一次在它名下开终端时进行。Codex 配置可以勾选从本机复制哪些内容。
+- **配对设备的接口**：远端白名单新增改名（`PUT /profiles/:agent/:id/name`）、`POST /profiles/codex/:id/isolate`、`GET /profiles/addons` 和 Add-Ons 的开关、移除、复制。**安装 MCP 仍只在 Mac 上**（`POST /profiles/addons/mcp/install` 对手机回 403），因为它等于指定一个让 Mac 运行的程序，手机现在连 bypass 模式都不能开。
+- **验证**：
+  - daemon 的白名单测试与 Add-Ons 路由测试；
+  - iPhone 与安卓的 kit 解码测试；
+  - iPhone 模拟器出了两种外观的图（列表、旧 Codex 配置、key 配置）；
+  - 安卓编译通过，但没出图：本机只有 API 28 的模拟器，应用要求 29 以上。
+
 ### 3.7 关掉 Claude Code 的遥测（2026-10-14）
 
 用户：要求新profile可以选择是否关闭cc的遥测（一个环境变量）。
