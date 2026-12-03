@@ -241,13 +241,7 @@ struct RoomMessageRow: View {
                 if message.deleted {
                     Text("这条消息已删除").font(.system(size: Look.scaled(13))).italic().foregroundStyle(Look.faint)
                 } else {
-                    Text(RoomRich.text(message.text, handles: handles, look: look, size: classic ? 13 : 13.5))
-                        .font(.system(size: Look.scaled(classic ? 13 : 13.5)))
-                        .lineSpacing(4)
-                        .foregroundStyle(Look.ink)
-                        .textSelection(.enabled)
-                        .lineLimit(long && !expanded ? Self.foldLines : nil)
-                        .fixedSize(horizontal: false, vertical: true)
+                    RoomMessageText(text: message.text, handles: handles, size: classic ? 13 : 13.5, fold: long && !expanded ? Self.foldLines : nil)
                         .opacity(message.rewound ? 0.55 : 1)
                     if message.rewound {
                         Text("已退回 · 它退回到这之前了，不记得说过这条").font(.system(size: 11.5)).foregroundStyle(Look.faint)
@@ -461,6 +455,66 @@ private struct ReplyHook: Shape {
         p.addQuadCurve(to: CGPoint(x: r.minX + 6, y: r.minY), control: CGPoint(x: r.minX, y: r.minY))
         p.addLine(to: CGPoint(x: r.maxX, y: r.minY))
         return p
+    }
+}
+
+/// What a message says as it is drawn: its words (RoomRich), and its tables as tables (2026-12-02, user #191: 聊天框里要
+/// 支持表格渲染; RoomText.segments). A message without a table is the one text it always was.
+struct RoomMessageText: View {
+    let text: String
+    let handles: Set<String>
+    var size: CGFloat = 13.5
+    /// Folded to this many lines (a long message before 展开全文): then only what comes before its first table, and
+    /// the table's first rows, are shown.
+    var fold: Int? = nil
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        let segments = RoomText.segments(text)
+        if segments.count == 1, case .text(let all) = segments[0] {
+            words(all, limit: fold)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(shown(segments).enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .text(let part): words(part, limit: nil)
+                    case .table(let header, let rows):
+                        MarkdownBlockView(block: .table(header: header, rows: rows), size: Look.scaled(size), lineSpacing: 4)
+                            .foregroundStyle(Look.ink)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Folded: the segments up to about `fold` lines, a table counted a line a row.
+    private func shown(_ segments: [RoomText.Segment]) -> [RoomText.Segment] {
+        guard let fold else { return segments }
+        var left = fold
+        var out: [RoomText.Segment] = []
+        for segment in segments where left > 0 {
+            switch segment {
+            case .text(let words):
+                let lines = words.components(separatedBy: "\n")
+                out.append(.text(lines.prefix(left).joined(separator: "\n")))
+                left -= lines.count
+            case .table(let header, let rows):
+                out.append(.table(header: header, rows: Array(rows.prefix(max(1, left - 1)))))
+                left -= rows.count + 1
+            }
+        }
+        return out
+    }
+
+    private func words(_ words: String, limit: Int?) -> some View {
+        Text(RoomRich.text(words, handles: handles, look: look, size: size))
+            .font(.system(size: Look.scaled(size)))
+            .lineSpacing(4)
+            .foregroundStyle(Look.ink)
+            .textSelection(.enabled)
+            .lineLimit(limit)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

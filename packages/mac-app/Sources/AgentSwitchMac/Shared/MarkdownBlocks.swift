@@ -49,7 +49,7 @@ struct MarkdownBlocks: View {
     }
 }
 
-private struct MarkdownBlockView: View {
+struct MarkdownBlockView: View {
     let block: DispatchMarkdownBlock
     let size: CGFloat
     let lineSpacing: CGFloat

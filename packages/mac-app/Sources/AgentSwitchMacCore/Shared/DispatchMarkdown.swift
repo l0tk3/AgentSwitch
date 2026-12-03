@@ -108,7 +108,7 @@ public enum DispatchMarkdown {
     }
 }
 
-private struct DispatchBlockParser {
+struct DispatchBlockParser {
     let lines: [String]
     private var i = 0
     private var out: [DispatchMarkdownBlock] = []
@@ -203,7 +203,8 @@ private struct DispatchBlockParser {
 
     private static let headingPattern = try! NSRegularExpression(pattern: "^(#{1,6})\\s+(.*?)\\s*#*$")
     private static let listPattern = try! NSRegularExpression(pattern: "^([ \\t]*)([-*+]|(\\d{1,9})[.)])\\s+(.*)$")
-    private static let separatorCell = try! NSRegularExpression(pattern: "^:?-{3,}:?$")
+    /// One dash or more, as GitHub takes it (`:--:`, `-`): models write them short (user #191).
+    private static let separatorCell = try! NSRegularExpression(pattern: "^:?-+:?$")
 
     private static func heading(_ trimmed: String) -> DispatchMarkdownBlock? {
         guard let m = headingPattern.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
@@ -217,7 +218,7 @@ private struct DispatchBlockParser {
         return chars.allSatisfy { $0 == first }
     }
 
-    private static func isTableSeparator(_ line: String) -> Bool {
+    static func isTableSeparator(_ line: String) -> Bool {
         let cells = cells(line)
         return !cells.isEmpty && cells.allSatisfy { separatorCell.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }
     }

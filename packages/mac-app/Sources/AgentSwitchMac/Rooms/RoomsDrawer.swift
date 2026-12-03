@@ -154,7 +154,7 @@ struct RoomSearchResults: View {
                     Text("#\(m.seq)").mono(11).foregroundStyle(Look.faint)
                 }
                 if open {
-                    Text(RoomRich.text(m.text, handles: Set(room.seats.map(\.handle)), look: look)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    RoomMessageText(text: m.text, handles: Set(room.seats.map(\.handle)))
                     Text("这条较早，不在当前时间线里，全文在这里。").font(.system(size: 11)).foregroundStyle(Look.faint)
                 } else {
                     Text(Self.snippet(m.text, q)).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineLimit(2)

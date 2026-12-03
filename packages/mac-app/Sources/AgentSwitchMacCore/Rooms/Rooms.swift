@@ -768,6 +768,48 @@ public enum RoomText {
     /// A receipt that says something went wrong (red); the others are quiet.
     public static func failed(_ receipt: RoomReceipt) -> Bool { receipt == .ended }
 
+    /// A stretch of a message's text (2026-12-02, user #191: 聊天框里要支持表格渲染): words as they are drawn now, or a
+    /// table drawn as one.
+    public enum Segment: Equatable, Sendable {
+        case text(String)
+        case table(header: [String], rows: [[String]])
+    }
+
+    /// A message's text cut where its tables are. A table, outside a fenced block (```), begins at a line with `|`
+    /// whose next line is a separator row with a `|` of its own (`|---|:--:|`; a `---` alone is a rule), and goes on while its lines have `|`. A text without one is
+    /// one stretch, as it was.
+    public static func segments(_ text: String) -> [Segment] {
+        let lines = text.components(separatedBy: "\n")
+        var out: [Segment] = []
+        var words: [String] = []
+        var fenced = false
+        var i = 0
+        func flush() { if !words.isEmpty { out.append(.text(words.joined(separator: "\n"))); words = [] } }
+        while i < lines.count {
+            let line = lines[i]
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { fenced.toggle(); words.append(line); i += 1; continue }
+            if !fenced, line.contains("|"), i + 1 < lines.count, lines[i + 1].contains("|"), DispatchBlockParser.isTableSeparator(lines[i + 1]) {
+                var end = i + 2
+                while end < lines.count, lines[end].contains("|"), !lines[end].trimmingCharacters(in: .whitespaces).isEmpty { end += 1 }
+                if case .table(let header, let rows)? = DispatchMarkdown.blocks(lines[i..<end].joined(separator: "\n")).first {
+                    flush()
+                    out.append(.table(header: header, rows: rows))
+                    i = end
+                    // The empty line that only parted the table from what follows is not drawn again.
+                    if i < lines.count, lines[i].trimmingCharacters(in: .whitespaces).isEmpty, !words.isEmpty || i + 1 < lines.count { i += 1 }
+                    continue
+                }
+            }
+            words.append(line)
+            i += 1
+        }
+        flush()
+        guard out.contains(where: { if case .table = $0 { return true } else { return false } }) else { return [.text(text)] }
+        // Words before a table end where the table begins: the empty line between them is the table's own spacing.
+        return out.map { if case .text(let t) = $0 { return .text(t.trimmingCharacters(in: .newlines)) } else { return $0 } }
+            .filter { if case .text(let t) = $0 { return !t.isEmpty } else { return true } }
+    }
+
     /// A piece of a message's text: plain, code between backticks, or an `@name` of the room.
     public enum Piece: Equatable, Sendable {
         case plain(String), code(String), mention(String)
