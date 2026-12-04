@@ -1,7 +1,7 @@
 import Foundation
 
 /// The interface's look (docs/ui-v0.md §8, 2026-10-04; user: 设置里应该加入一版“经典设计”的图标和ui，就是那种像经典app一样的
-/// 平滑ui、设计和提示，对不喜欢这种geek风格的比较友好): `pixel`, the visual language of §7 and the default, or `classic`, a
+/// 平滑ui、设计和提示，对不喜欢这种geek风格的比较友好): `pixel`, the visual language of §7, or `classic` (the default since 2026-12-04, user #203: 各个设备默认主题都换成classic的), a
 /// standard app's — the system font, round corners, line icons, standard buttons, dots for status. Only how things are
 /// drawn changes: the layout, the keys, a terminal's own screen and every confirmation stay as they are. Each device keeps
 /// its own (the user: 设置各记各的); the concept page is docs/design/concepts/classic.html.
@@ -12,7 +12,7 @@ public enum InterfaceLook: String, CaseIterable, Sendable {
     public static let key = "appearance"
 
     /// The look kept under `key`: what is not one of the two is the default.
-    public static func load(_ raw: String?) -> InterfaceLook { raw.flatMap(InterfaceLook.init(rawValue:)) ?? .pixel }
+    public static func load(_ raw: String?) -> InterfaceLook { raw.flatMap(InterfaceLook.init(rawValue:)) ?? .classic }
 
     /// The look in force now, read where it is kept: the colours ask at every draw, off the main thread too. Kept once
     /// read and read again when the defaults change (any change in this process posts `didChangeNotification` at

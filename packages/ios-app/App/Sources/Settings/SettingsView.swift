@@ -132,7 +132,7 @@ struct SettingsView: View {
 /// Kept on this iPhone (the Mac keeps its own; the user: 设置各记各的) and in force at once: the root draws everything
 /// again in the look chosen (Look.swift), this sheet staying open.
 private struct AppearanceSection: View {
-    @AppStorage(InterfaceLook.key) private var raw = InterfaceLook.pixel.rawValue
+    @AppStorage(InterfaceLook.key) private var raw = InterfaceLook.classic.rawValue
     @AppStorage(RecordTextSize.key) private var textStep = 0
     @Environment(AppModel.self) private var model
 

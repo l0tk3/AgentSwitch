@@ -22,9 +22,9 @@ type LookLib = {
 const L = (await import(join(resolve(import.meta.dirname, "..", "ui"), "lib/look.js"))) as LookLib;
 
 describe("the look in force", () => {
-  it("is pixel unless the word kept is classic", () => {
-    expect(L.lookOf("classic")).toBe("classic");
-    for (const v of [undefined, null, "", "pixel", "Classic", 1, {}]) expect(L.lookOf(v)).toBe("pixel");
+  it("is classic unless the word kept is pixel", () => {
+    expect(L.lookOf("pixel")).toBe("pixel");
+    for (const v of [undefined, null, "", "classic", "Pixel", 1, {}]) expect(L.lookOf(v)).toBe("classic");
   });
 
   it("takes an accent only as a six-digit colour", () => {

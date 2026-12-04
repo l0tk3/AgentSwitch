@@ -4,10 +4,10 @@ import XCTest
 /// The interface's look and the classic look's words and symbols (docs/ui-v0.md §8, 2026-10-04; the user: 蓝色 英文 固定深色
 /// 设置各记各的 图标再说).
 final class InterfaceLookTests: XCTestCase {
-    func testTheLookIsPixelUnlessClassicIsKept() {
-        XCTAssertEqual(InterfaceLook.load(nil), .pixel)
-        XCTAssertEqual(InterfaceLook.load(""), .pixel)
-        XCTAssertEqual(InterfaceLook.load("Classic"), .pixel, "what is not one of the two words is the default")
+    func testTheLookIsClassicUnlessPixelIsKept() {
+        XCTAssertEqual(InterfaceLook.load(nil), .classic)
+        XCTAssertEqual(InterfaceLook.load(""), .classic)
+        XCTAssertEqual(InterfaceLook.load("Classic"), .classic, "what is not one of the two words is the default")
         XCTAssertEqual(InterfaceLook.load("pixel"), .pixel)
         XCTAssertEqual(InterfaceLook.load("classic"), .classic)
         XCTAssertEqual(InterfaceLook.key, "appearance")

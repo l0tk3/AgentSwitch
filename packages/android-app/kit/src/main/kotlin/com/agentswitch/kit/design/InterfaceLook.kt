@@ -2,7 +2,7 @@ package com.agentswitch.kit.design
 
 /**
  * The interface's look (docs/ui-v0.md §8, 2026-10-04; user: 设置里应该加入一版“经典设计”的图标和ui，就是那种像经典app一样的
- * 平滑ui、设计和提示，对不喜欢这种geek风格的比较友好): `Pixel`, the visual language of §7 and the default, or `Classic`, a
+ * 平滑ui、设计和提示，对不喜欢这种geek风格的比较友好): `Pixel`, the visual language of §7, or `Classic` (the default since 2026-12-04, user #203: 各个设备默认主题都换成classic的), a
  * standard app's — the system font, round corners, line icons, standard buttons, dots for status. Only how things are
  * drawn changes: the tabs, the pages, a terminal's own screen and every confirmation stay as they are. Each device keeps
  * its own (the user: 设置各记各的; the Mac app has the same type); the concept page is docs/design/concepts/classic.html.
@@ -27,7 +27,7 @@ enum class InterfaceLook(val rawValue: String) {
         const val key = "appearance"
 
         /** The look kept under `key`: what is not one of the two is the default. */
-        fun load(raw: String?): InterfaceLook = entries.firstOrNull { it.rawValue == raw } ?: Pixel
+        fun load(raw: String?): InterfaceLook = entries.firstOrNull { it.rawValue == raw } ?: Classic
     }
 }
 

@@ -102,7 +102,7 @@ class Palette(
 val LocalPalette = staticCompositionLocalOf { Palette.pixelDark }
 
 /** The look the views under this draw in (docs/ui-v0.md §8). */
-val LocalLook = staticCompositionLocalOf { InterfaceLook.Pixel }
+val LocalLook = staticCompositionLocalOf { InterfaceLook.Classic }
 
 object Theme {
     object Space {

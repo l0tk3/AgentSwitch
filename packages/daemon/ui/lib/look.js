@@ -1,11 +1,11 @@
 // The web pages' look (docs/ui-v0.md §8, 2026-10-04; user: 设置里应该加入一版“经典设计”的图标和ui，就是那种像经典app一样的
-// 平滑ui、设计和提示): `pixel`, the visual language of §7 and the default, or `classic` — the system font, round
+// 平滑ui、设计和提示): `pixel`, the visual language of §7, or `classic` (the default since 2026-12-04, user #203) — the system font, round
 // corners, line icons, standard buttons, dots for status. Only how things are drawn changes. The Mac window tells its
 // page the look (`window.agentswitchLook`, then `window.agentswitch.look()`); a browser keeps its own (`appearance`).
 // The words and tooltips are the Mac app's ClassicWords, said here for what the page draws itself.
 
-/** `classic` only when it is that word: anything else is the pixel look. */
-export const lookOf = (v) => (v === "classic" ? "classic" : "pixel");
+/** `pixel` only when it is that word: anything else is the classic look. */
+export const lookOf = (v) => (v === "pixel" ? "pixel" : "classic");
 
 /** The accent the Mac window hands over (the system's, the user: 蓝色): a six-digit colour or nothing. */
 export const accentOf = (v) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v) ? v : null);

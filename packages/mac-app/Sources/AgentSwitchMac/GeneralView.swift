@@ -18,7 +18,7 @@ struct GeneralView: View {
     @AppStorage(LiveActivity.soundKey) private var liveSound = true
     @AppStorage(SleepGuard.enabledKey) private var keepAwake = true
     /// The interface's look (docs/ui-v0.md §8), this Mac's own; every window follows it at once (`followsWindow`).
-    @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.pixel.rawValue
+    @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
     @AppStorage(MainPage.followSystemKey) private var pagesFollow = true
     @AppStorage(CodeEditor.key) private var editor = CodeEditor.vscode.rawValue
 

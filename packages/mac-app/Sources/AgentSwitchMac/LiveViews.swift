@@ -229,7 +229,7 @@ struct LiveCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.onScreen) private var onScreen
     /// The look kept in the settings: the card is drawn again when it changes.
-    @AppStorage(InterfaceLook.key) private var lookRaw = InterfaceLook.pixel.rawValue
+    @AppStorage(InterfaceLook.key) private var lookRaw = InterfaceLook.classic.rawValue
 
     var body: some View {
         let spins = presenter.cardSpins && !reduceMotion && !ringsTurn

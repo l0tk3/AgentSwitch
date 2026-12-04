@@ -16,7 +16,7 @@ enum AppMenuCommand: Equatable {
 /// window, and does the same thing there. An item that has nothing to act on is dimmed.
 struct AppMenus: Commands {
     let delegate: AppDelegate
-    @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.pixel.rawValue
+    @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
     @AppStorage("terminals.recordSide") private var recordSide = true
 
     private var main: MainWindowController { delegate.main }

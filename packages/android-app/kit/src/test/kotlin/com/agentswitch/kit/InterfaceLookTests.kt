@@ -17,10 +17,10 @@ import kotlin.test.assertTrue
  */
 class InterfaceLookTests {
     @Test
-    fun testTheLookIsPixelUnlessClassicIsKept() {
-        assertEquals(InterfaceLook.Pixel, InterfaceLook.load(null))
-        assertEquals(InterfaceLook.Pixel, InterfaceLook.load(""))
-        assertEquals(InterfaceLook.Pixel, InterfaceLook.load("Classic"), "what is not one of the two words is the default")
+    fun testTheLookIsClassicUnlessPixelIsKept() {
+        assertEquals(InterfaceLook.Classic, InterfaceLook.load(null))
+        assertEquals(InterfaceLook.Classic, InterfaceLook.load(""))
+        assertEquals(InterfaceLook.Classic, InterfaceLook.load("Classic"), "what is not one of the two words is the default")
         assertEquals(InterfaceLook.Pixel, InterfaceLook.load("pixel"))
         assertEquals(InterfaceLook.Classic, InterfaceLook.load("classic"))
         assertEquals("appearance", InterfaceLook.key)
