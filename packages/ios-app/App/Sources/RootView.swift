@@ -232,6 +232,7 @@ private struct PendingLink: Identifiable {
 /// Full-screen cover while the app is locked.
 struct LockView: View {
     @Environment(AppLock.self) private var lock
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(spacing: 20) {
@@ -246,7 +247,9 @@ struct LockView: View {
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
-        .task { await lock.unlock() }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { Task { await lock.unlockOnArrival() } }
+        }
     }
 }
 
