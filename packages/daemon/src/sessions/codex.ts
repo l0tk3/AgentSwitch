@@ -2,12 +2,13 @@
  *  cwd, where it was started); turns are `response_item` messages (role user / assistant) and tool calls. The first user
  *  items are the harness's own context blocks, not what the user typed. */
 
-import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { headLines, isTypedText, obj, str, tailLines, time, type Json } from "./jsonl.js";
 import { clipText, errorNote, MESSAGE_CHARS, type SessionMessage, type SessionMode } from "./types.js";
 import { movedFolder } from "./moved.js";
+import { eachLine } from "../util/lines.js";
 
 export type CodexFacts = { readonly id: string; readonly cwd: string; readonly title: string; readonly lastText: string; readonly updatedAt: number; readonly origin?: string; readonly model?: string; readonly mode?: SessionMode; readonly forkedFrom?: string };
 
@@ -159,14 +160,14 @@ export function codexThreadName(codexHome: string, id: string): string | null {
   if (!read || read.stamp !== stamp) {
     const by = new Map<string, string>();
     try {
-      for (const line of readFileSync(index, "utf8").split("\n")) {
-        if (!line.trim()) continue;
+      eachLine(index, (line) => {
+        if (!line.trim()) return;
         try {
           const row = obj(JSON.parse(line));
           const name = str(row.thread_name).trim();
           if (str(row.id)) { if (name) by.set(str(row.id), name); else by.delete(str(row.id)); }
         } catch { /* a line half written */ }
-      }
+      });
     } catch { /* no such file */ }
     if (db) {
       let open: DatabaseSync | null = null;

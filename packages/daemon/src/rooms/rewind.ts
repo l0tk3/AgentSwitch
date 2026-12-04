@@ -7,8 +7,9 @@
  *  here starts or stops a terminal (api/roomRewind.ts does). */
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { appendLine, readLines, writeLines } from "../util/lines.js";
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? v as Json : {});
@@ -168,15 +169,16 @@ export function cutRecord(lines: readonly string[], cut: number, id: string): st
   return kept;
 }
 
-export function readRecord(path: string): string[] {
-  return readFileSync(path, "utf8").split("\n").filter((l) => l.trim());
+/** Its lines, read a line at a time: a record can be larger than one string can be (user #903). */
+export function readRecord(path: string, chunk?: number): string[] {
+  return readLines(path, chunk);
 }
 
 /** Writes the cut record beside the old one as a new session; its id. */
 export function writeCut(path: string, lines: readonly string[], cut: number): { readonly id: string; readonly path: string } {
   const id = randomUUID();
   const next = join(dirname(path), `${id}.jsonl`);
-  writeFileSync(next, `${cutRecord(lines, cut, id).join("\n")}\n`, { mode: 0o600 });
+  writeLines(next, cutRecord(lines, cut, id), { mode: 0o600 });
   return { id, path: next };
 }
 
@@ -216,9 +218,16 @@ function filePlans(lines: readonly string[], cut: number): FilePlan[] {
   }
   return [...firsts].map(([path, first]) => {
     const after = lasts.get(path) ?? null;
-    const now = existsSync(path) ? readFileSync(path, "utf8") : null;
-    return { path, action: first.before === null && !first.unknown ? "remove" : "restore", changed: now !== after, ...(first.unknown ? { unknown: true as const } : {}), before: first.before, after };
+    return { path, action: first.before === null && !first.unknown ? "remove" : "restore", changed: !holds(path, after), ...(first.unknown ? { unknown: true as const } : {}), before: first.before, after };
   });
+}
+
+/** Whether the file at `path` is `text` (null: it is not there), compared as bytes: a file can be too large for a
+ *  string. */
+function holds(path: string, text: string | null): boolean {
+  if (!existsSync(path)) return text === null;
+  if (text === null) return false;
+  try { return statSync(path).size === Buffer.byteLength(text) && readFileSync(path).equals(Buffer.from(text)); } catch { return false; }
 }
 
 /** What putting the files back would do (shown before it is done). */
@@ -344,7 +353,7 @@ export function writeCodexCut(path: string, lines: readonly string[], cut: numbe
   const kept = lines.slice(0, cut).map((l) => l.split(old).join(id));
   // A turn started and nothing in it any more: it goes too.
   while (kept.length) { const e = parse(kept[kept.length - 1]!); if (e?.type === "event_msg" && obj(e.payload).type === "task_started") kept.pop(); else break; }
-  writeFileSync(next, `${kept.join("\n")}\n`, { mode: 0o600 });
+  writeLines(next, kept, { mode: 0o600 });
   return { id, path: next };
 }
 
@@ -399,6 +408,5 @@ export function piCutBeforeSent(lines: readonly string[], room: string, seq: num
 export function appendPiBranch(path: string, cut: PiCut, now = new Date()): void {
   const id = randomUUID().replace(/-/g, "").slice(0, 8);
   const entry = { type: "branch_summary", id, parentId: cut.parent, timestamp: now.toISOString(), fromId: cut.leaf ?? "root", summary: "" };
-  const text = readFileSync(path, "utf8");
-  writeFileSync(path, `${text.endsWith("\n") || !text ? text : `${text}\n`}${JSON.stringify(entry)}\n`);
+  appendLine(path, JSON.stringify(entry));
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { eachLine, LineWriter } from "../util/lines.js";
 
 /** A Claude Code session going on under another profile: its record goes to that profile and is given a new id there,
  *  with what Claude Code keeps beside it by that id — the folder of its subagents' records, its file history, its
@@ -87,7 +88,11 @@ const SESSION_ID = /^[A-Za-z0-9-]{8,80}$/;
 function rewritten(from: string, to: string, old: string, id: string): void {
   const names = new RegExp(`("sessionId"\\s*:\\s*")${old}(")`, "g");
   const st = statSync(from);
-  writeFileSync(to, readFileSync(from, "utf8").replace(names, `$1${id}$2`), { mode: 0o600, flag: "wx" });
+  // A line at a time: a record can be larger than one string can be (user #903).
+  const out = new LineWriter(to, { mode: 0o600, flag: "wx" });
+  let first = true;
+  try { eachLine(from, (line) => { if (!first) out.write("\n"); first = false; out.write(line.replace(names, `$1${id}$2`)); }); out.close(); }
+  catch (err) { try { out.close(); } catch { /* closed */ } rmSync(to, { force: true }); throw err; }
   try { utimesSync(to, st.atime, st.mtime); } catch { /* now, then */ }
 }
 
