@@ -71,10 +71,11 @@ struct RecordSidePane: View {
                 Button { if open { record.openFiles.remove(file.path) } else { record.openFiles.insert(file.path) } } label: {
                     HStack(spacing: 6) {
                         RecordFold(open: open)
-                        Text(file.name).font(.system(size: Look.size(12, look), weight: .medium, design: .monospaced)).foregroundStyle(Look.ink).lineLimit(1).layoutPriority(1)
+                        Text(file.name).font(.system(size: Look.size(12, look), weight: .medium, design: .monospaced)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.middle).layoutPriority(1)
                         Text(file.folder).font(.system(size: Look.size(11, look), design: .monospaced)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.head)
                         Spacer(minLength: 4)
-                        RecordDiffStat(added: file.added, removed: file.removed, plain: true)
+                        // Never squeezed: a long name had its numbers stood one digit to a line (user #916).
+                        RecordDiffStat(added: file.added, removed: file.removed, plain: true).fixedSize().layoutPriority(2)
                     }
                     .padding(.vertical, 3)
                     .contentShape(Rectangle())

@@ -424,6 +424,8 @@ struct RecordDiffStat: View {
             Text("−\(removed)").foregroundStyle(Color.failed)
         }
         .font(.system(size: Look.size(11, look), weight: .medium, design: .monospaced))
+        // Its own width always: squeezed by a long file name, it stood one digit to a line (user #916).
+        .fixedSize()
         .padding(.horizontal, plain ? 0 : 6).padding(.vertical, plain ? 0 : 2)
         .background(plain ? Color.clear : Look.code, in: RoundedRectangle(cornerRadius: look.isClassic ? 5 : 0, style: .continuous))
     }
