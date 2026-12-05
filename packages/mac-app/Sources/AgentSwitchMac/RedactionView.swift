@@ -147,24 +147,24 @@ struct RedactionView: View {
     private func logPicker(_ picked: [String]) -> some View {
         let set = Set(picked)
         let others = picked.filter { id in !terminals.contains { $0.id == id } }
+        // Toggles, not labelled buttons: a menu shows a toggle's tick; a Label's image was left out (user #912).
+        let names = picked.map { id in terminals.first { $0.id == id }.map { $0.name.isEmpty ? $0.id : $0.name } ?? id }
         return Menu {
-            Button { Task { await patch(["logTerminals": [String]()]) } } label: { if picked.isEmpty { Label("All Terminals", systemImage: "checkmark") } else { Text("All Terminals") } }
+            Toggle("All Terminals", isOn: Binding(get: { picked.isEmpty }, set: { _ in Task { await patch(["logTerminals": [String]()]) } }))
             Divider()
             ForEach(terminals, id: \.id) { t in
                 let on = set.contains(t.id)
-                Button {
+                Toggle("\(t.name.isEmpty ? t.id : t.name) · \(DisplayPath.short(t.workdir, home: NSHomeDirectory()))", isOn: Binding(get: { on }, set: { _ in
                     let next = on ? picked.filter { $0 != t.id } : picked + [t.id]
                     Task { await patch(["logTerminals": next]) }
-                } label: {
-                    let words = "\(t.name.isEmpty ? t.id : t.name) · \(DisplayPath.short(t.workdir, home: NSHomeDirectory()))"
-                    if on { Label(words, systemImage: "checkmark") } else { Text(words) }
-                }
+                }))
             }
             ForEach(others, id: \.self) { id in
-                Button { Task { await patch(["logTerminals": picked.filter { $0 != id }]) } } label: { Label(id, systemImage: "checkmark") }
+                Toggle(id, isOn: Binding(get: { true }, set: { _ in Task { await patch(["logTerminals": picked.filter { $0 != id }]) } }))
             }
         } label: {
-            Text(picked.isEmpty ? "All Terminals" : picked.count == 1 ? "1 Terminal" : "\(picked.count) Terminals")
+            Text(picked.isEmpty ? "All Terminals" : names.count <= 2 ? names.joined(separator: ", ") : "\(names[0]), \(names[1]) +\(names.count - 2)")
+                .lineLimit(1).truncationMode(.tail).frame(maxWidth: 260)
         }
         .menuStyle(.borderlessButton).fixedSize()
         .task { if RedactionDemo.current == nil { terminals = (try? await client.terminals().terminals) ?? [] } }
