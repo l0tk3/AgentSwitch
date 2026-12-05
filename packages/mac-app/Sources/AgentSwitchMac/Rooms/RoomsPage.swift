@@ -488,6 +488,8 @@ private struct RoomView: View {
     @State private var unseen = false
     /// The message gone to, lit a moment.
     @State private var lit: Int?
+    /// Files held over the room (user #914: 拖到窗口里就可以直接加入).
+    @State private var dropping = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -501,6 +503,14 @@ private struct RoomView: View {
             HairRule(color: look.isClassic ? .clear : Look.line)
             RoomWriter(model: model, room: room)
         }
+        // A file dropped anywhere on the room is attached, as if dropped on the box (user #914).
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL)
+            guard !files.isEmpty else { return false }
+            model.attach(urls: files)
+            return true
+        } isTargeted: { dropping = $0 }
+        .overlay { if dropping { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false) } }
         .overlay(alignment: .topLeading) { if model.drawer { RoomTaskDrawer(model: model, room: room).padding(.top, 40) } }
         .overlay(alignment: .topTrailing) {
             if let handle = model.card, let seat = room.seat(handle), !seat.isUser {
