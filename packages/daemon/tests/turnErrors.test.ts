@@ -157,6 +157,22 @@ describe("a turn that ended on the API's error, in the record", () => {
       ["user", "BENCH-r0 answer"], ["answer", "c00 c01"], ["note", "Interrupted"], ["user", "BENCH-E400 answer"], ["note", "Error: 400 bench: request refused (E400)"]]);
   });
 
+  it("pi: a compaction is a note; a command keeps all its lines (user #918, #919)", () => {
+    const file = join(tmp("pi2"), "s.jsonl");
+    const script = "ADB=~/sdk/adb\n\necho \"=== next ===\"\n$ADB shell input tap 1 2";
+    writeFileSync(file, [
+      line({ type: "session", id: "p2", timestamp: "2026-12-05T10:00:00Z", cwd: "/w" }),
+      line({ type: "message", timestamp: "2026-12-05T10:00:01Z", message: { role: "user", content: [{ type: "text", text: "go" }] } }),
+      line({ type: "message", timestamp: "2026-12-05T10:00:02Z", message: { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: script } }] } }),
+      line({ type: "compaction", id: "c1", parentId: "x", timestamp: "2026-12-05T10:00:03Z", summary: "s", firstKeptEntryId: "x", tokensBefore: 182_400 }),
+      line({ type: "compaction", id: "c2", parentId: "c1", timestamp: "2026-12-05T10:00:04Z", summary: "s", firstKeptEntryId: "x", tokensBefore: 0 }),
+    ].join("\n") + "\n");
+    const items = recordFromMessages(piMessages(file, 50), "r").items;
+    expect(ITEMS(items).filter(([t]) => t === "note")).toEqual([["note", "Compacted · 182k before"], ["note", "Compacted"]]);
+    const run = items.flatMap((it) => (it as { steps?: { kind: string; text: string }[] }).steps ?? []).find((s) => s.kind === "run");
+    expect(run?.text).toBe(script);
+  });
+
   it("Codex's older core (codex-acp's 0.137): a turn stopped is a note in its rollout's old shape; its 400 says nothing there", () => {
     const file = join(tmp("codex137"), "rollout.jsonl");
     const msg = (role: string, text: string, ts: string) => line({ timestamp: ts, type: "response_item", payload: { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] } });

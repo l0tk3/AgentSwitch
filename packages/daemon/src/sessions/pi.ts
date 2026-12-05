@@ -68,6 +68,12 @@ export function piMessages(path: string, limit: number, chars = MESSAGE_CHARS): 
     const ts = time(line.timestamp);
     const user = userText(line);
     if (user) { out.push({ role: "user", text: clipText(user, chars), ts }); continue; }
+    // pi's compaction (`/compact`, or by itself when the context fills): a note, as Claude Code's (user #919).
+    if (line.type === "compaction") {
+      const before = typeof line.tokensBefore === "number" && line.tokensBefore > 0 ? line.tokensBefore : 0;
+      out.push({ role: "note", text: before ? `Compacted · ${before >= 1_000_000 ? `${(before / 1_000_000).toFixed(1).replace(/\.0$/, "")}M` : `${Math.max(1, Math.round(before / 1000))}k`} before` : "Compacted", ts });
+      continue;
+    }
     if (role(line) !== "assistant") continue;
     // A turn that ended on an error writes an answer with nothing in it, `stopReason: "error"` and what went wrong
     // (`errorMessage`, pi 1.6.0: `400: {…}`); one you stopped, `aborted`. Notes of the record.

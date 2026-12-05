@@ -875,7 +875,13 @@ export function recordFromMessages(messages: readonly SessionMessage[], rev: str
     if (m.role === "user") b.user(i, m.ts, m.text);
     else if (m.role === "assistant") b.answer(i, m.ts, m.text);
     else if (m.role === "note") b.note(i, m.ts, m.text);
-    else { const kind = coarseKind(m.tool ?? ""); b.step(i, m.ts, { kind, text: firstLine(m.text), ...(kind === "tool" && m.tool ? { tool: m.tool } : {}) }); }
+    else {
+      const kind = coarseKind(m.tool ?? "");
+      // A command keeps all its lines: opened, it is the whole script, not its first line (user #918). These agents'
+      // steps are not read again whole (`readStep` is Claude Code's and Codex's), so what is here is what is shown.
+      const text = kind === "run" ? m.text.replace(/\r\n?/g, "\n").trim() : firstLine(m.text);
+      b.step(i, m.ts, { kind, text, ...(kind === "tool" && m.tool ? { tool: m.tool } : {}) });
+    }
   });
   const names = ids(b.items);
   return { items: b.items.map((it, i) => shown(it, `m${names[i]!}`)), more: false, cursor: 0, rev, plan: [], usage: null, mode: null };
