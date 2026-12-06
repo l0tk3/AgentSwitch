@@ -74,7 +74,7 @@ enum DemoRooms {
           {"seq":36,"from":"you","to":["web","gate","ios-app"],"text":"@web @gate @ios-app 文档里的地址也要跟着改","at":\(now - 900_000),"files":["/Users/me/Projects/AgentSwitch/docs/clash-v0.md","/Users/me/Projects/AgentSwitch/packages/daemon/src/clash/phone.ts"]},
           {"seq":37,"from":"ios-app","to":["you"],"replyTo":36,"text":"@you 订阅页的字段名还没定，`links` 是数组还是对象？定了我接着做。","at":\(now - 600_000),"task":4,"expects":"answer"},
           {"seq":38,"from":"daemon","to":["android","ios-app"],"text":"@android @ios-app `PROCESS-NAME` 的规则手机上都去掉了，重新拉一次配置。","at":\(now - 300_000),"task":3},
-          {"seq":39,"from":"daemon","to":["you"],"aside":true,"text":"@you 两个版本都用真的 mihomo 内核验过了：\\n| 客户端 | 内核 | 结果 |\\n|---|---|:--:|\\n| Stash | `mihomo 1.19` | **通过** |\\n| Clash Verge | `mihomo 1.18` | **通过** |\\n详见 [mihomo-check.md](https://example.com)。","at":\(now - 120_000),"files":["\(folder)/mihomo-check.md","\(folder)/shots/clash-rules.png"],"task":3}],
+          {"seq":39,"from":"daemon","to":["you"],"aside":true,"text":"@you 两个版本都用真的 mihomo 内核验过了：\\n| 客户端 | 内核 | 结果 |\\n|---|---|:--:|\\n| Stash | `mihomo 1.19` | **通过** |\\n| Clash Verge | `mihomo 1.18` | **通过** |\\n详见 [mihomo-check.md](https://example.com)。\\n规则页截图 ![规则页](out/rules-page.png)","at":\(now - 120_000),"files":["\(folder)/mihomo-check.md","\(folder)/shots/clash-rules.png"],"task":3}],
          "receipts":{"36":{"web":"ended","gate":"queued"},"38":{"android":"queued","ios-app":"delivered"}},
          "reads":{"31":["daemon"],"36":["ios-app"],"38":["ios-app"]},
          "taskStats":{"1":{"wakes":4,"chars":8210,"posts":6,"calls":19},"2":{"wakes":3,"chars":5120,"posts":4,"calls":12},"4":{"wakes":5,"chars":23400,"posts":7,"calls":41}},
@@ -127,7 +127,8 @@ enum DemoRooms {
     /// A file of the sample room's shared folder as the room's file route would give it: a made-up screenshot for a
     /// picture, a few lines for the rest; nil for a file elsewhere on the Mac.
     static func bytes(_ path: String) -> Data? {
-        guard let under = RoomFiles.relative(path, in: folder) else { return nil }
+        // A picture a member names from its own folder (§9.3).
+        guard let under = RoomFiles.relative(path, in: folder) else { return RoomMessage.isPicture(path) ? DemoData.picture(1) : nil }
         if RoomMessage.isPicture(path) { return DemoData.picture(under.contains("clash") ? 1 : 0) }
         return Data("# \(RoomMessage.fileName(path))\n\nStash 和 Clash 各拉了一次配置，都用真的 mihomo 内核验过：规则 412 条，没有 PROCESS-NAME。\n".utf8)
     }

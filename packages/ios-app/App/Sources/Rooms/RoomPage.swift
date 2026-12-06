@@ -184,6 +184,8 @@ struct RoomPage: View {
                 case "roomdrawer": withAnimation { drawer = true }
                 case "roomsearch": searching = true
                 case "roomtask": model.taskFilter = 4
+                // A picture named in a member's words, from its folder (§9.3), brought into view.
+                case "roomtextfiles": DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { model.focus = 39 }
                 // What the room's `+` picks, waiting above the box: a photo, a file of this phone's, the Mac's file and folder.
                 case "roomattach":
                     let photo = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 120)).jpegData(withCompressionQuality: 0.9) { ctx in
@@ -487,7 +489,10 @@ private struct RoomMessageRow: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    if !m.files.isEmpty, !m.deleted { RoomMessageFiles(room: detail.room.id, folder: detail.folder, paths: m.files, showInFiles: openFile) }
+                    // With the files it came with, those its words name (a picture by its path, a Markdown link's file),
+                    // read from where its writer works (§9.3, user #934).
+                    let files = m.deleted ? [] : m.files + RoomTextFiles.paths(in: m.text, cwd: detail.seats.first { $0.handle == m.from }?.card?.cwd).filter { !m.files.contains($0) }
+                    if !files.isEmpty { RoomMessageFiles(room: detail.room.id, folder: detail.folder, paths: files, showInFiles: openFile) }
         }
         .padding(.horizontal, classic ? 11 : 10).padding(.vertical, classic ? 7 : 6)
         .background {

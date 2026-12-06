@@ -86,6 +86,9 @@ final class RoomFileStore {
                 guard let api else { return .unreachable }
                 return .bytes(try await api.roomFile(ref.room, path: under))
             }
+            // Elsewhere: through the room first — a file a message came with, or one under a member's folder, which the
+            // room gives whatever this phone may read of the Mac's other files (§9.3, user #934) — then the Files routes.
+            if let api, let data = try? await api.roomFile(ref.room, path: ref.path) { return .bytes(data) }
             guard let files else { return .unreachable }
             return .bytes(try await files.fileThumbnail(ref.path))
         } catch APIError.http {
@@ -143,6 +146,10 @@ final class RoomFileStore {
             try data.write(to: url, options: [.atomic, .completeFileProtection])
             return url
         }
+        if let api, let data = try? await api.roomFile(ref.room, path: ref.path) {
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            return url
+        }
         guard let files else { throw APIError.transport("未连接 Mac。") }
         try await files.downloadFile(ref.path, to: url) { _ in }
         return url
@@ -159,9 +166,9 @@ final class RoomFileStore {
     static func forget(_ url: URL) { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 }
 
-/// The files a message came with, under its words: pictures drawn, the rest as cards. A tap opens one of the shared
-/// folder — and a picture that could be read from elsewhere — whole; any other file elsewhere on the Mac is shown in
-/// its folder on the Files page, as before.
+/// The files a message came with, and those its words name (RoomTextFiles), under its words: pictures drawn, the rest
+/// as cards. A tap opens one whole — read through the room, or else the Files routes; one neither gives is shown in
+/// its folder on the Files page.
 struct RoomMessageFiles: View {
     let room: String
     /// The room's shared folder on the Mac.
@@ -195,7 +202,6 @@ struct RoomMessageFiles: View {
     /// `drawn`: it is on the page as a picture, so this phone can read it.
     private func open(_ ref: RoomFileRef, drawn: Bool) {
         guard opening == nil else { return }
-        guard ref.under != nil || drawn else { showInFiles(ref.path); return }
         opening = ref.path
         problem = nil
         Task {
