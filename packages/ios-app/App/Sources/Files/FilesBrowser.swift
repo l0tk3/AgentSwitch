@@ -35,7 +35,8 @@ struct MacFilesSheet: View {
     let onPick: ([MacPick]) -> Void
 
     /// `file`: a file tapped on the terminal's screen, its preview on top of its folder's page (files-v0 §12.4.2).
-    init(terminal: String, start: String, file: String? = nil, onPick: @escaping ([MacPick]) -> Void) {
+    /// `start` nil: where the Mac starts this phone (a room's `+` with nobody seated).
+    init(terminal: String, start: String?, file: String? = nil, onPick: @escaping ([MacPick]) -> Void) {
         let session = FilesSession(mode: .sheet(terminal: terminal), root: start)
         if let file { session.stack = [.file(file)] }
         _session = State(initialValue: session)

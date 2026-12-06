@@ -145,7 +145,7 @@ final class RoomPageModel {
     /// A message to bring into view and mark for a moment (a search's hit, a quote tapped, 等你处理).
     var focus: Int?
     private(set) var sending = false
-    /// The pictures picked here to go with the next message (`RoomMessage.maxFiles` at most).
+    /// The pictures and files picked here to go with the next message (`RoomMessage.maxFiles` at most).
     private(set) var attachments: [RoomAttachment] = []
     /// Picked pictures are being read and shrunk.
     private(set) var preparing = false
@@ -172,7 +172,16 @@ final class RoomPageModel {
     /// How many more pictures the next message may take.
     var attachmentRoom: Int { max(0, RoomMessage.maxFiles - attachments.count) }
 
-    /// Pictures picked here join what waits above the box, as far as a message takes them.
+    /// Files and folders of the Mac's (`+` › Files on Mac) join what waits above the box, by their paths.
+    func attach(mac picks: [MacPick]) {
+        let new = picks.filter { pick in !attachments.contains { $0.onMac && $0.path == pick.path } }
+        let taken = Array(new.prefix(attachmentRoom)).map(RoomAttachment.mac)
+        attachments += taken
+        draft = RoomAttachTokens.appended(taken.map { attachTokens.add($0.id.uuidString, name: $0.name) }, to: draft)
+        sendError = taken.count < new.count ? "一条消息最多带 \(RoomMessage.maxFiles) 个文件，多出的没有加上。" : nil
+    }
+
+    /// Pictures and files picked here join what waits above the box, as far as a message takes them.
     func attach(_ files: [UploadFile]) async {
         guard !files.isEmpty else { return }
         preparing = true
@@ -183,7 +192,7 @@ final class RoomPageModel {
         // Each stands in the box as its token, at the end of what is written.
         draft = RoomAttachTokens.appended(taken.map { attachTokens.add($0.id.uuidString, name: $0.name) }, to: draft)
         if made.unread > 0 {
-            sendError = "有 \(made.unread) 张图片读不出来或超过 25 MB，没有加上。"
+            sendError = "有 \(made.unread) 个文件读不出来或超过 25 MB，没有加上。"
         } else if taken.count < made.ready.count {
             sendError = "一条消息最多带 \(RoomMessage.maxFiles) 个文件，多出的没有加上。"
         } else {
@@ -207,6 +216,11 @@ final class RoomPageModel {
 
     /// The words a message of pictures alone is written with: the service takes no message without words.
     static func wordsForPictures(_ n: Int) -> String { n == 1 ? "[图片]" : "[图片 × \(n)]" }
+
+    /// The words a message of files alone is written with: pictures as before, else files.
+    static func wordsForFiles(_ items: [RoomAttachment]) -> String {
+        items.allSatisfy({ $0.thumbnail != nil }) ? wordsForPictures(items.count) : items.count == 1 ? "[文件]" : "[文件 × \(items.count)]"
+    }
 
     func refresh(_ api: AgentSwitchAPI?) async {
         guard let api, !gone else {
@@ -318,7 +332,7 @@ final class RoomPageModel {
     func send(_ api: AgentSwitchAPI?) async {
         guard let api, canSend else { return }
         let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let text = words.isEmpty ? Self.wordsForPictures(attachments.count) : words
+        let text = words.isEmpty ? Self.wordsForFiles(attachments) : words
         sending = true
         sendError = nil
         defer { sending = false; uploading = nil }
@@ -348,7 +362,7 @@ final class RoomPageModel {
     }
 
     private static func sendSentence(_ error: Error) -> String {
-        if case APIError.http(let status, _) = error, status == 413 { return "图片超过 25 MB，没有发出。" }
+        if case APIError.http(let status, _) = error, status == 413 { return "文件超过 25 MB，没有发出。" }
         return "没有发出：\(error.localizedDescription)"
     }
 

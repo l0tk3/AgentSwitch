@@ -318,34 +318,50 @@ private struct RoomFileTile: View {
     }
 }
 
-/// A picture picked on this phone for the next message: as it will be sent, and where it is on the Mac once it has
-/// been put into the room's shared folder (a send that failed after that does not put it there twice).
+/// A file for the next message (user #924: the room's `+` as the simple view's): a picture or a file of this phone, as
+/// it will be sent, and where it is on the Mac once it has been put into the room's shared folder (a send that failed
+/// after that does not put it there twice); or a file or folder already on the Mac (`+` › Files on Mac), which goes by
+/// its own path, as the Mac's room attaches one.
 struct RoomAttachment: Identifiable {
     let id = UUID()
     let name: String
     let data: Data
     let thumbnail: UIImage?
     var path: String?
+    /// On the Mac already: its path is what the message comes with, nothing is put.
+    var onMac = false
+    var isFolder = false
 
-    /// Pictures as they are sent: shrunk and upright, JPEG or PNG (`ImagePrep`), named by when they were picked.
-    /// `unread`: how many could not be read as pictures, or are too big for the room to take.
+    /// A file or folder of the Mac's, as it is.
+    static func mac(_ pick: MacPick) -> RoomAttachment {
+        RoomAttachment(name: pick.name, data: Data(), thumbnail: nil, path: pick.path, onMac: true, isFolder: pick.isFolder)
+    }
+
+    /// Files as they are sent: a picture shrunk and upright, JPEG or PNG (`ImagePrep`), named by when it was picked;
+    /// any other file as it is, under its own name. `unread`: how many could not be read, or are too big for the room
+    /// to take.
     nonisolated static func prepared(_ files: [UploadFile], at date: Date = Date()) -> (ready: [RoomAttachment], unread: Int) {
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
         format.dateFormat = "yyyyMMdd-HHmmss"
         let stamp = format.string(from: date)
-        var ready: [RoomAttachment] = [], unread = 0
+        var ready: [RoomAttachment] = [], unread = 0, pictures = 0
         for file in files {
             guard let made = ImagePrep.prepare(file), !made.data.isEmpty, Int64(made.data.count) <= RoomFiles.maxFileBytes else { unread += 1; continue }
+            guard ImagePrep.isImage(file) else {
+                ready.append(RoomAttachment(name: made.name, data: made.data, thumbnail: nil))
+                continue
+            }
             let ext = (made.name as NSString).pathExtension.lowercased()
-            let name = "photo-\(stamp)\(ready.isEmpty ? "" : "-\(ready.count + 1)").\(ext.isEmpty ? "jpg" : ext)"
+            let name = "photo-\(stamp)\(pictures == 0 ? "" : "-\(pictures + 1)").\(ext.isEmpty ? "jpg" : ext)"
+            pictures += 1
             ready.append(RoomAttachment(name: name, data: made.data, thumbnail: UIImage(data: made.data)?.preparingThumbnail(of: CGSize(width: 168, height: 168))))
         }
         return (ready, unread)
     }
 }
 
-/// The pictures waiting to go with the next message, above the box: small, each with its `×`; while they are being
+/// The files waiting to go with the next message, above the box: small, each with its `×`; while they are being
 /// put on the Mac, how far that is.
 struct RoomAttachmentStrip: View {
     let model: RoomPageModel
@@ -377,7 +393,12 @@ struct RoomAttachmentStrip: View {
             if let thumbnail = item.thumbnail {
                 Image(uiImage: thumbnail).resizable().scaledToFill()
             } else {
-                Image(systemName: "photo").font(.system(size: 18)).foregroundStyle(.secondary)
+                // A file: its kind and its name.
+                VStack(spacing: 3) {
+                    Image(systemName: item.isFolder ? "folder" : item.onMac ? FileIcon.symbol(for: item.name) : "doc").font(.system(size: 17)).foregroundStyle(Theme.secondaryInk)
+                    Text(item.name).mono(9).foregroundStyle(Theme.secondaryInk).lineLimit(1).truncationMode(.middle)
+                }
+                .padding(.horizontal, 3)
             }
         }
         .frame(width: Self.side, height: Self.side)
