@@ -93,6 +93,7 @@ import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomFilePath
+import com.agentswitch.kit.api.RoomTextFiles
 import com.agentswitch.kit.api.RoomMention
 import com.agentswitch.kit.api.RoomMessage
 import com.agentswitch.kit.api.RoomReaders
@@ -684,8 +685,10 @@ private fun MessageRow(
                                 Modifier.clickable(role = Role.Button) { expanded = !expanded }.padding(vertical = 2.dp),
                                 color = Theme.signal, style = plain(13),
                             )
-                            // The files it comes with (they are on the Mac): a picture shown, another file as a card; a tap opens one.
-                            MessageFiles(model, m.files)
+                            // The files it comes with (they are on the Mac), and those its words name, read from where its
+                            // writer works (§9.3, user #934): a picture shown, another file as a card; a tap opens one.
+                            val named = remember(m.seq, m.text) { RoomTextFiles.paths(m.text, detail.seats.firstOrNull { it.handle == m.from }?.card?.cwd).filter { it !in m.files } }
+                            MessageFiles(model, m.files + named)
                         }
                         }
                         val readers = detail.readers(m)

@@ -163,7 +163,10 @@ suspend fun RoomPageModel.picture(app: AppModel, path: String): Bitmap? {
                     (app.fileSource ?: throw e).fileThumbnail(path)
                 }
             } else {
-                (app.fileSource ?: return null).fileThumbnail(path)
+                // Elsewhere: through the room first — a file a message came with, or one under a member's folder, which
+                // the room gives whatever this phone may read of the Mac's other files (§9.3, user #934).
+                val viaRoom = if (api == null) null else try { api.roomFileContent(id, path) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                viaRoom ?: (app.fileSource ?: return null).fileThumbnail(path)
             }
         }
         val bitmap = withContext(Dispatchers.Default) { ImagePrep.decode(data, RoomPictures.side) }
@@ -316,8 +319,7 @@ fun RoomFilePage(model: RoomPageModel, path: String) {
 
     fun words(e: Exception): String = when {
         e is APIError.Http && (e.status == 413 || e.detail == FileRefusal.TooLarge.rawValue) -> FileRefusal.TooLarge.sentence(mac)
-        // The room's route says why in its own words; the Files routes answer with a code.
-        under != null && app.api != null -> e.message ?: e.javaClass.simpleName
+        // The Files routes answer with a code; the room's route says why in its own words.
         else -> FileRefusal.of(e)?.sentence(mac) ?: (e.message ?: e.javaClass.simpleName)
     }
 
@@ -335,7 +337,12 @@ fun RoomFilePage(model: RoomPageModel, path: String) {
                     val bytes = api.roomFileContent(model.id, under)
                     withContext(Dispatchers.IO) { file.writeBytes(bytes) }
                 }
-                else -> (app.fileSource ?: return null).downloadFile(path, file) { p -> downloading = p }
+                else -> {
+                    // Elsewhere: through the room first (a member's folder, a file a message came with), then the Files routes.
+                    val viaRoom = if (api == null) null else try { api.roomFileContent(model.id, path) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                    if (viaRoom != null) withContext(Dispatchers.IO) { file.writeBytes(viaRoom) }
+                    else (app.fileSource ?: return null).downloadFile(path, file) { p -> downloading = p }
+                }
             }
             size = file.length()
             failure = null
@@ -360,7 +367,7 @@ fun RoomFilePage(model: RoomPageModel, path: String) {
                 val file = whole()
                 if (file != null) picture = withContext(Dispatchers.IO) { ImagePrep.decode(file.readBytes(), 2048) }
             } else if (kind == FileKind.Code || kind == FileKind.Text) {
-                if (demo != null || (under != null && app.api != null)) {
+                if (demo != null || app.api != null) {
                     if ((size ?: 0) <= 4L * 1024 * 1024) {
                         val file = whole()
                         if (file != null) {
