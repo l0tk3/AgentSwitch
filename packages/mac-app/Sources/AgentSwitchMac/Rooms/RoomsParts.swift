@@ -254,7 +254,7 @@ struct RoomMessageRow: View {
                         .padding(.top, 2)
                     }
                 }
-                if !message.files.isEmpty, !message.deleted { files }
+                if !shownFiles.isEmpty { files }
                 }
                 // A box under what was said in both looks (user #621: the pixel look as layered as the classic): the
                 // classic look's round bubble; the pixel look's square one a ground a step up, yours one more.
@@ -344,9 +344,17 @@ struct RoomMessageRow: View {
     /// The files a message comes with (§3 附件), as in a chat: a picture is shown, any other file is a card with its
     /// icon, name and size. A click opens it in a preview; the menu shows it in Finder. Where the room is another
     /// node's the path is that node's: a name only.
+    /// With the files it came with, those its words name (a picture by its path, a Markdown link's file), read from
+    /// where its writer works (§9.3, user #934; RoomTextFiles).
+    private var shownFiles: [String] {
+        guard !message.deleted else { return [] }
+        let named = RoomTextFiles.paths(in: message.text, cwd: room.seat(message.from)?.card?.cwd).filter { !message.files.contains($0) }
+        return message.files + named
+    }
+
     private var files: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(message.files, id: \.self) { path in
+            ForEach(shownFiles, id: \.self) { path in
                 if actions.preview == nil {
                     HStack(spacing: 6) {
                         LookGlyph(glyph: "⎘", symbol: "paperclip", size: 12)
