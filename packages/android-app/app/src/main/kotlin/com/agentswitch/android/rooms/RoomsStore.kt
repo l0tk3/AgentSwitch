@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.MacPick
 import com.agentswitch.kit.api.RoomAttachTokens
 import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomFilePath
@@ -193,10 +194,12 @@ class RoomsStore {
 }
 
 /**
- * A picture picked on this phone, waiting above the box to go with the next message: its bytes as they will be put
- * into the room's shared folder (made ready as the app's other pictures are, ImagePrep), and a small copy to show.
+ * A picture or file picked on this phone, waiting above the box to go with the next message: its bytes as they will be
+ * put into the room's shared folder (a picture made ready as the app's other pictures are, ImagePrep), and a small copy
+ * to show. Or a file or folder of the Mac's (`+` › Files on Mac, user #924): [macPath], what the message comes with as
+ * it is, as the Mac's room attaches one.
  */
-class RoomAttachment(val id: Long, val name: String, val data: ByteArray, val thumbnail: Bitmap?)
+class RoomAttachment(val id: Long, val name: String, val data: ByteArray, val thumbnail: Bitmap?, val macPath: String? = null, val isFolder: Boolean = false)
 
 /** One room's page: the room as the Mac last gave it, what is being written, and what the user does in it. */
 @Stable
@@ -414,6 +417,16 @@ class RoomPageModel(val id: String, detail: RoomDetail? = null, files: RoomFiles
         if (taken.size < picked.size) error = "一条消息最多带 ${RoomFilePath.maxPerMessage} 个文件，多出的没有添加。"
     }
 
+    /** Files and folders of the Mac's join the ones waiting, by their paths (one already there is not added twice). */
+    fun attachMac(picks: List<MacPick>) {
+        val new = picks.filter { p -> attachments.none { it.macPath == p.path } }
+        val taken = new.take(attachmentRoom.coerceAtLeast(0))
+        val made = taken.map { RoomAttachment(nextAttachment++, it.name, ByteArray(0), null, it.path, it.isFolder) }
+        attachments = attachments + made
+        draft = RoomAttachTokens.appended(made.map { attachTokens.add(it.id.toString(), it.name) }, draft)
+        if (taken.size < new.size) error = "一条消息最多带 ${RoomFilePath.maxPerMessage} 个文件，多出的没有添加。"
+    }
+
     fun detach(id: Long) {
         if (sending) return
         attachments = attachments.filter { it.id != id }
@@ -492,7 +505,10 @@ class RoomPageModel(val id: String, detail: RoomDetail? = null, files: RoomFiles
     suspend fun send(api: AgentSwitchAPI?) {
         if (api == null || !canSend) return
         val going = attachments
-        val text = draft.trim().ifEmpty { if (going.size == 1) "（图片）" else "（${going.size} 张图片）" }
+        val pictures = going.all { it.thumbnail != null }
+        val text = draft.trim().ifEmpty {
+            if (pictures) { if (going.size == 1) "（图片）" else "（${going.size} 张图片）" } else if (going.size == 1) "（文件）" else "（${going.size} 个文件）"
+        }
         sending = true
         var putting = false
         try {
@@ -500,7 +516,7 @@ class RoomPageModel(val id: String, detail: RoomDetail? = null, files: RoomFiles
             going.forEachIndexed { i, picture ->
                 uploading = "${i + 1}/${going.size}"
                 putting = true
-                val path = put[picture.id] ?: api.putRoomFile(id, picture.name, picture.data).path.also { put[picture.id] = it }
+                val path = picture.macPath ?: put[picture.id] ?: api.putRoomFile(id, picture.name, picture.data).path.also { put[picture.id] = it }
                 // Shown from what is here already when the message comes back.
                 picture.thumbnail?.let { RoomPictures.keep(id, path, it) }
                 paths += path

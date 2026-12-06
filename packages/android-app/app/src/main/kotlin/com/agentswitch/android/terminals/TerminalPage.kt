@@ -1208,7 +1208,7 @@ private fun RenameDialog(current: String, onSave: (String) -> Unit, onCancel: ()
 // MARK: what the pickers bring
 
 /** Files picked in the system's picker: read whole; one over the limit is not read at all (its name is given back). */
-private fun readFiles(context: Context, uris: List<Uri>): Pair<List<UploadFile>, List<String>> {
+internal fun readFiles(context: Context, uris: List<Uri>): Pair<List<UploadFile>, List<String>> {
     val files = ArrayList<UploadFile>()
     val skipped = ArrayList<String>()
     for (uri in uris) {
@@ -1224,7 +1224,7 @@ private fun readFiles(context: Context, uris: List<Uri>): Pair<List<UploadFile>,
 }
 
 /** Images on the clipboard, as the files they are sent as (the `+` menu's `Paste Image`; the keyboard's own offer goes through `ReplyBox`). */
-private fun pastedImages(context: Context): List<UploadFile> {
+internal fun pastedImages(context: Context): List<UploadFile> {
     val clip = (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip ?: return emptyList()
     val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.filter { context.contentResolver.getType(it)?.startsWith("image/") == true }
     return uris.mapIndexedNotNull { i, uri -> readPicture(context, uri, if (uris.size == 1) "pasted" else "pasted-${i + 1}") }

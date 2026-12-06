@@ -165,7 +165,7 @@ fun FilesBrowser(session: FilesSession, onPick: (List<MacPick>) -> Unit, modifie
 
 /** `+` › Files on Mac over a terminal's page: the browser at the terminal's folder; what is picked lands in its reply box. */
 @Composable
-fun MacFilesSheet(terminal: String, start: String, file: String? = null, onPick: (List<MacPick>) -> Unit, onClose: () -> Unit) {
+fun MacFilesSheet(terminal: String, start: String?, file: String? = null, onPick: (List<MacPick>) -> Unit, onClose: () -> Unit) {
     val session = remember { FilesSession(FilesSession.Mode.Sheet(terminal), start).also { s -> if (file != null) s.stack = listOf(FilesRoute.File(file)) } }
     FilesBrowser(session, onPick, onClose = onClose)
 }

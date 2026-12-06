@@ -92,6 +92,14 @@ import com.agentswitch.android.files.viewFile
 import com.agentswitch.android.platform.ImagePrep
 import com.agentswitch.android.terminals.ZoomableImage
 import com.agentswitch.android.terminals.readPicture
+import com.agentswitch.android.terminals.readFiles
+import com.agentswitch.android.terminals.pastedImages
+import com.agentswitch.android.files.MacFilesSheet
+import com.agentswitch.android.design.PixelBox
+import com.agentswitch.android.design.PixelBoxEffect
+import com.agentswitch.kit.files.UploadFile
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.FileRefusal
@@ -462,22 +470,107 @@ private fun TextBody(text: String, truncated: Boolean) {
     }
 }
 
-// MARK: - pictures for the next message
-
-/** The picture on the button that picks photos, in the pixel look: a frame, a sun, hills. */
-private val pictureArt = listOf("#########", "#.......#", "#.##....#", "#.....#.#", "#..#.####", "#.#######", "#########")
-
-/** A picked picture made ready to go (ImagePrep: no larger than the app sends, upright, without its metadata), under a name of its own. */
-private fun pickedPicture(context: Context, uri: Uri, stem: String): Pair<String, ByteArray>? {
-    val read = readPicture(context, uri, stem) ?: return null
-    val ready = ImagePrep.prepare(read) ?: return null
-    return ready.name to ready.data
-}
+// MARK: - pictures and files for the next message
 
 /**
- * The button beside a room's box that opens the system's photo picker (no permission asked), and what it picks made
- * ready and put above the box. `preparing`: told while the picked pictures are read.
+ * `+` beside a room's box, as the terminal's simple view has it (user #924): Camera, Photos, Files of this phone, Files
+ * on Mac, Paste Image — the same launchers and readers as the terminal's (TerminalPage). This phone's go into the room's
+ * shared folder when the message goes; the Mac's go by their own paths. `start`: where Files on Mac opens (the folder
+ * the first member seated works in; null: where the Mac starts this phone). `preparing`: told while picks are read.
  */
+@Composable
+fun RoomPlusButton(model: RoomPageModel, start: String?, preparing: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    val classic = LocalLook.current.isClassic
+    val nav = LocalNav.current
+    val scope = rememberCoroutineScope()
+    var anchor by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    var bounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+
+    /** Files of this phone: a picture made ready (ImagePrep) under a name of its own, any other file as it is. */
+    fun take(files: List<UploadFile>, stem: String, said: String? = null) {
+        scope.launch {
+            preparing(true)
+            try {
+                val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                var pictures = 0
+                val read = withContext(Dispatchers.IO) {
+                    files.mapNotNull { f ->
+                        // The room's shared folder takes up to 25 MB a file (the service's MAX_PUT).
+                        if (!ImagePrep.isImage(f)) return@mapNotNull (f.name to f.data).takeIf { f.data.size <= 25 * 1024 * 1024 }
+                        val ready = ImagePrep.prepare(f) ?: return@mapNotNull null
+                        val ext = ready.name.substringAfterLast('.', "jpg")
+                        pictures += 1
+                        "$stem-$stamp${if (pictures == 1) "" else "-$pictures"}.$ext" to ready.data
+                    }
+                }
+                model.error = null
+                model.attach(read) { data -> ImagePrep.decode(data, 168) }
+                if (read.size < files.size) model.error = "有 ${files.size - read.size} 个文件无法读取或超过 25 MB，没有添加。"
+                if (said != null) model.error = said
+            } finally {
+                preparing(false)
+            }
+        }
+    }
+
+    val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap: Bitmap? ->
+        if (bitmap == null) return@rememberLauncherForActivityResult
+        val out = java.io.ByteArrayOutputStream()
+        if (bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) take(listOf(UploadFile("photo.jpg", "image/jpeg", out.toByteArray())), "photo")
+    }
+    val askCamera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) takePicture.launch(null) else model.error = "没有相机权限，无法拍照。"
+    }
+    val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(RoomFilePath.maxPerMessage)) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val read = withContext(Dispatchers.IO) { uris.mapIndexedNotNull { i, uri -> readPicture(context, uri, "photo-${i + 1}") } }
+            take(read, "photo", if (read.size < uris.size) "有 ${uris.size - read.size} 张图片无法读取，没有添加。" else null)
+        }
+    }
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val (files, skipped) = withContext(Dispatchers.IO) { readFiles(context, uris) }
+            take(files, "photo", if (skipped.isNotEmpty()) "未添加：${skipped.joinToString("、")}（超过 50 MB 或无法读取）" else null)
+        }
+    }
+    fun capture() {
+        if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) takePicture.launch(null)
+        else askCamera.launch(android.Manifest.permission.CAMERA)
+    }
+    fun macFiles() = nav.present("roomfilesmac:${model.id}") {
+        MacFilesSheet(terminal = model.id, start = start, onPick = { picks -> nav.dismiss("roomfilesmac:${model.id}"); model.attachMac(picks) }, onClose = { nav.dismiss("roomfilesmac:${model.id}") })
+    }
+    fun paste() {
+        val images = pastedImages(context)
+        if (images.isEmpty()) { model.error = "剪贴板中无图片"; return }
+        take(images, "pasted")
+    }
+
+    PixelBoxEffect(anchor, { anchor = null }) { at ->
+        val rows = ArrayList<PixelBox.Action>()
+        if (context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) rows += PixelBox.Action("Camera", icon = "camera") { capture() }
+        rows += PixelBox.Action("Photos", icon = "photo.on.rectangle") { pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+        rows += PixelBox.Action("Files", icon = "folder") { pickFiles.launch(arrayOf("*/*")) }
+        rows += PixelBox.Action("Files on Mac", icon = "laptopcomputer") { macFiles() }
+        rows += PixelBox.Action("Paste Image", icon = "doc.on.clipboard") { paste() }
+        PixelBox(head = null, cancel = null, actions = rows, anchor = at, width = PixelBox.menuWidth)
+    }
+
+    val enabled = !model.sending && model.attachmentRoom > 0
+    Box(
+        Modifier.size(38.dp).alpha(if (enabled) 1f else 0.4f)
+            .onGloballyPositioned { bounds = it.boundsInRoot() }
+            .clickable(enabled, role = Role.Button, onClickLabel = "attach") { anchor = bounds }
+            .semantics { contentDescription = "attach" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text("+", color = Theme.secondaryInk, style = if (classic) plain(22) else mono(20))
+    }
+}
+
 /**
  * The room's writer takes a picture the keyboard offers (Gboard's clipboard, a screenshot's suggestion) as the terminal's
  * reply box does (`ReplyBox`): one of the message's files, never its text. Read off the main thread, as the Photos
@@ -518,41 +611,7 @@ fun rememberRoomPaste(model: RoomPageModel, preparing: (Boolean) -> Unit): Modif
     })
 }
 
-@Composable
-fun RoomPhotosButton(model: RoomPageModel, preparing: (Boolean) -> Unit) {
-    val context = LocalContext.current
-    val classic = LocalLook.current.isClassic
-    val scope = rememberCoroutineScope()
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(RoomFilePath.maxPerMessage)) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
-            preparing(true)
-            try {
-                val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
-                val read = withContext(Dispatchers.IO) {
-                    uris.mapIndexedNotNull { i, uri -> pickedPicture(context, uri, if (uris.size == 1) "photo-$stamp" else "photo-$stamp-${i + 1}") }
-                }
-                model.error = null
-                model.attach(read) { data -> ImagePrep.decode(data, 168) }
-                if (read.size < uris.size) model.error = "有 ${uris.size - read.size} 张图片无法读取，没有添加。"
-            } finally {
-                preparing(false)
-            }
-        }
-    }
-    val enabled = !model.sending && model.attachmentRoom > 0
-    Box(
-        Modifier.size(38.dp).alpha(if (enabled) 1f else 0.4f)
-            .clickable(enabled, role = Role.Button, onClickLabel = "Photos") { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-            .semantics { contentDescription = "Photos" },
-        contentAlignment = Alignment.Center,
-    ) {
-        if (classic) ClassicIcon(ClassicIconKind.Symbol("photo"), 25.dp, 23.dp, Theme.signal)
-        else PixelSprite(pictureArt, pixel = 2.dp, color = Theme.ink)
-    }
-}
-
-/** The pictures waiting to go with the next message, above the box: each small, with its `×`; and how far they have gone. */
+/** The pictures and files waiting to go with the next message, above the box: each small, with its `×`; and how far they have gone. */
 @Composable
 fun RoomAttachmentStrip(model: RoomPageModel, preparing: Boolean) {
     val items = model.attachments
@@ -586,7 +645,11 @@ private fun AttachmentTile(item: RoomAttachment, removable: Boolean, remove: () 
         Box(Modifier.size(tileSide).clip(shape).background(Theme.raised).border(1.dp, Theme.line, shape), contentAlignment = Alignment.Center) {
             val thumbnail = item.thumbnail
             if (thumbnail != null) Image(thumbnail.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            else FileGlyph(FileKind.Photo, Theme.secondaryInk, side = 26.dp)
+            else Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                // A file: its kind and its name.
+                FileGlyph(if (item.isFolder) FileKind.Folder else FileKinds.of(item.name), Theme.secondaryInk, side = 22.dp)
+                Text(item.name, Modifier.padding(horizontal = 3.dp), color = Theme.secondaryInk, style = mono(9), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            }
         }
         if (removable) {
             Box(
