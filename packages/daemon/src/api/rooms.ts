@@ -7,9 +7,11 @@
  *  room costs nothing. */
 
 import { existsSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { contentType } from "../files/names.js";
+import { readable } from "../files/browse.js";
 import { MAX_NAME, MAX_PUT, MAX_TEXT, MAX_TOPIC, RoomError, type Message, type Room, type Seat, type SeatSession, type SeatStats, type SeatWas } from "../rooms/store.js";
 import type { Running } from "../rooms/follow.js";
 import { resumeEnded, resumeSeat } from "../rooms/kit.js";
@@ -290,13 +292,47 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     try { return c.json(rooms.files(c.req.param("id"))); } catch (err) { return refused(c, err); }
   });
 
+  /** The folders the room's members work in now (user #934: 我把某个 session 开在一个目录里，就是信任那个目录): each
+   *  seated session's — where it was started, and where its agent is now. Not `/`: a session started there does not
+   *  give the whole disk. */
+  const memberFolders = (id: string): string[] => {
+    const running = new Map((host()?.list() ?? []).map((t) => [t.id, t.workdir] as const));
+    const out = new Set<string>();
+    for (const s of rooms.get(id).seats) {
+      if (s.kind !== "session" || s.left !== undefined) continue;
+      for (const f of [s.session?.cwd, s.was?.cwd, s.terminal ? running.get(s.terminal) : undefined]) if (f && f.startsWith("/") && f !== "/") out.add(f);
+    }
+    return [...out];
+  };
+
+  /** A file by its whole path: one a message came with, or one under a member's folder (docs/chatroom-v0.md §9.3) —
+   *  as it really is (a link out of the folder is not followed out), and never one of AgentSwitch's credential places
+   *  (the Files column's rule, files-v0 §7.3). */
+  const attachedOrMembers = (id: string, path: string): { readonly real: string; readonly size: number; readonly name: string } => {
+    try { return rooms.attachedAt(id, path); } catch (err) { if (!(err instanceof RoomError) || err.status !== 404) throw err; }
+    const access = deps.fileAccess;
+    const folders = access ? memberFolders(id) : [];
+    if (!access || !folders.length) throw new RoomError(404, "房间里没有发过这个文件，它也不在成员的工作目录里");
+    // AgentSwitch's own places are closed here whole (its home, the gate's, its config: `roots`), not only the
+    // credentials the Files column locks: a member working in one does not open them to the room.
+    const denied = { ...access.denied, readDenied: [...(access.denied.readDenied ?? []), ...access.denied.roots] };
+    const got = readable(path, { denied, home: access.home, scope: { mode: "folders", folders } });
+    if (got.ok) return { real: got.value.real, size: got.value.size, name: basename(got.value.real) };
+    if (got.error === "not-found") throw new RoomError(404, "这个文件已经不在了");
+    if (got.error === "locked") throw new RoomError(403, "这里存放 AgentSwitch 的凭据，不能打开");
+    if (got.error === "folder") throw new RoomError(400, "不是文件");
+    throw new RoomError(404, "房间里没有发过这个文件，它也不在成员的工作目录里");
+  };
+
   // A file of the shared folder itself, for a screen that is not on this Mac (a phone shows a picture a member put
-  // there): the room's own folder only, whatever the phone may see of the Mac's other files.
+  // there): the room's own folder, a file a message came with, or one under a member's folder (`attachedOrMembers`),
+  // whatever the phone may see of the Mac's other files.
   app.get("/rooms/:id/files/content", (c) => {
     try {
       // A path from the folder; or, whole, one a message came with (wherever on the disk the sender had it).
       const path = c.req.query("path") ?? "";
-      const file = path.startsWith("/") ? rooms.attachedAt(c.req.param("id"), path) : rooms.fileAt(c.req.param("id"), path);
+      const id = c.req.param("id");
+      const file = path.startsWith("/") ? attachedOrMembers(id, path) : rooms.fileAt(id, path);
       if (file.size > MAX_PUT) return c.json({ error: "too-large", size: file.size, limit: MAX_PUT }, 413);
       const bytes = readFileSync(file.real);
       return c.body(new Uint8Array(bytes), 200, { "content-type": contentType(file.name), "content-length": String(bytes.length), "cache-control": "private, no-cache", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox" });
