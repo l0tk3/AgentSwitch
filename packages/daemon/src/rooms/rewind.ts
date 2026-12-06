@@ -1,7 +1,8 @@
 /** Taking a member back to before a room's message (user #288, #290, #293): its conversation goes on from the moment
  *  before it was given a message, or before it sent one, as Claude Code's own rewind (Esc Esc) does — but without
  *  touching its screen. Claude Code has no switch for that in a running terminal, so its record is copied up to that
- *  moment as a new session, and the terminal goes on with that one (the old record stays as it was).
+ *  moment as a new session, and the terminal goes on with that one (the old record is deleted once it does,
+ *  user #921: api/roomRewind.ts).
  *
  *  Everything here reads and makes lines of a Claude Code record (`~/.claude/projects/<dir>/<id>.jsonl`); nothing
  *  here starts or stops a terminal (api/roomRewind.ts does). */
@@ -409,4 +410,38 @@ export function appendPiBranch(path: string, cut: PiCut, now = new Date()): void
   const id = randomUUID().replace(/-/g, "").slice(0, 8);
   const entry = { type: "branch_summary", id, parentId: cut.parent, timestamp: now.toISOString(), fromId: cut.leaf ?? "root", summary: "" };
   appendLine(path, JSON.stringify(entry));
+}
+
+// ---- the records taken back from (user #921): once a member goes on in the cut, the record it was cut from is deleted.
+// Those left before that are known by what a cut does: two records of the same member that begin the same, the older
+// going another way exactly where a room's message was handed to it or sent by it.
+
+/** Whether `old` (session `oldId`) is a record a member was taken back from, `now` (session `nowId`) going on from a
+ *  cut of it (or of a cut of it): `now` begins as `old` does, and `old` goes another way at a message of one of
+ *  `rooms` (handed to it, or one it sent). */
+export function cutFrom(old: readonly string[], now: readonly string[], agent: "claude-code" | "codex", oldId: string, nowId: string, rooms: readonly string[]): boolean {
+  if (oldId === nowId || !rooms.length) return false;
+  type Key = { readonly key: string; readonly at: number };
+  const keys = (lines: readonly string[], mine: boolean): Key[] => {
+    const out: Key[] = [];
+    lines.forEach((line, at) => {
+      if (agent === "codex") { out.push({ key: mine ? line.split(oldId).join(nowId) : line, at }); return; }
+      if (!line.includes("\"uuid\"")) return;
+      const e = parse(line);
+      if (e && typeof e.uuid === "string" && e.type !== "last-prompt") out.push({ key: e.uuid, at });
+    });
+    return out;
+  };
+  const a = keys(old, true), b = keys(now, false);
+  let k = 0;
+  while (k < a.length && k < b.length && a[k]!.key === b[k]!.key) k++;
+  if (k === 0 || k >= a.length) return false;
+  // Where it was cut: before the line that handed it a room's message (Codex's from its turn's start, a few lines
+  // before), or before the reply whose call sent one (the call's result a few lines on).
+  const split = a[k]!.at, near = 8;
+  const marks = rooms.map((r) => `[Room ${r} · #`);
+  const sent = new RegExp(`#\\d+ sent in \\\\*"(?:${rooms.map(escape).join("|")})\\\\*"`);
+  for (let i = a[k - 1]!.at + 1; i <= Math.min(old.length - 1, split + (agent === "codex" ? near : 0)); i++) if (marks.some((m) => old[i]!.includes(m))) return true;
+  for (let i = split; i < Math.min(old.length, split + near); i++) if (sent.test(old[i]!)) return true;
+  return false;
 }

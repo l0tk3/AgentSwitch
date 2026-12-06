@@ -959,6 +959,14 @@ export class RoomStore {
     this.rewriteLog(this.save({ ...room, seats: room.seats.map((s) => (s === seat ? { ...s, rewound } : s)), receipts }));
   }
 
+  /** What Rewind Files… reads for a seat is kept at `record` now, from line `line` (its old record is to go). */
+  keepRewound(id: string, handle: string, record: string, line: number): void {
+    const room = this.get(id);
+    const seat = this.seatOf(room, handle);
+    if (!seat.rewound) return;
+    this.save({ ...room, seats: room.seats.map((s) => (s === seat ? { ...s, rewound: { ...seat.rewound!, record, line } } : s)) });
+  }
+
   /** The user has seen the mark on a seat's face (a safeguard's rewind). */
   rewindSeen(id: string, handle: string): void {
     const room = this.get(id);

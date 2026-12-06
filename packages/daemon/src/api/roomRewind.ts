@@ -9,15 +9,19 @@
  *  - Claude's safeguard refused a member's reply to a room's message: it goes back to before that message, which is
  *    not given to it again, and its face carries a mark until the user has seen it. */
 
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Ask } from "./roomOrg.js";
 import { roomOrg } from "./roomOrg.js";
 import { resumeSeat } from "../rooms/kit.js";
-import { appendPiBranch, codexCutBeforeHanded, codexCutBeforeSent, cutBeforeHanded, cutBeforeRefused, cutBeforeSent, envelope, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, seqsOf, writeCodexCut, writeCut, type Cut, type FileBack } from "../rooms/rewind.js";
+import { appendPiBranch, codexCutBeforeHanded, cutFrom, codexCutBeforeSent, cutBeforeHanded, cutBeforeRefused, cutBeforeSent, envelope, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, seqsOf, writeCodexCut, writeCut, type Cut, type FileBack } from "../rooms/rewind.js";
 import { RoomError, type RoomStore, type Seat, type SeatSession, type SeatWas } from "../rooms/store.js";
 import { YOU } from "../rooms/names.js";
 import type { TerminalHost, TerminalInfo } from "../terminals/host.js";
-import { tailLines } from "../sessions/jsonl.js";
+import { headLines, tailLines } from "../sessions/jsonl.js";
+import { writeLines } from "../util/lines.js";
+import { sleep } from "../util/sleep.js";
 
 export type RewindDeps = {
   readonly rooms: RoomStore;
@@ -30,6 +34,17 @@ export type RewindDeps = {
   readonly sessionOf: (info: TerminalInfo) => SeatSession | null;
   readonly wasOf: (info: TerminalInfo) => SeatWas;
   readonly changed?: (roomId: string) => void;
+  /** Where what Rewind Files… needs of a record taken back from is kept, once that record is deleted (user #921:
+   *  `$AGENTSWITCH_HOME/rooms/rewound`). Without it the record taken back from stays. */
+  readonly keep?: string;
+  /** Session `from` of `agent` is gone, `to` goes on from it: AgentSwitch's own notes of it (its title, the name the
+   *  user gave it, its profile) go with it. */
+  readonly reidentified?: (agent: string, from: string, to: string) => void;
+  /** The other records of `agent` a record taken back from could be beside session `id`'s (the one-time clean-up):
+   *  Claude Code's in its folder, Codex's of the same folder. */
+  readonly siblings?: (agent: string, id: string) => readonly { readonly id: string; readonly path: string }[];
+  /** Between asks to delete a record still held (its terminal closing). */
+  readonly retryMs?: number;
 };
 
 export type Rewound = { readonly handle: string; readonly ok: true; readonly terminal: string; readonly again: readonly number[] } | { readonly handle: string; readonly ok: false; readonly error: string };
@@ -66,10 +81,10 @@ export class SeatRewind {
       if (!seat || seat.kind !== "session" || seat.left !== undefined) return { handle, ok: false, error: "不在房间里" };
       const agent = this.d.host()?.get(seat.terminal ?? "")?.harness ?? seat.was?.agent ?? "";
       if (how.kind === "refused" && agent !== "claude-code") return { handle, ok: false, error: "只有 Claude Code 有 safeguard 退回" };
-      const finish = (cut: Cut, terminal: string, record: string): Rewound & { readonly cut: Cut } => {
+      const finish = (cut: Cut, terminal: string, record: string, line = cut.line): Rewound & { readonly cut: Cut } => {
         const left = new Set([...skip, ...(how.kind === "refused" ? cut.first : [how.seq])]);
         const again = cut.handed.filter((s) => !left.has(s));
-        this.d.rooms.rewind(roomId, handle, cut.at, again, { at: Date.now(), why, seq: how.kind === "refused" ? cut.first[0] ?? 0 : how.seq, record, line: cut.line, marked: why === "safeguard", agent }, [...left]);
+        this.d.rooms.rewind(roomId, handle, cut.at, again, { at: Date.now(), why, seq: how.kind === "refused" ? cut.first[0] ?? 0 : how.seq, record, line, marked: why === "safeguard", agent }, [...left]);
         this.d.changed?.(roomId);
         return { handle, ok: true, terminal, again, cut };
       };
@@ -124,8 +139,14 @@ export class SeatRewind {
       const made = agent === "codex" ? writeCodexCut(path, lines, cut.line) : writeCut(path, lines, cut.line);
       if (agent === "claude-code") this.d.noteProfile(made.id, session.profile ?? null);
       else this.d.noteProfile(made.id, session.profile ?? null, agent);
+      // What Rewind Files… reads of the old record is kept first: it is deleted once the new one goes on (user #921).
+      const kept = agent === "claude-code" ? this.keepFiles(roomId, made.id, lines, cut.line) : null;
+      const was = seat.rewound?.record;
       await stop();
-      return finish(cut, await goOn(made.id), path);
+      const done = finish(cut, await goOn(made.id), kept ?? path, kept ? 0 : cut.line);
+      if (was && was !== kept) this.dropKept(was);
+      if (this.d.keep) this.dropping = this.dropRecord(agent, session.id, made.id);
+      return done;
     } catch (err) {
       return { handle, ok: false, error: err instanceof Error ? err.message : String(err) };
     } finally { BUSY.delete(key); }
@@ -196,6 +217,82 @@ export class SeatRewind {
     if (r?.agent && r.agent !== "claude-code") throw new RoomError(409, "只有 Claude Code 能退代码：别的 agent 的记录里没有改之前的文件内容。");
   }
 
+  /** The last deletion of a record taken back from (tests wait for it). */
+  dropping: Promise<boolean> = Promise.resolve(true);
+
+  /** The lines of `lines` after `cut` that say what its edits did to files: all Rewind Files… reads. Null when there is
+   *  nowhere to keep them. */
+  private keepFiles(roomId: string, id: string, lines: readonly string[], cut: number): string | null {
+    if (!this.d.keep) return null;
+    const dir = join(this.d.keep, roomId);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const path = join(dir, `${id}.jsonl`);
+    writeLines(path, lines.slice(cut).filter((l) => l.includes("\"filePath\"")), { mode: 0o600 });
+    return path;
+  }
+
+  /** A file kept for an earlier rewind, replaced by a later one's. */
+  private dropKept(path: string): void {
+    if (this.d.keep && dirname(dirname(path)) === this.d.keep) rmSync(path, { force: true });
+  }
+
+  /** Deletes a record taken back from as the user deleting it would (api/sessions.ts: not while a terminal or another
+   *  program holds it, and audited), asking again while the terminal it ran in is still closing. */
+  private async dropRecord(agent: string, id: string, to: string): Promise<boolean> {
+    this.d.reidentified?.(agent, id, to);
+    for (let i = 0; i < 20; i++) {
+      const r = await this.d.callLocal!("DELETE", `/sessions/${agent}/${encodeURIComponent(id)}`);
+      if (r.status === 200 || r.status === 404) return true;
+      if (r.status !== 409) return false;
+      await sleep(this.d.retryMs ?? 3000);
+    }
+    return false;
+  }
+
+  /** The records members were taken back from before they were deleted (user #921), found by what a cut does
+   *  (rooms/rewind.ts cutFrom) beside each member's current session: never one a member or a terminal is on. `dry`:
+   *  only found. What Rewind Files… needs of one is kept first. */
+  async leftovers(dry = false): Promise<{ readonly found: readonly { readonly agent: string; readonly id: string }[]; readonly deleted: number }> {
+    const rooms = this.d.rooms.list();
+    const held = new Set<string>();
+    for (const room of rooms) for (const seat of this.d.rooms.get(room.id).seats) if (seat.session) held.add(seat.session.id);
+    for (const t of this.d.host()?.list() ?? []) if (t.agentSessionId) held.add(t.agentSessionId);
+    const found = new Map<string, { agent: string; id: string; path: string; to: string }>();
+    for (const r of rooms) {
+      const room = this.d.rooms.get(r.id);
+      for (const seat of room.seats) {
+        const agent = seat.was?.agent;
+        if (seat.kind !== "session" || !seat.session || (agent !== "claude-code" && agent !== "codex")) continue;
+        const now = this.d.locate(agent, seat.session.id);
+        if (!now || !existsSync(now)) continue;
+        const start = firstKey(now, agent, seat.session.id);
+        // One taken back from was last written when its terminal closed, as the one going on was made (a while for
+        // its last line): a copy made since is not one.
+        const made = bornAt(now);
+        let lines: string[] | null = null;
+        for (const other of this.d.siblings?.(agent, seat.session.id) ?? []) {
+          if (held.has(other.id) || found.has(`${agent}:${other.id}`) || !start || firstKey(other.path, agent, other.id) !== start) continue;
+          if (made === null || mtimeOf(other.path) > made + WRITTEN_AFTER_MS) continue;
+          lines ??= readRecord(now);
+          if (cutFrom(readRecord(other.path), lines, agent, other.id, seat.session.id, rooms.map((x) => x.name))) found.set(`${agent}:${other.id}`, { agent, id: other.id, path: other.path, to: seat.session.id });
+        }
+      }
+    }
+    if (dry) return { found: [...found.values()].map(({ agent, id }) => ({ agent, id })), deleted: 0 };
+    // A seat's Rewind Files… still reading one of them: what it needs is kept first.
+    for (const r of rooms) {
+      for (const seat of this.d.rooms.get(r.id).seats) {
+        const at = seat.rewound;
+        if (!at || !this.d.keep || dirname(dirname(at.record)) === this.d.keep || ![...found.values()].some((f) => f.path === at.record) || !existsSync(at.record)) continue;
+        const kept = this.keepFiles(r.id, `${seat.session?.id ?? "seat"}-${createHash("sha256").update(seat.handle).digest("hex").slice(0, 8)}`, readRecord(at.record), at.line);
+        if (kept) this.d.rooms.keepRewound(r.id, seat.handle, kept, 0);
+      }
+    }
+    let deleted = 0;
+    for (const f of found.values()) if (await this.dropRecord(f.agent, f.id, f.to)) deleted++;
+    return { found: [...found.values()].map(({ agent, id }) => ({ agent, id })), deleted };
+  }
+
   private rewoundOf(roomId: string, handle: string): NonNullable<Seat["rewound"]> {
     const seat = this.d.rooms.get(roomId).seats.find((s) => s.handle === handle);
     if (!seat?.rewound) throw new RoomError(404, `@${handle} 没有退回过`);
@@ -205,3 +302,36 @@ export class SeatRewind {
 }
 
 const strip = (r: Rewound & { readonly cut?: Cut }): Rewound => { const { cut: _c, ...rest } = r as Rewound & { cut?: Cut }; return rest as Rewound; };
+
+/** How long after the record going on was made the one taken back from may still have been written (its terminal
+ *  closing writes a last line). */
+const WRITTEN_AFTER_MS = 2 * 60_000;
+
+/** When a file was made (its last change where the disk does not say). */
+function bornAt(path: string): number | null {
+  try { const st = statSync(path); return st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs; } catch { return null; }
+}
+
+function mtimeOf(path: string): number {
+  try { return statSync(path).mtimeMs; } catch { return Infinity; }
+}
+
+/** What a record begins with, so two can be told apart without reading them whole: Claude Code's first line's id,
+ *  Codex's first line with its own id taken out. */
+function firstKey(path: string, agent: string, id: string): string | null {
+  let head: unknown[];
+  try { head = headLines(path, 1024 * 1024); } catch { return null; }
+  for (const e of head) {
+    const o = e as Record<string, unknown> | null;
+    if (!o || typeof o !== "object") continue;
+    if (agent === "codex") return JSON.stringify(o).split(id).join("");
+    if (typeof o.uuid === "string" && o.type !== "last-prompt") return o.uuid;
+  }
+  return null;
+}
+
+/** Claude Code's records beside one (its folder), Codex's in the same folder as it (`sessions` lists them). */
+export function recordSiblings(path: string | null): { readonly id: string; readonly path: string }[] {
+  if (!path) return [];
+  try { return readdirSync(dirname(path)).filter((n) => n.endsWith(".jsonl")).map((n) => ({ id: n.slice(0, -".jsonl".length), path: join(dirname(path), n) })); } catch { return []; }
+}

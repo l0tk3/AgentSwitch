@@ -5,7 +5,7 @@ import type { ApiDeps } from "./api/shared.js";
 import { cloneRoot, CloneSweeper } from "./core/chromeClones.js";
 import { serve as listen, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -26,7 +26,7 @@ import { RoomDelivery } from "./rooms/delivery.js";
 import { RoomKit } from "./rooms/kit.js";
 import type { SeatLookup } from "./rooms/state.js";
 import { runningOf, seatLive, sessionOf as seatSessionOf, wasOf as seatWasOf } from "./api/rooms.js";
-import { SeatRewind } from "./api/roomRewind.js";
+import { recordSiblings, SeatRewind } from "./api/roomRewind.js";
 import { follow } from "./rooms/follow.js";
 import { RoomPolicy } from "./rooms/policy.js";
 import { roomOrg, type Ask } from "./api/roomOrg.js";
@@ -635,7 +635,26 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     locate: (agent, session) => (agent === "claude-code" || agent === "codex" || agent === "pi" ? sessions?.locate(agent, session) ?? null : null),
     noteProfile: (session, profile, agent = "claude-code") => { const a = PROFILE_AGENTS.find((x) => x === agent); if (a) profiles.noteSession(a, session, profile); },
     sessionOf: seatSessionOf, wasOf: seatWasOf, changed: () => roomDelivery.look(),
+    // The record taken back from is deleted once the member goes on (user #921): what Rewind Files… needs is kept here.
+    keep: join(cfg.home, "rooms", "rewound"),
+    reidentified: (agent, from, to) => { sessionTitles.reidentified(agent, from, to); const a = PROFILE_AGENTS.find((x) => x === agent); if (a) profiles.noteSession(a, from, null); },
+    siblings: (agent, id) => {
+      if (agent === "claude-code") return recordSiblings(sessions?.locate("claude-code", id) ?? null);
+      if (agent !== "codex" || !sessions) return [];
+      const cwd = sessions.find("codex", id)?.cwd;
+      return cwd ? sessions.list().filter((s) => s.harness === "codex" && s.cwd === cwd && s.id !== id).flatMap((s) => { const path = sessions!.locate("codex", s.id); return path ? [{ id: s.id, path }] : []; }) : [];
+    },
   });
+  // Those left before (user #921): cleared once, a while after the service is up (its terminals known by then).
+  const cleanedMark = join(cfg.home, "rooms", "rewound", "cleared-1");
+  if (terminalHost && sessions && !existsSync(cleanedMark)) {
+    setTimeout(() => {
+      void seatRewind!.leftovers().then((r) => {
+        mkdirSync(dirname(cleanedMark), { recursive: true, mode: 0o700 });
+        writeFileSync(cleanedMark, JSON.stringify({ at: Date.now(), found: r.found.length, deleted: r.deleted }), { mode: 0o600 });
+      }).catch(() => { /* again next time */ });
+    }, 60_000).unref();
+  }
   const apiDeps: ApiDeps = { acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
   const api = createApp(apiDeps);
   // The Kit's organizing tools ask this API itself, as this Mac's own screens would.
