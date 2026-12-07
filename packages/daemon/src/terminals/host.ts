@@ -19,7 +19,7 @@ import { AGY_STATUS_EVENT, agyInputEmpty, agyStatus } from "./agy.js";
 import { attachHeld, endHeld, HoldError, startHeld, type HoldPlace, type Holding } from "./held.js";
 import { keySequence, replyBytes, type KeyContext } from "./keys.js";
 import { choicesOnScreen, type ScreenChoices } from "./screenChoices.js";
-import { troubleOnScreen } from "./screenTrouble.js";
+import { retryOnScreen, type ScreenRetry } from "./screenTrouble.js";
 import { screenView } from "./screenView.js";
 import { agyMeter, CLAUDE_METER_EVENT, claudeMeter, type TerminalMeter } from "./meter.js";
 
@@ -112,6 +112,9 @@ export type TerminalInfo = {
   readonly activity: { readonly tool: string; readonly target: string; readonly note?: string } | null;
   /** The turn so far, as the agent's own screen counts it (`workingOnScreen`); null when it says nothing. */
   readonly progress: TurnProgress | null;
+  /** What it waits for before it tries its service again, off its own screen (`retryOnScreen`, docs/simple-view-v0.md
+   *  §5.26): the simple views say it on the working row with the countdown; null when its screen says nothing of it. */
+  readonly retry: TerminalRetry | null;
   /** Its sub-agents at work (Claude Code's SubagentStart … SubagentStop), in the order they started: the tree shows
    *  them under the terminal (docs/terminal-v0.md §1). */
   readonly subagents: readonly Subagent[];
@@ -132,6 +135,10 @@ export type TerminalInfo = {
   readonly sent: readonly SentReply[];
   readonly seq: number;
 };
+
+/** What the agent waits for before it tries again: a few words, when (ms since the epoch; null: the line does not
+ *  count down), and which try (`3/10`). */
+export type TerminalRetry = { readonly text: string; readonly retryAt: number | null; readonly attempt: string | null };
 
 export type Subagent = {
   readonly id: string;
@@ -180,6 +187,8 @@ export type TerminalEvent =
   /** How far the turn has come changed (the count on the agent's own screen), or there is none now: for a screen that
    *  shows the record, beside what it is doing. */
   | { readonly type: "progress"; readonly progress: TurnProgress | null }
+  /** What it waits for before it tries its service again changed, or it waits no more (null). */
+  | { readonly type: "retry"; readonly retry: TerminalRetry | null }
   /** Its session's record changed (the stream's own, not the host's: it watches the agent's file). */
   /** The record of `session` changed (`rev`, its file's version), or the terminal went to `session`, which has no
    *  file yet (`rev` empty). Only to a record view (api/terminals.ts `watchRecord`). */
@@ -1027,6 +1036,8 @@ class Session {
   choices: ScreenChoices | null = null;
   /** What its screen says of trying to reach its service again (`troubleOnScreen`); "" when it says nothing. */
   trouble = "";
+  /** The same line read for what it waits for (`retryOnScreen`); null when its screen says nothing of it. */
+  retry: TerminalRetry | null = null;
   choiceTimer: NodeJS.Timeout | null = null;
   /** Replies sent and not yet in its record (`replied`), the oldest first; the timer that gives them up at rest. */
   sent: SentReply[] = [];
@@ -2577,7 +2588,9 @@ export class TerminalHost {
   /** Its screen is read for the line that says it is trying to reach its service again (`troubleOnScreen`): a notice
    *  of its own for as long as the line stands, replaced as its count changes, gone with it. */
   private troubleLooks(s: Session): void {
-    const text = s.status === "exited" ? "" : troubleOnScreen(this.screenAll(s)) ?? "";
+    const read = s.status === "exited" ? null : retryOnScreen(this.screenAll(s), this.o.now());
+    this.retries(s, read);
+    const text = read?.said ?? "";
     if (text === s.trouble) return;
     s.trouble = text;
     const rest = s.notices.filter((n) => n.id !== TROUBLE_NOTICE);
@@ -2599,6 +2612,17 @@ export class TerminalHost {
     this.write(id, step.repeat(Math.abs(pick - now.selected)) + "\r");
   }
 
+  /** What it waits for, told when it changed: other words, another try, or a countdown that moved by more than the
+   *  second its line rounds to (a line read again as it counts down says the same moment). */
+  private retries(s: Session, now: ScreenRetry | null): void {
+    const was = s.retry;
+    if (!now && !was) return;
+    if (now && was && now.text === was.text && now.attempt === was.attempt
+      && (now.retryAt === null) === (was.retryAt === null) && Math.abs((now.retryAt ?? 0) - (was.retryAt ?? 0)) < 1_500) return;
+    s.retry = now && { text: now.text, retryAt: now.retryAt, attempt: now.attempt };
+    s.emit({ type: "retry", retry: s.retry });
+  }
+
   private progressed(s: Session, now: TurnProgress | null): void {
     if (now?.tokens === s.progress?.tokens && now?.way === s.progress?.way) return;
     s.progress = now;
@@ -2613,6 +2637,7 @@ export class TerminalHost {
     // A program that ended asks nothing: the list its screen still shows (the folder question, answered "No") is gone.
     if (status === "exited" && s.choices) { s.choices = null; s.emit({ type: "choices", choices: null }); }
     // At rest or ended it tries nothing again: the line may still stand on its screen, the notice does not.
+    if (status === "idle" || status === "exited") this.retries(s, null);
     if ((status === "idle" || status === "exited") && s.trouble) {
       s.trouble = "";
       s.notices = s.notices.filter((n) => n.id !== TROUBLE_NOTICE);
@@ -2749,7 +2774,7 @@ export class TerminalHost {
       status: s.status, pid: s.proc?.pid ?? null,
       cols: s.cols, rows: s.rows, createdAt: s.createdAt, lastOutputAt: s.lastOutputAt, exitCode: s.exitCode,
       agentSessionId: s.agentSessionId, resumedFrom: s.resumedFrom, forked: s.forked, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), permissions: [...s.pending.values()].map((p) => p.ask),
-      activity: s.activity, progress: s.progress, subagents: [...s.subagents.values()].map((a) => ({ ...a })), statusSince: s.statusSince, device: s.device, sent: [...s.sent], choices: s.choices, notices: [...s.notices], profile: s.profile, seq: s.seq,
+      activity: s.activity, progress: s.progress, retry: s.retry, subagents: [...s.subagents.values()].map((a) => ({ ...a })), statusSince: s.statusSince, device: s.device, sent: [...s.sent], choices: s.choices, notices: [...s.notices], profile: s.profile, seq: s.seq,
     };
   }
 }

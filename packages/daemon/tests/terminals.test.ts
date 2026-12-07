@@ -680,12 +680,19 @@ describe("terminal host", () => {
     host.write(info.id, "retry\r");
     await until(() => said().length === 1);
     expect(said()).toEqual(["trouble: API Error (Connection error.) · Retrying in 5 seconds… (attempt 2/10)"]);
+    // What it waits for, for the working row (user #943): the words, the countdown, the try.
+    const retry = host.get(info.id)!.retry!;
+    expect(retry).toMatchObject({ text: "Connection Error", attempt: "2/10" });
+    expect(retry.retryAt! - Date.now()).toBeGreaterThan(3_000);
+    expect(retry.retryAt! - Date.now()).toBeLessThanOrEqual(5_000);
     // The count changed: the same notice, not another.
     host.write(info.id, "retry3\r");
     await until(() => said()[0]?.includes("attempt 3/10") === true);
     expect(said().length).toBe(1);
+    expect(host.get(info.id)!.retry?.attempt).toBe("3/10");
     host.write(info.id, "reached\r");
     await until(() => said().length === 0);
+    expect(host.get(info.id)!.retry).toBeNull();
   });
 
   it("offers Claude Code's question about a folder — rows without numbers — and takes a row of it (2026-11-10)", async () => {

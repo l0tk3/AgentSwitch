@@ -567,6 +567,15 @@ Gemini 3.8 Flash (High)
 - **样子**：回复框下面（像素外观在框里那一行）原来的 `Context …` 换成 `Context 28%`，不知道窗口大小时照旧 `Context 280k`；有额度时接着 `· 5h 12% · 7d 40%`；到 80% 及以上的那一项用“等你处理”的琥珀色。鼠标停在上面：上下文是 `280k / 1M`，额度是 `Resets in 2h 1m`。侧栏打开且侧栏里有上下文那条线时，这里不再写上下文（原来的规则），额度照样写。
 - **验证**：daemon `tests/meter.test.ts`（状态栏的输入只交出这几个数、原样跑用户的命令并透传它的输出、没有原命令时什么都不打印、服务不在时也照样打印、找用户原来那条的先后、写进设置的样子、服务按读数先后与只报变化、Codex 的额度），`sessionRecord`、`agy`、`terminals` 的相应几项；Mac `UsageLineTests`。**真的 Claude Code 2.1.332**（`scripts/claude_statusline_probe.ts`，Haiku 一小轮，会话记录跑完删掉）：服务收到 `context 5% / 1M`、`5h 26%`、`7d 40%`；屏幕底下是替身命令的 `OWN-LINE`；`OWN=hud` 再跑一次，用户自己的 claude-hud 两行照常（`Context █░░ 5% │ Usage … 26% (resets in 2h 1m) | … 40% (resets in 5d 8h)`）。Antigravity 1.5.17 的那份 JSON 在伪终端里取过一次（没有跑一轮）。出图：`-designPreviewOnly terminals` 的 `terminals-record-usage` / `-light`，像素与经典各看过。**没验证**：装好的应用里连着真终端看这一行；Codex 带 5 小时额度的账号；Antigravity 跑完一轮后的数。
 
+### 5.26 等 API、重试：在工作的那一行说出来，带倒计时（2026-12-07，用户 #943）
+
+用户：Claude Code 屏幕上是「✻ Waiting for API response · will retry in 2m 7s · check your network」，简略视图里只看到它在转，不知道卡在网络重试。§5.19 的规则不认这种新写法（「will retry in 2m 7s」），而且那一条提示放在记录里，不在工作的那一行。
+
+- 服务从屏幕最后十二行读这一行（`src/terminals/screenTrouble.ts` 的 `retryOnScreen`），除了 §5.19 的提示，还给出 `retry: { text, retryAt, attempt }`：终端信息里有，看记录的流里有 `retry` 事件，变了就发，回合结束或这一行消失就发 null。`text` 是几个英文词：`Waiting for API`、`No Response`、`Rate Limited`、`API Overloaded`、`Connection Error`、`API Error`、`Reconnecting`、`Waiting for Network`、`Retrying` 等；`retryAt` 是下次重试的时刻（屏幕上不倒计时的就是 null）；`attempt` 是第几次（`3/10`）。
+- 认的写法照各家当前版本里的原文：Claude Code 2.1.332（`Waiting for API response · will retry in …`、`<错误> · retrying in 12s · attempt 3/10`、`No response from the API after … · retrying, waiting up to …`、`… · next try in … · attempt …`，以及旧的 `Retrying in 5 seconds… (attempt 4/10)`）；Codex 0.172（`Reconnecting... 2/5`、`Reconnecting... waiting for network`、`retrying 2/5 in 400ms`）；pi 1.6.1（`Retrying (1/3) in 4s...`）；OpenCode（`⚠ Retrying in 12s · attempt 2 · <错误>`、`Retry due`）。
+- Mac、iPhone、安卓的简略视图：有 `retry` 时，工作的那一行不写工具，改写「Waiting for API · retry in 2:07 · 3/10」，每秒倒数，用等待色；同一件事的那条 `trouble` 提示不再在记录里重复。
+- **没有用真的断网验证**：写法是从各家程序里的原文抄的，测试用造的屏幕文本。
+
 ## 6. 安全
 
 - 记录是 agent 自己写下的会话，原来就经 `/sessions/:harness/:id` 给到已配对的手机；新接口是同一份内容的更细的读法，同一道门（远程只给已配对的设备，路由表里登记）。
