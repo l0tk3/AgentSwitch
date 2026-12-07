@@ -15,7 +15,7 @@ import type { TerminalAudit } from "../terminals/audit.js";
 import { attachable } from "../files/browse.js";
 import { viewerFor } from "./browse.js";
 import type { ElsewhereCheck } from "../terminals/elsewhere.js";
-import { checkPicks, MAX_OTHER, PERMISSION_MODES, TERMINAL_HARNESSES, TerminalError, type QuestionPick, type TerminalEvent, type TerminalHarness, type TerminalHost, CLAUDE_MODES } from "../terminals/host.js";
+import { checkPicks, MAX_OTHER, PERMISSION_MODES, TERMINAL_HARNESSES, TerminalError, type QuestionPick, type TerminalEvent, type TerminalHarness, type TerminalHost, CLAUDE_MODES, isAgentCommand } from "../terminals/host.js";
 import type { TerminalStyle } from "../terminals/style.js";
 import { LEFTOVER_GRACE_MS, type Leftovers } from "../terminals/leftovers.js";
 import type { ModelOffer, Offers } from "../models/modelOffers.js";
@@ -725,11 +725,11 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (host.get(id)?.status === "exited") return c.json({ error: `terminal ${id} has ended` }, 409);
     try {
       // One of the agent's own commands: what its screen says to it is told to the record's screens (it is in no record).
-      if (body.data.submit && /^\s*\//.test(text)) host.commanded(id);
+      if (body.data.submit && isAgentCommand(text)) host.commanded(id);
       const bracketed = host.bracketedPaste(id);
       if (!files.length) {
         // (A command of the agent's own, entered: Antigravity's wants a moment before its Enter, `host.command`.)
-        if (body.data.submit && /^\s*\//.test(text) && !text.trim().includes("\n")) await host.command(id, text);
+        if (body.data.submit && isAgentCommand(text) && !text.trim().includes("\n")) await host.command(id, text);
         else host.write(id, replyBytes(text, bracketed, body.data.submit));
       } else {
         for (const piece of pieces) {

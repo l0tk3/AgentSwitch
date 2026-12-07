@@ -718,6 +718,9 @@ final class PaneRecord {
 
     /// The design preview's: what it offers as the next message.
     func stageSuggestion(_ text: String?) { suggestion = text }
+
+    /// The design preview's: what the agent's screen said to commands (user #940: pi's, before and after).
+    func stageNotices(_ now: [ScreenNotice]) { notices = now }
     /// The design preview's: what its status line said (docs/simple-view-v0.md §5.25), and the record's usage beside it.
     func stageMeter(_ now: TerminalMeter?, usage: RecordUsage? = nil) { meter = now; if let usage { self.usage = usage } }
 

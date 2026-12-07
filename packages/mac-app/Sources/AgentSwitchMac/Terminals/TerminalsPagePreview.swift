@@ -220,6 +220,14 @@ enum TerminalsPagePreview {
             PaneRecord.previewOpenStep = nil
             model.focused?.record.stageDraft("", files: [])
         }
+        // pi as Claude Code and Codex are (user #940): what was said, the work in a line, the answer, its compaction a
+        // line. `-before`: what its screen said around a message that began with a path, as the service told it then.
+        for (name, light, before) in [("terminals-record-pi", false, false), ("terminals-record-pi-light", true, false), ("terminals-record-pi-before-light", true, true)] {
+            try await shot(to: file(name), light: light) { model in
+                model.select("t7")
+                stagePi(model, before: before)
+            }
+        }
         try await shot(to: file("terminals-record-shell-light"), light: true) { model in
             stageRecord(model, working: false)
             PaneRecord.previewOpenStep = nil
@@ -304,6 +312,34 @@ enum TerminalsPagePreview {
         sent: working && bare ? [SentReply(id: "s1", text: "顺便把测试也跑一遍", at: Int64(Date().timeIntervalSince1970 * 1000))] : [])
     }
 
+    static func stagePi(_ model: TerminalsModel, before: Bool) {
+        model.setSimple(true, pane: TerminalPanes.paneShowing(model.layout, "t7")?.id)
+        guard let pane = model.panes.values.first(where: { $0.session?.id == "t7" }), let info = pane.session?.info else { return }
+        let ago = { (seconds: Int64) in Int64(Date().timeIntervalSince1970 * 1000) - seconds * 1000 }
+        let said = "~/Projects/demo-app 里的导出做了一半，你接着做完，再跑一遍测试"
+        pane.record.stage(terminal: info, items: [
+            RecordItem(id: "100", kind: .user, at: ago(400), text: said),
+            RecordItem(id: "200", kind: .work, at: ago(395), seconds: 63, steps: [
+                RecordStep(kind: .run, text: "git status --short"), RecordStep(kind: .read, text: "src/export.ts"),
+                RecordStep(kind: .run, text: "npm test -- export"), RecordStep(kind: .edit, text: "src/export.ts"),
+                RecordStep(kind: .run, text: "npm test"),
+            ]),
+            RecordItem(id: "250", kind: .note, at: ago(330), text: "Compacted · 78k before"),
+            RecordItem(id: "300", kind: .answer, at: ago(320), text: "导出做完了：\n\n- `src/export.ts` 补上了分页，空表也会写出表头。\n- 测试 24 个全过。"),
+        ], plan: [], usage: nil, mode: nil, activity: nil, since: nil)
+        pane.record.stageDraft("", files: [])
+        guard before else { pane.record.stageNotices([]); return }
+        // As the old service told it: the screen's rows after the message, taken for a command's answer.
+        let at = ago(396)
+        pane.record.stageNotices([
+            ScreenNotice(id: "n1", text: "\(said)\n──⋮ Working", at: at),
+            ScreenNotice(id: "n2", text: "5.7%/115k (auto)      local-model • thinking off\n↑50M ↓105k 67.6%/115k (auto)  local-model • medium", at: at + 1),
+            ScreenNotice(id: "n3", text: "LOOP DONE   ↓ Jump to latest message · Ctrl+End\nOnly showing models from configured providers. Use /login to add providers.", at: at + 2),
+            ScreenNotice(id: "n4", text: "──⋮ Compacting context... (escape to cancel)", at: at + 3),
+            ScreenNotice(id: "n5", text: "Only showing models from configured providers. Use /login to add providers.", at: at + 4),
+        ])
+    }
+
     private static let command = "cd packages/mac-app && swift test --filter AgentsTests 2>&1 \\\n  | grep -E \"error:|Executed [0-9]+ tests\" | tail -2   # the totals\ngit status --short"
     private static let printed = "\t Executed 41 tests, with 0 failures (0 unexpected) in 0.412 (0.418) seconds\n M packages/mac-app/Sources/AgentSwitchMac/Agents/AgentsView.swift"
 
@@ -373,6 +409,7 @@ enum TerminalsPagePreview {
             TerminalInfo(id: "t4", harness: "claude-code", cwd: "\(home)/Projects/demo-app", name: "旧的导出", status: "exited", createdAt: 5, exitCode: 1).under(profile: "side", color: .sand),
             TerminalInfo(id: "t5", harness: "codex", cwd: project, model: "gpt-6-sol", mode: "manual", name: "查一处越界读", status: "idle", createdAt: 40, effort: "high", sets: true, daybreak: true),
             TerminalInfo(id: "t6", harness: "claude-code", cwd: project, model: "claude-opus-5-5", mode: "auto", name: "看一遍改动", status: "idle", createdAt: 50).under(profile: "side", color: .sand),
+            TerminalInfo(id: "t7", harness: "pi", cwd: "\(home)/Projects/demo-app", model: "local-model", name: "接着做导出", status: "idle", createdAt: 60),
         ]
         let sessions = [
             session("s1", project, "完成未完成的部分 gate-next", ago: 0, active: true), session("s2", project, "简单看一下项目内容", "codex", ago: 13),

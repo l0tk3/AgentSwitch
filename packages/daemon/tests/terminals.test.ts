@@ -15,7 +15,7 @@ import { remoteAllowed } from "../src/remote/routes.js";
 import { markRemote } from "../src/core/caller.js";
 import { registerDevice } from "../src/remote/devices.js";
 import { folderFiles, matchFiles } from "../src/terminals/files.js";
-import { answerText, askQuestions, checkPicks, cleanTitle, meaningfulTitle, permissionSummary, piTool, safeCut, TerminalHost, terminalName, type Launcher, type TerminalEvent, compactingOnScreen, codexCompactingOnScreen, workingOnScreen, choicesOnScreen, printedSince, commandRows, inputEmpty, screenRows, modeOnScreen, suggestionOnScreen, type ScreenRow } from "../src/terminals/host.js";
+import { answerText, askQuestions, checkPicks, cleanTitle, meaningfulTitle, permissionSummary, piTool, safeCut, TerminalHost, terminalName, type Launcher, type TerminalEvent, compactingOnScreen, codexCompactingOnScreen, workingOnScreen, choicesOnScreen, printedSince, isAgentCommand, commandRows, inputEmpty, screenRows, modeOnScreen, suggestionOnScreen, type ScreenRow } from "../src/terminals/host.js";
 import { DEFAULT_STYLE, parseItermFont, styleFromItermProfile } from "../src/terminals/style.js";
 import { keySequence, replyBytes } from "../src/terminals/keys.js";
 import { agentLauncher, claudeHookSettings, CODEX_ATTENTION, codexRoomArgs, HOOK_SCRIPT, ROOM_KIT_SCRIPT, withoutParentSession } from "../src/terminals/launch.js";
@@ -723,6 +723,25 @@ describe("terminal host", () => {
     expect(printedSince(before, before)).toBe("");
     // What changed under the input line (its status row) is not something said.
     expect(printedSince(before, [...before.slice(0, 5), "  GPT-6-Luna low · ~/w"])).toBe("");
+  });
+
+  it("pi's own rows are not something a command said; a path is not a command (user #940)", () => {
+    // As pi 1.6.1 draws them: its input box's border with what it does, its footer, its extensions' row, its model hint.
+    const piBefore = ["", "─────────────────────────", "", "─────────────────────────", "~/w", "0.0%/115k (auto)      local-model • thinking off"];
+    const piAfter = [
+      "", "──⋮ Working ─────────────", "──⋮ Compacting context... (escape to cancel) ──", "", "─────────────────────────", "~/w",
+      "5.7%/115k (auto)      local-model • thinking off", "↑50M ↓105k 67.6%/115k (auto)  local-model • medium", "?/115k (auto)  local-model",
+      "  LOOP DONE   ↓ Jump to latest message · Ctrl+End", "  Only showing models from configured providers. Use /login to", "  add providers.",
+    ];
+    expect(printedSince(piBefore, piAfter)).toBe("");
+    // What a command of its own printed still is.
+    expect(printedSince(piBefore, [...piAfter, "Session name set: notes"])).toBe("Session name set: notes");
+    expect(isAgentCommand("/model")).toBe(true);
+    expect(isAgentCommand("  /compact keep the plan")).toBe(true);
+    expect(isAgentCommand("/plugin:do x")).toBe(true);
+    expect(isAgentCommand("/Users/me/Projects/demo-app 里有做了一半的，你来接")).toBe(false);
+    expect(isAgentCommand("/tmp/x.txt")).toBe(false);
+    expect(isAgentCommand("look at /model")).toBe(false);
   });
 
   it("tells the record's screens what a command printed on the agent's screen (2026-10-08)", async () => {

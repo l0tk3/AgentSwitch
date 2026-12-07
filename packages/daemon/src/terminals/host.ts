@@ -683,13 +683,27 @@ const NOTICE_LOOKS_MS = [500, 1500];
  *  11:30 PM`) and the tip under it. They change on their own; none of them is what a command said (2026-10-14). */
 const SPINNER_ROW = /^[·✢✳✶✻✽*]\s+\S/u;
 const TIP_ROW = /^\s*(?:⎿\s*)?Tip:\s/u;
+/** pi's own rows (read off pi 1.6.1, 2026-12-07, user #940): its input box's top border with what it is doing in it
+ *  (`──⋮ Working`, `Compacting context... (escape to cancel)`), its footer (`5.7%/115k (auto)  <model> • thinking off`,
+ *  `↑50M ↓105k …`), the row of its extensions' words with `↓ Jump to latest message`, and its model list's hint, wrapped
+ *  over rows. None of them is what a command said. */
+const BORDER_ROW = /^\s*[─━—]{2,}/u;
+const PI_FOOTER_ROW = /(?:^|\s)(?:\?|\d+(?:\.\d+)?%)\/\d+(?:\.\d+)?[kM]?(?:\s|$)|^\s*[↑↓]\d/u;
+const PI_JUMP_ROW = /Jump to latest message/u;
+const PI_HINTS = ["Only showing models from configured providers. Use /login to add providers."];
+const piHint = (row: string): boolean => { const t = row.trim(); return t.length >= 6 && PI_HINTS.some((h) => h.includes(t)); };
+const chrome = (row: string): boolean => SPINNER_ROW.test(row) || TIP_ROW.test(row) || BORDER_ROW.test(row) || PI_FOOTER_ROW.test(row) || PI_JUMP_ROW.test(row) || piHint(row);
+
+/** What a screen sends that is one of the agent's own commands (`/model`, `/compact x`): a slash and a name — not a
+ *  path it begins with (`/Users/…`, user #940). */
+export const isAgentCommand = (text: string): boolean => /^\s*\/[A-Za-z][\w:.-]*(?:\s|$)/u.test(text);
 
 export function printedSince(before: readonly string[], after: readonly string[]): string {
   const had = new Set(before.map((l) => l.trim()));
   let end = after.length;
   for (let i = after.length - 1; i >= 0; i--) if (/^\s*(?:[│|]\s*)?[›❯>](?:\s|$)/u.test(after[i]!)) { end = i; break; }
   return after.slice(0, end)
-    .filter((l) => l.trim() && !had.has(l.trim()) && !/^[\s─━╭╮╰╯│|]+$/u.test(l) && !/^\s*[›❯>]\s/u.test(l) && !SPINNER_ROW.test(l) && !TIP_ROW.test(l))
+    .filter((l) => l.trim() && !had.has(l.trim()) && !/^[\s─━╭╮╰╯│|]+$/u.test(l) && !/^\s*[›❯>]\s/u.test(l) && !chrome(l))
     .map((l) => l.replace(/^\s*(?:[•⏺●]|⎿)\s*/u, "").trim())
     .filter(Boolean).slice(-6).join("\n").slice(0, 600);
 }
