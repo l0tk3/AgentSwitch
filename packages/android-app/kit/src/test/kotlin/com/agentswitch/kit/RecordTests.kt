@@ -30,6 +30,7 @@ import com.agentswitch.kit.api.TerminalList
 import com.agentswitch.kit.api.TerminalModelMenu
 import com.agentswitch.kit.api.TerminalModelOption
 import com.agentswitch.kit.api.TerminalProfile
+import com.agentswitch.kit.api.TerminalRetry
 import com.agentswitch.kit.api.ToolDisplay
 import com.agentswitch.kit.api.TurnProgress
 import com.agentswitch.kit.feed.EffortDisplay
@@ -550,6 +551,19 @@ class RecordTests {
             TerminalEvent.parse("sent", """{"type":"sent","replies":[{"id":"r1","text":"你好","at":1700000000000,"files":1}]}"""),
         )
         assertEquals(TerminalEvent.Sent(emptyList()), TerminalEvent.parse("sent", """{"type":"sent","replies":[]}"""))
+    }
+
+    /** What the agent waits for before it tries again, on the working row with its countdown (docs/simple-view-v0.md §5.26). */
+    @Test
+    fun testWhatItWaitsForBeforeItTriesAgain() {
+        assertEquals(TerminalEvent.Retry(TerminalRetry("Waiting for API", retryAt = 1_700_000_127_000)),
+            TerminalEvent.parse("retry", """{"type":"retry","retry":{"text":"Waiting for API","retryAt":1700000127000,"attempt":null}}"""))
+        assertEquals(TerminalEvent.Retry(null), TerminalEvent.parse("retry", """{"type":"retry","retry":null}"""))
+        val now = 1_700_000_000_000L
+        assertEquals("Waiting for API · retry in 2:07", TerminalRetry("Waiting for API", retryAt = 1_700_000_127_000).line(now))
+        assertEquals("Rate Limited · retry in 0:09 · 3/10", TerminalRetry("Rate Limited", retryAt = 1_700_000_008_400, attempt = "3/10").line(now))
+        assertEquals("API Error · retrying · 4/10", TerminalRetry("API Error", retryAt = 1_699_999_999_000, attempt = "4/10").line(now))
+        assertEquals("Reconnecting · 2/5", TerminalRetry("Reconnecting", attempt = "2/5").line(now))
     }
 
     /** A list on the agent's own screen with all it says above its rows (docs/simple-view-v0.md §5.17). */

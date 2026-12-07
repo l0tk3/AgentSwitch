@@ -97,6 +97,7 @@ import com.agentswitch.kit.api.RecordStepDetail
 import com.agentswitch.kit.api.TerminalActivity
 import com.agentswitch.kit.api.TerminalSubagent
 import com.agentswitch.kit.api.ToolDisplay
+import com.agentswitch.kit.api.TerminalRetry
 import com.agentswitch.kit.api.TurnProgress
 import com.agentswitch.kit.api.sessionChanges
 import com.agentswitch.kit.api.sessionStep
@@ -314,6 +315,10 @@ private fun DrawScope.drawKind(symbol: String, color: Color) {
             line(p(0.25f, 0.28f), p(0.25f, 0.72f)); line(p(0.25f, 0.6f), p(0.7f, 0.42f))
         }
         "checklist" -> { for (i in 0..2) { val y = 0.22f + i * 0.28f; line(p(0.12f, y), p(0.22f, y + 0.04f)); line(p(0.4f, y), p(0.9f, y)) } }
+        "arrow.clockwise" -> {
+            drawArc(color, -60f, 300f, false, p(0.14f, 0.14f), Size(w * 0.72f, w * 0.72f), style = stroke)
+            line(p(0.68f, 0.06f), p(0.71f, 0.2f)); line(p(0.71f, 0.2f), p(0.57f, 0.24f))
+        }
         "sparkle" -> { line(p(0.5f, 0.1f), p(0.5f, 0.9f)); line(p(0.1f, 0.5f), p(0.9f, 0.5f)) }
         "arrow.down.right.and.arrow.up.left" -> { line(p(0.15f, 0.15f), p(0.45f, 0.45f)); line(p(0.85f, 0.85f), p(0.55f, 0.55f)); line(p(0.45f, 0.2f), p(0.45f, 0.45f)); line(p(0.2f, 0.45f), p(0.45f, 0.45f)); line(p(0.55f, 0.8f), p(0.55f, 0.55f)); line(p(0.8f, 0.55f), p(0.55f, 0.55f)) }
         "checkmark.circle.fill" -> { drawCircle(color, w * 0.45f, p(0.5f, 0.5f)); line(p(0.3f, 0.5f), p(0.45f, 0.65f)); line(p(0.45f, 0.65f), p(0.72f, 0.36f)) }
@@ -472,10 +477,12 @@ fun DiffStat(added: Int, removed: Int, modifier: Modifier = Modifier, plain: Boo
  * user: working 建议加上token数量，不然都不知道是不是卡死了).
  */
 @Composable
-fun NowLine(activity: TerminalActivity?, subagents: List<TerminalSubagent>, since: Long?, modifier: Modifier = Modifier, progress: TurnProgress? = null) {
+fun NowLine(activity: TerminalActivity?, subagents: List<TerminalSubagent>, since: Long?, modifier: Modifier = Modifier, progress: TurnProgress? = null, retry: TerminalRetry? = null) {
     val classic = LocalLook.current.isClassic
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+        // What it waits for before it tries its service again: said in place of the tool, with the countdown, in the
+        // waiting colour (user #943: 只看到它在转、不知道卡在网络重试).
+        if (retry != null) RetryRow(retry, since, classic) else Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
             // Still going: its words are quiet, a band of light running across them — and that says it, so no spinner
             // turns beside them (2026-10-07, user: 加载图标实际上转圈圈可以去掉了，有流光特效的话). The classic look has the
             // small picture a step of that kind has; the pixel look, its words alone.
@@ -513,6 +520,21 @@ fun NowLine(activity: TerminalActivity?, subagents: List<TerminalSubagent>, sinc
                     Text(agent.doing, Modifier.weight(1f, fill = false), color = Theme.secondaryInk, style = code(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+        }
+    }
+}
+
+/** The working row while the agent waits to try its service again: `Waiting for API · retry in 2:07`, counting down. */
+@Composable
+private fun RetryRow(retry: TerminalRetry, since: Long?, classic: Boolean) {
+    val tick = rememberBeat(1000)
+    Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (classic) Box(Modifier.width(20.dp), contentAlignment = Alignment.Center) { KindIcon("arrow.clockwise", Theme.waiting) }
+        val words = remember(tick, retry) { retry.line(System.currentTimeMillis()) }
+        Text(words, Modifier.weight(1f), color = Theme.waiting, style = mono(12, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (since != null) {
+            val seconds = remember(tick, since) { ((System.currentTimeMillis() - since) / 1000).toInt().coerceAtLeast(0) }
+            Text(RecordDisplay.clock(seconds), color = Theme.inkDim, style = mono(11).copy(fontFeatureSettings = "tnum"), maxLines = 1)
         }
     }
 }

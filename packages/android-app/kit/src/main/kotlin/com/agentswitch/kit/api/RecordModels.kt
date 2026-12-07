@@ -202,6 +202,37 @@ data class ScreenChoices(
 }
 
 /**
+ * What the agent waits for before it tries its service again, off its own screen (docs/simple-view-v0.md §5.26; user
+ * #943): a few words (`Waiting for API`, `Rate Limited`), when it tries again ([retryAt], ms since 1970; null: its
+ * line does not count down), and which try (`3/10`).
+ */
+@Serializable(with = TerminalRetrySerializer::class)
+data class TerminalRetry(
+    val text: String,
+    val retryAt: Long? = null,
+    val attempt: String? = null,
+) {
+    /** The working row's words at [now] (ms since 1970): `Waiting for API · retry in 2:07 · 3/10`; `retrying` once the moment came. */
+    fun line(now: Long): String {
+        val parts = mutableListOf(text)
+        if (retryAt != null) {
+            val left = Math.ceil((retryAt - now) / 1000.0).toInt()
+            parts += if (left > 0) "retry in ${RecordDisplay.clock(left)}" else "retrying"
+        }
+        if (!attempt.isNullOrEmpty()) parts += attempt
+        return parts.joinToString(" · ")
+    }
+}
+
+internal object TerminalRetrySerializer : ObjectReader<TerminalRetry>("TerminalRetry") {
+    override fun read(o: JsonObject) = TerminalRetry(
+        text = o.lenientString("text") ?: throw SerializationException("text missing"),
+        retryAt = o.lenientDouble("retryAt")?.toLong(),
+        attempt = o.lenientString("attempt"),
+    )
+}
+
+/**
  * How far a turn has come, as the agent's own screen counts it (the service reads Claude Code's working line): the
  * tokens come from the model (`down`) or gone to it (`up`). Beside "Working": a number that moves says it is not stuck.
  */

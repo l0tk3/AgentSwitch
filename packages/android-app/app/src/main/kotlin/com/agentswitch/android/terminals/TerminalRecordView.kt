@@ -92,8 +92,8 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
     val canShowChanges = terminal.agentSessionId != null && (terminal.harness == "claude-code" || terminal.harness == "codex")
     val source = terminal.agentSessionId?.let { RecordPictureSource(terminal.harness, it) }
     // What was sent and is not in the record yet stands at its end (2026-10-08).
-    val shown = remember(record.items, page.notices, page.sent, working) {
-        SentReply.appended(ScreenNotice.placed(record.items, page.notices), page.sent, working)
+    val shown = remember(record.items, page.notices, page.retry, page.sent, working) {
+        SentReply.appended(ScreenNotice.placed(record.items, page.shownNotices), page.sent, working)
     }
 
     var atEnd by remember { mutableStateOf(true) }
@@ -172,7 +172,7 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
             }
             if (working && page.permissions.isEmpty()) {
                 item(key = "now") {
-                    NowLine(page.activity ?: terminal.activity, if (page.activityKnown) page.subagents else terminal.subagents, page.activitySince, progress = page.progress)
+                    NowLine(page.activity ?: terminal.activity, if (page.activityKnown) page.subagents else terminal.subagents, page.activitySince, progress = page.progress, retry = page.retry)
                 }
             }
             items(page.permissions, key = { "permission-${it.id}" }) { p ->

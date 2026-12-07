@@ -26,6 +26,7 @@ import com.agentswitch.kit.api.TerminalPermission
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.TerminalStyle
 import com.agentswitch.kit.api.TerminalSubagent
+import com.agentswitch.kit.api.TerminalRetry
 import com.agentswitch.kit.api.TurnProgress
 import com.agentswitch.kit.api.answerTerminalQuestion
 import com.agentswitch.kit.api.chooseOnTerminal
@@ -192,6 +193,11 @@ class TerminalPageModel(
     /** How far the turn has come, as the agent's own screen counts it (null: it says nothing). */
     var progress: TurnProgress? by mutableStateOf(terminal.progress)
         private set
+    /** What it waits for before it tries its service again (null: nothing); said on the working row. */
+    var retry: TerminalRetry? by mutableStateOf(terminal.retry)
+        private set
+    /** The notices to show: the one that says it tries again stands on the working row instead while [retry] does. */
+    val shownNotices: List<ScreenNotice> get() = if (retry == null) notices else notices.filter { it.id != "trouble" }
 
     /**
      * What it is writing now (docs/simple-view-v0.md §5.14), drawn at the record's end. Once the service says the part
@@ -415,7 +421,7 @@ class TerminalPageModel(
                 if (s != status) {
                     // A turn begins or ends: the clock starts over, and at rest it is doing nothing.
                     activitySince = System.currentTimeMillis()
-                    if (s != TerminalStatus.Working) { activity = null; subagents = emptyList(); progress = null }
+                    if (s != TerminalStatus.Working) { activity = null; subagents = emptyList(); progress = null; if (s != TerminalStatus.Waiting) retry = null }
                     // A turn has run since the level was asked for: its record says what it ran at.
                     if (status == TerminalStatus.Working && s == TerminalStatus.Idle) effortAsked = null
                 }
@@ -428,6 +434,7 @@ class TerminalPageModel(
                 subagents = event.subagents
             }
             is TerminalEvent.Progress -> progress = event.progress
+            is TerminalEvent.Retry -> retry = event.retry
             is TerminalEvent.Sent -> sent = event.replies
             is TerminalEvent.Choices -> choices = event.choices
             is TerminalEvent.Notices -> notices = event.notices
@@ -461,6 +468,7 @@ class TerminalPageModel(
                 activity = null
                 subagents = emptyList()
                 progress = null
+                retry = null
                 writingTimer?.cancel(); writingTimer = null; writing = null
                 sent = emptyList()
                 choices = null

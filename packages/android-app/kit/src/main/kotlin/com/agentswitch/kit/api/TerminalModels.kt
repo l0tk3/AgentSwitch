@@ -329,6 +329,8 @@ data class TerminalInfo(
     val subagents: List<TerminalSubagent> = emptyList(),
     /** How far its turn has come, as its own screen counts it (null: it says nothing, or an older service). */
     val progress: TurnProgress? = null,
+    /** What it waits for before it tries its service again (null: nothing, or an older service). */
+    val retry: TerminalRetry? = null,
     /** Replies sent to it that its record does not hold yet (older services: none). */
     val sent: List<SentReply> = emptyList(),
     /** The list its own screen shows to choose from (null: none, or an older service). */
@@ -359,14 +361,14 @@ data class TerminalInfo(
             subagents: List<TerminalSubagent> = emptyList(), modelNow: String? = null, effort: String? = null, suggestion: String? = null,
             daybreak: Boolean? = null, sets: Boolean? = null, progress: TurnProgress? = null, sent: List<SentReply> = emptyList(),
             choices: ScreenChoices? = null, notices: List<ScreenNotice> = emptyList(), profile: TerminalProfile? = null,
-            meter: TerminalMeter? = null,
+            meter: TerminalMeter? = null, retry: TerminalRetry? = null,
         ): TerminalInfo = TerminalInfo(
             id = id, harness = harness, cwd = cwd, workdir = workdir ?: cwd, model = model, modelNow = modelNow, suggestion = suggestion,
             daybreak = daybreak, sets = sets, effort = effort, mode = mode, name = name, customName = customName, status = status,
             cols = cols, rows = rows, createdAt = createdAt, lastOutputAt = lastOutputAt, exitCode = exitCode,
             agentSessionId = agentSessionId, resumedFrom = resumedFrom, forked = forked, permissions = permissions,
             activity = activity, statusSince = statusSince, subagents = subagents, progress = progress, sent = sent,
-            choices = choices, notices = notices, profile = profile, meter = meter,
+            choices = choices, notices = notices, profile = profile, meter = meter, retry = retry,
         )
     }
 }
@@ -404,6 +406,7 @@ internal object TerminalInfoSerializer : ObjectReader<TerminalInfo>("TerminalInf
             statusSince = o.lenientLong("statusSince"),
             subagents = o.lenient("subagents", ListSerializer(TerminalSubagent.serializer())) ?: emptyList(),
             progress = o.lenient("progress", TurnProgress.serializer()),
+            retry = o.lenient("retry", TerminalRetry.serializer()),
             sent = o.lenient("sent", ListSerializer(SentReply.serializer())) ?: emptyList(),
             choices = o.lenient("choices", ScreenChoices.serializer()),
             notices = o.lenient("notices", ListSerializer(ScreenNotice.serializer())) ?: emptyList(),
@@ -749,6 +752,9 @@ sealed class TerminalEvent {
     /** How far the turn has come changed, as the agent's own screen counts it (null: it says nothing now). */
     data class Progress(val progress: TurnProgress?) : TerminalEvent()
 
+    /** What it waits for before it tries its service again changed (null: it waits no more). */
+    data class Retry(val retry: TerminalRetry?) : TerminalEvent()
+
     /** The replies sent and not yet in the record changed. */
     data class Sent(val replies: List<SentReply>) : TerminalEvent()
 
@@ -870,6 +876,7 @@ sealed class TerminalEvent {
                     val tokens = p?.get("tokens").exactInt()
                     Progress(if (p != null && tokens != null) TurnProgress(tokens = tokens, way = p["way"].stringValue() ?: "down") else null)
                 }
+                "retry" -> Retry(decodeOrNull(obj["retry"], TerminalRetry.serializer()))
                 "sent" -> {
                     // `obj["replies"] as? [[String: Any]] ?? []`: one element that is not an object voids the list.
                     val list = obj["replies"] as? JsonArray
