@@ -473,6 +473,20 @@ final class RecordTests: XCTestCase {
         XCTAssertEqual(TerminalEvent.parse(event: "sent", data: #"{"type":"sent","replies":[]}"#), .sent([]))
     }
 
+    /// What the agent waits for before it tries again, on the working row with its countdown (docs/simple-view-v0.md §5.26).
+    func testWhatItWaitsForBeforeItTriesAgain() throws {
+        XCTAssertEqual(TerminalEvent.parse(event: "retry", data: #"{"type":"retry","retry":{"text":"Waiting for API","retryAt":1700000127000,"attempt":null}}"#),
+                       .retry(TerminalRetry(text: "Waiting for API", retryAt: 1_700_000_127_000)))
+        XCTAssertEqual(TerminalEvent.parse(event: "retry", data: #"{"type":"retry","retry":null}"#), .retry(nil))
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(TerminalRetry(text: "Waiting for API", retryAt: 1_700_000_127_000).line(at: now), "Waiting for API · retry in 2:07")
+        XCTAssertEqual(TerminalRetry(text: "Rate Limited", retryAt: 1_700_000_008_400, attempt: "3/10").line(at: now), "Rate Limited · retry in 0:09 · 3/10")
+        XCTAssertEqual(TerminalRetry(text: "API Error", retryAt: 1_699_999_999_000, attempt: "4/10").line(at: now), "API Error · retrying · 4/10")
+        XCTAssertEqual(TerminalRetry(text: "Reconnecting", attempt: "2/5").line(at: now), "Reconnecting · 2/5")
+        let info = try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"t1","status":"working","retry":{"text":"No Response","retryAt":null,"attempt":"2/10"}}"#.utf8))
+        XCTAssertEqual(info.retry, TerminalRetry(text: "No Response", attempt: "2/10"))
+    }
+
     /// A list on the agent's own screen with all it says above its rows (docs/simple-view-v0.md §5.17).
     func testAListOffTheAgentsScreenParsesWithWhatItAsks() {
         let folder = #"{"type":"choices","choices":{"title":"Trust this folder? Codex can read, edit, and run files here.","options":[{"label":"Trust and continue"},{"label":"Quit"}],"selected":0,"text":"Folder access\n/tmp/w\nTrust this folder? Codex can read, edit, and run files here."}}"#

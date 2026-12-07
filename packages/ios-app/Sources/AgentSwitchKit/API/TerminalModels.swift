@@ -344,6 +344,8 @@ public struct TerminalInfo: Decodable, Sendable, Hashable, Identifiable {
     public let subagents: [TerminalSubagent]
     /// How far its turn has come, as its own screen counts it (nil: it says nothing, or an older service).
     public let progress: TurnProgress?
+    /// What it waits for before it tries its service again (nil: nothing, or an older service).
+    public let retry: TerminalRetry?
     /// Replies sent to it that its record does not hold yet (older services: none).
     public let sent: [SentReply]
     /// The list its own screen shows to choose from (nil: none, or an older service).
@@ -358,7 +360,9 @@ public struct TerminalInfo: Decodable, Sendable, Hashable, Identifiable {
                 lastOutputAt: Int64, exitCode: Int? = nil, agentSessionId: String? = nil, resumedFrom: String? = nil,
                 forked: Bool = false, permissions: [TerminalPermission] = [], activity: TerminalActivity? = nil, statusSince: Int64? = nil,
                 subagents: [TerminalSubagent] = [], modelNow: String? = nil, effort: String? = nil, suggestion: String? = nil, daybreak: Bool? = nil, sets: Bool? = nil,
-                progress: TurnProgress? = nil, sent: [SentReply] = [], choices: ScreenChoices? = nil, notices: [ScreenNotice] = [], profile: TerminalProfile? = nil) {
+                progress: TurnProgress? = nil, sent: [SentReply] = [], choices: ScreenChoices? = nil, notices: [ScreenNotice] = [], profile: TerminalProfile? = nil,
+                retry: TerminalRetry? = nil) {
+        self.retry = retry
         self.profile = profile
         self.notices = notices
         self.choices = choices
@@ -394,7 +398,7 @@ public struct TerminalInfo: Decodable, Sendable, Hashable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, harness, cwd, workdir, model, modelNow, suggestion, meter, daybreak, sets, effort, mode, name, customName, status, cols, rows, createdAt, lastOutputAt, exitCode,
-             agentSessionId, resumedFrom, forked, permissions, activity, statusSince, subagents, progress, sent, choices, notices, profile
+             agentSessionId, resumedFrom, forked, permissions, activity, statusSince, subagents, progress, retry, sent, choices, notices, profile
     }
 
     public init(from decoder: Decoder) throws {
@@ -427,6 +431,7 @@ public struct TerminalInfo: Decodable, Sendable, Hashable, Identifiable {
         statusSince = try? c.decodeIfPresent(Int64.self, forKey: .statusSince)
         subagents = (try? c.decodeIfPresent([TerminalSubagent].self, forKey: .subagents)) ?? []
         progress = try? c.decodeIfPresent(TurnProgress.self, forKey: .progress)
+        retry = (try? c.decodeIfPresent(TerminalRetry.self, forKey: .retry)) ?? nil
         sent = (try? c.decodeIfPresent([SentReply].self, forKey: .sent)) ?? []
         choices = try? c.decodeIfPresent(ScreenChoices.self, forKey: .choices)
         notices = (try? c.decodeIfPresent([ScreenNotice].self, forKey: .notices)) ?? []
@@ -741,6 +746,8 @@ public enum TerminalEvent: Sendable, Equatable {
     case activity(TerminalActivity?, [TerminalSubagent])
     /// How far the turn has come changed, as the agent's own screen counts it (nil: it says nothing now).
     case progress(TurnProgress?)
+    /// What it waits for before it tries its service again changed (nil: it waits no more).
+    case retry(TerminalRetry?)
     /// The replies sent and not yet in the record changed.
     case sent([SentReply])
     /// The list its own screen shows to choose from changed (nil: none now).
@@ -804,6 +811,11 @@ public enum TerminalEvent: Sendable, Equatable {
         case "progress":
             let progress = (obj["progress"] as? [String: Any]).flatMap { p in (p["tokens"] as? Int).map { TurnProgress(tokens: $0, way: p["way"] as? String ?? "down") } }
             return .progress(progress)
+        case "retry":
+            let retry = (obj["retry"] as? [String: Any]).flatMap { r in
+                (r["text"] as? String).map { TerminalRetry(text: $0, retryAt: (r["retryAt"] as? NSNumber)?.int64Value, attempt: r["attempt"] as? String) }
+            }
+            return .retry(retry)
         case "sent":
             let replies = (obj["replies"] as? [[String: Any]] ?? []).compactMap { r -> SentReply? in
                 guard let id = r["id"] as? String, let text = r["text"] as? String else { return nil }

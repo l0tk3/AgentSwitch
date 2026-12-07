@@ -79,7 +79,7 @@ enum DemoData {
         // `simpledaybreak`: a Codex terminal with its Daybreak switch on (§5.8); `simpledaybreakclash`: on a model that
         // Codex lists without a Daybreak program.
         let clash = screen == "simpledaybreakclash", daybreak = screen == "simpledaybreak" || clash
-        let busy = screen == "simplebusy" || compact, prompt = screen == "simpleprompt", idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest"
+        let retry = screen == "simpleretry", busy = screen == "simplebusy" || retry || compact, prompt = screen == "simpleprompt", idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest"
         let five = ["low", "medium", "high", "xhigh", "max"]
         return TerminalList(terminals: ([
             TerminalInfo(id: "a1b2c3d4", harness: daybreak ? "codex" : "claude-code", cwd: repo, model: clash ? "gpt-6.1-sol" : daybreak ? "gpt-6-sol" : "claude-opus-5-5", mode: daybreak ? "manual" : "auto", name: "iPhone 终端标签页",
@@ -89,14 +89,16 @@ enum DemoData {
                                          : TerminalPermission(id: "p1", tool: "Bash", summary: "Bash: swift test --filter TerminalTests")],
                          activity: compact ? TerminalActivity(tool: "Compact", target: "") : busy ? TerminalActivity(tool: "Bash", target: "swift build -c release", note: "Build the release app") : nil,
                          statusSince: busy ? ago(compact ? 65 : 41) : nil,
-                         subagents: prompt || idle || compact ? [] : [TerminalSubagent(id: "s1", type: "code-reviewer", name: "审查改动", doing: "运行 git diff"),
+                         subagents: prompt || idle || compact || retry ? [] : [TerminalSubagent(id: "s1", type: "code-reviewer", name: "审查改动", doing: "运行 git diff"),
                                                    TerminalSubagent(id: "s2", type: "Explore", name: "查终端路由", doing: "读取 src/api/terminals.ts")],
                          suggestion: screen == "simplesuggest" ? "跑一遍测试确认" : nil, daybreak: daybreak ? true : nil, sets: daybreak ? true : nil,
                          // `simplebusy`: the tokens its own screen counts, and a message sent a moment ago that it has not taken yet.
                          progress: screen == "simplebusy" ? TurnProgress(tokens: 3300) : nil,
                          sent: screen == "simplebusy" ? [SentReply(id: "s1", text: "顺便把测试也跑一遍", at: ago(3))] : [],
                          // `terminalprofiles`: under a profile other than the Mac's own (docs/profiles-v0.md §3.2) — its lit dot.
-                         profile: screen == "terminalprofiles" ? TerminalProfile(name: "cwork1", color: .violet) : nil),
+                         profile: screen == "terminalprofiles" ? TerminalProfile(name: "cwork1", color: .violet) : nil,
+                         // `simpleretry`: the API silent, its screen counting down to the next try (user #943).
+                         retry: retry ? TerminalRetry(text: "Waiting for API", retryAt: Int64((Date().timeIntervalSince1970 + 127) * 1000)) : nil),
             TerminalInfo(id: "e5f6a7b8", harness: "codex", cwd: repo, model: "gpt-6-luna", name: "daemon 审计修复", status: .working,
                          createdAt: ago(900), lastOutputAt: ago(2)),
         ] + (screen == "terminalprofiles" ? [
@@ -203,7 +205,7 @@ enum DemoData {
         let demo = UserDefaults.standard.string(forKey: "uiDemoScreen")
         let daybreak = demo == "simpledaybreak" || demo == "simpledaybreakclash"
         let codexModel = demo == "simpledaybreakclash" ? "gpt-6.1-sol" : "gpt-6-sol"
-        let busy = UserDefaults.standard.string(forKey: "uiDemoScreen") == "simplebusy"
+        let busy = ["simplebusy", "simpleretry"].contains(UserDefaults.standard.string(forKey: "uiDemoScreen") ?? "")
         var items: [RecordItem] = [
             RecordItem(id: "100", kind: .user, at: ago(900), text: "我选了这个 codex 的版本，怎么好像没生效", images: 2),
             // What it thought on the way, where it wrote that down.

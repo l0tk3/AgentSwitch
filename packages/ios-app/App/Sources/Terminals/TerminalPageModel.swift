@@ -80,6 +80,10 @@ final class TerminalPageModel {
     private(set) var activitySince: Date?
     /// How far the turn has come, as the agent's own screen counts it (nil: it says nothing).
     private(set) var progress: TurnProgress?
+    /// What it waits for before it tries its service again (nil: nothing); said on the working row.
+    private(set) var retry: TerminalRetry?
+    /// The notices to show: the one that says it tries again stands on the working row instead while `retry` does.
+    var shownNotices: [ScreenNotice] { retry == nil ? notices : notices.filter { $0.id != "trouble" } }
     /// What it is writing now (docs/simple-view-v0.md §5.14), drawn at the record's end. Once the service says the part
     /// is done it stays a moment (`writingKeep`): the record has it by then, and nothing goes blank between the two.
     private(set) var writing: AgentWriting?
@@ -136,6 +140,7 @@ final class TerminalPageModel {
         activity = terminal.activity
         subagents = terminal.subagents
         progress = terminal.progress
+        retry = terminal.retry
         sent = terminal.sent
         choices = terminal.choices
         notices = terminal.notices
@@ -272,7 +277,7 @@ final class TerminalPageModel {
             if s != status {
                 // A turn begins or ends: the clock starts over, and at rest it is doing nothing.
                 activitySince = Date()
-                if s != .working { activity = nil; subagents = []; progress = nil }
+                if s != .working { activity = nil; subagents = []; progress = nil; if s != .waiting { retry = nil } }
                 // A turn has run since the level was asked for: its record says what it ran at.
                 if status == .working, s == .idle { effortAsked = nil }
             }
@@ -285,6 +290,8 @@ final class TerminalPageModel {
             subagents = agents
         case .progress(let now):
             progress = now
+        case .retry(let now):
+            retry = now
         case .sent(let replies):
             sent = replies
         case .choices(let now):
@@ -348,6 +355,7 @@ final class TerminalPageModel {
             activity = nil
             subagents = []
             progress = nil
+            retry = nil
             writingTimer?.cancel(); writingTimer = nil; writing = nil
             sent = []
             choices = nil

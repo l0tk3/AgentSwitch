@@ -89,7 +89,7 @@ struct TerminalRecordView: View {
                         }
                     }
                     // What was sent and is not in the record yet stands at its end (2026-10-08).
-                    ForEach(SentReply.appended(to: ScreenNotice.placed(in: record.items, notices: page.notices), sent: page.sent, working: working)) { item in
+                    ForEach(SentReply.appended(to: ScreenNotice.placed(in: record.items, notices: page.shownNotices), sent: page.sent, working: working)) { item in
                         RecordItemRow(item: item, verbose: verbose, running: working && item.id == record.items.last?.id && item.kind == .work,
                                       changes: canShowChanges ? { changes = ChangesRequest(work: item.id) } : nil,
                                       pictures: terminal.agentSessionId.map { RecordPictureSource(harness: terminal.harness, session: $0) })
@@ -101,7 +101,7 @@ struct TerminalRecordView: View {
                             .accessibilityLabel(writing.thinking ? "Thinking" : "Writing")
                     }
                     if working && page.permissions.isEmpty {
-                        NowLine(activity: page.activity ?? terminal.activity, subagents: page.activityKnown ? page.subagents : terminal.subagents, since: page.activitySince, progress: page.progress)
+                        NowLine(activity: page.activity ?? terminal.activity, subagents: page.activityKnown ? page.subagents : terminal.subagents, since: page.activitySince, progress: page.progress, retry: page.retry)
                     }
                     ForEach(page.permissions) { p in
                         if p.isQuestion { TerminalQuestionCard(page: page, permission: p) } else { TerminalPermissionCard(page: page, permission: p) }
