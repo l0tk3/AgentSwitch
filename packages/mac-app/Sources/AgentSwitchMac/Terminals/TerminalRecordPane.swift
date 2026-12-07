@@ -111,7 +111,7 @@ struct TerminalRecordPane: View {
                                 // What it is writing now (docs/simple-view-v0.md §5.14), as its answer will read.
                                 if let writing = record.writing { RecordWriting(writing: writing) }
                                 if working, requests.isEmpty {
-                                    RecordNowLine(activity: record.activity, subagents: record.subagents, since: record.activitySince, progress: record.progress)
+                                    RecordNowLine(activity: record.activity, subagents: record.subagents, since: record.activitySince, progress: record.progress, retry: record.retry)
                                 }
                                 if let session = state.session {
                                     ForEach(requests) { request in
@@ -440,41 +440,13 @@ private struct RecordNowLine: View {
     /// How far the turn has come, as the agent's own screen counts it: the number moves while it thinks, which a
     /// clock alone does not say (2026-10-08, user: working 建议加上token数量，不然都不知道是不是卡死了).
     var progress: TurnProgress? = nil
+    /// What it waits for before it tries its service again: said in place of the tool, with the countdown, in the
+    /// waiting colour (user #943: 只看到它在转、不知道卡在网络重试).
+    var retry: TerminalRetry? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 7) {
-                // Still going: its words are quiet, a band of light running across them — and that says it, so no
-                // spinner turns beside them (2026-10-07, user: 加载图标实际上转圈圈可以去掉了，有流光特效的话). The classic
-                // look has the small picture a step of that kind has; the pixel look, its words alone.
-                if look.isClassic, let symbol = RecordDisplay.toolSymbol(activity?.tool) {
-                    Image(systemName: symbol).font(.system(size: 11.5)).foregroundStyle(Look.ink2).frame(width: 16, alignment: .center)
-                }
-                HStack(spacing: 7) {
-                    if let activity {
-                        Text(RecordDisplay.toolWord(activity.tool)).mono(Look.size(11.5, look), weight: .semibold).lineLimit(1)
-                        if let note = activity.note, !note.isEmpty {
-                            Text(note).font(.system(size: Look.size(12.5, look))).lineLimit(1)
-                        } else {
-                            Text(activity.target).font(.system(size: Look.size(11.5, look), design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                        }
-                    } else {
-                        Text("Working").mono(Look.size(11.5, look), weight: .semibold)
-                    }
-                }
-                .foregroundStyle(Look.ink2)
-                .shimmer()
-                Spacer(minLength: 4)
-                if let tokens = RecordDisplay.turnTokens(progress) {
-                    Text(tokens).mono(Look.size(10.5, look)).foregroundStyle(Look.faint).monospacedDigit().lineLimit(1).fixedSize()
-                        .contentTransition(.numericText())
-                }
-                if let since {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(RecordDisplay.clock(Int(context.date.timeIntervalSince(since)))).mono(Look.size(10.5, look)).foregroundStyle(Look.faint).monospacedDigit()
-                    }
-                }
-            }
+            if let retry { retryRow(retry) } else { workRow }
             ForEach(subagents) { agent in
                 HStack(spacing: 7) {
                     if look.isClassic {
@@ -491,6 +463,61 @@ private struct RecordNowLine: View {
                 .padding(.leading, 17)
             }
         }
+    }
+
+    private var workRow: some View {
+        HStack(spacing: 7) {
+
+            // Still going: its words are quiet, a band of light running across them — and that says it, so no
+            // spinner turns beside them (2026-10-07, user: 加载图标实际上转圈圈可以去掉了，有流光特效的话). The classic
+            // look has the small picture a step of that kind has; the pixel look, its words alone.
+            if look.isClassic, let symbol = RecordDisplay.toolSymbol(activity?.tool) {
+                Image(systemName: symbol).font(.system(size: 11.5)).foregroundStyle(Look.ink2).frame(width: 16, alignment: .center)
+            }
+            HStack(spacing: 7) {
+                if let activity {
+                    Text(RecordDisplay.toolWord(activity.tool)).mono(Look.size(11.5, look), weight: .semibold).lineLimit(1)
+                    if let note = activity.note, !note.isEmpty {
+                        Text(note).font(.system(size: Look.size(12.5, look))).lineLimit(1)
+                    } else {
+                        Text(activity.target).font(.system(size: Look.size(11.5, look), design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                    }
+                } else {
+                    Text("Working").mono(Look.size(11.5, look), weight: .semibold)
+                }
+            }
+            .foregroundStyle(Look.ink2)
+            .shimmer()
+            Spacer(minLength: 4)
+            if let tokens = RecordDisplay.turnTokens(progress) {
+                Text(tokens).mono(Look.size(10.5, look)).foregroundStyle(Look.faint).monospacedDigit().lineLimit(1).fixedSize()
+                    .contentTransition(.numericText())
+            }
+            if let since {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(RecordDisplay.clock(Int(context.date.timeIntervalSince(since)))).mono(Look.size(10.5, look)).foregroundStyle(Look.faint).monospacedDigit()
+                }
+            }
+        }
+    }
+
+    private func retryRow(_ retry: TerminalRetry) -> some View {
+        HStack(spacing: 7) {
+            if look.isClassic {
+                Image(systemName: "arrow.clockwise").font(.system(size: 11.5)).frame(width: 16, alignment: .center)
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(retry.line(at: context.date)).mono(Look.size(11.5, look), weight: .semibold).lineLimit(1).truncationMode(.middle).monospacedDigit()
+            }
+            Spacer(minLength: 4)
+            if let since {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(RecordDisplay.clock(Int(context.date.timeIntervalSince(since)))).mono(Look.size(10.5, look)).foregroundStyle(Look.faint).monospacedDigit()
+                }
+            }
+        }
+        .foregroundStyle(Color.waiting)
+        .accessibilityElement(children: .combine)
     }
 }
 

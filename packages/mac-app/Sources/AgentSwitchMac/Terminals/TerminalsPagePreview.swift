@@ -200,6 +200,14 @@ enum TerminalsPagePreview {
             PaneRecord.previewOpenStep = nil
             model.focused?.record.stageDraft("", files: [])
         }
+        // The API silent, its screen counting down to the next try (docs/simple-view-v0.md §5.26; user #943).
+        for (name, light) in [("terminals-record-retry", false), ("terminals-record-retry-light", true)] {
+            try await shot(to: file(name), light: light) { model in
+                stageRecord(model, working: true, bare: true, retry: TerminalRetry(text: "Waiting for API", retryAt: Int64((Date().timeIntervalSince1970 + 127) * 1000)))
+                PaneRecord.previewOpenStep = nil
+                model.focused?.record.stageDraft("", files: [])
+            }
+        }
         // Codex with its Daybreak switch on (docs/simple-view-v0.md §5.8); and on a model Codex lists without a Daybreak
         // program, which its next turn would be refused on.
         try await shot(to: file("terminals-record-daybreak-light"), light: true) { model in
@@ -270,7 +278,7 @@ enum TerminalsPagePreview {
     }
 
     /// Terminal `t1` as its record, with a made-up session.
-    static func stageRecord(_ model: TerminalsModel, working: Bool, terminal: String = "t1", compacting: Bool = false, bare: Bool = false, on usageModel: String? = nil) {
+    static func stageRecord(_ model: TerminalsModel, working: Bool, terminal: String = "t1", compacting: Bool = false, bare: Bool = false, on usageModel: String? = nil, retry: TerminalRetry? = nil) {
         model.setSimple(true, pane: TerminalPanes.paneShowing(model.layout, terminal)?.id)
         guard let pane = model.panes.values.first(where: { $0.session?.id == terminal }), let info = pane.session?.info else { return }
         let ago = { (seconds: Int64) in Int64(Date().timeIntervalSince1970 * 1000) - seconds * 1000 }
@@ -308,8 +316,8 @@ enum TerminalsPagePreview {
         since: working ? Date().addingTimeInterval(compacting ? -65 : -41) : nil,
         // Thinking, with no tool to name: the count on its own screen, and a message sent a moment ago that it has
         // not taken yet.
-        progress: working && bare ? TurnProgress(tokens: 3300) : nil,
-        sent: working && bare ? [SentReply(id: "s1", text: "顺便把测试也跑一遍", at: Int64(Date().timeIntervalSince1970 * 1000))] : [])
+        progress: working && bare && retry == nil ? TurnProgress(tokens: 3300) : nil,
+        sent: working && bare ? [SentReply(id: "s1", text: "顺便把测试也跑一遍", at: Int64(Date().timeIntervalSince1970 * 1000))] : [], retry: retry)
     }
 
     static func stagePi(_ model: TerminalsModel, before: Bool) {

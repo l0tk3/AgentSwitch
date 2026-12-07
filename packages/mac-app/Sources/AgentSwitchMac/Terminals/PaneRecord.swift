@@ -28,6 +28,8 @@ final class PaneRecord {
     private(set) var activitySince: Date?
     /// How far the turn has come, as the agent's own screen counts it (nil: it says nothing).
     private(set) var progress: TurnProgress?
+    /// What it waits for before it tries its service again (nil: nothing); said on the working row.
+    private(set) var retry: TerminalRetry?
     /// Replies sent that the record does not hold yet: shown at its end meanwhile (`shown`).
     private(set) var sent: [SentReply] = []
     /// The list the agent's own screen shows to choose from (nil: none).
@@ -180,7 +182,7 @@ final class PaneRecord {
         toldSession = nil
         items = []; plan = []; usage = nil; mode = nil; more = false; cursor = 0; loaded = false; error = nil; start = nil
         activity = nil; subagents = []; activitySince = nil; modelNow = nil; effortAsked = nil; modeNow = nil; suggestion = nil; meter = nil; daybreakNow = nil
-        progress = nil; sent = []; choices = nil; notices = []
+        progress = nil; retry = nil; sent = []; choices = nil; notices = []
         writingTimer?.cancel(); writingTimer = nil; writing = nil; writingDone = false
         draft = ""
         draftFiles = []
@@ -203,6 +205,8 @@ final class PaneRecord {
             if subagents != agents { subagents = agents }
         case .progress(let now):
             if progress != now { progress = now }
+        case .retry(let now):
+            if retry != now { retry = now }
         case .sent(let replies):
             if sent != replies { sent = replies }
         case .choices(let now):
@@ -258,13 +262,17 @@ final class PaneRecord {
 
     /// What the pane shows: the record's items from the earliest it has opened, and at their end what was sent and is
     /// not in them yet.
-    func shown(working: Bool) -> [RecordItem] { SessionRecord.shown(items: items, start: start, notices: notices, sent: sent, working: working) }
+    /// The notice that says it tries again stands on the working row instead while `retry` does.
+    func shown(working: Bool) -> [RecordItem] {
+        SessionRecord.shown(items: items, start: start, notices: retry == nil ? notices : notices.filter { $0.id != "trouble" }, sent: sent, working: working)
+    }
 
     /// There is more before what is shown: held here, or with the service.
     var earlierWaits: Bool { more || SessionRecord.shownFrom(items: items, start: start) > 0 }
 
     private func stillNow() {
         if progress != nil { progress = nil }
+        if retry != nil { retry = nil }
         if activity != nil { activity = nil }
         if !subagents.isEmpty { subagents = [] }
     }
@@ -685,7 +693,7 @@ final class PaneRecord {
     #if DEBUG
     /// The design preview's: a record from made-up work, without a service.
     func stage(terminal: TerminalInfo, items: [RecordItem], plan: [PlanEntry], usage: RecordUsage?, mode: String?, activity: TerminalActivity?, since: Date?,
-               progress: TurnProgress? = nil, sent: [SentReply] = [], choices: ScreenChoices? = nil) {
+               progress: TurnProgress? = nil, sent: [SentReply] = [], choices: ScreenChoices? = nil, retry: TerminalRetry? = nil) {
         following?.cancel()
         following = nil
         staged = true
@@ -699,6 +707,7 @@ final class PaneRecord {
         self.activity = activity
         activitySince = since
         self.progress = progress
+        self.retry = retry
         self.sent = sent
         self.choices = choices
         more = true

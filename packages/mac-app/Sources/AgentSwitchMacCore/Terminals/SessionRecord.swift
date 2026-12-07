@@ -544,6 +544,41 @@ public struct ScreenChoices: Decodable, Equatable, Sendable {
     }
 }
 
+/// What the agent waits for before it tries its service again, off its own screen (docs/simple-view-v0.md §5.26; user
+/// #943): a few words (`Waiting for API`, `Rate Limited`), when it tries again (ms since the epoch; nil: its line does
+/// not count down), and which try (`3/10`).
+public struct TerminalRetry: Decodable, Equatable, Sendable {
+    public let text: String
+    public let retryAt: Int64?
+    public let attempt: String?
+
+    public init(text: String, retryAt: Int64? = nil, attempt: String? = nil) {
+        self.text = text
+        self.retryAt = retryAt
+        self.attempt = attempt
+    }
+
+    private enum CodingKeys: String, CodingKey { case text, retryAt, attempt }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = try c.decode(String.self, forKey: .text)
+        retryAt = (try? c.decodeIfPresent(Double.self, forKey: .retryAt)).flatMap { $0 }.map { Int64($0) }
+        attempt = (try? c.decodeIfPresent(String.self, forKey: .attempt)) ?? nil
+    }
+
+    /// The working row's words at `now`: `Waiting for API · retry in 2:07 · 3/10`; `retrying` once the moment came.
+    public func line(at now: Date) -> String {
+        var parts = [text]
+        if let retryAt {
+            let left = Int((Double(retryAt) / 1000 - now.timeIntervalSince1970).rounded(.up))
+            parts.append(left > 0 ? "retry in \(RecordDisplay.clock(left))" : "retrying")
+        }
+        if let attempt, !attempt.isEmpty { parts.append(attempt) }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// How far a turn has come, as the agent's own screen counts it (the service reads Claude Code's working line): the
 /// tokens come from the model (`down`) or gone to it (`up`). Beside "Working": a number that moves says it is not stuck.
 public struct TurnProgress: Decodable, Equatable, Sendable {
@@ -588,6 +623,8 @@ public struct SentReply: Decodable, Equatable, Sendable, Identifiable {
 public enum TerminalRecordEvent: Equatable, Sendable {
     /// How far the turn has come changed (nil: its screen says nothing now).
     case progress(TurnProgress?)
+    /// What it waits for before it tries its service again changed (nil: it waits no more).
+    case retry(TerminalRetry?)
     /// The replies sent and not yet in the record changed.
     case sent([SentReply])
     /// The list its own screen shows to choose from changed (nil: none now).
@@ -641,6 +678,9 @@ public enum TerminalRecordEvent: Equatable, Sendable {
         case "progress":
             struct Body: Decodable { let progress: TurnProgress? }
             return (try? JSONDecoder().decode(Body.self, from: bytes)).map { .progress($0.progress) }
+        case "retry":
+            struct Body: Decodable { let retry: TerminalRetry? }
+            return (try? JSONDecoder().decode(Body.self, from: bytes)).map { .retry($0.retry) }
         case "sent":
             struct Body: Decodable { let replies: [SentReply] }
             return (try? JSONDecoder().decode(Body.self, from: bytes)).map { .sent($0.replies) }

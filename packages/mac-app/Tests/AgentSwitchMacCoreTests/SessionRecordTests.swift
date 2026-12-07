@@ -317,6 +317,15 @@ final class SessionRecordTests: XCTestCase {
     func testTurnProgressAndSentRepliesDecode() {
         XCTAssertEqual(TerminalRecordEvent.decode(event: "progress", data: #"{"type":"progress","progress":{"tokens":1300,"way":"down"}}"#), .progress(TurnProgress(tokens: 1300)))
         XCTAssertEqual(TerminalRecordEvent.decode(event: "progress", data: #"{"type":"progress","progress":null}"#), .progress(nil))
+        // What it waits for before it tries again, with its countdown (docs/simple-view-v0.md §5.26).
+        XCTAssertEqual(TerminalRecordEvent.decode(event: "retry", data: #"{"type":"retry","retry":{"text":"Waiting for API","retryAt":1700000127000,"attempt":null}}"#),
+                       .retry(TerminalRetry(text: "Waiting for API", retryAt: 1_700_000_127_000)))
+        XCTAssertEqual(TerminalRecordEvent.decode(event: "retry", data: #"{"type":"retry","retry":null}"#), .retry(nil))
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(TerminalRetry(text: "Waiting for API", retryAt: 1_700_000_127_000).line(at: now), "Waiting for API · retry in 2:07")
+        XCTAssertEqual(TerminalRetry(text: "Rate Limited", retryAt: 1_700_000_008_400, attempt: "3/10").line(at: now), "Rate Limited · retry in 0:09 · 3/10")
+        XCTAssertEqual(TerminalRetry(text: "API Error", retryAt: 1_699_999_999_000, attempt: "4/10").line(at: now), "API Error · retrying · 4/10")
+        XCTAssertEqual(TerminalRetry(text: "Reconnecting", attempt: "2/5").line(at: now), "Reconnecting · 2/5")
         XCTAssertEqual(TerminalRecordEvent.decode(event: "sent", data: #"{"type":"sent","replies":[{"id":"r1","text":"你好","at":1700000000000,"files":1}]}"#),
                        .sent([SentReply(id: "r1", text: "你好", at: 1_700_000_000_000, files: 1)]))
         XCTAssertEqual(TerminalRecordEvent.decode(event: "sent", data: #"{"type":"sent","replies":[]}"#), .sent([]))
