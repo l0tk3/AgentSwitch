@@ -72,7 +72,7 @@ object DemoRooms {
             card = SeatCard(agent = "codex", name = "web", cwd = "$repo/packages/web", model = "gpt-6-luna", mode = "auto"),
         ),
         RoomSeat(
-            handle = "docs", terminal = "t3", face = docsFace, joinedAt = ago(120), addedBy = "daemon", byAgent = true, stateName = "waiting", kit = true,
+            handle = "docs", terminal = "t3", face = docsFace, joinedAt = ago(120), addedBy = "daemon", byAgent = true, stateName = "exited", kit = true,
             card = SeatCard(agent = "claude-code", name = "docs", cwd = "$repo/docs", model = "claude-sonnet-4-6", mode = "default"),
         ),
     )
@@ -102,8 +102,11 @@ object DemoRooms {
         RoomMessage(seq = 5, from = "docs", to = listOf(RoomSeat.you), text = "@you 旧 cookie 逻辑已标成废弃（T7），清单在共享文件夹的 `deprecations.md`。", at = ago(8), files = listOf("$folder/deprecations.md")),
     )
 
+    /** The sample's room dissolves by itself in a little over five hours (dispatch-rooms/phones.md §2). */
+    private val ends = DemoData.now + (5 * 60 + 12) * 60_000L
+
     val detail = RoomDetail(
-        room = RoomInfo(id = room, name = "登录", topic = "这周把登录做完：先定接口，再分头实现。", createdAt = ago(300), lastSeq = 5, readSeq = 4),
+        room = RoomInfo(id = room, name = "登录", topic = "这周把登录做完：先定接口，再分头实现。", createdAt = ago(300), lastSeq = 5, readSeq = 4, endsAt = ends),
         seats = seats, messages = messages,
         notes = RoomNotes(text = "接口：POST /login → { token, expiresAt }\n约定：改公共文件前先在房间里说一声。", at = ago(190), by = "daemon"),
         folder = folder, tasks = tasks, claims = claims,
@@ -192,7 +195,7 @@ object DemoRooms {
             id = room, name = "登录", topic = detail.room.topic, createdAt = ago(300), members = 4,
             faces = listOf(RoomSummary.Sitter("daemon", daemonFace), RoomSummary.Sitter("web", webFace), RoomSummary.Sitter("docs", docsFace)),
             last = RoomSummary.Last(seq = 5, from = "docs", text = messages.last().text, at = ago(8)), unread = 1, forYou = true,
-            tasks = RoomTaskCounts(todo = 3, doing = 2, done = 2), attention = 2,
+            tasks = RoomTaskCounts(todo = 3, doing = 2, done = 2), attention = 2, endsAt = ends,
         ),
         RoomSummary(id = "cd34ef56ab", name = "文档整理", topic = "换主题之后的构建问题", paused = true, createdAt = ago(3000), members = 2, last = RoomSummary.Last(seq = 12, from = RoomSeat.you, text = "先停一下，明天再说", at = ago(1400))),
     ))

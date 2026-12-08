@@ -389,6 +389,8 @@ data class RoomInfo(
     val roundsLimit: Int = 6,
     /** The dispatch desk (调度台): the user and the dispatch session; what the user says there is for it, no `@`. */
     val desk: Boolean = false,
+    /** When it dissolves by itself (ms); null: it does not ([RoomLife]). */
+    val endsAt: Long? = null,
 )
 
 /** A room as its page has it: the seats as they are now, the last messages, and what has not arrived. */
@@ -485,6 +487,8 @@ data class RoomSummary(
     val attention: Int = 0,
     /** The dispatch desk (调度台): listed first. */
     val desk: Boolean = false,
+    /** When it dissolves by itself (ms); null: it does not ([RoomLife]). */
+    val endsAt: Long? = null,
 ) {
     @Serializable
     data class Last(val seq: Int = 0, val from: String = "", val text: String = "", val at: Long = 0)

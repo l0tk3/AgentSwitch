@@ -248,6 +248,8 @@ private fun RoomListRow(room: RoomSummary, index: Int, last: Boolean, modifier: 
                 Text(room.name, Modifier.weight(1f), color = Theme.ink, style = plain(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 // The sessions have been talking among themselves (§7): told, not stopped. Amber: it is for the user to look.
                 if (room.paused) Text("Paused", color = Theme.inkDim, style = mono(11), maxLines = 1)
+                // Dissolves by itself (dispatch-rooms/phones.md §2): a small hourglass; the time is on its page.
+                if (room.endsAt != null) Text("⧗", color = Theme.secondaryInk, style = mono(13), maxLines = 1)
                 if (room.desk && room.name != "调度台") DeskBadge()
                 if (room.unread > 0) UnreadCount(room.unread, room.forYou)
             }

@@ -92,6 +92,9 @@ import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.kit.api.RoomDetail
+import com.agentswitch.kit.api.RoomLife
+import com.agentswitch.kit.api.cancelDissolve
+import com.agentswitch.kit.api.resumeRoom
 import com.agentswitch.kit.api.RoomFilePath
 import com.agentswitch.kit.api.RoomTextFiles
 import com.agentswitch.kit.api.RoomMention
@@ -134,6 +137,14 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
     var confirmDelete by remember { mutableStateOf(false) }
     var moreBounds by remember { mutableStateOf(Rect.Zero) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
+    // `x 后解散` said again each minute (dispatch-rooms/phones.md §2), only while the room has an end.
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    val endsAt = detail?.room?.endsAt
+    LaunchedEffect(endsAt) {
+        // Woken where the words change: as the time left crosses a whole minute.
+        while (endsAt != null) { now = System.currentTimeMillis(); delay(Math.floorMod(endsAt - now, 60_000L).let { if (it == 0L) 60_000L else it } + 50) }
+    }
+    var resuming by remember { mutableStateOf(false) }
 
     WhileStarted(app.connection.endpoint) {
         var had = -1
@@ -207,6 +218,8 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
         val task = model.taskFilter
         menu = PixelBox(
             anchor = moreBounds, cancel = null,
+            // `Cancel Auto-Dissolve` is wider than the menu's other words.
+            width = if (d.room.endsAt != null) 236.dp else PixelBox.menuWidth,
             actions = listOfNotNull(
                 task?.let { n -> PixelBox.Action("Task Card…") { tasks(opening = n) } },
                 if (d.room.paused) PixelBox.Action("Resume") { act { it.updateRoom(id, paused = false) } }
@@ -216,6 +229,8 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
                 PixelBox.Action("Notes…") { nav.present("roomnotes:$id") { RoomNotesSheet(model) } },
                 PixelBox.Action("Tasks…") { tasks() },
                 PixelBox.Action("Files…") { nav.present("roomfiles:$id") { RoomFilesSheet(model) } },
+                // Dissolving by itself (dispatch-rooms/phones.md §2): the user may stop it; setting it is the dispatch's.
+                if (d.room.endsAt != null) PixelBox.Action("Cancel Auto-Dissolve") { act { it.cancelDissolve(id) } } else null,
                 // 解散 (user #230); not the 调度台, which goes with the dispatch turned off on the Mac.
                 if (d.room.desk) null else PixelBox.Action("Dissolve Room…", PixelBox.Action.Role.Destructive, icon = "trash") { confirmDelete = true },
             ),
@@ -258,7 +273,8 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
                         Text(if (task.state == RoomTaskState.Blocked) "⚠ $words" else words, color = if (task.state == RoomTaskState.Blocked) Theme.waiting else Theme.secondaryInk, style = mono(11), maxLines = 1)
                     } else if (detail != null) {
                         val n = detail.sessions.size
-                        Text("$n ${if (n == 1) "Session" else "Sessions"}${if (detail.room.paused) " · Paused" else ""}", color = Theme.secondaryInk, style = mono(11), maxLines = 1)
+                        val life = RoomLife.says(detail.room.endsAt, now)
+                        Text("$n ${if (n == 1) "Session" else "Sessions"}${if (detail.room.paused) " · Paused" else ""}${life?.let { " · $it" } ?: ""}", color = Theme.secondaryInk, style = mono(11), maxLines = 1)
                     }
                 },
                 leading = { if (!desk) BarBack({ nav.pop(); scope.launch { app.rooms.refresh(app.api) } }, "Rooms") },
@@ -285,6 +301,20 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
                 },
             )
             if (detail != null && detail.room.paused) PausedBanner { act { it.updateRoom(id, paused = false) } }
+            // Members whose sessions have ended (the Mac's `needs`): all brought back at once, each failure said.
+            val ended = detail?.let { RoomLife.endedSays(it) }
+            if (detail != null && ended != null) {
+                EndedBanner(ended, RoomLife.resumeWord(RoomLife.ended(detail).size), enabled = !resuming) {
+                    resuming = true
+                    scope.launch {
+                        var failed: String? = null
+                        model.run(app.api) { api -> failed = api.resumeRoom(id).problem }
+                        // Said after the room is read again (a read that goes well clears what was said).
+                        failed?.let { model.error = it }
+                        resuming = false
+                    }
+                }
+            }
             // A task that can not go on says what it waits for, where its messages are read.
             if (task != null && task.state == RoomTaskState.Blocked) BlockedNotice(task) { tasks(opening = task.n) }
             ErrorText(model.error, { model.error = null }, Modifier.padding(horizontal = Theme.Space.l, vertical = 6.dp))
@@ -340,6 +370,22 @@ private fun PausedBanner(resume: () -> Unit) {
             SeatStateMark(com.agentswitch.kit.api.SeatState.Waiting)
             Text("房间已暂停。消息照写，不投递。", Modifier.weight(1f), color = Theme.ink, style = plain(13))
             SquareButton("Resume", resume, prominent = true, expand = false)
+        }
+        HairRule()
+    }
+}
+
+/** Members whose sessions have ended: `Resume` / `Resume All` brings them back in the same session and folder. */
+@Composable
+private fun EndedBanner(text: String, word: String, enabled: Boolean, resume: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background(Theme.waiting.copy(alpha = 0.14f))) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = Theme.Space.l, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            SeatStateMark(com.agentswitch.kit.api.SeatState.Exited)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(text, color = Theme.ink, style = plain(13), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(RoomLife.resumeHelp, color = Theme.secondaryInk, style = plain(11), maxLines = 2)
+            }
+            SquareButton(word, resume, prominent = true, expand = false, enabled = enabled)
         }
         HairRule()
     }
