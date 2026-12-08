@@ -61,13 +61,14 @@ internal fun ProxyPage(
     back: String,
     modifier: Modifier = Modifier,
     scroll: ScrollState = rememberScrollState(),
+    subtitle: (@Composable () -> Unit)? = null,
     leading: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
     trailing: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val goBack = rememberBack()
     Column(modifier.fillMaxSize().background(Theme.base)) {
-        NavBar(title, leading = leading ?: { BarBack(goBack, back) }, trailing = trailing)
+        NavBar(title, subtitle = subtitle, leading = leading ?: { BarBack(goBack, back) }, trailing = trailing)
         Column(
             Modifier.fillMaxSize().verticalScroll(scroll).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .padding(horizontal = 16.dp, vertical = 8.dp),

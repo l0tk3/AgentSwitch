@@ -83,6 +83,10 @@ fun SettingsTab() {
             "profiles" -> proxyNav.openProfiles()
             "profile" -> { proxyNav.openProfiles(); proxyNav.openProfile("codex", "c0dex00002") }
             "keyprofile" -> { proxyNav.openProfiles(); proxyNav.openProfile("codex", "c0dex00001") }
+            // The password book, with made-up entries only.
+            "passwords" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords() }
+            "password" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords(); proxyNav.openPassword("d1") }
+            "passwordedit" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords(); proxyNav.openPassword("d1"); proxyNav.openPasswordForm("d1") }
         }
     }
 
@@ -116,7 +120,11 @@ fun SettingsTab() {
         }
         AppearanceSection()
         // Profiles (user #888: 在移动设备上管理配置): each agent's, and what each has installed (ProfilesScreen.kt).
-        if (connected) FormSection { NavRow("Profiles", first = true, monoValue = false) { proxyNav.openProfiles() } }
+        if (connected) FormSection {
+            NavRow("Profiles", first = true, monoValue = false) { proxyNav.openProfiles() }
+            // The Mac's password book (user #233–#235: 手机上的密码本; PasswordsScreen.kt).
+            NavRow("Passwords", monoValue = false) { proxyNav.openPasswords() }
+        }
         if (connected) Column(Modifier.onGloballyPositioned { proxiesTop = it.positionInParent().y.toInt() }) { ProxiesSection() }
         FeedbackSection(open)
         if (connected) MacAppSection()

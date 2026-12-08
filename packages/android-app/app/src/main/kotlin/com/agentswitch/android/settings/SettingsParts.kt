@@ -67,6 +67,7 @@ internal fun SettingsPage(
     modifier: Modifier = Modifier,
     tab: Boolean = false,
     onRefresh: (suspend () -> Unit)? = null,
+    subtitle: (@Composable () -> Unit)? = null,
     leading: @Composable RowScope.() -> Unit = {},
     trailing: @Composable RowScope.() -> Unit = {},
     scroll: androidx.compose.foundation.ScrollState = rememberScrollState(),
@@ -81,7 +82,7 @@ internal fun SettingsPage(
         )
     }
     Column(modifier.fillMaxSize().background(Theme.base)) {
-        NavBar(title, leading = leading, trailing = trailing)
+        NavBar(title, subtitle = subtitle, leading = leading, trailing = trailing)
         if (onRefresh == null) body() else {
             val scope = rememberCoroutineScope()
             var refreshing by remember { mutableStateOf(false) }
