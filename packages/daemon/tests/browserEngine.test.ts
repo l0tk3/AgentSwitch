@@ -543,3 +543,142 @@ describe("an engine archive", () => {
     await expect(unpackArchive("camoufox", join(dir, "junk"), into, new AbortController().signal)).rejects.toThrow("解包失败");
   });
 });
+
+// ---- the version table (camoufox-versions/brief.md, user #265/#302) ----
+import { gzipSync } from "node:zlib";
+import { browsersInTarball, stablePlaywrights } from "../src/browser/engine/releases.js";
+import { gunzipSync } from "node:zlib";
+
+/** A gzipped tar of these files, as npm packs them (`package/...`). */
+function tarball(files: Record<string, string>): Uint8Array {
+  const blocks: Buffer[] = [];
+  for (const [name, text] of Object.entries(files)) {
+    const body = Buffer.from(text, "utf8");
+    const head = Buffer.alloc(512);
+    head.write(name, 0, 100, "utf8");
+    head.write("0000644\0", 100); head.write("0000000\0", 108); head.write("0000000\0", 116);
+    head.write(body.length.toString(8).padStart(11, "0") + "\0", 124);
+    head.write("00000000000\0", 136);
+    head.write("        ", 148);
+    head.write("0", 156);
+    head.write("ustar\0" + "00", 257);
+    let sum = 0; for (const b of head) sum += b;
+    head.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+    blocks.push(head, body, Buffer.alloc((512 - (body.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(blocks));
+}
+const browsersFor = (firefox: string) => JSON.stringify({ browsers: [{ name: "chromium", browserVersion: "150.0" }, { name: "firefox", revision: "1", browserVersion: firefox }] });
+
+describe("the version table (GET /browser/engine/versions)", () => {
+  it("reads browsers.json out of a playwright-core tarball, and nothing else", () => {
+    const got = browsersInTarball(tarball({ "package/package.json": "{}", "package/lib/browsers.json": "{\"no\":1}", "package/browsers.json": browsersFor("159.0") }), (d) => gunzipSync(d));
+    expect(firefoxOf(got)).toBe("159.0");
+    expect(browsersInTarball(tarball({ "package/package.json": "{}" }), (d) => gunzipSync(d))).toBeNull();
+  });
+
+  it("looks at the newest released playwright-core only: no alpha, beta or next", () => {
+    const registry = { versions: Object.fromEntries(["1.9.0", "1.64.0", "1.65.2", "1.65.10", "1.66.0-alpha-2026-12-01", "1.66.0-beta-1", "1.65.0-next"].map((v) => [v, {}])) };
+    expect(stablePlaywrights(registry)).toEqual(["1.65.10", "1.65.2", "1.64.0", "1.9.0"]);
+    expect(stablePlaywrights(registry, 2)).toEqual(["1.65.10", "1.65.2"]);
+    expect(stablePlaywrights(null)).toEqual([]);
+  });
+
+  /** As GitHub and npm had it on 2026-12-08, around the Firefox the bundled Playwright drives (`MAJOR`). */
+  function table(over: { offline?: "github" | "npm"; cache?: string } = {}) {
+    const M = Number(MAJOR);
+    const asset = (v: string, size: number) => ({ name: `camoufox-${v}-mac.arm64.zip`, size, digest: `sha256:${v}`, browser_download_url: `https://github.test/${v}.zip` });
+    const releases = [
+      { tag_name: "a", prerelease: true, published_at: "2026-12-07T00:00:00Z", assets: [asset(`${M + 3}.0-beta.44`, 1_400_000_000)] },
+      { tag_name: "b", prerelease: false, published_at: "2026-12-05T00:00:00Z", assets: [asset(`${M + 3}.0-beta.43`, 1_390_000_000)] },
+      { tag_name: "c", prerelease: false, published_at: "2026-11-30T00:00:00Z", assets: [asset(`${M + 2}.0.1-beta.41`, 1_350_000_000)] },
+      { tag_name: "d", prerelease: true, published_at: "2026-11-10T00:00:00Z", assets: [asset(`${M}.0.1-beta.39`, 1_289_764_252)] },
+      { tag_name: "e", prerelease: false, published_at: "2026-10-01T00:00:00Z", assets: [asset(`${M}.0.1-beta.36`, 1_280_000_000)] },
+      { tag_name: "f", prerelease: false, published_at: "2026-12-06T00:00:00Z", assets: [asset(`${M + 9}.0-beta.50`, 1_500_000_000)] },
+      // Camoufox's older line, named alpha: not in the table.
+      { tag_name: "g", prerelease: false, published_at: "2026-06-01T00:00:00Z", assets: [asset(`${M - 6}.0.2-alpha.25`, 311_000_000)] },
+    ];
+    // Newest first: 1.67.0 → M+3 (its tarball cannot be fetched once), 1.66.1 → M+3, 1.66.0 → M+2, 1.65.0 → M+1, 1.64.0 → M.
+    const drives: Record<string, number> = { "1.67.0": M + 3, "1.66.1": M + 3, "1.66.0": M + 2, "1.65.0": M + 1, "1.64.0": M };
+    const registry = { versions: Object.fromEntries([...Object.keys(drives), "1.68.0-alpha-1"].map((v) => [v, { dist: { tarball: `https://registry.test/playwright-core-${v}.tgz`, integrity: `sha512-${v}`, unpackedSize: 10_000_000 + Number(v.split(".")[2]) } }])) };
+    const fetched: string[] = [];
+    const cache = over.cache ?? join(root(), "..", "playwright-firefox.json");
+    let broken = true;
+    const k = new EngineKit({
+      root: join(cache, "..", "engine"), platform: "darwin", arch: "arm64", now: () => 7, firefoxCache: cache,
+      fetchJson: async (url) => {
+        if (url.includes("github")) { if (over.offline === "github") throw new Error("HTTP 403"); return releases; }
+        if (over.offline === "npm") throw new Error("offline");
+        return registry;
+      },
+      fetchBytes: async (url) => {
+        fetched.push(url);
+        const v = /playwright-core-(.+)\.tgz$/.exec(url)![1]!;
+        if (v === "1.67.0" && broken) { broken = false; throw new Error("HTTP 500"); }
+        return tarball({ "package/package.json": "{}", "package/browsers.json": browsersFor(`${drives[v]}.0`) });
+      },
+      download: async () => {}, unpack: async () => {}, selfCheck: async () => ({ ok: true }),
+    });
+    return { kit: k, fetched, cache, M };
+  }
+
+  it("lists every build this service works with, newest first, each with the Playwright it goes with", async () => {
+    const { kit: k, fetched, M } = table();
+    const v = await k.versions();
+    expect(v.playwright).toMatchObject({ active: "bundled", firefox: FIREFOX });
+    expect(v.rows.map((r) => [r.version, r.firefox, r.prerelease, r.playwright])).toEqual([
+      [`${M + 3}.0-beta.44`, M + 3, true, "1.66.1"],
+      [`${M + 9}.0-beta.50`, M + 9, false, null],
+      [`${M + 3}.0-beta.43`, M + 3, false, "1.66.1"],
+      [`${M + 2}.0.1-beta.41`, M + 2, false, "1.66.0"],
+      [`${M}.0.1-beta.39`, M, true, "current"],
+      // beta.36 is older than the least this service works with, and an alpha of the older line: not listed.
+    ]);
+    expect(v.rows[0]).toMatchObject({ bytes: 1_400_000_000, installed: false, playwrightBytes: 10_000_001, publishedAt: Date.parse("2026-12-07T00:00:00Z") });
+    expect(v.rows[4]!.playwrightBytes).toBeUndefined();
+    // The one tarball that could not be read is said, and the next one down stood in for it.
+    expect(v.problem).toBe("无法读取 playwright-core 1.67.0：HTTP 500");
+    // Stopped once a Playwright drove an older Firefox than any wanted: 1.64.0 never fetched.
+    expect(fetched.map((u) => u.split("-core-")[1])).toEqual(["1.67.0.tgz", "1.66.1.tgz", "1.66.0.tgz", "1.65.0.tgz"]);
+  });
+
+  it("keeps which Firefox each version drives: asked once, not again", async () => {
+    const first = table();
+    await first.kit.versions();
+    expect(JSON.parse(readFileSync(first.cache, "utf8"))).toEqual({ "1.66.1": `${first.M + 3}.0`, "1.66.0": `${first.M + 2}.0`, "1.65.0": `${first.M + 1}.0` });
+    const again = table({ cache: first.cache });
+    const v = await again.kit.versions();
+    // Only the one that failed before is fetched again.
+    expect(again.fetched.map((u) => u.split("-core-")[1])).toEqual(["1.67.0.tgz"]);
+    expect(v.rows[0]!.playwright).toBe("1.66.1");
+  });
+
+  it("marks the one installed", async () => {
+    const { kit: k, M } = table();
+    k.store.switchTo("camoufox", k.store.incoming("camoufox"), { version: `${M}.0.1-beta.39`, digest: "sha256:x", bytes: 1, installedAt: 1 });
+    const v = await k.versions();
+    expect(v.rows.filter((r) => r.installed).map((r) => r.version)).toEqual([`${M}.0.1-beta.39`]);
+  });
+
+  it("GitHub not answering: no rows, the reason; npm not answering: the rows, none of another Firefox installable, the reason", async () => {
+    const gh = await table({ offline: "github" }).kit.versions();
+    expect(gh.rows).toEqual([]);
+    expect(gh.problem).toBe("无法读取可用的版本：HTTP 403");
+    const npm = table({ offline: "npm" });
+    const v = await npm.kit.versions();
+    expect(v.rows.map((r) => r.playwright)).toEqual([null, null, null, null, "current"]);
+    expect(v.problem).toBe("无法读取 Playwright 的版本：offline");
+    expect(npm.fetched).toEqual([]);
+  });
+
+  it("over the API", async () => {
+    const { kit: k } = table();
+    const app = new Hono();
+    mountBrowserEngine(app, { engineKit: k } as unknown as ApiDeps);
+    const r = await app.request("/browser/engine/versions");
+    expect(r.status).toBe(200);
+    const body = await r.json() as { rows: unknown[] };
+    expect(body.rows.length).toBe(5);
+  });
+});

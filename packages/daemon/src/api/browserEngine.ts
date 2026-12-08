@@ -16,6 +16,8 @@ export function mountBrowserEngine(app: Hono, deps: ApiDeps): void {
   if (!kit) return;
   // `?check=1` asks GitHub what could be installed first; without it, what is known.
   app.get("/browser/engine", async (c) => c.json(c.req.query("check") ? await kit.check({ prerelease: c.req.query("prerelease") === "1" }) : kit.status()));
+  // The version table: every build this service works with and the Playwright each goes with (asks GitHub and npm).
+  app.get("/browser/engine/versions", async (c) => c.json(await kit.versions()));
   app.post("/browser/engine/update", async (c) => {
     const body = await parseBody(c, Update);
     if (!body.ok) return c.json({ error: body.error }, 400);

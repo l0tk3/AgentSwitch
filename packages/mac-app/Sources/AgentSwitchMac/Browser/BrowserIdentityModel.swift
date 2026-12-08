@@ -22,6 +22,11 @@ final class BrowserIdentityModel {
     private(set) var problem: String?
     /// The proxy's fields as typed.
     var draft = BrowserProxyDraft()
+    /// The version table, as last read (camoufox-versions/brief.md); its sheet is open.
+    private(set) var versions: BrowserEngineVersions?
+    private(set) var loadingVersions = false
+    private(set) var versionsProblem: String?
+    var versionsOpen = false
 
     @ObservationIgnored private let service: () -> (any BrowserIdentityService)?
     @ObservationIgnored private let sealer: BrowserSealer?
@@ -139,6 +144,26 @@ final class BrowserIdentityModel {
         }
     }
 
+    /// Reads the version table (GitHub and npm are asked: a moment).
+    func loadVersions() async {
+        guard let service = service(), !loadingVersions else { return }
+        loadingVersions = true
+        versionsProblem = nil
+        defer { loadingVersions = false }
+        do { versions = try await service.engineVersions() } catch { versionsProblem = BrowserPageModel.describe(error) }
+    }
+
+    /// `Install…` confirmed: the pair of that row, through the update the box shows; the sheet closes for it.
+    func install(_ row: BrowserEngineVersions.Row) {
+        guard row.installable else { return }
+        let playwright: String? = if case .version(let v) = row.playwright { v } else { nil }
+        versionsOpen = false
+        run(.engine) { [self] service in
+            try await service.installEngine(camoufox: row.version, playwright: playwright)
+            take(try await service.browserEngine(check: false))
+        }
+    }
+
     /// `Switch Now`: the build that waits for the tabs to be closed is switched to at once.
     func switchNow() {
         run(.engine) { [self] service in
@@ -181,7 +206,8 @@ final class BrowserIdentityModel {
     }
 
     /// The design preview: what the box shows, without a service.
-    func preview(identity: BrowserIdentity?, engine: BrowserEngine?, inUse: String, open: Bool) {
+    func preview(identity: BrowserIdentity?, engine: BrowserEngine?, inUse: String, open: Bool, versions: BrowserEngineVersions? = nil) {
+        self.versions = versions
         self.identity = identity
         self.engine = engine
         engineInUse = inUse

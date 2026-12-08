@@ -303,6 +303,17 @@ struct BrowserIdentityDemo {
         identity: direct,
         engine: engine(#"{"camoufox":{"installed":{"version":"156.0.1-beta.34"},"ready":true},"playwright":{"active":"bundled","version":"1.64.0"},"update":{"running":true,"to":{"camoufox":"156.0.1-beta.36"},"part":"camoufox","phase":"check"}}"#),
         inUse: "camoufox", open: true)
+    /// The version table (camoufox-versions/brief.md) as the service would give it on 2026-12-08: made-up sizes.
+    static let versions: BrowserEngineVersions = {
+        let day = { (d: String) -> Double in (ISO8601DateFormatter().date(from: d + "T00:00:00Z")?.timeIntervalSince1970 ?? 0) * 1000 }
+        return BrowserEngineVersions(rows: [
+            .init(version: "159.0-beta.44", firefox: 159, prerelease: true, publishedAt: day("2026-12-07"), bytes: 1_402_000_000, playwright: .version("1.65.2"), playwrightBytes: 13_480_000),
+            .init(version: "159.0-beta.43", firefox: 159, publishedAt: day("2026-12-05"), bytes: 1_398_000_000, playwright: .version("1.65.2"), playwrightBytes: 13_480_000),
+            .init(version: "158.0.1-beta.41", firefox: 158, publishedAt: day("2026-11-30"), bytes: 1_351_000_000, playwright: .none),
+            .init(version: "156.0.1-beta.40", firefox: 156, prerelease: true, publishedAt: day("2026-11-18"), bytes: 1_291_000_000, playwright: .current),
+            .init(version: "156.0.1-beta.39", firefox: 156, prerelease: true, publishedAt: day("2026-11-10"), bytes: 1_289_764_252, installed: true, playwright: .current),
+        ], playwright: "1.64.0", bundled: true)
+    }()
     static let missing = BrowserIdentityDemo(
         identity: nil,
         engine: engine(#"{"camoufox":{"installed":null,"ready":false},"playwright":{"active":"bundled","version":"1.64.0"},"update":{"running":false},"available":{"camoufox":{"version":"156.0.1-beta.34","bytes":1289764252,"prerelease":false},"checkedAt":1}}"#),

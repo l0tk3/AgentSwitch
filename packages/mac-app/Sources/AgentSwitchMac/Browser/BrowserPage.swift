@@ -91,6 +91,8 @@ struct BrowserPage: View {
                 }
             }
         }
+        // The version table (camoufox-versions/brief.md), opened from the box's `Versions…`.
+        .sheet(isPresented: Bindable(model.identity).versionsOpen) { EngineVersionsSheet(model: model.identity) }
     }
 
     private var screen: some View {

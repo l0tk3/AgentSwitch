@@ -3,10 +3,12 @@
  *  the task engine and the agents' MCP engine; people see "Engine". Nothing here starts a browser except the check a
  *  new pair runs on itself. */
 
-import { join } from "node:path";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { camoufoxExecutable, downloadArchive, unpackArchive } from "./files.js";
 import { activePlaywright, bundledPlaywright, firefoxVersion, type PlaywrightCopy } from "./loader.js";
-import { camoufoxReleases, camoufoxSupported, isNewerCamoufox, MIN_CAMOUFOX_BUILD, newestCamoufox, playwrightRelease, type CamoufoxRelease } from "./releases.js";
+import { browsersInTarball, camoufoxReleases, camoufoxSupported, firefoxOf, isNewerCamoufox, MIN_CAMOUFOX_BUILD, newestCamoufox, playwrightRelease, stablePlaywrights, type CamoufoxRelease } from "./releases.js";
 import { EngineStore, type Installed } from "./store.js";
 import { EngineUpdater, type EngineSource, type UpdateDeps, type UpdateState } from "./update.js";
 
@@ -29,6 +31,36 @@ export type EngineStatus = {
   /** Since the last check. */
   readonly available?: EngineAvailable;
 };
+
+/** One row of the version table (`GET /browser/engine/versions`): a Camoufox build this service works with, and the
+ *  Playwright it goes with. */
+export type EngineVersionRow = {
+  readonly version: string;
+  /** The Firefox it is of: the version's first number (`159`). */
+  readonly firefox: number;
+  readonly prerelease: boolean;
+  readonly publishedAt: number;
+  readonly bytes: number;
+  /** It is the one installed. */
+  readonly installed: boolean;
+  /** `current`: the Playwright in use drives its Firefox; a version: the newest released playwright-core that does,
+   *  installed with it; null: none does (it cannot be installed). */
+  readonly playwright: "current" | string | null;
+  /** The size of that playwright-core, when one comes with it. */
+  readonly playwrightBytes?: number;
+};
+
+export type EngineVersions = {
+  readonly rows: readonly EngineVersionRow[];
+  /** The Playwright in use and the Firefox it drives. */
+  readonly playwright: { readonly version: string; readonly active: "bundled" | "installed"; readonly firefox: string | null };
+  readonly checkedAt: number;
+  /** What could not be read (GitHub, the registry); said as it is. */
+  readonly problem?: string;
+};
+
+/** How many of the newest released playwright-core versions are looked at for the Firefox they drive. */
+export const PLAYWRIGHTS_LOOKED_AT = 15;
 
 export type EngineUpdateRequest = {
   /** A version (`156.0.1-beta.34`), or `latest`: the newest build for the Firefox in use. */
@@ -56,6 +88,11 @@ export type EngineKitOptions = {
   readonly auto?: boolean;
   /** How a wait is slept through (tests). */
   readonly sleep?: (ms: number) => Promise<void>;
+  /** A playwright-core tarball's bytes, to read its `browsers.json` (tests give a small one). */
+  readonly fetchBytes?: (url: string) => Promise<Uint8Array>;
+  /** Which Firefox each playwright-core drives, as found: asked once per version. Default: beside the engine's folder
+   *  (`<home>/browser/playwright-firefox.json`), where the engine's own sweep does not reach. */
+  readonly firefoxCache?: string;
 };
 
 /** A browser's start asks what is new this often at most… */
@@ -66,6 +103,12 @@ export const AUTO_CHECK_RETRY_MS = 30 * 60 * 1000;
 export const AUTO_SWITCH_POLL_MS = 5000;
 
 const unrefSleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms).unref(); });
+
+async function fetchBytes(url: string): Promise<Uint8Array> {
+  const res = await fetch(url, { headers: { "User-Agent": "AgentSwitch" }, signal: AbortSignal.timeout(30_000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
 
 async function fetchJson(url: string): Promise<unknown> {
   const res = await fetch(url, { headers: { Accept: "application/json", "User-Agent": "AgentSwitch" }, signal: AbortSignal.timeout(20_000) });
@@ -92,8 +135,12 @@ export class EngineKit {
   private abandoned = false;
   private holding = false;
   private autoCheckAfter = 0;
+  private readonly fetchBytes: (url: string) => Promise<Uint8Array>;
+  private readonly firefoxCache: string;
 
   constructor(opts: EngineKitOptions) {
+    this.fetchBytes = opts.fetchBytes ?? fetchBytes;
+    this.firefoxCache = opts.firefoxCache ?? join(dirname(opts.root), "playwright-firefox.json");
     this.auto = opts.auto ?? false;
     this.sleep = opts.sleep ?? unrefSleep;
     this.store = new EngineStore(opts.root);
@@ -258,6 +305,89 @@ export class EngineKit {
       this.available = { camoufox: null, checkedAt: this.now(), problem: `无法读取可用的版本：${(err as Error).message}` };
     }
     return this.status();
+  }
+
+  /** Every Camoufox build this service works with (beta.${MIN_CAMOUFOX_BUILD} or later), newest first, each with the
+   *  Playwright it goes with: the one in use when it drives that Firefox, else the newest released playwright-core
+   *  that does (read from its own `browsers.json`, kept once found). Only GitHub and the npm registry are asked. */
+  async versions(): Promise<EngineVersions> {
+    const active = this.playwright();
+    const firefox = firefoxVersion(active);
+    const head = { playwright: { version: active.version, active: active.from, firefox }, checkedAt: this.now() };
+    let list: CamoufoxRelease[];
+    try {
+      // An `-alpha.N` build is of Camoufox's older line (146–152 on 2026-12-09): its number is not a beta's, so
+      // `camoufoxSupported` cannot tell it is too old; the table leaves it out.
+      list = (await this.releases()).filter((r) => camoufoxSupported(r.version) && !/-alpha\./.test(r.version));
+    } catch (err) {
+      return { ...head, rows: [], problem: `无法读取可用的版本：${(err as Error).message}` };
+    }
+    const major = (v: string | null | undefined): number => Number((v ?? "").split(".")[0]) || 0;
+    const mine = major(firefox);
+    const wanted = [...new Set(list.map((r) => major(r.version)).filter((m) => m !== mine))];
+    let problem: string | undefined;
+    const pairs = new Map<number, { version: string; bytes: number }>();
+    if (wanted.length > 0) {
+      try {
+        const registry = await this.fetchJson(PLAYWRIGHT_REGISTRY_URL);
+        const known = this.readFirefoxCache();
+        let learned = false;
+        const least = Math.min(...wanted);
+        // Newest first: the first that drives a Firefox is the newest for it. Playwright moves to a newer Firefox as
+        // it goes, so once one drives an older Firefox than any wanted, none after it will.
+        for (const version of stablePlaywrights(registry, PLAYWRIGHTS_LOOKED_AT)) {
+          let drives: string | null | undefined = known[version];
+          if (drives === undefined) {
+            const source = playwrightRelease(registry, version);
+            if (!source) continue;
+            try {
+              drives = firefoxOf(browsersInTarball(await this.fetchBytes(source.url), (d) => gunzipSync(d)));
+            } catch (err) {
+              problem ??= `无法读取 playwright-core ${version}：${(err as Error).message}`;
+              continue;
+            }
+            if (drives === null) continue;
+            known[version] = drives;
+            learned = true;
+          }
+          const m = major(drives);
+          if (wanted.includes(m) && !pairs.has(m)) pairs.set(m, { version, bytes: playwrightRelease(registry, version)?.bytes ?? 0 });
+          if (m < least || pairs.size === wanted.length) break;
+        }
+        if (learned) this.writeFirefoxCache(known);
+      } catch (err) {
+        problem ??= `无法读取 Playwright 的版本：${(err as Error).message}`;
+      }
+    }
+    const installed = this.store.installed("camoufox")?.version;
+    const rows = list.map((r): EngineVersionRow => {
+      const m = major(r.version);
+      const pair = m === mine && mine > 0 ? null : pairs.get(m);
+      return { version: r.version, firefox: m, prerelease: r.prerelease, publishedAt: r.publishedAt, bytes: r.bytes, installed: r.version === installed,
+        playwright: m === mine && mine > 0 ? "current" : pair?.version ?? null, ...(pair ? { playwrightBytes: pair.bytes } : {}) };
+    });
+    return { ...head, rows, ...(problem ? { problem } : {}) };
+  }
+
+  private readFirefoxCache(): Record<string, string> {
+    try {
+      const got = JSON.parse(readFileSync(this.firefoxCache, "utf8")) as unknown;
+      if (typeof got !== "object" || got === null || Array.isArray(got)) return {};
+      return Object.fromEntries(Object.entries(got).filter((e): e is [string, string] => typeof e[1] === "string"));
+    } catch {
+      return {};
+    }
+  }
+
+  private writeFirefoxCache(known: Record<string, string>): void {
+    try {
+      mkdirSync(dirname(this.firefoxCache), { recursive: true });
+      const part = `${this.firefoxCache}.part`;
+      writeFileSync(part, JSON.stringify(known));
+      renameSync(part, this.firefoxCache);
+    } catch {
+      // Asked again next time.
+    }
   }
 
   /** Starts an update; the answer says whether it began (its progress is in `status().update`). */

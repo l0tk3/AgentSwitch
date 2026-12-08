@@ -173,6 +173,9 @@ struct BrowserIdentityBox: View {
                             Button { Task { await model.check() } } label: { BracketLabel(word: "Check for Update") }
                                 .buttonStyle(BracketButtonStyle())
                         }
+                        // Every build, not only the newest for the Firefox in use (camoufox-versions/brief.md).
+                        Button { model.versionsOpen = true } label: { BracketLabel(word: "Versions…") }
+                            .buttonStyle(BracketButtonStyle())
                         if model.checking || model.working == .engine { BrailleSpinner() }
                     }
                     .disabled(model.working != nil || model.checking)

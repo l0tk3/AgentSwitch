@@ -84,6 +84,17 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Redaction) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "engineversions" {
+                    // camoufox-versions/brief.md: the version table over made-up rows, light and dark.
+                    for (suffix, look) in [("", NSAppearance(named: .aqua)), ("-dark", NSAppearance(named: .darkAqua))] {
+                        let box = BrowserIdentityModel(service: { nil }, sealer: nil)
+                        box.preview(identity: nil, engine: nil, inUse: "camoufox", open: false, versions: BrowserIdentityDemo.versions)
+                        try await renderSheet(EngineVersionsSheet(model: box, initial: BrowserIdentityDemo.versions.rows.first?.id), model: model, appearance: look,
+                                              to: directory.appendingPathComponent("engine-versions\(suffix).png"))
+                    }
+                    FileHandle.standardError.write(Data("design preview (engine versions) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "browser" {
                     try await MainWindowPreview.renderBrowser(model: model, into: directory)
                     FileHandle.standardError.write(Data("design preview (Browser) written to \(directory.path)\n".utf8))

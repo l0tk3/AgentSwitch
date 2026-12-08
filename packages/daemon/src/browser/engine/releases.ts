@@ -86,3 +86,42 @@ export function playwrightRelease(body: unknown, version: string): (EngineSource
   if (typeof tarball !== "string" || typeof integrity !== "string" || !integrity.startsWith("sha512-")) return null;
   return { part: "playwright", version, url: tarball, bytes: Number(unpackedSize ?? 0), digest: integrity };
 }
+
+/** The newest released versions of playwright-core in the registry's answer, newest first: `1.65.2`, never an alpha,
+ *  a beta, a `next` or any other with a tag after its numbers. */
+export function stablePlaywrights(body: unknown, limit = 15): string[] {
+  if (!isObject(body) || !isObject(body.versions)) return [];
+  const parts = (v: string): number[] => v.split(".").map(Number);
+  return Object.keys(body.versions)
+    .filter((v) => /^\d+\.\d+\.\d+$/.test(v))
+    .sort((a, b) => { const x = parts(a), y = parts(b); return (y[0]! - x[0]!) || (y[1]! - x[1]!) || (y[2]! - x[2]!); })
+    .slice(0, limit);
+}
+
+/** `package/browsers.json` out of a playwright-core tarball (gzipped tar), parsed; null when it is not there. Only that
+ *  one entry is read: nothing is unpacked to disk. */
+export function browsersInTarball(gzipped: Uint8Array, gunzip: (data: Uint8Array) => Uint8Array): unknown {
+  const tar = gunzip(gzipped);
+  const text = (from: number, length: number): string => {
+    const end = tar.indexOf(0, from);
+    return Buffer.from(tar.subarray(from, end >= 0 && end < from + length ? end : from + length)).toString("utf8");
+  };
+  let at = 0;
+  let longName: string | null = null;
+  while (at + 512 <= tar.length) {
+    const name = text(at, 100);
+    if (!name) break;
+    const size = parseInt(text(at + 124, 12).trim() || "0", 8) || 0;
+    const type = String.fromCharCode(tar[at + 156] ?? 0);
+    const prefix = text(at + 345, 155);
+    const body = tar.subarray(at + 512, at + 512 + size);
+    const full = longName ?? (prefix ? `${prefix}/${name}` : name);
+    longName = null;
+    if (type === "L") longName = Buffer.from(body).toString("utf8").replace(/\0+$/, "");
+    else if ((type === "0" || type === "\0") && full.replace(/^[^/]+\//, "") === "browsers.json" && full.split("/").length === 2) {
+      try { return JSON.parse(Buffer.from(body).toString("utf8")); } catch { return null; }
+    }
+    at += 512 + Math.ceil(size / 512) * 512;
+  }
+  return null;
+}

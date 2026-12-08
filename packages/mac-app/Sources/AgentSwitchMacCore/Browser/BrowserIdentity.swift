@@ -286,6 +286,132 @@ public struct BrowserEngine: Sendable, Equatable, Decodable {
     }
 }
 
+/// The version table (`GET /browser/engine/versions`; camoufox-versions/brief.md): every Camoufox build the service
+/// works with, newest first, and the Playwright each goes with.
+public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
+    public struct Row: Sendable, Equatable, Hashable, Identifiable, Decodable {
+        /// The Playwright a build goes with.
+        public enum Pair: Sendable, Equatable, Hashable {
+            /// The one in use drives its Firefox: nothing else changes.
+            case current
+            /// This released playwright-core, installed with it.
+            case version(String)
+            /// None drives its Firefox: it cannot be installed.
+            case none
+        }
+
+        public let version: String
+        public let firefox: Int
+        public let prerelease: Bool
+        /// Milliseconds since 1970.
+        public let publishedAt: Double
+        public let bytes: Int64
+        public let installed: Bool
+        public let playwright: Pair
+        public let playwrightBytes: Int64?
+        public var id: String { version }
+
+        private enum Key: String, CodingKey { case version, firefox, prerelease, publishedAt, bytes, installed, playwright, playwrightBytes }
+
+        public init(version: String, firefox: Int, prerelease: Bool = false, publishedAt: Double = 0, bytes: Int64 = 0, installed: Bool = false,
+                    playwright: Pair = .current, playwrightBytes: Int64? = nil) {
+            self.version = version; self.firefox = firefox; self.prerelease = prerelease; self.publishedAt = publishedAt
+            self.bytes = bytes; self.installed = installed; self.playwright = playwright; self.playwrightBytes = playwrightBytes
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Key.self)
+            version = try c.decode(String.self, forKey: .version)
+            firefox = (try? c.decode(Int.self, forKey: .firefox)) ?? Int(version.split(separator: ".").first ?? "") ?? 0
+            prerelease = (try? c.decode(Bool.self, forKey: .prerelease)) ?? false
+            publishedAt = (try? c.decode(Double.self, forKey: .publishedAt)) ?? 0
+            bytes = (try? c.decode(Int64.self, forKey: .bytes)) ?? 0
+            installed = (try? c.decode(Bool.self, forKey: .installed)) ?? false
+            switch (try? c.decodeIfPresent(String.self, forKey: .playwright)).flatMap({ $0 }) {
+            case "current": playwright = .current
+            case let v? where !v.isEmpty: playwright = .version(v)
+            default: playwright = .none
+            }
+            playwrightBytes = (try? c.decodeIfPresent(Int64.self, forKey: .playwrightBytes)).flatMap { $0 }
+        }
+
+        /// It can be installed from the table: a Playwright goes with it, and it is not the one there.
+        public var installable: Bool { !installed && playwright != .none }
+    }
+
+    public let rows: [Row]
+    /// The Playwright in use.
+    public let playwright: String
+    public let bundled: Bool
+    public let problem: String?
+
+    private enum Key: String, CodingKey { case rows, playwright, problem }
+    private enum Play: String, CodingKey { case version, active }
+
+    public init(rows: [Row], playwright: String = "", bundled: Bool = true, problem: String? = nil) {
+        self.rows = rows; self.playwright = playwright; self.bundled = bundled; self.problem = problem
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        rows = (try? c.decode([Row].self, forKey: .rows)) ?? []
+        let play = try? c.nestedContainer(keyedBy: Play.self, forKey: .playwright)
+        playwright = (try? play?.decode(String.self, forKey: .version)) ?? ""
+        bundled = ((try? play?.decode(String.self, forKey: .active)) ?? "bundled") == "bundled"
+        problem = (try? c.decodeIfPresent(String.self, forKey: .problem)).flatMap { $0 }
+    }
+}
+
+public enum BrowserEngineVersionsText {
+    /// The `Playwright` column: `自带` (the bundled one in use), `当前` (one installed earlier, in use), a version, or `—`.
+    public static func playwright(_ row: BrowserEngineVersions.Row, bundled: Bool) -> String {
+        switch row.playwright {
+        case .current: return bundled ? "自带" : "当前"
+        case .version(let v): return v
+        case .none: return "—"
+        }
+    }
+
+    public static func channel(_ row: BrowserEngineVersions.Row) -> String { row.prerelease ? "预发布" : "正式" }
+
+    public static func date(_ row: BrowserEngineVersions.Row) -> String {
+        guard row.publishedAt > 0 else { return "" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date(timeIntervalSince1970: row.publishedAt / 1000))
+    }
+
+    /// Why a row cannot be installed; nil when it can.
+    public static func refusal(_ row: BrowserEngineVersions.Row) -> String? {
+        if row.installed { return "这是当前安装的版本。" }
+        if row.playwright == .none { return "没有能驱动 Firefox \(row.firefox) 的 Playwright 正式版，无法安装。" }
+        return nil
+    }
+
+    /// The confirmation's title.
+    public static func confirmTitle(_ row: BrowserEngineVersions.Row) -> String { "安装 Camoufox \(row.version)？" }
+
+    /// The confirmation's words: how much is downloaded, whether Playwright changes with it, that the browser restarts,
+    /// and that a pair failing its own check changes nothing.
+    public static func confirm(_ row: BrowserEngineVersions.Row, bundled: Bool) -> String {
+        var lines: [String] = []
+        switch row.playwright {
+        case .version(let v):
+            let total = row.bytes + (row.playwrightBytes ?? 0)
+            lines.append("下载约 \(BrowserEngineText.size(total))：Camoufox \(BrowserEngineText.size(row.bytes))，Playwright \(v)\(row.playwrightBytes.map { " " + BrowserEngineText.size($0) } ?? "")。")
+            lines.append("Playwright 会一起换成 \(v)（Firefox \(row.firefox)）。")
+        default:
+            lines.append("下载约 \(BrowserEngineText.size(row.bytes))。")
+            lines.append("Playwright 不变，继续使用\(bundled ? "应用自带的" : "当前的")版本。")
+        }
+        if row.prerelease { lines.append("这是预发布版本。") }
+        lines.append("装好后浏览器会重启，标签页随后恢复。")
+        lines.append("自检未通过时不切换，继续使用原来的版本。")
+        return lines.joined(separator: "\n")
+    }
+}
+
 public struct BrowserEngineUpdate: Sendable, Equatable, Decodable {
     public let running: Bool
     public let phase: String?
@@ -443,6 +569,19 @@ extension DaemonClient {
         _ = try await dispatchCall("POST", "/browser/engine/update", json: ["camoufox": camoufox], timeout: BrowserTimeouts.open)
     }
 
+    /// `GET /browser/engine/versions`: the version table. Asks GitHub and npm; the first time it reads a few
+    /// playwright-core packages for the Firefox they drive, so it is given time.
+    public func engineVersions() async throws -> BrowserEngineVersions {
+        try decode(BrowserEngineVersions.self, try await dispatchCall("GET", "/browser/engine/versions", timeout: 120))
+    }
+
+    /// `POST /browser/engine/update {camoufox, playwright?}`: one row of the table; `playwright` nil: the one in use stays.
+    public func installEngine(camoufox: String, playwright: String?) async throws {
+        var body = ["camoufox": camoufox]
+        if let playwright { body["playwright"] = playwright }
+        _ = try await dispatchCall("POST", "/browser/engine/update", json: body, timeout: BrowserTimeouts.open)
+    }
+
     /// `POST /browser/engine/switch`: the build that waits for the tabs to be closed, switched to now.
     public func switchEngineNow() async throws {
         _ = try await dispatchCall("POST", "/browser/engine/switch", json: [String: String](), timeout: BrowserTimeouts.open)
@@ -466,6 +605,8 @@ public protocol BrowserIdentityService: Sendable {
     func setProxy(_ proxy: BrowserProxyRequest?) async throws -> BrowserIdentity
     func browserEngine(check: Bool) async throws -> BrowserEngine
     func updateEngine(camoufox: String) async throws
+    func engineVersions() async throws -> BrowserEngineVersions
+    func installEngine(camoufox: String, playwright: String?) async throws
     func cancelEngineUpdate() async throws
     func switchEngineNow() async throws
     func restartBrowser() async throws -> BrowserIdentity
