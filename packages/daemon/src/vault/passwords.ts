@@ -57,11 +57,19 @@ const unseal = (key: Buffer, blob: Buffer): { entries: PasswordEntry[] } => {
   return JSON.parse(Buffer.concat([d.update(blob.subarray(32)), d.final()]).toString("utf8")) as { entries: PasswordEntry[] };
 };
 
-/** A site as kept: its host name, from whatever was typed (`https://github.com/login` → `github.com`). */
+/** A site as kept: its host name, and the port when one was written, from whatever was typed
+ *  (`https://github.com/login` → `github.com`, `http://192.168.1.5:8080/admin` → `192.168.1.5:8080`). The port was
+ *  dropped before (user #248, 2026-12-08: 我写的端口都给我省略掉了); a port the scheme has anyway (`https://x:443`)
+ *  is kept too, as written. */
 export function siteOf(raw: string): string | null {
   const t = raw.trim().toLowerCase();
   if (!t) return null;
-  try { return new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(t) ? t : `https://${t}`).hostname || null; } catch { return null; }
+  try {
+    const host = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(t) ? t : `https://${t}`).hostname;
+    if (!host) return null;
+    const port = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/?#]*@)?(?:\[[^\]]*\]|[^:/?#]*):(\d{1,5})(?:[/?#]|$)/.exec(t)?.[1];
+    return port && Number(port) <= 65535 ? `${host}:${Number(port)}` : host;
+  } catch { return null; }
 }
 
 const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";

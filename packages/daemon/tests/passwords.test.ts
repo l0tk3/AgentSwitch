@@ -43,6 +43,14 @@ describe("the book", () => {
     expect(/[^A-Za-z0-9]/.test(generatePassword(16, false))).toBe(false);
     expect(siteOf("HTTPS://Mail.Example.com/inbox")).toBe("mail.example.com");
     expect(siteOf("")).toBeNull();
+    // A port written is kept (user #248); a path never is.
+    expect(siteOf("http://192.168.1.5:8080/admin")).toBe("192.168.1.5:8080");
+    expect(siteOf("nas.local:5001")).toBe("nas.local:5001");
+    expect(siteOf("https://Example.com:443/x")).toBe("example.com:443");
+    expect(siteOf("user:pw@host.example:22")).toBe("host.example:22");
+    expect(siteOf("[::1]:3000")).toBe("[::1]:3000");
+    expect(siteOf("example.com:99999")).toBeNull();
+    expect(siteOf("example.com/a:80")).toBe("example.com");
   });
 
   it("imports the CSV exports of browsers and password managers, an entry again replacing itself", () => {
