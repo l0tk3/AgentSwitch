@@ -10,21 +10,16 @@ import kotlinx.serialization.json.JsonObject
 
 object RoomLife {
     /**
-     * When a room dissolves by itself, said from [now]: `23 分钟后解散` under an hour, `5 小时后解散` under a day,
-     * else `3 天后解散`; null when it does not.
+     * When a room dissolves by itself, said from [now] as the Mac says it (`Room.endsSays`): the minutes left, rounded,
+     * at least 1 — `23 分钟后解散`; from 60 of them the hours, rounded — `5 小时后解散`; from 24 of those the days —
+     * `3 天后解散`. Null when it does not.
      */
     fun says(endsAt: Long?, now: Long): String? {
         endsAt ?: return null
-        val left = endsAt - now
-        if (left <= 0) return "即将解散"
-        val minute = 60_000L
-        val hour = 60 * minute
-        val day = 24 * hour
-        return when {
-            left < hour -> "${((left + minute - 1) / minute).coerceIn(1, 59)} 分钟后解散"
-            left < day -> "${left / hour} 小时后解散"
-            else -> "${left / day} 天后解散"
-        }
+        val min = maxOf(1L, Math.round((endsAt - now) / 60_000.0))
+        if (min < 60) return "$min 分钟后解散"
+        val h = Math.round(min / 60.0)
+        return if (h < 24) "$h 小时后解散" else "${Math.round(h / 24.0)} 天后解散"
     }
 
     /** The banner over an ended member or several: `@a @b 的会话已经结束。`; null when none has ended. */

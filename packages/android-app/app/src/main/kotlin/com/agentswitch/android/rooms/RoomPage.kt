@@ -141,10 +141,13 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     val endsAt = detail?.room?.endsAt
     LaunchedEffect(endsAt) {
-        // Woken where the words change: as the time left crosses a whole minute.
-        while (endsAt != null) { now = System.currentTimeMillis(); delay(Math.floorMod(endsAt - now, 60_000L).let { if (it == 0L) 60_000L else it } + 50) }
+        // Woken where the words can change: the minutes left are rounded, so as it crosses a half minute.
+        while (endsAt != null) { now = System.currentTimeMillis(); delay(Math.floorMod(endsAt - now - 30_000L, 60_000L).let { if (it == 0L) 60_000L else it } + 50) }
     }
     var resuming by remember { mutableStateOf(false) }
+    // What a Resume could not bring back (`@handle：error`): kept by the banner (the room's own error line is cleared by
+    // each read of the room) until the next Resume or the banner goes.
+    var resumeFailed by remember { mutableStateOf<String?>(null) }
 
     WhileStarted(app.connection.endpoint) {
         var had = -1
@@ -304,17 +307,16 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
             // Members whose sessions have ended (the Mac's `needs`): all brought back at once, each failure said.
             val ended = detail?.let { RoomLife.endedSays(it) }
             if (detail != null && ended != null) {
-                EndedBanner(ended, RoomLife.resumeWord(RoomLife.ended(detail).size), enabled = !resuming) {
+                EndedBanner(ended, RoomLife.resumeWord(RoomLife.ended(detail).size), resumeFailed, enabled = !resuming) {
                     resuming = true
+                    resumeFailed = null
                     scope.launch {
-                        var failed: String? = null
-                        model.run(app.api) { api -> failed = api.resumeRoom(id).problem }
-                        // Said after the room is read again (a read that goes well clears what was said).
-                        failed?.let { model.error = it }
+                        model.run(app.api) { api -> resumeFailed = api.resumeRoom(id).problem }
                         resuming = false
                     }
                 }
             }
+            LaunchedEffect(ended == null) { if (ended == null) resumeFailed = null }
             // A task that can not go on says what it waits for, where its messages are read.
             if (task != null && task.state == RoomTaskState.Blocked) BlockedNotice(task) { tasks(opening = task.n) }
             ErrorText(model.error, { model.error = null }, Modifier.padding(horizontal = Theme.Space.l, vertical = 6.dp))
@@ -377,13 +379,14 @@ private fun PausedBanner(resume: () -> Unit) {
 
 /** Members whose sessions have ended: `Resume` / `Resume All` brings them back in the same session and folder. */
 @Composable
-private fun EndedBanner(text: String, word: String, enabled: Boolean, resume: () -> Unit) {
+private fun EndedBanner(text: String, word: String, failed: String?, enabled: Boolean, resume: () -> Unit) {
     Column(Modifier.fillMaxWidth().background(Theme.waiting.copy(alpha = 0.14f))) {
         Row(Modifier.fillMaxWidth().padding(horizontal = Theme.Space.l, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             SeatStateMark(com.agentswitch.kit.api.SeatState.Exited)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(text, color = Theme.ink, style = plain(13), maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(RoomLife.resumeHelp, color = Theme.secondaryInk, style = plain(11), maxLines = 2)
+                if (failed != null) Text(failed, color = Theme.failed, style = plain(12), maxLines = 6, overflow = TextOverflow.Ellipsis)
             }
             SquareButton(word, resume, prominent = true, expand = false, enabled = enabled)
         }

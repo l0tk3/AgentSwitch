@@ -17,16 +17,17 @@ class RoomLifeTests {
     private val min = 60_000L
 
     @Test
-    fun dissolvesInMinutesHoursOrDays() {
+    fun dissolvesInMinutesHoursOrDaysRoundedAsTheMacSaysIt() {
         assertNull(RoomLife.says(null, now))
         assertEquals("23 分钟后解散", RoomLife.says(now + 23 * min, now))
-        assertEquals("23 分钟后解散", RoomLife.says(now + 22 * min + 30_000, now))
+        assertEquals("23 分钟后解散", RoomLife.says(now + 22 * min + 31_000, now))
         assertEquals("1 分钟后解散", RoomLife.says(now + 5_000, now))
-        assertEquals("59 分钟后解散", RoomLife.says(now + 60 * min - 1, now))
-        assertEquals("1 小时后解散", RoomLife.says(now + 60 * min, now))
-        assertEquals("5 小时后解散", RoomLife.says(now + 5 * 60 * min + 59 * min, now))
-        assertEquals("3 天后解散", RoomLife.says(now + 3 * 24 * 60 * min + 1, now))
-        assertEquals("即将解散", RoomLife.says(now - 1, now))
+        assertEquals("1 分钟后解散", RoomLife.says(now - 1, now))
+        assertEquals("59 分钟后解散", RoomLife.says(now + 59 * min, now))
+        assertEquals("1 小时后解散", RoomLife.says(now + 60 * min - 1, now))
+        assertEquals("2 小时后解散", RoomLife.says(now + 119 * min, now))
+        assertEquals("5 小时后解散", RoomLife.says(now + 5 * 60 * min, now))
+        assertEquals("3 天后解散", RoomLife.says(now + 3 * 24 * 60 * min, now))
     }
 
     @Test
