@@ -232,6 +232,11 @@ private struct RoomListRow: View {
                 if room.desk { RoomDeskTag() }
                 Spacer(minLength: 6)
                 if room.paused { Text("Paused").mono(11).foregroundStyle(Theme.inkDim) }
+                // Dissolved on its own at a date (dispatch-rooms/phones.md §2): a small hourglass, said in words to VoiceOver.
+                if let endsAt = room.endsAt {
+                    LookGlyph(glyph: "⧗", symbol: "hourglass", size: 11, weight: .regular).foregroundStyle(Theme.inkDim)
+                        .accessibilityLabel(RoomLifetime.says(endsAt: endsAt))
+                }
                 if room.attention > 0 { Text("⚠ \(room.attention)").mono(11).foregroundStyle(Theme.waiting).accessibilityLabel("\(room.attention) 件事等你处理") }
                 if room.unread > 0 { count }
             }

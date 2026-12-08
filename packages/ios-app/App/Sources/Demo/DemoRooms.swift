@@ -3,7 +3,7 @@ import AgentSwitchKit
 import Foundation
 import UIKit
 
-/// The sample screens' rooms (`-uiDemo YES -uiDemoScreen rooms|room|roompaused|roomrounds|roomnotes|roomtasks|roomtaskadd|roomfiles|roommembers|roomcard|roomadd|roomnew`):
+/// The sample screens' rooms (`-uiDemo YES -uiDemoScreen rooms|room|roompaused|roomended|roomrounds|roomnotes|roomtasks|roomtaskadd|roomfiles|roommembers|roomcard|roomadd|roomnew`):
 /// made up, as the Mac would give them.
 enum DemoRooms {
     static let roomId = "a1b2c3d4e5"
@@ -21,7 +21,7 @@ enum DemoRooms {
            "last":{"seq":9,"from":"dispatch","text":"@you 已经开了 2 个会话去做订阅页，进度在「接口联调」里。","at":\(now - 60_000)},"unread":1,"forYou":true},
           {"id":"\(roomId)","name":"接口联调","topic":"让手机上的 Stash 和 Clash 拉到适配的配置","paused":false,"createdAt":1,"members":7,"faces":[],
            "last":{"seq":38,"from":"daemon","text":"@you 两个版本都用真的 mihomo 内核验过了。","at":\(now - 120_000)},"unread":2,"forYou":true,"tasks":{"todo":3,"doing":1,"done":2},"attention":3},
-          {"id":"b1b2c3d4e5","name":"demo-app 发布","topic":"","paused":true,"createdAt":2,"members":3,"faces":[],
+          {"id":"b1b2c3d4e5","name":"demo-app 发布","topic":"","paused":true,"createdAt":2,"endsAt":\(now + 3 * 86_400_000 - 600_000),"members":3,"faces":[],
            "last":{"seq":12,"from":"you","text":"@all 先停一下，等我看完迁移脚本","at":\(now - 3_600_000)},"unread":0,"forYou":false},
           {"id":"c1b2c3d4e5","name":"文档整理","topic":"把 v0 文档里过期的段落标出来","paused":false,"createdAt":3,"members":2,"faces":[],"last":null,"unread":0,"forYou":false,"rounds":7,"attention":1},
           {"id":"d1b2c3d4e5","name":"安卓 Classic","topic":"","paused":false,"createdAt":4,"members":3,"faces":[],
@@ -55,15 +55,18 @@ enum DemoRooms {
         }
         let paused = screen == "roompaused"
         let rounds = screen == "roomrounds" ? "7" : "null"
+        // `roomended`: two sessions ended (the Resume All banner), and the room dissolved on its own in five hours.
+        let ended = screen == "roomended"
+        let ends = ended ? ",\"endsAt\":\(now + 5 * 3_600_000 - 120_000)" : ""
         return decode("""
-        {"room":{"id":"\(roomId)","name":"接口联调","topic":"让手机上的 Stash 和 Clash 拉到适配的配置","paused":\(paused),"createdAt":1,"createdBy":"you","lastSeq":39,"readSeq":35,"rounds":\(rounds),"roundsLimit":6},
+        {"room":{"id":"\(roomId)","name":"接口联调","topic":"让手机上的 Stash 和 Clash 拉到适配的配置","paused":\(paused),"createdAt":1,"createdBy":"you","lastSeq":39,"readSeq":35,"rounds":\(rounds),"roundsLimit":6\(ends)},
          "seats":[
           {"handle":"you","kind":"user","terminal":null,"face":null,"joinedAt":1,"addedBy":"you","canAdd":true,"byAgent":false,"left":null,"state":null,"card":null},
           \(seat("daemon", "#.#.# .###. ##.## .###. #.#.#", 0, "busy", agent: "claude-code", model: "claude-fable-5-2", profile: "Work", dot: "violet", canAdd: true)),
-          \(seat("mac-app", "##.## #...# ..#.. #.#.# .###.", 2, "idle", agent: "claude-code", model: "claude-opus-5-5", profile: "Work", dot: "violet")),
+          \(seat("mac-app", "##.## #...# ..#.. #.#.# .###.", 2, ended ? "exited" : "idle", agent: "claude-code", model: "claude-opus-5-5", profile: "Work", dot: "violet")),
           \(seat("ios-app", ".###. #.#.# ##### ..#.. ##.##", 6, "waiting", agent: "codex", model: "gpt-6-sol", profile: nil, dot: nil)),
           \(seat("android", "#...# .#.#. ##.## #.#.# .###.", 4, "limited", agent: "opencode", model: "deepseek-flash", profile: "Side", dot: "mint", byAgent: true, by: "daemon")),
-          \(seat("web", "..#.. .###. #.#.# ##.## #...#", 8, "signed_out", agent: "claude-code", model: "claude-sonnet-5-5", profile: "Old", dot: "sand")),
+          \(seat("web", "..#.. .###. #.#.# ##.## #...#", 8, ended ? "exited" : "signed_out", agent: "claude-code", model: "claude-sonnet-5-5", profile: "Old", dot: "sand")),
           \(seat("gate", "##.## ..#.. #.#.# ##### .#.#.", 9, "reconnecting", agent: "pi", model: "deepseek-flash", profile: nil, dot: nil))],
          "messages":[
           {"seq":31,"from":"you","to":["daemon"],"text":"@daemon 手机的订阅接口定了吗？","at":\(now - 86_400_000 - 600_000)},

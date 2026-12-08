@@ -10,6 +10,11 @@ public struct RoomsUnsupported: Error, Equatable { public init() {} }
 
 private struct CreateRoomBody: Encodable { let name: String; let topic: String?; let terminals: [String]? }
 private struct UpdateRoomBody: Encodable { let name: String?; let topic: String?; let paused: Bool? }
+/// `{"endsAt": null}`: the date taken away, the room kept.
+private struct NoEndBody: Encodable {
+    private enum CodingKeys: String, CodingKey { case endsAt }
+    func encode(to encoder: Encoder) throws { var c = encoder.container(keyedBy: CodingKeys.self); try c.encodeNil(forKey: .endsAt) }
+}
 private struct AddSeatBody: Encodable { let terminal: String; let canAdd: Bool? }
 private struct SetSeatBody: Encodable { let canAdd: Bool }
 private struct MuteSeatBody: Encodable { let muted: Bool }
@@ -187,6 +192,17 @@ extension AgentSwitchAPI {
     @discardableResult
     public func resumeSeat(_ handle: String, in room: String) async throws -> RoomSeat {
         (try await post(["rooms", room, "seats", handle, "resume"], body: Nothing()) as ResumedSeat).seat
+    }
+
+    /// Every member whose session has ended goes on as `resumeSeat` would, at once (`Resume All`).
+    public func resumeEnded(in room: String) async throws -> RoomResumed {
+        try await send("POST", ["rooms", room, "resume"], body: Nothing(), timeout: 60)
+    }
+
+    /// `Cancel Auto-Dissolve`: the room is no longer dissolved on its own. A service from before answers 400, said as it is.
+    @discardableResult
+    public func cancelAutoDissolve(_ room: String) async throws -> RoomSummary {
+        (try await send("PATCH", ["rooms", room], body: NoEndBody()) as SummaryReply).room
     }
 
     /// Everything in every room that waits on the user's hand (等你处理), newest first.

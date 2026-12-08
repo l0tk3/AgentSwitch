@@ -42,6 +42,8 @@ struct RoomPage: View {
     /// The box has the keyboard. A plain state: the box is UIKit's text view (it takes pasted pictures), which SwiftUI's
     /// focus does not follow.
     @State private var writing = false
+    /// `Resume` / `Resume All` asked and not answered yet: its button waits.
+    @State private var resuming = false
     /// Shown as the Dispatch tab's own page (the dispatch desk), not pushed from the list: the tab bar stays, and the
     /// title is this instead of the room's name.
     private let tabTitle: String?
@@ -63,6 +65,7 @@ struct RoomPage: View {
             HairRule()
             // No word any more of sessions going back and forth without the user (§7, user #575): the Mac says none.
             if let detail, detail.room.paused { pausedBanner }
+            if let detail, !detail.ended.isEmpty { endedBanner(detail.ended) }
             if let error = model.error {
                 ErrorText(message: Binding(get: { model.error }, set: { model.error = $0 }))
                     .padding(.horizontal, Theme.Space.l).padding(.vertical, 6).id(error)
@@ -112,6 +115,10 @@ struct RoomPage: View {
                     Button("Files", systemImage: "folder") { files = true }
                     Button("Add Sessions…", systemImage: "plus") { adding = true }
                     Button("Rename…", systemImage: "pencil") { editing = true }
+                    // Dissolved by the service at `endsAt` (dispatch-rooms/phones.md §2); the date taken away here.
+                    if detail?.room.endsAt != nil {
+                        Button("Cancel Auto-Dissolve", systemImage: "hourglass") { Task { await model.run(app.api) { try await $0.cancelAutoDissolve(model.id) } } }
+                    }
                     // 解散 (user #230); not the 调度台, which goes with the dispatch turned off on the Mac.
                     if detail?.room.desk != true {
                         Section { Button("Dissolve Room…", systemImage: "trash", role: .destructive) { confirmDelete = true } }
@@ -243,7 +250,20 @@ struct RoomPage: View {
                     .mono(11).lineLimit(1)
                 } else if let detail {
                     let n = detail.sessions.count
-                    Text("\(n) \(n == 1 ? "Session" : "Sessions")\(detail.room.paused ? " · Paused" : "")").mono(11).foregroundStyle(.secondary).lineLimit(1)
+                    let line = "\(n) \(n == 1 ? "Session" : "Sessions")\(detail.room.paused ? " · Paused" : "")"
+                    if let endsAt = detail.room.endsAt {
+                        // `23 分钟后解散`, said again every minute.
+                        TimelineView(.everyMinute) { tick in
+                            // The words of when keep their room; the count gives way first.
+                            HStack(spacing: 0) {
+                                Text("\(line) · ").lineLimit(1).truncationMode(.middle)
+                                Text(RoomLifetime.says(endsAt: endsAt, now: tick.date)).lineLimit(1).fixedSize().layoutPriority(1)
+                            }
+                            .mono(11).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(line).mono(11).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
             }
         }
@@ -264,6 +284,39 @@ struct RoomPage: View {
         .padding(.vertical, 8)
         .background(Theme.waiting.opacity(0.14))
         .overlay(alignment: .bottom) { HairRule() }
+    }
+
+    /// Members whose sessions have ended (Mac RoomsPage `needs`): resumed with the same session in the same folder, the
+    /// seat kept. Who could not be says why, in the page's error line; the banner goes when their seats are back.
+    private func endedBanner(_ ended: [RoomSeat]) -> some View {
+        HStack(spacing: 10) {
+            SeatStateMark(state: .exited)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(ended.map { "@" + $0.handle }.joined(separator: " ")) 的会话已经结束。").font(.system(size: 13)).foregroundStyle(Theme.ink).lineLimit(2)
+                Text("用同一个会话、同一个目录恢复，席位不变。").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button { resumeEnded() } label: {
+                if resuming { ProgressView().controlSize(.small) } else { ButtonWord(ended.count > 1 ? "Resume All" : "Resume") }
+            }
+            .buttonStyle(SquareButtonStyle(prominent: true, expand: false))
+            .disabled(resuming)
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.vertical, 8)
+        .background(Theme.secondaryInk.opacity(0.10))
+        .overlay(alignment: .bottom) { HairRule() }
+    }
+
+    private func resumeEnded() {
+        guard !resuming else { return }
+        resuming = true
+        Task {
+            var failed: String?
+            _ = await model.run(app.api) { failed = try await $0.resumeEnded(in: model.id).says }
+            if let failed { model.error = failed }
+            resuming = false
+        }
     }
 
     private func timeline(_ detail: RoomDetail) -> some View {

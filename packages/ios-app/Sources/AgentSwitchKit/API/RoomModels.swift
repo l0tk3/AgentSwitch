@@ -606,10 +606,13 @@ public struct RoomInfo: Decodable, Sendable, Hashable, Identifiable {
     /// The dispatch desk (调度台): the user and the dispatch session; what the user says there is for the dispatch,
     /// with no `@`.
     public let desk: Bool
+    /// When the service dissolves it on its own (ms since 1970; dispatch-rooms/phones.md §2); nil: never.
+    public let endsAt: Int64?
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, lastSeq, readSeq, rounds, roundsLimit, desk }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, lastSeq, readSeq, rounds, roundsLimit, desk, endsAt }
 
-    public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, lastSeq: Int = 0, readSeq: Int = 0, rounds: Int? = nil, roundsLimit: Int = 6, desk: Bool = false) {
+    public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, lastSeq: Int = 0, readSeq: Int = 0, rounds: Int? = nil, roundsLimit: Int = 6, desk: Bool = false, endsAt: Int64? = nil) {
+        self.endsAt = endsAt
         self.desk = desk
         self.rounds = rounds
         self.roundsLimit = roundsLimit
@@ -632,6 +635,7 @@ public struct RoomInfo: Decodable, Sendable, Hashable, Identifiable {
         lastSeq = (try? c.decode(Int.self, forKey: .lastSeq)) ?? 0
         readSeq = (try? c.decode(Int.self, forKey: .readSeq)) ?? 0
         rounds = (try? c.decodeIfPresent(Int.self, forKey: .rounds)).flatMap { $0 }
+        endsAt = RoomLifetime.decode(c, .endsAt)
         roundsLimit = (try? c.decode(Int.self, forKey: .roundsLimit)) ?? 6
         desk = (try? c.decode(Bool.self, forKey: .desk)) ?? false
     }
@@ -775,11 +779,14 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
     public let attention: Int
     /// The dispatch desk (调度台): listed first.
     public let desk: Bool
+    /// When the service dissolves it on its own (ms since 1970); nil: never.
+    public let endsAt: Int64?
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, members, faces, last, unread, forYou, rounds, tasks, attention, desk }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, members, faces, last, unread, forYou, rounds, tasks, attention, desk, endsAt }
 
     public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, members: Int = 1, faces: [Sitter] = [], last: Last? = nil, unread: Int = 0, forYou: Bool = false, rounds: Int? = nil,
-                tasks: RoomTaskCounts = RoomTaskCounts(), attention: Int = 0, desk: Bool = false) {
+                tasks: RoomTaskCounts = RoomTaskCounts(), attention: Int = 0, desk: Bool = false, endsAt: Int64? = nil) {
+        self.endsAt = endsAt
         self.desk = desk
         self.attention = attention
         self.tasks = tasks
@@ -809,6 +816,7 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
         unread = (try? c.decode(Int.self, forKey: .unread)) ?? 0
         forYou = (try? c.decode(Bool.self, forKey: .forYou)) ?? false
         rounds = (try? c.decodeIfPresent(Int.self, forKey: .rounds)).flatMap { $0 }
+        endsAt = RoomLifetime.decode(c, .endsAt)
         tasks = (try? c.decode(RoomTaskCounts.self, forKey: .tasks)) ?? RoomTaskCounts()
         attention = (try? c.decode(Int.self, forKey: .attention)) ?? 0
         desk = (try? c.decode(Bool.self, forKey: .desk)) ?? false
@@ -987,4 +995,54 @@ public enum RoomMention {
         guard query(text) != nil, let at = text.lastIndex(of: "@") else { return text }
         return "\(text[..<at])@\(handle) "
     }
+}
+
+/// A room's lifetime (dispatch-rooms/phones.md §2): the service dissolves it at `endsAt` on its own; the phone only
+/// says when, and can take the date away (`Cancel Auto-Dissolve`). Setting or stretching it is the dispatch's.
+public enum RoomLifetime {
+    /// `endsAt` as a whole number of milliseconds or a fractional one; anything else, or none: never.
+    static func decode<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> Int64? {
+        if let ms = (try? c.decodeIfPresent(Int64.self, forKey: key)).flatMap({ $0 }) { return ms }
+        if let ms = (try? c.decodeIfPresent(Double.self, forKey: key)).flatMap({ $0 }), ms.isFinite { return Int64(ms) }
+        return nil
+    }
+
+    /// `23 分钟后解散`, `5 小时后解散`, `3 天后解散`; under a minute left (or past, until the service has dissolved it):
+    /// `即将解散`. Rounded up, so it never says less time than there is.
+    public static func says(endsAt: Int64, now: Date = Date()) -> String {
+        let left = Double(endsAt) / 1000 - now.timeIntervalSince1970
+        guard left >= 60 else { return "即将解散" }
+        if left < 3600 { return "\(Int((left / 60).rounded(.up))) 分钟后解散" }
+        if left < 86_400 { return "\(Int((left / 3600).rounded(.up))) 小时后解散" }
+        return "\(Int((left / 86_400).rounded(.up))) 天后解散"
+    }
+}
+
+/// What came of `Resume All` (`POST /rooms/:id/resume`): the members resumed, and those that could not be, with why.
+public struct RoomResumed: Decodable, Sendable, Hashable {
+    public struct Failed: Decodable, Sendable, Hashable {
+        public let handle: String
+        public let error: String
+        public init(handle: String, error: String) { self.handle = handle; self.error = error }
+    }
+    public let resumed: [String]
+    public let failed: [Failed]
+
+    private enum CodingKeys: String, CodingKey { case resumed, failed }
+
+    public init(resumed: [String], failed: [Failed] = []) { self.resumed = resumed; self.failed = failed }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        resumed = (try? c.decode([String].self, forKey: .resumed)) ?? []
+        failed = (try? c.decode([Failed].self, forKey: .failed)) ?? []
+    }
+
+    /// `@a：why`, a line each; nil when none failed.
+    public var says: String? { failed.isEmpty ? nil : failed.map { "@\($0.handle)：\($0.error)" }.joined(separator: "\n") }
+}
+
+extension RoomDetail {
+    /// The members whose sessions have ended (Mac RoomsPage `needs`): the `Resume` banner's.
+    public var ended: [RoomSeat] { seats.filter { !$0.isUser && $0.here && $0.state == .exited } }
 }
