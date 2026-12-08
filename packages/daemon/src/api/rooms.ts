@@ -23,6 +23,7 @@ import type { SeatCard, SeatLive, SeatState } from "../rooms/state.js";
 export type { SeatCard, SeatState } from "../rooms/state.js";
 import type { TerminalHost, TerminalInfo } from "../terminals/host.js";
 import { profileModelLists } from "./profileModels.js";
+import { LIFETIME_MAX_MS, LIFETIME_MIN_MS } from "../rooms/lifetime.js";
 import { roomOrg } from "./roomOrg.js";
 import { closeSeat, dissolveRoom, owesHandoff } from "../rooms/kit.js";
 import { parseBody, versionedJson, type ApiDeps } from "./shared.js";
@@ -115,7 +116,8 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
 }
 
 const Create = z.object({ name: z.string().max(MAX_NAME * 4), topic: z.string().max(MAX_TOPIC * 4).optional(), terminals: z.array(z.string().min(1).max(100)).max(16).optional() }).strict();
-const Update = z.object({ name: z.string().max(MAX_NAME * 4).optional(), topic: z.string().max(MAX_TOPIC * 4).optional(), paused: z.boolean().optional(), roundsLimit: z.number().int().min(2).max(100).optional() }).strict();
+// `endsAt`: the room's lifetime (rooms/lifetime.ts, user #252) — null takes it off; a time sets it (5 minutes to 30 days on).
+const Update = z.object({ name: z.string().max(MAX_NAME * 4).optional(), topic: z.string().max(MAX_TOPIC * 4).optional(), paused: z.boolean().optional(), roundsLimit: z.number().int().min(2).max(100).optional(), endsAt: z.number().int().nullable().optional() }).strict();
 const AddSeat = z.object({ terminal: z.string().min(1).max(100), canAdd: z.boolean().optional() }).strict();
 const SetSeat = z.object({ canAdd: z.boolean().optional(), muted: z.boolean().optional(), name: z.string().min(1).max(100).optional(), rewindSeen: z.literal(true).optional() }).strict()
   .refine((o) => o.canAdd !== undefined || o.muted !== undefined || o.name !== undefined || o.rewindSeen !== undefined, "nothing to change");
@@ -188,6 +190,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       id: room.id, name: room.name, topic: room.topic, paused: room.paused, createdAt: room.createdAt,
       ...(room.desk ? { desk: true } : {}),
       ...(room.byDesk ? { byDesk: true } : {}),
+      ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }),
       members: seats.length,
       // The sessions seated here: a screen that offers sessions to seat says which rooms each already sits in
       // (it may sit in several).
@@ -209,7 +212,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   };
 
   const whole = (room: Room, messages: readonly Message[]) => ({
-    room: { id: room.id, name: room.name, topic: room.topic, paused: room.paused, ...(room.desk ? { desk: true } : {}), createdAt: room.createdAt, createdBy: room.createdBy, lastSeq: room.lastSeq, readSeq: room.readSeq, rounds: roundsOf(room), roundsLimit: room.roundsLimit },
+    room: { id: room.id, name: room.name, topic: room.topic, paused: room.paused, ...(room.desk ? { desk: true } : {}), ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }), createdAt: room.createdAt, createdBy: room.createdBy, lastSeq: room.lastSeq, readSeq: room.readSeq, rounds: roundsOf(room), roundsLimit: room.roundsLimit },
     seats: seatsOf(room), messages, receipts: room.receipts, notes: room.notes, folder: rooms.folder(room.id), tasks: room.tasks, taskStats: room.taskStats, claims: rooms.claims(room.id), reads: room.reads,
   });
 
@@ -359,7 +362,11 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     if (!body.ok) return c.json({ error: body.error }, 400);
     try {
       const o = body.data;
-      const room = rooms.update(c.req.param("id"), { ...(o.name === undefined ? {} : { name: o.name }), ...(o.topic === undefined ? {} : { topic: o.topic }), ...(o.paused === undefined ? {} : { paused: o.paused }), ...(o.roundsLimit === undefined ? {} : { roundsLimit: o.roundsLimit }) });
+      if (typeof o.endsAt === "number") {
+        const left = o.endsAt - Date.now();
+        if (left < LIFETIME_MIN_MS - 60_000 || left > LIFETIME_MAX_MS + 60_000) return c.json({ error: "自动解散的时间要在 5 分钟到 30 天之后。" }, 400);
+      }
+      const room = rooms.update(c.req.param("id"), { ...(o.name === undefined ? {} : { name: o.name }), ...(o.topic === undefined ? {} : { topic: o.topic }), ...(o.paused === undefined ? {} : { paused: o.paused }), ...(o.roundsLimit === undefined ? {} : { roundsLimit: o.roundsLimit }), ...(o.endsAt === undefined ? {} : { endsAt: o.endsAt }) });
       deps.roomsChanged?.(room.id);
       return c.json({ room: summary(room) });
     } catch (err) { return refused(c, err); }

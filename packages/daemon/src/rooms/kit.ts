@@ -6,6 +6,7 @@
 
 import { statSync } from "node:fs";
 import type { RoomDelivery } from "./delivery.js";
+import { leftIn, lifetimeOf } from "./lifetime.js";
 import { YOU } from "./names.js";
 import { agentName, STATE_MEETS, type SeatLookup } from "./state.js";
 import { classicFrom, defaultBg, LIBRARY_SAYS, pixelFrom, type ClassicAvatar, type PixelAvatar } from "./avatars.js";
@@ -124,11 +125,12 @@ const TOOLS: readonly KitTool[] = [
 const ORG_TOOLS: readonly KitTool[] = [
   {
     name: "room_admin",
-    description: "For a room's admin. `sessions` (search, limit): running sessions and ones that can be resumed. `profiles`, `models` (agent), `check` (agent, profile). `add`: bring a session in — `terminal` (running), or `agent` + `cwd` (new; profile, model, mode — default bypass), or `agent` + `resume` + `cwd`. It joins knowing nothing: then room_post it what you need. Before adding, ask whether you can say what each part hands over and neither waits for the other; if not, the work is not ready to split. You may start at most " + MAX_STARTED + " sessions. `resume`, `mute`, `unmute`, `kick`, `end` (closes a session a session started; its conversation kept), `delete` (and its record) — with `handle` (`resume` all: every ended one). `create`: a new room (name, topic; `terminals` to bring in). `dissolve` (room): gone, sessions started for it ended. `rooms`: every room.",
+    description: "For a room's admin. `sessions` (search, limit): running sessions and ones that can be resumed. `profiles`, `models` (agent), `check` (agent, profile). `add`: bring a session in — `terminal` (running), or `agent` + `cwd` (new; profile, model, mode — default bypass), or `agent` + `resume` + `cwd`. It joins knowing nothing: then room_post it what you need. Before adding, ask whether you can say what each part hands over and neither waits for the other; if not, the work is not ready to split. You may start at most " + MAX_STARTED + " sessions. `resume`, `mute`, `unmute`, `kick`, `end` (closes a session a session started; its conversation kept), `delete` (and its record) — with `handle` (`resume` all: every ended one). `create`: a new room (name, topic; `terminals` to bring in; `lifetime`: 2h, 3d). `dissolve` (room): gone, sessions started for it ended. `rooms`: every room. `lifetime` (room, lifetime or off): dissolved by itself then. Dispatch only: `join`, `leave` (room); `read` (room; after, limit); `search` (search; room, limit) in every room.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["sessions", "profiles", "models", "check", "add", "resume", "mute", "unmute", "kick", "end", "delete", "create", "dissolve", "rooms"] },
+        action: { type: "string", enum: ["sessions", "profiles", "models", "check", "add", "resume", "mute", "unmute", "kick", "end", "delete", "create", "dissolve", "rooms", "lifetime", "join", "leave", "read", "search"] },
+        lifetime: { type: "string" }, after: { type: "integer" },
         handle: { type: "string" }, terminal: { type: "string" }, terminals: { type: "array", items: { type: "string" } }, agent: { type: "string", enum: ["claude-code", "codex", "opencode", "pi", "grok", "agy"] },
         cwd: { type: "string" }, profile: { type: "string" }, model: { type: "string" }, mode: { type: "string", enum: ["manual", "auto", "bypass"] },
         resume: { type: "string" }, name: { type: "string" }, topic: { type: "string" }, search: { type: "string" }, limit: { type: "integer" },
@@ -183,6 +185,11 @@ const readBy = (m: Message, me: string, reads: Readonly<Record<string, readonly 
 };
 const int = (v: unknown): number | undefined => (typeof v === "number" && Number.isInteger(v) ? v : typeof v === "string" && /^\d+$/.test(v) ? Number(v) : undefined);
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+/** One message on a line for the dispatch's reading: `#12 @a → @b (5m ago): text`, cut at `max` characters. */
+const lineOf = (m: Message, max: number): string => {
+  const text = m.deleted ? "（已删除）" : m.text.length > max ? `${m.text.slice(0, max)}…` : m.text;
+  return `#${m.seq} @${m.from}${m.to.length ? ` → ${m.to.map((h) => `@${h}`).join(" ")}` : ""} (${new Date(m.at).toISOString().slice(0, 16).replace("T", " ")} UTC): ${text.replace(/\n/g, "\n  ")}`;
+};
 
 /** What it takes to bring the conversation behind an ended seat back (§6.2): the session the seat kept while its
  *  terminal lived. Throws a RoomError when it kept none. */
@@ -423,19 +430,21 @@ export class RoomKit {
       case "rooms": {
         const mine = new Set(this.o.store.roomsOf(terminal).map((s) => s.room.id));
         const all = this.o.store.list();
-        return [`${all.length} room${all.length === 1 ? "" : "s"}:`, ...all.map((r) => `"${r.name}" (${r.id})${mine.has(r.id) ? " — you sit here" : ""} · ${r.seats.filter((s) => s.left === undefined).length} members${r.paused ? " · paused" : ""}${r.topic ? `\n  ${r.topic}` : ""}`)].join("\n");
+        return [`${all.length} room${all.length === 1 ? "" : "s"}:`, ...all.map((r) => `"${r.name}" (${r.id})${mine.has(r.id) ? " — you sit here" : ""} · ${r.seats.filter((s) => s.left === undefined).length} members${r.paused ? " · paused" : ""}${r.endsAt === undefined ? "" : ` · dissolved by itself in ${leftIn(r.endsAt - now)}`}${r.topic ? `\n  ${r.topic}` : ""}`)].join("\n");
       }
       case "create": {
         const me = this.o.store.roomsOf(terminal).find((s) => s.seat.canAdd)!;
         const live = this.o.seat(terminal);
         const { mode: _mode, node: _node, ...was } = live?.card ?? { ...me.seat.was!, mode: null, node: null };
         const topic = str(args.topic);
-        const room = this.o.store.create({ name: typeof args.name === "string" ? args.name : "", ...(topic ? { topic } : {}), by: me.seat.handle,
+        const life = args.lifetime === undefined ? null : lifetimeOf(String(args.lifetime));
+        if (typeof life === "string") throw new RoomError(400, life);
+        const room = this.o.store.create({ name: typeof args.name === "string" ? args.name : "", ...(topic ? { topic } : {}), by: me.seat.handle, ...(life === null ? {} : { endsAt: now + life }),
           // The dispatch's own rooms are listed with its desk (user #500).
           byDesk: this.o.store.roomsOf(terminal).some((s) => s.room.desk === true) });
         const seat = this.o.store.seat(room.id, { terminal, was, canAdd: true, by: me.seat.handle });
         this.o.changed?.(room.id);
-        const made = `Room "${room.name}" (${room.id}) made; you sit in it as @${seat.handle}. The user is a member (@you).`;
+        const made = `Room "${room.name}" (${room.id}) made; you sit in it as @${seat.handle}. The user is a member (@you).${room.endsAt === undefined ? "" : ` It is dissolved by itself in ${leftIn(room.endsAt - now)}, with the sessions you start for it.`}`;
         // Made with its members at once (拉群, user #230): each running session named is brought in.
         const bring = Array.isArray(args.terminals) ? [...new Set(args.terminals.filter((t): t is string => typeof t === "string" && t !== terminal))] : [];
         if (!bring.length) return `${made} Bring sessions in with room_admin { action: "add", room: "${room.id}"). You sit in more than one room now: name the room in each call.`;
@@ -444,6 +453,39 @@ export class RoomKit {
           try { said.push(await this.add(org, terminal, { room: room.id, terminal: t })); } catch (err) { said.push(`${t}: not brought in — ${err instanceof Error ? err.message : String(err)}`); }
         }
         return [made, ...said, `You sit in more than one room now: name the room ("${room.id}") in each call.`].join("\n");
+      }
+      case "lifetime": {
+        const { room, seat: me } = this.where(terminal, str(args.room));
+        if (!me.canAdd) throw new RoomError(403, NOT_ALLOWED);
+        if (room.desk) throw new RoomError(409, "调度台 is not dissolved by itself.");
+        const life = lifetimeOf(String(args.lifetime ?? ""));
+        if (typeof life === "string") throw new RoomError(400, life);
+        this.o.store.update(room.id, { endsAt: life === null ? null : now + life });
+        this.o.changed?.(room.id);
+        return life === null ? `"${room.name}" is not dissolved by itself any more.` : `"${room.name}" is dissolved by itself in ${leftIn(life)}, with the sessions started for it; the room is told 10 minutes before.`;
+      }
+      case "join": case "leave": case "read": case "search": {
+        // The dispatch's alone (user #252: dispatch 应该可以看到所有的群聊信息，然后必要的时候进行检索；也可以进已有的群聊发调度信息).
+        const desk = this.o.store.roomsOf(terminal).find((s) => s.room.desk === true);
+        if (!desk) throw new RoomError(403, "Only the dispatch (调度台) can join, read or search rooms it does not sit in.");
+        if (action === "search") return this.searchRooms(str(args.search), str(args.room), int(args.limit));
+        const room = this.anyRoom(str(args.room));
+        if (action === "read") return this.readRoom(room, int(args.after), int(args.limit));
+        if (action === "leave") {
+          if (room.desk) throw new RoomError(409, "The dispatch does not leave 调度台.");
+          const mine = room.seats.find((s) => s.terminal === terminal && s.left === undefined);
+          if (!mine) return `You do not sit in "${room.name}".`;
+          // Its own seat: no admin need agree (the store asks for one when a seat is put out by someone else).
+          this.o.store.unseat(room.id, mine.handle, YOU);
+          this.o.changed?.(room.id);
+          return `You left "${room.name}". room_admin read still shows it; join to speak there again.`;
+        }
+        if (room.seats.some((s) => s.terminal === terminal && s.left === undefined)) return `You sit in "${room.name}" already. Name the room ("${room.id}") in each call.`;
+        const live = this.o.seat(terminal);
+        const { mode: _mode, node: _node, ...was } = live?.card ?? { ...desk.seat.was!, mode: null, node: null };
+        const seat = this.o.store.seat(room.id, { terminal, was, canAdd: false, by: desk.seat.handle });
+        this.o.changed?.(room.id);
+        return `You sit in "${room.name}" (${room.id}) now as @${seat.handle}, a member (not its admin): room_post there to speak, naming the room ("${room.id}") in each call. room_admin read gives what was said before you came.`;
       }
       case "dissolve": {
         const { room, seat: me } = this.where(terminal, str(args.room));
@@ -587,6 +629,36 @@ export class RoomKit {
       }
       default: throw new RoomError(400, "room_admin: action is resume, mute, unmute, kick, end or delete.");
     }
+  }
+
+  /** Any room on this service, by its id or its name. */
+  private anyRoom(named: string | undefined): Room {
+    if (!named) throw new RoomError(400, "Say which room with `room` (its id or name; room_admin rooms lists them).");
+    const wanted = named.toLowerCase();
+    const found = this.o.store.list().filter((r) => r.id === wanted || r.name.toLowerCase() === wanted);
+    if (found.length === 1) return found[0]!;
+    throw new RoomError(found.length ? 400 : 404, found.length ? `${found.length} rooms are called "${named}": say its id.` : `There is no room "${named}" (room_admin rooms lists them).`);
+  }
+
+  /** A room's messages as the dispatch reads them: the last `limit`, or `limit` after message `after`. */
+  private readRoom(room: Room, after: number | undefined, limit: number | undefined): string {
+    const n = Math.min(Math.max(limit ?? 30, 1), 100);
+    const list = after === undefined ? this.o.store.messages(room.id, { limit: n }) : this.o.store.messages(room.id, { after, limit: n });
+    const head = `"${room.name}" (${room.id}) · ${room.seats.filter((s) => s.left === undefined).map((s) => `@${s.handle}`).join(" ")} · ${room.lastSeq} messages${room.topic ? `\n${room.topic}` : ""}`;
+    if (!list.length) return `${head}\n(no messages${after === undefined ? "" : ` after #${after}`})`;
+    const more = list[list.length - 1]!.seq < room.lastSeq ? `\n(more: after ${list[list.length - 1]!.seq})` : "";
+    return [head, ...list.map((m) => lineOf(m, 2000))].join("\n") + more;
+  }
+
+  /** Messages of every room (or one) that hold `text`, newest first. */
+  private searchRooms(text: string | undefined, named: string | undefined, limit: number | undefined): string {
+    if (!text) throw new RoomError(400, "room_admin search needs `search`: the words to look for.");
+    const n = Math.min(Math.max(limit ?? 20, 1), 50);
+    const rooms = named ? [this.anyRoom(named)] : this.o.store.list();
+    const hits = rooms.flatMap((r) => this.o.store.search(r.id, text, n).map((m) => ({ r, m }))).sort((a, b) => b.m.at - a.m.at).slice(0, n);
+    if (!hits.length) return `Nothing said holds "${text}"${named ? ` in "${rooms[0]!.name}"` : " in any room"}.`;
+    return [`${hits.length} message${hits.length === 1 ? "" : "s"} hold "${text}" (room_admin read with the room and after = seq − 1 gives one in its place):`,
+      ...hits.map(({ r, m }) => `"${r.name}" (${r.id}) ${lineOf(m, 300)}`)].join("\n");
   }
 
   private where(terminal: string, named: string | undefined): { room: Room; seat: Seat } {

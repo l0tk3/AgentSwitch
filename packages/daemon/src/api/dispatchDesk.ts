@@ -44,8 +44,9 @@ export type DeskSettings = z.infer<typeof DeskSettings>;
 
 const DEFAULTS: DeskSettings = { on: false, agent: "claude-code", profile: null, model: null, mode: "bypass", maxStarted: DESK_MAX_STARTED };
 
-/** The working instructions a new dispatch folder starts with; the user's to change. */
-export const DEFAULT_INSTRUCTIONS = `# 调度的工作说明
+/** The instructions a new folder got from 2026-11-24 to 2026-12-08: a folder that still has exactly these gets the
+ *  new ones (DEFAULT_INSTRUCTIONS adds what the dispatch can do since: join, read, search, lifetime). */
+const INSTRUCTIONS_BEFORE_1208 = `# 调度的工作说明
 
 你是 AgentSwitch 的调度（dispatch）。你不写代码、不改文件；你管人：开房间、拉会话或开新会话、把活分清楚写进任务表、盯进度、向用户汇报。
 
@@ -80,6 +81,9 @@ export const DEFAULT_INSTRUCTIONS = `# 调度的工作说明
 - 你只有自己的对话历史和各房间的共享文件夹可以回头查。重要的决定写进房间的任务表或笔记，不能只记在你脑子里。
 - 这个文件夹里若有 \`handoff.md\`，那是上一个调度留给你的交接，开始时先读它。
 `;
+/** The working instructions a new dispatch folder starts with; the user's to change. */
+export const DEFAULT_INSTRUCTIONS = INSTRUCTIONS_BEFORE_1208.replace("- 事情做完之后房间留着，以后同类的事接着用；为它新开的会话活干完了就结束掉（end，对话记录保留，下次可以恢复）。只有用户说不要了才解散（room_admin dissolve）。", "- 事情做完之后房间留着，以后同类的事接着用；为它新开的会话活干完了就结束掉（end，对话记录保留，下次可以恢复）。只有用户说不要了才解散（room_admin dissolve）。" + "\n- 所有房间你都能看：room_admin read（room，可带 after、limit）读一个房间的消息，不用进去；room_admin search（search，可带 room）在所有房间的消息里查。用户问“之前谁说过 xx”“那个群进展怎样”，先查再答。\n- 要在一个你没开的房间里说话（发调度信息、催进度），用 room_admin join（room）进去，作为普通成员发言；那里的管理员还是原来的。说完不用一直坐着，用 room_admin leave（room）离开。\n- 临时性的事开房间时给它定生命周期：room_admin create 带 lifetime（如 2h、3d），或事后 room_admin lifetime（room，lifetime；\"off\" 取消）。到期前 10 分钟房间里会提醒一句，到期自动解散，你为它新开的会话一起结束（对话记录留着），拉进来的不受影响。用户可以在房间菜单里取消。长期在用的房间不要设。");
+
 
 /** The instructions as they were first written (2026-11-24): a folder that still has exactly these gets the new ones;
  *  one the user changed is theirs and is left alone. */
@@ -205,7 +209,7 @@ export class DispatchDesk {
     const folder = this.folder();
     mkdirSync(folder, { recursive: true });
     if (!existsSync(this.instructionsPath())) writeFileSync(this.instructionsPath(), DEFAULT_INSTRUCTIONS, { mode: 0o644 });
-    else { try { if (readFileSync(this.instructionsPath(), "utf8") === INSTRUCTIONS_OF_1124) writeFileSync(this.instructionsPath(), DEFAULT_INSTRUCTIONS, { mode: 0o644 }); } catch { /* as it is */ } }
+    else { try { if ([INSTRUCTIONS_OF_1124, INSTRUCTIONS_BEFORE_1208].includes(readFileSync(this.instructionsPath(), "utf8"))) writeFileSync(this.instructionsPath(), DEFAULT_INSTRUCTIONS, { mode: 0o644 }); } catch { /* as it is */ } }
     const claude = join(folder, "CLAUDE.md");
     if (!existsSync(claude)) writeFileSync(claude, "@AGENTS.md\n", { mode: 0o644 });
     const trusted = loadTrustedFolders(this.o.home);

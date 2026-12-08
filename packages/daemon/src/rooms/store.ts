@@ -178,6 +178,11 @@ export type Room = {
   readonly desk?: true;
   /** Made by the dispatch (user #500): listed with the desk, under Dispatch. */
   readonly byDesk?: true;
+  /** When it is dissolved by itself (its lifetime, user #252, 2026-12-08): set by the dispatch, taken off by the user.
+   *  Absent: it stays until someone dissolves it. */
+  readonly endsAt?: number;
+  /** The room was told, a while before `endsAt`, that it ends then (once per `endsAt`). */
+  readonly endsTold?: true;
   readonly seats: readonly Seat[];
   /** The last message's number; 0 before the first. */
   readonly lastSeq: number;
@@ -432,7 +437,7 @@ export class RoomStore {
   /** Whether a terminal's session may bring sessions in: its switch is on in a room it sits in (§6). */
   mayAdd(terminal: string): boolean { return this.roomsOf(terminal).some((s) => s.seat.canAdd); }
 
-  create(o: { readonly name: string; readonly topic?: string; readonly by?: string; readonly desk?: boolean; readonly byDesk?: boolean }): Room {
+  create(o: { readonly name: string; readonly topic?: string; readonly by?: string; readonly desk?: boolean; readonly byDesk?: boolean; readonly endsAt?: number }): Room {
     if (this.all().size >= MAX_ROOMS) throw new RoomError(409, `房间最多 ${MAX_ROOMS} 个，先删掉不用的`);
     const name = clean(o.name, MAX_NAME);
     if (!name) throw new RoomError(400, "房间要有名字");
@@ -440,17 +445,28 @@ export class RoomStore {
     while (this.all().has(id)) id = randomBytes(5).toString("hex");
     const at = this.now();
     const you: Seat = { handle: YOU, kind: "user", face: null, joinedAt: at, addedBy: YOU, canAdd: true, byAgent: false };
-    const room: Room = { id, name, topic: clean(o.topic ?? "", MAX_TOPIC), createdAt: at, createdBy: o.by ?? YOU, paused: false, ...(o.desk ? { desk: true as const } : {}), ...(o.byDesk ? { byDesk: true as const } : {}), seats: [you], lastSeq: 0, readSeq: 0, roundsLimit: ROUNDS_LIMIT, roundsFrom: 0, notes: null, tasks: [], lastTask: 0, claims: [], stats: {}, taskStats: {}, reads: {}, readsFrom: 0, renames: {}, receipts: {} };
+    const room: Room = { id, name, topic: clean(o.topic ?? "", MAX_TOPIC), createdAt: at, createdBy: o.by ?? YOU, paused: false, ...(o.desk ? { desk: true as const } : {}), ...(o.byDesk ? { byDesk: true as const } : {}), ...(o.endsAt !== undefined && !o.desk ? { endsAt: o.endsAt } : {}), seats: [you], lastSeq: 0, readSeq: 0, roundsLimit: ROUNDS_LIMIT, roundsFrom: 0, notes: null, tasks: [], lastTask: 0, claims: [], stats: {}, taskStats: {}, reads: {}, readsFrom: 0, renames: {}, receipts: {} };
     this.save(room);
     return room;
   }
 
-  update(id: string, o: { readonly name?: string; readonly topic?: string; readonly paused?: boolean; readonly roundsLimit?: number }): Room {
+  update(id: string, o: { readonly name?: string; readonly topic?: string; readonly paused?: boolean; readonly roundsLimit?: number; readonly endsAt?: number | null }): Room {
     const room = this.get(id);
     const name = o.name === undefined ? room.name : clean(o.name, MAX_NAME);
     if (!name) throw new RoomError(400, "房间要有名字");
+    if (typeof o.endsAt === "number" && room.desk) throw new RoomError(409, "调度台不会自己解散。");
     const roundsLimit = o.roundsLimit === undefined ? room.roundsLimit : Math.min(Math.max(Math.floor(o.roundsLimit), 2), 100);
-    return this.save({ ...room, name, topic: o.topic === undefined ? room.topic : clean(o.topic, MAX_TOPIC), paused: o.paused ?? room.paused, roundsLimit });
+    // A new end, or none: told again before it (`endsTold` goes).
+    const { endsAt: _endsAt, endsTold: _endsTold, ...rest } = room;
+    const ends = o.endsAt === undefined ? (room.endsAt === undefined ? {} : { endsAt: room.endsAt, ...(room.endsTold ? { endsTold: true as const } : {}) })
+      : o.endsAt === null ? {} : { endsAt: o.endsAt };
+    return this.save({ ...rest, ...ends, name, topic: o.topic === undefined ? room.topic : clean(o.topic, MAX_TOPIC), paused: o.paused ?? room.paused, roundsLimit });
+  }
+
+  /** The room has been told that it ends at its `endsAt`. */
+  toldEnds(id: string): Room {
+    const room = this.get(id);
+    return room.endsAt === undefined ? room : this.save({ ...room, endsTold: true });
   }
 
   /** How many messages one session sent another since the user last spoke or said `OK` (§7): at the room's limit the
@@ -1171,7 +1187,7 @@ function roomFrom(v: unknown): Room | null {
   }
   return {
     id: o.id, name: o.name, topic: str(o.topic) ? o.topic : "", createdAt: num(o.createdAt) ? o.createdAt : 0, createdBy: str(o.createdBy) ? o.createdBy : YOU,
-    paused: o.paused === true, ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, readSeq: num(o.readSeq) ? o.readSeq : 0,
+    paused: o.paused === true, ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), ...(num(o.endsAt) && o.desk !== true ? { endsAt: o.endsAt, ...(o.endsTold === true ? { endsTold: true as const } : {}) } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, readSeq: num(o.readSeq) ? o.readSeq : 0,
     roundsLimit: num(o.roundsLimit) ? o.roundsLimit : ROUNDS_LIMIT, roundsFrom: num(o.roundsFrom) ? o.roundsFrom : 0, receipts,
     notes: n && str(n.text) && num(n.at) ? { text: n.text, at: n.at, by: str(n.by) ? n.by : YOU } : null,
     tasks, lastTask: Math.max(num(o.lastTask) ? o.lastTask : 0, ...tasks.map((t) => t.n)), claims, stats, taskStats: statsFrom(o.taskStats), readsFrom: num(o.readsFrom) ? o.readsFrom : (num(o.lastSeq) ? o.lastSeq : 0), reads: Object.fromEntries(Object.entries((o.reads ?? {}) as Record<string, unknown>).filter(([seq, v]) => /^\d+$/.test(seq) && Array.isArray(v)).map(([seq, v]) => [seq, (v as unknown[]).filter(str)])), renames: Object.fromEntries(Object.entries((o.renames ?? {}) as Record<string, unknown>).filter((e): e is [string, string] => str(e[1]))),

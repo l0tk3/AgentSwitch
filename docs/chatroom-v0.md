@@ -274,6 +274,22 @@ Reply to: #39
 - **新调度**（`api/dispatchDesk.ts`，设计稿 `design-dispatch-admin.md`）：设置 › Dispatch 选 agent / 配置 / 模型、权限模式、最多开几个会话（默认 8）。调度是一个普通会话，跑在 `<工作文件夹>/Dispatch`，那里的 `AGENTS.md` 是它的工作说明（`CLAUDE.md` 引它）；文件夹自动加进信任名单。它在「调度台」房间（`desk: true`，列表第一个）里是管理员，你在那里说的话不用 @ 都给它。开着时一直在：会话结束了 30 秒内恢复同一个对话。换一个新的：旧的先把交接写进 `handoff.md`（最多两分钟），新的从它开始。`GET/PUT /dispatch/desk`、`/dispatch/desk/instructions`、`POST /dispatch/desk/replace`，只在本机。
 - **Dispatch 页就是新调度**（0.4.0，用户 #224）：Mac 左栏的 Dispatch 页只放「调度台」这一个房间（没有房间列表），状态栏写调度现在怎样，有等你的事时图标上有标记；调度没开时页面说明它是什么，给「Turn On」和「Settings…」。手机的 Dispatch 标签同样打开调度台房间；没开时提示去 Mac 上打开（`/dispatch/desk` 只在本机）。旧调度的代码仍关着，没删。
 - **解散房间、调度拉群**（用户 #230）：房间 ⋯ 菜单里的「Dissolve Room…」（Mac、iPhone、Android）= `DELETE /rooms/:id`：房间、消息、共享文件夹（进废纸篓）一并删除；为这个房间新开的会话（`starter`）且不在别的房间里的，一起结束（对话记录留着）；原本就在跑、被拉进来的会话不受影响。调度台不能解散（关调度即可）。管理员（调度）用 `room_admin create` 时可带 `terminals` 一步把现成会话拉进新房间；`room_admin dissolve`（room）解散它管的房间。
+- **调度看所有房间、进群、生命周期**（2026-12-08，用户 #252：dispatch 应该可以自己拉群聊，也可以进已有的群聊发调度信息；应该可以看到所有的群聊信息，必要的时候进行检索；拉的群聊可以设置生命周期，到期自动解散，里面 dispatch 新建的 session 也自动解散）。
+  - 只给调度台的调度（坐在 `desk` 房间里的会话），别的管理员调用会被拒：
+    - `room_admin read`（room，可带 after、limit ≤ 100）：不进房间也能读消息。
+    - `room_admin search`（search，可带 room、limit ≤ 50）：在所有房间里搜，用的是房间自己的全文检索，结果按时间从新到旧。
+    - `room_admin join`（room）：作为普通成员入座（不是管理员），然后用 `room_post` 发言。
+    - `room_admin leave`（room）：离开自己 join 进去的房间；调度台不能离开。
+    - room 可以写 id，也可以写名字。
+  - **生命周期**：
+    - 设置：`room_admin create` 带 `lifetime`（`90m`、`2h`、`3d`、`1d12h`，最短 5 分钟、最长 30 天），或事后用 `room_admin lifetime`（room，lifetime；`off` 取消），只有那个房间的管理员能设。房间里记一个 `endsAt`。
+    - 提醒：服务每 15 秒看一次，到期前 10 分钟以用户的名义在房间里写一条“〔自动解散〕……”，不叫醒任何人，每个 `endsAt` 只写一次。
+    - 解散：到期时走和用户“Dissolve Room…”同一条路（`DELETE /rooms/:id`）。为它新开的会话结束（对话记录留着），房间自己的密码本一起删掉，被拉进来的会话不动。
+    - 重启：`endsAt` 跟房间一起存着，服务重启后照样计时。
+    - 调度台没有生命周期。
+  - **用户这边**：`GET /rooms` 的每一项和 `GET /rooms/:id` 的 `room` 里多一个 `endsAt`。`PATCH /rooms/:id {endsAt: null}` 取消自动解散；给一个时间则改成那时，要在 5 分钟到 30 天之后。房间顶上显示“x 后解散”，⋯ 菜单里有 “Cancel Auto-Dissolve”（Mac、iPhone、安卓）。
+  - 调度的工作说明（`AGENTS.md`）加了这几条。还是旧默认内容、没被用户改过的文件会自动换成新的。
+  - 测试：`roomDelivery.test.ts` 的读、搜、进、出，以及生命周期的提醒、到期、取消；`rooms.test.ts` 的 `endsAt` 接口。
 - **戳一下**（用户 #236）：你发的消息还没送到的成员（回执 Sent / Queued），消息脚上有「戳一下」。点了 = `POST /rooms/:id/poke`（`handle` 可选）：它留着等待的程序就直接交给它；否则先按 Esc 打断它手上的事（最多等 5 秒停下），再把消息打进终端回车。它在等你回答或批准（权限、屏幕上的选项）或输入框里有字时不戳，说明原因。
 - **删除消息**（用户 #278）：消息右键（手机长按）「删除消息…」，只有用户能删。`DELETE /rooms/:id/messages/:seq`（`?tell=1`）：文字、附件、搜索索引清掉，编号和位置留着，显示「这条消息已删除」，引用它的回复显示「已删除」，`_room/log.md` 重写。还在路上的（Sent / Queued）撤回；已经收到的成员删不掉它的记忆，`tell=1` 会发一句〔撤回〕让它们忽略。会话 room_read 看到的是 `(deleted by the user)`。
 - **撤回并退回**（用户 #288、#290、#293，`rooms/rewind.ts`、`api/roomRewind.ts`）：删除对话框里的「Recall and Rewind Members」＝`DELETE /rooms/:id/messages/:seq?rewind=1`。消息照删；发它的成员退回到发之前（它那次 room_post 的那条回复之前），收到过它的成员退回到收到之前（第一次把信封 `[Room 名 · #n]` 交给它的那一行之前）。四家都支持（用户 #296）。Claude Code：交互模式下 cc 没有“只退对话”的开关（`--resume-session-at` 只在 print 模式生效），所以把它的记录复制到切点、换一个新 session id 存在旁边，关掉旧终端，用新 id `--resume` 开一个新终端，席位跟过去（名字、头像、开关不变）；旧记录不动。切点之后交给它的别的消息重新送；它在那之后自己说的话标「已退回」。Codex 同样复制截断成新线程（`rollout-<时间>-<新id>.jsonl`，旧 id 全部换成新的；Codex 按文件名里的 id 找得到，已实测），切点挪到那一轮的开头（`turn_context`、`world_state`）或发消息的那次调用（脚本里调的就是当时在跑的那次）之前。pi 原地：它的会话是一棵树，最后一条就是当前位置，追加一条空的 `branch_summary`（父节点是切点前一条），跟它自己的 /tree 一样，id 不变、原来那段留在旁支，重开终端接着用。OpenCode 原地：用它自己 server 的 `revert/stage {messageID, files:false}` + `revert/commit`（在跑就先 interrupt），session 和终端都不变（已在隔离的 opencode 2.3.2 上实测）。找不到切点的成员（只用 room_read 读到的，或 OpenCode 终端已结束）改发一句〔撤回〕让它忽略。只退对话；**退代码另点**：名片上「Rewind Files…」先列出会动的文件（`GET /rooms/:id/seats/:handle/rewind/files`），确认后 `POST`。只有 Claude Code 能退代码（别家记录里没有改之前的内容）；只恢复它自己 Write/Edit 改过的（从旧记录里的 `originalFile` 取原样），之后被别人改过的默认不动（`force` 才动），命令行改的管不到。

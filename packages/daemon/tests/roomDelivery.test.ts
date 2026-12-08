@@ -10,6 +10,7 @@ import { mountRooms } from "../src/api/rooms.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import { RoomDelivery } from "../src/rooms/delivery.js";
 import { RoomKit } from "../src/rooms/kit.js";
+import { endRooms, lifetimeOf } from "../src/rooms/lifetime.js";
 import type { SeatLive, SeatState } from "../src/rooms/state.js";
 import { RoomStore } from "../src/rooms/store.js";
 
@@ -302,6 +303,80 @@ describe("bringing sessions in (Admin)", () => {
     store.seat(desk.id, { terminal: "t1", was: { agent: "claude-code", name: "daemon", cwd: "/w/d", model: null, profile: null }, canAdd: true, by: "you" });
     await kit.call("t1", "room_admin", { action: "create", name: "查登录超时" });
     expect(store.list().find((r) => r.name === "查登录超时")!.byDesk).toBe(true);
+  });
+
+  it("lets the dispatch read and search every room, join one to speak there and leave it (user #252); others may not", async () => {
+    const { kit, store, room } = org();
+    store.post(room.id, { from: "mac-app", text: "登录接口改成 /v2/login 了", to: ["daemon"] });
+    store.post(room.id, { from: "ios", text: "iOS 这边跟上", to: [] });
+    const desk = store.create({ name: "调度台", desk: true });
+    store.seat(desk.id, { terminal: "d1", was: { agent: "claude-code", name: "dispatch", cwd: "/w/Dispatch", model: null, profile: null }, canAdd: true, by: "you" });
+    // An admin of an ordinary room is not the dispatch.
+    store.setCanAdd(room.id, "daemon", true);
+    expect(await kit.call("t1", "room_admin", { action: "read", room: room.id })).toMatchObject({ isError: true, text: expect.stringContaining("Only the dispatch") });
+    // The dispatch reads a room it does not sit in, by its name too, and finds words in every room.
+    const read = (await kit.call("d1", "room_admin", { action: "read", room: "重构登录模块" })).text;
+    expect(read).toContain("#1 @mac-app → @daemon");
+    expect(read).toContain("/v2/login");
+    expect((await kit.call("d1", "room_admin", { action: "read", room: room.id, after: 1 })).text).not.toContain("/v2/login");
+    const found = (await kit.call("d1", "room_admin", { action: "search", search: "v2/login" })).text;
+    expect(found).toContain(`"重构登录模块" (${room.id}) #1 @mac-app`);
+    expect((await kit.call("d1", "room_admin", { action: "search", search: "没有这句话" })).text).toContain("Nothing said holds");
+    expect(await kit.call("d1", "room_admin", { action: "read", room: "nope" })).toMatchObject({ isError: true, text: expect.stringContaining("There is no room") });
+    // It joins as a member (not the admin), speaks there, and leaves.
+    const joined = (await kit.call("d1", "room_admin", { action: "join", room: room.id })).text;
+    expect(joined).toContain("a member (not its admin)");
+    const seat = store.get(room.id).seats.find((s) => s.terminal === "d1")!;
+    expect(seat.canAdd).toBe(false);
+    expect((await kit.call("d1", "room_post", { room: room.id, text: "进度如何？" })).isError).toBeFalsy();
+    expect(store.messages(room.id).at(-1)).toMatchObject({ from: seat.handle, text: "进度如何？" });
+    expect((await kit.call("d1", "room_admin", { action: "join", room: room.id })).text).toContain("already");
+    expect((await kit.call("d1", "room_admin", { action: "leave", room: room.id })).text).toContain("You left");
+    expect(store.roomsOf("d1").map((s) => s.room.id)).toEqual([desk.id]);
+    expect(await kit.call("d1", "room_admin", { action: "leave", room: desk.id })).toMatchObject({ isError: true });
+  });
+
+  it("gives a room a lifetime: told 10 minutes before, dissolved at it; taken off with off (user #252)", async () => {
+    const { kit, store } = org();
+    const now = 10 * 3_600_000;
+    const desk = store.create({ name: "调度台", desk: true });
+    store.seat(desk.id, { terminal: "d1", was: { agent: "claude-code", name: "dispatch", cwd: "/w/Dispatch", model: null, profile: null }, canAdd: true, by: "you" });
+    expect(await kit.call("d1", "room_admin", { action: "create", name: "临时排查", lifetime: "2 minutes" })).toMatchObject({ isError: true, text: expect.stringContaining("90m, 2h, 3d") });
+    expect((await kit.call("d1", "room_admin", { action: "create", name: "临时排查", lifetime: "2h" })).text).toContain("dissolved by itself in 2 小时");
+    const temp = store.list().find((r) => r.name === "临时排查")!;
+    expect(temp.endsAt).toBe(now + 2 * 3_600_000);
+    expect((await kit.call("d1", "room_admin", { action: "rooms" })).text).toContain("dissolved by itself in 2 小时");
+    const ended: string[] = [];
+    const end = async (id: string) => { ended.push(id); store.remove(id); };
+    // Not yet near: nothing. Ten minutes before: told once. At its time: dissolved.
+    expect(await endRooms(store, end, now + 60 * 60_000)).toEqual([]);
+    expect(store.messages(temp.id)).toHaveLength(0);
+    await endRooms(store, end, temp.endsAt! - 9 * 60_000);
+    await endRooms(store, end, temp.endsAt! - 8 * 60_000);
+    expect(store.messages(temp.id).map((m) => m.text)).toEqual([expect.stringContaining("〔自动解散〕这个房间 9 分钟后解散")]);
+    // A new end is told again; off takes it away.
+    expect((await kit.call("d1", "room_admin", { action: "lifetime", room: temp.id, lifetime: "1d" })).text).toContain("in 1 天");
+    expect(store.get(temp.id).endsTold).toBeUndefined();
+    expect((await kit.call("d1", "room_admin", { action: "lifetime", room: temp.id, lifetime: "off" })).text).toContain("not dissolved by itself any more");
+    expect(store.get(temp.id).endsAt).toBeUndefined();
+    expect(await endRooms(store, end, now + 400 * 3_600_000)).toEqual([]);
+    expect((await kit.call("d1", "room_admin", { action: "lifetime", room: temp.id, lifetime: "30m" })).text).toContain("in 30 分钟");
+    expect(await endRooms(store, end, now + 31 * 60_000)).toEqual([temp.id]);
+    expect(ended).toEqual([temp.id]);
+    expect(store.list().some((r) => r.id === temp.id)).toBe(false);
+    // The desk never has one.
+    expect(await kit.call("d1", "room_admin", { action: "lifetime", room: desk.id, lifetime: "1h" })).toMatchObject({ isError: true });
+    expect(() => store.update(desk.id, { endsAt: now + 3_600_000 })).toThrow("调度台不会自己解散");
+  });
+
+  it("reads a lifetime as written", () => {
+    expect(lifetimeOf("90m")).toBe(90 * 60_000);
+    expect(lifetimeOf("1d12h")).toBe(36 * 3_600_000);
+    expect(lifetimeOf(" 2H ")).toBe(2 * 3_600_000);
+    expect(lifetimeOf("off")).toBeNull();
+    expect(lifetimeOf("3m")).toContain("5 minutes at least");
+    expect(lifetimeOf("31d")).toContain("30 days at most");
+    expect(lifetimeOf("soon")).toContain("is not one");
   });
 
   it("has the organizing tools only with the switch on, and refuses a call the moment it is off", async () => {

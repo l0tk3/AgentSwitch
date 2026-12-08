@@ -1,6 +1,7 @@
 /** Composition root: config → terminals, rooms, browser, profiles, vault, API. `serve()` listens on 127.0.0.1 and, with
  *  AGENTSWITCH_REMOTE=1, on the remote HTTPS port for paired phones (app-v0 §2). */
 
+import { endRooms } from "./rooms/lifetime.js";
 import type { ApiDeps } from "./api/shared.js";
 import { cloneRoot, CloneSweeper } from "./core/chromeClones.js";
 import { serve as listen, type ServerType } from "@hono/node-server";
@@ -34,6 +35,7 @@ import { DispatchDesk } from "./api/dispatchDesk.js";
 
 /** How often what has not arrived in the rooms is looked at again. */
 const ROOM_LOOK_MS = 2000;
+const ROOM_ENDS_MS = 15_000;
 import { SessionTitles } from "./sessions/titles.js";
 import { ShownFoldersStore } from "./sessions/shownFolders.js";
 import { defaultCwdRules } from "./api/cwdPolicy.js";
@@ -588,6 +590,19 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   roomFollows();
   const roomLooks = setInterval(() => { roomFollows(); roomDelivery.look(); }, ROOM_LOOK_MS);
   roomLooks.unref();
+  // Rooms with a lifetime (rooms/lifetime.ts, user #252): told near their end, dissolved at it by the same route as
+  // the user's Dissolve. One look at a time.
+  let roomEnding = false;
+  const roomEnds = setInterval(() => {
+    if (roomEnding || !roomAsk) return;
+    roomEnding = true;
+    const ask = roomAsk;
+    void endRooms(rooms, async (id) => {
+      const res = await ask("DELETE", `/rooms/${id}`);
+      if (res.status >= 300) throw new Error(`dissolving refused (${res.status})`);
+    }, Date.now(), () => roomDelivery.look()).finally(() => { roomEnding = false; });
+  }, ROOM_ENDS_MS);
+  roomEnds.unref();
   const terminals = terminalHost ? {
     host: terminalHost,
     ...(leftovers ? { leftovers } : {}),
@@ -682,7 +697,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   const app = mountNodes(mountRemoteAdmin(new Hono().route("/", api), { store: devices, remote, onRevoke: (id) => nodes.inboundGone(id), fileScopes }), { nodes, home: cfg.home });
   return { app, api, remote, nodes, devices, targets, clash, clashPhone, terminals: terminalHost, modelGate, leftovers, sessions: sessions ?? null, browser: browser?.host ?? null, setLocalPort: (port) => { localPort = port; },
     stopBrowser: async () => { await profileBrowsers?.stop(); await browser?.agents.shutdown(); await browser?.host.shutdown(); await browser?.stop(); },
-    close: () => { clearInterval(roomLooks); modelGate?.stop(); dispatchDesk.close(); sessionTitles.flush(); nodes.close(); thumbnails.close(); leftovers?.stop(); terminalHost?.closeAll(); void profileBrowsers?.stop(); void exits.stop(); void browser?.agents.shutdown(); void browser?.host.shutdown(); devices.close(); } };
+    close: () => { clearInterval(roomLooks); clearInterval(roomEnds); modelGate?.stop(); dispatchDesk.close(); sessionTitles.flush(); nodes.close(); thumbnails.close(); leftovers?.stop(); terminalHost?.closeAll(); void profileBrowsers?.stop(); void exits.stop(); void browser?.agents.shutdown(); void browser?.host.shutdown(); devices.close(); } };
 }
 
 /** The port a proxy's address names, or undefined. */

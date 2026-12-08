@@ -213,6 +213,22 @@ describe("bringing a seat back and keeping it quiet (§6.2)", () => {
     expect(off.body.seat).toMatchObject({ muted: false, mutedBy: null });
     expect((await call("PATCH", `/rooms/${id}/seats/daemon`, {})).status).toBe(400);
   });
+
+  it("shows a room's end and takes it off for the user (user #252)", async () => {
+    const { call, store } = made();
+    const id = (await call("POST", "/rooms", { name: "r", terminals: ["t1"] })).body.room.id as string;
+    const at = Date.now() + 2 * 3_600_000;
+    expect((await call("PATCH", `/rooms/${id}`, { endsAt: Date.now() + 60_000 })).status).toBe(400);
+    expect((await call("PATCH", `/rooms/${id}`, { endsAt: at })).body.room).toMatchObject({ endsAt: at });
+    expect((await call("GET", "/rooms")).body.rooms.find((r: { id: string }) => r.id === id)).toMatchObject({ endsAt: at });
+    expect((await call("GET", `/rooms/${id}`)).body.room).toMatchObject({ endsAt: at });
+    const off = await call("PATCH", `/rooms/${id}`, { endsAt: null });
+    expect(off.body.room.endsAt).toBeUndefined();
+    expect(store.get(id).endsAt).toBeUndefined();
+    // Kept across a restart of the store: read back as written.
+    store.update(id, { endsAt: at });
+    expect(store.list().find((r) => r.id === id)?.endsAt).toBe(at);
+  });
 });
 
 function terminal(id: string, name: string, over: Partial<TerminalInfo> = {}): TerminalInfo {
