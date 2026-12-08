@@ -50,18 +50,19 @@ data class PasswordSecret(val password: String = "", val note: String? = null, v
 /** What an import did: entries new, entries that replaced one of the same name and account, rows without a password. */
 @Serializable
 data class PasswordImport(val added: Int = 0, val replaced: Int = 0, val skipped: Int = 0) {
-    /** The Mac's own sentence for it. */
-    val said: String get() = "导入 $added 条，更新 $replaced 条" + (if (skipped > 0) "，跳过 $skipped 条没有密码的" else "") + "。"
+    /** As the iPhone says it (phone-passwords/brief.md §7). */
+    val said: String get() = "新增 $added、替换 $replaced、跳过 $skipped。"
 }
 
 /**
- * The form of a new entry or of one changed. Sites and tags are typed comma separated. A changed entry sends only what
+ * The form of a new entry or of one changed. Sites are a field each; tags typed in one, separated by commas or spaces. A changed entry sends only what
  * changed; its password, 2FA key and note only when typed (left empty: kept), or — when the old ones were shown and
  * put in the form — when they differ from those.
  */
 data class PasswordDraft(
     val name: String = "",
-    val sites: String = "",
+    /** A site a field (the form's `Add Website` adds one). */
+    val sites: List<String> = listOf(""),
     val account: String = "",
     val password: String = "",
     val totp: String = "",
@@ -72,10 +73,13 @@ data class PasswordDraft(
 
     companion object {
         /** An entry's form to change it: the secrets empty, kept unless typed. */
-        fun of(entry: PasswordEntry) = PasswordDraft(entry.name, entry.sites.joinToString(", "), entry.account, tags = entry.tags.joinToString(", "))
+        fun of(entry: PasswordEntry) = PasswordDraft(entry.name, entry.sites.ifEmpty { listOf("") }, entry.account, tags = entry.tags.joinToString(", "))
 
-        /** A comma (or line) separated field as its parts. */
-        fun parts(text: String): List<String> = text.split(',', '，', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+        /** The tags field as its tags: separated by commas (`,` `，`) or spaces. */
+        fun parts(text: String): List<String> = text.split(',', '，', ' ', '\u3000', '\n', '\t').map { it.trim() }.filter { it.isNotEmpty() }
+
+        /** The site fields that say something. */
+        fun sites(fields: List<String>): List<String> = fields.map { it.trim() }.filter { it.isNotEmpty() }
     }
 
     val canSave: Boolean get() = name.isNotBlank()
@@ -83,7 +87,7 @@ data class PasswordDraft(
     /** A new entry: every field there is. */
     fun created(): JsonObject = JsonObject(buildMap {
         put("name", JsonPrimitive(name.trim()))
-        put("sites", JsonArray(parts(sites).map(::JsonPrimitive)))
+        put("sites", JsonArray(sites(sites).map(::JsonPrimitive)))
         put("account", JsonPrimitive(account.trim()))
         if (password.isNotEmpty()) put("password", JsonPrimitive(password))
         if (totp.isNotBlank()) put("totp", JsonPrimitive(totp.trim()))
@@ -97,7 +101,7 @@ data class PasswordDraft(
      */
     fun changes(entry: PasswordEntry, shown: PasswordSecret? = null): JsonObject = JsonObject(buildMap {
         if (name.trim() != entry.name) put("name", JsonPrimitive(name.trim()))
-        val s = parts(sites)
+        val s = sites(sites)
         if (s != entry.sites) put("sites", JsonArray(s.map(::JsonPrimitive)))
         if (account.trim() != entry.account) put("account", JsonPrimitive(account.trim()))
         if (shown == null) {

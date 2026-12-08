@@ -188,7 +188,7 @@ fun PasswordsView() {
         val chosen = picked
         PixelBox(
             head = "导入 CSV？", tone = PixelBox.Tone.Amber,
-            message = "会把文件里的密码发到这台 Mac（${model.profile?.name ?: "Mac"}）的密码本；同名同账号的会被替换。",
+            message = "会把文件里的密码发到这台 Mac 的密码本；同名同账号的会被替换。",
             actions = listOf(PixelBox.Action("Import", PixelBox.Action.Role.Primary) {
                 val uri = chosen ?: return@Action
                 picked = null
@@ -341,7 +341,7 @@ fun PasswordDetailView(id: String) {
             val text = if (what == "code") s.totp?.code else s.password
             if (!text.isNullOrEmpty()) {
                 SecretClipboard.copy(context, text)
-                copied = if (what == "code") "已复制两步验证码，60 秒后从剪贴板清掉。" else "已复制密码，60 秒后从剪贴板清掉。"
+                copied = if (what == "code") "两步验证码已复制，60 秒后从剪贴板清掉。" else "密码已复制，60 秒后从剪贴板清掉。"
             }
         }
     }
@@ -472,10 +472,17 @@ fun PasswordFormView(id: String?) {
         val words = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false)
         FormSection {
             FieldRow("Name", first = true) { RightField(draft.name, { draft = draft.copy(name = it) }, "Example", Modifier.weight(1f)) }
-            FieldRow("Website") {
-                RightField(draft.sites, { draft = draft.copy(sites = it) }, "example.com", Modifier.weight(1f), style = code(14),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri))
+            // A site a field (the iPhone's): `Add Website` under them, one swiped left taken off while others are there.
+            for ((i, site) in draft.sites.withIndex()) {
+                val field: @Composable () -> Unit = {
+                    FieldRow("Website") {
+                        RightField(site, { v -> draft = draft.copy(sites = draft.sites.toMutableList().also { it[i] = v }) }, "example.com", Modifier.weight(1f), style = code(14),
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri))
+                    }
+                }
+                if (draft.sites.size > 1) SwipeRow({ draft = draft.copy(sites = draft.sites.filterIndexed { k, _ -> k != i }) }) { field() } else field()
             }
+            FormRow(onClick = { draft = draft.copy(sites = draft.sites + "") }) { Text("Add Website", color = Theme.signal, style = plain(16)) }
             FieldRow("Account") {
                 RightField(draft.account, { draft = draft.copy(account = it) }, "demo@example.com", Modifier.weight(1f),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Email))
@@ -519,7 +526,7 @@ fun PasswordFormView(id: String?) {
             }
             FieldRow("Tags") { RightField(draft.tags, { draft = draft.copy(tags = it) }, "work, personal", Modifier.weight(1f), keyboardOptions = words) }
         }
-        Text("网站和标签可以填多个，用逗号隔开。" + if (entry != null) " 密码、两步验证密钥和备注留空就不改。" else "",
+        Text("标签可以填多个，用逗号或空格隔开。" + if (entry != null) " 密码、两步验证密钥和备注留空就不改。" else "",
             Modifier.padding(horizontal = 4.dp, vertical = 6.dp), color = Theme.secondaryInk, style = plain(13))
     }
 }

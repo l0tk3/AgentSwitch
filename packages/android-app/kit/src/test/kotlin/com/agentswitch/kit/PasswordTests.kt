@@ -45,12 +45,12 @@ class PasswordTests {
 
     @Test
     fun aNewEntrySendsWhatWasTyped() {
-        val body = PasswordDraft(name = " Example ", sites = "example.com，login.example.com, ", account = "demo@example.com", password = "pw 1", tags = "a, b").created()
+        val body = PasswordDraft(name = " Example ", sites = listOf("example.com", " login.example.com ", ""), account = "demo@example.com", password = "pw 1", tags = "a，b c").created()
         assertEquals(JsonPrimitive("Example"), body["name"])
         assertEquals(JsonArray(listOf(JsonPrimitive("example.com"), JsonPrimitive("login.example.com"))), body["sites"])
         assertEquals(JsonPrimitive("pw 1"), body["password"])
         assertFalse("totp" in body || "note" in body)
-        assertEquals(JsonArray(listOf(JsonPrimitive("a"), JsonPrimitive("b"))), body["tags"])
+        assertEquals(JsonArray(listOf(JsonPrimitive("a"), JsonPrimitive("b"), JsonPrimitive("c"))), body["tags"])
     }
 
     @Test
@@ -60,7 +60,7 @@ class PasswordTests {
         assertEquals(setOf("account"), draft.copy(account = "other@example.com").changes(entry).keys)
         assertEquals(setOf("password"), draft.copy(password = "new").changes(entry).keys)
         assertEquals(setOf("totp"), draft.copy(totp = " JBSWY3DP ").changes(entry).keys)
-        assertEquals(setOf("sites", "tags"), draft.copy(sites = "example.com", tags = "").changes(entry).keys)
+        assertEquals(setOf("sites", "tags"), draft.copy(sites = listOf("example.com", ""), tags = "").changes(entry).keys)
         // The old secrets shown and put in the form: sent only when they differ from those.
         val shown = PasswordSecret(password = "old", note = "n")
         assertEquals(JsonObject(emptyMap()), draft.copy(password = "old", note = "n").changes(entry, shown))
@@ -93,8 +93,8 @@ class PasswordTests {
     }
 
     @Test
-    fun anImportIsSaidAsTheMacSaysIt() {
-        assertEquals("导入 3 条，更新 1 条。", PasswordImport(3, 1, 0).said)
-        assertEquals("导入 0 条，更新 0 条，跳过 2 条没有密码的。", PasswordImport(0, 0, 2).said)
+    fun anImportIsSaidAsTheIPhoneSaysIt() {
+        assertEquals("新增 3、替换 1、跳过 0。", PasswordImport(3, 1, 0).said)
+        assertEquals("新增 0、替换 0、跳过 2。", PasswordImport(0, 0, 2).said)
     }
 }
