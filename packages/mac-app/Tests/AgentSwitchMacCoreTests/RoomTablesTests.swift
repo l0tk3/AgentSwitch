@@ -36,3 +36,20 @@ final class RoomTablesTests: XCTestCase {
         XCTAssertEqual(RoomText.segments("a | b\n--- | ---\n1 | 2"), [.table(header: ["a", "b"], rows: [["1", "2"]])])
     }
 }
+
+/// A room's lifetime as its bar says it (user #252).
+final class RoomEndsTests: XCTestCase {
+    func testTheBarSaysHowLongIsLeft() throws {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let ms = { (s: Double) in Int64((now.timeIntervalSince1970 + s) * 1000) }
+        XCTAssertNil(Room.endsSays(nil, now: now))
+        XCTAssertEqual(Room.endsSays(ms(23 * 60), now: now), "23 分钟后解散")
+        XCTAssertEqual(Room.endsSays(ms(10), now: now), "1 分钟后解散")
+        XCTAssertEqual(Room.endsSays(ms(5 * 3600), now: now), "5 小时后解散")
+        XCTAssertEqual(Room.endsSays(ms(3 * 86400), now: now), "3 天后解散")
+        let head = try JSONDecoder().decode(Room.Head.self, from: Data(#"{"id":"r","name":"n","topic":"","paused":false,"lastSeq":0,"readSeq":0,"endsAt":1700000000000}"#.utf8))
+        XCTAssertEqual(head.endsAt, 1_700_000_000_000)
+        let none = try JSONDecoder().decode(Room.Head.self, from: Data(#"{"id":"r","name":"n","topic":"","paused":false,"lastSeq":0,"readSeq":0}"#.utf8))
+        XCTAssertNil(none.endsAt)
+    }
+}

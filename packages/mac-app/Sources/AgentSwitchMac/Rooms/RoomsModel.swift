@@ -692,6 +692,12 @@ final class RoomsModel {
         act { try await $0.updateRoom(id, paused: paused) }
     }
 
+    /// `Cancel Auto-Dissolve`: the room's lifetime taken off (user #252).
+    func keepRoom() {
+        guard let id = selected else { return }
+        act { try await $0.keepRoom(id) }
+    }
+
     /// `OK` on the notice of many rounds: counted from here again; nothing was stopped.
     func roundsSeen() {
         guard let id = selected else { return }

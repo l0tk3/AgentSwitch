@@ -653,6 +653,18 @@ public struct Room: Decodable, Equatable, Sendable {
         public let roundsLimit: Int?
         /// The dispatch desk (调度台): what the user says is for the dispatch, named or not.
         public let desk: Bool?
+        /// When it is dissolved by itself, in milliseconds (its lifetime, set by the dispatch; user #252); nil: never.
+        public let endsAt: Int64?
+    }
+
+    /// How long a room has left before it is dissolved by itself, as its bar says it (`23 分钟后解散`, `5 小时后解散`,
+    /// `3 天后解散`); nil without an end.
+    public static func endsSays(_ endsAt: Int64?, now: Date = Date()) -> String? {
+        guard let endsAt else { return nil }
+        let min = max(1, Int((Double(endsAt) / 1000 - now.timeIntervalSince1970) / 60 + 0.5))
+        if min < 60 { return "\(min) 分钟后解散" }
+        let h = Int(Double(min) / 60 + 0.5)
+        return h < 24 ? "\(h) 小时后解散" : "\(Int(Double(h) / 24 + 0.5)) 天后解散"
     }
 
     /// What the notice of many rounds says: nothing was stopped.
@@ -1017,6 +1029,11 @@ public extension DaemonClient {
     func makeRoom(name: String, topic: String, terminals: [String]) async throws -> RoomMade {
         let body = try JSONSerialization.data(withJSONObject: ["name": name, "topic": topic, "terminals": terminals])
         return try decode(RoomMade.self, try await call("POST", "/rooms", body: body, timeout: 10))
+    }
+
+    /// The room's end taken off (`endsAt` null): it stays until someone dissolves it.
+    func keepRoom(_ id: String) async throws {
+        _ = try await call("PATCH", "/rooms/\(DaemonClient.segment(id))", body: Data(#"{"endsAt":null}"#.utf8), timeout: 10)
     }
 
     func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil) async throws {

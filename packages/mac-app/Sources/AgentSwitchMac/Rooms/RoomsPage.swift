@@ -624,6 +624,15 @@ private struct RoomView: View {
                 // 调度台 says nothing under its name (user #227): what it is goes without saying there.
                 Text(room.room.topic).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineLimit(1).truncationMode(.tail)
             }
+            // Its lifetime (user #252): how long before it is dissolved by itself, counted down by the minute.
+            if task == nil, room.room.endsAt != nil {
+                TimelineView(.everyMinute) { context in
+                    if let says = Room.endsSays(room.room.endsAt, now: context.date) {
+                        Text(says).font(.system(size: 12)).foregroundStyle(Color.waiting).lineLimit(1).fixedSize()
+                            .help("这个房间到时自动解散：为它新开的会话一起结束（对话记录留着），被拉进来的会话不受影响。⋯ 菜单里可以取消。")
+                    }
+                }
+            }
             Spacer(minLength: 8)
             // The pixel look's two as the bar's icons are drawn (§9.1; user #622: 这两个图标太小).
             Button { model.searching = true } label: {
@@ -641,6 +650,7 @@ private struct RoomView: View {
                 Divider()
                 Button("Edit Channel…") { model.open(.edit) }
                 Button(room.room.paused ? "Resume Channel" : "Pause Channel") { model.setPaused(!room.room.paused) }
+                if room.room.endsAt != nil { Button("Cancel Auto-Dissolve") { model.keepRoom() } }
                 // 解散 (user #230); not the 调度台, which goes with the dispatch turned off.
                 if room.room.desk != true {
                     Divider()
