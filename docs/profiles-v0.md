@@ -407,6 +407,7 @@ iPhone（`App/Sources/Settings/ProfilesScreen.swift`）和安卓（`settings/Pro
 - **接口**：`PUT /profiles/:agent/:id/direct`，`{ rules: string[] | null }`，回配置列表。从手机也能设（和代理一样）。改完在下一个请求就生效，浏览器和终端都不用重开（转发层每两秒内最多读一次，改的时候立即作废）。
 - **Mac**：Settings › Agents › 配置的 `Proxy…` 里，代理下面一栏 `Direct`：一行一条，`−` 删掉，输入框回车或 `Add` 加一条，`Reset` 回到默认。没有代理的配置也能先写好。
 - **手机**：暂不做。
+- **别的节点上的配置**（2026-12-08，用户 #246：给另一台节点的配置加 `*.cworkspace.tech` 只回 `not found`）：`PUT /profiles/:agent/:id/direct` 原先不在远程白名单里，配对的节点改不了。现在加进去了，和 `proxy`、`check` 并列。那台节点要是还没更新，Mac 会说“那台节点的 AgentSwitch 还不能从别的节点改直连规则……”，不再只显示 `not found`（`ProfileDirect.problem`）。
 - 测过的：daemon `tests/profileDirect.test.ts`（规则的写法、匹配、命中直连 / 不命中走上游、改了立即生效、存取与接口）；Mac `ProfileProxyTests.testDirectRules`。
 
 ## 5. 浏览器

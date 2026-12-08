@@ -348,6 +348,17 @@ public enum ProfileDirect {
     /// What the service gives a profile that has no rules of its own: NetBird's service and its peers.
     public static let defaults = ["netbird.io", "*.netbird.io", "*.netbird.cloud", "100.64.0.0/10"]
 
+    /// A failed save in words where the words are not the service's own: a node whose service does not have the route
+    /// answers `{"error":"not found"}` (remote/app.ts; user #246, 2026-12-08: a rule added to another node's profile
+    /// said only "not found"). Nil: say the error as it is.
+    public static func problem(_ error: Error) -> String? {
+        switch error as? DaemonError {
+        case .notSupported, .http(status: 404, message: "not found"):
+            return "那台节点的 AgentSwitch 还不能从别的节点改直连规则：先把它更新到最新版，或者在那台节点上直接改。"
+        default: return nil
+        }
+    }
+
     /// A rule as typed, tidied as the service keeps it (lower case, no dot at the end); nil when it is not one —
     /// a name, `*.` and a name, an IPv4 address, or an IPv4 CIDR. The service checks it again.
     public static func rule(_ said: String) -> String? {

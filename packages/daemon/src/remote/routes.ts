@@ -80,6 +80,8 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["POST", "/profiles/current"],
   // Profile management is available to authenticated paired devices; identity reset stays local.
   ["PUT", "/profiles/:agent/:id/proxy"],
+  // Its Direct rules, beside its proxy in the same sheet (2026-12-08, user #246: another node's profile said "not found").
+  ["PUT", "/profiles/:agent/:id/direct"],
   ["POST", "/profiles/:agent/:id/check"],
   // The phones' Profiles page (user #888: 在移动设备上管理配置): a name changed, a Codex profile given a folder of its
   // own, and Settings › Add-Ons — what each profile has, an MCP server switched or removed, a skill copied or removed.

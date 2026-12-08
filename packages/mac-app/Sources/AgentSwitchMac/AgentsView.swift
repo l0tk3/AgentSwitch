@@ -565,7 +565,7 @@ struct ProfileProxySheet: View {
                 done(agents)
                 direct = agents[agent]?.profiles.first { $0.id == id }?.direct ?? rules ?? ProfileDirect.defaults
                 then()
-            } catch { directProblem = (error as? DaemonError)?.reason ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
+            } catch { directProblem = ProfileDirect.problem(error) ?? (error as? DaemonError)?.reason ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
             busy = false
         }
     }

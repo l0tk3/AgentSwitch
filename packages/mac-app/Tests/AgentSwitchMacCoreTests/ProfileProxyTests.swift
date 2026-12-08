@@ -230,6 +230,10 @@ final class ProfileBrowserTests: XCTestCase {
         XCTAssertNil(list[1].direct)
         XCTAssertEqual(ProfileDirect.rule(" NetBird.io. "), "netbird.io")
         XCTAssertEqual(ProfileDirect.rule("*.netbird.cloud"), "*.netbird.cloud")
+        // Another node too old for the route says so; any other failure keeps its own words.
+        XCTAssertNotNil(ProfileDirect.problem(DaemonError.http(status: 404, message: "not found")))
+        XCTAssertNil(ProfileDirect.problem(DaemonError.http(status: 404, message: "no such profile")))
+        XCTAssertNil(ProfileDirect.problem(DaemonError.http(status: 400, message: "bad rule")))
         XCTAssertEqual(ProfileDirect.rule("100.64.0.0/10"), "100.64.0.0/10")
         XCTAssertEqual(ProfileDirect.rule("10.1.2.3"), "10.1.2.3")
         for bad in ["", "netbird", "*netbird.io", "a.*.io", "http://netbird.io", "netbird.io:443", "300.1.1.1", "10.0.0.0/33", "-x.io", "a b.io"] {
