@@ -376,7 +376,7 @@ private struct PasswordEditor: View {
                             Task { if let s = await reveal() { draft.fill(with: s); plain = true } }
                         }
                     }
-                    SecureField("2FA Key", text: $draft.totp, prompt: Text(draft.isNew ? "2FA Key (Optional)" : "2FA Key (Unchanged)"))
+                    SecureField("Code Key", text: $draft.totp, prompt: Text(draft.isNew ? "Code Key (Optional)" : "Code Key (Unchanged)"))
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     TextField("Note", text: $draft.note, prompt: Text(draft.isNew || draft.shownNote != nil ? "Note (Optional)" : "Note (Unchanged)"), axis: .vertical)
                         .lineLimit(1...6)
