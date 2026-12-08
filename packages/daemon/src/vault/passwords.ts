@@ -57,18 +57,20 @@ const unseal = (key: Buffer, blob: Buffer): { entries: PasswordEntry[] } => {
   return JSON.parse(Buffer.concat([d.update(blob.subarray(32)), d.final()]).toString("utf8")) as { entries: PasswordEntry[] };
 };
 
-/** A site as kept: its host name, and the port when one was written, from whatever was typed
- *  (`https://github.com/login` → `github.com`, `http://192.168.1.5:8080/admin` → `192.168.1.5:8080`). The port was
- *  dropped before (user #248, 2026-12-08: 我写的端口都给我省略掉了); a port the scheme has anyway (`https://x:443`)
- *  is kept too, as written. */
+/** A site as kept: the address as written up to its path — its scheme when one was written, its host name, its port
+ *  when one was written (`https://github.com/login` → `https://github.com`, `http://192.168.1.5:8080/admin` →
+ *  `http://192.168.1.5:8080`, `github.com` → `github.com`). The port was dropped before (user #248, 2026-12-08: 我写的
+ *  端口都给我省略掉了), and then the scheme (user #288: 密码本的http https怎么没保留). Sites are shown and searched, not
+ *  matched against pages. */
 export function siteOf(raw: string): string | null {
   const t = raw.trim().toLowerCase();
   if (!t) return null;
   try {
-    const host = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(t) ? t : `https://${t}`).hostname;
+    const scheme = /^([a-z][a-z0-9+.-]*):\/\//.exec(t)?.[1];
+    const host = new URL(scheme ? t : `https://${t}`).hostname;
     if (!host) return null;
     const port = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/?#]*@)?(?:\[[^\]]*\]|[^:/?#]*):(\d{1,5})(?:[/?#]|$)/.exec(t)?.[1];
-    return port && Number(port) <= 65535 ? `${host}:${Number(port)}` : host;
+    return `${scheme ? `${scheme}://` : ""}${host}${port && Number(port) <= 65535 ? `:${Number(port)}` : ""}`;
   } catch { return null; }
 }
 

@@ -18,7 +18,7 @@ describe("the book", () => {
     const h = home();
     const b = new PasswordBook(h, [KEY], () => 1_700_000_000_000);
     const e = b.add({ name: "GitHub 工作", sites: ["https://github.com/login", "github.com", "bad host"], account: "lkz", password: "Hunter2-very-secret", totp: "JBSWY3DPEHPK3PXP", note: "恢复码 1234" });
-    expect(e).toMatchObject({ name: "GitHub 工作", sites: ["github.com"], account: "lkz", hasTotp: true, hasNote: true, length: 19 });
+    expect(e).toMatchObject({ name: "GitHub 工作", sites: ["https://github.com", "github.com"], account: "lkz", hasTotp: true, hasNote: true, length: 19 });
     expect(JSON.stringify(b.list())).not.toContain("Hunter2");
     const raw = readFileSync(join(h, "vault", "passwords.enc"));
     expect(raw.includes(Buffer.from("Hunter2"))).toBe(false);
@@ -41,12 +41,13 @@ describe("the book", () => {
     expect(p).toHaveLength(24);
     expect(/[a-z]/.test(p) && /[A-Z]/.test(p) && /\d/.test(p) && /[^A-Za-z0-9]/.test(p)).toBe(true);
     expect(/[^A-Za-z0-9]/.test(generatePassword(16, false))).toBe(false);
-    expect(siteOf("HTTPS://Mail.Example.com/inbox")).toBe("mail.example.com");
+    expect(siteOf("HTTPS://Mail.Example.com/inbox")).toBe("https://mail.example.com");
     expect(siteOf("")).toBeNull();
     // A port written is kept (user #248); a path never is.
-    expect(siteOf("http://192.168.1.5:8080/admin")).toBe("192.168.1.5:8080");
+    expect(siteOf("http://192.168.1.5:8080/admin")).toBe("http://192.168.1.5:8080");
+    expect(siteOf("github.com/login")).toBe("github.com");
     expect(siteOf("nas.local:5001")).toBe("nas.local:5001");
-    expect(siteOf("https://Example.com:443/x")).toBe("example.com:443");
+    expect(siteOf("https://Example.com:443/x")).toBe("https://example.com:443");
     expect(siteOf("user:pw@host.example:22")).toBe("host.example:22");
     expect(siteOf("[::1]:3000")).toBe("[::1]:3000");
     expect(siteOf("example.com:99999")).toBeNull();
@@ -55,9 +56,9 @@ describe("the book", () => {
 
   it("imports the CSV exports of browsers and password managers, an entry again replacing itself", () => {
     const chrome = 'name,url,username,password,note\n"Git, Hub",https://github.com/login,lkz,"p""w1",\nempty,https://x.com,u,,\n';
-    expect(parseCsv(chrome)).toEqual({ entries: [{ name: "Git, Hub", sites: ["github.com"], account: "lkz", password: 'p"w1' }], skipped: 1 });
+    expect(parseCsv(chrome)).toEqual({ entries: [{ name: "Git, Hub", sites: ["https://github.com"], account: "lkz", password: 'p"w1' }], skipped: 1 });
     const bitwarden = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,Mail,n1,,,https://mail.example.com,me@x,pw2,otpauth://totp/x?secret=JBSWY3DPEHPK3PXP\n";
-    expect(parseCsv(bitwarden).entries[0]).toEqual({ name: "Mail", sites: ["mail.example.com"], account: "me@x", password: "pw2", totp: "JBSWY3DPEHPK3PXP", note: "n1" });
+    expect(parseCsv(bitwarden).entries[0]).toEqual({ name: "Mail", sites: ["https://mail.example.com"], account: "me@x", password: "pw2", totp: "JBSWY3DPEHPK3PXP", note: "n1" });
     expect(() => parseCsv("a,b\n1,2\n")).toThrow(/password/);
     const b = new PasswordBook(home(), [KEY]);
     expect(b.addMany(parseCsv(chrome).entries)).toEqual({ added: 1, replaced: 0 });
