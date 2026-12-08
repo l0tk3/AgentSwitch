@@ -136,6 +136,9 @@ Signing & Capabilities and press Run — but `xcodegen generate` (also run by th
 - **Settings** (tab) — the Mac, its connection and the other paired Macs; Appearance (the look, the text size);
   Proxies; Alerts & Voice (sound, haptics, read aloud, the voice, the Live Activity); the Mac app's new version; the
   Face ID lock; removing the Mac. Mac › Troubleshooting and the default work folder.
+  Passwords (2026-12-08): the connected Mac's password book — search, an entry's page, new, edit, delete, generate,
+  import a CSV; a password, code or note shown or copied only after Face ID (good for a minute on that page), a copy
+  on this iPhone's clipboard alone and gone after 60 s; nothing of the book kept on the phone.
   Proxies (2026-10-09): a section with one row for `Clash` (its state in a word), one for the shared `Browser` and
   one for each profile that is not the Mac's own (its colour, and where it leaves from). `Clash` is the Mac's Clash
   page: status, the subscription (a link pasted in, one of Clash Verge's own, a file; update, replace, remove), the

@@ -378,6 +378,8 @@ enum DemoData {
         case "mac", "offlinemac": return [.mac]
         case "sessions": return [.sessions]
         case "profiles": return [.profiles]
+        case "passwords", "passwordimport": return [.passwords]
+        case "password", "passwordshown", "passwordedit": return [.passwords, .password(DemoPasswords.entries[0])]
         case "profile": return [.profiles, .profile(agent: "codex", id: "c0dex00002")]
         case "keyprofile": return [.profiles, .profile(agent: "codex", id: "c0dex00001")]
         case "transcript", "transcriptfiles": return sessions.first.map { [.sessions, .session($0)] } ?? [.sessions]

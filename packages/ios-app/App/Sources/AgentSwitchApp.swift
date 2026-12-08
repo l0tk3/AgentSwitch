@@ -20,7 +20,7 @@ struct AgentSwitchApp: App {
         // proxybrowser|proxyprofile|files|fileshome|filesopen|filespreview|filespreviewlong|filesimage|filesselect|fileschoose|filessensitive|
         // filesscoped|filessheet|filesreply|filesnew|filesnameerror|filestrash|filestrashbusy|filesselectbar|filesshare|filesupload|
         // filesclash|filesgone|transcriptfiles|terminalpath|rooms|room|roompaused|roommembers|roomcard|roomavatar|roomavatarclassic|roomnew|roomadd|roomrounds|roomnotes|
-        // roomdrawer|roomsearch|roomtask|roomattention`.
+        // roomdrawer|roomsearch|roomtask|roomattention|passwords|password|passwordshown|passwordedit`.
         if let hosts = UserDefaults.standard.string(forKey: "tlsProbe"), let pin = UserDefaults.standard.string(forKey: "tlsProbePin") {
             TLSProbe.run(hosts: hosts.split(separator: ",").map(String.init), pin: pin)
         }
@@ -32,7 +32,8 @@ struct AgentSwitchApp: App {
             let model = AppModel.demo(offline: screen == "offline" || screen == "offlinemac")
             switch screen {
             case "settings", "mac", "offlinemac", "sessions", "transcript", "transcriptfiles",
-                 "proxies", "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile": model.tab = .settings
+                 "proxies", "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile",
+                 "passwords", "passwordimport", "password", "passwordshown", "passwordedit": model.tab = .settings
             case "terminals", "terminalsconnecting", "terminalmenu", "terminalmenuprofile", "terminaldelete", "terminalselect", "terminaldeletemany", "terminalsearch", "terminalprofiles": model.tab = .terminals
             // A long tree read again as the Mac's is (TerminalsListProbe).
             case "terminalsmany": model.tab = .terminals; TerminalsListProbe.start(model)

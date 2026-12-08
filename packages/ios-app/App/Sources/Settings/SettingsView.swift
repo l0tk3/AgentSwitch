@@ -13,6 +13,9 @@ enum SettingsRoute: Hashable {
     case profiles
     case profile(agent: String, id: String)
     case addons(agent: String, id: String)
+    /// The password book (phone-passwords/brief.md): the list, an entry.
+    case passwords
+    case password(PasswordEntry)
 }
 
 /// The Settings tab (app-v0 §5, docs/ui-v0.md): the Mac and its connection on top; the look (Appearance, docs/ui-v0.md
@@ -55,7 +58,10 @@ struct SettingsView: View {
                 }
                 AppearanceSection()
                 if connected {
-                    Section { NavigationLink("Profiles", value: SettingsRoute.profiles) }
+                    Section {
+                        NavigationLink("Profiles", value: SettingsRoute.profiles)
+                        NavigationLink("Passwords", value: SettingsRoute.passwords)
+                    }
                 }
                 if connected, !proxies.isEmpty { ProxiesSection(overview: proxies).id("proxies") }
                 FeedbackSection()
@@ -108,6 +114,8 @@ struct SettingsView: View {
         case .profiles: ProfilesView()
         case .profile(let agent, let id): ProfileDetailView(agent: agent, id: id)
         case .addons(let agent, let id): ProfileAddonsView(agent: agent, id: id)
+        case .passwords: PasswordsView()
+        case .password(let entry): PasswordDetailView(entry: entry)
         }
     }
 
