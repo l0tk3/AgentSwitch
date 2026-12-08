@@ -123,6 +123,12 @@ export function mountClash(app: Hono<any>, deps: ApiDeps): void {
     return body.ok ? page(c, () => clash.select(body.data.service, body.data.node)) : c.json({ error: body.error }, 400);
   });
 
+  // A node of AgentSwitch's own `Manual` group (only its rules; user #300); null: `自动选择`.
+  app.post("/clash/manual", async (c) => {
+    const body = await parseBody(c, z.object({ node: z.string().min(1).max(200).nullable() }).strict());
+    return body.ok ? page(c, () => clash.selectManual(body.data.node)) : c.json({ error: body.error }, 400);
+  });
+
   app.post("/clash/delays", async (c) => {
     const body = await parseBody(c, Delays);
     return body.ok ? said(c, async () => ({ delays: await clash.delays(body.data.service, body.data.scope) })) : c.json({ error: body.error }, 400);

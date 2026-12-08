@@ -546,7 +546,8 @@ async function core(start: { nodeSets?: Record<string, string[]>; ruleSets?: str
       const url = decodeURIComponent(req.url ?? "");
       calls.push(`${req.method} ${url} ${body}`.trim());
       const send = (o: unknown, code = 200) => { res.writeHead(code, { "content-type": "application/json" }); res.end(o === null ? "" : JSON.stringify(o)); };
-      const members = (group: string): string[] => (group === "Claude" ? ["Claude自动选择", ...(state.nodeSets["as-claude"] ?? [])] : state.nodeSets["as-claude"] ?? []);
+      const members = (group: string): string[] => (group === "Claude" ? ["Claude自动选择", ...(state.nodeSets["as-claude"] ?? [])]
+        : group === "Manual" ? ["自动选择", ...(state.nodeSets.tgyun ?? [])] : state.nodeSets["as-claude"] ?? []);
       if (req.method === "PUT" && url.startsWith("/proxies/")) {
         const group = url.slice("/proxies/".length), name = JSON.parse(body).name as string;
         if (!members(group).includes(name)) return send({ message: "Proxy does not exist" }, 400);
@@ -573,7 +574,8 @@ async function core(start: { nodeSets?: Record<string, string[]>; ruleSets?: str
       if (url === "/proxies") return send({ proxies: { DIRECT: { type: "Direct" }, COMPATIBLE: { type: "Compatible" }, "Inline SG": { type: "Shadowsocks" },
         Claude: { type: "Selector", now: state.now.Claude, all: members("Claude") },
         "Claude自动选择": { type: "Fallback", now: state.now["Claude自动选择"], all: members("Claude自动选择") },
-        ...Object.fromEntries(state.groups.map((name) => [name, { type: "Selector", now: "DIRECT", all: ["DIRECT"] }])) } });
+        ...Object.fromEntries(state.groups.map((name) => [name, name === "Manual" ? { type: "Selector", now: state.now.Manual ?? "自动选择", all: members("Manual") }
+          : name === "自动选择" ? { type: "URLTest", now: "🇯🇵 日本家宽-01", all: state.nodeSets.tgyun ?? [] } : { type: "Selector", now: "DIRECT", all: ["DIRECT"] }])) } });
       send({}, 404);
     });
   });
@@ -747,6 +749,25 @@ describe("Clash Integration over HTTP", () => {
     expect(calls.filter((c) => c.includes("/healthcheck")).map((c) => c.split("/")[3])).toEqual(["as-claude", "as-claude"]);
     expect((await call("POST", "/clash/delays", { service: "openai", scope: "all" })).json).toEqual({ delays: { "🇯🇵 日本家宽-01": 392, "🇯🇵 日本家宽-02": 428, "🇺🇸 美国-01": null } });
     expect(calls.at(-1)).toContain("/providers/proxies/tgyun/🇺🇸 美国-01/healthcheck?url=https://api.openai.com/");
+  });
+
+  it("picks a node of AgentSwitch's own Manual group with only its rules (user #300)", async () => {
+    const { call, calls, state } = await served();
+    await call("POST", "/clash/source", { verge: "Lbw7BJYzpand" });
+    // The subscription's own groups: no Manual of AgentSwitch's to pick in.
+    expect((await call("PUT", "/clash/settings", chosen)).json.manual).toBeNull();
+    expect(await call("POST", "/clash/manual", { node: null })).toMatchObject({ status: 400 });
+    const on = (await call("PUT", "/clash/settings", { ...chosen, ownRules: true, applyNow: true })).json;
+    state.groups = [...new Set([...state.groups, "Manual", "自动选择"])];
+    const view = (await call("GET", "/clash")).json.manual;
+    expect(on.manual).not.toBeUndefined();
+    expect(view).toMatchObject({ live: true, now: "自动选择", autoNow: "🇯🇵 日本家宽-01", auto: "自动选择" });
+    expect(view.members).toEqual(["自动选择", "🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇺🇸 美国-01"]);
+    const picked = await call("POST", "/clash/manual", { node: "🇺🇸 美国-01" });
+    expect(picked.json.manual.now).toBe("🇺🇸 美国-01");
+    expect((await call("POST", "/clash/manual", { node: null })).json.manual.now).toBe("自动选择");
+    expect(calls.filter((c) => c.startsWith("PUT /proxies/Manual"))).toEqual(['PUT /proxies/Manual {"name":"🇺🇸 美国-01"}', 'PUT /proxies/Manual {"name":"自动选择"}']);
+    expect(await call("POST", "/clash/manual", { node: "nope" })).toMatchObject({ status: 400, json: { error: "Manual 分组里没有这个节点" } });
   });
 
   it("fetches the subscription again when asked and when its interval has passed, and tells the core", async () => {

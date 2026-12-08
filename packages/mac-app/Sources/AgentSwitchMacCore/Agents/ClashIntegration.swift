@@ -413,6 +413,9 @@ public struct ClashView: Decodable, Equatable, Sendable {
     public let applyProblem: String?
     /// nil from a service from before §12.
     public let phone: ClashPhone?
+    /// With only AgentSwitch's rules, its `Manual` group to pick a node of (user #300); nil otherwise, and from a
+    /// service from before it.
+    public let manual: ClashManual?
 
     public func state(_ service: ClashService) -> ClashServiceState? { services[service.rawValue] }
 
@@ -447,6 +450,24 @@ public struct ClashView: Decodable, Equatable, Sendable {
         if tun == false { steps.append("打开 Clash Verge 的 TUN 模式。") }
         return steps
     }
+}
+
+/// AgentSwitch's own `Manual` group, where everything else goes with only its rules: what it uses now (a node, or
+/// `auto`), what `auto` uses, and what it can use. `live`: the core has it, so it can be picked in from here.
+public struct ClashManual: Decodable, Equatable, Sendable {
+    public let live: Bool
+    public let now: String?
+    public let autoNow: String?
+    public let auto: String
+    public let members: [String]
+
+    public init(live: Bool, now: String?, autoNow: String?, auto: String, members: [String]) {
+        self.live = live; self.now = now; self.autoNow = autoNow; self.auto = auto; self.members = members
+    }
+
+    /// The nodes it can use, without its automatic choice (offered on a line of its own).
+    public var nodes: [String] { members.filter { $0 != auto } }
+    public var automatic: Bool { now == auto }
 }
 
 /// The page's short words (docs/ui-v0.md §7.2.7: a unit that starts with a digit is written as it is).
@@ -541,6 +562,12 @@ extension DaemonClient {
     public func updateClash() async throws -> ClashView { try decode(ClashView.self, try await call("POST", "/clash/update", timeout: ClashText.fetchTimeout)) }
 
     /// A service's group uses `node` from now on; nil: its automatic group.
+    /// A node of AgentSwitch's `Manual` group (nil: its automatic choice), at once.
+    public func selectClashManual(node: String?) async throws -> ClashView {
+        let body: [String: Any] = ["node": node ?? NSNull()]
+        return try decode(ClashView.self, try await call("POST", "/clash/manual", body: try JSONSerialization.data(withJSONObject: body), timeout: 20))
+    }
+
     public func selectClash(_ service: ClashService, node: String?) async throws -> ClashView {
         let body: [String: Any] = ["service": service.rawValue, "node": node ?? NSNull()]
         return try decode(ClashView.self, try await call("POST", "/clash/select", body: try JSONSerialization.data(withJSONObject: body), timeout: 20))

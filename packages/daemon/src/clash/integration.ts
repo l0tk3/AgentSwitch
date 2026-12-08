@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { stringify } from "yaml";
-import { appliedConfig, buildConfig, chosen, CLASH_SERVICES, CLASH_TEMPLATES, DEFAULT_GROUP, defaultGroup, DIRECT_SET, directGroup, dnsSection, dnsText, groupNames, groupsIn, nodeSet, RULE_SETS, ruleSet, templateOn, running, SERVICE, templateRules, VERGE_UPDATE_HOURS, type ClashService, type ClashSettings, type ClashTemplate } from "./build.js";
+import { appliedConfig, AUTO_GROUP, buildConfig, chosen, CLASH_SERVICES, CLASH_TEMPLATES, DEFAULT_GROUP, defaultGroup, DIRECT_SET, directGroup, dnsSection, dnsText, groupNames, groupsIn, nodeSet, RULE_SETS, ruleSet, templateOn, running, SERVICE, templateRules, VERGE_UPDATE_HOURS, type ClashService, type ClashSettings, type ClashTemplate } from "./build.js";
 import { phoneApp, phoneConfig, type PhoneApp } from "./phone.js";
 import { rulesFrom } from "./rules.js";
 import { observe, type CheckDeps, type Observed } from "./check.js";
@@ -47,6 +47,10 @@ export type ClashView = {
   readonly templates: Readonly<Record<ClashTemplate, { readonly on: boolean; readonly custom: boolean; readonly count: number }>>;
   /** The subscription's default group, which can be called `Manual` (null: it has none such, or has a `Manual`). */
   readonly defaultGroup: string | null;
+  /** With only AgentSwitch's rules, its `Manual` group — where everything else goes — to pick a node of from here
+   *  (user #300, 2026-12-09): what it uses now (a node, or `自动选择`), what `自动选择` uses, and what it can use, in
+   *  its order. `live`: the core has it. Null while the subscription's own groups are used. */
+  readonly manual: { readonly live: boolean; readonly now: string | null; readonly autoNow: string | null; readonly auto: string; readonly members: readonly string[] } | null;
   /** The DNS template: on or off, whether its text is the user's own; and whether Clash Verge has its own DNS
    *  settings on, which the core then takes instead. */
   readonly dns: { readonly on: boolean; readonly custom: boolean; readonly overridden: boolean };
@@ -300,6 +304,17 @@ export class ClashIntegration {
   }
 
   /** A service's group uses `node` from now on; null: its automatic group. */
+  /** A node of `Manual` picked (null: `自动选择`), as Clash Verge's own list would: at once, no file changed. */
+  async selectManual(node: string | null): Promise<ClashView> {
+    const view = this.shown(await this.status()).manual;
+    const controller = this.controller();
+    if (!controller || !view?.live) throw new ClashRefused("Clash Verge 还没有用上 AgentSwitch 的 Manual 分组");
+    const pick = node ?? AUTO_GROUP;
+    if (!view.members.includes(pick)) throw new ClashRefused("Manual 分组里没有这个节点");
+    await controller.select(DEFAULT_GROUP, pick).catch(() => { throw new ClashRefused("Manual 分组里没有这个节点"); });
+    return this.view();
+  }
+
   async select(service: ClashService, node: string | null): Promise<ClashView> {
     const status = await this.status();
     const view = this.shown(status).services[service];
@@ -521,11 +536,20 @@ export class ClashIntegration {
       settings: this.o.store.settings(), services: Object.fromEntries(CLASH_SERVICES.map((s) => [s, service(s)])) as Record<ClashService, ClashServiceView>,
       templates: Object.fromEntries(CLASH_TEMPLATES.map((t) => [t, { on: templateOn(t, settings), custom: settings.templates[t].rules !== null, count: templateRules(t, settings).length }])) as ClashView["templates"],
       defaultGroup: info ? defaultGroup(document, settings) : null,
+      manual: settings.ownRules ? manualOf(status, state.active) : null,
       dns: { on: settings.dns.on, custom: settings.dns.text !== null, overridden: vergeOwnDns(this.o.dir) },
       active: state.active, upToDate: state.current, install, fetchedAt: served?.at ?? null,
       applyProblem: settings.applyNow && made && this.refused?.hash === made.hash ? this.refused.text : null,
     };
   }
+}
+
+/** `Manual` as the running core has it (only AgentSwitch's rules): null members while the core has not taken the
+ *  configuration that holds it. */
+function manualOf(status: ClashStatus | null, active: boolean): NonNullable<ClashView["manual"]> {
+  const group = active ? status?.groups.find((g) => g.name === DEFAULT_GROUP) : undefined;
+  const auto = active ? status?.groups.find((g) => g.name === AUTO_GROUP) : undefined;
+  return { live: !!group, now: group?.now ?? null, autoNow: auto?.now ?? null, auto: AUTO_GROUP, members: group?.members ?? [] };
 }
 
 /** What the core said of a configuration it would not take (`{"message":"rules[0] [MATCH,Nope] error: …"}`), short. */

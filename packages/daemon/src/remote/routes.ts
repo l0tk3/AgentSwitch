@@ -150,6 +150,7 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["POST", "/clash/subscriptions/:id/update"],
   ["POST", "/clash/node"],
   ["POST", "/clash/select"],
+  ["POST", "/clash/manual"],
   ["POST", "/clash/delays"],
   ["POST", "/clash/phone"],
   // 设置 › Agents of this node from another node's screen (docs/agents-v0.md §12): the board its app made, and what is

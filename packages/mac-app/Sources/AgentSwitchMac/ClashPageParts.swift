@@ -490,6 +490,7 @@ struct ClashServiceCard: View {
     let testing: Bool
     let actions: ClashActions
 
+    @State private var adding = false
     private var nodes: [String] { view.settings[service].nodes }
     private var state: ClashServiceState? { view.state(service) }
     private var live: Bool { state?.live ?? false }
@@ -520,16 +521,14 @@ struct ClashServiceCard: View {
             }
             if allGone { ClashNote(text: "选的节点在现在这个订阅里都没有了，此服务流量将被拒绝，请重新选择节点。").clashRow() }
             HStack(spacing: 14) {
-                Menu {
-                    Button("Test All Nodes") { actions.test(service, true) }
-                    Divider()
-                    ForEach(view.nodes.filter { !nodes.contains($0) }, id: \.self) { node in
-                        Button(label(node)) { change { $0.append(node) } }
+                // Several at once (user #256: 挑选代理节点的时候应该可以多选): a list to tick, then added together.
+                Button { adding = true } label: { BracketLabel(word: "Add Nodes…") }
+                    .buttonStyle(.plain)
+                    .disabled(view.nodes.allSatisfy { nodes.contains($0) })
+                    .sheet(isPresented: $adding) {
+                        ClashAddNodesSheet(title: "Add Nodes to \(service.title)", candidates: view.nodes.filter { !nodes.contains($0) }, delays: delays,
+                                           testing: testing, testAll: { actions.test(service, true) }) { picked in change { $0.append(contentsOf: picked) } }
                     }
-                } label: { BracketLabel(word: "Add Node…") }
-                .menuStyle(.borderlessButton)
-                .tint(Look.ink)
-                .fixedSize()
                 Spacer()
                 if testing { ProgressView().controlSize(.small) }
                 ClashButton("Test") { actions.test(service, false) }.disabled(testing || nodes.isEmpty || !view.running)
@@ -543,12 +542,6 @@ struct ClashServiceCard: View {
         if nodes.isEmpty || allGone { return "Follows the Subscription" }
         guard let state, state.live else { return "Not in Clash Yet" }
         return state.automatic ? (state.autoNow ?? "") : (state.now ?? "")
-    }
-
-    /// A node in the menu, with how long it took when every node was tried.
-    private func label(_ node: String) -> String {
-        let delay = ClashText.delay(delays[node])
-        return delay.isEmpty ? node : "\(node)    \(delay)"
     }
 
     private func move(_ node: String, by: Int) {
@@ -593,6 +586,133 @@ private struct ClashNodeRow: View {
             .buttonStyle(.plain)
             .foregroundStyle(Look.ink2)
         }
+    }
+}
+
+/// Nodes ticked in a list and added together (user #256): searched by name, each with how long it took when every
+/// node was tried; `Add n Nodes` adds them in the list's order.
+struct ClashAddNodesSheet: View {
+    let title: String
+    let candidates: [String]
+    let delays: [String: Int?]
+    let testing: Bool
+    let testAll: () -> Void
+    let add: ([String]) -> Void
+    @State private var picked: Set<String> = []
+    @State private var search = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private var shown: [String] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? candidates : candidates.filter { $0.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline)
+            HStack(spacing: 8) {
+                TextField("Search", text: $search).textFieldStyle(.roundedBorder)
+                Button("Test All Nodes", action: testAll).disabled(testing)
+                if testing { ProgressView().controlSize(.small) }
+            }
+            HStack {
+                Button(shown.allSatisfy { picked.contains($0) } && !shown.isEmpty ? "Deselect All" : "Select All") {
+                    if shown.allSatisfy({ picked.contains($0) }) { picked.subtract(shown) } else { picked.formUnion(shown) }
+                }
+                .buttonStyle(.link).disabled(shown.isEmpty)
+                Spacer()
+                Text("\(picked.count) of \(candidates.count) selected").font(.system(size: 12)).foregroundStyle(Look.ink2)
+            }
+            List(shown, id: \.self) { node in
+                Toggle(isOn: Binding(get: { picked.contains(node) }, set: { if $0 { picked.insert(node) } else { picked.remove(node) } })) {
+                    HStack {
+                        Text(node).lineLimit(1)
+                        Spacer()
+                        let delay = ClashText.delay(delays[node])
+                        Text(delay).monospacedDigit().foregroundStyle(delay == "Timeout" ? Color.waiting : Look.ink2)
+                    }
+                }
+                .toggleStyle(.checkbox)
+            }
+            .frame(minHeight: 260)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(picked.count == 1 ? "Add 1 Node" : "Add \(picked.count) Nodes") {
+                    add(candidates.filter { picked.contains($0) })
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction).disabled(picked.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 460, height: 520)
+    }
+}
+
+// MARK: - AgentSwitch's own Manual group
+
+/// With only AgentSwitch's rules, everything else goes by its `Manual` group (user #300: manual分组也应该可以让我选择
+/// 节点): its automatic choice and every node, one picked as in Clash Verge's own list — at once, no file changed.
+struct ClashManualCard: View {
+    let manual: ClashManual
+    let running: Bool
+    let delays: [String: Int?]
+    let testing: Bool
+    let actions: ClashActions
+    @State private var search = ""
+
+    private var shown: [String] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? manual.nodes : manual.nodes.filter { $0.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        ClashCard(title: "Manual") {
+            Text(standing).font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(1)
+        } content: {
+            if !manual.live {
+                ClashNote(text: running ? "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选。" : "Clash Verge 没有在运行。").clashRow()
+            } else {
+                HStack(spacing: 8) {
+                    ClashRadio(chosen: manual.automatic) { actions.selectManual(nil) }
+                    Text("Automatic")
+                    Spacer()
+                    Text(manual.autoNow.map { "→ \($0)" } ?? "").foregroundStyle(Look.ink2).lineLimit(1)
+                }
+                .clashRow()
+                if manual.nodes.count > 8 {
+                    TextField("Search Nodes", text: $search).textFieldStyle(.roundedBorder).clashRow()
+                }
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(shown, id: \.self) { node in
+                            HStack(spacing: 8) {
+                                ClashRadio(chosen: manual.now == node) { actions.selectManual(node) }
+                                Text(node).lineLimit(1)
+                                Spacer()
+                                let delay = ClashText.delay(delays[node])
+                                Text(delay).monospacedDigit().foregroundStyle(delay == "Timeout" ? Color.waiting : Look.ink2)
+                            }
+                            .clashRow()
+                        }
+                    }
+                }
+                .frame(maxHeight: 340)
+                HStack(spacing: 14) {
+                    ClashButton("Test All Nodes") { actions.testAll() }.disabled(testing)
+                    Spacer()
+                    if testing { ProgressView().controlSize(.small) }
+                }
+                .clashRow()
+            }
+        }
+    }
+
+    /// At the head's end: what it uses now.
+    private var standing: String {
+        guard manual.live else { return running ? "Not in Clash Yet" : "" }
+        return manual.automatic ? (manual.autoNow ?? "Automatic") : (manual.now ?? "")
     }
 }
 

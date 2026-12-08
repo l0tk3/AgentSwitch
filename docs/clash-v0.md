@@ -542,3 +542,23 @@ Clash Verge 没有给外面“更新这个订阅”的入口：它认的链接�
 - `as-grok`：`x.ai`、`grok.com` 两个后缀（接口 `cli-chat-proxy.grok.com`、`api.x.ai`，登录 `auth.x.ai`、`accounts.x.ai`，安装与更新清单都在其下）。
 - `as-agy`：`antigravity.google`、`antigravity.google.com`、`cloudcode-pa.googleapis.com`（含 `daily-`）、`aicode.googleapis.com`、`businessaicode.googleapis.com`、`generativelanguage.googleapis.com`、`aiplatform.googleapis.com`、`agentregistry.googleapis.com`、它的更新服务（关键字 `antigravity-cli-auto-updater`），以及 Google 的登录 `accounts.google.com`、`oauth2.googleapis.com`（精确匹配）。后两个是所有 Google 服务共用的：放进来是为了让 agy 的登录和接口从同一个节点出去，代价是别的 Google 登录也走这个节点。
 - 设置里多了 `grok`、`agy` 两项（`{nodes}`）。旧版应用（手机、别的节点）保存设置时不带这两项，服务保留原值。
+
+## Manual 分组在 Clash 页上选节点；节点一次加多个（2026-12-09）
+
+用户 #300：clash页面里如果我选择了 Only My Rules 的话，manual分组也应该可以让我选择节点。用户 #256：挑选代理节点的时候应该可以多选才对。
+
+- **Manual 卡**
+  - 什么时候出现：开着 Only My Rules（或者有多份订阅）时，Clash 页的 `Separate Proxies` 下面多一张 `Manual` 卡。
+  - 内容：顶上一行 `Automatic → 自动选择现在用的节点`，下面是 Manual 组的全部节点，各带测速（`Test All Nodes` 测全部节点）。节点超过 8 个时有搜索框，列表最多 340 点高，超出可以滚动。
+  - 选节点：点一个就切过去，和在 Clash Verge 自己的列表里点一样，立即生效，不改任何文件，接口是 `POST /clash/manual {node}`（null 表示自动选择）。
+  - Clash Verge 还没用上 AgentSwitch 的 Manual 组时，卡片只说明该做什么，不能点。
+  - 接口：`GET /clash` 多一个 `manual: {live, now, autoNow, auto, members}`，只在 AgentSwitch 自己的分组生效时有，否则为 null。`POST /clash/manual` 和 `/clash/select` 一样，对配对的设备开放。
+- **一次加多个节点**：每个服务卡片的 `Add Node…` 菜单改成 `Add Nodes…`，点开是一个列表：
+  - 可以搜索、全选；
+  - 每行一个勾选框，旁边是测速；
+  - 列表上方有 `Test All Nodes`；
+  - 底下的 `Add n Nodes` 按列表的顺序把勾选的节点一起加进去。
+- 测试：
+  - daemon：`clash.test.ts`“picks a node of AgentSwitch's own Manual group”，用假的内核测：选节点、回到自动选择、组里没有的节点、订阅自己的分组生效时不可选。
+  - Mac：预览图 `main-clash-full`（Manual 卡）、`main-clash-add-nodes`。
+  - 没在真的 Clash Verge 上点过。

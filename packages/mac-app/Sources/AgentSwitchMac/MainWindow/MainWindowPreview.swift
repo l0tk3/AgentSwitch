@@ -67,8 +67,12 @@ enum MainWindowPreview {
         try await DesignPreview.renderSheet(ClashTextEditor(title: ClashTemplate.block.title, help: "一行一条规则，写成“类型,内容”；不写去向（这里的都拦截）。", initial: rules, custom: true,
                                                             problem: "第 5 行不是一条规则（这里不收 MATCH 这种规则）：MATCH,DIRECT") { _ in nil },
                                             model: model, appearance: NSAppearance(named: .darkAqua), to: directory.appendingPathComponent("main-clash-rules.png"))
+        // Nodes ticked to be added together (user #256).
+        try await DesignPreview.renderSheet(ClashAddNodesSheet(title: "Add Nodes to Claude", candidates: ["JP Tokyo 02", "US Los Angeles 01", "US Seattle 02", "HK Hong Kong 03"],
+                                                               delays: ["US Los Angeles 01": 330, "US Seattle 02": Int?.none], testing: false, testAll: {}) { _ in },
+                                            model: model, appearance: NSAppearance(named: .darkAqua), to: directory.appendingPathComponent("main-clash-add-nodes.png"))
         // The same in a window tall enough for all of it.
-        try await shot(model: model, page: .clash, system: NSAppearance(named: .darkAqua), size: NSSize(width: 1000, height: 1560), to: directory.appendingPathComponent("main-clash-full.png"))
+        try await shot(model: model, page: .clash, system: NSAppearance(named: .darkAqua), size: NSSize(width: 1000, height: 2500), to: directory.appendingPathComponent("main-clash-full.png"))
         // And as it is with the system light.
         try await shot(model: model, page: .clash, system: NSAppearance(named: .aqua), size: NSSize(width: 1000, height: 1560), to: directory.appendingPathComponent("main-clash-light.png"))
     }
