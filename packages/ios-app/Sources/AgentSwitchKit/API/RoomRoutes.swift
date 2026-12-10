@@ -9,7 +9,7 @@ import Foundation
 public struct RoomsUnsupported: Error, Equatable { public init() {} }
 
 private struct CreateRoomBody: Encodable { let name: String; let topic: String?; let terminals: [String]? }
-private struct UpdateRoomBody: Encodable { let name: String?; let topic: String?; let paused: Bool? }
+private struct UpdateRoomBody: Encodable { let name: String?; let topic: String?; let paused: Bool?; var pinned: Bool? = nil }
 /// `{"endsAt": null}`: the date taken away, the room kept.
 private struct NoEndBody: Encodable {
     private enum CodingKeys: String, CodingKey { case endsAt }
@@ -150,8 +150,8 @@ extension AgentSwitchAPI {
     }
 
     @discardableResult
-    public func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil) async throws -> RoomSummary {
-        (try await send("PATCH", ["rooms", id], body: UpdateRoomBody(name: name, topic: topic, paused: paused)) as SummaryReply).room
+    public func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil, pinned: Bool? = nil) async throws -> RoomSummary {
+        (try await send("PATCH", ["rooms", id], body: UpdateRoomBody(name: name, topic: topic, paused: paused, pinned: pinned)) as SummaryReply).room
     }
 
     public func deleteRoom(_ id: String) async throws {

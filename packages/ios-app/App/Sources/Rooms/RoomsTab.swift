@@ -123,6 +123,12 @@ struct RoomsTab: View {
             ForEach(Array(rooms.enumerated()), id: \.element.id) { index, room in
                 NavigationLink(value: RoomRoute.room(room.id)) { RoomListRow(room: room, index: index, last: index == rooms.count - 1) }
                     .buttonStyle(.plain)
+                    // Pinned to the top for every device (the service keeps it and the order); not the desk, first anyway.
+                    .contextMenu {
+                        if !room.desk {
+                            Button(room.pinned ? "Unpin" : "Pin to Top", systemImage: room.pinned ? "pin.slash" : "pin") { pin(room, !room.pinned) }
+                        }
+                    }
             }
         }
     }
@@ -151,6 +157,18 @@ struct RoomsTab: View {
         #else
         return nil
         #endif
+    }
+
+    private func pin(_ room: RoomSummary, _ on: Bool) {
+        guard let api = model.api else { return }
+        Task {
+            do {
+                try await api.updateRoom(room.id, pinned: on)
+                await model.rooms.refresh(api)
+            } catch {
+                model.rooms.error = "\(on ? "置顶" : "取消置顶")失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     /// The picked archive's bytes sent to this node; the new room opened.
@@ -268,6 +286,12 @@ private struct RoomListRow: View {
                 }
                 Text(room.name).font(.system(size: 15.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
                 if room.desk { RoomDeskTag() }
+                // Pinned to the top (the Mac's mark): a pin, said to VoiceOver.
+                if room.pinned {
+                    LookGlyph(glyph: "⊤", symbol: "pin.fill", size: look.isClassic ? 10 : 13, weight: .regular).foregroundStyle(Theme.inkDim)
+                        .rotationEffect(.degrees(look.isClassic ? 45 : 0))
+                        .accessibilityLabel("已置顶")
+                }
                 Spacer(minLength: 6)
                 if room.paused { Text("Paused").mono(11).foregroundStyle(Theme.inkDim) }
                 // Dissolved on its own at a date (dispatch-rooms/phones.md §2): a small hourglass, said in words to VoiceOver.

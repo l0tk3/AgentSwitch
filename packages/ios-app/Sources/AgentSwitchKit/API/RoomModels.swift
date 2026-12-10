@@ -788,11 +788,16 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
     public let desk: Bool
     /// When the service dissolves it on its own (ms since 1970); nil: never.
     public let endsAt: Int64?
+    /// When it was pinned to the top of the list (ms since 1970); nil: not pinned. The service lists the pinned
+    /// first, the last pinned first; the phone keeps its order.
+    public let pinnedAt: Int64?
+    public var pinned: Bool { pinnedAt != nil }
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, members, faces, last, unread, forYou, rounds, tasks, attention, desk, endsAt }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, members, faces, last, unread, forYou, rounds, tasks, attention, desk, endsAt, pinnedAt }
 
     public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, members: Int = 1, faces: [Sitter] = [], last: Last? = nil, unread: Int = 0, forYou: Bool = false, rounds: Int? = nil,
-                tasks: RoomTaskCounts = RoomTaskCounts(), attention: Int = 0, desk: Bool = false, endsAt: Int64? = nil) {
+                tasks: RoomTaskCounts = RoomTaskCounts(), attention: Int = 0, desk: Bool = false, endsAt: Int64? = nil, pinnedAt: Int64? = nil) {
+        self.pinnedAt = pinnedAt
         self.endsAt = endsAt
         self.desk = desk
         self.attention = attention
@@ -824,6 +829,7 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
         forYou = (try? c.decode(Bool.self, forKey: .forYou)) ?? false
         rounds = (try? c.decodeIfPresent(Int.self, forKey: .rounds)).flatMap { $0 }
         endsAt = RoomLifetime.decode(c, .endsAt)
+        pinnedAt = RoomLifetime.decode(c, .pinnedAt)
         tasks = (try? c.decode(RoomTaskCounts.self, forKey: .tasks)) ?? RoomTaskCounts()
         attention = (try? c.decode(Int.self, forKey: .attention)) ?? 0
         desk = (try? c.decode(Bool.self, forKey: .desk)) ?? false

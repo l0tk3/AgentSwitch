@@ -19,11 +19,11 @@ enum DemoRooms {
         {"rooms":[
           {"id":"\(deskId)","name":"调度台","topic":"跟调度说要做什么","paused":false,"createdAt":0,"members":2,"faces":[],"desk":true,
            "last":{"seq":9,"from":"dispatch","text":"@you 已经开了 2 个会话去做订阅页，进度在「接口联调」里。","at":\(now - 60_000)},"unread":1,"forYou":true},
+          {"id":"c1b2c3d4e5","name":"文档整理","topic":"把 v0 文档里过期的段落标出来","paused":false,"createdAt":3,"pinnedAt":\(now - 7_200_000),"members":2,"faces":[],"last":null,"unread":0,"forYou":false,"rounds":7,"attention":1},
           {"id":"\(roomId)","name":"接口联调","topic":"让手机上的 Stash 和 Clash 拉到适配的配置","paused":false,"createdAt":1,"members":7,"faces":[],
            "last":{"seq":38,"from":"daemon","text":"@you 两个版本都用真的 mihomo 内核验过了。","at":\(now - 120_000)},"unread":2,"forYou":true,"tasks":{"todo":3,"doing":1,"done":2},"attention":3},
           {"id":"b1b2c3d4e5","name":"demo-app 发布","topic":"","paused":true,"createdAt":2,"endsAt":\(now + 3 * 86_400_000 - 600_000),"members":3,"faces":[],
            "last":{"seq":12,"from":"you","text":"@all 先停一下，等我看完迁移脚本","at":\(now - 3_600_000)},"unread":0,"forYou":false},
-          {"id":"c1b2c3d4e5","name":"文档整理","topic":"把 v0 文档里过期的段落标出来","paused":false,"createdAt":3,"members":2,"faces":[],"last":null,"unread":0,"forYou":false,"rounds":7,"attention":1},
           {"id":"d1b2c3d4e5","name":"安卓 Classic","topic":"","paused":false,"createdAt":4,"members":3,"faces":[],
            "last":{"seq":5,"from":"android","text":"图标都换好了，菜单在键盘上面。","at":\(now - 90_000_000)},"unread":3,"forYou":false}]}
         """)

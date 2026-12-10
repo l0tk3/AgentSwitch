@@ -78,4 +78,24 @@ final class RoomCarryTests: XCTestCase {
         let take = try XCTUnwrap(r[2].httpBody)
         XCTAssertEqual(String(decoding: take, as: UTF8.self), #"{"terminal":"t-new"}"#)
     }
+
+    /// Pinned to the top (user #371): `pinnedAt` read, `{"pinned": …}` the only thing sent.
+    func testPinnedIsReadAndSent() async throws {
+        let list = try JSONDecoder().decode(RoomList.self, from: Data(#"""
+        {"rooms":[{"id":"p1","name":"Pinned","topic":"","paused":false,"createdAt":1,"pinnedAt":1765400000000},
+                  {"id":"p2","name":"Plain","topic":"","paused":false,"createdAt":2}]}
+        """#.utf8))
+        XCTAssertEqual(list.rooms.map(\.pinned), [true, false])
+        XCTAssertEqual(list.rooms.first?.pinnedAt, 1_765_400_000_000)
+        let transport = FakeTransport { req, _ in
+            (json(["room": ["id": "p2", "name": "Plain", "topic": "", "paused": false, "createdAt": 2, "pinnedAt": 5]]), httpResponse(req.url, status: 200))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        let room = try await api.updateRoom("p2", pinned: true)
+        XCTAssertTrue(room.pinned)
+        _ = try await api.updateRoom("p2", pinned: false)
+        let r = transport.requests
+        XCTAssertEqual(r.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "")" }, ["PATCH /rooms/p2", "PATCH /rooms/p2"])
+        XCTAssertEqual(r.compactMap(\.httpBody).map { String(decoding: $0, as: UTF8.self) }, [#"{"pinned":true}"#, #"{"pinned":false}"#])
+    }
 }
