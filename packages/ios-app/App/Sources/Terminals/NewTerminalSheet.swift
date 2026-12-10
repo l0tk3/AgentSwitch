@@ -134,6 +134,8 @@ struct NewTerminalSheet: View {
                         // A prompt line with a rule under it; a round field in the classic look.
                         .grounded(look.isClassic ? Theme.panel : Color.clear, radius: 10)
                         .overlay(alignment: .bottom) { if !look.isClassic { Theme.line.frame(height: 1) } }
+                        // The folders it may go on into, as zsh offers them (path-completion/brief.md).
+                        FolderSuggestions(text: $folder, active: typingFolder)
                         ForEach(store.recentFolders.map(MacPath.tilde), id: \.self) { f in
                             Button { folder = f } label: {
                                 Text(f).code(12).foregroundStyle(folder == f ? Theme.ink : .secondary).lineLimit(1).truncationMode(.middle)
@@ -193,6 +195,11 @@ struct NewTerminalSheet: View {
                 #if DEBUG
                 if UserDefaults.standard.string(forKey: "uiDemoScreen") == "newterminalbypass" {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { confirmBypass = true }
+                }
+                // `newterminalfolder`: a folder half typed, the strip offering where it goes on (path-completion/brief.md).
+                if UserDefaults.standard.string(forKey: "uiDemoScreen") == "newterminalfolder" {
+                    folder = "~/Projects/AgentSwitch/d"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { typingFolder = true }
                 }
                 #endif
             }

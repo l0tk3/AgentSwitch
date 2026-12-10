@@ -436,13 +436,7 @@ struct RoomSessionsSheet: View {
         Section {
             ForEach($fresh) { $one in
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField("Folder", text: $one.folder, prompt: Text("~/Projects/app"))
-                            .code(14).autocorrectionDisabled().textInputAutocapitalization(.never)
-                        Menu {
-                            ForEach(app.terminals.recentFolders.prefix(12).map(MacPath.tilde), id: \.self) { f in Button(f) { one.folder = f } }
-                        } label: { LookGlyph(glyph: "▾", symbol: "folder", size: 15).foregroundStyle(look.isClassic ? Theme.signal : Theme.ink) }
-                        .accessibilityLabel("Recent Folders")
+                    NewSessionFolder(folder: $one.folder) {
                         Button { fresh.removeAll { $0.id == one.id } } label: { LookGlyph(glyph: "×", symbol: "minus.circle.fill", size: 16) }
                             .buttonStyle(.plain).foregroundStyle(Theme.failed).accessibilityLabel("Remove")
                     }
@@ -733,4 +727,30 @@ struct FilesBackPage: View {
 
     private static func word(_ f: RewindFile) -> String { f.unknown == true ? "无法恢复" : f.action == "remove" ? "删除" : "恢复" }
     private static func tint(_ f: RewindFile) -> Color { f.unknown == true ? Theme.secondaryInk : f.action == "remove" ? Theme.failed : Theme.signal }
+}
+
+/// A new session's folder in a room's sheet: typed (with the folders it may go on into, as zsh offers them,
+/// path-completion/brief.md) or one used before, from the menu.
+private struct NewSessionFolder<Trailing: View>: View {
+    @Binding var folder: String
+    @ViewBuilder let trailing: () -> Trailing
+    @Environment(AppModel.self) private var app
+    @Environment(\.interfaceLook) private var look
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                TextField("Folder", text: $folder, prompt: Text("~/Projects/app"))
+                    .code(14).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .focused($typing)
+                Menu {
+                    ForEach(app.terminals.recentFolders.prefix(12).map(MacPath.tilde), id: \.self) { f in Button(f) { folder = f } }
+                } label: { LookGlyph(glyph: "▾", symbol: "folder", size: 15).foregroundStyle(look.isClassic ? Theme.signal : Theme.ink) }
+                .accessibilityLabel("Recent Folders")
+                trailing()
+            }
+            FolderSuggestions(text: $folder, active: typing)
+        }
+    }
 }

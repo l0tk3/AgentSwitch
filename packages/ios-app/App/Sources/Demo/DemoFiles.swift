@@ -138,7 +138,11 @@ struct DemoFiles: MacFileSource {
     private func refuse(_ code: String, _ status: Int = 403) -> APIError { .http(status: status, message: code) }
 
     /// `~` and `~/…` as the home folder, as the Mac takes them.
-    private func expanded(_ p: String) -> String { p == "~" ? Self.home : p.hasPrefix("~/") ? Self.home + p.dropFirst() : p }
+    private func expanded(_ p: String) -> String {
+        let full = p == "~" ? Self.home : p.hasPrefix("~/") ? Self.home + p.dropFirst() : p
+        // A folder as completion asks for it, with its `/` (path-completion/brief.md).
+        return full.count > 1 && full.hasSuffix("/") ? String(full.dropLast()) : full
+    }
 
     func folder(_ path: String?, hidden: Bool, etag: String?) async throws -> (folder: MacFolder, etag: String?)? {
         let p = path.map(expanded) ?? scope ?? Self.home

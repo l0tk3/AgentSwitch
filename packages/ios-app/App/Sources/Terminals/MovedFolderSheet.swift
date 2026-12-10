@@ -44,6 +44,7 @@ struct MovedFolderSheet: View {
                         }
                         .padding(.vertical, 8)
                         .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+                        FolderSuggestions(text: $folder, active: typingFolder)
                         ForEach(choices, id: \.self) { f in
                             Button { folder = f } label: {
                                 Text(MacPath.tilde(f)).mono(12).foregroundStyle(folder == f ? Theme.ink : .secondary).lineLimit(1).truncationMode(.middle)
