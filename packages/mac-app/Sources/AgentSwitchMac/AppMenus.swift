@@ -5,7 +5,7 @@ import SwiftUI
 /// What a menu asks of the main window (MainWindowController.menu): the bar's, the rail's and the window's own actions.
 enum AppMenuCommand: Equatable {
     case page(MainPage), nextPage, previousPage
-    case newTerminal, newChannel, newTab, passwords, files, toggleRail
+    case newTerminal, newChannel, importChannel, newTab, passwords, files, toggleRail
     case toggleView, split(String)
 }
 
@@ -35,6 +35,7 @@ struct AppMenus: Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Terminal") { main.menu(.newTerminal) }.keyboardShortcut("t", modifiers: .command)
             Button("New Channel") { main.menu(.newChannel) }
+            Button("Import Channel…") { main.menu(.importChannel) }
             Button("New Tab") { main.menu(.newTab) }
         }
 

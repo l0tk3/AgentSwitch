@@ -229,6 +229,11 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public let kit: Bool?
     /// Its session's avatar, one for each look (2026-11-24); nil: unchosen.
     public let avatar: RoomAvatar?
+    /// Brought with its room from another node (user #328): that node's name. No session runs for it here until one
+    /// of this node's takes the seat (`takeSeat`); nil: it sat down here.
+    public let from: String?
+    /// Brought from another node and not given a session of this one yet.
+    public var waitsForSession: Bool { from != nil && here && !isUser }
 
     public var id: String { handle }
     /// Seated, running, and without the Kit: it reads nothing and says nothing until it is resumed once.
@@ -238,12 +243,13 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public var here: Bool { left == nil }
     public var state: SeatState? { stateWord.map { SeatState(rawValue: $0) ?? .error } }
 
-    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, card, kit, muted, mutedBy, rewound, stats, asks, unread, avatar, stateWord = "state" }
+    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, card, kit, muted, mutedBy, rewound, stats, asks, unread, avatar, from, stateWord = "state" }
 
     public init(handle: String, kind: String = "session", terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = Room.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, muted: Bool = false, mutedBy: String? = nil,
-                state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, rewound: Rewound? = nil) {
+                state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, rewound: Rewound? = nil, from: String? = nil) {
         self.kit = kit
+        self.from = from
         self.rewound = rewound
         self.handle = handle
         self.kind = kind
@@ -285,6 +291,7 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
         card = try? c.decodeIfPresent(SeatCard.self, forKey: .card)
         kit = try? c.decodeIfPresent(Bool.self, forKey: .kit)
         avatar = try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)
+        from = try? c.decodeIfPresent(String.self, forKey: .from)
     }
 }
 
@@ -1042,6 +1049,39 @@ public extension DaemonClient {
         if let topic { object["topic"] = topic }
         if let paused { object["paused"] = paused }
         _ = try await call("PATCH", "/rooms/\(DaemonClient.segment(id))", body: try JSONSerialization.data(withJSONObject: object), timeout: 10)
+    }
+
+    /// The whole room as one zip archive (`GET /rooms/:id/export`, user #328): what another node imports.
+    func exportRoom(_ id: String) async throws -> Data {
+        try await call("GET", "/rooms/\(DaemonClient.segment(id))/export", accept: "application/zip", timeout: 600)
+    }
+
+    /// What an import made: the new room, how many files came with it, how many of its messages' files did not.
+    struct RoomImported: Decodable, Sendable {
+        public let room: RoomSummary
+        public let files: Int
+        public let missing: Int
+    }
+
+    /// An archive made a new room on this client's node (`POST /rooms/import`). The room it came from is not touched.
+    func importRoom(_ archive: Data) async throws -> RoomImported {
+        var request = request("POST", "/rooms/import")
+        request.httpBody = archive
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 600
+        let (data, response): (Data, HTTPURLResponse)
+        do { (data, response) = try await transport.send(request) } catch let error as DaemonError { throw error } catch {
+            throw DaemonError.unreachable(error.localizedDescription)
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            throw DaemonError.http(status: response.statusCode, message: DaemonClient.errorMessage(data))
+        }
+        return try decode(RoomImported.self, data)
+    }
+
+    /// A session of this node takes a seat that has none running (one brought from another node).
+    func takeSeat(_ handle: String, terminal: String, in room: String) async throws {
+        _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/terminal", body: try JSONSerialization.data(withJSONObject: ["terminal": terminal]), timeout: 10)
     }
 
     func deleteRoom(_ id: String) async throws { _ = try await call("DELETE", "/rooms/\(DaemonClient.segment(id))", timeout: 10) }

@@ -52,6 +52,9 @@ final class MainWindowState {
     /// The bar's `New Room` was pressed: the page opens its sheet when this changes.
     private(set) var newRoomRequests = 0
     func askNewRoom() { newRoomRequests += 1 }
+    /// File › Import Channel… (user #328): a room exported from another node, picked and made a room of the node shown.
+    private(set) var importRoomRequests = 0
+    func askImportRoom() { importRoomRequests += 1 }
 
     /// The status bar's right on Dispatch: how it stands.
     private(set) var deskStatus: [String] = []

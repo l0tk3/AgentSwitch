@@ -12,7 +12,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpath
 import { homedir } from "node:os";
 import { basename, extname, join, sep } from "node:path";
 import { faceOf, type Face } from "./face.js";
-import { avatarKeys, type Avatar } from "./avatars.js";
+import { avatarKeys, type Avatar, type ClassicAvatar, type PixelAvatar } from "./avatars.js";
 import { ALL, freeHandle, handleFrom, mentions, YOU } from "./names.js";
 
 /** The most a session may say in one message: the rest belongs in a file. */
@@ -96,7 +96,13 @@ export type Seat = {
    *  the record it went on from is (its files can be put back from it later, when the user asks). `marked`: its face
    *  carries a mark until the user has seen it (a safeguard's). */
   readonly rewound?: SeatRewound;
+  /** Brought with its room from another node (rooms/carry.ts, user #328): no terminal here, its name, face and what
+   *  it said kept; the node it sat on, when it came, and the avatar its session had there. Gone when a session of
+   *  this node takes the seat over (`rebind`). */
+  readonly imported?: SeatImported;
 };
+
+export type SeatImported = { readonly node: string; readonly at: number; readonly avatar?: Avatar };
 
 export type SeatRewound = { readonly at: number; readonly why: "recall" | "safeguard"; readonly seq: number; readonly record: string; readonly line: number; readonly marked: boolean; readonly agent?: string };
 
@@ -248,6 +254,9 @@ export class RoomStore {
     return dir;
   }
 
+  /** Where a room's shared folder is or will be, made or not. */
+  folderPath(id: string): string { return join(this.filesDir, id); }
+
   /** Where a member's handover note is, when it has written one. */
   handoffPath(id: string, handle: string): string | null {
     const file = join(this.recordDir(id), `handoff-${handle}.md`);
@@ -370,7 +379,7 @@ export class RoomStore {
       const raw = this.db.avatar(key);
       if (raw) { try { return JSON.parse(raw) as Avatar; } catch { /* torn: as none */ } }
     }
-    return null;
+    return seat.imported?.avatar ?? null;
   }
 
   /** The user's avatar changed, one look or both; null: back to `YOU`. */
@@ -656,13 +665,32 @@ export class RoomStore {
     if (seat.kind === "user") throw new RoomError(400, "用户没有会话");
     if (seat.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
     if (room.seats.some((s) => s !== seat && s.left === undefined && s.terminal === terminal)) throw new RoomError(409, "这个会话已经在房间里了");
-    const next: Seat = { ...seat, terminal, was };
+    // A seat brought from another node is this session's now; the avatar it came with stays its own until it chooses.
+    const { imported, ...kept } = seat;
+    if (imported?.avatar && !this.avatarOf({ ...kept, terminal })) this.db.putAvatar(avatarKeys({ terminal })[0]!, JSON.stringify(imported.avatar));
+    const next: Seat = { ...kept, terminal, was };
     // What its old terminal was given and never dealt with (it ended in the middle of a turn), and what came for it
     // while nobody was there, waits for it again: the same seat is back to take it.
     const receipts: Record<string, Record<string, Receipt>> = {};
     for (const [seq, of] of Object.entries(room.receipts)) receipts[seq] = of[seat.handle] === "delivered" || of[seat.handle] === "ended" ? { ...of, [seat.handle]: "sent" } : of;
     this.save({ ...room, seats: room.seats.map((s) => (s === seat ? next : s)), receipts });
     return next;
+  }
+
+  /** A room brought from another node (rooms/carry.ts), put in whole: its state as given (a new id, no terminal on
+   *  any seat), every message with it, its record written anew in its shared folder. */
+  adopt(room: Room, messages: readonly Message[]): Room {
+    if (this.all().size >= MAX_ROOMS) throw new RoomError(409, `房间最多 ${MAX_ROOMS} 个，先删掉不用的`);
+    if (!ID.test(room.id) || this.all().has(room.id)) throw new RoomError(409, "这个房间已经有了");
+    this.db.tx(() => { for (const m of messages) this.db.add(room.id, m, JSON.stringify(m)); this.db.putRoom(room.id, JSON.stringify(room)); });
+    return this.save(room);
+  }
+
+  /** A room id no room has, here or among the shared folders. */
+  freshId(): string {
+    let id = randomBytes(5).toString("hex");
+    while (this.all().has(id) || existsSync(join(this.filesDir, id))) id = randomBytes(5).toString("hex");
+    return id;
   }
 
   /** Who may manage `target` (mute, unmute, kick) — the user, or an admin: a seated session with Can Add Sessions
@@ -1148,15 +1176,29 @@ function seatFrom(v: unknown): Seat | null {
   const r = o.rewound as Record<string, unknown> | undefined;
   const rewound = r && num(r.at) && (r.why === "recall" || r.why === "safeguard") && num(r.seq) && str(r.record) && num(r.line)
     ? { at: r.at, why: r.why, seq: r.seq, record: r.record, line: r.line, marked: r.marked === true, ...(str(r.agent) ? { agent: r.agent } : {}) } as SeatRewound : undefined;
+  const i = o.imported as Record<string, unknown> | undefined;
+  const imported = i && str(i.node) && num(i.at) ? { node: i.node, at: i.at, ...(avatarFrom(i.avatar) ? { avatar: avatarFrom(i.avatar)! } : {}) } : undefined;
   return {
     handle: o.handle, kind: o.kind, ...(str(o.terminal) ? { terminal: o.terminal } : {}), face, joinedAt: o.joinedAt,
     addedBy: str(o.addedBy) ? o.addedBy : YOU, canAdd: o.canAdd === true, byAgent: o.byAgent === true,
     ...(num(o.left) ? { left: o.left } : {}), ...(was ? { was } : {}), ...(str(o.starter) ? { starter: o.starter } : {}),
-    ...(muted ? { muted } : {}), ...(session ? { session } : {}), ...(rewound ? { rewound } : {}),
+    ...(muted ? { muted } : {}), ...(session ? { session } : {}), ...(rewound ? { rewound } : {}), ...(imported ? { imported } : {}),
   };
 }
 
-function roomFrom(v: unknown): Room | null {
+/** An avatar as a room keeps it, read back (one brought from another node): its shape checked, nothing more. */
+export function avatarFrom(v: unknown): Avatar | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  const rows = (r: unknown): boolean => Array.isArray(r) && r.length > 0 && r.length <= 64 && r.every((x) => str(x) && x.length <= 64);
+  const p = o.pixel as Record<string, unknown> | null | undefined;
+  const pixel = p && typeof p === "object" && ((p.kind === "face" && rows(p.rows) && num(p.color)) || (p.kind === "grid" && str(p.id) && rows(p.rows) && Array.isArray(p.palette) && p.palette.length <= 64 && p.palette.every((c) => str(c) && c.length <= 32))) ? p as PixelAvatar : null;
+  const k = o.classic as Record<string, unknown> | null | undefined;
+  const classic = k && typeof k === "object" && k.kind === "emoji" && str(k.emoji) && k.emoji.length <= 40 && num(k.bg) ? k as ClassicAvatar : null;
+  return pixel || classic ? { pixel, classic } : null;
+}
+
+export function roomFrom(v: unknown): Room | null {
   if (!v || typeof v !== "object") return null;
   const o = v as Record<string, unknown>;
   if (!str(o.id) || !ID.test(o.id) || !str(o.name) || !Array.isArray(o.seats)) return null;
@@ -1194,7 +1236,7 @@ function roomFrom(v: unknown): Room | null {
   };
 }
 
-function messageFrom(v: unknown): Message | null {
+export function messageFrom(v: unknown): Message | null {
   if (!v || typeof v !== "object") return null;
   const o = v as Record<string, unknown>;
   // A message of files alone has no words: it is kept all the same.

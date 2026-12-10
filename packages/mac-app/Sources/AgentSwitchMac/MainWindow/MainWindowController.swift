@@ -662,6 +662,7 @@ final class MainWindowController: NSObject {
         case .previousPage: show(state.page.previous)
         case .newTerminal: newTerminal()
         case .newChannel: show(.rooms); state.askNewRoom()
+        case .importChannel: show(.rooms); state.askImportRoom()
         case .passwords: perform(.passwords)
         case .files: show(); perform(.files)
         case .toggleRail: show(); state.toggleRail()

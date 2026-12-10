@@ -517,6 +517,44 @@ AgentSwitch 自己的扩展在 pi 里面运行，调 `pi.sendMessage({ customTyp
 
 **没做**：别的 agent 的 `/btw`；面板里滚动读长回答；Android 上的 `Aside` 标签；用 `/btw` 代替原有投递（按用户 #538，两路并行）。
 
+## 13.5 搬到另一个节点（2026-12-10，用户 #328「导出 channel，在另一个节点可以导入」、#330「都做，搬过去之后原节点不用管」）
+
+一个房间可以导出成一个 zip（`<名字>.agentswitch-room.zip`），在另一个节点导入后成为一个新房间。「搬到节点」就是导出之后直接在目标节点导入，由界面完成（`/nodes/<id>/rooms/import`），不经过文件。原来的房间保持原样，不会被归档。代码在 `rooms/carry.ts`（打包）和 `rooms/zip.ts`（zip 格式）。
+
+**zip 里有什么**
+- `room.json`：`format: "agentswitch-room"`、`version: 1`、导出节点的名字、原共享文件夹路径、房间（成员、任务、置顶笔记、计数、改名表）和全部消息。
+- `files/…`：共享文件夹原样，包括成员的交接说明 `_room/handoff-*.md`。不含点开头的文件和链接；房间自己的记录（log、tasks 等）在导入的地方重新生成。
+- `attached/<n>/<名字>`：消息引用的、放在共享文件夹外面的文件，按导出那一刻的内容。
+
+**不带走的**
+只在原节点有意义的数据：
+- 席位绑定的终端和 agent 会话 id（会话记录是 agent 自己的，留在原节点）；
+- 送达回执、已读状态、文件认领；
+- 退回记录指向的本地文件；
+- 房间自己的密码本和自动脱敏词；
+- 调度台标记和自动解散时间。
+
+**导入时**
+- 房间：新 id。重名就加后缀（`名字 (2)`）。
+- 消息：编号、回复关系、任务标签都保持原样，全部标为已读。附件路径改成新共享文件夹里的位置（外部附件放在 `attachments/`）；导出时已经不在的附件，路径原样保留，并计入 `missing`。
+- 成员：会话成员显示为「来自 X 节点」（`SeatView.from`，名片上的 `node` 也写这个名字），名字、脸和头像保持原样，没有终端，状态是 `exited`，管理员开关关掉。
+- 给成员换会话：用 `POST /rooms/:id/seats/:handle/terminal {terminal}` 给它一个本节点正在运行的会话，席位和头像都保留。
+- 任务：负责人不在成员里的，负责人清空。
+
+**限制**
+- 共享文件夹加外部附件最多 512 MB，zip 最多 1 GB，不支持 Zip64。
+- 导入时检查每个条目的名字（不允许 `..`、绝对路径、反斜杠），并核对解压后的大小和 CRC。
+
+**路由**（远程列表也开放，配对的节点可以用）
+- `GET /rooms/:id/export`
+- `POST /rooms/import`（请求体就是 zip，`application/octet-stream`）
+- `POST /rooms/:id/seats/:handle/terminal`
+
+**Mac 上的入口**
+- 群的 ⋯ 菜单：Export Channel…、Move to Node ▸、Import Channel…。
+- File 菜单：Import Channel…。
+- 没有房间的空页面：Import… 按钮。
+
 ## 14. 没定的
 
 - 一个会话同时在几个房间里时，排队的消息怎么合并。

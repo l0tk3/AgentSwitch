@@ -691,6 +691,11 @@ struct RoomMemberCard: View {
     let setCanAdd: (Bool) -> Void
     let setMuted: (Bool) -> Void
     let resume: () -> Void
+    /// The sessions running on this node that sit in no seat here, for a seat brought from another node.
+    var sessions: [TerminalInfo] = []
+    /// A seat brought from another node given one of them; nil: the seat is not one of those.
+    var takeSeat: ((String) -> Void)? = nil
+    var loadSessions: () -> Void = {}
     let mention: () -> Void
     let kick: () -> Void
     /// Out of the room and its terminal closed; true: its conversation's record deleted too.
@@ -786,7 +791,19 @@ struct RoomMemberCard: View {
                 if let says = seat.byAgent ? "由别的会话拉起来的会话不能再拉人。" : seat.state?.says {
                     Text(says).font(.system(size: 12)).foregroundStyle(Look.faint).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                 }
-                if seat.state == .exited {
+                if let takeSeat {
+                    Text("跟着群从 \(seat.from ?? "另一个节点") 搬来，这里还没有它的会话。给它一个这个节点上正在运行的会话，名字、头像和说过的话都不变。")
+                        .font(.system(size: 12)).foregroundStyle(Look.ink).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 8)
+                    Menu {
+                        if sessions.isEmpty { Text("这个节点上没有空闲的会话，先开一个终端") }
+                        ForEach(sessions) { t in
+                            Button("\(t.name) · \(HarnessName.display(t.harness)) · \(DisplayPath.short(t.cwd, home: home))") { takeSeat(t.id) }
+                        }
+                    } label: { BracketLabel(word: "Give It a Session…") }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .padding(.top, 10)
+                        .onAppear(perform: loadSessions)
+                } else if seat.state == .exited {
                     Button(action: resume) { BracketLabel(word: "Resume", key: "↩") }
                         .buttonStyle(BracketButtonStyle(role: .primary))
                         .help("用同一个会话、同一个配置恢复这个成员；席位名字和颜色不变。")

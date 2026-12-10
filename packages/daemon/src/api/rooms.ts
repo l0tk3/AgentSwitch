@@ -27,6 +27,9 @@ import { LIFETIME_MAX_MS, LIFETIME_MIN_MS } from "../rooms/lifetime.js";
 import { roomOrg } from "./roomOrg.js";
 import { closeSeat, dissolveRoom, owesHandoff } from "../rooms/kit.js";
 import { parseBody, versionedJson, type ApiDeps } from "./shared.js";
+import { hostname } from "node:os";
+import { exportRoom, importRoom } from "../rooms/carry.js";
+import { MAX_ZIP } from "../rooms/zip.js";
 
 export type SeatView = {
   readonly handle: string; readonly kind: "user" | "session"; readonly terminal: string | null;
@@ -48,6 +51,9 @@ export type SeatView = {
   /** Its session has the Chatroom Kit (§6): it can speak in the room and be woken. False for one started before
    *  there was a Kit, until it is resumed; null for the user. */
   readonly kit: boolean | null;
+  /** Brought with its room from another node (rooms/carry.ts): that node's name. It has no terminal here until a
+   *  session of this node takes the seat (`POST /rooms/:id/seats/:handle/terminal`). Null: it sat down here. */
+  readonly from: string | null;
 };
 
 /** One thing that waits on the user's hand (`GET /rooms/attention`). */
@@ -109,9 +115,10 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
   const info = seat.terminal ? host?.get(seat.terminal) ?? null : null;
   const base = { handle: seat.handle, kind: seat.kind, terminal: seat.terminal ?? null, face: seat.face, joinedAt: seat.joinedAt, addedBy: seat.addedBy, canAdd: seat.canAdd, byAgent: seat.byAgent, left: seat.left ?? null, muted: seat.muted !== undefined, mutedBy: seat.muted?.by ?? null,
     rewound: seat.rewound ? { at: seat.rewound.at, why: seat.rewound.why, seq: seat.rewound.seq, marked: seat.rewound.marked } : null };
-  if (seat.kind === "user") return { ...base, state: null, card: null, kit: null, stats: null, asks: null, unread: null };
+  if (seat.kind === "user") return { ...base, state: null, card: null, kit: null, stats: null, asks: null, unread: null, from: null };
   const was = info ? wasOf(info) : seat.was ?? null;
-  return { ...base, state: seatState(info), card: was ? { ...was, mode: info ? info.modeNow ?? info.mode : null, node: null } : null, kit: seat.terminal && info && kit ? kit(seat.terminal) : false, stats: stats ?? { wakes: 0, chars: 0, posts: 0, calls: 0 }, unread,
+  const from = seat.imported?.node || null;
+  return { ...base, from, state: seatState(info), card: was ? { ...was, mode: info ? info.modeNow ?? info.mode : null, node: info ? null : from } : null, kit: seat.terminal && info && kit ? kit(seat.terminal) : false, stats: stats ?? { wakes: 0, chars: 0, posts: 0, calls: 0 }, unread,
     asks: info?.choices && info.status !== "exited" ? { title: info.choices.title, options: info.choices.options.map((o) => o.label), selected: info.choices.selected, trust: trustYes(info) !== null } : null };
 }
 
@@ -124,6 +131,7 @@ const SetSeat = z.object({ canAdd: z.boolean().optional(), muted: z.boolean().op
 const Say = z.object({ text: z.string().max(MAX_TEXT * 2), replyTo: z.number().int().positive().optional(), files: z.array(z.string().min(1).max(4096)).max(10).optional(), expects: z.enum(["none", "answer"]).optional(), task: z.number().int().positive().optional() }).strict();
 const WriteNotes = z.object({ text: z.string().max(100_000) }).strict();
 const Read = z.object({ seq: z.number().int().nonnegative() }).strict();
+const TakeSeat = z.object({ terminal: z.string().min(1).max(100) }).strict();
 /** What a terminal's own programs ask (the Kit's tool server, the agent's waiting program). */
 const Asked = z.discriminatedUnion("op", [
   z.object({ op: z.literal("tools") }),
@@ -262,6 +270,34 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         try { seat(room.id, terminal, undefined); } catch (err) { if (err instanceof RoomError) problems.push(err.message); else throw err; }
       }
       return c.json({ ...whole(rooms.get(room.id), []), problems }, 201);
+    } catch (err) { return refused(c, err); }
+  });
+
+  // A room carried to another node (rooms/carry.ts, user #328): the whole of it as one zip archive, and an archive
+  // made a new room here. Moving a room is the one then the other, by whichever screen asks; the room it came from
+  // stays as it is (user #330).
+  app.get("/rooms/:id/export", (c) => {
+    try {
+      const made = exportRoom(rooms, c.req.param("id"), deps.nodeName?.() ?? hostname());
+      const ascii = made.name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+      return new Response(new Uint8Array(made.bytes), { status: 200, headers: {
+        "content-type": "application/zip", "content-length": String(made.bytes.length), "cache-control": "no-store",
+        "content-disposition": `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(made.name)}`,
+      } });
+    } catch (err) { return refused(c, err); }
+  });
+
+  app.post("/rooms/import", async (c) => {
+    const length = Number(c.req.header("content-length") ?? "0");
+    if (length > MAX_ZIP) return c.json({ error: `太大了（最多 ${MAX_ZIP / 1024 / 1024} MB）` }, 413);
+    let bytes: Uint8Array;
+    try { bytes = new Uint8Array(await c.req.arrayBuffer()); } catch { return c.json({ error: "没有收到文件" }, 400); }
+    if (!bytes.length) return c.json({ error: "没有收到文件" }, 400);
+    if (bytes.length > MAX_ZIP) return c.json({ error: `太大了（最多 ${MAX_ZIP / 1024 / 1024} MB）` }, 413);
+    try {
+      const made = importRoom(rooms, bytes);
+      deps.roomsChanged?.(made.room.id);
+      return c.json({ room: summary(made.room), files: made.files, missing: made.missing }, 201);
     } catch (err) { return refused(c, err); }
   });
 
@@ -437,6 +473,28 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const avatar = own ? rooms.setUserAvatar(change) : rooms.setAvatar(seat!.terminal!, change);
       deps.roomsChanged?.(id);
       return c.json({ avatar });
+    } catch (err) { return refused(c, err); }
+  });
+
+  // A session of this node takes a seat that has none running (one brought from another node, or one whose session
+  // ended): the seat's name, face and what it said stay, the session is the one given (user #328: 给原成员换成新会话).
+  app.post("/rooms/:id/seats/:handle/terminal", async (c) => {
+    const body = await parseBody(c, TakeSeat);
+    if (!body.ok) return c.json({ error: body.error }, 400);
+    try {
+      const id = c.req.param("id"), handle = c.req.param("handle").replace(/^@/, "").toLowerCase();
+      const room = rooms.get(id);
+      const seat = room.seats.find((s) => s.handle === handle);
+      if (!seat) throw new RoomError(404, `房间里没有 @${handle}`);
+      if (seat.kind === "user") throw new RoomError(400, "用户没有会话");
+      const now = seat.terminal ? host()?.get(seat.terminal) ?? null : null;
+      if (now && now.status !== "exited") throw new RoomError(409, "这个席位的会话还在运行。");
+      const info = host()?.get(body.data.terminal);
+      if (!info) throw new RoomError(404, "这个节点上没有这个会话");
+      if (info.status === "exited") throw new RoomError(409, "这个会话已经结束，恢复之后再拉进来");
+      const taken = rooms.rebind(id, handle, info.id, wasOf(info));
+      deps.roomsChanged?.(id);
+      return c.json({ seat: seatView(taken, host(), hasKit) });
     } catch (err) { return refused(c, err); }
   });
 

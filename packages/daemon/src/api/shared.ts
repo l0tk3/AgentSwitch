@@ -88,6 +88,8 @@ export type ApiDeps = {
   readonly cwdRules: CwdRules;
   /** `$AGENTSWITCH_HOME`: where the settings and the update request and result files are. */
   readonly home?: string;
+  /** This node's name as other nodes know it (a room exported from here says it came from there). */
+  readonly nodeName?: () => string;
   /** The AgentSwitch.app this daemon runs from (the Mac app passes it); absent outside the app: no updates. */
   readonly appBundle?: string;
   /** Tests: the SSE heartbeat period (default SSE_HEARTBEAT_MS). */

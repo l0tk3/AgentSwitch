@@ -185,6 +185,11 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/rooms/models"],
   ["PUT", "/rooms/models/:agent/:profile"],
   ["GET", "/rooms/:id"],
+  // A room carried from one node to another (rooms/carry.ts, user #328): exported whole, imported as a new room, and a
+  // seat with no session running given one of this node's.
+  ["GET", "/rooms/:id/export"],
+  ["POST", "/rooms/import"],
+  ["POST", "/rooms/:id/seats/:handle/terminal"],
   ["GET", "/rooms/:id/messages"],
   ["GET", "/rooms/:id/files"],
   ["GET", "/rooms/:id/files/content"],

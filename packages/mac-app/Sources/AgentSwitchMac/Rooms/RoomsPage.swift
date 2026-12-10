@@ -62,6 +62,7 @@ struct RoomsPage: View {
             }
             .onChange(of: state.nodeId) { model.reset(); model.pinned = nil; dispatch = nil }
             .onChange(of: state.newRoomRequests) { if !desk { model.open(.new) } }
+            .onChange(of: state.importRoomRequests) { if !desk { model.importRooms() } }
     }
 
     private func readDispatch(on node: String?) async {
@@ -212,7 +213,11 @@ private struct RoomsColumns: View {
             VStack(spacing: 12) {
                 Text(model.error ?? "还没有房间。建一个，把正在运行的会话拉进来，它们就能互相说话。")
                     .font(.system(size: 13)).foregroundStyle(model.error == nil ? Look.ink2 : Color.failed).multilineTextAlignment(.center).lineSpacing(4)
-                Button { model.open(.new) } label: { BracketLabel(word: "New Channel") }.buttonStyle(BracketButtonStyle(role: .primary))
+                HStack(spacing: 8) {
+                    Button { model.open(.new) } label: { BracketLabel(word: "New Channel") }.buttonStyle(BracketButtonStyle(role: .primary))
+                    Button { model.importRooms() } label: { BracketLabel(word: "Import…") }.buttonStyle(BracketButtonStyle())
+                        .help("导入从另一个节点导出的群聊（.agentswitch-room.zip）。")
+                }
             }
             .padding(.horizontal, 40)
         } else if let error = model.error {
@@ -482,6 +487,7 @@ private struct RoomView: View {
     let home: String
     var showTerminal: (String) -> Void = { _ in }
     @Environment(\.interfaceLook) private var look
+    @Environment(AppModel.self) private var app
     /// The reader is at the timeline's end (2026-11-24, user: 应该加一个回到底部的按钮): `↓ Latest` is away; `unseen`:
     /// a message came while they were reading further up, and they were left where they were.
     @State private var atEnd = true
@@ -499,6 +505,7 @@ private struct RoomView: View {
             if room.room.paused { banner } else if let rounds = room.room.rounds { told(rounds) }
             needs
             if let said = model.problem ?? model.error { problem(said) }
+            if let carrying = model.carrying { carried(carrying.text, busy: carrying.busy) }
             if model.searching { RoomSearchResults(model: model, room: room) } else { timeline }
             HairRule(color: look.isClassic ? .clear : Look.line)
             RoomWriter(model: model, room: room)
@@ -518,6 +525,8 @@ private struct RoomView: View {
                     Color.clear.contentShape(Rectangle()).onTapGesture { model.card = nil }
                     RoomMemberCard(seat: seat, home: home, claim: room.claim(of: handle), setCanAdd: { model.setCanAdd($0, seat: handle) },
                                    setMuted: { model.setMuted($0, seat: handle) }, resume: { model.resume(seat: handle) },
+                                   sessions: model.terminals.filter { t in !room.seats.contains { $0.here && $0.terminal == t.id } },
+                                   takeSeat: seat.waitsForSession ? { model.takeSeat(handle, terminal: $0) } : nil, loadSessions: { model.loadTerminals() },
                                    mention: { model.mention(handle) }, kick: { model.kick(seat: handle) }, end: { model.end(seat: handle, delete: $0) }, rename: { model.rename(seat: handle, to: $0) },
                                    openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.chooseAvatar(handle) },
                                    rewindSeen: { model.rewindSeen(handle) }, filesBack: { model.card = nil; model.lookAtFilesBack(handle) })
@@ -555,7 +564,8 @@ private struct RoomView: View {
     @ViewBuilder
     private var needs: some View {
         let asking = room.sessions.filter { $0.asks?.trust == true }
-        let ended = room.sessions.filter { $0.state == .exited }
+        let ended = room.sessions.filter { $0.state == .exited && !$0.waitsForSession }
+        let brought = room.sessions.filter(\.waitsForSession)
         if !asking.isEmpty {
             // `Always Trust`: the folders on this Mac's list of trusted folders as well, so the next session started
             // in one (or below one) does not ask.
@@ -563,6 +573,12 @@ private struct RoomView: View {
             notice("\(asking.map { "@" + $0.handle }.joined(separator: " ")) 在等你确认是否信任它的文件夹，确认之前收不到消息。",
                    help: folders.joined(separator: "\n"), word: asking.count > 1 ? "Trust All" : "Trust",
                    also: folders.isEmpty ? nil : ("Always Trust", { model.trustAll(always: folders) })) { model.trustAll() }
+        }
+        if !brought.isEmpty {
+            let nodes = Array(Set(brought.compactMap(\.from))).sorted().joined(separator: "、")
+            notice("\(brought.map { "@" + $0.handle }.joined(separator: " ")) 是跟着群从 \(nodes) 搬来的，这里还没有会话，消息送不到它们。",
+                   help: "点它的头像，在卡片里给它换一个这个节点上正在运行的会话；名字、头像和说过的话都不变。",
+                   word: "Members") { model.card = brought.first?.handle; model.loadTerminals() }
         }
         if !ended.isEmpty {
             notice("\(ended.map { "@" + $0.handle }.joined(separator: " ")) 的会话已经结束。", help: "用同一个会话、同一个目录恢复，席位不变。",
@@ -582,6 +598,30 @@ private struct RoomView: View {
             Button(action: action) { BracketLabel(word: word) }.buttonStyle(BracketButtonStyle(role: .primary, size: 12))
         }
         .noticeBand()
+    }
+
+    /// A room on its way to another node, or brought here, and what came of it.
+    private func carried(_ text: String, busy: Bool) -> some View {
+        HStack(spacing: 8) {
+            if busy { BrailleSpinner() } else { StatusMark(level: .ok) }
+            Text(text).font(.system(size: 12.5)).foregroundStyle(Look.ink).lineLimit(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Spacer()
+            if !busy {
+                Button { model.dismissCarrying() } label: { LookGlyph(glyph: "×", symbol: "xmark", size: 12).foregroundStyle(Look.ink2).frame(width: 22, height: 22).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).help("Dismiss")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .overlay(alignment: .bottom) { HairRule(color: Look.line) }
+    }
+
+    /// Where the room on screen can be moved: this Mac (when another node's rooms are shown) and every other node
+    /// that answers now.
+    private var moveTargets: [(id: String?, name: String)] {
+        var out: [(id: String?, name: String)] = model.nodeId == nil ? [] : [(nil, "This Mac")]
+        for node in app.nodes.nodes where node.id != model.nodeId && node.state == .online { out.append((node.id, node.name)) }
+        return out
     }
 
     private func problem(_ text: String) -> some View {
@@ -647,6 +687,17 @@ private struct RoomView: View {
                 // The room's own password book, a window of its own (user #416).
                 Button("Passwords…") { PasswordsOpener.showRoom(model.nodeId, room.room.id, room.room.name) }
                 Button(room.notes == nil ? "Notes…" : "Notes · \(room.notes!.who)…") { model.open(.notes) }
+                Divider()
+                Button("Export Channel…") { model.exportRoom() }
+                Menu("Move to Node") {
+                    let targets = moveTargets
+                    if targets.isEmpty { Text("没有其他在线的节点") }
+                    ForEach(targets, id: \.name) { target in
+                        Button(target.name) { model.moveRoom(to: app.client(on: target.id), named: target.id == nil ? "这台 Mac" : target.name) }
+                    }
+                }
+                .help("把这个群复制一份到另一个节点：消息、任务、笔记和文件都带过去，这里的群保持原样。")
+                Button("Import Channel…") { model.importRooms() }
                 Divider()
                 Button("Edit Channel…") { model.open(.edit) }
                 Button(room.room.paused ? "Resume Channel" : "Pause Channel") { model.setPaused(!room.room.paused) }

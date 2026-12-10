@@ -2,6 +2,7 @@ import AgentSwitchMacCore
 import AppKit
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The Chat Room page's state (docs/chatroom-v0.md §10): the rooms of the node the window is on, the room on screen,
 /// what is being written, and what floats over the page. Everything it shows is the service's; each thing the user
@@ -269,6 +270,9 @@ final class RoomsModel {
     /// The sessions running on the node, for a sheet's list.
     private(set) var terminals: [TerminalInfo] = []
     var deleting = false
+    /// A room being carried to another node, or brought here (user #328), and what came of it: said in a band over
+    /// the timeline until the user closes it. `busy`: still on its way.
+    private(set) var carrying: (text: String, busy: Bool)?
 
     @ObservationIgnored private var listVersion: String?
     @ObservationIgnored private var roomVersion: String?
@@ -842,6 +846,79 @@ final class RoomsModel {
             try await client.saveTrustedFolders(list)
             try await client.trustAll(in: id)
         }
+    }
+
+    // MARK: carrying a room (user #328: 导出channel，在另一个节点可以导入; #330: 原节点不用管)
+
+    func dismissCarrying() { carrying = nil }
+
+    /// The room on screen as one zip archive, saved where the user says.
+    func exportRoom() {
+        guard !demo, let id = selected, let name = room?.room.name else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = RoomCarry.archiveName(name)
+        panel.allowedContentTypes = [.zip]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        carrying = ("正在导出“\(name)”…", true)
+        Task {
+            do {
+                let data = try await client().exportRoom(id)
+                try data.write(to: url, options: .atomic)
+                carrying = ("已导出到 \(url.path(percentEncoded: false))（\(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file))）。在另一个节点上用 File › Import Channel… 导入。", false)
+            } catch { carrying = nil; problem = "导出失败：\(Self.say(error))" }
+        }
+    }
+
+    /// Archives picked by the user, each made a new room on this page's node.
+    func importRooms() {
+        guard !demo else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.zip]
+        panel.allowsMultipleSelection = true
+        panel.message = "选一个从 AgentSwitch 导出的群聊（.agentswitch-room.zip）"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let urls = panel.urls
+        carrying = ("正在导入…", true)
+        Task {
+            var made: [String] = []
+            for url in urls {
+                do {
+                    let data = try Data(contentsOf: url)
+                    let done = try await client().importRoom(data)
+                    made.append(done.room.id)
+                    carrying = (RoomCarry.imported(done, at: nil), false)
+                } catch { carrying = nil; problem = "导入 \(url.lastPathComponent) 失败：\(Self.say(error))" }
+            }
+            await loadList()
+            if let last = made.last { selected = last }
+        }
+    }
+
+    /// The room on screen made a new room on another node (`to`, named `name`); the room here stays as it is.
+    func moveRoom(to target: DaemonClient, named name: String) {
+        guard !demo, let id = selected, let title = room?.room.name else { return }
+        carrying = ("正在把“\(title)”搬到 \(name)…", true)
+        Task {
+            do {
+                let data = try await client().exportRoom(id)
+                let done = try await target.importRoom(data)
+                carrying = (RoomCarry.imported(done, at: name), false)
+            } catch { carrying = nil; problem = "搬到 \(name) 失败：\(Self.say(error))" }
+        }
+    }
+
+    /// A session of this node takes a seat brought from another node.
+    func takeSeat(_ handle: String, terminal: String) {
+        guard let id = selected else { return }
+        card = nil
+        act { try await $0.takeSeat(handle, terminal: terminal, in: id) }
+    }
+
+    /// The sessions running on the node, for a seat to be given one.
+    func loadTerminals() {
+        guard !demo else { return }
+        Task { if let list = try? await client().terminals() { terminals = list.terminals.filter { $0.status != "exited" } } }
     }
 
     func delete() {
