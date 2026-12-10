@@ -70,8 +70,8 @@ object PathCompletion {
         if (matches.size == 1) return Tab.Write(s.head + matches[0] + "/")
         if (matches.isEmpty()) return Tab.None
         val prefix = commonPrefix(matches)
-        // Only a start every one of them has adds to the word (a match by containing it shares none).
-        if (prefix.length > s.word.length && matches.all { it.startsWith(prefix, ignoreCase = true) }) return Tab.Write(s.head + prefix)
+        // The start they share, where it adds to the word or puts its case right (`do` → `Do`), as on the Mac.
+        if (prefix.length >= s.word.length && prefix != s.word && matches.all { it.startsWith(prefix, ignoreCase = true) }) return Tab.Write(s.head + prefix)
         return Tab.Cycle
     }
 

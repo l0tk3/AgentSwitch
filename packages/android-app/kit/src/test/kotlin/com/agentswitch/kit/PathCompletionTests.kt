@@ -56,6 +56,8 @@ class PathCompletionTests {
         assertEquals(Tab.Write("~/Desktop/"), PathCompletion.tab("Des", listOf("Desktop")))
         assertEquals(Tab.Write("~/Do"), PathCompletion.tab("~/D", listOf("Documents", "Downloads")))
         assertEquals(Tab.Cycle, PathCompletion.tab("~/Do", listOf("Documents", "Downloads")))
+        // As long as the word, only its case set right: written (`do` → `Do`), as on the Mac and the web page.
+        assertEquals(Tab.Write("~/Do"), PathCompletion.tab("~/do", listOf("Documents", "Downloads")))
         assertEquals(Tab.Cycle, PathCompletion.tab("~/ment", listOf("Documents", "Endments")))
         assertEquals(Tab.None, PathCompletion.tab("~/zz", emptyList()))
         assertEquals("~/Documents", PathCompletion.cycled("Documents", "~/"))
