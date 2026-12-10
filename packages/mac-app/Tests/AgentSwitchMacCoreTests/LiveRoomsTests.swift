@@ -50,3 +50,12 @@ final class LiveRoomsTests: XCTestCase {
         XCTAssertEqual(s.rooms.first?.faces.first?.working, true)
     }
 }
+
+final class SeatCompactingTests: XCTestCase {
+    func testCompactingSaidInPlaceOfWorking() throws {
+        let json = #"{"handle":"alpha","kind":"session","joinedAt":1,"state":"busy","compacting":true}"#
+        XCTAssertEqual(try JSONDecoder().decode(RoomSeat.self, from: Data(json.utf8)).stateSays, "Compacting")
+        let plain = #"{"handle":"alpha","kind":"session","joinedAt":1,"state":"busy"}"#
+        XCTAssertEqual(try JSONDecoder().decode(RoomSeat.self, from: Data(plain.utf8)).stateSays, "Busy")
+    }
+}

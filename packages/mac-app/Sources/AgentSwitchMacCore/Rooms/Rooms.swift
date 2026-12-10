@@ -235,6 +235,10 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     /// Brought with its room from another node (user #328): that node's name. No session runs for it here until one
     /// of this node's takes the seat (`takeSeat`); nil: it sat down here.
     public let from: String?
+    /// Its agent is compacting its context now (user #344): said in place of `Working`.
+    public let compacting: Bool
+    /// Its state in a word for the list, `Compacting` while it compacts.
+    public var stateSays: String? { compacting && state == .busy ? "Compacting" : state?.word }
     /// Brought from another node and not given a session of this one yet.
     public var waitsForSession: Bool { from != nil && here && !isUser }
 
@@ -246,13 +250,14 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public var here: Bool { left == nil }
     public var state: SeatState? { stateWord.map { SeatState(rawValue: $0) ?? .error } }
 
-    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, card, kit, muted, mutedBy, rewound, stats, asks, unread, avatar, from, stateWord = "state" }
+    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, card, kit, muted, mutedBy, rewound, stats, asks, unread, avatar, from, compacting, stateWord = "state" }
 
     public init(handle: String, kind: String = "session", terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = Room.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, muted: Bool = false, mutedBy: String? = nil,
                 state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, rewound: Rewound? = nil, from: String? = nil, avatar: RoomAvatar? = nil) {
         self.kit = kit
         self.from = from
+        self.compacting = false
         self.rewound = rewound
         self.handle = handle
         self.kind = kind
@@ -295,6 +300,7 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
         kit = try? c.decodeIfPresent(Bool.self, forKey: .kit)
         avatar = try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)
         from = try? c.decodeIfPresent(String.self, forKey: .from)
+        compacting = (try? c.decodeIfPresent(Bool.self, forKey: .compacting)) ?? false
     }
 }
 

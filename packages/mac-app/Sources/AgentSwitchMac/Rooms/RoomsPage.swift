@@ -1012,7 +1012,7 @@ private struct RoomWriter: View {
 
     private func note(_ seat: RoomSeat?) -> String {
         guard let seat else { return "全体，只有你能用" }
-        return [seat.card.map { HarnessName.display($0.agent) }, seat.state.map { ClassicWords.word($0.word, in: look) }].compactMap { $0 }.joined(separator: " · ")
+        return [seat.card.map { HarnessName.display($0.agent) }, seat.stateSays.map { ClassicWords.word($0, in: look) }].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

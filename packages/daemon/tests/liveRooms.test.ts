@@ -47,3 +47,15 @@ describe("rooms on the island", () => {
     expect(snap.ended.map((e) => e.id).sort()).toEqual(["r2", "u1"]);
   });
 });
+
+import { seatView } from "../src/api/rooms.js";
+import type { Seat } from "../src/rooms/store.js";
+
+describe("a member compacting (user #344)", () => {
+  it("is said to be compacting while its agent compacts its context", () => {
+    const seat = { handle: "alpha", kind: "session", terminal: "t1", face: null, joinedAt: 0, addedBy: "you", canAdd: false, byAgent: false } as Seat;
+    const at = (tool: string | null) => ({ get: () => ({ ...info("t1", "working"), activity: tool ? { tool, target: "" } : null }) }) as unknown as TerminalHost;
+    expect(seatView(seat, at("Compact")).compacting).toBe(true);
+    expect(seatView(seat, at("Bash")).compacting).toBe(false);
+  });
+});

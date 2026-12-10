@@ -36,6 +36,8 @@ final class RoomsModel {
     var selected: String? {
         didSet {
             guard selected != oldValue else { return }
+            // What was being written stays with its channel (user #345: 聊天框的缓存是全channel共享的？).
+            if let oldValue { drafts[oldValue] = Draft(text: draft, files: files, tokens: attachTokens, replyTo: replyTo, task: draftTask) }
             // The channel as it was last seen is shown at once, and asked for now — not at the page's next look, a
             // second and a half of an empty page later (user #532: 切换channel的时候会白屏加载一小段时间).
             let had = selected.flatMap { kept[$0] }
@@ -53,9 +55,25 @@ final class RoomsModel {
             taskBase = nil
             if let selected, pinned == nil { UserDefaults.standard.set(selected, forKey: "roomsSelected") }
             if let had { rows = RoomRow.rows(had.room, task: nil); seen(had.room) }
+            let writing = selected.flatMap { drafts[$0] } ?? Draft()
+            attachTokens = writing.tokens
+            files = writing.files
+            draft = writing.text
+            replyTo = writing.replyTo
+            draftTask = writing.task
             if selected != nil, !demo { Task { await loadRoom() } }
         }
     }
+    /// What was being written in each channel, kept while another is shown.
+    private struct Draft {
+        var text = ""
+        var files: [String] = []
+        var tokens = RoomAttachTokens()
+        var replyTo: Int?
+        var task: Int?
+    }
+    @ObservationIgnored private var drafts: [String: Draft] = [:]
+
     /// The channels read since the page opened, each as it was last answered (with the version to ask after).
     @ObservationIgnored private var kept: [String: (room: Room, version: String?)] = [:]
 
@@ -295,6 +313,7 @@ final class RoomsModel {
         error = nil
         problem = nil
         draft = ""
+        drafts = [:]
         sheet = nil
     }
 

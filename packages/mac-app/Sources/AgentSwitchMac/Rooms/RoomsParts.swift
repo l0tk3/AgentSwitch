@@ -678,7 +678,7 @@ struct RoomMemberRow: View {
         .onHover { hovering = $0 }
     }
 
-    private var sub: String { [seat.state?.word, seat.canAdd ? "Admin" : nil, seat.muted ? "Muted" : nil, seat.unread > 0 ? "\(seat.unread) Unread" : nil].compactMap { $0 }.joined(separator: " · ") }
+    private var sub: String { [seat.stateSays, seat.canAdd ? "Admin" : nil, seat.muted ? "Muted" : nil, seat.unread > 0 ? "\(seat.unread) Unread" : nil].compactMap { $0 }.joined(separator: " · ") }
 }
 
 /// A member's card (§1 名片): who it is, where, in what state, who seated it; the Kit's one switch (§6); and what the
@@ -735,7 +735,7 @@ struct RoomMemberCard: View {
                     line("Folder", DisplayPath.short(card.cwd, home: home), mono: true)
                     if let mode = card.mode { line("Mode", ClassicWords.word(mode, in: look)) }
                 }
-                if let state = seat.state { line("State", ClassicWords.word(state.word, in: look), color: state.wordColor) }
+                if let state = seat.state { line("State", ClassicWords.word(seat.stateSays ?? state.word, in: look), color: state.wordColor) }
                 if seat.needsResume { line("Kit", "No Kit", color: .waiting) }
                 if seat.canAdd { line("Role", "Admin") }
                 if seat.muted { line("Muted", "by @" + (seat.mutedBy ?? "?"), color: .waiting) }
