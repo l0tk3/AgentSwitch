@@ -839,7 +839,11 @@ private struct RoomView: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
+                    // Laid out whole while there are not many (user #385: 怎么还是有白屏的bug): a lazy stack guesses the
+                    // heights of the rows it has not drawn, and the page then stood past them, blank, with `↓ Latest`
+                    // — the guards below did not catch every case. A room's page is 200 messages, a few pages read
+                    // back at most; beyond `eagerRows` it is lazy again.
+                    EagerOrLazy(eager: model.rows.count <= Self.eagerRows) {
                         if room.messages.first?.seq == 1 { opening }
                         ForEach(model.rows) { row in
                             if let day = row.day { RoomDayLine(day: day) }
@@ -884,6 +888,9 @@ private struct RoomView: View {
             }
         }
     }
+
+    /// How many rows a room's page lays out whole before it draws them lazily.
+    static let eagerRows = 400
 
     /// To the end, and again after the rows on screen have been measured (a lazy stack's first guess is not where
     /// they end up).
@@ -1540,6 +1547,16 @@ private struct FilesBackSheet: View {
 /// scroll view's content shrinks under a reader held at the bottom and leaves them past its end, on a blank page with
 /// `↓ Latest` (user #578, #723: 偶尔还是会白屏，得向上滑动才能解除). Seen from the scroll view's own geometry, and sent back
 /// to the last row at once.
+/// A column of rows, laid out whole (every row measured: the scroll view knows where they end) or lazily.
+private struct EagerOrLazy<Content: View>: View {
+    let eager: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if eager { VStack(alignment: .leading, spacing: 0) { content } } else { LazyVStack(alignment: .leading, spacing: 0) { content } }
+    }
+}
+
 private struct PastTheEnd: ViewModifier {
     let proxy: ScrollViewProxy
 
