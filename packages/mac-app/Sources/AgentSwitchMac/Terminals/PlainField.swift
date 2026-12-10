@@ -21,6 +21,8 @@ struct PlainField: NSViewRepresentable {
     var onCancel: () -> Void = {}
     /// The keyboard came (true) or went.
     var onFocus: (Bool) -> Void = { _ in }
+    /// A folder path's completion (user #310): told what is typed, and given Tab, ↑↓, →, ↩ and Esc first.
+    var completion: PathCompleter? = nil
 
     func makeCoordinator() -> Coordinator {
         let coordinator = Coordinator(self)
@@ -39,7 +41,11 @@ struct PlainField: NSViewRepresentable {
         field.cell?.isScrollable = true
         field.cell?.wraps = false
         field.stringValue = text
-        field.onFocus = { [weak coordinator = context.coordinator] in coordinator?.parent.onFocus(true) }
+        field.onFocus = { [weak coordinator = context.coordinator, weak field] in
+            guard let coordinator else { return }
+            coordinator.parent.onFocus(true)
+            coordinator.parent.completion?.focus(true, text: field?.stringValue ?? coordinator.parent.text)
+        }
         return field
     }
 
@@ -78,11 +84,31 @@ struct PlainField: NSViewRepresentable {
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField, parent.text != field.stringValue else { return }
             parent.text = field.stringValue
+            parent.completion?.changed(field.stringValue)
         }
 
-        func controlTextDidEndEditing(_ notification: Notification) { parent.onFocus(false) }
+        func controlTextDidEndEditing(_ notification: Notification) {
+            parent.onFocus(false)
+            if let completion = parent.completion {
+                // A click on one of the folders listed comes after the keyboard has gone: the list stays a moment.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak completion] in
+                    guard let completion, let field = notification.object as? NSTextField, field.currentEditor() == nil else { return }
+                    completion.focus(false, text: field.stringValue)
+                }
+            }
+        }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            if let completion = parent.completion, let key = Self.pathKey(selector, textView: textView) {
+                let took = completion.key(key, text: textView.string) { [weak self, weak textView] new in
+                    guard let self else { return }
+                    textView?.string = new
+                    textView?.setSelectedRange(NSRange(location: (new as NSString).length, length: 0))
+                    (control as? NSTextField)?.stringValue = new
+                    self.parent.text = new
+                }
+                if took { return true }
+            }
             switch selector {
             case #selector(NSResponder.insertNewline(_:)):
                 parent.onSubmit()
@@ -92,6 +118,21 @@ struct PlainField: NSViewRepresentable {
                 return true
             default:
                 return false
+            }
+        }
+
+        private static func pathKey(_ selector: Selector, textView: NSTextView) -> PathKey? {
+            switch selector {
+            case #selector(NSResponder.insertTab(_:)): return .tab
+            case #selector(NSResponder.insertBacktab(_:)): return .backtab
+            case #selector(NSResponder.moveUp(_:)): return .up
+            case #selector(NSResponder.moveDown(_:)): return .down
+            case #selector(NSResponder.insertNewline(_:)): return .enter
+            case #selector(NSResponder.cancelOperation(_:)): return .escape
+            case #selector(NSResponder.moveRight(_:)):
+                let r = textView.selectedRange()
+                return r.length == 0 && r.location == (textView.string as NSString).length ? .right : nil
+            default: return nil
             }
         }
     }

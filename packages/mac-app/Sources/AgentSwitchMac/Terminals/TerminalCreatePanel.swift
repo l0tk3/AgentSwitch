@@ -13,6 +13,7 @@ struct TerminalCreatePanel: View {
     let compact: Bool
     @Environment(\.interfaceLook) private var look
     @State private var pickingFolder = false
+    @State private var completion = PathCompleter()
 
     var body: some View {
         ScrollView {
@@ -32,6 +33,7 @@ struct TerminalCreatePanel: View {
                 if !model.effortLevels.isEmpty { effort.padding(.top, 16) }
                 PanelLabel("Folder").padding(.top, 16).padding(.bottom, 8)
                 folder
+                PathCompletionList(completer: completion, text: model.folderText) { model.folderText = $0 }.padding(.top, 4)
                 PanelLabel("Permissions").padding(.top, 16).padding(.bottom, 8)
                 modes
                 foot.padding(.top, 24)
@@ -211,7 +213,8 @@ struct TerminalCreatePanel: View {
             Text("❯").font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Color.signal)
             PlainField(text: $model.folderText, placeholder: "~/Folder",
                        font: .monospacedSystemFont(ofSize: 12.5, weight: .regular), focusRequests: model.folderFocus,
-                       onSubmit: model.start, onCancel: model.cancelCreate)
+                       onSubmit: model.start, onCancel: model.cancelCreate, completion: completion)
+                .onAppear { completion.client = model.client }
             if !model.knownFolders.isEmpty {
                 Menu {
                     ForEach(model.knownFolders, id: \.self) { path in Button(path) { model.folderText = path } }
@@ -423,6 +426,7 @@ struct TerminalSheetView: View {
     let model: TerminalsModel
     @Environment(\.interfaceLook) private var look
     @State private var pickingFolder = false
+    @State private var completion = PathCompleter()
 
     var body: some View {
         @Bindable var model = model
@@ -439,7 +443,9 @@ struct TerminalSheetView: View {
                     HStack(spacing: 10) {
                         Text("❯").font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Color.signal)
                         PlainField(text: $model.sheetFolder, placeholder: "~/Folder", takesFocusAtFirst: true,
-                                   onSubmit: { if !model.sheetFolder.isEmpty { model.answerSheet(ok: true) } }, onCancel: { model.answerSheet(ok: false) })
+                                   onSubmit: { if !model.sheetFolder.isEmpty { model.answerSheet(ok: true) } }, onCancel: { model.answerSheet(ok: false) },
+                                   completion: completion)
+                            .onAppear { completion.client = model.client }
                         Button {
                             if model.client().isRemote { pickingFolder = true }
                             else if let url = FolderPanel.choose(message: "选择会话继续所在的文件夹。", startingAt: nil) { model.sheetFolder = url.path }
@@ -452,6 +458,7 @@ struct TerminalSheetView: View {
                     .padding(.vertical, 4)
                     .overlay(alignment: .bottom) { Rectangle().fill(Look.line).frame(height: 1) }
                     .padding(.bottom, 4)
+                    PathCompletionList(completer: completion, text: model.sheetFolder) { model.sheetFolder = $0 }.padding(.bottom, 4)
                     // The folders offered, a line each (shown with ~, put in the field whole).
                     ForEach(offers, id: \.self) { path in
                         Button { model.sheetFolder = path } label: {

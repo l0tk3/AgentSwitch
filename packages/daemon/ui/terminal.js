@@ -13,6 +13,7 @@ import { key, SHADED, shaded, shadedMark, TONE_COLORS } from "/ui/lib/shaded.js"
 import { accentOf, age, AGENT_ICON, bracket, dot, help as helpIn, icon, label as labelIn, lookOf, mark as classicMark, spinner, word as wordIn } from "/ui/lib/look.js";
 import { everyFolder, everySession, everyTerminal, folderOf, folderTree as buildTree, foldersAbove, slashed, tilde } from "/ui/lib/tree.js";
 import { filesColumn } from "/ui/lib/filesColumn.js";
+import { attach as completePaths } from "/ui/lib/pathComplete.js";
 import { GAP, MAX_PANES, MIN_H, MIN_W, close as closeIn, drop as dropIn, neighbor, paneOf, paneShowing, panesOf, place, ratioAt, resize as resizeIn, restore as restoreLayout,
   settle, show as showIn, single, split as splitIn, zoneOf } from "/ui/lib/panes.js";
 
@@ -1678,8 +1679,6 @@ function showCreate(folder = null) {
   $("modes").replaceChildren(...MODES.map((m) => h("button", { class: pickedMode === m.id ? "on" : "", onclick: () => { pickedMode = m.id; remember("terminal.mode", m.id); showCreate($("cwd").value); } },
     classic() ? m.name : `${pickedMode === m.id ? "<x>" : "< >"} ${m.name}`)));
   if (folder) $("cwd").value = tilde(folder);
-  const folders = [...new Set([...terminals.map((t) => t.cwd), ...sessions.map((s) => s.cwd)].map(tilde))].slice(0, 30);
-  $("folders").replaceChildren(...folders.map((f) => h("option", { value: f })));
   $("createCancel").hidden = !canLeaveCreate();
   $("createError").textContent = "";
   render();
@@ -1966,6 +1965,15 @@ $("keys").addEventListener("click", (e) => {
 });
 const dock = () => { $("composer").hidden = !narrow.matches; renderSeal(); };
 narrow.addEventListener("change", () => { dock(); renderSideBtn(); });
+
+// Folders completed as they are typed, as zsh does (user #310): the service's own folders.
+const folderLevel = async (folder, hidden) => {
+  const lv = await api("GET", `/files?path=${encodeURIComponent(folder)}&hidden=${hidden ? 1 : 0}`);
+  const isFolder = (e) => !e.locked && (e.kind === "dir" || (e.kind === "link" && e.link?.kind === "dir"));
+  return { names: (lv.entries ?? []).filter(isFolder).map((e) => e.name), more: lv.more ?? 0 };
+};
+completePaths($("cwd"), folderLevel);
+completePaths($("sheetInput"), folderLevel);
 
 // The Mac app picks folders with its own open panel.
 if (native) {

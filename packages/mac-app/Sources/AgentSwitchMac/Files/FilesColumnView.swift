@@ -202,9 +202,20 @@ private struct FilesMoreMenu: View {
 private struct FilesCrumbs: View {
     let files: FilesColumn
     @Environment(\.interfaceLook) private var look
-    @FocusState private var typing: Bool
+    @State private var completion = PathCompleter()
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            row
+            // Go to Folder completes as zsh does (user #310).
+            if let going = files.going {
+                PathCompletionList(completer: completion, text: going) { files.going = $0 }
+                    .padding(.horizontal, look.isClassic ? 10 : 12).padding(.bottom, 6)
+            }
+        }
+    }
+
+    private var row: some View {
         HStack(spacing: 0) {
             if look.isClassic {
                 nav("chevron.left", enabled: !files.back.isEmpty, help: "Back ⌘[") { files.goBack() }
@@ -212,13 +223,11 @@ private struct FilesCrumbs: View {
                     .padding(.trailing, 4)
             }
             if let going = files.going {
-                TextField("", text: Binding(get: { going }, set: { files.going = $0 }), prompt: Text("Go to Folder"))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12, design: look.isClassic ? .default : .monospaced))
-                    .focused($typing)
-                    .onSubmit { files.goTyped(files.going ?? "") }
-                    .onExitCommand { files.going = nil }
-                    .onAppear { typing = true }
+                PlainField(text: Binding(get: { going }, set: { files.going = $0 }), placeholder: "Go to Folder",
+                           font: look.isClassic ? .systemFont(ofSize: 12) : .monospacedSystemFont(ofSize: 12, weight: .regular),
+                           takesFocusAtFirst: true,
+                           onSubmit: { files.goTyped(files.going ?? "") }, onCancel: { files.going = nil }, completion: completion)
+                    .onAppear { completion.client = files.client }
                     .padding(.horizontal, 4)
                     .frame(height: 20)
                     .overlay(RoundedRectangle(cornerRadius: look.isClassic ? 5 : 0).strokeBorder(Color.signal, lineWidth: 1))

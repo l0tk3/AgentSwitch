@@ -436,3 +436,13 @@
 - **第一步没做的**：新建、改名、移到废纸篓（§12 的接口都在，界面没接）；把文件放进回复；拖进来的文件。
 - **实现**：规则在 `packages/daemon/ui/lib/filesTree.js`（纯逻辑，`tests/filesTree.test.ts`），画在 `ui/lib/filesColumn.js`，接线在 `ui/terminal.js`（`files`、`toggleFiles`），样式在 `ui/terminal.css`。
 - **验证**：临时服务（干净环境、草稿目录）上在共用浏览器里点过：图标和 `⌘⇧F` 开关、方向键、`↩` / `⌘↓` 进入、展开、打字母跳转、文本和图片预览、两种排序、隐藏文件、往文件夹里写一个新文件后 5 秒内出现。**没验证**：终端行的 `Open Files Beside`（临时服务上没有装 agent，开不出终端）、打开这一栏时终端画面的重排、窄屏、经典外观、真的 Linux 节点。
+
+## 15. 路径补全（2026-12-10，用户 #310：任何需要输入路径的地方都应该加上zsh级别的目录补全和提示；Mac、网页已做，手机见 room-files `path-completion/brief.md`）
+
+- **哪里**：Mac 的新建终端 Folder、会话文件夹不见了时的换文件夹框、侧栏 Show a Folder、Files 的 Go to Folder；网页终端页的 Folder 和同样的换文件夹框（原来的 `datalist` 去掉了，两个弹出层会叠在一起）。iPhone 和 Android 由两位助手按同一份规则做。
+- **文件夹从哪来**：那个输入框所对应节点的 `GET /files`（和 Files 栏、远程文件夹选择器同一个接口）。只列文件夹和指向文件夹的链接，`Locked` 的不列；词以 `.` 开头才带隐藏文件夹。节点不给读（Files 开关关着、范围外、不存在）就什么都不列，不报错。每次输入框拿到键盘时重新读，同一层只读一次，打字停 150 ms 再读。
+- **拆分**：最后一个 `/` 之前（含）是头，之后是正在补的词。头以 `/` 或 `~/` 开头照原样问服务；`~` 和没有 `/` 的词指家目录，补上时写成 `~/名字/`；别的相对路径算在家目录下。
+- **匹配**（zsh 的顺序）：先按原样大小写匹配开头；没有就不分大小写匹配开头；再没有就不分大小写包含。不分大小写排序。
+- **键**：`Tab` 只有一个就补全并加 `/`，接着列下一层；多个时先补到共同前缀（大小写按第一个改正，如 `do` → `Do`），没有可补的就逐个轮换（`⇧Tab` 往回）。`↑` `↓` 移高亮；有高亮时 `↩` 或光标在末尾的 `→` 选中它（加 `/`，不提交）；没有高亮的 `↩` 照旧是开始/确定。`esc` 先收起列表，再按一次才是取消。列表跟着打字出现，最多显示 8 行，点一行就选中。
+- **实现**：Mac 规则在 `AgentSwitchMacCore/Files/PathCompletion.swift`（`PathCompletionTests`），界面在 `AgentSwitchMac/PathCompletionViews.swift`（`PathCompleter`、`PathCompletionList`），`PlainField` 多了 `completion:`，先把 Tab、↑↓、→、↩、esc 交给它。网页在 `daemon/ui/lib/pathComplete.js`（`tests/uiPathComplete.test.ts`），样式 `.path-complete`。
+- **验证**：两端的规则测试；网页的输入框在共用浏览器里用假目录试过打字出列表、Tab 补全、多个时轮换。Mac 编译通过，界面没有在真的应用里点过。

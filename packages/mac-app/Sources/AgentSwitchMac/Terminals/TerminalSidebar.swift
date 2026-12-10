@@ -129,6 +129,7 @@ private struct FoldersButton: View {
     @State private var hovering = false
     @State private var path = ""
     @State private var picking = false
+    @State private var completion = PathCompleter()
     @Environment(\.interfaceLook) private var look
 
     var body: some View {
@@ -148,11 +149,14 @@ private struct FoldersButton: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Show a Folder").mono(12, weight: .semibold).foregroundStyle(Look.ink)
             HStack(spacing: 8) {
-                TextField(model.client().isRemote ? "/tmp/demo or ~/demo" : "/tmp/demo or ~/Desktop/demo", text: $path)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12.5, design: .monospaced))
+                // Folders completed as they are typed (user #310): Tab, ↑↓, ↩ as zsh has them.
+                PlainField(text: $path, placeholder: model.client().isRemote ? "/tmp/demo or ~/demo" : "/tmp/demo or ~/Desktop/demo",
+                           takesFocusAtFirst: true, onSubmit: show, onCancel: { open = false }, completion: completion)
+                    .onAppear { completion.client = model.client }
+                    .padding(.horizontal, 6).padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Look.ground))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Look.line, lineWidth: 1))
                     .frame(width: 280)
-                    .onSubmit(show)
                 // The system's panel shows this Mac's folders (2026-11-13, user: 当我在连接远程节点的时候点这个地方弹出来的是
                 // 我本机的文件夹？ — a folder picked there was this Mac's path, sent to the node as one of its own): on
                 // another node its own folders are walked instead.
@@ -162,6 +166,7 @@ private struct FoldersButton: View {
                     }
                 Button("Show", action: show).keyboardShortcut(.defaultAction).disabled(path.trimmingCharacters(in: .whitespaces).isEmpty)
             }
+            PathCompletionList(completer: completion, text: path) { path = $0 }.frame(width: 280)
             Text("这个目录和它下面各级目录里的会话都会列出来，临时目录也一样。").font(.system(size: 11.5)).foregroundStyle(Look.ink2)
             list("Shown", model.folders.shown)
             list("Hidden", model.folders.hidden)

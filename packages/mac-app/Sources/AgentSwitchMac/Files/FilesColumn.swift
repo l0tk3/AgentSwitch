@@ -131,7 +131,7 @@ final class FilesColumn {
     /// The node the window is on (nil: this Mac) and its name, for what is said of its rules.
     let node: String?
     let nodeName: String
-    private let client: () -> DaemonClient
+    let client: () -> DaemonClient
     private let defaults: UserDefaults?
     /// Where `Add to Reply` lands now (the window says).
     var target: () -> FilesTarget? = { nil }
