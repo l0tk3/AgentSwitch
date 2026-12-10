@@ -236,6 +236,12 @@ private fun DrawScope.drawSymbol(name: String, frame: Rect, color: Color) {
             }
             drawPath(bubble, color, style = stroke)
         }
+        "pin.fill" -> {
+            // A push pin leaning right: its round head, the collar under it, the needle.
+            drawCircle(color, box * 0.17f, p(0.6f, 0.3f))
+            drawLine(color, p(0.36f, 0.42f), p(0.62f, 0.68f), strokeWidth = box * 0.16f)
+            drawLine(color, p(0.47f, 0.57f), p(0.18f, 0.88f), strokeWidth = max(1f, box * 0.08f))
+        }
         "person.2" -> {
             drawCircle(color, box * 0.13f, p(0.36f, 0.32f), style = stroke)
             drawArc(color, 180f, 180f, false, p(0.12f, 0.56f), Size(box * 0.48f, box * 0.56f), style = stroke)

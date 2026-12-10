@@ -15,7 +15,7 @@ import kotlinx.serialization.json.put
 class RoomsUnsupported : Exception("这台 Mac 上的 AgentSwitch 还没有 Chat Room")
 
 @Serializable private class CreateRoomBody(val name: String, val topic: String? = null, val terminals: List<String>? = null)
-@Serializable private class UpdateRoomBody(val name: String? = null, val topic: String? = null, val paused: Boolean? = null)
+@Serializable private class UpdateRoomBody(val name: String? = null, val topic: String? = null, val paused: Boolean? = null, val pinned: Boolean? = null)
 @Serializable private class AddSeatBody(val terminal: String, val canAdd: Boolean? = null)
 @Serializable private class SetSeatBody(val canAdd: Boolean)
 @Serializable private class SayBody(val text: String, val replyTo: Int? = null, val files: List<String>? = null, val expects: String? = null, val task: Int? = null)
@@ -70,8 +70,9 @@ suspend fun AgentSwitchAPI.createRoom(name: String, topic: String, terminals: Li
     post(listOf("rooms"), CreateRoomBody(name, topic.ifEmpty { null }, terminals.ifEmpty { null }), CreateRoomBody.serializer(), RoomDetail.serializer())
 
 /** Only what is given is sent: the Mac takes no field it does not know, and leaves alone what is not named. */
-suspend fun AgentSwitchAPI.updateRoom(id: String, name: String? = null, topic: String? = null, paused: Boolean? = null): RoomSummary =
-    send("PATCH", listOf("rooms", id), UpdateRoomBody(name, topic, paused), UpdateRoomBody.serializer(), SummaryReply.serializer()).room
+/** `pinned`: to the top of the list (the newest pinned first), or back among the others; the service keeps it for every device. */
+suspend fun AgentSwitchAPI.updateRoom(id: String, name: String? = null, topic: String? = null, paused: Boolean? = null, pinned: Boolean? = null): RoomSummary =
+    send("PATCH", listOf("rooms", id), UpdateRoomBody(name, topic, paused, pinned), UpdateRoomBody.serializer(), SummaryReply.serializer()).room
 
 suspend fun AgentSwitchAPI.deleteRoom(id: String) {
     perform("DELETE", listOf("rooms", id), emptyList(), null, Done.serializer())

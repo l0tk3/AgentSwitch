@@ -6,6 +6,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import com.agentswitch.android.design.PixelBox
+import com.agentswitch.android.design.PixelBoxEffect
+import com.agentswitch.android.design.PixelSprite
+import com.agentswitch.kit.api.updateRoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,7 +68,7 @@ import kotlinx.coroutines.launch
  * when one of them names the user) — and from each its page. `New` makes one. The list is read by the tabs' root
  * (MainTabs), often while this tab is on screen.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun RoomsTab() {
     val model = LocalAppModel.current
@@ -71,6 +77,15 @@ fun RoomsTab() {
     val store = model.rooms
     val scope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
+    // A channel held down: Pin to Top / Unpin (the Mac's right click, user #371). The service keeps it and orders the list.
+    var held by remember { mutableStateOf<RoomSummary?>(null) }
+    fun pin(room: RoomSummary, on: Boolean) {
+        scope.launch {
+            try { model.api?.updateRoom(room.id, pinned = on); store.refresh(model.api) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { model.banner = e.message ?: e.javaClass.simpleName }
+        }
+    }
 
     fun open(id: String, at: RoomOpening? = null) {
         nav.push("room:$id") { RoomPage(id, openTask = at?.task, openSeq = at?.seq, openCard = at?.card) }
@@ -154,7 +169,7 @@ fun RoomsTab() {
                     if (topics.isNotEmpty()) {
                         item("g:topics") { RoomGroupHead("Topics", topics.sumOf { it.unread }, hot = topics.any { it.forYou && it.unread > 0 }, folded = folds.topics) { folds.topics = !folds.topics } }
                         if (!folds.topics) itemsIndexed(topics, key = { _, r -> r.id }) { index, room ->
-                            RoomListRow(room, index, index == topics.size - 1, groupCard(index, topics.size).clickable { open(room.id) })
+                            RoomListRow(room, index, index == topics.size - 1, groupCard(index, topics.size).combinedClickable(onLongClick = { held = room }, onLongClickLabel = if (room.pinned) "Unpin" else "Pin to Top") { open(room.id) })
                         }
                     }
                     item("end") { Spacer(Modifier.padding(bottom = Theme.Space.m)) }
@@ -162,6 +177,20 @@ fun RoomsTab() {
             }
         }
     }
+    PixelBoxEffect(held != null, { held = null }) {
+        val room = held!!
+        PixelBox(
+            head = room.name,
+            actions = listOf(if (room.pinned) PixelBox.Action("Unpin") { pin(room, false) } else PixelBox.Action("Pin to Top") { pin(room, true) }),
+        )
+    }
+}
+
+/** A pinned channel's mark, beside its name. */
+@Composable
+fun PinMark() {
+    if (LocalLook.current.isClassic) ClassicIcon(ClassicIconKind.Symbol("pin.fill"), 13.dp, 13.dp, Theme.secondaryInk)
+    else PixelSprite(RoomArt.pin, pixel = 2.dp, color = Theme.secondaryInk)
 }
 
 /** Which of the list's groups are folded, as this phone left them. */
@@ -245,7 +274,9 @@ private fun RoomListRow(room: RoomSummary, index: Int, last: Boolean, modifier: 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (room.desk) DeskMark()
                 else if (!classic) Text("%02d".format(index + 1), color = Theme.inkDim, style = mono(14))
-                Text(room.name, Modifier.weight(1f), color = Theme.ink, style = plain(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(room.name, Modifier.weight(1f, fill = false), color = Theme.ink, style = plain(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (room.pinned) PinMark()
+                Spacer(Modifier.weight(1f))
                 // The sessions have been talking among themselves (§7): told, not stopped. Amber: it is for the user to look.
                 if (room.paused) Text("Paused", color = Theme.inkDim, style = mono(11), maxLines = 1)
                 // Dissolves by itself (dispatch-rooms/phones.md §2): a small hourglass; the time is on its page.

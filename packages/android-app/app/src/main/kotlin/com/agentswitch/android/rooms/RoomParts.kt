@@ -216,6 +216,8 @@ object RoomArt {
     val people = listOf("..##...##", "..##...##", ".####.###", ".####.###")
     val reply = listOf("..#....", ".##....", "#######", ".##...#", "..#...#")
     val files = listOf("####.....", "#...#####", "#.......#", "#.......#", "#.......#", "#.......#", "#########")
+    /** A push pin: head, collar, needle (a pinned channel, beside its name). */
+    val pin = listOf(".###.", ".###.", ".###.", "#####", "..#..", "..#..", "..#..")
     val dither = listOf("#.#.", ".#.#", "#.#.", ".#.#")
 
     fun agentName(harness: String): String = ModelName.harness(harness)

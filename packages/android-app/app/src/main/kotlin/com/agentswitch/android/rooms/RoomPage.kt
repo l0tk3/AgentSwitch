@@ -273,8 +273,8 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
         val task = model.taskFilter
         menu = PixelBox(
             anchor = moreBounds, cancel = null,
-            // `Cancel Auto-Dissolve` is wider than the menu's other words.
-            width = if (d.room.endsAt != null) 236.dp else PixelBox.menuWidth,
+            // `Cancel Auto-Dissolve` and `Pin Channel to Top` are wider than the menu's other words.
+            width = if (d.room.endsAt != null || !d.room.desk) 236.dp else PixelBox.menuWidth,
             actions = listOfNotNull(
                 task?.let { n -> PixelBox.Action("Task Card…") { tasks(opening = n) } },
                 if (d.room.paused) PixelBox.Action("Resume") { act { it.updateRoom(id, paused = false) } }
@@ -284,6 +284,10 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
                 PixelBox.Action("Notes…") { nav.present("roomnotes:$id") { RoomNotesSheet(model) } },
                 PixelBox.Action("Tasks…") { tasks() },
                 PixelBox.Action("Files…") { nav.present("roomfiles:$id") { RoomFilesSheet(model) } },
+                // Pinned to the top of the list (the Mac's, user #371); the desk is always first and is not pinned.
+                if (d.room.desk) null
+                else if ((d.room.pinnedAt ?: app.rooms.rooms.firstOrNull { it.id == id }?.pinnedAt) != null) PixelBox.Action("Unpin Channel") { act { it.updateRoom(id, pinned = false); app.rooms.refresh(it) } }
+                else PixelBox.Action("Pin Channel to Top") { act { it.updateRoom(id, pinned = true); app.rooms.refresh(it) } },
                 // Carried to another node (user #328): the phone's other paired Macs; the room here stays as it is.
                 if (app.macs.servers.size > 1 && carrying?.busy != true) PixelBox.Action("Move to Node…") { moving = true } else null,
                 if (carrying?.busy != true) PixelBox.Action("Export…") { export() } else null,

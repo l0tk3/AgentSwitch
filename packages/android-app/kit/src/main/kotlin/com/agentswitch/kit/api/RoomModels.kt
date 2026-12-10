@@ -399,6 +399,8 @@ data class RoomInfo(
     val desk: Boolean = false,
     /** When it dissolves by itself (ms); null: it does not ([RoomLife]). */
     val endsAt: Long? = null,
+    /** When the user pinned it to the top of the list (ms); null: not pinned. */
+    val pinnedAt: Long? = null,
 )
 
 /** A room as its page has it: the seats as they are now, the last messages, and what has not arrived. */
@@ -497,7 +499,11 @@ data class RoomSummary(
     val desk: Boolean = false,
     /** When it dissolves by itself (ms); null: it does not ([RoomLife]). */
     val endsAt: Long? = null,
+    /** When the user pinned it to the top of the list (ms); null: not pinned. The service orders the list by it. */
+    val pinnedAt: Long? = null,
 ) {
+    val pinned: Boolean get() = pinnedAt != null
+
     @Serializable
     data class Last(val seq: Int = 0, val from: String = "", val text: String = "", val at: Long = 0)
 
