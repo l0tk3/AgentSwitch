@@ -15,8 +15,8 @@ export function handleFrom(name: string, fallback = "session"): string {
   return cut || fallback;
 }
 
-/** `wanted`, or `wanted-2`, `wanted-3` … : the first nobody in the room has (had, too: a seat that left keeps its name
- *  in what it said). */
+/** `wanted`, or `wanted-2`, `wanted-3` … : the first not in `taken` (the room's members now; one that left gives its
+ *  name up to whoever wants it and is moved aside, user #409). */
 export function freeHandle(wanted: string, taken: ReadonlySet<string>): string {
   const base = RESERVED.has(wanted) ? `${wanted}-1` : wanted;
   if (!taken.has(base)) return base;

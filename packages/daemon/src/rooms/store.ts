@@ -584,7 +584,15 @@ export class RoomStore {
     }
     // A name a seat had before it was renamed still reaches that seat: not given to a newcomer (2026-11-24: a new
     // session took the old name of one that had left, and what was written to it went to the old seat).
-    const handle = freeHandle(handleFrom(o.was.name, handleFrom(o.was.agent)), new Set([...room.seats.map((s) => s.handle), ...Object.keys(room.renames)]));
+    // One that left holds no name (user #409): a name it had is given to the newcomer, and it is moved aside.
+    const wanted = handleFrom(o.was.name, handleFrom(o.was.agent));
+    const handle = freeHandle(wanted, new Set([...room.seats.filter((s) => s.left === undefined).map((s) => s.handle), ...Object.keys(room.renames).filter((h) => !this.gone(room, room.renames[h]!))]));
+    this.freeName(id, handle);
+    return this.seatNew(id, o, handle, byAgent);
+  }
+
+  private seatNew(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly starter?: string }, handle: string, byAgent: boolean): Seat {
+    const room = this.get(id);
     const face = faceOf(handle, room.seats.flatMap((s) => (s.face && s.left === undefined ? [s.face] : [])));
     const seat: Seat = { handle, kind: "session", terminal: o.terminal, face, joinedAt: this.now(), addedBy: o.by ?? YOU, canAdd: byAgent ? false : (o.canAdd ?? false), byAgent, was: o.was, ...(o.starter ? { starter: o.starter } : {}) };
     this.save({ ...room, seats: [...room.seats, seat] });
@@ -903,8 +911,38 @@ export class RoomStore {
     const name = handleFrom(wanted, "");
     if (!name) throw new RoomError(400, "A name needs letters or digits.");
     if (name === seat.handle) return seat;
-    const taken = new Set([...room.seats.map((s) => s.handle), ...Object.keys(room.renames).filter((old) => room.renames[old] !== seat.handle)]);
+    const taken = new Set([...room.seats.filter((s) => s.left === undefined).map((s) => s.handle), ...Object.keys(room.renames).filter((old) => room.renames[old] !== seat.handle && !this.gone(room, room.renames[old]!))]);
     if (name === YOU || name === ALL || taken.has(name) || freeHandle(name, new Set()) !== name) throw new RoomError(409, `The name @${name} is taken or reserved in this room; choose another.`);
+    this.freeName(id, name);
+    return this.moveHandle(id, this.seatOf(this.get(id), seat.handle), name, true);
+  }
+
+  /** A seat that left the room does not keep a name somebody here wants (user #409, 2026-12-11: 把人提出房间之后，它的
+   *  名字依然会占位): it is moved aside to the next free one, what it said with it, and a name it had before that is
+   *  given up — `@name` is the one here now. */
+  private gone(room: Room, handle: string): boolean {
+    const s = room.seats.find((x) => x.handle === handle);
+    return s !== undefined && s.left !== undefined;
+  }
+
+  private freeName(id: string, name: string): void {
+    const room = this.get(id);
+    const was = room.renames[name];
+    if (was !== undefined && this.gone(room, was)) {
+      const { [name]: _given, ...renames } = room.renames;
+      this.save({ ...room, renames });
+    }
+    const away = this.get(id).seats.find((s) => s.handle === name && s.left !== undefined);
+    if (!away) return;
+    const now = this.get(id);
+    const aside = freeHandle(name, new Set([...now.seats.map((s) => s.handle), ...Object.keys(now.renames)]));
+    this.moveHandle(id, away, aside, false);
+  }
+
+  /** `seat` goes by `name` from now on: what was said, read, owned and counted under its old name is written anew under
+   *  the new one. `alias`: the old name still reaches it. */
+  private moveHandle(id: string, seat: Seat, name: string, alias: boolean): Seat {
+    const room = this.get(id);
     const old = seat.handle;
     const to = (h: string): string => (h === old ? name : h);
     const key = <T>(record: Readonly<Record<string, T>>): Record<string, T> => Object.fromEntries(Object.entries(record).map(([h, v]) => [to(h), v]));
@@ -922,7 +960,7 @@ export class RoomStore {
       claims: room.claims.map((c) => ({ ...c, handle: to(c.handle) })),
       notes: room.notes ? { ...room.notes, by: to(room.notes.by) } : null,
       createdBy: to(room.createdBy),
-      renames: { ...Object.fromEntries(Object.entries(room.renames).map(([was, now]) => [was, to(now)])), [old]: name },
+      renames: { ...Object.fromEntries(Object.entries(room.renames).map(([was, now]) => [was, to(now)])), ...(alias ? { [old]: name } : {}) },
       stats,
     });
     const after = this.all().get(id)!;

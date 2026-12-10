@@ -631,6 +631,25 @@ describe("a seat's name", () => {
     expect(store.post(room.id, { from: "you", text: "@ui-2 @ui hi" }).to.slice().sort()).toEqual(["ui-2", "web"]);
   });
 
+  it("is not held by one that left: a newcomer or a rename takes it, the one gone is moved aside with what it said (user #409)", () => {
+    const { store, room } = made();
+    store.post(room.id, { from: "ui", text: "@api done" });
+    store.rename(room.id, "you", "ui", "web");                 // @ui still reaches @web while it is here
+    store.unseat(room.id, "web");
+    const seat = store.seat(room.id, { terminal: "ui2", was: { agent: "codex", name: "web", cwd: "/w", model: null, profile: null } });
+    expect(seat.handle).toBe("web");
+    const r = store.get(room.id);
+    expect(r.seats.map((s) => [s.handle, s.left === undefined])).toEqual([["you", true], ["api", true], ["web-2", false], ["web", true]]);
+    expect(store.messages(room.id)[0]!.from).toBe("web-2");
+    expect(r.renames).toEqual({ ui: "web-2" });                // its old name is given up once somebody here wants it
+    expect(store.rename(room.id, "you", "api", "ui").handle).toBe("ui");
+    expect(store.get(room.id).renames).toEqual({ api: "ui" });
+    expect(store.post(room.id, { from: "you", text: "@web @ui hi" }).to.slice().sort()).toEqual(["ui", "web"]);
+    // Brought back, it comes under the name it was moved to.
+    store.unseat(room.id, "web");
+    expect(store.seat(room.id, { terminal: "ui", was: { agent: "codex", name: "web", cwd: "/w", model: null, profile: null } }).handle).toBe("web-2");
+  });
+
   it("a member called so now is the one a name means, before an old name of another (a room from before)", () => {
     const { store, room } = made();
     store.rename(room.id, "you", "ui", "gmail");
