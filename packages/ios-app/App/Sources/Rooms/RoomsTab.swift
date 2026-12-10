@@ -12,6 +12,9 @@ struct RoomsTab: View {
     @Environment(\.interfaceLook) private var look
     @State private var path: [RoomRoute] = []
     @State private var creating = false
+    @State private var importing = false
+    /// nil: no import; "": one on its way; else what it came to.
+    @State private var importedSays: String?
     @AppStorage("rooms.fold.mentions") private var mentionsFolded = false
     @AppStorage("rooms.fold.dispatch") private var dispatchFolded = false
     @AppStorage("rooms.fold.topics") private var topicsFolded = false
@@ -52,7 +55,22 @@ struct RoomsTab: View {
                     .accessibilityLabel("New")
                     .disabled(store.list == nil || store.unsupported)
                 }
+                // A room exported from a node (`.agentswitch-room.zip`), made a new room on this one (chatroom-v0 §13.5).
+                ToolbarItem(placement: .primaryAction) {
+                    Button { importing = true } label: {
+                        if look.isClassic { Image(systemName: "square.and.arrow.down") } else { Text("Import").mono(15, weight: .medium) }
+                    }
+                    .accessibilityLabel("Import Channel")
+                    .disabled(store.list == nil || store.unsupported || importedSays == "")
+                }
             }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.zip]) { result in
+                guard case .success(let url) = result else { return }
+                importRoom(url)
+            }
+            .alert("Imported", isPresented: Binding(get: { (importedSays ?? "").isEmpty == false }, set: { if !$0 { importedSays = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(importedSays ?? "") }
             .navigationDestination(for: RoomRoute.self) { route in
                 switch route {
                 case .room(let id, let open): RoomPage(id: id, detail: Self.sample(id), open: open)
@@ -133,6 +151,26 @@ struct RoomsTab: View {
         #else
         return nil
         #endif
+    }
+
+    /// The picked archive's bytes sent to this node; the new room opened.
+    private func importRoom(_ url: URL) {
+        guard let api = model.api else { return }
+        importedSays = ""
+        Task {
+            let open = url.startAccessingSecurityScopedResource()
+            defer { if open { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let archive = try Data(contentsOf: url)
+                let done = try await api.importRoom(archive)
+                await model.rooms.refresh(api)
+                importedSays = RoomCarry.imported(done, at: nil)
+                path = [.room(done.room.id)]
+            } catch {
+                importedSays = nil
+                model.rooms.error = "导入 \(url.lastPathComponent) 失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func openRequested() {

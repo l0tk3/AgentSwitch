@@ -161,6 +161,9 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     /// Taken back to before a message (user #288): by a recall, or on its own when Claude's safeguard refused its reply.
     /// `marked` until the user has seen it on its card. nil: never.
     public let rewound: Rewound?
+    /// The node it sat on before the room was moved here (chatroom-v0 §13.5, user #328); nil: it sits on this node.
+    /// Until a session of this node takes its seat it has none here.
+    public let from: String?
 
     /// How a member was taken back (the Mac's `RoomSeat.Rewound`).
     public struct Rewound: Decodable, Sendable, Hashable {
@@ -182,15 +185,18 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     /// It sits here, its session goes on, and it has no Kit: it can neither speak in the room nor be woken until the
     /// user resumes it once.
     public var needsResume: Bool { !isUser && here && kit == false && state != .exited }
+    /// Brought with the room from another node and still without a session here: nothing to resume, one to give.
+    public var carried: Bool { !isUser && here && from != nil && terminal == nil }
 
     /// What the user has to do for a seat without the Kit.
     public static let noKitSays = "这个会话在 Chat Room 上线之前就已开着，身上没有 Chatroom Kit：它不能在房间里发言，也不会被消息唤醒。请将它恢复一次（记录不丢）。"
 
-    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound }
+    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound, from }
 
     public init(handle: String, isUser: Bool = false, terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = RoomSeat.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, muted: Bool = false, mutedBy: String? = nil, avatar: RoomAvatar? = nil,
-                rewound: Rewound? = nil) {
+                rewound: Rewound? = nil, from: String? = nil) {
+        self.from = from
         self.rewound = rewound
         self.avatar = avatar
         self.muted = muted
@@ -227,6 +233,7 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
         card = (try? c.decodeIfPresent(SeatCard.self, forKey: .card)).flatMap { $0 }
         avatar = (try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)).flatMap { $0 }
         rewound = (try? c.decodeIfPresent(Rewound.self, forKey: .rewound)).flatMap { $0 }
+        from = (try? c.decodeIfPresent(String.self, forKey: .from)).flatMap { $0 }
     }
 }
 
@@ -1044,5 +1051,59 @@ public struct RoomResumed: Decodable, Sendable, Hashable {
 
 extension RoomDetail {
     /// The members whose sessions have ended (Mac RoomsPage `needs`): the `Resume` banner's.
-    public var ended: [RoomSeat] { seats.filter { !$0.isUser && $0.here && $0.state == .exited } }
+    public var ended: [RoomSeat] { seats.filter { !$0.isUser && $0.here && $0.state == .exited && !$0.carried } }
+    /// The members brought from another node with the room, still without a session here: no `Resume` for them.
+    public var carried: [RoomSeat] { seats.filter(\.carried) }
+}
+
+/// A room imported on a node (`POST /rooms/import`): the new room, how many files came with it, and how many of its
+/// messages' files were already gone where it was exported.
+public struct RoomImported: Decodable, Sendable, Equatable {
+    public let room: RoomSummary
+    public let files: Int
+    public let missing: Int
+    public init(room: RoomSummary, files: Int, missing: Int) { self.room = room; self.files = files; self.missing = missing }
+
+    private enum CodingKeys: String, CodingKey { case room, files, missing }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        room = try c.decode(RoomSummary.self, forKey: .room)
+        files = (try? c.decode(Int.self, forKey: .files)) ?? 0
+        missing = (try? c.decode(Int.self, forKey: .missing)) ?? 0
+    }
+}
+
+/// A room carried to another node (user #328, #330; chatroom-v0 §13.5), said as the Mac says it (`RoomCarry`).
+public enum RoomCarry {
+    /// `<name>.agentswitch-room.zip`, as the service names it: what a file name may not hold made a space.
+    public static func archiveName(_ room: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+        let clean = String(String.UnicodeScalarView(room.unicodeScalars.map { bad.contains($0) ? " " : $0 }))
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return "\(clean.isEmpty ? "room" : String(clean.prefix(80))).agentswitch-room.zip"
+    }
+
+    /// What an import made. `at`: the node it was moved to; nil: imported here from a file.
+    public static func imported(_ done: RoomImported, at node: String?) -> String {
+        var out = node.map { "已搬到 \($0)：新群“\(done.room.name)”" } ?? "已导入为新群“\(done.room.name)”"
+        if done.files > 0 { out += "，带了 \(done.files) 个文件" }
+        out += "。"
+        if done.missing > 0 { out += "有 \(done.missing) 个附件在原节点上已经不在了。" }
+        out += "原来的成员保留名字和头像，还没有会话：点成员头像，给它换一个\(node == nil ? "这个节点" : "那个节点")上的会话。"
+        if node != nil { out += "这里的群保持原样。" }
+        return out
+    }
+
+    /// A member brought with the room, on its card.
+    public static func carriedSays(_ seat: RoomSeat) -> String {
+        "跟着群从 \(seat.from ?? "另一个节点") 搬来，这里还没有它的会话。"
+    }
+
+    /// The banner's line for the members brought with the room (in place of `Resume`, which has nothing to resume).
+    public static func carriedBanner(_ seats: [RoomSeat]) -> String? {
+        guard let first = seats.first else { return nil }
+        let froms = Set(seats.compactMap(\.from))
+        let whence = froms.count == 1 ? "从 \(first.from ?? "") " : "从别的节点"
+        return "\(seats.map { "@\($0.handle)" }.joined(separator: " ")) 是跟着群\(whence)搬来的，这里还没有会话：点头像，给它一个这个节点上的会话。"
+    }
 }

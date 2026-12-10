@@ -3,7 +3,7 @@ import AgentSwitchKit
 import Foundation
 import UIKit
 
-/// The sample screens' rooms (`-uiDemo YES -uiDemoScreen rooms|room|roompaused|roomended|roomrounds|roomnotes|roomtasks|roomtaskadd|roomfiles|roommembers|roomcard|roomadd|roomnew`):
+/// The sample screens' rooms (`-uiDemo YES -uiDemoScreen rooms|room|roompaused|roomended|roomcarried|roomcarriedcard|roomrounds|roomnotes|roomtasks|roomtaskadd|roomfiles|roommembers|roomcard|roomadd|roomnew`):
 /// made up, as the Mac would give them.
 enum DemoRooms {
     static let roomId = "a1b2c3d4e5"
@@ -46,27 +46,29 @@ enum DemoRooms {
             """)
         }
         guard id == roomId else { return nil }
-        func seat(_ handle: String, _ rows: String, _ color: Int, _ state: String, agent: String, model: String, profile: String?, dot: String?, canAdd: Bool = false, byAgent: Bool = false, by: String = "you") -> String {
+        func seat(_ handle: String, _ rows: String, _ color: Int, _ state: String, agent: String, model: String, profile: String?, dot: String?, canAdd: Bool = false, byAgent: Bool = false, by: String = "you", from: String? = nil) -> String {
             let face = rows.split(separator: " ").map { "\"\($0)\"" }.joined(separator: ",")
             return """
-            {"handle":"\(handle)","kind":"session","terminal":"\(handle == "daemon" ? "a1b2c3d4" : "t-\(handle)")","face":{"rows":[\(face)],"color":\(color)},"joinedAt":1,"addedBy":"\(by)","canAdd":\(canAdd),"byAgent":\(byAgent),"left":null,"state":"\(state)","kit":\(handle != "ios-app"),
-             "card":{"agent":"\(agent)","name":"\(handle)","cwd":"/Users/me/Projects/AgentSwitch/packages/\(handle)","model":"\(model)","profile":\(profile.map { "\"\($0)\"" } ?? "null"),\(dot.map { "\"color\":\"\($0)\"," } ?? "")"mode":"auto","node":null},"avatar":\(DemoAvatars.seat(handle))}
+            {"handle":"\(handle)","kind":"session","terminal":\(from != nil ? "null" : "\"\(handle == "daemon" ? "a1b2c3d4" : "t-\(handle)")\""),"from":\(from.map { "\"\($0)\"" } ?? "null"),"face":{"rows":[\(face)],"color":\(color)},"joinedAt":1,"addedBy":"\(by)","canAdd":\(canAdd),"byAgent":\(byAgent),"left":null,"state":"\(state)","kit":\(handle != "ios-app"),
+             "card":{"agent":"\(agent)","name":"\(handle)","cwd":"/Users/me/Projects/AgentSwitch/packages/\(handle)","model":"\(model)","profile":\(profile.map { "\"\($0)\"" } ?? "null"),\(dot.map { "\"color\":\"\($0)\"," } ?? "")"mode":"auto","node":\(from.map { "\"\($0)\"" } ?? "null")},"avatar":\(DemoAvatars.seat(handle))}
             """
         }
         let paused = screen == "roompaused"
         let rounds = screen == "roomrounds" ? "7" : "null"
         // `roomended`: two sessions ended (the Resume All banner), and the room dissolved on its own in five hours.
         let ended = screen == "roomended"
+        // `roomcarried`: moved here from another node (chatroom-v0 §13.5): two members came with it, no session here yet.
+        let carried: String? = screen?.hasPrefix("roomcarried") == true ? "studio-mini" : nil
         let ends = ended ? ",\"endsAt\":\(now + 5 * 3_600_000 - 120_000)" : ""
         return decode("""
         {"room":{"id":"\(roomId)","name":"接口联调","topic":"让手机上的 Stash 和 Clash 拉到适配的配置","paused":\(paused),"createdAt":1,"createdBy":"you","lastSeq":39,"readSeq":35,"rounds":\(rounds),"roundsLimit":6\(ends)},
          "seats":[
           {"handle":"you","kind":"user","terminal":null,"face":null,"joinedAt":1,"addedBy":"you","canAdd":true,"byAgent":false,"left":null,"state":null,"card":null},
           \(seat("daemon", "#.#.# .###. ##.## .###. #.#.#", 0, "busy", agent: "claude-code", model: "claude-fable-5-2", profile: "Work", dot: "violet", canAdd: true)),
-          \(seat("mac-app", "##.## #...# ..#.. #.#.# .###.", 2, ended ? "exited" : "idle", agent: "claude-code", model: "claude-opus-5-5", profile: "Work", dot: "violet")),
+          \(seat("mac-app", "##.## #...# ..#.. #.#.# .###.", 2, ended || carried != nil ? "exited" : "idle", agent: "claude-code", model: "claude-opus-5-5", profile: "Work", dot: "violet", from: carried)),
           \(seat("ios-app", ".###. #.#.# ##### ..#.. ##.##", 6, "waiting", agent: "codex", model: "gpt-6-sol", profile: nil, dot: nil)),
           \(seat("android", "#...# .#.#. ##.## #.#.# .###.", 4, "limited", agent: "opencode", model: "deepseek-flash", profile: "Side", dot: "mint", byAgent: true, by: "daemon")),
-          \(seat("web", "..#.. .###. #.#.# ##.## #...#", 8, ended ? "exited" : "signed_out", agent: "claude-code", model: "claude-sonnet-5-5", profile: "Old", dot: "sand")),
+          \(seat("web", "..#.. .###. #.#.# ##.## #...#", 8, ended || carried != nil ? "exited" : "signed_out", agent: "claude-code", model: "claude-sonnet-5-5", profile: "Old", dot: "sand", from: carried)),
           \(seat("gate", "##.## ..#.. #.#.# ##### .#.#.", 9, "reconnecting", agent: "pi", model: "deepseek-flash", profile: nil, dot: nil))],
          "messages":[
           {"seq":31,"from":"you","to":["daemon"],"text":"@daemon 手机的订阅接口定了吗？","at":\(now - 86_400_000 - 600_000)},

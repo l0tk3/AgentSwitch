@@ -198,6 +198,20 @@ final class AppModel {
         connectCurrent()
     }
 
+    /// The paired Macs other than the one in use: where a room can be moved (chatroom-v0 §13.5, user #328).
+    var otherMacs: [ServerProfile] { macs.servers.filter { $0.fingerprint != profile?.fingerprint } }
+
+    /// One errand on another paired Mac (a room moved there), over its own connection pinned to that Mac's certificate,
+    /// closed when it is done; the Mac in use stays the one in use.
+    func onOtherMac<T: Sendable>(_ fingerprint: String, _ errand: (AgentSwitchAPI) async throws -> T) async throws -> T {
+        guard let mac = macs.server(fingerprint) else { throw APIError.unreachable }
+        guard let token = try? vault.load(account: mac.tokenAccount) else { throw APIError.unauthorized }
+        let transport = PinnedSessionTransport(fingerprint: mac.fingerprint)
+        let manager = ConnectionManager(book: mac, token: token, discovery: BonjourDiscovery(), prober: HTTPEndpointProber(transport: transport))
+        defer { Task { await manager.stop() } }
+        return try await errand(AgentSwitchAPI(endpoints: manager, transport: transport, token: token))
+    }
+
     /// Connects to the current Mac with its saved token; without one it is shown as no longer paired.
     private func connectCurrent() {
         guard let current = profile else { return }

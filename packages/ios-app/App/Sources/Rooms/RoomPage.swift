@@ -44,6 +44,12 @@ struct RoomPage: View {
     @State private var writing = false
     /// `Resume` / `Resume All` asked and not answered yet: its button waits.
     @State private var resuming = false
+    /// Move to Node (chatroom-v0 §13.5): the paired Mac asked about, what is being done, and what it came to.
+    @State private var moveTarget: ServerProfile?
+    @State private var carrying: String?
+    @State private var carried: String?
+    /// The room's archive on this phone while the share sheet is up; removed when it closes.
+    @State private var exported: URL?
     /// Shown as the Dispatch tab's own page (the dispatch desk), not pushed from the list: the tab bar stays, and the
     /// title is this instead of the room's name.
     private let tabTitle: String?
@@ -66,6 +72,8 @@ struct RoomPage: View {
             // No word any more of sessions going back and forth without the user (§7, user #575): the Mac says none.
             if let detail, detail.room.paused { pausedBanner }
             if let detail, !detail.ended.isEmpty { endedBanner(detail.ended) }
+            if let detail, let says = RoomCarry.carriedBanner(detail.carried) { carriedBanner(says) }
+            if let carrying { carryingLine(carrying) }
             if let error = model.error {
                 ErrorText(message: Binding(get: { model.error }, set: { model.error = $0 }))
                     .padding(.horizontal, Theme.Space.l).padding(.vertical, 6).id(error)
@@ -115,6 +123,14 @@ struct RoomPage: View {
                     Button("Files", systemImage: "folder") { files = true }
                     Button("Add Sessions…", systemImage: "plus") { adding = true }
                     Button("Rename…", systemImage: "pencil") { editing = true }
+                    // To another paired Mac, as a new room; this one is left as it is (user #328, #330).
+                    if !app.otherMacs.isEmpty {
+                        Menu("Move to Node", systemImage: "arrow.right.square") {
+                            ForEach(app.otherMacs, id: \.fingerprint) { mac in Button(mac.name) { moveTarget = mac } }
+                        }
+                        .disabled(carrying != nil)
+                    }
+                    Button("Export…", systemImage: "square.and.arrow.up") { export() }.disabled(carrying != nil)
                     // Dissolved by the service at `endsAt` (dispatch-rooms/phones.md §2); the date taken away here.
                     if detail?.room.endsAt != nil {
                         Button("Cancel Auto-Dissolve", systemImage: "hourglass") { Task { await model.run(app.api) { try await $0.cancelAutoDissolve(model.id) } } }
@@ -128,6 +144,20 @@ struct RoomPage: View {
                 .accessibilityLabel("More")
                 .disabled(detail == nil)
             }
+        }
+        .confirmationDialog(moveTarget.map { "把“\(detail?.room.name ?? "")”搬到 \($0.name)？" } ?? "",
+                            isPresented: Binding(get: { moveTarget != nil }, set: { if !$0 { moveTarget = nil } }), titleVisibility: .visible,
+                            presenting: moveTarget) { mac in
+            Button("Move") { move(to: mac) }
+            Button("Cancel", role: .cancel) {}
+        } message: { mac in
+            Text("在 \(mac.name) 上新建一个同样的群：消息、任务、笔记和共享文件夹都带过去，成员保留名字和头像。这里的群保持原样。")
+        }
+        .alert("Moved", isPresented: Binding(get: { carried != nil }, set: { if !$0 { carried = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(carried ?? "") }
+        .sheet(isPresented: Binding(get: { exported != nil }, set: { if !$0 { endExport() } })) {
+            if let exported { ActivitySheet(items: [exported]) { endExport() } }
         }
         .task(id: app.connection.endpoint) {
             while !Task.isCancelled {
@@ -183,6 +213,7 @@ struct RoomPage: View {
                 switch DemoRooms.screen {
                 case "roommembers": members = MembersRequest()
                 case "roomcard": members = MembersRequest(card: "android")
+                case "roomcarriedcard": members = MembersRequest(card: "mac-app")
                 case "roomavatar", "roomavatarclassic": members = MembersRequest(card: "daemon")
                 case "roomadd": adding = true
                 case "roomnotes": notes = true
@@ -306,6 +337,70 @@ struct RoomPage: View {
         .padding(.vertical, 8)
         .background(Theme.secondaryInk.opacity(0.10))
         .overlay(alignment: .bottom) { HairRule() }
+    }
+
+    /// Members brought with the room from another node: no Resume, a session of this node given from their cards.
+    private func carriedBanner(_ says: String) -> some View {
+        HStack(spacing: 10) {
+            LookGlyph(glyph: "↘", symbol: "arrow.down.right.square", size: 14).foregroundStyle(Theme.secondaryInk)
+            Text(says).font(.system(size: 13)).foregroundStyle(Theme.ink).lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.vertical, 8)
+        .background(Theme.secondaryInk.opacity(0.10))
+        .overlay(alignment: .bottom) { HairRule() }
+    }
+
+    private func carryingLine(_ says: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(says).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.vertical, 6)
+    }
+
+    /// Exported here, imported there, the bytes only in this phone's memory on the way; the room here is not touched.
+    private func move(to mac: ServerProfile) {
+        guard let api = app.api, carrying == nil else { return }
+        let name = model.detail?.room.name ?? ""
+        carrying = "正在把“\(name)”搬到 \(mac.name)…"
+        Task {
+            do {
+                let archive = try await api.exportRoom(model.id)
+                let done = try await app.onOtherMac(mac.fingerprint) { try await $0.importRoom(archive) }
+                carried = RoomCarry.imported(done, at: mac.name)
+            } catch {
+                model.error = "搬到 \(mac.name) 失败：\(error.localizedDescription)"
+            }
+            carrying = nil
+        }
+    }
+
+    /// The archive handed to the share sheet, from a folder of its own under this phone's temporary files.
+    private func export() {
+        guard let api = app.api, carrying == nil else { return }
+        let name = model.detail?.room.name ?? ""
+        carrying = "正在导出“\(name)”…"
+        Task {
+            do {
+                let archive = try await api.exportRoom(model.id)
+                let folder = FileManager.default.temporaryDirectory.appending(path: "room-export-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let file = folder.appending(path: RoomCarry.archiveName(name))
+                try archive.write(to: file, options: [.atomic, .completeFileProtection])
+                exported = file
+            } catch {
+                model.error = "导出失败：\(error.localizedDescription)"
+            }
+            carrying = nil
+        }
+    }
+
+    private func endExport() {
+        if let exported { try? FileManager.default.removeItem(at: exported.deletingLastPathComponent()) }
+        exported = nil
     }
 
     private func resumeEnded() {

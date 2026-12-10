@@ -33,6 +33,7 @@ public struct RoomRecallMiss: Sendable, Hashable {
     public let why: String
 }
 private struct ResumedSeat: Decodable { let seat: RoomSeat }
+private struct TakeSeatBody: Encodable { let terminal: String }
 private struct SayBody: Encodable { let text: String; let replyTo: Int?; let files: [String]?; let task: Int? }
 private struct ReadBody: Encodable { let seq: Int }
 private struct NotesBody: Encodable { let text: String }
@@ -203,6 +204,23 @@ extension AgentSwitchAPI {
     @discardableResult
     public func cancelAutoDissolve(_ room: String) async throws -> RoomSummary {
         (try await send("PATCH", ["rooms", room], body: NoEndBody()) as SummaryReply).room
+    }
+
+    /// The room as one archive (`<name>.agentswitch-room.zip`): its messages, tasks, notes, shared folder and the
+    /// files its messages came with (chatroom-v0 §13.5).
+    public func exportRoom(_ room: String) async throws -> Data {
+        try await bytes(["rooms", room, "export"], query: [])
+    }
+
+    /// An archive made a new room on this node; the one it came from is not touched.
+    public func importRoom(_ archive: Data) async throws -> RoomImported {
+        try await perform("POST", ["rooms", "import"], query: [], body: archive, timeout: Self.uploadTimeout, contentType: "application/octet-stream")
+    }
+
+    /// A session running on this node takes the seat of a member brought from another node.
+    @discardableResult
+    public func takeSeat(_ handle: String, terminal: String, in room: String) async throws -> RoomSeat {
+        (try await post(["rooms", room, "seats", handle, "terminal"], body: TakeSeatBody(terminal: terminal)) as ResumedSeat).seat
     }
 
     /// Everything in every room that waits on the user's hand (等你处理), newest first.

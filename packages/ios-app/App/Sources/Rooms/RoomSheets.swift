@@ -139,6 +139,25 @@ private struct SeatCardPage: View {
                     }
                     if let error = model.error { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
                 }
+                // Brought with the room from another node (chatroom-v0 §13.5): no session here to resume; one of this
+                // node's running sessions, not in the room yet, takes its seat.
+                if seat.carried {
+                    Section {
+                        Text(RoomCarry.carriedSays(seat)).font(.footnote).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+                        let seated = Set(model.detail?.seats.compactMap(\.terminal) ?? [])
+                        let free = app.terminals.terminals.filter { $0.status != .exited && !seated.contains($0.id) }
+                        Menu {
+                            ForEach(free) { t in
+                                Button { Task { await act { _ = try await $0.takeSeat(handle, terminal: t.id, in: model.id) } } } label: {
+                                    Text("\(t.name) · \(MacPath.tilde(t.cwd))")
+                                }
+                            }
+                        } label: { Text("Give It a Session…") }
+                        .disabled(busy || free.isEmpty)
+                    } footer: {
+                        if !app.terminals.terminals.contains(where: { $0.status != .exited }) { Text("这个节点上还没有正在运行的会话：先在 Terminals 里开一个。") }
+                    }
+                }
                 Section {
                     if let card = seat.card {
                         line("Agent", RoomArt.agentName(card.agent))
@@ -218,9 +237,12 @@ private struct SeatCardPage: View {
                     // it out of the room (its session goes on), or end it.
                     Section {
                         HStack(spacing: 8) {
-                            Button { Task { await act { try await $0.resumeSeat(handle, in: model.id) } } } label: { Text("恢复") }
-                                .buttonStyle(SquareButtonStyle(prominent: seat.state == .exited))
-                                .disabled(busy || seat.state != .exited)
+                            // Not for one brought from another node: it has no session to bring back.
+                            if !seat.carried {
+                                Button { Task { await act { try await $0.resumeSeat(handle, in: model.id) } } } label: { Text("恢复") }
+                                    .buttonStyle(SquareButtonStyle(prominent: seat.state == .exited))
+                                    .disabled(busy || seat.state != .exited)
+                            }
                             Button { Task { await act { try await $0.muteSeat(handle, in: model.id, muted: !seat.muted) } } } label: { Text(seat.muted ? "解除禁言" : "禁言") }
                                 .buttonStyle(SquareButtonStyle())
                                 .disabled(busy)
@@ -234,7 +256,7 @@ private struct SeatCardPage: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     } footer: {
-                        if let said { Text(said).foregroundStyle(Theme.waiting) } else if seat.state == .exited { Text("会话已经结束。") }
+                        if let said { Text(said).foregroundStyle(Theme.waiting) } else if seat.state == .exited, !seat.carried { Text("会话已经结束。") }
                     }
                 }
             } else {
@@ -243,6 +265,8 @@ private struct SeatCardPage: View {
         }
         .navigationTitle("@\(handle)")
         .navigationBarTitleDisplayMode(.inline)
+        // The node's running sessions, fresh, for one brought from another node to be given.
+        .task { if model.detail?.seat(handle)?.carried == true { await app.refreshTerminals() } }
         .sheet(isPresented: Binding(get: { filesBack != nil }, set: { if !$0 { filesBack = nil } })) {
             if let files = filesBack {
                 FilesBackPage(handle: handle, files: files, put: { force in
