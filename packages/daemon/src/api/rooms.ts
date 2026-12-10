@@ -583,6 +583,23 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     } catch (err) { return refused(c, err); }
   });
 
+  // A terminal taken back from its own page (user #395, #397): where it can go back to, then going back there. Whatever
+  // rooms it sits in see nothing change.
+  app.get("/terminals/:id/rewind", async (c) => {
+    try {
+      if (!deps.seatRewind) throw new RoomError(503, "这个服务不能退回会话。");
+      return c.json(await deps.seatRewind.pointsOf(c.req.param("id")));
+    } catch (err) { return refused(c, err); }
+  });
+  app.post("/terminals/:id/rewind", async (c) => {
+    const body = await parseBody(c, z.object({ point: z.string().min(1).max(200), files: z.boolean().optional() }).strict());
+    if (!body.ok) return c.json({ error: body.error }, 400);
+    try {
+      if (!deps.seatRewind) throw new RoomError(503, "这个服务不能退回会话。");
+      return c.json(await deps.seatRewind.rewindTerminal(c.req.param("id"), body.data.point, body.data.files === true));
+    } catch (err) { return refused(c, err); }
+  });
+
   // A seat leaves. `?close=end`: its terminal is closed too (its conversation kept); `?close=delete`: and its
   // conversation's record deleted (§6.2 结束、删除). The user may do this to any seat.
   app.delete("/rooms/:id/seats/:handle", async (c) => {

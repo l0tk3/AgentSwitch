@@ -376,6 +376,29 @@ public struct RoomMessage: Decodable, Equatable, Sendable, Identifiable {
 }
 
 /// A file a member's own edits changed after the moment it was taken back to.
+/// A point a terminal's conversation can be taken back to (user #395): before this was given it — what the user typed
+/// (`you`), or a room's message (`room`, its room's name and numbers).
+public struct RewindPoint: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let kind: String
+    public let text: String
+    /// When, in ms.
+    public let at: Double?
+    public let room: String?
+    public let seqs: [Int]?
+    public init(id: String, kind: String, text: String, at: Double?, room: String? = nil, seqs: [Int]? = nil) {
+        self.id = id; self.kind = kind; self.text = text; self.at = at; self.room = room; self.seqs = seqs
+    }
+}
+
+/// A terminal's points, oldest first; `files`: its own edits can be put back with it (Claude Code's).
+public struct RewindPoints: Decodable, Equatable, Sendable {
+    public let agent: String
+    public let points: [RewindPoint]
+    public let files: Bool
+    public init(agent: String, points: [RewindPoint], files: Bool) { self.agent = agent; self.points = points; self.files = files }
+}
+
 public struct RewindFile: Decodable, Equatable, Sendable, Identifiable {
     public let path: String
     /// `restore` or `remove` (it was made after that moment).
@@ -1280,6 +1303,20 @@ public extension DaemonClient {
         let data = try await call("GET", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/rewind/files", timeout: 20)
         struct Answer: Decodable { let files: [RewindFile] }
         return try JSONDecoder().decode(Answer.self, from: data).files
+    }
+
+    /// Where terminal `id`'s conversation can be taken back to (user #395).
+    func rewindPoints(terminal id: String) async throws -> RewindPoints {
+        let data = try await call("GET", "/terminals/\(DaemonClient.segment(id))/rewind", timeout: 30)
+        return try JSONDecoder().decode(RewindPoints.self, from: data)
+    }
+
+    /// Takes it back to before `point`; `files`: its own edits since are put back too. The terminal it goes on in
+    /// (a new one but for OpenCode's) and the files put back.
+    func rewindTerminal(_ id: String, to point: String, files: Bool) async throws -> (terminal: String, restored: [String]) {
+        let data = try await call("POST", "/terminals/\(DaemonClient.segment(id))/rewind", body: try JSONSerialization.data(withJSONObject: ["point": point, "files": files]), timeout: 120)
+        let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        return (o["terminal"] as? String ?? id, o["restored"] as? [String] ?? [])
     }
 
     /// Puts them back; `force`: also those changed since. The ones put back.

@@ -407,6 +407,13 @@ export class RoomStore {
     return seat.imported?.avatar ?? null;
   }
 
+  /** A seat's avatar kept under `keys` too, where none is yet. */
+  private carryAvatar(seat: Seat, keys: readonly string[]): void {
+    const avatar = this.avatarOf(seat);
+    if (!avatar) return;
+    for (const key of keys) if (!this.db.avatar(key)) this.db.putAvatar(key, JSON.stringify(avatar));
+  }
+
   /** The user's avatar changed, one look or both; null: back to `YOU`. */
   setUserAvatar(change: { readonly pixel?: Avatar["pixel"]; readonly classic?: Avatar["classic"] }): Avatar {
     let was: Avatar = { pixel: null, classic: null };
@@ -683,6 +690,8 @@ export class RoomStore {
     const room = this.all().get(id);
     const seat = room?.seats.find((s) => s.handle === handle);
     if (!room || !seat || JSON.stringify(seat.session) === JSON.stringify(session)) return;
+    // Its avatar goes with it to a new conversation (a rewind's cut, user #397: the room sees no change).
+    if (seat.session?.id !== session.id) this.carryAvatar(seat, avatarKeys({ session: session.id }));
     this.save({ ...room, seats: room.seats.map((s) => (s === seat ? { ...s, session } : s)) });
   }
 
@@ -694,8 +703,9 @@ export class RoomStore {
     if (seat.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
     if (room.seats.some((s) => s !== seat && s.left === undefined && s.terminal === terminal)) throw new RoomError(409, "这个会话已经在房间里了");
     // A seat brought from another node is this session's now; the avatar it came with stays its own until it chooses.
-    const { imported, ...kept } = seat;
-    if (imported?.avatar && !this.avatarOf({ ...kept, terminal })) this.db.putAvatar(avatarKeys({ terminal })[0]!, JSON.stringify(imported.avatar));
+    // Any seat's avatar goes with it to its new terminal (user #397: a rewind or a resume changes nothing the room sees).
+    this.carryAvatar(seat, avatarKeys({ terminal }));
+    const { imported: _imported, ...kept } = seat;
     const next: Seat = { ...kept, terminal, was };
     // What its old terminal was given and never dealt with (it ended in the middle of a turn), and what came for it
     // while nobody was there, waits for it again: the same seat is back to take it.
@@ -1036,6 +1046,19 @@ export class RoomStore {
         this.db.add(id, next, JSON.stringify(next));
       }
     }
+    this.rewriteLog(this.save({ ...room, seats: room.seats.map((s) => (s === seat ? { ...s, rewound } : s)), receipts: this.receiptsAgain(room, seat, again, drop) }));
+  }
+
+  /** A seat's conversation was taken back from its terminal's page (user #395, #397): what it was handed in the stretch
+   *  taken back is on its way to it again, `drop` not; nothing the room sees changes. */
+  redeliver(id: string, handle: string, again: readonly number[], drop: readonly number[] = []): void {
+    const room = this.get(id);
+    const seat = this.seatOf(room, handle);
+    this.save({ ...room, receipts: this.receiptsAgain(room, seat, again, drop) });
+  }
+
+  private receiptsAgain(room: Room, seat: Seat, again: readonly number[], drop: readonly number[]): Record<string, Record<string, Receipt>> {
+    const id = room.id;
     const receipts: Record<string, Record<string, Receipt>> = { ...room.receipts };
     for (const seq of again) {
       const m = this.messages(id, { after: seq - 1, limit: 1 })[0];
@@ -1049,7 +1072,7 @@ export class RoomStore {
       const { [seat.handle]: _was, ...others } = of;
       if (Object.keys(others).length) receipts[seq] = others; else delete receipts[seq];
     }
-    this.rewriteLog(this.save({ ...room, seats: room.seats.map((s) => (s === seat ? { ...s, rewound } : s)), receipts }));
+    return receipts;
   }
 
   /** What Rewind Files… reads for a seat is kept at `record` now, from line `line` (its old record is to go). */

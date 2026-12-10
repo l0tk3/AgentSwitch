@@ -20,6 +20,7 @@ struct TerminalsPageView: View {
             }
             .overlay {
                 if let sheet = model.sheet { TerminalSheetView(sheet: sheet, model: model) }
+                else if model.rewinding != nil { TerminalRewindPanel(model: model) }
             }
         }
         // The terminal's dark block, in its own ground; with a record in the pane in focus, the system's light or dark,

@@ -139,7 +139,7 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
     }
 
     private func focusScreen(_ pane: Int) {
-        guard onScreen, let window, model.sheet == nil, model.renaming == nil else { return }
+        guard onScreen, let window, model.sheet == nil, model.rewinding == nil, model.renaming == nil else { return }
         // A pane that shows a record: the keyboard to its reply box.
         if let state = model.panes[pane], state.simple, state.session != nil, !model.creating {
             if window.firstResponder is NativeTerminalView { window.makeFirstResponder(nil) }
@@ -206,7 +206,7 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
             onTitle()
         }
         // A terminal being made, a question asked: the screen gives the keyboard up.
-        if model.creating || model.sheet != nil, let window, window.firstResponder is NativeTerminalView { window.makeFirstResponder(nil) }
+        if model.creating || model.sheet != nil || model.rewinding != nil, let window, window.firstResponder is NativeTerminalView { window.makeFirstResponder(nil) }
     }
 
     // MARK: keys
@@ -245,6 +245,17 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
         let plain = (responder as? NSTextView)?.delegate is PlainTextField
         let marking = (responder as? NSTextInputClient)?.hasMarkedText() ?? false
         // The page's question: ↩ answers yes, esc no; its own field keeps its keys.
+        // Rewind…: ↑↓ pick a point, ↩ takes it back there, esc closes.
+        if model.rewinding != nil, !press.command, !press.control, !press.option {
+            switch press.keyCode {
+            case 36: model.finishRewind()
+            case 53: model.rewinding = nil
+            case 126: model.moveRewindPick(-1)
+            case 125: model.moveRewindPick(1)
+            default: break
+            }
+            return true
+        }
         if let sheet = model.sheet, !press.command, !press.control, !press.option {
             guard !plain, !marking else { return false }
             if press.keyCode == 36 {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { SeatRewind } from "../src/api/roomRewind.js";
-import { appendPiBranch, codexCutBeforeHanded, codexCutBeforeSent, cutBeforeHanded, cutBeforeRead, cutBeforeRefused, cutBeforeSent, cutRecord, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, writeCodexCut } from "../src/rooms/rewind.js";
+import { appendPiBranch, claudePoints, codexPoints, opencodePoints, piPoints, codexCutBeforeHanded, codexCutBeforeSent, cutBeforeHanded, cutBeforeRead, cutBeforeRefused, cutBeforeSent, cutRecord, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, writeCodexCut } from "../src/rooms/rewind.js";
 import { RoomStore } from "../src/rooms/store.js";
 import type { TerminalHost, TerminalInfo } from "../src/terminals/host.js";
 
@@ -103,38 +103,38 @@ describe("cutting a record", () => {
   });
 });
 
-describe("a member taken back", () => {
-  function made() {
-    const home = mkdtempSync(join(tmpdir(), "as-rewind-room-"));
-    let now = new Date(2026, 10, 25, 10, 0).getTime();
-    const store = new RoomStore(home, () => now);
-    const room = store.create({ name: "login" });
-    const was = { agent: "claude-code", name: "api", cwd: "/w", model: null, profile: null };
-    const api = store.seat(room.id, { terminal: "t1", was }).handle;
-    const ui = store.seat(room.id, { terminal: "t2", was: { ...was, name: "ui" } }).handle;
-    store.note(room.id, api, { id: S, cwd: "/w" });
-    const dir = mkdtempSync(join(tmpdir(), "as-rewind-rec-"));
-    const path = join(dir, `${S}.jsonl`);
-    // The room's messages as the record has them: #2 to it, #3 its own, #4 to it.
-    // Each dealt with by the one it was for, as at the end of its turn.
-    const post = (text: string, from: string, to: string[]) => { now += 60_000; const seq = store.post(room.id, { from, text, to }).seq; for (const h of to) store.setReceipt(room.id, seq, h, null); return seq; };
-    const s1 = post("first", "you", [api]); const s2 = post("hello 2", "you", [api]); const s3 = post("hi", api, []); const s4 = post("hello 4", "you", [api]);
-    expect([s1, s2, s3, s4]).toEqual([1, 2, 3, 4]);
-    writeFileSync(path, `${record(join(dir, "f.txt")).join("\n")}\n`);
-    const infos = new Map<string, TerminalInfo>([["t1", { id: "t1", harness: "claude-code", status: "idle", agentSessionId: S, cwd: "/w" } as unknown as TerminalInfo]]);
-    const host = { get: (id: string) => infos.get(id) ?? null, recordFileOf: (id: string) => (id === "t1" ? path : null) } as unknown as TerminalHost;
-    const calls: string[] = [];
-    const callLocal = async (method: string, p: string, body?: unknown) => {
-      calls.push(`${method} ${p}${body ? ` ${(body as { agentSessionId?: string }).agentSessionId ?? ""}` : ""}`);
-      if (method === "POST" && p === "/terminals/resume") return { status: 201, body: { terminal: { id: "t9" } } };
-      if (method === "GET") return { status: 200, body: { terminals: [] } };
-      return { status: 200, body: { ok: true } };
-    };
-    const noted: string[] = [];
-    const rewind = new SeatRewind({ rooms: store, host: () => host, callLocal, locate: () => null, noteProfile: (s) => noted.push(s), sessionOf: (i) => ({ id: i.agentSessionId!, cwd: i.cwd }), wasOf: () => was });
-    return { store, room, api, ui, rewind, calls, path, noted, host };
-  }
+function made() {
+  const home = mkdtempSync(join(tmpdir(), "as-rewind-room-"));
+  let now = new Date(2026, 10, 25, 10, 0).getTime();
+  const store = new RoomStore(home, () => now);
+  const room = store.create({ name: "login" });
+  const was = { agent: "claude-code", name: "api", cwd: "/w", model: null, profile: null };
+  const api = store.seat(room.id, { terminal: "t1", was }).handle;
+  const ui = store.seat(room.id, { terminal: "t2", was: { ...was, name: "ui" } }).handle;
+  store.note(room.id, api, { id: S, cwd: "/w" });
+  const dir = mkdtempSync(join(tmpdir(), "as-rewind-rec-"));
+  const path = join(dir, `${S}.jsonl`);
+  // The room's messages as the record has them: #2 to it, #3 its own, #4 to it.
+  // Each dealt with by the one it was for, as at the end of its turn.
+  const post = (text: string, from: string, to: string[]) => { now += 60_000; const seq = store.post(room.id, { from, text, to }).seq; for (const h of to) store.setReceipt(room.id, seq, h, null); return seq; };
+  const s1 = post("first", "you", [api]); const s2 = post("hello 2", "you", [api]); const s3 = post("hi", api, []); const s4 = post("hello 4", "you", [api]);
+  expect([s1, s2, s3, s4]).toEqual([1, 2, 3, 4]);
+  writeFileSync(path, `${record(join(dir, "f.txt")).join("\n")}\n`);
+  const infos = new Map<string, TerminalInfo>([["t1", { id: "t1", harness: "claude-code", status: "idle", agentSessionId: S, cwd: "/w" } as unknown as TerminalInfo]]);
+  const host = { get: (id: string) => infos.get(id) ?? null, recordFileOf: (id: string) => (id === "t1" ? path : null) } as unknown as TerminalHost;
+  const calls: string[] = [];
+  const callLocal = async (method: string, p: string, body?: unknown) => {
+    calls.push(`${method} ${p}${body ? ` ${(body as { agentSessionId?: string }).agentSessionId ?? ""}` : ""}`);
+    if (method === "POST" && p === "/terminals/resume") return { status: 201, body: { terminal: { id: "t9" } } };
+    if (method === "GET") return { status: 200, body: { terminals: [] } };
+    return { status: 200, body: { ok: true } };
+  };
+  const noted: string[] = [];
+  const rewind = new SeatRewind({ rooms: store, host: () => host, callLocal, locate: () => null, noteProfile: (s) => noted.push(s), sessionOf: (i) => ({ id: i.agentSessionId!, cwd: i.cwd }), wasOf: () => was });
+  return { store, room, api, ui, rewind, calls, path, noted, host };
+}
 
+describe("a member taken back", () => {
   it("recalling its message: it goes back to before it sent it, in a new session; its seat sits in the new terminal", async () => {
     const { store, room, api, rewind, calls, noted } = made();
     const done = await rewind.recall(room.id, 3);
@@ -210,6 +210,66 @@ describe("a member taken back", () => {
     store.rewindSeen(room.id, api);
     expect(store.get(room.id).seats.find((s) => s.handle === api)!.rewound!.marked).toBe(false);
     expect(existsSync(seat.rewound!.record)).toBe(true);
+  });
+});
+
+describe("a terminal taken back from its own page (user #395, #397)", () => {
+  const room = (n: number, words: string) => `[Room login · #${n}]\nFrom: @you (the user)\nTo: @api (you)\n10:0${n}\n\n${words}\n\n---\n\nThis is a message the user wrote.`;
+
+  it("Claude Code: what the user typed and each room's message, never the first", () => {
+    const points = claudePoints(record("/nowhere"));
+    expect(points.map((p) => [p.id, p.kind, p.seqs ?? null, p.text])).toEqual([["3", "room", [2], "hello 2"], ["7", "room", [4], "hello 4"]]);
+  });
+
+  it("Codex: each turn from its start, once", () => {
+    const lines = [
+      { type: "session_meta", payload: { id: "x" } },
+      { type: "turn_context", payload: {} },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "first" }] } },
+      { type: "event_msg", payload: { type: "user_message", message: "first" } },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] } },
+      { type: "turn_context", payload: {} },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: room(2, "hello 2") }] } },
+      { type: "event_msg", payload: { type: "user_message", message: room(2, "hello 2") } },
+    ].map((l) => JSON.stringify(l));
+    expect(codexPoints(lines)).toEqual([{ id: "5", kind: "room", room: "login", seqs: [2], text: "hello 2", at: null }]);
+  });
+
+  it("pi: along its branch, by entry; OpenCode: by message", () => {
+    const pi = [
+      { type: "session", id: "s" },
+      { type: "message", id: "a", parentId: null, message: { role: "user", content: "start" } },
+      { type: "message", id: "b", parentId: "a", message: { role: "assistant", content: "ok" } },
+      { type: "message", id: "c", parentId: "b", message: { role: "user", content: "do it" } },
+    ].map((l) => JSON.stringify(l));
+    expect(piPoints(pi).map((p) => [p.id, p.kind, p.text])).toEqual([["c", "you", "do it"]]);
+    const oc = opencodePoints([{ type: "user", id: "m1", text: "start", time: { created: 1 } }, { type: "assistant", id: "m2" }, { type: "user", id: "m3", text: room(3, "hi"), time: { created: 3 } }]);
+    expect(oc).toEqual([{ id: "m3", kind: "room", room: "login", seqs: [3], text: "hi", at: 3 }]);
+  });
+
+  it("every room it sits in sees nothing change: the same name and avatar in the new terminal, nothing marked", async () => {
+    const { store, room: r, api, rewind } = made();
+    const other = store.create({ name: "elsewhere" });
+    const there = store.seat(other.id, { terminal: "t1", was: { agent: "claude-code", name: "api", cwd: "/w", model: null, profile: null } }).handle;
+    store.note(other.id, there, { id: S, cwd: "/w" });
+    const face = { kind: "face", rows: ["#...#", ".....", "..#..", ".....", "#...#"], color: 3 };
+    store.setAvatar("t1", { pixel: face as never });
+    const { points } = await rewind.pointsOf("t1");
+    expect(points.map((p) => p.id)).toEqual(["3", "7"]);
+    const done = await rewind.rewindTerminal("t1", "3");
+    expect(done.terminal).toBe("t9");
+    for (const [id, h] of [[r.id, api], [other.id, there]] as const) {
+      const seat = store.get(id).seats.find((s) => s.handle === h)!;
+      expect(seat.terminal).toBe("t9");
+      expect(seat.session!.id).not.toBe(S);
+      expect(seat.rewound).toBeUndefined();
+      expect(store.avatarOf(seat)?.pixel).toEqual(face);
+    }
+    // What it was handed after the point comes again; the one it went back to before does not; nothing is marked.
+    expect(store.get(r.id).receipts[4]?.[api]).toBe("sent");
+    expect(store.get(r.id).receipts[2]?.[api]).toBeUndefined();
+    expect(store.messages(r.id).some((m) => m.rewound)).toBe(false);
+    await expect(rewind.rewindTerminal("t1", "99")).rejects.toThrow();
   });
 });
 

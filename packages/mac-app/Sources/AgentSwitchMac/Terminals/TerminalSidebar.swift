@@ -577,6 +577,9 @@ private struct TerminalRow: View {
                 }
             }
         }
+        if TerminalRewind.agents.contains(terminal.harness), terminal.agentSessionId != nil, terminal.status != "exited" {
+            Button("Rewind…") { model.startRewind(terminal) }
+        }
         Button("Show in Files") { model.files?.show(folder: terminal.workdir) }
         if out {
             Button("Move Back Here") { model.onAttach(terminal.id) }

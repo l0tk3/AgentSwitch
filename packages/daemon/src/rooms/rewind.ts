@@ -515,3 +515,115 @@ export function cutFrom(old: readonly string[], now: readonly string[], agent: "
   for (let i = split; i < Math.min(old.length, split + near); i++) if (sent.test(old[i]!)) return true;
   return false;
 }
+
+// ---- a terminal taken back from its own page (user #395, #397): to before any of what it was given — what the user
+// typed, a room's message (a hook's, the Stop hook's, 戳一下's) — whatever its agent.
+
+/** A point a conversation can be taken back to: before this was given it. `id`: where it is (a record's line, pi's
+ *  entry, OpenCode's message). `room`/`seqs`: a room's message, by the room's name. */
+export type RewindPoint = { readonly id: string; readonly kind: "you" | "room"; readonly text: string; readonly at: number | null; readonly room?: string; readonly seqs?: readonly number[] };
+
+const ANY_ENVELOPE = /\[Room (.+?) · #(\d+)\]/g;
+const POINT_TEXT = 240;
+
+const clip = (s: string): string => { const t = [...s.replace(/\s+/g, " ").trim()]; return t.length > POINT_TEXT ? `${t.slice(0, POINT_TEXT).join("")}…` : t.join(""); };
+
+/** What a thing given to the agent is as a point, or null when it is none (the program's own notes, a command's
+ *  output, a reminder). */
+export function pointOf(id: string, text: string, at: number | null): RewindPoint | null {
+  const found = [...text.matchAll(ANY_ENVELOPE)];
+  if (found.length) {
+    const room = found[found.length - 1]![1]!;
+    const seqs = [...new Set(found.filter((m) => m[1] === room).map((m) => Number(m[2])))];
+    // The last message's words: after its envelope's head, up to the delivery's own note.
+    const last = found[found.length - 1]!;
+    const body = text.slice(last.index! + last[0].length).split("\n\n").slice(1).join("\n\n").split("\n\n---\n\n")[0] ?? "";
+    return { id, kind: "room", room, seqs, text: clip(body), at };
+  }
+  const t = text.trim();
+  if (!t || /^(<|\[Request interrupted|Caveat:|Stop hook|\[SYSTEM NOTIFICATION|# AGENTS\.md|<environment_context)/.test(t)) return null;
+  return { id, kind: "you", text: clip(t), at };
+}
+
+const timeOf = (e: Json): number | null => { const t = Date.parse(str(e.timestamp)); return Number.isFinite(t) ? t : null; };
+const keyOf = (p: RewindPoint): string => (p.kind === "room" ? `${p.room}#${p.seqs!.join(",")}` : `you:${p.text}`);
+
+/** Claude Code's points: each prompt, hook's words or room's message it was given, once (the queue a prompt waited in
+ *  is not one: the prompt is). Never the first: before it there is nothing to go on with. */
+export function claudePoints(lines: readonly string[]): RewindPoint[] {
+  const out: RewindPoint[] = [];
+  let last: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const e = parse(lines[i]!);
+    if (!e || e.isSidechain === true || e.type === "queue-operation") continue;
+    if (e.type === "assistant") { last = null; continue; }
+    const text = handed(e) ?? (e.type === "attachment" && obj(e.attachment).type === "hook_blocking_error" ? JSON.stringify(e.attachment) : null);
+    if (text === null) continue;
+    const p = pointOf(String(i), text, timeOf(e));
+    if (!p || (e.isMeta === true && p.kind === "you")) continue;
+    if (keyOf(p) === last) continue;
+    last = keyOf(p);
+    out.push(p);
+  }
+  return out.slice(1);
+}
+
+/** Codex's: what each turn was started with, and a room's message handed it in the middle of one. From the turn's
+ *  start (its settings go with it). */
+export function codexPoints(lines: readonly string[]): RewindPoint[] {
+  const out: RewindPoint[] = [];
+  let last: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const e = parse(lines[i]!);
+    if (!e) continue;
+    const p = obj(e.payload);
+    if (e.type === "response_item" && (p.role === "assistant" || p.type === "function_call" || p.type === "custom_tool_call")) { last = null; continue; }
+    let text: string | null = null;
+    if (e.type === "event_msg" && p.type === "user_message") text = str(p.message);
+    else if (e.type === "response_item" && p.type === "message" && p.role !== "assistant") {
+      const t = Array.isArray(p.content) ? p.content.map((c) => str(obj(c).text)).join("\n") : str(p.content);
+      if (p.role === "user" || ANY_ENVELOPE.test(t)) text = t;
+      ANY_ENVELOPE.lastIndex = 0;
+    }
+    if (text === null) continue;
+    const point = pointOf(String(codexTurnStart(lines, i)), text, timeOf(e));
+    if (!point || keyOf(point) === last) continue;
+    last = keyOf(point);
+    out.push(point);
+  }
+  return out.slice(1);
+}
+
+/** pi's, along the branch it is on now: by entry. */
+export function piPoints(lines: readonly string[]): RewindPoint[] {
+  const out: RewindPoint[] = [];
+  for (const e of piPath(lines)) {
+    const t = piHanded(e);
+    const p = t === null ? null : pointOf(str(e.id), t, timeOf(e));
+    if (p) out.push(p);
+  }
+  return out.slice(1);
+}
+
+/** OpenCode's, from its server's messages: by message. */
+export function opencodePoints(messages: readonly Json[]): RewindPoint[] {
+  const out: RewindPoint[] = [];
+  for (const m of messages) {
+    if (m.type !== "user") continue;
+    const created = Number(obj(m.time).created);
+    const p = pointOf(str(m.id), str(m.text), Number.isFinite(created) ? created : null);
+    if (p) out.push(p);
+  }
+  return out.slice(1);
+}
+
+/** Codex's cut at a point (its turn's start), as for a room's message. */
+export function codexCutAtPoint(lines: readonly string[], line: number, room: string): Cut { return codexCutAt(lines, line, room); }
+/** Claude Code's. */
+export function cutAtPoint(lines: readonly string[], line: number, room: string): Cut { return cutAt(lines, line, room); }
+/** pi's, by entry id; null when that entry is not on its branch. */
+export function piCutAtPoint(lines: readonly string[], id: string, room: string): PiCut | null {
+  const path = piPath(lines);
+  const i = path.findIndex((e) => str(e.id) === id);
+  return i < 0 ? null : piCutAt(path, i, room);
+}

@@ -117,6 +117,8 @@ final class TerminalsModel {
     var renameText = ""
     /// The session being continued (its row is dimmed until it is open).
     var opening: String?
+    /// A terminal being taken back (user #395: Rewind…), its points and what is picked.
+    var rewinding: TerminalRewind?
     /// Sessions are being picked to delete together (docs/terminal-v0.md §5 批量删除): a click on a session's row takes
     /// it in or out instead of going on with it. `picked`: their rows' ids; `pickAnchor`: the one clicked last.
     var selecting = false

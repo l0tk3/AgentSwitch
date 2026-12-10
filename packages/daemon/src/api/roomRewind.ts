@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import type { Ask } from "./roomOrg.js";
 import { roomOrg } from "./roomOrg.js";
 import { resumeSeat } from "../rooms/kit.js";
-import { appendPiBranch, codexCutBeforeHanded, cutFrom, codexCutBeforeSent, cutBeforeHanded, cutBeforeRead, cutBeforeRefused, cutBeforeSent, envelope, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, seqsOf, writeCodexCut, writeCut, type Cut, type FileBack } from "../rooms/rewind.js";
+import { appendPiBranch, claudePoints, codexCutAtPoint, codexPoints, cutAtPoint, opencodePoints, piCutAtPoint, piPoints, codexCutBeforeHanded, cutFrom, codexCutBeforeSent, cutBeforeHanded, cutBeforeRead, cutBeforeRefused, cutBeforeSent, envelope, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, seqsOf, writeCodexCut, writeCut, type Cut, type FileBack, type RewindPoint } from "../rooms/rewind.js";
 import { RoomError, type RoomStore, type Seat, type SeatSession, type SeatWas } from "../rooms/store.js";
 import { YOU } from "../rooms/names.js";
 import type { TerminalHost, TerminalInfo } from "../terminals/host.js";
@@ -218,6 +218,108 @@ export class SeatRewind {
       }
     })();
     return true;
+  }
+
+  /** The record a terminal's agent writes its session to, and that session. */
+  private terminalRecord(info: TerminalInfo): { readonly path: string; readonly session: SeatSession } {
+    const session = this.d.sessionOf(info);
+    if (!session) throw new RoomError(409, "它的会话还没开始，没有可以退回的地方。");
+    const path = this.d.host()?.recordFileOf(info.id) ?? this.d.locate(info.harness, session.id);
+    if (!path || !existsSync(path)) throw new RoomError(409, "找不到它的对话记录。");
+    return { path, session };
+  }
+
+  /** Where terminal `terminal`'s conversation can be taken back to (user #395): before each thing it was given — what
+   *  the user typed, each room's message — oldest first. */
+  async pointsOf(terminal: string): Promise<{ readonly agent: string; readonly points: readonly RewindPoint[]; readonly files: boolean }> {
+    const info = this.d.host()?.get(terminal);
+    if (!info) throw new RoomError(404, "没有这个终端");
+    const agent = info.harness;
+    if (agent === "opencode") {
+      let got: readonly Record<string, unknown>[] = [];
+      const r = await this.d.host()?.revertTo(terminal, (ms) => { got = ms; return -1; });
+      if (r === undefined) throw new RoomError(409, "OpenCode 要在它运行时才能退回。");
+      return { agent, points: opencodePoints(got), files: false };
+    }
+    if (agent !== "claude-code" && agent !== "codex" && agent !== "pi") throw new RoomError(409, `${agent || "这个 agent"} 还不能退回。`);
+    const lines = readRecord(this.terminalRecord(info).path);
+    return { agent, points: agent === "codex" ? codexPoints(lines) : agent === "pi" ? piPoints(lines) : claudePoints(lines), files: agent === "claude-code" };
+  }
+
+  /** Terminal `terminal` taken back to before point `point` (user #395, #397): its conversation goes on from there —
+   *  Claude Code's and Codex's as a new session in a new terminal, pi's as a branch of its own in a new terminal,
+   *  OpenCode's reverted in place. Every room it sits in sees nothing change: the same seat, name and avatar, in the
+   *  new terminal; what a room handed it in the stretch taken back is on its way to it again, but for the message it
+   *  went back to before. `files`: Claude Code's own edits since are put back too (one changed since by another is
+   *  left). */
+  async rewindTerminal(terminal: string, point: string, files = false): Promise<{ readonly terminal: string; readonly restored: readonly string[] }> {
+    const key = `terminal:${terminal}`;
+    if (BUSY.has(key)) throw new RoomError(409, "正在退回");
+    BUSY.add(key);
+    try {
+      const info = this.d.host()?.get(terminal);
+      if (!info) throw new RoomError(404, "没有这个终端");
+      const agent = info.harness;
+      const at = (await this.pointsOf(terminal)).points.find((p) => p.id === point);
+      if (!at) throw new RoomError(404, "这个回退点已经不在了，重新打开 Rewind 看看。");
+      const sits = this.d.rooms.roomsOf(terminal);
+      const settle = (handedOf: (room: string) => readonly number[]) => {
+        for (const { room, seat } of sits) {
+          const left = at.kind === "room" && at.room === room.name ? at.seqs ?? [] : [];
+          this.d.rooms.redeliver(room.id, seat.handle, handedOf(room.name).filter((n) => !left.includes(n)), left);
+          this.d.changed?.(room.id);
+        }
+      };
+
+      if (agent === "opencode") {
+        const done = await this.d.host()?.revertTo(terminal, (ms) => ms.findIndex((m) => String(m.id ?? "") === point));
+        if (!done) throw new RoomError(409, "OpenCode 没有退回（它的终端可能刚结束）。");
+        const texts = done.removed.filter((m) => m.type === "user").map((m) => (typeof m.text === "string" ? m.text : ""));
+        settle((room) => seqsOf(texts, room));
+        return { terminal, restored: [] };
+      }
+
+      if (!this.d.callLocal) throw new RoomError(503, "这个服务不能重开会话");
+      const { path, session } = this.terminalRecord(info);
+      const org = roomOrg(this.d.callLocal);
+      const goOn = async (id: string, stopped = false): Promise<string> => {
+        if (!stopped && info.status !== "exited") await org.stop(terminal);
+        const started = await org.resume({ agent, cwd: session.cwd, session: id, ...(session.profile ? { profile: session.profile } : {}), ...(session.model ? { model: session.model } : {}), ...(session.effort ? { effort: session.effort } : {}), ...(session.mode ? { mode: session.mode } : {}) });
+        const now = this.d.host()?.get(started.id);
+        for (const { room, seat } of sits) {
+          try {
+            this.d.rooms.rebind(room.id, seat.handle, started.id, now ? this.d.wasOf(now) : seat.was!);
+            this.d.rooms.note(room.id, seat.handle, { ...(seat.session ?? session), id });
+          } catch { /* it left meanwhile */ }
+        }
+        return started.id;
+      };
+
+      if (agent === "pi") {
+        // It writes its session as it goes: stopped first, then read, so the branch hangs where it is now.
+        if (info.status !== "exited") await org.stop(terminal);
+        const lines = readRecord(path);
+        const cut = piCutAtPoint(lines, point, "");
+        if (!cut) throw new RoomError(404, "这个回退点已经不在它的分支上了。");
+        appendPiBranch(path, cut);
+        const next = await goOn(session.id, true);
+        settle((room) => piCutAtPoint(lines, point, room)?.handed ?? []);
+        return { terminal: next, restored: [] };
+      }
+
+      const line = Number(point);
+      const lines = readRecord(path);
+      if (!Number.isInteger(line) || line <= 0 || line >= lines.length) throw new RoomError(404, "这个回退点已经不在了。");
+      const restored = files && agent === "claude-code" ? putFilesBack(lines, line, false) : [];
+      const made = agent === "codex" ? writeCodexCut(path, lines, line) : writeCut(path, lines, line);
+      if (agent === "claude-code") this.d.noteProfile(made.id, session.profile ?? null);
+      else this.d.noteProfile(made.id, session.profile ?? null, agent);
+      const next = await goOn(made.id);
+      settle((room) => (agent === "codex" ? codexCutAtPoint(lines, line, room) : cutAtPoint(lines, line, room)).handed);
+      if (this.d.keep) this.dropping = this.dropRecord(agent, session.id, made.id);
+      else this.d.reidentified?.(agent, session.id, made.id);
+      return { terminal: next, restored };
+    } finally { BUSY.delete(key); }
   }
 
   /** What putting a seat's files back to before its last rewind would do. */
