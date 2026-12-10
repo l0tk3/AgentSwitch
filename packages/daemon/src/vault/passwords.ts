@@ -6,7 +6,7 @@
  *  The list goes out without the secrets (`shown`); a password, a note or a code only through `reveal`, which the
  *  Mac asks after Touch ID. Never on the remote allowlist. */
 
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID, scryptSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VAULT_DIR } from "./key.js";
@@ -143,6 +143,63 @@ export function parseCsv(text: string): { entries: EntryInput[]; skipped: number
   return { entries, skipped };
 }
 
+/** A CSV field, quoted when it has to be. */
+const csvField = (v: string): string => (/[",\r\n]/.test(v) || /^\s|\s$/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+
+/** A site as an address a browser takes (`github.com` → `https://github.com`). */
+const siteUrl = (site: string): string => (/^[a-z][a-z0-9+.-]*:\/\//.test(site) ? site : `https://${site}`);
+
+/** The book as a password manager's CSV (user #346-#348: 密码本可以导出): Chrome's columns, which Chrome, Safari,
+ *  Bitwarden and 1Password take — `name,url,username,password,note` — and `totp` after them (this book's own import
+ *  reads it back; the others pass it by). The other sites of an entry go into its note. Plain text: the user is told so. */
+export function toCsv(entries: readonly PasswordEntry[]): string {
+  const rows = [["name", "url", "username", "password", "note", "totp"]];
+  for (const e of entries) {
+    const more = e.sites.slice(1);
+    const note = [e.note ?? "", more.length ? `Sites: ${more.join(", ")}` : "", e.tags.length ? `Tags: ${e.tags.join(", ")}` : ""].filter(Boolean).join("\n");
+    rows.push([e.name, e.sites[0] ? siteUrl(e.sites[0]) : "", e.account, e.password, note, e.totp ?? ""]);
+  }
+  return rows.map((r) => r.map(csvField).join(",")).join("\r\n") + "\r\n";
+}
+
+const SEALED = "ASPX1";
+export const SEALED_EXT = "agentswitch-passwords";
+/** scrypt's cost: about a tenth of a second here, 64 MB. */
+const SCRYPT = { N: 2 ** 16, r: 8, p: 1, maxmem: 128 * 1024 * 1024 } as const;
+export const MIN_PASSPHRASE = 8;
+
+/** The book sealed with a passphrase (user #346-#348): every field kept — sites, 2FA seeds, notes, tags — for another
+ *  node's book, or this one's later. scrypt makes the key from the passphrase, AES-256-GCM seals. */
+export function sealBook(entries: readonly PasswordEntry[], passphrase: string): Buffer {
+  if (passphrase.length < MIN_PASSPHRASE) throw new PasswordError(400, `口令至少 ${MIN_PASSPHRASE} 个字符。`);
+  const salt = randomBytes(16), iv = randomBytes(12);
+  const key = scryptSync(passphrase, salt, 32, SCRYPT);
+  const c = createCipheriv("aes-256-gcm", key, iv);
+  const plain = JSON.stringify({ format: "agentswitch-passwords", version: 1, entries: entries.map(({ id: _id, room: _room, ...rest }) => rest) });
+  const body = Buffer.concat([c.update(plain, "utf8"), c.final()]);
+  return Buffer.concat([Buffer.from(SEALED), salt, iv, c.getAuthTag(), body]);
+}
+
+/** A sealed book opened with its passphrase: its entries, as an import takes them. */
+export function openBook(blob: Buffer, passphrase: string): EntryInput[] {
+  if (blob.length < 49 || blob.subarray(0, 5).toString() !== SEALED) throw new PasswordError(400, "这不是 AgentSwitch 导出的加密密码本。");
+  const salt = blob.subarray(5, 21), iv = blob.subarray(21, 33), tag = blob.subarray(33, 49);
+  let plain: string;
+  try {
+    const d = createDecipheriv("aes-256-gcm", scryptSync(passphrase, salt, 32, SCRYPT), iv);
+    d.setAuthTag(tag);
+    plain = Buffer.concat([d.update(blob.subarray(49)), d.final()]).toString("utf8");
+  } catch { throw new PasswordError(400, "口令不对，或者文件坏了。"); }
+  const raw = JSON.parse(plain) as { entries?: unknown };
+  const str = (v: unknown): v is string => typeof v === "string";
+  return (Array.isArray(raw.entries) ? raw.entries : []).flatMap((v): EntryInput[] => {
+    const o = v as Record<string, unknown> | null;
+    if (!o || typeof o !== "object" || !str(o.name) || !str(o.password)) return [];
+    return [{ name: o.name, password: o.password, account: str(o.account) ? o.account : "", sites: Array.isArray(o.sites) ? o.sites.filter(str) : [],
+      ...(str(o.totp) ? { totp: o.totp } : {}), ...(str(o.note) ? { note: o.note } : {}), tags: Array.isArray(o.tags) ? o.tags.filter(str) : [] }];
+  });
+}
+
 export class PasswordBook {
   private entries: PasswordEntry[] = [];
   private readonly file: string;
@@ -232,6 +289,11 @@ export class PasswordBook {
     }
     this.save();
     return { added, replaced };
+  }
+
+  /** One book's entries whole, secrets and all (an export, after the user proved it is them). */
+  entriesOf(room?: string): PasswordEntry[] {
+    return this.entries.filter((e) => e.room === room).sort((a, b) => a.name.localeCompare(b.name, "zh"));
   }
 
   /** A room dissolved: its own book goes with it. */

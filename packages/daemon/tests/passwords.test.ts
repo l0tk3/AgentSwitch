@@ -126,3 +126,49 @@ describe("over HTTP (this Mac's screens only)", () => {
     expect(remoteAllowed("POST", "/passwords/x/reveal")).toBe(true);
   });
 });
+
+describe("the book exported (user #346-#348)", () => {
+  const made = () => {
+    const book = new PasswordBook(home(), [KEY], () => 1_700_000_000_000);
+    book.add({ name: "Example", sites: ["example.com", "http://192.168.1.5:8080"], account: "me", password: "pa,ss\"word", totp: "JBSWY3DPEHPK3PXP", note: "line one\nline two", tags: ["work"] });
+    book.add({ name: "Room only", account: "x", password: "room-secret" }, "r1");
+    const app = new Hono();
+    mountPasswords(app, { passwords: book, redaction: { gate: { changed: () => {} } } } as never);
+    const post = async (path: string, body: unknown) => app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { book, post };
+  };
+
+  it("as a password manager's CSV that its own import reads back, a room's book apart", async () => {
+    const { post } = made();
+    const res = await post("/passwords/export", { format: "csv" });
+    const out = await res.json() as { name: string; data: string; count: number };
+    expect(out.count).toBe(1);
+    expect(out.name).toMatch(/\.csv$/);
+    const csv = Buffer.from(out.data, "base64").toString("utf8");
+    expect(csv.split("\r\n")[0]).toBe("name,url,username,password,note,totp");
+    expect(csv).not.toContain("room-secret");
+    const back = parseCsv(csv).entries[0]!;
+    expect(back).toMatchObject({ name: "Example", account: "me", password: "pa,ss\"word", totp: "JBSWY3DPEHPK3PXP", sites: ["https://example.com"] });
+    expect(back.note).toContain("Sites: http://192.168.1.5:8080");
+    const room = await (await post("/passwords/export?room=r1", { format: "csv" })).json() as { data: string };
+    expect(Buffer.from(room.data, "base64").toString()).toContain("room-secret");
+  });
+
+  it("sealed with a passphrase, every field kept, opened on another book with it and only with it", async () => {
+    const { post } = made();
+    expect((await post("/passwords/export", { format: "sealed", passphrase: "short" })).status).toBe(400);
+    const out = await (await post("/passwords/export", { format: "sealed", passphrase: "correct horse" })).json() as { name: string; data: string };
+    expect(out.name).toMatch(/\.agentswitch-passwords$/);
+    expect(Buffer.from(out.data, "base64").toString("latin1")).not.toContain("pa,ss");
+    const other = made();
+    expect((await other.post("/passwords/import", { sealed: out.data, passphrase: "wrong horse" })).status).toBe(400);
+    const res = await other.post("/passwords/import?room=r9", { sealed: out.data, passphrase: "correct horse" });
+    expect(await res.json()).toMatchObject({ added: 1, replaced: 0 });
+    const got = other.book.entriesOf("r9")[0]!;
+    expect(got).toMatchObject({ name: "Example", account: "me", password: "pa,ss\"word", totp: "JBSWY3DPEHPK3PXP", note: "line one\nline two", tags: ["work"], sites: ["example.com", "http://192.168.1.5:8080"] });
+  });
+
+  it("is on the routes a paired node may use, as revealing one is", () => {
+    expect(remoteAllowed("POST", "/passwords/export")).toBe(true);
+  });
+});

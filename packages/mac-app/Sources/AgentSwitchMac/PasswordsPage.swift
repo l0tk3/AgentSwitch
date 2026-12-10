@@ -197,7 +197,15 @@ struct PasswordsPage: View {
             HStack {
                 Text(model.items.count == 1 ? "1 Item" : "\(model.items.count) Items").font(.system(size: 11.5)).foregroundStyle(Look.faint).monospacedDigit()
                 Spacer()
-                Button("Import CSV…") { model.importCSV() }.buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(Look.ink2)
+                Menu {
+                    Button("Import CSV…") { model.importCSV() }
+                    Button("Import Encrypted…") { model.importSealed() }
+                    Divider()
+                    Button("Export CSV…") { Task { await model.export(sealed: false) } }
+                    Button("Export Encrypted…") { Task { await model.export(sealed: true) } }
+                } label: { Text("Import / Export").font(.system(size: 11.5)).foregroundStyle(Look.ink2) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("导入浏览器或密码管理器的 CSV、导入加密的密码本；导出成 CSV（明文）或加密文件（用口令，另一个节点导入）。")
             }
             .padding(.horizontal, 14).padding(.vertical, 9)
         }
@@ -519,6 +527,70 @@ final class PasswordsModel {
 
     /// Copied as any text is; it stays on the clipboard until something else is copied (user #377).
     private func copySecret(_ text: String) { Clipboard.copy(text) }
+
+    /// A passphrase asked in a sheet: twice when one is being set (`confirm`). nil: cancelled.
+    private func askPassphrase(_ title: String, info: String, confirm: Bool) -> String? {
+        while true {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = info
+            let first = NSSecureTextField(frame: NSRect(x: 0, y: confirm ? 30 : 0, width: 260, height: 24))
+            first.placeholderString = "口令（至少 8 个字符）"
+            let second = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+            second.placeholderString = "再输一遍"
+            let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: confirm ? 54 : 24))
+            box.addSubview(first)
+            if confirm { box.addSubview(second) }
+            alert.accessoryView = box
+            alert.window.initialFirstResponder = first
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+            let value = first.stringValue
+            if value.count < 8 { said = "口令至少 8 个字符。"; continue }
+            if confirm && second.stringValue != value { said = "两次输入的口令不一样。"; continue }
+            return value
+        }
+    }
+
+    /// The book out (user #346-#348): a CSV in plain text, or a file sealed with a passphrase. Touch ID first, every time.
+    func export(sealed: Bool) async {
+        guard !demo else { return }
+        let ok = (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: sealed ? "导出加密的密码本" : "把密码本导出成明文 CSV")) ?? false
+        guard ok else { return }
+        var passphrase: String?
+        if sealed {
+            guard let p = askPassphrase("给导出的密码本设一个口令", info: "在另一个节点导入时要输入这个口令。忘了就打不开，AgentSwitch 不保存它。", confirm: true) else { return }
+            passphrase = p
+        }
+        do {
+            let out = try await client().exportPasswords(format: sealed ? "sealed" : "csv", passphrase: passphrase, room: room)
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = out.name
+            panel.canCreateDirectories = true
+            if !sealed { panel.message = "CSV 里的密码是明文，用完记得删掉。" }
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            try out.data.write(to: url, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            said = sealed ? "已导出 \(out.count) 条，加密保存。" : "已导出 \(out.count) 条。这个 CSV 是明文，导入别处之后把它删掉。"
+        } catch { said = (error as? CommandError)?.message ?? error.localizedDescription }
+    }
+
+    /// A book this app sealed, opened with its passphrase.
+    func importSealed() {
+        guard !demo else { return }
+        let panel = NSOpenPanel()
+        panel.message = "选一个 AgentSwitch 导出的加密密码本（.agentswitch-passwords）"
+        guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
+        guard let passphrase = askPassphrase("输入这个密码本的口令", info: url.lastPathComponent, confirm: false) else { return }
+        Task {
+            do {
+                let r = try await client().importSealedPasswords(data, passphrase: passphrase, room: room)
+                await load()
+                said = "导入 \(r.added) 条，更新 \(r.replaced) 条。"
+            } catch { said = (error as? CommandError)?.message ?? error.localizedDescription }
+        }
+    }
 
     /// A CSV a browser or a password manager exported; the plain file is offered to the Trash after.
     func importCSV() {

@@ -72,6 +72,25 @@ public extension DaemonClient {
         return (a.added, a.replaced, a.skipped)
     }
 
+    /// The book out (user #346-#348): `csv` in plain text, or `sealed` with `passphrase`. Its file's name, its bytes,
+    /// how many entries.
+    func exportPasswords(format: String, passphrase: String? = nil, room: String? = nil) async throws -> (name: String, data: Data, count: Int) {
+        struct A: Decodable { let name: String; let data: String; let count: Int }
+        var body: [String: Any] = ["format": format]
+        if let passphrase { body["passphrase"] = passphrase }
+        let a = try decode(A.self, try await call("POST", "/passwords/export" + DaemonClient.passwordsQuery(room), body: try JSONSerialization.data(withJSONObject: body), timeout: 60))
+        guard let data = Data(base64Encoded: a.data) else { throw DaemonError.decoding("export") }
+        return (a.name, data, a.count)
+    }
+
+    /// A book this app sealed, opened with its passphrase into this one.
+    func importSealedPasswords(_ data: Data, passphrase: String, room: String? = nil) async throws -> (added: Int, replaced: Int) {
+        struct A: Decodable { let added: Int; let replaced: Int }
+        let body = try JSONSerialization.data(withJSONObject: ["sealed": data.base64EncodedString(), "passphrase": passphrase])
+        let a = try decode(A.self, try await call("POST", "/passwords/import" + DaemonClient.passwordsQuery(room), body: body, timeout: 60))
+        return (a.added, a.replaced)
+    }
+
     /// A secret sealed under the node's own vault key (packages/daemon/src/vault/seal.ts): what a profile keeps of
     /// its API key, a proxy's password or a session key, in place of a gate's ciphertext (user #369).
     /// `use`: what it is sealed for, when it is to open as that alone (`redaction`: a replacement word).

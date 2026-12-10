@@ -169,6 +169,7 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["DELETE", "/passwords/:id"],
   ["POST", "/passwords/:id/reveal"],
   ["POST", "/passwords/import"],
+  ["POST", "/passwords/export"],
   ["GET", "/passwords/generate"],
   ["POST", "/vault/seal"],
   // This node's replacement, set from another node's Settings › Redaction (2026-11-28, user #89-#91): its switches and

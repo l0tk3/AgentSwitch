@@ -4,7 +4,7 @@
 
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import { generatePassword, parseCsv, PasswordError, type EntryInput } from "../vault/passwords.js";
+import { generatePassword, openBook, parseCsv, PasswordError, sealBook, SEALED_EXT, toCsv, type EntryInput } from "../vault/passwords.js";
 import { parseBody, type ApiDeps } from "./shared.js";
 
 const Entry = z.object({
@@ -52,14 +52,30 @@ export function mountPasswords(app: Hono, deps: ApiDeps): void {
     if (!b) return c.json(off, 503);
     try { return c.json(b.reveal(c.req.param("id"))); } catch (err) { return failed(c, err); }
   });
-  // A browser's or a password manager's CSV export, as text.
+  // The book out (user #346-#348: 都要): a password manager's CSV, in plain text, or sealed with a passphrase for
+  // another node. The Mac asks Touch ID first, as for one password. The file comes back in base64 with its name.
+  app.post("/passwords/export", async (c) => {
+    const b = deps.passwords;
+    if (!b) return c.json(off, 503);
+    const body = await parseBody(c, z.object({ format: z.enum(["csv", "sealed"]), passphrase: z.string().max(1000).optional() }).strict());
+    if (!body.ok) return c.json({ error: body.error }, 400);
+    try {
+      const room = roomOf(c);
+      const entries = b.entriesOf(room);
+      const day = new Date().toISOString().slice(0, 10);
+      if (body.data.format === "csv") return c.json({ name: `AgentSwitch Passwords ${day}.csv`, data: Buffer.from(toCsv(entries), "utf8").toString("base64"), count: entries.length });
+      return c.json({ name: `AgentSwitch Passwords ${day}.${SEALED_EXT}`, data: sealBook(entries, body.data.passphrase ?? "").toString("base64"), count: entries.length });
+    } catch (err) { return failed(c, err); }
+  });
+  // A browser's or a password manager's CSV export, as text; or a book this app sealed (`sealed`, base64) with its
+  // passphrase.
   app.post("/passwords/import", async (c) => {
     const b = deps.passwords;
     if (!b) return c.json(off, 503);
-    const body = await parseBody(c, z.object({ csv: z.string().max(20_000_000) }).strict());
+    const body = await parseBody(c, z.union([z.object({ csv: z.string().max(20_000_000) }).strict(), z.object({ sealed: z.string().max(30_000_000), passphrase: z.string().max(1000) }).strict()]));
     if (!body.ok) return c.json({ error: body.error }, 400);
     try {
-      const { entries, skipped } = parseCsv(body.data.csv);
+      const { entries, skipped } = "csv" in body.data ? parseCsv(body.data.csv) : { entries: openBook(Buffer.from(body.data.sealed, "base64"), body.data.passphrase), skipped: 0 };
       const done = b.addMany(entries, roomOf(c));
       changed();
       return c.json({ ...done, skipped });
