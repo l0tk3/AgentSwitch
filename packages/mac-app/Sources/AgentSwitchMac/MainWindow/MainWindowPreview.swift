@@ -148,6 +148,10 @@ enum MainWindowPreview {
             // A member's thinking, at hand (user #350), and a turn that failed with Retry.
             ("thinking", { RoomThinkingSheet.demoItems = RoomsDemo.thinking; $0.showThinking("mac-app") }),
             ("failed", { $0.card = "mac-app" }),
+            // The stage (user #368): a member's tab with its pointer, a terminal, a file.
+            ("stage-tab", { RoomsDemo.stage(on: $0, showing: "s1") }),
+            ("stage-terminal", { RoomsDemo.stage(on: $0, showing: "s2") }),
+            ("stage-file", { RoomsDemo.stage(on: $0, showing: "s3") }),
         ]
         for (tail, setup) in steps {
             RoomsDemo.setup = setup

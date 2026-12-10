@@ -723,8 +723,10 @@ public struct Room: Decodable, Equatable, Sendable {
     /// What each task has cost so far, by its number (2026-11-24): the wakes, characters, messages and calls counted
     /// while a member worked on it.
     public let taskStats: [Int: RoomSeat.Stats]
+    /// What is on the room's stage (user #368), the latest put up last.
+    public let stage: [StageItem]
 
-    private enum CodingKeys: String, CodingKey { case room, seats, messages, receipts, notes, tasks, claims, folder, reads, taskStats }
+    private enum CodingKeys: String, CodingKey { case room, seats, messages, receipts, notes, tasks, claims, folder, reads, taskStats, stage }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -739,6 +741,7 @@ public struct Room: Decodable, Equatable, Sendable {
         folder = try? c.decodeIfPresent(String.self, forKey: .folder)
         let stats = (try? c.decodeIfPresent([String: RoomSeat.Stats].self, forKey: .taskStats)) ?? [:]
         taskStats = Dictionary(uniqueKeysWithValues: stats.compactMap { k, v in Int(k).map { ($0, v) } })
+        stage = ((try? c.decodeIfPresent([StageLenient].self, forKey: .stage)) ?? []).compactMap(\.value)
     }
 
     /// The tasks in the order they are read: being done, to do, done (the last finished first).
@@ -761,7 +764,8 @@ public struct Room: Decodable, Equatable, Sendable {
     /// What a member says it is changing now.
     public func claim(of handle: String) -> RoomClaim? { claims.first { $0.handle == handle } }
 
-    public init(room: Head, seats: [RoomSeat], messages: [RoomMessage], receipts: [String: [String: String]] = [:], notes: RoomNotes? = nil) {
+    public init(room: Head, seats: [RoomSeat], messages: [RoomMessage], receipts: [String: [String: String]] = [:], notes: RoomNotes? = nil, stage: [StageItem] = []) {
+        self.stage = stage
         self.notes = notes
         self.tasks = []
         self.claims = []
@@ -1301,5 +1305,67 @@ public extension DaemonClient {
 
     func markRead(_ seq: Int, in room: String) async throws {
         _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/read", body: try JSONSerialization.data(withJSONObject: ["seq": seq]), timeout: 10)
+    }
+}
+
+
+/// One thing on a room's stage (user #366-#368; daemon rooms/stage.ts): a member's browser tab (its live picture), a
+/// member's terminal (its screen), a file of the shared folder; who put it up and when.
+public struct StageItem: Decodable, Equatable, Sendable, Identifiable {
+    public enum Kind: String, Decodable, Sendable { case tab, terminal, file }
+    public let id: String
+    public let kind: Kind
+    public let by: String
+    public let at: Int64
+    public let title: String
+    public let handle: String?
+    public let terminal: String?
+    /// A tab's browser: a profile's own by its key; nil the shared one.
+    public let browser: String?
+    public let tab: String?
+    public let url: String?
+    /// A file's path under the shared folder.
+    public let path: String?
+
+    public init(id: String, kind: Kind, by: String, at: Int64 = 0, title: String, handle: String? = nil, terminal: String? = nil, browser: String? = nil, tab: String? = nil, url: String? = nil, path: String? = nil) {
+        self.id = id; self.kind = kind; self.by = by; self.at = at; self.title = title; self.handle = handle; self.terminal = terminal
+        self.browser = browser; self.tab = tab; self.url = url; self.path = path
+    }
+
+    /// `@alpha 放上台`, `你放上台`.
+    public var whoPut: String { by == Room.you ? "你放上台" : "@\(by) 放上台" }
+}
+
+/// A stage item read whole or left out, so one odd item never empties the list.
+struct StageLenient: Decodable {
+    let value: StageItem?
+    init(from decoder: Decoder) throws { value = try? StageItem(from: decoder) }
+}
+
+public extension DaemonClient {
+    /// Something put up on a room's stage by the user: a member's tab (`tab`: words of it, else the one it used last) or
+    /// terminal, or a file of the shared folder (`path` under it).
+    func stagePut(_ kind: StageItem.Kind, handle: String? = nil, tab: String? = nil, path: String? = nil, in room: String) async throws {
+        var body: [String: Any] = ["kind": kind.rawValue]
+        if let handle { body["handle"] = handle }
+        if let tab { body["tab"] = tab }
+        if let path { body["path"] = path }
+        _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/stage", body: try JSONSerialization.data(withJSONObject: body), timeout: 10)
+    }
+
+    func stageRemove(_ id: String, in room: String) async throws {
+        _ = try await call("DELETE", "/rooms/\(DaemonClient.segment(room))/stage/\(DaemonClient.segment(id))", timeout: 10)
+    }
+
+    /// A terminal on the stage, its screen as text.
+    struct StageScreen: Decodable, Sendable, Equatable {
+        public let rows: [String]
+        public let cols: Int
+        public let status: String
+        public init(rows: [String], cols: Int, status: String) { self.rows = rows; self.cols = cols; self.status = status }
+    }
+
+    func stageScreen(_ id: String, in room: String) async throws -> StageScreen {
+        try decode(StageScreen.self, try await call("GET", "/rooms/\(DaemonClient.segment(room))/stage/\(DaemonClient.segment(id))/screen", timeout: 10))
     }
 }

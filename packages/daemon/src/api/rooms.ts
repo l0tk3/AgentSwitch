@@ -29,6 +29,8 @@ import { closeSeat, dissolveRoom, owesHandoff } from "../rooms/kit.js";
 import { parseBody, versionedJson, type ApiDeps } from "./shared.js";
 import { hostname } from "node:os";
 import { exportRoom, importRoom } from "../rooms/carry.js";
+import { stageItemFor, type StageSources } from "../rooms/stage.js";
+import { terminalBrowserTabs } from "./browser.js";
 import { MAX_ZIP } from "../rooms/zip.js";
 
 export type SeatView = {
@@ -141,6 +143,7 @@ const Say = z.object({ text: z.string().max(MAX_TEXT * 2), replyTo: z.number().i
 const WriteNotes = z.object({ text: z.string().max(100_000) }).strict();
 const Read = z.object({ seq: z.number().int().nonnegative() }).strict();
 const TakeSeat = z.object({ terminal: z.string().min(1).max(100) }).strict();
+const StagePut = z.object({ kind: z.enum(["tab", "terminal", "file"]), handle: z.string().min(1).max(100).optional(), tab: z.string().max(500).optional(), path: z.string().max(4096).optional() }).strict();
 /** What a terminal's own programs ask (the Kit's tool server, the agent's waiting program). */
 const Asked = z.discriminatedUnion("op", [
   z.object({ op: z.literal("tools") }),
@@ -231,7 +234,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
 
   const whole = (room: Room, messages: readonly Message[]) => ({
     room: { id: room.id, name: room.name, topic: room.topic, paused: room.paused, ...(room.desk ? { desk: true } : {}), ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }), createdAt: room.createdAt, createdBy: room.createdBy, lastSeq: room.lastSeq, readSeq: room.readSeq, rounds: roundsOf(room), roundsLimit: room.roundsLimit },
-    seats: seatsOf(room), messages, receipts: room.receipts, notes: room.notes, folder: rooms.folder(room.id), tasks: room.tasks, taskStats: room.taskStats, claims: rooms.claims(room.id), reads: room.reads,
+    seats: seatsOf(room), messages, receipts: room.receipts, stage: room.stage ?? [], notes: room.notes, folder: rooms.folder(room.id), tasks: room.tasks, taskStats: room.taskStats, claims: rooms.claims(room.id), reads: room.reads,
   });
 
   const seat = (roomId: string, terminal: string, canAdd: boolean | undefined): Seat => {
@@ -483,6 +486,37 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const avatar = own ? rooms.setUserAvatar(change) : rooms.setAvatar(seat!.terminal!, change);
       deps.roomsChanged?.(id);
       return c.json({ avatar });
+    } catch (err) { return refused(c, err); }
+  });
+
+  // The room's stage (rooms/stage.ts, user #368): the user puts a member's tab or terminal, or a file of the shared
+  // folder, up for everyone to look at; takes one off; reads a terminal's screen as it stands.
+  const sources: StageSources = { tabsOf: (terminal) => terminalBrowserTabs(deps, terminal) };
+  app.post("/rooms/:id/stage", async (c) => {
+    const body = await parseBody(c, StagePut);
+    if (!body.ok) return c.json({ error: body.error }, 400);
+    try {
+      const id = c.req.param("id");
+      const item = rooms.stagePut(id, YOU, stageItemFor(rooms, id, body.data, sources));
+      deps.roomsChanged?.(id);
+      return c.json({ item }, 201);
+    } catch (err) { return refused(c, err); }
+  });
+  app.delete("/rooms/:id/stage/:sid", (c) => {
+    try {
+      const id = c.req.param("id");
+      if (!rooms.stageRemove(id, c.req.param("sid"))) throw new RoomError(404, "台上没有这一项");
+      deps.roomsChanged?.(id);
+      return c.json({ ok: true });
+    } catch (err) { return refused(c, err); }
+  });
+  app.get("/rooms/:id/stage/:sid/screen", (c) => {
+    try {
+      const item = (rooms.get(c.req.param("id")).stage ?? []).find((s) => s.id === c.req.param("sid"));
+      if (!item?.terminal || item.kind !== "terminal") throw new RoomError(404, "台上没有这个终端");
+      const info = host()?.get(item.terminal);
+      if (!info) return c.json({ rows: [], cols: 80, status: "exited" });
+      return c.json({ ...host()!.screen(item.terminal), status: info.status });
     } catch (err) { return refused(c, err); }
   });
 

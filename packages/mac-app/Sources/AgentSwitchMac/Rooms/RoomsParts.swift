@@ -700,6 +700,8 @@ struct RoomMemberCard: View {
     var thinking: (() -> Void)? = nil
     /// Its failed turn goes on.
     var retry: () -> Void = {}
+    /// Its browser tab or its terminal put up on the room's stage (user #368); nil: it has no terminal here.
+    var stage: ((StageItem.Kind) -> Void)? = nil
     let mention: () -> Void
     let kick: () -> Void
     /// Out of the room and its terminal closed; true: its conversation's record deleted too.
@@ -835,6 +837,15 @@ struct RoomMemberCard: View {
                     wide("Rename", fill: true, help: "改它在这个房间里的名字。") { renaming.toggle(); newName = seat.handle }
                     wide(seat.muted ? "Unmute" : "Mute", fill: true, help: "禁言：还能读、还能干活，但不能发消息、不能写置顶笔记。") { setMuted(!seat.muted) }
                     if let avatar { wide("Avatar", fill: true, help: "换它的头像：像素外观一个、经典外观一个，所有房间都一样。", action: avatar) }
+                    if let stage, seat.state != .exited {
+                        Menu {
+                            Button("Its Browser Tab") { stage(.tab) }
+                            Button("Its Terminal") { stage(.terminal) }
+                        } label: { BracketLabel(word: "Stage") }
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                            .buttonStyle(BracketButtonStyle(size: 12, fill: true))
+                            .help("放到群里的舞台上，大家一起看：它最近用的浏览器标签页（实时画面），或者它的终端。")
+                    }
                 }
                 .padding(.top, 12)
                 if renaming {

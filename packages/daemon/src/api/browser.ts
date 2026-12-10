@@ -153,6 +153,15 @@ export function terminalTabs(tabs: readonly TabInfo[], terminal: string): TabInf
   return tabs.filter((t) => t.owner.kind === "terminal" && t.owner.id === terminal).sort((a, b) => rank(b) - rank(a) || b.usedAt - a.usedAt);
 }
 
+/** Terminal `terminal`'s tabs and which browser they are in (a profile's own by its key, null the shared one); null when
+ *  there is no such terminal. */
+export function terminalBrowserTabs(deps: Pick<ApiDeps, "terminals" | "profileBrowsers" | "browser">, terminal: string): { readonly browser: string | null; readonly tabs: TabInfo[] } | null {
+  const key = deps.terminals?.host.browserKeyOf(terminal);
+  if (key === undefined) return null;
+  const browser = key ? deps.profileBrowsers?.get(key) ?? null : deps.browser ?? null;
+  return { browser: key, tabs: browser ? terminalTabs(browser.host.list(), terminal) : [] };
+}
+
 export function mountTerminalBrowser(app: Hono, deps: ApiDeps): void {
   app.get("/terminals/:id/browser", (c) => {
     if (remoteCaller(c.env)) return c.json({ error: "not available from a paired device" }, 403);

@@ -155,6 +155,39 @@ private struct DeskOff: View {
 struct RoomsDemo {
     /// The design preview: what floats over the made-up room when it is drawn.
     @MainActor static var opens: RoomsModel.Sheet?
+    /// The stage of the design preview (user #368): a member's tab, a terminal, a file; made-up all.
+    @MainActor static func stage(on model: RoomsModel, showing: String) {
+        let items = [
+            StageItem(id: "s1", kind: .tab, by: "daemon", title: "Shop Admin · 退款申请", handle: "daemon", terminal: "t1", tab: "b1", url: "https://admin.example-shop.com/refunds/2041"),
+            StageItem(id: "s2", kind: .terminal, by: Room.you, title: "@mac-app · terminal", handle: "mac-app", terminal: "t2"),
+            StageItem(id: "s3", kind: .file, by: "daemon", title: "login-api.md", path: "login-api.md"),
+        ]
+        let size = NSSize(width: 1280, height: 800)
+        let image = NSImage(size: size, flipped: true) { rect in
+            NSColor(white: 0.97, alpha: 1).setFill(); rect.fill()
+            NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 1280, height: 64).fill()
+            let title: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 22), .foregroundColor: NSColor(white: 0.15, alpha: 1)]
+            let body: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 20), .foregroundColor: NSColor(white: 0.3, alpha: 1)]
+            "Shop Admin  /  退款申请".draw(at: NSPoint(x: 32, y: 20), withAttributes: title)
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 32, y: 96, width: 1216, height: 120), xRadius: 12, yRadius: 12).fill()
+            NSBezierPath(roundedRect: NSRect(x: 32, y: 240, width: 1216, height: 200), xRadius: 12, yRadius: 12).fill()
+            "订单号  EX-20261210-0417".draw(at: NSPoint(x: 60, y: 140), withAttributes: body)
+            "申请金额  ¥ 268.00（实付 ¥ 268.00）".draw(at: NSPoint(x: 60, y: 276), withAttributes: body)
+            NSColor(calibratedRed: 0.12, green: 0.44, blue: 0.92, alpha: 1).setFill()
+            NSBezierPath(roundedRect: NSRect(x: 60, y: 340, width: 150, height: 52), xRadius: 10, yRadius: 10).fill()
+            "同意退款".draw(at: NSPoint(x: 92, y: 352), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 21), .foregroundColor: NSColor.white])
+            return true
+        }
+        RoomStagePanel.demoPicture = (image, BrowserFrame(seq: 1, data: "", width: 1280, height: 800), BrowserAction(tool: "browser_click", description: "click 同意退款", box: BrowserBox(x: 60, y: 340, width: 150, height: 52)))
+        RoomStagePanel.demoScreen = DaemonClient.StageScreen(rows: [
+            "› npm test -- --filter login", "", " PASS  tests/login.test.ts", "  ✓ 正常登录返回 200 (41 ms)", "  ✓ 过期的令牌先刷新再重放 (63 ms)", "  ✓ 错误密码返回 401 (12 ms)", "",
+            "Tests: 3 passed, 3 total", "", "⏺ 登录接口的测试都过了。接下来改 Session.swift 的 401 处理。", "", "✻ Editing Sources/Session.swift…",
+        ], cols: 100, status: "working")
+        RoomStagePanel.demoFile = Data("# 登录接口（v2）\n\n**POST /login** → `{ token, refreshToken, expiresAt }`\n\n- `expiresAt`：毫秒\n- 401 时先用 `refreshToken` 换新，**只重放一次**\n- 三端都按这个改：Mac、iOS、Web\n\n> 有疑问在 #重构登录模块 里 @daemon".utf8)
+        model.show(demoStage: items, selected: showing)
+    }
+
     /// A made-up turn for the thinking sheet (user #350).
     @MainActor static let thinking: [RecordItem] = [
         RecordItem(id: "u1", kind: .user, text: "[Room 重构登录模块 · #12] @mac-app 把 token 过期后的自动刷新接上，然后在群里说一下。"),
@@ -526,6 +559,25 @@ private struct RoomView: View {
     @State private var dropping = false
 
     var body: some View {
+        GeometryReader { geo in
+            // The stage takes up to half of the room's width, never so much that the talk is narrower than 460 points.
+            let stage = !room.stage.isEmpty && model.stageShown ? min(max(geo.size.width * 0.5, 340), max(geo.size.width - 460, 340)) : 0
+            HStack(spacing: 0) {
+                talk.frame(maxWidth: .infinity)
+                // The stage beside the talk (user #368), when something is on it and it is out.
+                if stage > 0 {
+                    Rectangle().fill(Look.line).frame(width: 1)
+                    RoomStagePanel(model: model, room: room)
+                        .frame(width: stage)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: model.stageShown)
+        .onChange(of: room.stage.count) { was, now in if now > was { model.stageShown = true; model.stageSelected = nil } }
+    }
+
+    private var talk: some View {
         VStack(spacing: 0) {
             if model.searching { RoomSearchBar(model: model) } else { head }
             // No lines across the content in the classic look (§8.1): the bar and the box stand on the page's ground.
@@ -556,6 +608,7 @@ private struct RoomView: View {
                                    sessions: model.terminals.filter { t in !room.seats.contains { $0.here && $0.terminal == t.id } },
                                    takeSeat: seat.waitsForSession ? { model.takeSeat(handle, terminal: $0) } : nil, loadSessions: { model.loadTerminals() },
                                    thinking: seat.terminal == nil ? nil : { model.card = nil; model.showThinking(handle) }, retry: { model.retry(seat: handle) },
+                                   stage: seat.terminal == nil ? nil : { model.stagePut($0, handle: handle) },
                                    mention: { model.mention(handle) }, kick: { model.kick(seat: handle) }, end: { model.end(seat: handle, delete: $0) }, rename: { model.rename(seat: handle, to: $0) },
                                    openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.chooseAvatar(handle) },
                                    rewindSeen: { model.rewindSeen(handle) }, filesBack: { model.card = nil; model.lookAtFilesBack(handle) })
@@ -715,6 +768,18 @@ private struct RoomView: View {
                 else { PixelMenuLabel(sprite: .search) }
             }
                 .buttonStyle(.plain).help("搜索\(task == nil ? "这个房间" : "这个任务")（⌘F）").keyboardShortcut("f", modifiers: .command)
+            // The stage's switch, while something is on it (user #368).
+            if !room.stage.isEmpty {
+                Button { model.stageShown.toggle() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "rectangle.righthalf.inset.filled").font(.system(size: 14))
+                        Text("\(room.stage.count)").font(.system(size: 11.5, weight: .semibold)).monospacedDigit()
+                    }
+                    .foregroundStyle(model.stageShown ? Color.signal : Look.ink)
+                    .frame(height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help(model.stageShown ? "收起舞台" : "打开舞台：台上有 \(room.stage.count) 项")
+            }
             Menu {
                 Button(room.tasks.isEmpty ? "Tasks…" : "Tasks \(room.tasks(.done).count)/\(room.tasks.count)…") { model.open(.tasks) }
                 Button("Files…") { model.open(.files) }

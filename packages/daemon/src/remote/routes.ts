@@ -191,6 +191,10 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/rooms/:id/export"],
   ["POST", "/rooms/import"],
   ["POST", "/rooms/:id/seats/:handle/terminal"],
+  // The room's stage (rooms/stage.ts, user #368).
+  ["POST", "/rooms/:id/stage"],
+  ["DELETE", "/rooms/:id/stage/:sid"],
+  ["GET", "/rooms/:id/stage/:sid/screen"],
   ["GET", "/rooms/:id/messages"],
   ["GET", "/rooms/:id/files"],
   ["GET", "/rooms/:id/files/content"],

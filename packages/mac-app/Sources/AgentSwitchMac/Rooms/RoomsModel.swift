@@ -327,6 +327,16 @@ final class RoomsModel {
         seen(room)
     }
 
+    #if DEBUG
+    /// The design preview's stage: the room on screen with these on its stage, the one shown chosen.
+    func show(demoStage items: [StageItem], selected: String?) {
+        guard let room else { return }
+        self.room = Room(room: room.room, seats: room.seats, messages: room.messages, receipts: room.receipts, notes: room.notes, stage: items)
+        stageSelected = selected
+        stageShown = true
+    }
+    #endif
+
     /// The list alone: the rail's mark while another page is shown.
     func loadList() async {
         guard !demo else { return }
@@ -947,6 +957,27 @@ final class RoomsModel {
     func loadTerminals() {
         guard !demo else { return }
         Task { if let list = try? await client().terminals() { terminals = list.terminals.filter { $0.status != "exited" } } }
+    }
+
+    // MARK: the stage (user #368)
+
+    /// The stage beside the talk is out (it comes out by itself when something is put up).
+    var stageShown = true
+    /// The item on the stage shown; nil: the latest.
+    var stageSelected: String?
+
+    /// Something put up by the user: a member's tab or terminal, or a file of the shared folder.
+    func stagePut(_ kind: StageItem.Kind, handle: String? = nil, path: String? = nil) {
+        guard let id = selected else { return }
+        card = nil
+        stageShown = true
+        stageSelected = nil
+        act { try await $0.stagePut(kind, handle: handle, path: path, in: id) }
+    }
+
+    func stageRemove(_ item: String) {
+        guard let id = selected else { return }
+        act { try await $0.stageRemove(item, in: id) }
     }
 
     /// The member whose thinking is shown (user #350).

@@ -10,6 +10,7 @@ import { leftIn, lifetimeOf } from "./lifetime.js";
 import { YOU } from "./names.js";
 import { agentName, STATE_MEETS, type SeatLookup } from "./state.js";
 import { classicFrom, defaultBg, LIBRARY_SAYS, pixelFrom, type ClassicAvatar, type PixelAvatar } from "./avatars.js";
+import { stageItemFor, type StageSources } from "./stage.js";
 import { MAX_SESSION_TEXT, MAX_STARTED, RoomError, handleIn, type Claim, type Message, type Room, type RoomStore, type Seat, type SeatWas, type Task } from "./store.js";
 
 /** What bringing sessions in needs of the rest of AgentSwitch (§6 开了“拉会话”才有的): the lists, a check, and
@@ -97,15 +98,16 @@ const TOOLS: readonly KitTool[] = [
   {
     name: "room_info",
     description: "About a room you sit in. `members` (default): who is here, their agent, model, folder and state. `notes`: the pinned notes all members keep. `files`: the shared folder's path and its files, newest first — hand anything long over as a file there. `changing`: which files members said they are changing now. `rooms`: yours. `avatars`: the avatar library.",
-    inputSchema: { type: "object", properties: { show: { type: "string", enum: ["members", "notes", "files", "changing", "rooms", "avatars"] }, room: ROOM_ARG } },
+    inputSchema: { type: "object", properties: { show: { type: "string", enum: ["members", "notes", "files", "changing", "rooms", "avatars", "stage"] }, room: ROOM_ARG } },
   },
   {
     name: "room_update",
-    description: "Change something of yours in a room. `notes` with text: replaces the whole pinned notes (read them first, write back what stays). `changing` with paths: the files you are about to change (absolute; [] when done; lapses after `minutes`) — you are told if another member said the same files. `handoff` with text: your handover note — what you did, how far, what next, where the files are. `rename` with name: your @name here (an admin may give `handle`). `session_rename` with name: your session's own name in AgentSwitch. `avatar`: yours in all rooms — `pixel` id (or `rows`+`color`), `classic` id (or `emoji`, `bg`); see room_info avatars.",
+    description: "Change something of yours in a room. `notes` with text: replaces the whole pinned notes (read them first, write back what stays). `changing` with paths: the files you are about to change (absolute; [] when done; lapses after `minutes`) — you are told if another member said the same files. `handoff` with text: your handover note — what you did, how far, what next, where the files are. `rename` with name: your @name here (an admin may give `handle`). `session_rename` with name: your session's own name in AgentSwitch. `avatar`: yours in all rooms — `pixel` id (or `rows`+`color`), `classic` id (or `emoji`, `bg`); see room_info avatars. `stage`: show everyone `kind` tab (your browser tab; `text`: words of it), terminal, file (`text`: its path); off (`text`: id).",
     inputSchema: {
       type: "object",
       properties: {
-        what: { type: "string", enum: ["notes", "changing", "handoff", "rename", "session_rename", "avatar"] },
+        what: { type: "string", enum: ["notes", "changing", "handoff", "rename", "session_rename", "avatar", "stage"] },
+        kind: { type: "string", enum: ["tab", "terminal", "file", "off"] },
         pixel: { type: "string" }, rows: { type: "array", items: { type: "string" } }, color: { type: "integer" },
         classic: { type: "string" }, emoji: { type: "string" }, bg: { type: "integer" },
         text: { type: "string" },
@@ -300,6 +302,8 @@ export async function closeSeat(o: { readonly store: RoomStore; readonly stop: (
 export class RoomKit {
   constructor(private readonly o: { readonly store: RoomStore; readonly seat: SeatLookup; readonly delivery: RoomDelivery; readonly changed?: (roomId: string) => void; readonly org?: () => KitOrg | null; readonly now?: () => number; /** Tests: how long a started session is waited for. */ readonly kitWaitMs?: number;
     /** How many sessions a session may start (MAX_STARTED; the dispatch its own, 2026-11-24). */ readonly startLimit?: (terminal: string) => number;
+    /** Where a member's browser tabs are, for the stage (rooms/stage.ts). */
+    readonly stageSources?: StageSources;
     /** More tools every terminal has, in a room or not (the password book's, vault/passwordTools.ts, user #865). */
     readonly extra?: { tools(): readonly KitTool[]; has(name: string): boolean; call(terminal: string, name: string, args: Record<string, unknown>): KitAnswer | Promise<KitAnswer> }; }) {}
 
@@ -355,6 +359,7 @@ export class RoomKit {
             case "notes": return { text: this.notes(room, seat, {}) };
             case "files": return { text: this.files(room) };
             case "changing": return { text: this.changing(room, seat, {}) };
+            case "stage": return { text: this.stage(room, seat, { action: "list" }) };
             case "rooms": {
               const sits = this.o.store.roomsOf(terminal);
               return { text: sits.map((x) => `"${x.room.name}" (${x.room.id}) — you are @${x.seat.handle}${x.seat.canAdd ? ", admin" : ""}${x.room.topic ? ` · ${x.room.topic}` : ""}`).join("\n") };
@@ -374,8 +379,39 @@ export class RoomKit {
     }
   }
 
+  private stage(room: Room, seat: Seat, args: Record<string, unknown>): string {
+    const listed = (r: Room): string => {
+      const up = r.stage ?? [];
+      return up.length ? up.map((s) => `${s.id} · ${s.kind} · ${s.title}${s.kind === "file" ? ` (${s.path})` : s.handle ? ` (@${s.handle})` : ""} — put up by @${s.by}`).join("\n") : "Nothing is on the stage.";
+    };
+    switch (str(args.action)) {
+      case "list": return listed(room);
+      case "remove": {
+        const id = str(args.id);
+        if (!id) throw new RoomError(400, "Taking one down needs its `id` (room_info show=stage lists them).");
+        if (!this.o.store.stageRemove(room.id, id)) throw new RoomError(404, `Nothing on the stage has id ${id}.`);
+        this.o.changed?.(room.id);
+        return `Taken off the stage.\n${listed(this.o.store.get(room.id))}`;
+      }
+      case "put": {
+        const kind = str(args.kind);
+        if (kind !== "tab" && kind !== "terminal" && kind !== "file") throw new RoomError(400, "room_update stage needs `kind`: tab, terminal, file, or off.");
+        if (!this.o.stageSources && kind === "tab") throw new RoomError(503, "This node has no browser for the stage.");
+        const item = this.o.store.stagePut(room.id, seat.handle, stageItemFor(this.o.store, room.id, { kind, tab: str(args.tab), path: str(args.path) }, this.o.stageSources ?? { tabsOf: () => null }, seat.handle));
+        this.o.changed?.(room.id);
+        return `On the stage: ${item.title} (${item.id}). Everyone in the room sees it now.`;
+      }
+      default: throw new RoomError(400, "room_update stage needs `kind`.");
+    }
+  }
+
   private async update(terminal: string, room: Room, seat: Seat, args: Record<string, unknown>): Promise<string> {
     switch (str(args.what)) {
+      case "stage": {
+        const kind = str(args.kind);
+        // `text` says which: words of the tab, the file's path, the item's id (`path`, `id` taken too).
+        return this.stage(room, seat, kind === "off" ? { action: "remove", id: args.id ?? args.text } : { action: "put", kind, tab: args.text ?? args.tab, path: args.path ?? args.text });
+      }
       case "notes":
         if (typeof args.text !== "string") throw new RoomError(400, "room_update notes needs `text`, the whole new notes.");
         return this.notes(room, seat, args);

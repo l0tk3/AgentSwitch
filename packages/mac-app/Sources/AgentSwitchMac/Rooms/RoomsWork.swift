@@ -163,6 +163,7 @@ struct RoomFilesSheet: View {
                                     .padding(.vertical, 6)
                                     .contentShape(Rectangle())
                                 }
+                                .contextMenu { Button("Put on Stage") { model.sheet = nil; model.stagePut(.file, path: file.path) } }
                                 .buttonStyle(.plain)
                                 .help("预览")
                                 HairRule(color: Look.line)

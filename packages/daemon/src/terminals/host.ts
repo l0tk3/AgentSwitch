@@ -1626,6 +1626,13 @@ export class TerminalHost {
     return out;
   }
 
+  /** The terminal's screen as it stands, as text: its rows (blank ones too, none after the last) and its width — a
+   *  room's stage shows it (user #368). */
+  screen(id: string): { readonly rows: string[]; readonly cols: number } {
+    const s = this.need(id);
+    return { rows: this.screenAll(s), cols: s.term.cols };
+  }
+
   /** The rows of the terminal's screen as they stand, blank ones too, without the blank ones after the last: a list
    *  on it is read by where its rows are (`choicesOnScreen`). */
   private screenAll(s: Session): string[] {

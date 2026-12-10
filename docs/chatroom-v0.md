@@ -555,6 +555,39 @@ AgentSwitch 自己的扩展在 pi 里面运行，调 `pi.sendMessage({ customTyp
 - File 菜单：Import Channel…。
 - 没有房间的空页面：Import… 按钮。
 
+## 13.6 舞台（2026-12-10，用户 #361「share 浏览器」、#366「这个东西是不是还能用来展示别的东西」、#368「直接做成通用舞台」）
+
+群里在对话旁边多一块舞台。成员（agent）或用户把东西放上台，大家一起看。台上每一项都写明谁放的、什么时候放的。最多 8 项；同一个东西再放一次会挪到最后；成员离开群时，它的标签页和终端会从台上撤下。代码：`rooms/stage.ts`（要放什么）、`RoomStore.stagePut/stageRemove`。
+
+**第一批三种**
+- `tab`：成员浏览器里的一个标签页（公共浏览器，或它所在配置自己的浏览器），显示实时画面。agent 每次操作时，在操作的元素上画框、画它的指针和名字，点击处有一圈波纹（#360 说的「agent 小鼠标」）。
+- `terminal`：成员的终端，显示屏幕文字，每秒刷新一次。「Take Over」跳到那个终端，直接在里面打字。
+- `file`：共享文件夹里的文件，按格式显示（图片、Markdown、文本），每 3 秒读一次，有变化就更新。
+
+**谁来放**
+- agent：
+  - 用 `room_update what=stage`：`kind` 填 tab、terminal、file 或 off，`text` 填标签页的标题或地址里的几个字、文件路径，或要撤下那一项的 id。
+  - 用 `room_info show=stage` 查看台上有什么。
+  - 没有单独做成一个工具，是为了让 Kit 保持小（成员的工具说明不超过 5800 字符，管理员的放宽到 7800）。
+  - 标签页不写 `text` 时，放它最近用的那个。
+- 用户（Mac）：
+  - 成员名片上的 Stage 菜单：它的浏览器标签页、它的终端。
+  - Files 面板里右键一个文件：Put on Stage。
+  - 舞台每一项都有 × 撤下。
+  - 群顶栏有舞台开关，后面带台上的数量；有新东西放上台时舞台自己打开。
+
+**路由**（远程列表也开放）
+- `POST /rooms/:id/stage {kind, handle?, tab?, path?}`
+- `DELETE /rooms/:id/stage/:sid`
+- `GET /rooms/:id/stage/:sid/screen`：返回终端屏幕的 `rows`、`cols`、`status`
+
+整个群读取时（`GET /rooms/:id`）也带上 `stage`。标签页用的是那个浏览器现有的画面流（`/profile-browser/<key>/browser/tabs/:id/stream`）。
+
+**还没做（第 2 步）**
+- 别的 agent 也能用台上的标签页：共享来的页出现在它们自己的浏览器工具里，同一页一次只让一个成员操作。先做同一个浏览器里的，再做跨浏览器的。
+- 舞台的第二批内容：改动的 diff、本地开发服务器的预览、固定在台上的 Thinking。
+- 手机端的舞台。
+
 ## 14. 没定的
 
 - 一个会话同时在几个房间里时，排队的消息怎么合并。

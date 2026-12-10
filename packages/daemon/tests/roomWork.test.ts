@@ -948,7 +948,7 @@ describe("a Kit that does not fill a session's context (2026-11-24)", () => {
     store.setCanAdd(room.id, "api", true);
     const size = (t: string): number => JSON.stringify(kitOf().tools(t)).length;
     expect(size("ui")).toBeLessThan(5800);      // was 10 381 characters for a member (avatars and secrets since)
-    expect(size("api")).toBeLessThan(7700);     // and 15 362 for an admin (create with its members, dissolve since; the dispatch's join, read, search and lifetime, user #252)
+    expect(size("api")).toBeLessThan(7800);     // and 15 362 for an admin (create with its members, dissolve since; the dispatch's join, read, search and lifetime, user #252) // the stage since (user #368)
   });
 });
 

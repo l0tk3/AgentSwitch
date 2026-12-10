@@ -132,6 +132,27 @@ export type Message = {
   readonly aside?: true;
 };
 
+/** One thing on the room's stage (user #366-#368: 直接做成通用舞台): what a member, or the user, put up for everyone to
+ *  look at beside the talk — a browser tab of a member's (its live picture), a member's terminal (its screen), a file of
+ *  the shared folder (shown as it is) — who put it up and when. `handle`: the member whose tab or terminal it is. */
+export type StageKind = "tab" | "terminal" | "file";
+export type StageItem = {
+  readonly id: string;
+  readonly kind: StageKind;
+  readonly by: string;
+  readonly at: number;
+  readonly title: string;
+  readonly handle?: string;
+  readonly terminal?: string;
+  /** A tab's browser: a profile's own by its key; null the shared one. */
+  readonly browser?: string | null;
+  readonly tab?: string;
+  readonly url?: string;
+  /** A file's path under the shared folder. */
+  readonly path?: string;
+};
+export const MAX_STAGE = 8;
+
 /** The room's pinned notes (§9): what the members agreed on — conventions, interfaces, what is left to do. */
 export type Notes = { readonly text: string; readonly at: number; readonly by: string };
 
@@ -206,6 +227,8 @@ export type Room = {
   readonly lastTask: number;
   /** As written; the ones past their time are left out when read (`claims`). */
   readonly claims: readonly Claim[];
+  /** The stage, the latest put up last; absent before anything was. */
+  readonly stage?: readonly StageItem[];
   /** What each seat has cost so far, as far as the rooms can count it (2026-11-23): how often it was woken and with
    *  how many characters, how many messages it posted, how many tool calls it made here. The tokens are the agent's
    *  own to say; these are what the room adds. */
@@ -574,7 +597,9 @@ export class RoomStore {
       if (s !== seat) return s;
       const { muted: _was, ...rest } = s;
       return { ...rest, left: this.now() };
-    }), receipts: without(room.receipts, seat.handle), tasks, claims: room.claims.filter((c) => c.handle !== seat.handle) });
+    }), receipts: without(room.receipts, seat.handle), tasks, claims: room.claims.filter((c) => c.handle !== seat.handle),
+    // Its tab and its terminal leave the stage with it: they are not the room's to look at any more.
+    ...(room.stage ? { stage: room.stage.filter((s) => s.handle !== seat.handle) } : {}) });
   }
 
   /** Muted or unmuted by the user or an admin (`by`): it reads and works all the same, but may not post or write the
@@ -678,6 +703,27 @@ export class RoomStore {
     for (const [seq, of] of Object.entries(room.receipts)) receipts[seq] = of[seat.handle] === "delivered" || of[seat.handle] === "ended" ? { ...of, [seat.handle]: "sent" } : of;
     this.save({ ...room, seats: room.seats.map((s) => (s === seat ? next : s)), receipts });
     return next;
+  }
+
+  /** Something put up on the stage (user #368): one already there (the same tab, terminal or file) is replaced and
+   *  comes last; the oldest goes when there are more than `MAX_STAGE`. `by`: the user, or a member of the room. */
+  stagePut(id: string, by: string, item: Omit<StageItem, "id" | "by" | "at">): StageItem {
+    const room = this.get(id);
+    if (by !== YOU) this.member(room, by);
+    const same = (s: StageItem): boolean => s.kind === item.kind && (item.kind === "tab" ? s.tab === item.tab && s.browser === item.browser : item.kind === "terminal" ? s.terminal === item.terminal : s.path === item.path);
+    const put: StageItem = { ...item, id: randomBytes(4).toString("hex"), by, at: this.now(), title: clean(item.title, MAX_TITLE) || item.kind };
+    const kept = (room.stage ?? []).filter((s) => !same(s));
+    this.save({ ...room, stage: [...kept, put].slice(-MAX_STAGE) });
+    return put;
+  }
+
+  /** Taken off the stage; whether it was there. */
+  stageRemove(id: string, sid: string): boolean {
+    const room = this.get(id);
+    const stage = room.stage ?? [];
+    if (!stage.some((s) => s.id === sid)) return false;
+    this.save({ ...room, stage: stage.filter((s) => s.id !== sid) });
+    return true;
   }
 
   /** A room brought from another node (rooms/carry.ts), put in whole: its state as given (a new id, no terminal on
@@ -1230,7 +1276,14 @@ export function roomFrom(v: unknown): Room | null {
     const kept = Object.fromEntries(Object.entries(of as Record<string, unknown>).filter(([, r]) => str(r) && RECEIPTS.has(r))) as Record<string, Receipt>;
     if (Object.keys(kept).length) receipts[seq] = kept;
   }
+  const stage = (Array.isArray(o.stage) ? o.stage : []).flatMap((v): StageItem[] => {
+    const s = v as Record<string, unknown> | null;
+    if (!s || typeof s !== "object" || !str(s.id) || (s.kind !== "tab" && s.kind !== "terminal" && s.kind !== "file") || !str(s.by) || !num(s.at)) return [];
+    return [{ id: s.id, kind: s.kind, by: s.by, at: s.at, title: str(s.title) ? s.title : "", ...(str(s.handle) ? { handle: s.handle } : {}), ...(str(s.terminal) ? { terminal: s.terminal } : {}),
+      ...(s.browser === null || str(s.browser) ? { browser: s.browser as string | null } : {}), ...(str(s.tab) ? { tab: s.tab } : {}), ...(str(s.url) ? { url: s.url } : {}), ...(str(s.path) ? { path: s.path } : {}) }];
+  });
   return {
+    ...(stage.length ? { stage } : {}),
     id: o.id, name: o.name, topic: str(o.topic) ? o.topic : "", createdAt: num(o.createdAt) ? o.createdAt : 0, createdBy: str(o.createdBy) ? o.createdBy : YOU,
     paused: o.paused === true, ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), ...(num(o.pinnedAt) ? { pinnedAt: o.pinnedAt } : {}), ...(num(o.endsAt) && o.desk !== true ? { endsAt: o.endsAt, ...(o.endsTold === true ? { endsTold: true as const } : {}) } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, readSeq: num(o.readSeq) ? o.readSeq : 0,
     roundsLimit: num(o.roundsLimit) ? o.roundsLimit : ROUNDS_LIMIT, roundsFrom: num(o.roundsFrom) ? o.roundsFrom : 0, receipts,
