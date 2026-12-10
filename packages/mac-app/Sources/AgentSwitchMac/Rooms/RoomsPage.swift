@@ -155,6 +155,7 @@ private struct DeskOff: View {
 struct RoomsDemo {
     /// The design preview: what floats over the made-up room when it is drawn.
     @MainActor static var opens: RoomsModel.Sheet?
+    #if DEBUG
     /// The stage of the design preview (user #368): a member's tab, a terminal, a file; made-up all.
     @MainActor static func stage(on model: RoomsModel, showing: String) {
         let items = [
@@ -187,6 +188,8 @@ struct RoomsDemo {
         RoomStagePanel.demoFile = Data("# 登录接口（v2）\n\n**POST /login** → `{ token, refreshToken, expiresAt }`\n\n- `expiresAt`：毫秒\n- 401 时先用 `refreshToken` 换新，**只重放一次**\n- 三端都按这个改：Mac、iOS、Web\n\n> 有疑问在 #重构登录模块 里 @daemon".utf8)
         model.show(demoStage: items, selected: showing)
     }
+
+    #endif
 
     /// A made-up turn for the thinking sheet (user #350).
     @MainActor static let thinking: [RecordItem] = [
