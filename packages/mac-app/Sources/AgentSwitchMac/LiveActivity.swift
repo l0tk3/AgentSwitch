@@ -20,6 +20,8 @@ final class LiveActivity {
     /// 通用 › live activity.
     static let enabledKey = "liveActivity"
     static let soundKey = "liveActivitySound"
+    /// Shown as an island around the notch (LiveIsland.swift, user #333); off: the capsule among the status items.
+    static let islandKey = "liveIsland"
 
     private(set) var presenter = LivePresenter()
     /// Requests being answered: their buttons wait.
@@ -51,7 +53,7 @@ final class LiveActivity {
         self.model = model
         self.openTerminal = openTerminal
         self.watching = watching
-        UserDefaults.standard.register(defaults: [Self.enabledKey: true, Self.soundKey: true])
+        UserDefaults.standard.register(defaults: [Self.enabledKey: true, Self.soundKey: true, Self.islandKey: true])
     }
 
     #if DEBUG
@@ -205,8 +207,30 @@ final class LiveActivity {
 
     // MARK: the menu bar and the card
 
+    @ObservationIgnored private let island = LiveIsland()
+    /// The island's own state (its size here, the pointer on it), for its view.
+    var islandState: IslandState { island.state }
+    private var asIsland: Bool { UserDefaults.standard.bool(forKey: Self.islandKey) }
+
+    /// A click on the island's bar; two open what it shows.
+    func islandTapped() { toggle() }
+    func islandOpenFirst() { openFirst() }
+
     private func sync() {
         let visible = presenter.visible
+        if asIsland {
+            item?.isVisible = false
+            hideCard()
+            island.shapeSize = { [weak self] in self.map { IslandView.size($0.presenter, $0.island.state) } ?? .zero }
+            island.sync(visible: visible, key: "\(presenter.look)|\(String(describing: presenter.trail))") {
+                let host = LiveHostingView(rootView: IslandRoot(activity: self))
+                host.wantsLayer = true
+                return host
+            }
+            if presenter.isOpen && visible { watchClicksElsewhere() } else { stopWatchingClicks() }
+            return
+        }
+        island.tearDown()
         if visible && item == nil { makeItem() }
         item?.isVisible = visible
         guard let item, let button = item.button else { return }
@@ -351,7 +375,7 @@ final class LiveActivity {
         if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if event.window !== self.panel && event.window !== self.item?.button?.window { self.close() }
+                if event.window !== self.panel && event.window !== self.item?.button?.window && !self.island.owns(event.window) { self.close() }
             }
             return event
         }) { monitors.append(local) }
@@ -372,6 +396,17 @@ private final class LiveActivityTarget: NSObject {
     init(_ activity: LiveActivity) { self.activity = activity }
 
     @MainActor @objc func clicked(_ sender: Any?) { activity?.buttonClicked() }
+}
+
+/// The island, redrawn as the activity changes.
+struct IslandRoot: View {
+    let activity: LiveActivity
+
+    var body: some View {
+        IslandView(presenter: activity.presenter, island: activity.islandState, actions: activity.cardActions, pending: activity.pending,
+                   toggle: { activity.islandTapped() }, openFirst: { activity.islandOpenFirst() })
+            .followsWindow()
+    }
 }
 
 /// The card, redrawn as the activity changes; nothing while it is closed (its spinners stop with it).

@@ -34,6 +34,44 @@ enum LivePreview {
         for (name, p) in cards {
             try write(Wall { LiveCard(presenter: p) }, to: directory.appendingPathComponent("live-card-\(name).png"))
         }
+        // The island around the notch (LiveIsland.swift, user #333): a MacBook's notch, and a screen without one.
+        let screens: [(String, IslandMetrics)] = [("notch", IslandMetrics(notchWidth: 185, barHeight: 32)), ("bar", IslandMetrics(notchWidth: 0, barHeight: 24))]
+        for (screen, metrics) in screens {
+            for (name, p) in bars {
+                try write(Top(presenter: p, metrics: metrics, open: false), to: directory.appendingPathComponent("live-island-\(screen)-\(name).png"))
+            }
+            for (name, p) in cards where ["terminal", "busy-3", "done"].contains(name) {
+                try write(Top(presenter: p, metrics: metrics, open: true), to: directory.appendingPathComponent("live-island-\(screen)-open-\(name).png"))
+            }
+        }
+    }
+
+    /// The top of a screen: the island hanging from it over a wallpaper, compact or open.
+    private struct Top: View {
+        let presenter: LivePresenter
+        let metrics: IslandMetrics
+        let open: Bool
+
+        var body: some View {
+            let island = IslandState()
+            island.metrics = metrics
+            island.shown = true
+            island.hovered = open
+            if open {
+                let card = NSHostingView(rootView: LiveCard(presenter: presenter, inIsland: true).fixedSize(horizontal: false, vertical: true))
+                island.cardHeight = card.fittingSize.height
+            }
+            if !metrics.hasNotch {
+                let bar = NSHostingView(rootView: HStack(spacing: 10) { LiveMark(look: presenter.look); Text("Allow?").font(.system(size: 12, weight: .semibold)) })
+                island.contentWidth = bar.fittingSize.width
+            }
+            return ZStack(alignment: .top) {
+                LinearGradient(colors: [Color(red: 0.36, green: 0.42, blue: 0.58), Color(red: 0.13, green: 0.16, blue: 0.27)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                Rectangle().fill(Color.black.opacity(0.18)).frame(height: metrics.barHeight)
+                IslandView(presenter: presenter, island: island, still: true)
+            }
+            .frame(width: 520, height: open || presenter.isOpen ? 340 : 70)
+        }
     }
 
     /// Seen once empty (the app's start), then with these rows: nothing counts as new, the card is drawn as opened.
