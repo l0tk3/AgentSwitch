@@ -20,6 +20,14 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -411,10 +419,26 @@ private fun AgentTile(id: String, name: String, on: Boolean, installed: Boolean,
  * typed in (the system's caret then takes over), a rule under it; a round field in the classic look. A folder is a
  * path: `style` is code in New, mono where the Swift says so.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun FolderPrompt(value: String, onChange: (String) -> Unit, style: TextStyle, classic: Boolean = LocalLook.current.isClassic) {
     var focused by remember { mutableStateOf(false) }
-    Column {
+    // zsh-like completion of the folder being typed (path-completion/brief.md): the Mac's own folders, read while the
+    // line is open, offered under it.
+    val api = LocalAppModel.current.api
+    val completion = remember(api) { FolderCompletion(api) }
+    // The text with its caret: a folder taken (or one chosen below) puts the caret at its end.
+    var field by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+    val shown = if (field.text == value) field else TextFieldValue(value, TextRange(value.length))
+    fun write(text: String) { field = TextFieldValue(text, TextRange(text.length)); onChange(text) }
+    FolderCompletionLoader(completion, value, focused)
+    // The strip opens under the line, where the keyboard may be: the page scrolls it into sight.
+    val sight = remember { BringIntoViewRequester() }
+    val strip = focused && completion.shown
+    // Again as the keyboard rises (it takes the room the strip had).
+    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(strip, completion.list, keyboard) { if (strip) { delay(80); sight.bringIntoView() } }
+    Column(Modifier.bringIntoViewRequester(sight)) {
         Row(
             Modifier.fillMaxWidth().then(if (classic) Modifier.grounded(Theme.panel, 10.dp).padding(horizontal = 12.dp, vertical = 10.dp) else Modifier.padding(vertical = 8.dp)),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -422,9 +446,27 @@ fun FolderPrompt(value: String, onChange: (String) -> Unit, style: TextStyle, cl
             if (classic) LookSymbolIcon(LookSymbol.Folder, side = 14.dp, color = Theme.inkDim)
             else Text("❯", color = Theme.signal, style = mono(14))
             Box(Modifier.weight(1f).clipToBounds()) {
-                PlainField(
-                    value, onChange, Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }, placeholder = "~/project", style = style,
+                BasicTextField(
+                    shown,
+                    { next ->
+                        field = next
+                        if (next.text != value) { completion.typed(next.text); onChange(next.text) }
+                    },
+                    Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent { e ->
+                        when (val r = completion.key(e, shown.text, atEnd = shown.selection.collapsed && shown.selection.end == shown.text.length)) {
+                            FolderCompletion.Result.Pass -> false
+                            FolderCompletion.Result.Used -> true
+                            is FolderCompletion.Result.Write -> { write(r.text); true }
+                        }
+                    },
+                    singleLine = true, textStyle = style.copy(color = Theme.ink), cursorBrush = SolidColor(Theme.signal),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
+                    decorationBox = { inner ->
+                        Box {
+                            if (shown.text.isEmpty()) Text("~/project", color = Theme.inkDim, style = style, maxLines = 1)
+                            inner()
+                        }
+                    },
                 )
                 // The prompt's block caret after the text while it is not being typed in.
                 if (!focused && !classic) {
@@ -436,5 +478,6 @@ fun FolderPrompt(value: String, onChange: (String) -> Unit, style: TextStyle, cl
             }
         }
         if (!classic) HairRule()
+        if (strip) FolderCompletionStrip(completion, mono(13)) { name -> write(completion.take(name)) }
     }
 }
