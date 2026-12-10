@@ -908,7 +908,7 @@ struct RoomFailedBox: View {
                 .help("让它接着做：在它的终端里发一句 continue。")
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.failed.opacity(0.12)))
+        .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Color.failed.opacity(0.12)))
     }
 }
 

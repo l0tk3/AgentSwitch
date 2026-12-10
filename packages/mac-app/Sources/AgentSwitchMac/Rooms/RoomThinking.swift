@@ -86,7 +86,7 @@ struct RoomThinkingSheet: View {
         case .user:
             Text(item.text).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineLimit(6)
                 .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Look.raised))
+                .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Look.raised))
         case .answer, .note:
             Text(item.text).font(.system(size: 13, design: item.thinking ? .default : .default)).italic(item.thinking)
                 .foregroundStyle(item.thinking ? Look.ink2 : Look.ink).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -103,7 +103,7 @@ struct RoomThinkingSheet: View {
             // What it thought: the point of this sheet, in full — set off by a quiet line at its side, as a quote is
             // (user #354: 脑子有点难看).
             HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 1).fill(Look.ink2.opacity(0.35)).frame(width: 2)
+                Capsule().fill(Look.ink2.opacity(0.35)).frame(width: 2)
                 Text(step.text).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             .padding(.leading, 7)

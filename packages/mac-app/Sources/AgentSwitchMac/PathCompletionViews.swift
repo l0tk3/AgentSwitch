@@ -194,8 +194,8 @@ struct PathCompletionList: View {
                 .onChange(of: completer.highlight) { _, lit in if let lit { proxy.scrollTo(lit) } }
             }
             .background(Look.panel)
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Look.line, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: Look.controlRadius).strokeBorder(Look.line, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: Look.controlRadius))
         }
     }
 

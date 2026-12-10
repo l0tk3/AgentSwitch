@@ -68,7 +68,7 @@ struct RoomStagePanel: View {
                     }
                     .foregroundStyle(on ? Look.ink : Look.ink2)
                     .padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(on ? Look.raised : Color.clear))
+                    .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(on ? Look.raised : Color.clear))
                     .contentShape(Rectangle())
                     .onTapGesture { model.stageSelected = item.id }
                     .help("\(item.title) · \(item.whoPut)")
@@ -108,7 +108,7 @@ private struct StageTabView: View {
                     let fit = Self.fit(CGSize(width: frame.width, height: frame.height), in: geo.size)
                     Image(nsImage: picture).resizable().interpolation(.high)
                         .frame(width: fit.width, height: fit.height)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous))
                         .position(x: fit.midX, y: fit.midY)
                     if let action, let box = action.box {
                         let k = fit.width / max(frame.viewportWidth, 1)
@@ -166,7 +166,7 @@ private struct StagePointer: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 5).strokeBorder(Color.purple.opacity(0.9), lineWidth: 2)
+            RoundedRectangle(cornerRadius: Look.controlRadius / 2).strokeBorder(Color.purple.opacity(0.9), lineWidth: 2)
                 .frame(width: max(rect.width, 8), height: max(rect.height, 8))
                 .offset(x: rect.minX, y: rect.minY)
             Circle().strokeBorder(Color.purple.opacity(ripple ? 0 : 0.6), lineWidth: 2)
@@ -224,7 +224,7 @@ private struct StageTerminalView: View {
             }
             .defaultScrollAnchor(.bottom)
         }
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.black.opacity(0.35)))
+        .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Color.black.opacity(0.35)))
         .overlay(alignment: .topTrailing) {
             if screen?.status == "exited" { Text("已结束").font(.system(size: 11)).foregroundStyle(Look.faint).padding(8) }
             else if let failed { Text(failed).font(.system(size: 11)).foregroundStyle(Color.failed).padding(8) }
@@ -352,11 +352,11 @@ private struct StageMarkdown: View {
                 case .bullet(let s):
                     HStack(alignment: .firstTextBaseline, spacing: 7) { Text("•").foregroundStyle(Look.ink2); inline(s).foregroundStyle(Look.ink) }.font(.system(size: 13))
                 case .quote(let s):
-                    HStack(spacing: 9) { RoundedRectangle(cornerRadius: 1).fill(Look.ink2.opacity(0.4)).frame(width: 2); inline(s).font(.system(size: 13)).foregroundStyle(Look.ink2) }
+                    HStack(spacing: 9) { Capsule().fill(Look.ink2.opacity(0.4)).frame(width: 2); inline(s).font(.system(size: 13)).foregroundStyle(Look.ink2) }
                         .fixedSize(horizontal: false, vertical: true)
                 case .code(let s):
                     Text(s).font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.ink).padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.3)))
+                        .background(RoundedRectangle(cornerRadius: Look.controlRadius).fill(Color.black.opacity(0.3)))
                 case .paragraph(let s):
                     inline(s).font(.system(size: 13)).foregroundStyle(Look.ink).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                 case .gap:

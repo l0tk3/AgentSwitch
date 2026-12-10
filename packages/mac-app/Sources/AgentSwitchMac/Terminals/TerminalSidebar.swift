@@ -154,8 +154,8 @@ private struct FoldersButton: View {
                            takesFocusAtFirst: true, onSubmit: show, onCancel: { open = false }, completion: completion)
                     .onAppear { completion.client = model.client }
                     .padding(.horizontal, 6).padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Look.ground))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Look.line, lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: Look.controlRadius).fill(Look.ground))
+                    .overlay(RoundedRectangle(cornerRadius: Look.controlRadius).strokeBorder(Look.line, lineWidth: 1))
                     .frame(width: 280)
                 // The system's panel shows this Mac's folders (2026-11-13, user: 当我在连接远程节点的时候点这个地方弹出来的是
                 // 我本机的文件夹？ — a folder picked there was this Mac's path, sent to the node as one of its own): on

@@ -164,10 +164,10 @@ struct RoomsDemo {
         ]
         let size = NSSize(width: 1280, height: 800)
         let image = NSImage(size: size, flipped: true) { rect in
-            NSColor(white: 0.97, alpha: 1).setFill(); rect.fill()
+            NSColor.windowBackgroundColor.setFill(); rect.fill()
             NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 1280, height: 64).fill()
-            let title: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 22), .foregroundColor: NSColor(white: 0.15, alpha: 1)]
-            let body: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 20), .foregroundColor: NSColor(white: 0.3, alpha: 1)]
+            let title: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 22), .foregroundColor: NSColor.labelColor]
+            let body: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 20), .foregroundColor: NSColor.secondaryLabelColor]
             "Shop Admin  /  退款申请".draw(at: NSPoint(x: 32, y: 20), withAttributes: title)
             NSColor.white.setFill()
             NSBezierPath(roundedRect: NSRect(x: 32, y: 96, width: 1216, height: 120), xRadius: 12, yRadius: 12).fill()

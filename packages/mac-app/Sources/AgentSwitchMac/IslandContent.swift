@@ -58,9 +58,9 @@ struct IslandRoomPicture: View {
         if i < faces.count {
             RoomFaceView(seat: RoomSeat(handle: faces[i].handle, face: faces[i].face, avatar: faces[i].avatar), side: cell, cell: max(1.5, (cell - 4) / 5))
                 .environment(\.interfaceLook, .classic)
-                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Look.controlRadius / 2, style: .continuous))
         } else {
-            Color.white.opacity(0.08).frame(width: cell, height: cell).clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            Color.white.opacity(0.08).frame(width: cell, height: cell).clipShape(RoundedRectangle(cornerRadius: Look.controlRadius / 2, style: .continuous))
         }
     }
 }
@@ -101,7 +101,7 @@ struct IslandBadge: View {
             .foregroundStyle(.white)
             .padding(.horizontal, count > 9 ? 5 : 0)
             .frame(minWidth: 17, minHeight: 17)
-            .background(Capsule().fill(hot ? Color(red: 1, green: 0.27, blue: 0.23) : Color.white.opacity(0.22)))
+            .background(Capsule().fill(hot ? LiveLook.failed : Color.white.opacity(0.22)))
     }
 }
 
@@ -245,7 +245,7 @@ struct IslandContent: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Color.white.opacity(0.08)))
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
                     IslandButton(title: "拒绝") { actions.card.decide(row, false) }

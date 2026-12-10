@@ -81,7 +81,7 @@ enum LivePreview {
                 island.contentWidth = bar.fittingSize.width
             }
             return ZStack(alignment: .top) {
-                LinearGradient(colors: [Color(red: 0.36, green: 0.42, blue: 0.58), Color(red: 0.13, green: 0.16, blue: 0.27)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                LinearGradient(colors: [Color.indigo.opacity(0.55), Color.black.opacity(0.9)], startPoint: .topLeading, endPoint: .bottomTrailing)
                 Rectangle().fill(Color.black.opacity(0.18)).frame(height: metrics.barHeight)
                 IslandView(presenter: presenter, island: island, still: true)
             }
