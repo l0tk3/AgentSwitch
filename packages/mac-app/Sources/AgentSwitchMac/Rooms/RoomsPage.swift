@@ -346,6 +346,12 @@ private struct RoomsList: View {
     private func rows(_ rooms: [RoomSummary]) -> some View {
         ForEach(rooms) { room in
             RoomListRow(room: room, current: room.id == model.selected) { model.selected = room.id }
+                .contextMenu {
+                    // Pinned to the top of its group (user #371); the dispatch desk is first anyway.
+                    if !room.desk {
+                        Button(room.pinned ? "Unpin" : "Pin to Top") { model.setPinned(!room.pinned, room: room.id) }
+                    }
+                }
         }
     }
 
@@ -456,6 +462,9 @@ private struct RoomListRow: View {
                 Text(room.name).mono(13, weight: look.isClassic ? (fresh || current ? .semibold : .medium) : .regular)
                     .foregroundStyle(fresh || current ? Look.ink : Look.ink2).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
+                if room.pinned, !room.desk {
+                    LookGlyph(glyph: "⊤", symbol: "pin.fill", size: 10).foregroundStyle(Look.faint).rotationEffect(.degrees(look.isClassic ? 45 : 0)).help("已置顶（右键取消）")
+                }
                 if room.paused { Text("Paused").mono(11).foregroundStyle(Look.faint) }
                 // Someone in it is at work (user #269).
                 if room.working > 0, !room.paused {
@@ -714,6 +723,9 @@ private struct RoomView: View {
                 Button("Passwords…") { PasswordsOpener.showRoom(model.nodeId, room.room.id, room.room.name) }
                 Button(room.notes == nil ? "Notes…" : "Notes · \(room.notes!.who)…") { model.open(.notes) }
                 Divider()
+                if room.room.desk != true, let summary = model.summary {
+                    Button(summary.pinned ? "Unpin Channel" : "Pin Channel to Top") { model.setPinned(!summary.pinned, room: summary.id) }
+                }
                 Button("Export Channel…") { model.exportRoom() }
                 Menu("Move to Node") {
                     let targets = moveTargets

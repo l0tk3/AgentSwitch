@@ -710,6 +710,15 @@ final class RoomsModel {
         }
     }
 
+    /// A channel pinned to the top of the list, or not (user #371).
+    func setPinned(_ pinned: Bool, room id: String) {
+        guard !demo else { return }
+        Task {
+            do { try await client().updateRoom(id, pinned: pinned); problem = nil } catch { problem = Self.say(error) }
+            await loadList()
+        }
+    }
+
     func setPaused(_ paused: Bool) {
         guard let id = selected else { return }
         act { try await $0.updateRoom(id, paused: paused) }

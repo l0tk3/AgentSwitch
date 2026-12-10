@@ -514,8 +514,10 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
     public let byDesk: Bool
     /// How many of its sessions are at work now (user #269); 0 from a service that does not say.
     public let working: Int
+    /// Pinned by the user (user #371): listed first, the latest pinned first; the service sorts them.
+    public let pinned: Bool
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, members, last, unread, forYou, rounds, terminals, attention, desk, byDesk, working }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, members, last, unread, forYou, rounds, terminals, attention, desk, byDesk, working, pinnedAt }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -533,6 +535,7 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
         desk = (try? c.decodeIfPresent(Bool.self, forKey: .desk)) ?? false
         byDesk = (try? c.decodeIfPresent(Bool.self, forKey: .byDesk)) ?? false
         working = (try? c.decodeIfPresent(Int.self, forKey: .working)) ?? 0
+        pinned = (try? c.decodeIfPresent(Double.self, forKey: .pinnedAt)) != nil
     }
 
     /// The list's second line: who said the last thing and what, on one line; the topic before anything is said.
@@ -1069,8 +1072,9 @@ public extension DaemonClient {
         _ = try await call("PATCH", "/rooms/\(DaemonClient.segment(id))", body: Data(#"{"endsAt":null}"#.utf8), timeout: 10)
     }
 
-    func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil) async throws {
+    func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil, pinned: Bool? = nil) async throws {
         var object: [String: Any] = [:]
+        if let pinned { object["pinned"] = pinned }
         if let name { object["name"] = name }
         if let topic { object["topic"] = topic }
         if let paused { object["paused"] = paused }

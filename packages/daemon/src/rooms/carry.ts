@@ -60,7 +60,7 @@ function portable(room: Room, avatarOf: (seat: Seat) => ReturnType<RoomStore["av
       ...(s.kind === "session" ? { imported: { node: s.imported?.node ?? "", at: s.imported?.at ?? 0, ...(avatar ? { avatar } : {}) } } : {}),
     };
   });
-  const { desk: _desk, byDesk: _byDesk, endsAt: _endsAt, endsTold: _endsTold, ...rest } = room;
+  const { desk: _desk, byDesk: _byDesk, endsAt: _endsAt, endsTold: _endsTold, pinnedAt: _pinnedAt, ...rest } = room;
   return { ...rest, seats, claims: [], reads: {}, receipts: {} };
 }
 

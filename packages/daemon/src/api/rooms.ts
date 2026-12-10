@@ -133,7 +133,7 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
 
 const Create = z.object({ name: z.string().max(MAX_NAME * 4), topic: z.string().max(MAX_TOPIC * 4).optional(), terminals: z.array(z.string().min(1).max(100)).max(16).optional() }).strict();
 // `endsAt`: the room's lifetime (rooms/lifetime.ts, user #252) — null takes it off; a time sets it (5 minutes to 30 days on).
-const Update = z.object({ name: z.string().max(MAX_NAME * 4).optional(), topic: z.string().max(MAX_TOPIC * 4).optional(), paused: z.boolean().optional(), roundsLimit: z.number().int().min(2).max(100).optional(), endsAt: z.number().int().nullable().optional() }).strict();
+const Update = z.object({ name: z.string().max(MAX_NAME * 4).optional(), topic: z.string().max(MAX_TOPIC * 4).optional(), paused: z.boolean().optional(), roundsLimit: z.number().int().min(2).max(100).optional(), endsAt: z.number().int().nullable().optional(), pinned: z.boolean().optional() }).strict();
 const AddSeat = z.object({ terminal: z.string().min(1).max(100), canAdd: z.boolean().optional() }).strict();
 const SetSeat = z.object({ canAdd: z.boolean().optional(), muted: z.boolean().optional(), name: z.string().min(1).max(100).optional(), rewindSeen: z.literal(true).optional() }).strict()
   .refine((o) => o.canAdd !== undefined || o.muted !== undefined || o.name !== undefined || o.rewindSeen !== undefined, "nothing to change");
@@ -208,6 +208,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       ...(room.desk ? { desk: true } : {}),
       ...(room.byDesk ? { byDesk: true } : {}),
       ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }),
+      ...(room.pinnedAt === undefined ? {} : { pinnedAt: room.pinnedAt }),
       members: seats.length,
       // The sessions seated here: a screen that offers sessions to seat says which rooms each already sits in
       // (it may sit in several).
@@ -411,7 +412,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         const left = o.endsAt - Date.now();
         if (left < LIFETIME_MIN_MS - 60_000 || left > LIFETIME_MAX_MS + 60_000) return c.json({ error: "自动解散的时间要在 5 分钟到 30 天之后。" }, 400);
       }
-      const room = rooms.update(c.req.param("id"), { ...(o.name === undefined ? {} : { name: o.name }), ...(o.topic === undefined ? {} : { topic: o.topic }), ...(o.paused === undefined ? {} : { paused: o.paused }), ...(o.roundsLimit === undefined ? {} : { roundsLimit: o.roundsLimit }), ...(o.endsAt === undefined ? {} : { endsAt: o.endsAt }) });
+      const room = rooms.update(c.req.param("id"), { ...(o.name === undefined ? {} : { name: o.name }), ...(o.topic === undefined ? {} : { topic: o.topic }), ...(o.paused === undefined ? {} : { paused: o.paused }), ...(o.roundsLimit === undefined ? {} : { roundsLimit: o.roundsLimit }), ...(o.endsAt === undefined ? {} : { endsAt: o.endsAt }), ...(o.pinned === undefined ? {} : { pinned: o.pinned }) });
       deps.roomsChanged?.(room.id);
       return c.json({ room: summary(room) });
     } catch (err) { return refused(c, err); }

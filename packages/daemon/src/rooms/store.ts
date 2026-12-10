@@ -184,6 +184,8 @@ export type Room = {
   readonly desk?: true;
   /** Made by the dispatch (user #500): listed with the desk, under Dispatch. */
   readonly byDesk?: true;
+  /** Pinned by the user (user #371: 我可以把某个 topic 置顶): when, listed before the others, the latest pinned first. */
+  readonly pinnedAt?: number;
   /** When it is dissolved by itself (its lifetime, user #252, 2026-12-08): set by the dispatch, taken off by the user.
    *  Absent: it stays until someone dissolves it. */
   readonly endsAt?: number;
@@ -343,9 +345,9 @@ export class RoomStore {
 
   // ---- reading
 
-  /** The newest talked-in first. */
+  /** The pinned first, the latest pinned first (user #371); then the newest talked-in. */
   list(): Room[] {
-    return [...this.all().values()].sort((a, b) => this.lastAt(b) - this.lastAt(a));
+    return [...this.all().values()].sort((a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || this.lastAt(b) - this.lastAt(a));
   }
 
   get(id: string): Room {
@@ -459,17 +461,18 @@ export class RoomStore {
     return room;
   }
 
-  update(id: string, o: { readonly name?: string; readonly topic?: string; readonly paused?: boolean; readonly roundsLimit?: number; readonly endsAt?: number | null }): Room {
+  update(id: string, o: { readonly name?: string; readonly topic?: string; readonly paused?: boolean; readonly roundsLimit?: number; readonly endsAt?: number | null; readonly pinned?: boolean }): Room {
     const room = this.get(id);
     const name = o.name === undefined ? room.name : clean(o.name, MAX_NAME);
     if (!name) throw new RoomError(400, "房间要有名字");
     if (typeof o.endsAt === "number" && room.desk) throw new RoomError(409, "调度台不会自己解散。");
     const roundsLimit = o.roundsLimit === undefined ? room.roundsLimit : Math.min(Math.max(Math.floor(o.roundsLimit), 2), 100);
     // A new end, or none: told again before it (`endsTold` goes).
-    const { endsAt: _endsAt, endsTold: _endsTold, ...rest } = room;
+    const { endsAt: _endsAt, endsTold: _endsTold, pinnedAt: _pinnedAt, ...rest } = room;
+    const pin = o.pinned === undefined ? (room.pinnedAt === undefined ? {} : { pinnedAt: room.pinnedAt }) : o.pinned ? { pinnedAt: room.pinnedAt ?? this.now() } : {};
     const ends = o.endsAt === undefined ? (room.endsAt === undefined ? {} : { endsAt: room.endsAt, ...(room.endsTold ? { endsTold: true as const } : {}) })
       : o.endsAt === null ? {} : { endsAt: o.endsAt };
-    return this.save({ ...rest, ...ends, name, topic: o.topic === undefined ? room.topic : clean(o.topic, MAX_TOPIC), paused: o.paused ?? room.paused, roundsLimit });
+    return this.save({ ...rest, ...ends, ...pin, name, topic: o.topic === undefined ? room.topic : clean(o.topic, MAX_TOPIC), paused: o.paused ?? room.paused, roundsLimit });
   }
 
   /** The room has been told that it ends at its `endsAt`. */
@@ -1229,7 +1232,7 @@ export function roomFrom(v: unknown): Room | null {
   }
   return {
     id: o.id, name: o.name, topic: str(o.topic) ? o.topic : "", createdAt: num(o.createdAt) ? o.createdAt : 0, createdBy: str(o.createdBy) ? o.createdBy : YOU,
-    paused: o.paused === true, ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), ...(num(o.endsAt) && o.desk !== true ? { endsAt: o.endsAt, ...(o.endsTold === true ? { endsTold: true as const } : {}) } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, readSeq: num(o.readSeq) ? o.readSeq : 0,
+    paused: o.paused === true, ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), ...(num(o.pinnedAt) ? { pinnedAt: o.pinnedAt } : {}), ...(num(o.endsAt) && o.desk !== true ? { endsAt: o.endsAt, ...(o.endsTold === true ? { endsTold: true as const } : {}) } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, readSeq: num(o.readSeq) ? o.readSeq : 0,
     roundsLimit: num(o.roundsLimit) ? o.roundsLimit : ROUNDS_LIMIT, roundsFrom: num(o.roundsFrom) ? o.roundsFrom : 0, receipts,
     notes: n && str(n.text) && num(n.at) ? { text: n.text, at: n.at, by: str(n.by) ? n.by : YOU } : null,
     tasks, lastTask: Math.max(num(o.lastTask) ? o.lastTask : 0, ...tasks.map((t) => t.n)), claims, stats, taskStats: statsFrom(o.taskStats), readsFrom: num(o.readsFrom) ? o.readsFrom : (num(o.lastSeq) ? o.lastSeq : 0), reads: Object.fromEntries(Object.entries((o.reads ?? {}) as Record<string, unknown>).filter(([seq, v]) => /^\d+$/.test(seq) && Array.isArray(v)).map(([seq, v]) => [seq, (v as unknown[]).filter(str)])), renames: Object.fromEntries(Object.entries((o.renames ?? {}) as Record<string, unknown>).filter((e): e is [string, string] => str(e[1]))),
