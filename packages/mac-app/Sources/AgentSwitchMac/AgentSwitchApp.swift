@@ -70,6 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  watchingRooms: { [weak self] in self?.mainWindows.watchingRooms ?? [] })
     /// Which of our windows are open: the Dock icon shows while any is.
     private var openWindows: Set<String> = []
+    /// The last of our windows that had the keyboard (a node's main window, a terminal's own, Settings…): what the Dock
+    /// icon brings forward (user #357: 点 Dock 图标应该把最后一次活跃的窗口带到台前，不是本机的窗口).
+    private weak var lastActive: NSWindow?
+    private var keyObserver: NSObjectProtocol?
     private var signalSources: [DispatchSourceSignal] = []
     private var lookObserver: NSObjectProtocol?
     /// The last page shown in a profile's browser that its window was brought forward for (`LiveSnapshot.Shown.at`).
@@ -121,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        watchKeyWindows()
         #if DEBUG
         if let directory = DesignPreview.directory {
             DesignPreview.run(model: model, into: directory)
@@ -400,8 +405,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Clicking the Dock icon (or opening the app again from Finder) brings up the main window on the page it showed
     /// last (Dispatch the first time); the settings window while the service is not up.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let window = lastActive, Self.reopens(window), window.isVisible || window.isMiniaturized {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return true
+        }
         if model.daemonReady { mainWindows.show() } else { settings.show(nil) }
         return true
+    }
+
+    /// A window the Dock icon brings back: a real one, not a panel (the island, the Live Activity's card) or a sheet.
+    static func reopens(_ window: NSWindow) -> Bool {
+        !(window is NSPanel) && window.canBecomeKey && window.sheetParent == nil && window.styleMask.contains(.titled)
+    }
+
+    /// Follows which of our windows has the keyboard.
+    private func watchKeyWindows() {
+        guard keyObserver == nil else { return }
+        keyObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+            let number = (note.object as? NSWindow)?.windowNumber
+            MainActor.assumeIsolated {
+                guard let number, let window = NSApp.window(withWindowNumber: number), Self.reopens(window) else { return }
+                self?.lastActive = window
+            }
+        }
     }
 
     /// Our own quit (menu, signals): stop the children first, then terminate with nothing left to wait for.
