@@ -55,6 +55,8 @@ export type Cut = {
   readonly at: number | null;
   /** The messages the first line that goes handed it (what a refused reply answered). */
   readonly first: readonly number[];
+  /** It had them by reading the room itself (room_read), not handed. */
+  readonly read?: true;
 };
 
 function cutAt(lines: readonly string[], line: number, room: string): Cut {
@@ -94,18 +96,30 @@ export function cutBeforeSent(lines: readonly string[], room: string, seq: numbe
   for (const line of lines) {
     if (!line.includes(raw)) continue;
     const e = parse(line);
-    const c = obj(e?.message).content;
-    if (e?.type !== "user" || !Array.isArray(c)) continue;
-    const r = c.map(obj).find((p) => p.type === "tool_result" && (typeof p.content === "string" ? p.content : Array.isArray(p.content) ? p.content.map((x) => str(obj(x).text)).join("\n") : "").includes(said));
-    if (r) { call = str(r.tool_use_id); break; }
+    const r = e ? results(e).find((x) => x.text.includes(said)) : undefined;
+    if (r) { call = r.id; break; }
   }
-  if (!call) return null;
+  return call ? cutBeforeCall(lines, room, call) : null;
+}
+
+/** The tool results a line hands back, by their call's id. */
+function results(e: Json): { readonly id: string; readonly text: string }[] {
+  const c = obj(e.message).content;
+  if (e.type !== "user" || !Array.isArray(c)) return [];
+  return c.map(obj).filter((p) => p.type === "tool_result").map((p) => ({
+    id: str(p.tool_use_id),
+    text: typeof p.content === "string" ? p.content : Array.isArray(p.content) ? p.content.map((x) => str(obj(x).text)).join("\n") : "",
+  }));
+}
+
+/** From the reply that made call `call`: one reply is written as several lines (its text, each call), each with the
+ *  same message id — from its first. */
+function cutBeforeCall(lines: readonly string[], room: string, call: string): Cut | null {
   for (let i = 0; i < lines.length; i++) {
     if (!lines[i]!.includes(call)) continue;
     const e = parse(lines[i]!);
     const c = obj(e?.message).content;
     if (e?.type !== "assistant" || !Array.isArray(c) || !c.some((p) => obj(p).type === "tool_use" && obj(p).id === call)) continue;
-    // One reply is written as several lines (its text, each call), each with the same message id: from its first.
     const id = str(obj(e.message).id);
     let first = i;
     for (let j = i - 1; j >= 0 && id; j--) {
@@ -114,6 +128,49 @@ export function cutBeforeSent(lines: readonly string[], room: string, seq: numbe
       if (p.type === "assistant" && str(obj(p.message).id) === id) first = j; else break;
     }
     return cutAt(lines, first, room);
+  }
+  return null;
+}
+
+/** The agent's room_read calls (any MCP server's name for the tool), with what they asked. */
+function readCalls(lines: readonly string[]): Map<string, Json> {
+  const calls = new Map<string, Json>();
+  for (const line of lines) {
+    if (!line.includes("room_read")) continue;
+    const e = parse(line);
+    const c = obj(e?.message).content;
+    if (e?.type !== "assistant" || e.isSidechain === true || !Array.isArray(c)) continue;
+    for (const p of c.map(obj)) if (p.type === "tool_use" && /(^|__)room_read$/.test(str(p.name))) calls.set(str(p.id), obj(p.input));
+  }
+  return calls;
+}
+
+/** The messages of room `room` a line gives back from a room_read of the agent's own: a message whole, or a line of
+ *  an index (`#<seq> <time> @from…` at a line's start). One of another room it asked for by name is not this room's. */
+function readIn(e: Json, room: string, calls: ReadonlyMap<string, Json>): { readonly call: string; readonly seqs: number[] } | null {
+  if (e.isSidechain === true) return null;
+  for (const r of results(e)) {
+    const input = calls.get(r.id);
+    if (!input) continue;
+    const named = str(input.room).trim().toLowerCase();
+    const head = /^(?:Room )?"([^"\n]+)"/.exec(r.text)?.[1] ?? /^Nothing new in "([^"\n]+)"/.exec(r.text)?.[1];
+    if ((head && head !== room) || (!head && named && named !== room.toLowerCase())) continue;
+    const seqs = [...new Set([...r.text.matchAll(/(?:^|\n)#(\d+) \d/g)].map((m) => Number(m[1])))];
+    if (seqs.length) return { call: r.id, seqs };
+  }
+  return null;
+}
+
+/** Before the agent read message `seq` of room `room` itself, with room_read (user #390: one not named in it read it,
+ *  and its recall left that one as it was): from the reply that made the call. Null when it never did. */
+export function cutBeforeRead(lines: readonly string[], room: string, seq: number): Cut | null {
+  const calls = readCalls(lines);
+  if (!calls.size) return null;
+  for (const line of lines) {
+    if (!line.includes(`#${seq} `)) continue;
+    const e = parse(line);
+    const r = e ? readIn(e, room, calls) : null;
+    if (r?.seqs.includes(seq)) { const cut = cutBeforeCall(lines, room, r.call); return cut && { ...cut, first: [seq], read: true }; }
   }
   return null;
 }
@@ -135,11 +192,24 @@ export function refusedLast(lines: readonly string[]): { readonly line: number; 
 /** Before the room's message the refused reply was an answer to: the last one handed it before that reply, in the
  *  same stretch of work (a prompt the user typed in between makes it the user's, not the room's). */
 export function cutBeforeRefused(lines: readonly string[], room: string, refused: number): Cut | null {
+  // What it read of the room itself in that stretch, the earliest of it (user #390: one that read the room, said
+  // nothing and was refused was left as it was).
+  const calls = readCalls(lines);
+  let read: { readonly call: string; readonly seqs: number[] } | null = null;
+  const fromRead = (): Cut | null => {
+    if (!read) return null;
+    const cut = cutBeforeCall(lines, room, read.call);
+    return cut && { ...cut, first: read.seqs, read: true };
+  };
   for (let i = refused - 1; i >= 0; i--) {
     const e = parse(lines[i]!);
     if (!e) continue;
     const text = handed(e);
-    if (text === null) continue;
+    if (text === null) {
+      const r = calls.size ? readIn(e, room, calls) : null;
+      if (r) read = r;
+      continue;
+    }
     if (envelopes(room).test(text)) {
       // The first line that handed the same messages (the queue, the hook's answer, the prompt are written one after another).
       let first = i;
@@ -151,9 +221,9 @@ export function cutBeforeRefused(lines: readonly string[], room: string, refused
       }
       return cutAt(lines, first, room);
     }
-    if (e.type === "user" && !/\[Room |<task-notification|<system-reminder/.test(text)) return null;
+    if (e.type === "user" && !/\[Room |<task-notification|<system-reminder/.test(text)) return fromRead();
   }
-  return null;
+  return fromRead();
 }
 
 /** The record cut: the lines before `cut`, as session `id` — each line's `sessionId` says so, and what names the

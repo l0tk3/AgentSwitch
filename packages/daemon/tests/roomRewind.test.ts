@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { SeatRewind } from "../src/api/roomRewind.js";
-import { appendPiBranch, codexCutBeforeHanded, codexCutBeforeSent, cutBeforeHanded, cutBeforeRefused, cutBeforeSent, cutRecord, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, writeCodexCut } from "../src/rooms/rewind.js";
+import { appendPiBranch, codexCutBeforeHanded, codexCutBeforeSent, cutBeforeHanded, cutBeforeRead, cutBeforeRefused, cutBeforeSent, cutRecord, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, writeCodexCut } from "../src/rooms/rewind.js";
 import { RoomStore } from "../src/rooms/store.js";
 import type { TerminalHost, TerminalInfo } from "../src/terminals/host.js";
 
@@ -60,6 +60,29 @@ describe("cutting a record", () => {
   it("a refusal after a prompt the user typed is not the room's", () => {
     const typed = [...lines.slice(0, 8), JSON.stringify({ type: "user", uuid: "u9", message: { role: "user", content: "do this" } }), lines[8]!];
     expect(cutBeforeRefused(typed, "login", 9)).toBeNull();
+  });
+
+  // User #390: one not named read the room itself (room_read), said nothing, and was refused.
+  const reading = [
+    lines[0]!, lines[1]!,
+    JSON.stringify({ type: "user", uuid: "r0", sessionId: S, timestamp: at(10), message: { role: "user", content: "go on with the tests" } }),
+    JSON.stringify({ type: "assistant", uuid: "r1", sessionId: S, timestamp: at(11), message: { id: "m5", role: "assistant", content: [{ type: "text", text: "reading" }] } }),
+    JSON.stringify({ type: "assistant", uuid: "r2", sessionId: S, timestamp: at(11), message: { id: "m5", role: "assistant", content: [{ type: "tool_use", id: "toolu_r", name: "mcp__chatroom__room_read", input: {} }] } }),
+    JSON.stringify({ type: "user", uuid: "r3", sessionId: S, timestamp: at(12), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_r", content: [{ type: "text", text: 'Room "login". Unread by you: 2.\n\n#6 11-25 10:12 @you → @ui\nsomething\n\n#7 11-25 10:13 @ui\nmore' }] }] } }),
+    JSON.stringify({ type: "assistant", uuid: "r4", sessionId: S, timestamp: at(13), message: { id: "m6", role: "assistant", stop_reason: "refusal", content: [{ type: "text", text: "" }] } }),
+  ];
+
+  it("a message it read itself: back to before the reply that called room_read", () => {
+    const cut = cutBeforeRead(reading, "login", 6)!;
+    expect(cut).toMatchObject({ line: 3, first: [6], read: true });
+    expect(cutBeforeRead(reading, "login", 5)).toBeNull();
+    expect(cutBeforeRead(reading, "other", 6)).toBeNull();
+  });
+
+  it("a refusal after it read the room itself goes back to before the read", () => {
+    const cut = cutBeforeRefused(reading, "login", refusedLast(reading)!.line)!;
+    expect(cut).toMatchObject({ line: 3, first: [6, 7], read: true });
+    expect(cutBeforeRefused(reading, "other", 6)).toBeNull();
   });
 
   it("the cut record is a new session, without what named the newest prompt", () => {
@@ -145,6 +168,32 @@ describe("a member taken back", () => {
     const done = await rewind.recall(room.id, seq);
     expect(done.rewound).toEqual([{ handle: ui, ok: false, error: expect.any(String) }]);
     expect(done.told).toBeGreaterThan(seq);
+  });
+
+  it("recalling a message it was not named in but read itself (user #390): back to before it read it", async () => {
+    const { store, room, api, ui, rewind, path } = made();
+    expect(store.post(room.id, { from: "you", text: "for ui", to: [ui] }).seq).toBe(5);
+    store.markRead(room.id, api, [5]);
+    const read = [
+      { type: "assistant", uuid: "r2", sessionId: S, timestamp: at(20), message: { id: "m9", role: "assistant", content: [{ type: "tool_use", id: "toolu_r", name: "mcp__chatroom__room_read", input: { seq: 5 } }] } },
+      { type: "user", uuid: "r3", sessionId: S, timestamp: at(21), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_r", content: [{ type: "text", text: "#5 11-25 10:20 @you → @ui\nfor ui" }] }] } },
+    ].map((l) => JSON.stringify(l));
+    writeFileSync(path, `${[...readRecord(path).slice(0, 9), ...read].join("\n")}\n`);
+    const done = await rewind.recall(room.id, 5);
+    expect(done.rewound).toContainEqual({ handle: api, ok: true, terminal: "t9", again: [] });
+    expect(store.get(room.id).seats.find((s) => s.handle === api)!.terminal).toBe("t9");
+  });
+
+  it("its other rooms go on with it in the new terminal (user #392)", async () => {
+    const { store, room, api, rewind } = made();
+    const other = store.create({ name: "elsewhere" });
+    const there = store.seat(other.id, { terminal: "t1", was: { agent: "claude-code", name: "api", cwd: "/w", model: null, profile: null } }).handle;
+    store.note(other.id, there, { id: S, cwd: "/w" });
+    await rewind.recall(room.id, 3);
+    const mine = store.get(room.id).seats.find((s) => s.handle === api)!;
+    const seat = store.get(other.id).seats.find((s) => s.handle === there)!;
+    expect(seat.terminal).toBe("t9");
+    expect(seat.session!.id).toBe(mine.session!.id);
   });
 
   it("a refused reply: back to before the message it answered, which it is not given again; its face is marked", async () => {

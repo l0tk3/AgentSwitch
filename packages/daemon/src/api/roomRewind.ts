@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import type { Ask } from "./roomOrg.js";
 import { roomOrg } from "./roomOrg.js";
 import { resumeSeat } from "../rooms/kit.js";
-import { appendPiBranch, codexCutBeforeHanded, cutFrom, codexCutBeforeSent, cutBeforeHanded, cutBeforeRefused, cutBeforeSent, envelope, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, seqsOf, writeCodexCut, writeCut, type Cut, type FileBack } from "../rooms/rewind.js";
+import { appendPiBranch, codexCutBeforeHanded, cutFrom, codexCutBeforeSent, cutBeforeHanded, cutBeforeRead, cutBeforeRefused, cutBeforeSent, envelope, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, seqsOf, writeCodexCut, writeCut, type Cut, type FileBack } from "../rooms/rewind.js";
 import { RoomError, type RoomStore, type Seat, type SeatSession, type SeatWas } from "../rooms/store.js";
 import { YOU } from "../rooms/names.js";
 import type { TerminalHost, TerminalInfo } from "../terminals/host.js";
@@ -49,7 +49,8 @@ export type RewindDeps = {
 
 export type Rewound = { readonly handle: string; readonly ok: true; readonly terminal: string; readonly again: readonly number[] } | { readonly handle: string; readonly ok: false; readonly error: string };
 
-type How = { readonly kind: "handed" | "sent"; readonly seq: number } | { readonly kind: "refused" };
+/** `read`: it read the message itself with room_read, not named in it (user #390). */
+type How = { readonly kind: "handed" | "sent" | "read"; readonly seq: number } | { readonly kind: "refused" };
 
 const BUSY = new Set<string>();
 
@@ -89,6 +90,7 @@ export class SeatRewind {
         return { handle, ok: true, terminal, again, cut };
       };
       const missing = how.kind === "refused" ? "它被拒的回复不是在回群里的消息" : "它的对话记录里没有这条消息";
+      if (how.kind === "read" && agent !== "claude-code") return { handle, ok: false, error: "只有 Claude Code 能退回到它自己读群之前" };
 
       if (agent === "opencode") {
         if (how.kind === "refused" || !seat.terminal) return { handle, ok: false, error: missing };
@@ -109,10 +111,22 @@ export class SeatRewind {
       const { path, session, info } = this.recordOf(seat, agent);
       const org = roomOrg(this.d.callLocal);
       const stop = async () => { if (seat.terminal && info && info.status !== "exited") await org.stop(seat.terminal); };
+      // Where else it sits, by its terminal or its session (user #392: after a rewind its other rooms knew only the
+      // terminal that was closed): those seats go on in the new terminal too.
+      const elsewhere = this.d.rooms.list().flatMap((r) => r.id === roomId ? [] : r.seats
+        .filter((s) => s.kind === "session" && s.left === undefined && ((seat.terminal && s.terminal === seat.terminal) || s.session?.id === session.id))
+        .map((s) => ({ room: r.id, handle: s.handle, session: s.session ?? session })));
       const goOn = async (id: string) => {
         const next = { ...seat, session: { ...session, id } };
         const done = await resumeSeat(this.d.rooms, org, roomId, next, (t) => { const now = this.d.host()?.get(t); return now ? this.d.wasOf(now) : null; });
         this.d.rooms.note(roomId, handle, next.session);
+        for (const o of elsewhere) {
+          try {
+            this.d.rooms.rebind(o.room, o.handle, done.terminal, done.seat.was!);
+            this.d.rooms.note(o.room, o.handle, { ...o.session, id });
+            this.d.changed?.(o.room);
+          } catch { /* it left, or sits there another way now */ }
+        }
         return done.terminal;
       };
 
@@ -131,7 +145,9 @@ export class SeatRewind {
       const lines = readRecord(path);
       const cut = agent === "codex"
         ? (how.kind === "handed" ? codexCutBeforeHanded(lines, room.name, how.seq) : how.kind === "sent" ? codexCutBeforeSent(lines, room.name, how.seq) : null)
-        : how.kind === "handed" ? cutBeforeHanded(lines, room.name, how.seq)
+        // Handed, or read by itself before it came (a message it was named in it may read first).
+        : how.kind === "handed" ? cutBeforeHanded(lines, room.name, how.seq) ?? cutBeforeRead(lines, room.name, how.seq)
+        : how.kind === "read" ? cutBeforeRead(lines, room.name, how.seq)
         : how.kind === "sent" ? cutBeforeSent(lines, room.name, how.seq)
         : (() => { const r = refusedLast(lines); return r ? cutBeforeRefused(lines, room.name, r.line) : null; })();
       if (!cut) return { handle, ok: false, error: missing };
@@ -158,12 +174,15 @@ export class SeatRewind {
   async recall(roomId: string, seq: number): Promise<{ readonly reached: string[]; readonly withdrawn: string[]; readonly rewound: Rewound[]; readonly told?: number }> {
     const message = this.d.rooms.messages(roomId, { after: seq - 1, limit: 1 })[0];
     if (!message || message.seq !== seq) throw new RoomError(404, `没有 #${seq} 这条消息`);
+    // Who read it without being named in it (room_read; user #390): taken back too, to before it read it.
+    const readBy = this.d.rooms.get(roomId).reads[String(seq)] ?? [];
     const done = this.d.rooms.deleteMessage(roomId, seq);
     const rewound: Rewound[] = [];
     const room = this.d.rooms.get(roomId);
     const isSession = (h: string) => room.seats.some((s) => s.handle === h && s.kind === "session" && s.left === undefined);
     if (message.from !== YOU && isSession(message.from)) rewound.push(strip(await this.rewind(roomId, message.from, { kind: "sent", seq }, "recall")));
     for (const h of done.reached) if (h !== message.from && isSession(h)) rewound.push(strip(await this.rewind(roomId, h, { kind: "handed", seq }, "recall")));
+    for (const h of readBy) if (h !== message.from && !done.reached.includes(h) && isSession(h)) rewound.push(strip(await this.rewind(roomId, h, { kind: "read", seq }, "recall")));
     const tell = rewound.filter((r) => !r.ok && r.handle !== message.from).map((r) => r.handle);
     let told: number | undefined;
     if (tell.length) told = this.d.rooms.post(roomId, { from: YOU, text: `〔撤回〕#${seq} 已被删除，请忽略它说的内容。`, to: tell, expects: "none" }).seq;
@@ -188,8 +207,12 @@ export class SeatRewind {
       for (const { room, seat } of sits) {
         const done = await this.rewind(room.id, seat.handle, { kind: "refused" }, "safeguard");
         if (!done.ok) continue;
-        const what = done.cut?.first.length ? done.cut.first.map((n) => `#${n}`).join("、") : "群里的消息";
-        try { this.d.rooms.post(room.id, { from: seat.handle, text: `〔退回〕我回复 ${what} 时触发了 Claude 的 safeguard，已自动退回到收到它之前，它不会再送给我。`, expects: "none" }); } catch { /* muted: the mark on its face still says it */ }
+        const first = done.cut?.first ?? [];
+        const what = first.length ? `${first.slice(0, 6).map((n) => `#${n}`).join("、")}${first.length > 6 ? ` 等 ${first.length} 条` : ""}` : "群里的消息";
+        const text = done.cut?.read
+          ? `〔退回〕我读群里 ${what} 后触发了 Claude 的 safeguard，已自动退回到读它之前。`
+          : `〔退回〕我回复 ${what} 时触发了 Claude 的 safeguard，已自动退回到收到它之前，它不会再送给我。`;
+        try { this.d.rooms.post(room.id, { from: seat.handle, text, expects: "none" }); } catch { /* muted: the mark on its face still says it */ }
         this.d.changed?.(room.id);
         return;
       }
