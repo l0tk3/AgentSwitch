@@ -55,6 +55,18 @@ final class MainWindowState {
     /// File › Import Channel… (user #328): a room exported from another node, picked and made a room of the node shown.
     private(set) var importRoomRequests = 0
     func askImportRoom() { importRoomRequests += 1 }
+    /// A room asked for from outside the page (the island): its id, with a count so the same one asked twice is seen.
+    private(set) var roomRequest: (id: String, n: Int)?
+    func askOpenRoom(_ id: String) { roomRequest = (id, (roomRequest?.n ?? 0) + 1) }
+    /// The last request the page has taken: a page made after it was asked takes it once.
+    var roomRequestTaken = 0
+    func takeRoomRequest() -> String? {
+        guard let r = roomRequest, r.n > roomRequestTaken else { return nil }
+        roomRequestTaken = r.n
+        return r.id
+    }
+    /// The room the Chat Room page shows now (the island does not tell its messages).
+    var shownRoom: String?
 
     /// The status bar's right on Dispatch: how it stands.
     private(set) var deskStatus: [String] = []

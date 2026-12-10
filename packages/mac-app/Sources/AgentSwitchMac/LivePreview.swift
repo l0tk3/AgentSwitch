@@ -34,16 +34,31 @@ enum LivePreview {
         for (name, p) in cards {
             try write(Wall { LiveCard(presenter: p) }, to: directory.appendingPathComponent("live-card-\(name).png"))
         }
-        // The island around the notch (LiveIsland.swift, user #333): a MacBook's notch, and a screen without one.
+        // The island around the notch (LiveIsland.swift, user #333, #338, #340): a MacBook's notch, and a screen
+        // without one; members in rooms, the rooms, a room's message for you.
+        let islands: [(String, LivePresenter)] = [
+            ("busy", presenter([s.seated(s.bug, "alpha", 0), s.downloads], now: now)),
+            ("waiting", presenter([s.seated(s.terminal, "beta", 3), s.bug], now: now)),
+            ("mixed", presenter([s.seated(s.terminal, "beta", 3), s.seated(s.bug, "alpha", 0), s.downloads], now: now, rooms: [s.launch, s.docs])),
+            ("rooms", presenter([], now: now, rooms: [s.launch, s.docs])),
+            ("message", message(s, now: now)),
+            ("done", ended(s.done, now: now)),
+        ]
         let screens: [(String, IslandMetrics)] = [("notch", IslandMetrics(notchWidth: 185, barHeight: 32)), ("bar", IslandMetrics(notchWidth: 0, barHeight: 24))]
         for (screen, metrics) in screens {
-            for (name, p) in bars {
+            for (name, p) in islands {
                 try write(Top(presenter: p, metrics: metrics, open: false), to: directory.appendingPathComponent("live-island-\(screen)-\(name).png"))
-            }
-            for (name, p) in cards where ["terminal", "busy-3", "done"].contains(name) {
                 try write(Top(presenter: p, metrics: metrics, open: true), to: directory.appendingPathComponent("live-island-\(screen)-open-\(name).png"))
             }
         }
+    }
+
+    /// A room's message for you just came: seen once before it, then with it.
+    private static func message(_ s: Samples, now: Date) -> LivePresenter {
+        var p = LivePresenter()
+        p.receive(LiveSnapshot(rows: [], now: now, rooms: [s.launchBefore]), at: now)
+        p.receive(LiveSnapshot(rows: [], now: now, rooms: [s.launch]), at: now)
+        return p
     }
 
     /// The top of a screen: the island hanging from it over a wallpaper, compact or open.
@@ -70,14 +85,14 @@ enum LivePreview {
                 Rectangle().fill(Color.black.opacity(0.18)).frame(height: metrics.barHeight)
                 IslandView(presenter: presenter, island: island, still: true)
             }
-            .frame(width: 520, height: open || presenter.isOpen ? 340 : 70)
+            .frame(width: 520, height: open || presenter.isOpen ? 560 : 70)
         }
     }
 
     /// Seen once empty (the app's start), then with these rows: nothing counts as new, the card is drawn as opened.
-    private static func presenter(_ rows: [LiveSnapshot.Row], now: Date) -> LivePresenter {
+    private static func presenter(_ rows: [LiveSnapshot.Row], now: Date, rooms: [LiveSnapshot.RoomLine] = []) -> LivePresenter {
         var p = LivePresenter()
-        p.receive(LiveSnapshot(rows: rows, now: now), at: now)
+        p.receive(LiveSnapshot(rows: rows, now: now, rooms: rooms), at: now)
         return p
     }
 
@@ -120,6 +135,29 @@ enum LivePreview {
         var approval: LiveSnapshot.Row {
             .init(id: "k6", title: "登录 x.com 发一条动态", step: "浏览器 · 点击", model: "Claude Code", agent: "claude-code", startedAt: now - 130, needsYou: true,
                   ask: .decide(id: "a1", tool: "浏览器 · 点击", target: "发布按钮", place: "~/Projects/x-post"), doing: "Allow?")
+        }
+        static let faces: [RoomFace] = [
+            RoomFace(rows: [".#.#.", "#####", "#.#.#", "#####", ".#.#."], color: 0), RoomFace(rows: ["#...#", ".###.", "##.##", ".###.", "#...#"], color: 2),
+            RoomFace(rows: ["..#..", ".###.", "#####", ".#.#.", "#...#"], color: 6), RoomFace(rows: ["#.#.#", ".#.#.", "#.#.#", ".#.#.", "#.#.#"], color: 4),
+        ]
+        static let fox = RoomAvatar(pixel: nil, classic: .init(id: nil, emoji: "🦊", bg: 2))
+        /// A row whose terminal sits in the room `Launch` as `handle`.
+        func seated(_ row: LiveSnapshot.Row, _ handle: String, _ face: Int) -> LiveSnapshot.Row {
+            .init(id: row.id, title: row.title, step: row.step, model: row.model, agent: row.agent, startedAt: row.startedAt, needsYou: row.needsYou, ask: row.ask, doing: row.doing, node: row.node,
+                  seat: .init(room: "r1", roomName: "Launch", handle: handle, face: Self.faces[face], avatar: face == 3 ? Self.fox : nil))
+        }
+        var launch: LiveSnapshot.RoomLine {
+            .init(id: "r1", name: "Launch", unread: 3, forYou: true, questions: 0, working: 2,
+                  last: .init(seq: 42, from: "beta", text: "登录页的测试都过了，截图放在 shots/login.png。要我现在把它合进 main 吗？", at: now - 20, toYou: true, face: Self.faces[3], avatar: Self.fox),
+                  faces: [.init(handle: "alpha", face: Self.faces[0], working: true), .init(handle: "beta", face: Self.faces[3], avatar: Self.fox, working: true), .init(handle: "gamma", face: Self.faces[1]), .init(handle: "delta", face: Self.faces[2])])
+        }
+        var launchBefore: LiveSnapshot.RoomLine {
+            .init(id: "r1", name: "Launch", unread: 2, forYou: false, working: 2, last: .init(seq: 41, from: "alpha", text: "我先跑一遍测试", at: now - 120), faces: launch.faces)
+        }
+        var docs: LiveSnapshot.RoomLine {
+            .init(id: "r2", name: "文档整理", unread: 1, forYou: false, questions: 1, working: 0,
+                  last: .init(seq: 7, from: "gamma", text: "目录按年份分还是按项目分？", at: now - 300, toYou: true, face: Self.faces[1]),
+                  faces: [.init(handle: "gamma", face: Self.faces[1])])
         }
         var done: LiveSnapshot.End { .init(id: "k2", title: "整理下载目录", line: "下载目录整理好了，一共四十二个文件，重复的放进了“重复”文件夹。", ok: true, at: now - 1) }
         var failed: LiveSnapshot.End { .init(id: "k7", title: "登录财务平台", line: "登录页一直打不开，代理连不上。", ok: false, at: now - 1) }

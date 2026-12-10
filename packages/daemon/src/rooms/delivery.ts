@@ -74,6 +74,9 @@ export class RoomDelivery {
   private readonly typedAt = new Map<string, number>();
   /** When 戳一下 last typed a room's message into each terminal. */
   private readonly pokedAt = new Map<string, number>();
+  /** Who started each terminal's turn last: the room (a message given to it) or the user (typing in its terminal). The
+   *  island tells a turn the room started by the room's reply, not by the terminal's end (user #340). */
+  private readonly startedBy = new Map<string, "room" | "user">();
   /** Terminals whose own `aside` is being asked now: one at a time (§13). */
   private readonly asides = new Set<string>();
   private now(): number { return (this.o.now ?? Date.now)(); }
@@ -115,6 +118,7 @@ export class RoomDelivery {
     const bare = prompt.replace(/^\s*(\[Request interrupted[^\]\n]*\]\s*)+/, "").replace(/^\s*<pasted_content[^>]*>\s*/, "");
     if (/^\s*(\[Room |<task-notification|<system-reminder|\[SYSTEM NOTIFICATION|<cross-session-message|Stop hook)/.test(bare)) return null;
     if (this.now() - (this.pokedAt.get(terminal) ?? -Infinity) < POKED_MS && prompt.includes("[Room ")) return null;
+    this.startedBy.set(terminal, "user");
     const sits = this.o.store.roomsOf(terminal);
     if (!sits.length) return null;
     const now = this.now();
@@ -283,7 +287,11 @@ export class RoomDelivery {
 
   /** The text a session is given, counted for its seat (§9 花费: how often a seat was woken and with how much), and
    *  with what stays out of the room said the first time it is given anything. */
+  /** The terminal's last turn was started by the room (a message given to it), not by the user in its terminal. */
+  turnByRoom(terminal: string): boolean { return this.startedBy.get(terminal) === "room"; }
+
   private given(terminal: string, waiting: readonly { room: Room; seat: Seat; message: Message }[], taken = true): string {
+    this.startedBy.set(terminal, "room");
     let text = this.textOf(waiting);
     if (!this.told.has(terminal)) text += ` New here, or taking work over? The room's record is in ${this.o.store.recordDir(waiting[waiting.length - 1]!.room.id)} (README.md first).`;
     if (!this.told.has(terminal)) text += " What this session knew before the room is not the room's: bring in only what its task needs — no credentials, accounts, or private matters of the user's, in messages or in shared files.";

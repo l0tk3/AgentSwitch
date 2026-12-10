@@ -29,6 +29,10 @@ final class LiveActivity {
 
     @ObservationIgnored private let model: AppModel
     @ObservationIgnored private let openTerminal: (String, String?) -> Void
+    /// A room by its id and the node it is on (nil: this Mac), on the main window's Chat Room page.
+    @ObservationIgnored private let openRoomPage: (String, String?) -> Void
+    /// The room on screen in a main window in use, named among every node's (`LiveSnapshot.key`): its messages are not told.
+    @ObservationIgnored private let watchingRooms: () -> Set<String>
     /// Every answer of `GET /live` (nil: none), shown or not: the main window's bar counts from it.
     @ObservationIgnored var onSnapshot: (LiveSnapshot?) -> Void = { _ in }
     @ObservationIgnored private var item: NSStatusItem?
@@ -42,6 +46,7 @@ final class LiveActivity {
     /// The phone's tones: something needs you, a result, a failure (assistant-v0 §4).
     @ObservationIgnored private let tones: [LivePresenter.Cue: NSSound] = [
         .needsYou: NSSound(data: Tones.wav(Tones.needsYou)), .done: NSSound(data: Tones.wav(Tones.done)), .failed: NSSound(data: Tones.wav(Tones.failed)),
+        .message: NSSound(data: Tones.wav(Tones.message)),
     ].compactMapValues { $0 }
     /// The terminals on screen in the main window in use.
     @ObservationIgnored private let watching: () -> Set<String>
@@ -49,9 +54,12 @@ final class LiveActivity {
 
     /// `openTerminal`: an id and the node it is on (nil: this Mac). `watching`: named among every node's
     /// (`LiveSnapshot.key`).
-    init(model: AppModel, openTerminal: @escaping (String, String?) -> Void, watching: @escaping () -> Set<String> = { [] }) {
+    init(model: AppModel, openTerminal: @escaping (String, String?) -> Void, watching: @escaping () -> Set<String> = { [] },
+         openRoom: @escaping (String, String?) -> Void = { _, _ in }, watchingRooms: @escaping () -> Set<String> = { [] }) {
         self.model = model
         self.openTerminal = openTerminal
+        self.openRoomPage = openRoom
+        self.watchingRooms = watchingRooms
         self.watching = watching
         UserDefaults.standard.register(defaults: [Self.enabledKey: true, Self.soundKey: true, Self.islandKey: true])
     }
@@ -145,7 +153,7 @@ final class LiveActivity {
         onSnapshot(next)
         if !enabled { next = nil }
         let now = Date()
-        if let cue = presenter.receive(next, at: now, watching: watching()),
+        if let cue = presenter.receive(next, at: now, watching: watching(), watchingRooms: watchingRooms()),
            UserDefaults.standard.bool(forKey: Self.soundKey) {
             for tone in tones.values { tone.stop() }
             tones[cue]?.play()
@@ -174,7 +182,9 @@ final class LiveActivity {
 
     /// Double click: the first thing the card shows.
     private func openFirst() {
-        if let end = presenter.shownEnd { openEnd(end) } else if let row = presenter.cardRows.first { open(row) }
+        if let room = presenter.message { openRoom(room.id, room.node) }
+        else if let end = presenter.shownEnd { openEnd(end) } else if let row = presenter.cardRows.first { open(row) }
+        else if let room = presenter.snapshot?.islandRooms(now: Date()).first { openRoom(room.id, room.node) }
     }
 
     /// A result's terminal; a failure opened is a failure seen.
@@ -214,6 +224,18 @@ final class LiveActivity {
 
     /// A click on the island's bar; two open what it shows.
     func islandTapped() { toggle() }
+
+    /// A room, from the island: its page in the main window.
+    func openRoom(_ id: String, _ node: LiveSnapshot.Node?) {
+        presenter.openedRoom()
+        close()
+        openRoomPage(id, node?.id)
+        sync()
+    }
+
+    var islandActions: IslandActions {
+        IslandActions(card: actions, openRoom: { [weak self] id, node in self?.openRoom(id, node) })
+    }
     func islandOpenFirst() { openFirst() }
 
     private func sync() {
@@ -403,7 +425,7 @@ struct IslandRoot: View {
     let activity: LiveActivity
 
     var body: some View {
-        IslandView(presenter: activity.presenter, island: activity.islandState, actions: activity.cardActions, pending: activity.pending,
+        IslandView(presenter: activity.presenter, island: activity.islandState, actions: activity.islandActions, pending: activity.pending,
                    toggle: { activity.islandTapped() }, openFirst: { activity.islandOpenFirst() })
             .followsWindow()
     }

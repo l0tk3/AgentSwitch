@@ -9,6 +9,8 @@ public enum Tones {
     public static let done: [(Double, Double)] = [(523, 90), (659, 90), (784, 170)]
     /// A failure: falling.
     public static let failed: [(Double, Double)] = [(440, 150), (330, 230)]
+    /// A message for you in a room (user #340): two soft notes, as a chat app's.
+    public static let message: [(Double, Double)] = [(988, 70), (0, 40), (1319, 120)]
 
     public static func wav(_ tones: [(Double, Double)], rate: Double = 44_100) -> Data {
         var samples: [Int16] = []

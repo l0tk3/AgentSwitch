@@ -65,7 +65,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The menu bar's Live Activity (assistant-v0 §4): its own status item, left of the app's. A terminal opens on the
     /// main window's Terminals page; what is on screen there in the window in use needs no telling.
     lazy var live = LiveActivity(model: model, openTerminal: { [weak self] id, node in self?.mainWindows.show(terminal: id, node: node) },
-                                 watching: { [weak self] in (self?.mainWindows.watchingTerminals ?? []).union(self?.windows.watching ?? []) })
+                                 watching: { [weak self] in (self?.mainWindows.watchingTerminals ?? []).union(self?.windows.watching ?? []) },
+                                 openRoom: { [weak self] id, node in self?.mainWindows.show(room: id, node: node) },
+                                 watchingRooms: { [weak self] in self?.mainWindows.watchingRooms ?? [] })
     /// Which of our windows are open: the Dock icon shows while any is.
     private var openWindows: Set<String> = []
     private var signalSources: [DispatchSourceSignal] = []

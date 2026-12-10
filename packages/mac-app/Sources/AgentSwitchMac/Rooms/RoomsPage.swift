@@ -41,6 +41,8 @@ struct RoomsPage: View {
                 model.client = { [app] in app.client(on: node) }
                 model.onThisMac = node == nil
                 model.nodeId = node
+                // A room asked for before this page was made (the island): taken once the client is set.
+                if !desk, demo == nil, let id = state.takeRoomRequest() { model.selected = id }
                 if let demo {
                     model.show(demo: demo.rooms, room: demo.room)
                     if let sheet = RoomsDemo.opens { model.open(sheet) }
@@ -63,6 +65,8 @@ struct RoomsPage: View {
             .onChange(of: state.nodeId) { model.reset(); model.pinned = nil; dispatch = nil }
             .onChange(of: state.newRoomRequests) { if !desk { model.open(.new) } }
             .onChange(of: state.importRoomRequests) { if !desk { model.importRooms() } }
+            .onChange(of: state.roomRequest?.n) { if !desk, let id = state.takeRoomRequest() { model.selected = id } }
+            .onChange(of: model.selected) { if !desk { state.shownRoom = model.selected } }
     }
 
     private func readDispatch(on node: String?) async {

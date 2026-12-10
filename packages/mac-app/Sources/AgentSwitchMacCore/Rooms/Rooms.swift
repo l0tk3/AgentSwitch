@@ -50,7 +50,10 @@ public struct RoomAvatar: Decodable, Equatable, Sendable {
             } }
         }
     }
-    public struct Classic: Equatable, Sendable { public let id: String?; public let emoji: String; public let bg: Int }
+    public struct Classic: Equatable, Sendable {
+        public let id: String?; public let emoji: String; public let bg: Int
+        public init(id: String?, emoji: String, bg: Int) { self.id = id; self.emoji = emoji; self.bg = bg }
+    }
 
     public let pixel: Pixel?
     public let classic: Classic?
@@ -247,7 +250,7 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
 
     public init(handle: String, kind: String = "session", terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = Room.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, muted: Bool = false, mutedBy: String? = nil,
-                state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, rewound: Rewound? = nil, from: String? = nil) {
+                state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, rewound: Rewound? = nil, from: String? = nil, avatar: RoomAvatar? = nil) {
         self.kit = kit
         self.from = from
         self.rewound = rewound
@@ -267,7 +270,7 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
         self.unread = 0
         self.stateWord = state?.rawValue
         self.card = card
-        self.avatar = nil
+        self.avatar = avatar
     }
 
     public init(from decoder: Decoder) throws {

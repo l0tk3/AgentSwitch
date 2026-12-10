@@ -16,6 +16,10 @@ import { permissionTarget, type TerminalHost, type TerminalInfo } from "../termi
 import { speakable } from "../util/speakable.js";
 import type { ApiDeps } from "./shared.js";
 import { remoteCaller } from "../core/caller.js";
+import type { RoomStore, Seat } from "../rooms/store.js";
+import { avatarFrom } from "../rooms/store.js";
+import type { Face } from "../rooms/face.js";
+import type { Avatar } from "../rooms/avatars.js";
 
 /** A thing to answer on the card. A terminal's permission request: allow or deny. A terminal's question
  *  (AskUserQuestion, terminal-v0 §3 "选择题"): never answerable here, so the card opens the terminal, whose question
@@ -47,6 +51,28 @@ export type LiveRow = {
   readonly startedAt: number;
   readonly needsYou: boolean;
   readonly ask: LiveAsk | null;
+  /** The room the terminal sits in, as a member (user #338: 群聊完全没体现): the room, its name there and its avatar. */
+  readonly seat?: LiveSeat;
+};
+
+/** A terminal as a member of a room. */
+export type LiveSeat = { readonly room: string; readonly roomName: string; readonly handle: string; readonly face: Face | null; readonly avatar: Avatar | null };
+
+/** A room with something going on (user #338): what came last and from whom, how much the user has not read, how many
+ *  of its members are at work, how many questions wait for the user's answer, and the faces of its members. */
+export type LiveRoom = {
+  readonly node?: LiveNode;
+  readonly id: string;
+  readonly name: string;
+  readonly unread: number;
+  /** One of the unread is addressed to the user. */
+  readonly forYou: boolean;
+  readonly questions: number;
+  readonly working: number;
+  /** `toYou`: addressed to the user (an answer to what the user said, or naming the user). */
+  readonly last: { readonly seq: number; readonly from: string; readonly text: string; readonly at: number; readonly toYou: boolean; readonly face: Face | null; readonly avatar: Avatar | null } | null;
+  /** Up to four members, those at work first. */
+  readonly faces: readonly { readonly handle: string; readonly face: Face | null; readonly avatar: Avatar | null; readonly working: boolean }[];
 };
 
 /** A result: a terminal's turn that ended. (`taskId` was a task's.) */
@@ -68,11 +94,13 @@ export type LiveSnapshot = {
   /** Terminals not exited, idle or not: the Mac stays awake while one is open (app-v0 §4). */
   readonly open: number;
   readonly now: number;
+  /** Rooms with something going on, the ones waiting on the user first; absent where there are no rooms. */
+  readonly rooms?: readonly LiveRoom[];
 };
 
 export function mountLive(app: Hono, deps: ApiDeps): void {
   app.get("/live", (c) => {
-    const own = liveSnapshot(deps.terminals?.host, Date.now());
+    const own = liveSnapshot(deps.terminals?.host, Date.now(), deps.rooms, (t) => deps.roomDelivery?.turnByRoom(t) ?? false);
     // For this node's own screens: what waits on the nodes it uses, and what ended there, beside its own (user,
     // 2026-10-11: 我用其他mac的时候没有实时通知). A paired device gets this node's own alone: no node passes another's on.
     const snapshot = remoteCaller(c.env) ? own : withNodes(own, deps.liveElsewhere?.() ?? []);
@@ -121,9 +149,35 @@ export function withNodes(own: LiveSnapshot, others: readonly { readonly id: str
       ends.push({ node, kind: kind(raw.kind), id, title: text(raw.title, TITLE_CHARS * 4), line: text(raw.line, ENDED_CHARS * 4), ok: raw.ok, at: time(raw.at) });
     }
   }
-  if (!rows.length && !ends.length) return own;
+  const theirRooms: LiveRoom[] = [];
+  for (const other of others) {
+    const node: LiveNode = { id: other.id, name: other.name };
+    for (const raw of (Array.isArray(other.body.rooms) ? other.body.rooms : []) as Record<string, unknown>[]) {
+      const room = roomFrom(raw, node);
+      if (room && theirRooms.filter((r) => r.node?.id === node.id).length < LIVE_ROOMS) theirRooms.push(room);
+    }
+  }
+  const withRooms = (s: LiveSnapshot): LiveSnapshot => (theirRooms.length ? { ...s, rooms: [...(s.rooms ?? []), ...theirRooms].sort((a, b) => b.questions - a.questions || Number(b.forYou) - Number(a.forYou) || (b.last?.at ?? 0) - (a.last?.at ?? 0)).slice(0, LIVE_ROOMS) } : s);
+  if (!rows.length && !ends.length) return withRooms(own);
   const all = [...own.rows, ...rows].sort((a, b) => Number(b.needsYou) - Number(a.needsYou) || b.startedAt - a.startedAt);
-  return { ...own, rows: all, waiting: own.waiting + rows.length, ended: [...own.ended, ...ends].sort((a, b) => b.at - a.at).slice(0, 10) };
+  return withRooms({ ...own, rows: all, waiting: own.waiting + rows.length, ended: [...own.ended, ...ends].sort((a, b) => b.at - a.at).slice(0, 10) });
+}
+
+/** A room as another node sent it, read field by field; null when it is not one, or was passed on from a third. */
+function roomFrom(raw: Record<string, unknown>, node: LiveNode): LiveRoom | null {
+  if (!raw || typeof raw !== "object" || raw.node !== undefined || typeof raw.id !== "string" || !raw.id) return null;
+  const n = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+  const face = (v: unknown): Face | null => {
+    const f = v as { rows?: unknown; color?: unknown } | null;
+    return f && Array.isArray(f.rows) && f.rows.length === 5 && f.rows.every((r) => typeof r === "string" && /^[#.]{5}$/.test(r)) && typeof f.color === "number" ? { rows: f.rows as string[], color: n(f.color) % 10 } : null;
+  };
+  const l = raw.last as Record<string, unknown> | null | undefined;
+  const last = l && typeof l === "object" ? { seq: n(l.seq), from: text(l.from, 60), text: text(l.text, ROOM_LINE_CHARS * 4), at: n(l.at), toYou: l.toYou === true, face: face(l.face), avatar: avatarFrom(l.avatar) } : null;
+  const faces = (Array.isArray(raw.faces) ? raw.faces : []).slice(0, 4).flatMap((v) => {
+    const o = v as Record<string, unknown> | null;
+    return o && typeof o === "object" && typeof o.handle === "string" ? [{ handle: text(o.handle, 60), face: face(o.face), avatar: avatarFrom(o.avatar), working: o.working === true }] : [];
+  });
+  return { node, id: text(raw.id, 40), name: text(raw.name, TITLE_CHARS * 4), unread: n(raw.unread), forYou: raw.forYou === true, questions: n(raw.questions), working: n(raw.working), last, faces };
 }
 
 /** A request as another node sent it, in the card's form; null for anything else. */
@@ -142,17 +196,52 @@ const TITLE_CHARS = 28;
 const STEP_CHARS = 60;
 const TARGET_CHARS = 120;
 const ENDED_CHARS = 90;
+const ROOM_LINE_CHARS = 80;
 const TOKEN = /enc:(?:v1|ref):[A-Za-z0-9_=-]{8,}/g;
 const HARNESS: Readonly<Record<string, string>> = { "claude-code": "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", grok: "Grok", agy: "Antigravity", echo: "Echo" };
 
-export function liveSnapshot(terminals: TerminalHost | undefined, now: number): LiveSnapshot {
+/** `byRoom`: the terminal's last turn was started by a room's message — its end is told by the room's reply, not as a
+ *  result of its own (user #340); a failure is told all the same. */
+export function liveSnapshot(terminals: TerminalHost | undefined, now: number, rooms?: RoomStore, byRoom: (terminal: string) => boolean = () => false): LiveSnapshot {
   // A terminal at work is a row; an idle or ended one is not.
   const all = terminals?.list() ?? [];
-  const rows = all.filter((t) => waitsForYou(t) || t.status === "working").map(terminalRow).sort((a, b) => Number(b.needsYou) - Number(a.needsYou) || b.startedAt - a.startedAt);
+  const rows = all.filter((t) => waitsForYou(t) || t.status === "working").map(terminalRow).map((r) => seated(r, rooms)).sort((a, b) => Number(b.needsYou) - Number(a.needsYou) || b.startedAt - a.startedAt);
   const waiting = rows.filter((r) => r.needsYou).length;
-  const ends = terminalEnds(terminals, now).sort((a, b) => b.at - a.at).slice(0, 10);
+  const ends = terminalEnds(terminals, now).filter((e) => !e.ok || !byRoom(e.id)).sort((a, b) => b.at - a.at).slice(0, 10);
   const open = all.filter((t) => t.status !== "exited").length;
-  return { rows, running: rows.length - waiting, waiting, ended: ends, open, now };
+  return { rows, running: rows.length - waiting, waiting, ended: ends, open, now, ...(rooms ? { rooms: liveRooms(rooms, terminals) } : {}) };
+}
+
+/** The most rooms the island lists. */
+export const LIVE_ROOMS = 6;
+
+/** A row with the room its terminal sits in, when it sits in one. */
+function seated(row: LiveRow, rooms: RoomStore | undefined): LiveRow {
+  const at = rooms?.roomsOf(row.id)[0];
+  if (!at || !rooms) return row;
+  return { ...row, seat: { room: at.room.id, roomName: clip(at.room.name, TITLE_CHARS), handle: at.seat.handle, face: at.seat.face, avatar: rooms.avatarOf(at.seat) } };
+}
+
+/** The rooms with something going on: a question for the user, a message for the user, members at work, or unread. */
+export function liveRooms(rooms: RoomStore, terminals: TerminalHost | undefined): LiveRoom[] {
+  const out: LiveRoom[] = [];
+  for (const room of rooms.list()) {
+    const here = room.seats.filter((s) => s.left === undefined);
+    const busy = (s: Seat): boolean => s.kind === "session" && !!s.terminal && terminals?.get(s.terminal)?.status === "working";
+    const working = here.filter(busy).length;
+    const unread = rooms.unread(room.id);
+    const questions = rooms.questionsForYou(room.id).length;
+    if (!unread.count && !working && !questions) continue;
+    const m = rooms.last(room.id);
+    const from = m ? room.seats.find((s) => s.handle === m.from) : undefined;
+    const faces = [...here.filter((s) => s.kind === "session" && busy(s)), ...here.filter((s) => s.kind === "session" && !busy(s))].slice(0, 4)
+      .map((s) => ({ handle: s.handle, face: s.face, avatar: rooms.avatarOf(s), working: busy(s) }));
+    out.push({
+      id: room.id, name: clip(room.name, TITLE_CHARS), unread: unread.count, forYou: unread.forYou, questions, working, faces,
+      last: m ? { seq: m.seq, from: m.from, text: m.deleted ? "（已删除）" : clip(readable(m.text.replace(/\s+/g, " ")), ROOM_LINE_CHARS) || (m.files?.length ? "[文件]" : ""), at: m.at, toYou: m.from !== "you" && m.to.includes("you"), face: from?.face ?? null, avatar: from ? rooms.avatarOf(from) : null } : null,
+    });
+  }
+  return out.sort((a, b) => b.questions - a.questions || Number(b.forYou) - Number(a.forYou) || (b.last?.at ?? 0) - (a.last?.at ?? 0)).slice(0, LIVE_ROOMS);
 }
 
 /** What a terminal's sub-agent is doing, as the Live Activity says a step (`运行 git diff`); its kind before its first

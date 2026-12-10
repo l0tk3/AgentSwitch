@@ -107,7 +107,7 @@ private struct ContentWidth: PreferenceKey {
 struct IslandView: View {
     let presenter: LivePresenter
     let island: IslandState
-    var actions = LiveCardActions()
+    var actions = IslandActions()
     var pending: Set<String> = []
     var toggle: () -> Void = {}
     var openFirst: () -> Void = {}
@@ -136,7 +136,7 @@ struct IslandView: View {
             VStack(spacing: 0) {
                 bar
                 if open {
-                    LiveCard(presenter: presenter, actions: actions, pending: pending, live: !still, inIsland: true)
+                    IslandContent(presenter: presenter, actions: actions, pending: pending, still: still)
                         .fixedSize(horizontal: false, vertical: true)
                         .background(GeometryReader { g in Color.clear.preference(key: CardHeight.self, value: g.size.height) })
                         .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .top)))
@@ -159,13 +159,13 @@ struct IslandView: View {
         .environment(\.colorScheme, .dark)
     }
 
-    /// The bar along the top: the mark on the left, what it is doing on the right, the notch between them.
+    /// The bar along the top: who on the left, what on the right, the notch between them.
     private var bar: some View {
         let m = island.metrics
         return HStack(spacing: m.hasNotch ? 0 : 10) {
-            LiveMark(look: presenter.look).frame(width: m.hasNotch && !open ? IslandMetrics.wing - 10 : nil, alignment: open ? .leading : .center)
+            IslandLead(presenter: presenter, side: max(16, min(m.barHeight - 10, 22))).frame(width: m.hasNotch && !open ? IslandMetrics.wing - 10 : nil, alignment: open ? .leading : .center)
             if m.hasNotch || open { Spacer(minLength: m.notchWidth) }
-            trail.frame(minWidth: m.hasNotch && !open ? IslandMetrics.wing - 10 : nil, alignment: open ? .trailing : .center)
+            IslandTrail(presenter: presenter, still: still).frame(minWidth: m.hasNotch && !open ? IslandMetrics.wing - 10 : nil, alignment: open ? .trailing : .center)
         }
         .background(GeometryReader { g in Color.clear.preference(key: ContentWidth.self, value: m.hasNotch ? 0 : g.size.width) })
         .padding(.horizontal, open ? 18 : (m.hasNotch ? 5 : 12))
@@ -173,26 +173,6 @@ struct IslandView: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: openFirst)
         .onTapGesture(perform: toggle)
-    }
-
-    @ViewBuilder private var trail: some View {
-        switch presenter.trail {
-        case .word(let word, let waiting)?:
-            if open || !island.metrics.hasNotch {
-                Text(ClassicWords.word(word, in: InterfaceLook.current)).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize()
-                    .foregroundStyle(waiting ? LiveLook.waiting : LiveLook.ink2)
-            } else {
-                // A wing is too narrow for a word: its colour says it.
-                if waiting { LiveSquare(color: LiveLook.waiting) } else { LiveSpin(frame: 0, turns: !still).mono(12, weight: .bold) }
-            }
-        case .tally(let waiting, let running)?:
-            LiveTally(waiting: waiting, running: running, turns: !still)
-        case .result(let ok)?:
-            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill").font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(ok ? LiveLook.done : LiveLook.failed)
-        case nil:
-            EmptyView()
-        }
     }
 }
 

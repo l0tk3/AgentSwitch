@@ -193,6 +193,9 @@ struct LiveCapsule: View {
                     LiveTally(waiting: waiting, running: running, slot: slot)
                 case .result(let ok):
                     LiveSquare(color: ok ? LiveLook.done : LiveLook.failed)
+                case .chat(let unread):
+                    HStack(spacing: 3) { Image(systemName: "bubble.left.fill").font(.system(size: 10)); if unread > 0 { Text("\(unread)") } }
+                        .mono(12, weight: .medium).foregroundStyle(LiveLook.ink2)
                 }
             }
         }

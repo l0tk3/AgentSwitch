@@ -56,12 +56,15 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
         public let doing: String?
         /// The node it is on; nil: this Mac.
         public let node: Node?
+        /// The room it sits in, as a member (user #338); nil: none.
+        public let seat: Seat?
         /// The row among every node's: ids are each node's own (two nodes both have a terminal `s5`).
         public var key: String { LiveSnapshot.key(id, on: node) }
 
         public init(id: String, title: String, step: String, model: String? = nil, agent: String? = nil,
-                    startedAt: Date, needsYou: Bool = false, ask: Ask? = nil, doing: String? = nil, node: Node? = nil) {
+                    startedAt: Date, needsYou: Bool = false, ask: Ask? = nil, doing: String? = nil, node: Node? = nil, seat: Seat? = nil) {
             self.id = id
+            self.seat = seat
             self.node = node
             self.title = title
             self.step = step
@@ -73,13 +76,14 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
             self.ask = ask
         }
 
-        private enum CodingKeys: String, CodingKey { case id, title, step, model, agent, startedAt, needsYou, ask, doing, node }
+        private enum CodingKeys: String, CodingKey { case id, title, step, model, agent, startedAt, needsYou, ask, doing, node, seat }
         private enum AskKeys: String, CodingKey { case id, tool, target, `where` }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             id = try c.decode(String.self, forKey: .id)
             node = try? c.decodeIfPresent(Node.self, forKey: .node)
+            seat = try? c.decodeIfPresent(Seat.self, forKey: .seat)
             title = try c.decode(String.self, forKey: .title)
             step = try c.decodeIfPresent(String.self, forKey: .step) ?? ""
             doing = (try c.decodeIfPresent(String.self, forKey: .doing)).flatMap { $0.isEmpty ? nil : $0 }
@@ -95,6 +99,111 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
             } else {
                 ask = nil
             }
+        }
+    }
+
+    /// A terminal as a member of a room: the room, its name there, its face and avatar.
+    public struct Seat: Decodable, Equatable, Sendable {
+        public let room: String
+        public let roomName: String
+        public let handle: String
+        public let face: RoomFace?
+        public let avatar: RoomAvatar?
+        public init(room: String, roomName: String, handle: String, face: RoomFace? = nil, avatar: RoomAvatar? = nil) {
+            self.room = room; self.roomName = roomName; self.handle = handle; self.face = face; self.avatar = avatar
+        }
+        private enum CodingKeys: String, CodingKey { case room, roomName, handle, face, avatar }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            room = try c.decode(String.self, forKey: .room)
+            roomName = try c.decodeIfPresent(String.self, forKey: .roomName) ?? ""
+            handle = try c.decode(String.self, forKey: .handle)
+            face = try? c.decodeIfPresent(RoomFace.self, forKey: .face)
+            avatar = try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)
+        }
+    }
+
+    /// A room with something going on (user #338): what came last and from whom, what the user has not read, who is at
+    /// work, the questions waiting for the user's answer.
+    public struct RoomLine: Decodable, Equatable, Sendable, Identifiable {
+        public struct Member: Decodable, Equatable, Sendable {
+            public let handle: String
+            public let face: RoomFace?
+            public let avatar: RoomAvatar?
+            public let working: Bool
+            public init(handle: String, face: RoomFace? = nil, avatar: RoomAvatar? = nil, working: Bool = false) {
+                self.handle = handle; self.face = face; self.avatar = avatar; self.working = working
+            }
+            private enum CodingKeys: String, CodingKey { case handle, face, avatar, working }
+            public init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                handle = try c.decode(String.self, forKey: .handle)
+                face = try? c.decodeIfPresent(RoomFace.self, forKey: .face)
+                avatar = try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)
+                working = (try? c.decodeIfPresent(Bool.self, forKey: .working)) ?? false
+            }
+        }
+
+        public struct Last: Decodable, Equatable, Sendable {
+            public let seq: Int
+            public let from: String
+            public let text: String
+            public let at: Date
+            /// Addressed to the user: an answer to what the user said, or naming the user.
+            public let toYou: Bool
+            public let face: RoomFace?
+            public let avatar: RoomAvatar?
+            public init(seq: Int, from: String, text: String, at: Date, toYou: Bool = false, face: RoomFace? = nil, avatar: RoomAvatar? = nil) {
+                self.seq = seq; self.from = from; self.text = text; self.at = at; self.toYou = toYou; self.face = face; self.avatar = avatar
+            }
+            private enum CodingKeys: String, CodingKey { case seq, from, text, at, toYou, face, avatar }
+            public init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                seq = try c.decode(Int.self, forKey: .seq)
+                from = try c.decode(String.self, forKey: .from)
+                text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+                at = Date(timeIntervalSince1970: (try c.decodeIfPresent(Double.self, forKey: .at) ?? 0) / 1000)
+                toYou = (try? c.decodeIfPresent(Bool.self, forKey: .toYou)) ?? false
+                face = try? c.decodeIfPresent(RoomFace.self, forKey: .face)
+                avatar = try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)
+            }
+        }
+
+        public let id: String
+        public let name: String
+        public let unread: Int
+        public let forYou: Bool
+        public let questions: Int
+        public let working: Int
+        public let last: Last?
+        public let faces: [Member]
+        public let node: Node?
+        public var key: String { LiveSnapshot.key(id, on: node) }
+
+        public init(id: String, name: String, unread: Int = 0, forYou: Bool = false, questions: Int = 0, working: Int = 0, last: Last? = nil, faces: [Member] = [], node: Node? = nil) {
+            self.id = id; self.name = name; self.unread = unread; self.forYou = forYou; self.questions = questions; self.working = working
+            self.last = last; self.faces = faces; self.node = node
+        }
+        private enum CodingKeys: String, CodingKey { case id, name, unread, forYou, questions, working, last, faces, node }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+            unread = (try? c.decodeIfPresent(Int.self, forKey: .unread)) ?? 0
+            forYou = (try? c.decodeIfPresent(Bool.self, forKey: .forYou)) ?? false
+            questions = (try? c.decodeIfPresent(Int.self, forKey: .questions)) ?? 0
+            working = (try? c.decodeIfPresent(Int.self, forKey: .working)) ?? 0
+            last = try? c.decodeIfPresent(Last.self, forKey: .last)
+            faces = (try? c.decodeIfPresent([Member].self, forKey: .faces)) ?? []
+            node = try? c.decodeIfPresent(Node.self, forKey: .node)
+        }
+
+        /// How long a message for the user keeps its room on the island once nothing else does.
+        public static let forYouFor: TimeInterval = 30 * 60
+
+        /// Something on it is the user's: a question to answer, members at work, or a message for the user lately.
+        public func asksForIsland(now: Date) -> Bool {
+            questions > 0 || working > 0 || (forYou && now.timeIntervalSince(last?.at ?? .distantPast) < Self.forYouFor)
         }
     }
 
@@ -152,6 +261,8 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
     /// The page a terminal last had opened in its profile's own browser for a person to act on — a sign-in (docs/
     /// profiles-v0.md §5.3): that browser's window is brought to the front once. nil: none yet.
     public var shown: Shown?
+    /// Rooms with something going on, the ones waiting on the user first (user #338); none from an older service.
+    public let rooms: [RoomLine]
 
     public struct Shown: Decodable, Equatable, Sendable {
         /// The browser's key (`claude-code.abc123def0`).
@@ -174,8 +285,9 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
 
     public static let cardRows = 3
 
-    public init(rows: [Row], ended: [End] = [], open: Int = 0, now: Date) {
+    public init(rows: [Row], ended: [End] = [], open: Int = 0, now: Date, rooms: [RoomLine] = []) {
         self.rows = rows
+        self.rooms = rooms
         waiting = rows.filter(\.needsYou).count
         running = rows.count - waiting
         self.ended = ended
@@ -183,7 +295,7 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
         self.now = now
     }
 
-    private enum CodingKeys: String, CodingKey { case rows, running, waiting, ended, open, now, shown }
+    private enum CodingKeys: String, CodingKey { case rows, running, waiting, ended, open, now, shown, rooms }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -197,7 +309,11 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
         open = try c.decodeIfPresent(Int.self, forKey: .open) ?? 0
         now = try c.decodeIfPresent(Double.self, forKey: .now).map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date()
         shown = try? c.decodeIfPresent(Shown.self, forKey: .shown)
+        rooms = (try? c.decodeIfPresent([RoomLine].self, forKey: .rooms)) ?? []
     }
+
+    /// The rooms the island lists now.
+    public func islandRooms(now: Date) -> [RoomLine] { rooms.filter { $0.asksForIsland(now: now) || $0.unread > 0 } }
 }
 
 /// When the capsule shows, what it says, and when the card under it opens and closes by itself: a new request drops it
@@ -208,10 +324,10 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
 /// on screen in the main window's Terminals page says nothing of its own turns (you saw them).
 public struct LivePresenter: Equatable, Sendable {
     /// Who opened the card: a card the user opened stays open when its requests are answered.
-    public enum Opener: Equatable, Sendable { case user, request, result }
+    public enum Opener: Equatable, Sendable { case user, request, result, message }
 
     /// The tone for what just came: something needs you, a result, a failure.
-    public enum Cue: Equatable, Sendable { case needsYou, done, failed }
+    public enum Cue: Equatable, Sendable { case needsYou, done, failed, message }
 
     /// The app mark's look (busy, waiting, done, incomplete).
     public enum Look: Equatable, Sendable { case busy, waiting, done, incomplete }
@@ -223,10 +339,14 @@ public struct LivePresenter: Equatable, Sendable {
         case word(String, waiting: Bool)
         case tally(waiting: Int, running: Int)
         case result(ok: Bool)
+        /// Rooms only (user #338): a message for the user on show, or rooms with something going on; their unread.
+        case chat(unread: Int)
     }
 
     /// How long a result stays on the card by itself.
     public static let resultShown: TimeInterval = 4
+    /// How long a room's message for the user is shown by itself (user #340).
+    public static let messageShown: TimeInterval = 6
     /// An end first seen later than this after it happened (the app just started) does not drop the card.
     public static let freshEnd: TimeInterval = 10
 
@@ -240,6 +360,11 @@ public struct LivePresenter: Equatable, Sendable {
     private var seenAsks: Set<String> = []
     private var seenEnds: Set<String> = []
     private var started = false
+    /// The room's message for the user on show by itself, until `messageUntil` (user #340: 群里回复我就提示群组消息).
+    public private(set) var message: LiveSnapshot.RoomLine?
+    private var messageUntil: Date?
+    /// The last message seen of each room (`RoomLine.key`).
+    private var seenMessages: [String: Int] = [:]
 
     public init() {}
 
@@ -248,7 +373,7 @@ public struct LivePresenter: Equatable, Sendable {
     /// Something to show: work, a request, a result in the last minute, or a failure not looked at.
     public var visible: Bool {
         guard let s = snapshot else { return false }
-        return !s.rows.isEmpty || !s.ended.isEmpty || !unseenFailures.isEmpty
+        return !s.rows.isEmpty || !s.ended.isEmpty || !unseenFailures.isEmpty || message != nil || s.rooms.contains { $0.asksForIsland(now: s.now) }
     }
 
     /// The outcome the capsule and the card show: the result on show, else the latest failure not looked at (neither over
@@ -275,6 +400,10 @@ public struct LivePresenter: Equatable, Sendable {
 
     public var trail: Trail? {
         if let end = shownEnd { return .result(ok: end.ok) }
+        if let s = snapshot, message != nil || s.rows.isEmpty {
+            let rooms = s.islandRooms(now: s.now)
+            if message != nil || !rooms.isEmpty { return .chat(unread: rooms.reduce(0) { $0 + $1.unread }) }
+        }
         guard let s = snapshot, let first = s.rows.first else { return nil }
         return s.rows.count > 1 ? .tally(waiting: s.waiting, running: s.running)
             : .word(first.doing ?? (first.needsYou ? "Waiting" : "Busy"), waiting: first.needsYou)
@@ -302,13 +431,23 @@ public struct LivePresenter: Equatable, Sendable {
     /// may be on another node. Returns the tone for what came
     /// (a request before a failure before a result).
     @discardableResult
-    public mutating func receive(_ next: LiveSnapshot?, at now: Date, watching: Set<String> = []) -> Cue? {
+    public mutating func receive(_ next: LiveSnapshot?, at now: Date, watching: Set<String> = [], watchingRooms: Set<String> = []) -> Cue? {
         snapshot = next
         guard let next else {
             opener = nil
             flash = nil
             flashUntil = nil
+            message = nil
+            messageUntil = nil
             return nil
+        }
+        // A room's new message for the user, not in the room on screen: shown by itself a few seconds.
+        var said: LiveSnapshot.RoomLine?
+        for room in next.rooms {
+            guard let last = room.last else { continue }
+            let was = seenMessages[room.key]
+            seenMessages[room.key] = last.seq
+            if started, last.toYou, last.seq > (was ?? 0), was != nil || next.now.timeIntervalSince(last.at) < Self.freshEnd, !watchingRooms.contains(room.key), said == nil { said = room }
         }
         let asks = Set(next.rows.filter(\.needsYou).map(Self.askKey))
         let ends = next.ended.filter { !seenEnds.contains($0.key) }
@@ -323,6 +462,13 @@ public struct LivePresenter: Equatable, Sendable {
             return nil
         }
         if !fresh.isEmpty, opener != .user { opener = .request }
+        if let said {
+            message = said
+            messageUntil = now.addingTimeInterval(Self.messageShown)
+            if opener == nil || opener == .result || opener == .message, next.waiting == 0 { opener = .message }
+        } else if let shown = message, let latest = next.rooms.first(where: { $0.key == shown.key }) {
+            message = latest
+        }
         let news = ends.filter { next.now.timeIntervalSince($0.at) < Self.freshEnd && !watched($0) }
         for end in news.reversed() where !end.ok { unseenFailures.insert(end, at: 0) }
         if let end = news.first {
@@ -334,6 +480,7 @@ public struct LivePresenter: Equatable, Sendable {
         tick(now)
         if !fresh.isEmpty { return .needsYou }
         if news.contains(where: { !$0.ok }) { return .failed }
+        if said != nil { return .message }
         return news.isEmpty ? nil : .done
     }
 
@@ -343,6 +490,11 @@ public struct LivePresenter: Equatable, Sendable {
             flash = nil
             flashUntil = nil
             if opener == .result { opener = nil }
+        }
+        if let until = messageUntil, now >= until {
+            message = nil
+            messageUntil = nil
+            if opener == .message { opener = nil }
         }
         if !visible { opener = nil }
     }
@@ -362,6 +514,15 @@ public struct LivePresenter: Equatable, Sendable {
     public mutating func close() {
         if opener == .user { unseenFailures = [] }
         opener = nil
+        message = nil
+        messageUntil = nil
+    }
+
+    /// The room of a message on show was opened.
+    public mutating func openedRoom() {
+        message = nil
+        messageUntil = nil
+        if opener == .message { opener = nil }
     }
 
     /// A result's terminal was opened: that failure has been seen.

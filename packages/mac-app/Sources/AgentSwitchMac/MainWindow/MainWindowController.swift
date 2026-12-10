@@ -135,6 +135,22 @@ final class MainWindowController: NSObject {
         bringForward()
     }
 
+    /// A room on the Chat Room page (the island, user #340).
+    func show(room id: String, node: String? = nil) {
+        if let node, model.nodes.node(node) == nil { return }
+        use(node: node.flatMap { model.nodes.node($0) })
+        let watched = inUse
+        if window == nil { show(.rooms) } else { go(to: .rooms, animated: watched) }
+        state.askOpenRoom(id)
+        bringForward()
+    }
+
+    /// The room on screen, while this window is in front and on the Chat Room page; named among every node's.
+    var watchingRoom: String? {
+        guard let id = state.shownRoom, state.page == .rooms, state.windowVisible, NSApp.isActive, window?.isKeyWindow == true else { return nil }
+        return LiveSnapshot.key(id, on: state.nodeId)
+    }
+
     /// A new terminal's panel on the Terminals page (⌘T in a terminal's own window).
     func newTerminal() {
         show(.terminals)

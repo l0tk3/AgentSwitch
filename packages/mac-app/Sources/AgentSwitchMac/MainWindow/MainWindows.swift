@@ -66,6 +66,12 @@ final class MainWindows {
     /// One terminal on screen (the Live Activity): the window on its node, else the main window goes there.
     func show(terminal id: String, node: String?) { (on(node) ?? main).show(terminal: id, node: node) }
 
+    /// One room on screen (the island, user #340): the window on its node, else the main window goes there.
+    func show(room id: String, node: String?) { (on(node) ?? main).show(room: id, node: node) }
+
+    /// The rooms on screen in any of the windows: the island does not tell their messages.
+    var watchingRooms: Set<String> { all.reduce(into: Set<String>()) { set, c in if let r = c.watchingRoom { set.insert(r) } } }
+
     /// The terminals on screen in any of the windows: the Live Activity says nothing of their turns.
     var watchingTerminals: Set<String> { all.reduce(into: Set<String>()) { $0.formUnion($1.watchingTerminals) } }
 
