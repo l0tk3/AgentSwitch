@@ -143,6 +143,11 @@ data class RoomSeat(
      * `marked` until the user has seen it on its card. Null: never.
      */
     val rewound: Rewound? = null,
+    /**
+     * The node it sat on before the room was carried here (user #328; docs/chatroom-v0.md §13.5); null: it sat down
+     * here. Such a member has no terminal and shows `exited` until a session of this node takes its seat.
+     */
+    val from: String? = null,
 ) {
     /** How a member was taken back (the iPhone's `RoomSeat.Rewound`). */
     @Serializable
@@ -155,6 +160,9 @@ data class RoomSeat(
 
     val isUser: Boolean get() = kind == "user"
     val here: Boolean get() = left == null
+
+    /** Brought with the room from another node and still in it: no session here yet, nothing to resume (the Mac's `waitsForSession`). */
+    val waitsForSession: Boolean get() = from != null && here && !isUser
 
     /** Null for the user, and for a state this app does not know (shown as it is, no mark). */
     val state: SeatState? get() = SeatState.of(stateName)

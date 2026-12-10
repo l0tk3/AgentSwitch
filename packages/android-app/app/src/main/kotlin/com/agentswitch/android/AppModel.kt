@@ -271,6 +271,22 @@ class AppModel(
         addingMac = true
     }
 
+    /**
+     * `body` asked of another paired Mac, without switching to it (a room moved there, user #328): its own token and
+     * pinned certificate, its address found once, the connection let go after. Throws what the Mac or the way to it said.
+     */
+    suspend fun <T> onMac(fingerprint: String, body: suspend (AgentSwitchAPI) -> T): T {
+        val other = macs.server(fingerprint) ?: throw APIError.Unreachable
+        val token = try { vault.load(other.tokenAccount) } catch (_: Exception) { null } ?: throw APIError.Unauthorized
+        val transport = PinnedSessionTransport(other.fingerprint, services?.directRoute())
+        val manager = ConnectionManager(book = other, token = token, discovery = services?.discovery(), prober = HTTPEndpointProber(transport))
+        try {
+            return body(AgentSwitchAPI(endpoints = manager, transport = transport, token = token))
+        } finally {
+            manager.stop()
+        }
+    }
+
     /** `body`'s answer, or null when the current Mac changed while waiting for it (or it failed: `handle` then). */
     suspend fun <T> fetch(quiet: Boolean = false, body: suspend (AgentSwitchAPI) -> T): T? {
         val api = api ?: return null

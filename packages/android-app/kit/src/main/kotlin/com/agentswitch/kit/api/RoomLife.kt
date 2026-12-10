@@ -25,8 +25,8 @@ object RoomLife {
     /** The banner over an ended member or several: `@a @b 的会话已经结束。`; null when none has ended. */
     fun endedSays(detail: RoomDetail): String? = ended(detail).takeIf { it.isNotEmpty() }?.let { h -> h.joinToString(" ") { "@$it" } + " 的会话已经结束。" }
 
-    /** The members seated now whose sessions have ended (the Mac's `.exited`). */
-    fun ended(detail: RoomDetail): List<String> = detail.sessions.filter { it.state == SeatState.Exited }.map { it.handle }
+    /** The members seated now whose sessions have ended (the Mac's `.exited`); not those brought from another node, which had none here. */
+    fun ended(detail: RoomDetail): List<String> = detail.sessions.filter { it.state == SeatState.Exited && !it.waitsForSession }.map { it.handle }
 
     /** `Resume`, or `Resume All` for several. */
     fun resumeWord(count: Int): String = if (count > 1) "Resume All" else "Resume"

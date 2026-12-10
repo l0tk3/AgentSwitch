@@ -94,6 +94,13 @@ import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomLife
 import com.agentswitch.kit.api.cancelDissolve
+import com.agentswitch.kit.api.RoomCarry
+import com.agentswitch.kit.api.exportRoom
+import com.agentswitch.kit.api.importRoom
+import com.agentswitch.android.files.shareIntent
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.agentswitch.kit.api.resumeRoom
 import com.agentswitch.kit.api.RoomFilePath
 import com.agentswitch.kit.api.RoomTextFiles
@@ -148,6 +155,10 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
     // What a Resume could not bring back (`@handle：error`): kept by the banner (the room's own error line is cleared by
     // each read of the room) until the next Resume or the banner goes.
     var resumeFailed by remember { mutableStateOf<String?>(null) }
+    // A move to another node or an export (user #328): what it is doing, then what it came to; kept until dismissed.
+    var carrying by remember { mutableStateOf<Carrying?>(null) }
+    var moving by remember { mutableStateOf(false) }
+    val context = LocalContext.current
 
     WhileStarted(app.connection.endpoint) {
         var had = -1
@@ -216,6 +227,47 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
         }
     }
 
+    /** The room made a new room on another paired Mac; the room here stays as it is (user #330). */
+    fun move(fingerprint: String, node: String) {
+        val title = model.detail?.room?.name ?: return
+        val api = app.api ?: return
+        carrying = Carrying("正在把“$title”搬到 $node…", busy = true)
+        scope.launch {
+            carrying = try {
+                val zip = api.exportRoom(id)
+                val done = app.onMac(fingerprint) { it.importRoom(zip) }
+                Carrying(RoomCarry.imported(done, at = node))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Carrying("搬到 $node 失败：${e.message ?: e.javaClass.simpleName}", failed = true)
+            }
+        }
+    }
+
+    /** The room as one zip, handed to the system's share sheet (to keep, or to import on another node). */
+    fun export() {
+        val title = model.detail?.room?.name ?: return
+        val api = app.api ?: return
+        carrying = Carrying("正在导出“$title”…", busy = true)
+        scope.launch {
+            carrying = try {
+                val zip = api.exportRoom(id)
+                // Under the folder the FileProvider shares (res/xml/file_paths.xml), one archive at a time.
+                val file = withContext(Dispatchers.IO) {
+                    val dir = java.io.File(context.cacheDir, "agentswitch-files/rooms").apply { deleteRecursively(); mkdirs() }
+                    java.io.File(dir, RoomCarry.archiveName(title)).apply { writeBytes(zip) }
+                }
+                context.startActivity(shareIntent(context, listOf(file)))
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Carrying("导出失败：${e.message ?: e.javaClass.simpleName}", failed = true)
+            }
+        }
+    }
+
     fun moreMenu() {
         val d = model.detail ?: return
         val task = model.taskFilter
@@ -232,6 +284,9 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
                 PixelBox.Action("Notes…") { nav.present("roomnotes:$id") { RoomNotesSheet(model) } },
                 PixelBox.Action("Tasks…") { tasks() },
                 PixelBox.Action("Files…") { nav.present("roomfiles:$id") { RoomFilesSheet(model) } },
+                // Carried to another node (user #328): the phone's other paired Macs; the room here stays as it is.
+                if (app.macs.servers.size > 1 && carrying?.busy != true) PixelBox.Action("Move to Node…") { moving = true } else null,
+                if (carrying?.busy != true) PixelBox.Action("Export…") { export() } else null,
                 // Dissolving by itself (dispatch-rooms/phones.md §2): the user may stop it; setting it is the dispatch's.
                 if (d.room.endsAt != null) PixelBox.Action("Cancel Auto-Dissolve") { act { it.cancelDissolve(id) } } else null,
                 // 解散 (user #230); not the 调度台, which goes with the dispatch turned off on the Mac.
@@ -317,6 +372,12 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
                 }
             }
             LaunchedEffect(ended == null) { if (ended == null) resumeFailed = null }
+            // Members brought with the room from another node: no session here yet; their cards give them one.
+            val brought = detail?.let { RoomCarry.broughtSays(it) }
+            if (detail != null && brought != null) {
+                BroughtBanner(brought) { members(RoomCarry.brought(detail).firstOrNull()?.handle) }
+            }
+            carrying?.let { c -> CarryBanner(c) { carrying = null } }
             // A task that can not go on says what it waits for, where its messages are read.
             if (task != null && task.state == RoomTaskState.Blocked) BlockedNotice(task) { tasks(opening = task.n) }
             ErrorText(model.error, { model.error = null }, Modifier.padding(horizontal = Theme.Space.l, vertical = 6.dp))
@@ -337,6 +398,14 @@ fun RoomPage(id: String, openTask: Int? = null, openSeq: Int? = null, openCard: 
         }
     }
     PixelBoxEffect(menu, { menu = null }) { it }
+    PixelBoxEffect(moving, { moving = false }) {
+        val others = app.macs.servers.filter { it.fingerprint != app.macs.active }
+        PixelBox(
+            head = "Move to Node",
+            message = "在选的节点上新建一个同样的群：消息、任务、置顶笔记和共享文件夹都带过去，成员保留名字和头像，到那边再给它们换会话。这里的群保持原样。",
+            actions = others.map { mac -> PixelBox.Action(mac.name) { move(mac.fingerprint, mac.name) } },
+        )
+    }
     PixelBoxEffect(confirmDelete, { confirmDelete = false }) {
         PixelBox(
             head = "Dissolve Room", tone = PixelBox.Tone.Red,
@@ -372,6 +441,37 @@ private fun PausedBanner(resume: () -> Unit) {
             SeatStateMark(com.agentswitch.kit.api.SeatState.Waiting)
             Text("房间已暂停。消息照写，不投递。", Modifier.weight(1f), color = Theme.ink, style = plain(13))
             SquareButton("Resume", resume, prominent = true, expand = false)
+        }
+        HairRule()
+    }
+}
+
+/** A move or an export under way (a spinner), or what it came to (dismissed with ✕). */
+private data class Carrying(val text: String, val busy: Boolean = false, val failed: Boolean = false)
+
+@Composable
+private fun CarryBanner(c: Carrying, dismiss: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background((if (c.failed) Theme.failed else Theme.signal).copy(alpha = 0.12f))) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = Theme.Space.l, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (c.busy) BrailleSpinner(color = Theme.secondaryInk)
+            Text(c.text, Modifier.weight(1f), color = if (c.failed) Theme.failed else Theme.ink, style = plain(13), maxLines = 6, overflow = TextOverflow.Ellipsis)
+            if (!c.busy) Text("✕", Modifier.clickable(role = Role.Button, onClickLabel = "关闭", onClick = dismiss).padding(6.dp), color = Theme.secondaryInk, style = plain(14))
+        }
+        HairRule()
+    }
+}
+
+/** Members brought from another node: no session here, nothing to resume; `Members` opens the first one's card. */
+@Composable
+private fun BroughtBanner(text: String, open: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background(Theme.waiting.copy(alpha = 0.14f))) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = Theme.Space.l, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            SeatStateMark(com.agentswitch.kit.api.SeatState.Exited)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(text, color = Theme.ink, style = plain(13), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(RoomCarry.broughtHelp, color = Theme.secondaryInk, style = plain(11), maxLines = 2)
+            }
+            SquareButton("Members", open, prominent = true, expand = false)
         }
         HairRule()
     }

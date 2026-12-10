@@ -70,6 +70,8 @@ import com.agentswitch.kit.api.createRoom
 import com.agentswitch.kit.api.endSeat
 import com.agentswitch.kit.api.renameSeat
 import com.agentswitch.kit.api.resumeSeat
+import com.agentswitch.kit.api.RoomCarry
+import com.agentswitch.kit.api.takeSeat
 import com.agentswitch.kit.api.setSeatMuted
 import com.agentswitch.kit.api.seat
 import com.agentswitch.kit.api.setRoomNotes
@@ -143,6 +145,8 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
             seat.unread?.takeIf { it > 0 }?.let { Text(" · $it 未读", color = Theme.secondaryInk, style = mono(11), maxLines = 1) }
             // It can neither speak here nor be woken until it is resumed (§6): for the user to do.
             if (seat.noKit) Text(" · No Kit", color = Theme.waiting, style = mono(11), maxLines = 1)
+            // Brought with the room from another node: no session here yet.
+            if (seat.waitsForSession) Text(" · 来自 ${seat.from}", color = Theme.waiting, style = mono(11), maxLines = 1)
         }
         // What it says it is changing (§9), until when: a word to the others, not a lock.
         claim?.let { Text("▸ ${it.summary()} · until ${RoomWords.time(it.until)}", color = Theme.secondaryInk, style = mono(11), maxLines = 1, overflow = TextOverflow.MiddleEllipsis) }
@@ -194,7 +198,9 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
             model.error?.let { FormRow { Text(it, Modifier.weight(1f), color = Theme.failed, style = plain(13)) } }
         }
         val gone = seat.left != null
-        FormSection(footer = (if (!gone) seat.state?.says else null) ?: if (seat.noKit) "这个会话启动时还没有 Chatroom Kit：恢复一次之后，它才能在房间里说话、被消息叫醒。" else null) {
+        // Brought with the room from another node (user #328): no session here, nothing to resume; one is given below.
+        val brought = seat.waitsForSession
+        FormSection(footer = (if (brought) RoomCarry.cardSays(seat.from) else if (!gone) seat.state?.says else null) ?: if (seat.noKit) "这个会话启动时还没有 Chatroom Kit：恢复一次之后，它才能在房间里说话、被消息叫醒。" else null) {
             var first = true
             @Composable fun line(label: String, value: String, mono: Boolean = false, color: Color = Theme.secondaryInk) {
                 FormRow(first = first) {
@@ -254,6 +260,22 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
                 }
             }
         }
+        if (brought) {
+            LaunchedEffect(Unit) { app.refreshTerminals() }
+            val seated = model.detail?.seats?.filter { it.here }?.mapNotNull { it.terminal }?.toSet() ?: emptySet()
+            val free = app.terminals.terminals.filter { it.isRunning && it.id !in seated }.sortedByDescending { maxOf(it.lastOutputAt, it.createdAt) }
+            FormSection("Give It a Session", footer = if (free.isEmpty()) "这个节点上没有空闲的会话，先开一个终端。" else null) {
+                free.forEachIndexed { i, t ->
+                    FormRow(Modifier.alpha(if (busy) 0.4f else 1f), first = i == 0, onClick = if (busy) null else ({ act { it.takeSeat(handle, model.id, t.id) } })) {
+                        RoomAgentMark(t.harness)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(t.name, color = Theme.ink, style = plain(15), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(PathDisplay.short(t.cwd), color = Theme.secondaryInk, style = code(12), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                        }
+                    }
+                }
+            }
+        }
         if (!gone) {
             FormSection(footer = if (seat.byAgent) "由别的会话拉起来的会话不能再拉人。" else null) {
                 val can = !seat.byAgent && !busy
@@ -277,7 +299,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
                 if (terminal != null && seat.state != SeatState.Exited && app.terminals.terminals.any { it.id == terminal }) {
                     FormRow(onClick = { close(); nav.popToRoot(); app.openTerminal(terminal) }) { Text("Open Terminal", color = Theme.ink, style = plain(16)) }
                 }
-                if (seat.state == SeatState.Exited || seat.noKit) {
+                if (!brought && (seat.state == SeatState.Exited || seat.noKit)) {
                     FormRow(dim, onClick = if (busy) null else ({ act { it.resumeSeat(handle, model.id) } })) {
                         Text("恢复", Modifier.weight(1f), color = agentInk, style = plain(16))
                         Text("同一个会话、同一个目录", color = Theme.secondaryInk, style = plain(13), maxLines = 1)
