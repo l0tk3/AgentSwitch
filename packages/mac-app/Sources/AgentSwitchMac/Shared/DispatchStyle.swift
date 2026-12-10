@@ -342,9 +342,11 @@ struct BracketButtonStyle: ButtonStyle {
     enum Role { case normal, primary, destructive }
     var role: Role = .normal
     var size: CGFloat = 12.5
+    /// As wide as it is given (a row of buttons each as wide as the others), its word in the middle.
+    var fill = false
 
     func makeBody(configuration: Configuration) -> some View {
-        BracketButtonBody(configuration: configuration, role: role, size: size)
+        BracketButtonBody(configuration: configuration, role: role, size: size, fill: fill)
     }
 }
 
@@ -352,6 +354,7 @@ private struct BracketButtonBody: View {
     let configuration: ButtonStyleConfiguration
     let role: BracketButtonStyle.Role
     let size: CGFloat
+    var fill = false
     @State private var hovering = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.interfaceLook) private var look
@@ -366,6 +369,7 @@ private struct BracketButtonBody: View {
                     .font(.system(size: size, design: .monospaced))
                     .lineLimit(1)
                     .fixedSize()
+                    .frame(maxWidth: fill ? .infinity : nil)
                     .foregroundStyle(foreground(lit))
                     .padding(.horizontal, role == .primary ? 2 : 0)
                     .background(background(lit))
@@ -387,6 +391,7 @@ private struct BracketButtonBody: View {
             .font(.system(size: size - 0.5, weight: role == .primary ? .semibold : .medium))
             .lineLimit(1)
             .fixedSize()
+            .frame(maxWidth: fill ? .infinity : nil)
             .foregroundStyle(role == .primary ? Color.white : role == .destructive ? Color.failed : Look.ink)
             .padding(.horizontal, 10)
             .padding(.vertical, 3.5)

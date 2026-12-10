@@ -68,12 +68,7 @@ struct RoomThinkingSheet: View {
     /// What it is doing now, or what went wrong.
     @ViewBuilder private var now: some View {
         if let failed = seat?.failed {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("上一轮出错结束：\(failed.line)").font(.system(size: 12.5)).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                Button { model.retry(seat: handle) } label: { BracketLabel(word: "Retry", key: "↩") }
-                    .buttonStyle(BracketButtonStyle(role: .primary)).keyboardShortcut(.return, modifiers: [])
-                    .help("让它接着做：在它的终端里发一句 continue。")
-            }
+            RoomFailedBox(failed: failed) { model.retry(seat: handle) }
         } else if let retry = seat?.retrying {
             TimelineView(.periodic(from: .now, by: 1)) { t in
                 Label(retry.line(at: t.date), systemImage: "arrow.clockwise").font(.system(size: 12.5)).foregroundStyle(Color.waiting)
@@ -105,11 +100,14 @@ struct RoomThinkingSheet: View {
 
     @ViewBuilder private func stepView(_ step: RecordStep) -> some View {
         if step.kind == .think {
-            // What it thought: the point of this sheet, in full.
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "brain").font(.system(size: 11)).foregroundStyle(Look.faint).frame(width: 16)
-                Text(step.text).font(.system(size: 12.5)).italic().foregroundStyle(Look.ink2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            // What it thought: the point of this sheet, in full — set off by a quiet line at its side, as a quote is
+            // (user #354: 脑子有点难看).
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1).fill(Look.ink2.opacity(0.35)).frame(width: 2)
+                Text(step.text).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.leading, 7)
+            .fixedSize(horizontal: false, vertical: true)
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: RecordDisplay.symbol(step.kind)).font(.system(size: 11)).foregroundStyle(step.failed ? Color.failed : Look.faint).frame(width: 16)

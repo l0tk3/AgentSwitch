@@ -796,12 +796,7 @@ struct RoomMemberCard: View {
                     Text(says).font(.system(size: 12)).foregroundStyle(Look.faint).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                 }
                 if let failed = seat.failed, seat.here {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("上一轮出错结束：\(failed.line)").font(.system(size: 12)).foregroundStyle(Color.failed).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-                        Button(action: retry) { BracketLabel(word: "Retry", key: "↩") }.buttonStyle(BracketButtonStyle(role: .primary))
-                            .help("让它接着做：在它的终端里发一句 continue。")
-                    }
-                    .padding(.top, 8)
+                    RoomFailedBox(failed: failed, retry: retry).padding(.top, 10)
                 } else if let retrying = seat.retrying {
                     TimelineView(.periodic(from: .now, by: 1)) { t in
                         Text(retrying.line(at: t.date)).font(.system(size: 12)).foregroundStyle(Color.waiting).padding(.top, 8)
@@ -828,24 +823,20 @@ struct RoomMemberCard: View {
                 // What is done with a member: what goes on with it in two short rows at the left (they fit the card in
                 // both looks), then, under a rule and at the right, the three in red that take it out, in the order of
                 // how much they undo.
-                HStack(spacing: 6) {
+                // Three to a row, each as wide as the others (user #354: 这个按钮排版有点难看).
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), alignment: .leading, spacing: 6) {
                     if let openTerminal, seat.state != .exited {
-                        wide("Terminal", role: .primary, help: "跳到它自己的终端。", action: openTerminal)
+                        wide("Terminal", role: .primary, fill: true, help: "跳到它自己的终端。", action: openTerminal)
                     }
                     if let thinking, seat.state != .exited {
-                        wide("Thinking", help: "就在这里看它这一轮在想什么、做了哪些步骤，每两秒刷新。", action: thinking)
+                        wide("Thinking", fill: true, help: "就在这里看它这一轮在想什么、做了哪些步骤，每两秒刷新。", action: thinking)
                     }
-                    wide("Mention", help: "在输入框里 @ 它。", action: mention)
-                    Spacer(minLength: 0)
+                    wide("Mention", fill: true, help: "在输入框里 @ 它。", action: mention)
+                    wide("Rename", fill: true, help: "改它在这个房间里的名字。") { renaming.toggle(); newName = seat.handle }
+                    wide(seat.muted ? "Unmute" : "Mute", fill: true, help: "禁言：还能读、还能干活，但不能发消息、不能写置顶笔记。") { setMuted(!seat.muted) }
+                    if let avatar { wide("Avatar", fill: true, help: "换它的头像：像素外观一个、经典外观一个，所有房间都一样。", action: avatar) }
                 }
-                .padding(.top, 10)
-                HStack(spacing: 6) {
-                    wide("Rename", help: "改它在这个房间里的名字。") { renaming.toggle(); newName = seat.handle }
-                    wide(seat.muted ? "Unmute" : "Mute", help: "禁言：还能读、还能干活，但不能发消息、不能写置顶笔记。") { setMuted(!seat.muted) }
-                    if let avatar { wide("Avatar", help: "换它的头像：像素外观一个、经典外观一个，所有房间都一样。", action: avatar) }
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, 6)
+                .padding(.top, 12)
                 if renaming {
                     HStack(spacing: 6) {
                         RoomField(prompt: "New name in this room", text: $newName, submit: { if !newName.trimmingCharacters(in: .whitespaces).isEmpty { rename(newName) } })
@@ -874,9 +865,9 @@ struct RoomMemberCard: View {
     }
 
     /// One of the card's buttons.
-    private func wide(_ word: String, role: BracketButtonStyle.Role = .normal, help: String, action: @escaping () -> Void) -> some View {
+    private func wide(_ word: String, role: BracketButtonStyle.Role = .normal, fill: Bool = false, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { BracketLabel(word: word) }
-            .buttonStyle(BracketButtonStyle(role: role, size: 12))
+            .buttonStyle(BracketButtonStyle(role: role, size: 12, fill: fill))
             .help(help)
     }
 
@@ -885,6 +876,28 @@ struct RoomMemberCard: View {
             Text(label).mono(12).foregroundStyle(Look.faint).gridColumnAlignment(.leading)
             Text(value).font(.system(size: 12, design: mono ? .monospaced : .default)).foregroundStyle(color).lineLimit(1).truncationMode(.middle).help(help ?? value)
         }
+    }
+}
+
+/// A member's turn that ended in an error, and Retry: one box, the error under its title, the button at its side.
+struct RoomFailedBox: View {
+    let failed: RoomSeat.Failed
+    let retry: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 13)).foregroundStyle(Color.failed)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("上一轮出错结束").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.failed)
+                Text(failed.line).font(.system(size: 11.5)).foregroundStyle(Look.ink2).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(failed.line)
+            }
+            Spacer(minLength: 6)
+            Button(action: retry) { BracketLabel(word: "Retry") }
+                .buttonStyle(BracketButtonStyle(role: .primary, size: 12))
+                .help("让它接着做：在它的终端里发一句 continue。")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.failed.opacity(0.12)))
     }
 }
 
