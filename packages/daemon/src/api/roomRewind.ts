@@ -207,12 +207,7 @@ export class SeatRewind {
       for (const { room, seat } of sits) {
         const done = await this.rewind(room.id, seat.handle, { kind: "refused" }, "safeguard");
         if (!done.ok) continue;
-        const first = done.cut?.first ?? [];
-        const what = first.length ? `${first.slice(0, 6).map((n) => `#${n}`).join("、")}${first.length > 6 ? ` 等 ${first.length} 条` : ""}` : "群里的消息";
-        const text = done.cut?.read
-          ? `〔退回〕我读群里 ${what} 后触发了 Claude 的 safeguard，已自动退回到读它之前。`
-          : `〔退回〕我回复 ${what} 时触发了 Claude 的 safeguard，已自动退回到收到它之前，它不会再送给我。`;
-        try { this.d.rooms.post(room.id, { from: seat.handle, text, expects: "none" }); } catch { /* muted: the mark on its face still says it */ }
+        // Nothing is said in the room (user #405: 这个东西可以去掉): the mark on its face tells the user.
         this.d.changed?.(room.id);
         return;
       }

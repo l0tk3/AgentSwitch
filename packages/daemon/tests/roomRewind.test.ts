@@ -206,7 +206,7 @@ describe("a member taken back", () => {
     expect(seat.terminal).toBe("t9");
     expect(seat.rewound).toMatchObject({ why: "safeguard", seq: 4, marked: true });
     expect(store.get(room.id).receipts[4]?.[api]).toBeUndefined();
-    expect(store.messages(room.id).at(-1)!.text).toContain("safeguard");
+    expect(store.messages(room.id).some((m) => m.text.includes("safeguard"))).toBe(false);
     store.rewindSeen(room.id, api);
     expect(store.get(room.id).seats.find((s) => s.handle === api)!.rewound!.marked).toBe(false);
     expect(existsSync(seat.rewound!.record)).toBe(true);
