@@ -39,6 +39,7 @@ struct RoomsPage: View {
             .task(id: "\(shown)|\(state.nodeId ?? "")") {
                 let node = state.nodeId
                 model.client = { [app] in app.client(on: node) }
+                model.openTerminal = { [state] id in state.onShowTerminal(id) }
                 model.onThisMac = node == nil
                 model.nodeId = node
                 // A room asked for before this page was made (the island): taken once the client is set.
@@ -241,6 +242,7 @@ private struct RoomsColumns: View {
             case .models: RoomModelsSheet(model: model)
             case .avatar: RoomAvatarSheet(model: model)
             case .words: RoomWordsSheet(model: model)
+            case .thinking: if let handle = model.thinkingOf { RoomThinkingSheet(model: model, handle: handle) }
             default: RoomSheet(model: model, kind: model.sheet ?? .new)
             }
         }
@@ -531,6 +533,7 @@ private struct RoomView: View {
                                    setMuted: { model.setMuted($0, seat: handle) }, resume: { model.resume(seat: handle) },
                                    sessions: model.terminals.filter { t in !room.seats.contains { $0.here && $0.terminal == t.id } },
                                    takeSeat: seat.waitsForSession ? { model.takeSeat(handle, terminal: $0) } : nil, loadSessions: { model.loadTerminals() },
+                                   thinking: seat.terminal == nil ? nil : { model.card = nil; model.showThinking(handle) }, retry: { model.retry(seat: handle) },
                                    mention: { model.mention(handle) }, kick: { model.kick(seat: handle) }, end: { model.end(seat: handle, delete: $0) }, rename: { model.rename(seat: handle, to: $0) },
                                    openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.chooseAvatar(handle) },
                                    rewindSeen: { model.rewindSeen(handle) }, filesBack: { model.card = nil; model.lookAtFilesBack(handle) })
@@ -570,6 +573,7 @@ private struct RoomView: View {
         let asking = room.sessions.filter { $0.asks?.trust == true }
         let ended = room.sessions.filter { $0.state == .exited && !$0.waitsForSession }
         let brought = room.sessions.filter(\.waitsForSession)
+        let failed = room.sessions.filter { $0.failed != nil && $0.here }
         if !asking.isEmpty {
             // `Always Trust`: the folders on this Mac's list of trusted folders as well, so the next session started
             // in one (or below one) does not ask.
@@ -577,6 +581,11 @@ private struct RoomView: View {
             notice("\(asking.map { "@" + $0.handle }.joined(separator: " ")) 在等你确认是否信任它的文件夹，确认之前收不到消息。",
                    help: folders.joined(separator: "\n"), word: asking.count > 1 ? "Trust All" : "Trust",
                    also: folders.isEmpty ? nil : ("Always Trust", { model.trustAll(always: folders) })) { model.trustAll() }
+        }
+        if !failed.isEmpty {
+            notice("\(failed.map { "@" + $0.handle }.joined(separator: " ")) 上一轮出错结束了（\(failed.first?.failed?.line ?? "")）。",
+                   help: failed.compactMap { $0.failed.map { "\($0.line)" } }.joined(separator: "\n"),
+                   word: failed.count > 1 ? "Retry All" : "Retry") { model.retryAll() }
         }
         if !brought.isEmpty {
             let nodes = Array(Set(brought.compactMap(\.from))).sorted().joined(separator: "、")
@@ -1134,6 +1143,7 @@ private struct RoomSheet: View {
         case .files: "Files"
         case .models: "Models"
         case .avatar: "Avatar"
+        case .thinking: "Thinking"
         case .words: "Words"
         }
     }
@@ -1174,7 +1184,7 @@ private struct RoomSheet: View {
         switch kind {
         case .new, .edit: !name.trimmingCharacters(in: .whitespaces).isEmpty
         case .add: !picked.isEmpty || !starting.isEmpty
-        case .notes, .tasks, .files, .models, .avatar, .words: false
+        case .notes, .tasks, .files, .models, .avatar, .words, .thinking: false
         }
     }
 

@@ -58,4 +58,13 @@ final class SeatCompactingTests: XCTestCase {
         let plain = #"{"handle":"alpha","kind":"session","joinedAt":1,"state":"busy"}"#
         XCTAssertEqual(try JSONDecoder().decode(RoomSeat.self, from: Data(plain.utf8)).stateSays, "Busy")
     }
+
+    func testFailedAndRetrying() throws {
+        let failed = #"{"handle":"alpha","kind":"session","joinedAt":1,"state":"idle","failed":{"at":5,"line":"API Error: Connection error."}}"#
+        let seat = try JSONDecoder().decode(RoomSeat.self, from: Data(failed.utf8))
+        XCTAssertEqual(seat.failed?.line, "API Error: Connection error.")
+        XCTAssertEqual(seat.stateSays, "Failed")
+        let retrying = #"{"handle":"alpha","kind":"session","joinedAt":1,"state":"busy","retrying":{"text":"Waiting for API","retryAt":null,"attempt":"2/10"}}"#
+        XCTAssertEqual(try JSONDecoder().decode(RoomSeat.self, from: Data(retrying.utf8)).stateSays, "Retrying")
+    }
 }

@@ -59,3 +59,17 @@ describe("a member compacting (user #344)", () => {
     expect(seatView(seat, at("Bash")).compacting).toBe(false);
   });
 });
+
+describe("a member whose turn failed (user #350)", () => {
+  it("says the error until it works again, and its service's retry countdown", () => {
+    const seat = { handle: "alpha", kind: "session", terminal: "t1", face: null, joinedAt: 0, addedBy: "you", canAdd: false, byAgent: false } as Seat;
+    const at = (status: string, ok: boolean, since: number) => ({
+      get: () => ({ ...info("t1", status), statusSince: since, retry: status === "working" ? { text: "Retrying", retryAt: 9, attempt: "2/10" } : null }),
+      lastTurn: () => ({ at: 100, ok, line: "API Error: Connection error." }),
+    }) as unknown as TerminalHost;
+    expect(seatView(seat, at("idle", false, 100)).failed).toEqual({ at: 100, line: "API Error: Connection error." });
+    expect(seatView(seat, at("idle", true, 100)).failed).toBeNull();
+    expect(seatView(seat, at("working", false, 200)).failed).toBeNull();
+    expect(seatView(seat, at("working", false, 200)).retrying).toMatchObject({ attempt: "2/10" });
+  });
+});

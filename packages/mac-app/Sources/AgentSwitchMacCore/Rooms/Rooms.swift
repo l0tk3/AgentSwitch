@@ -237,8 +237,21 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public let from: String?
     /// Its agent is compacting its context now (user #344): said in place of `Working`.
     public let compacting: Bool
+    /// Its last turn ended in an error and it has not worked since (user #350): when, and the error's line.
+    public struct Failed: Decodable, Equatable, Sendable {
+        public let at: Int64
+        public let line: String
+        public init(at: Int64, line: String) { self.at = at; self.line = line }
+    }
+    public let failed: Failed?
+    /// It waits to try its service again, as its own screen counts it.
+    public let retrying: TerminalRetry?
     /// Its state in a word for the list, `Compacting` while it compacts.
-    public var stateSays: String? { compacting && state == .busy ? "Compacting" : state?.word }
+    public var stateSays: String? {
+        if retrying != nil && state == .busy { return "Retrying" }
+        if failed != nil && state != .exited { return "Failed" }
+        return compacting && state == .busy ? "Compacting" : state?.word
+    }
     /// Brought from another node and not given a session of this one yet.
     public var waitsForSession: Bool { from != nil && here && !isUser }
 
@@ -250,7 +263,7 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public var here: Bool { left == nil }
     public var state: SeatState? { stateWord.map { SeatState(rawValue: $0) ?? .error } }
 
-    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, card, kit, muted, mutedBy, rewound, stats, asks, unread, avatar, from, compacting, stateWord = "state" }
+    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, card, kit, muted, mutedBy, rewound, stats, asks, unread, avatar, from, compacting, failed, retrying, stateWord = "state" }
 
     public init(handle: String, kind: String = "session", terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = Room.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, muted: Bool = false, mutedBy: String? = nil,
@@ -258,6 +271,8 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
         self.kit = kit
         self.from = from
         self.compacting = false
+        self.failed = nil
+        self.retrying = nil
         self.rewound = rewound
         self.handle = handle
         self.kind = kind
@@ -301,6 +316,8 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
         avatar = try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)
         from = try? c.decodeIfPresent(String.self, forKey: .from)
         compacting = (try? c.decodeIfPresent(Bool.self, forKey: .compacting)) ?? false
+        failed = try? c.decodeIfPresent(Failed.self, forKey: .failed)
+        retrying = try? c.decodeIfPresent(TerminalRetry.self, forKey: .retrying)
     }
 }
 

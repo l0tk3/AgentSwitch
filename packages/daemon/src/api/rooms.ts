@@ -56,6 +56,11 @@ export type SeatView = {
   readonly from: string | null;
   /** Its agent is compacting its context now (user #344: 这个 session 实际上在 compact，这时候要显示 compacting). */
   readonly compacting: boolean;
+  /** Its last turn ended in an error (the service out of reach, a limit) and it has not worked since (user #350:
+   *  网络失败的时候点一下重试): when, and the error's line. Null: it did not, or it has gone on. */
+  readonly failed: { readonly at: number; readonly line: string } | null;
+  /** It waits to try its service again, as its own screen counts it: what, when, which try. */
+  readonly retrying: { readonly text: string; readonly retryAt: number | null; readonly attempt: string | null } | null;
 };
 
 /** One thing that waits on the user's hand (`GET /rooms/attention`). */
@@ -117,10 +122,12 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
   const info = seat.terminal ? host?.get(seat.terminal) ?? null : null;
   const base = { handle: seat.handle, kind: seat.kind, terminal: seat.terminal ?? null, face: seat.face, joinedAt: seat.joinedAt, addedBy: seat.addedBy, canAdd: seat.canAdd, byAgent: seat.byAgent, left: seat.left ?? null, muted: seat.muted !== undefined, mutedBy: seat.muted?.by ?? null,
     rewound: seat.rewound ? { at: seat.rewound.at, why: seat.rewound.why, seq: seat.rewound.seq, marked: seat.rewound.marked } : null };
-  if (seat.kind === "user") return { ...base, state: null, card: null, kit: null, stats: null, asks: null, unread: null, from: null, compacting: false };
+  if (seat.kind === "user") return { ...base, state: null, card: null, kit: null, stats: null, asks: null, unread: null, from: null, compacting: false, failed: null, retrying: null };
   const was = info ? wasOf(info) : seat.was ?? null;
   const from = seat.imported?.node || null;
-  return { ...base, from, compacting: info?.status === "working" && info.activity?.tool === "Compact", state: seatState(info), card: was ? { ...was, mode: info ? info.modeNow ?? info.mode : null, node: info ? null : from } : null, kit: seat.terminal && info && kit ? kit(seat.terminal) : false, stats: stats ?? { wakes: 0, chars: 0, posts: 0, calls: 0 }, unread,
+  const turn = info && seat.terminal ? host?.lastTurn?.(seat.terminal) ?? null : null;
+  const failed = info && info.status !== "working" && info.status !== "exited" && turn && !turn.ok && turn.at >= info.statusSince - 5_000 ? { at: turn.at, line: turn.line.slice(0, 300) } : null;
+  return { ...base, from, compacting: info?.status === "working" && info.activity?.tool === "Compact", failed, retrying: info?.retry ?? null, state: seatState(info), card: was ? { ...was, mode: info ? info.modeNow ?? info.mode : null, node: info ? null : from } : null, kit: seat.terminal && info && kit ? kit(seat.terminal) : false, stats: stats ?? { wakes: 0, chars: 0, posts: 0, calls: 0 }, unread,
     asks: info?.choices && info.status !== "exited" ? { title: info.choices.title, options: info.choices.options.map((o) => o.label), selected: info.choices.selected, trust: trustYes(info) !== null } : null };
 }
 

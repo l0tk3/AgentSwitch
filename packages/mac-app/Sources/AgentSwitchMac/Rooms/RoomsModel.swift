@@ -12,7 +12,7 @@ import UniformTypeIdentifiers
 final class RoomsModel {
     /// What floats over the page: a room being made, sessions being added to the one on screen, or its name and topic
     /// being changed.
-    enum Sheet: Equatable { case new, add, edit, notes, tasks, files, models, avatar, words }
+    enum Sheet: Equatable { case new, add, edit, notes, tasks, files, models, avatar, words, thinking }
 
     @ObservationIgnored var client: () -> DaemonClient = { fatalError("no client") }
     /// A made-up page for the design preview: shown as it is, the service never asked.
@@ -940,6 +940,27 @@ final class RoomsModel {
         Task { if let list = try? await client().terminals() { terminals = list.terminals.filter { $0.status != "exited" } } }
     }
 
+    /// The member whose thinking is shown (user #350).
+    private(set) var thinkingOf: String?
+    /// The page's way to its Terminals page.
+    @ObservationIgnored var openTerminal: ((String) -> Void)?
+
+    func showThinking(_ handle: String) {
+        thinkingOf = handle
+        open(.thinking)
+    }
+
+    /// A member whose turn failed goes on: `continue` typed into its terminal (user #350: 网络失败的时候点一下重试).
+    func retry(seat handle: String) {
+        guard let terminal = room?.seat(handle)?.terminal else { return }
+        card = nil
+        act { _ = try await $0.replyToTerminal(id: terminal, text: "continue") }
+    }
+
+    func retryAll() {
+        for seat in room?.sessions.filter({ $0.failed != nil && $0.here }) ?? [] { retry(seat: seat.handle) }
+    }
+
     func delete() {
         guard let id = selected else { return }
         sheet = nil
@@ -1018,7 +1039,7 @@ final class RoomsModel {
                     }
                     problems += await start(fresh, in: id)
                     problem = problems.isEmpty ? nil : problems.joined(separator: " ")
-                case .notes, .tasks, .files, .models, .avatar, .words: break
+                case .notes, .tasks, .files, .models, .avatar, .words, .thinking: break
                 case .edit:
                     guard let id else { break }
                     try await client().updateRoom(id, name: name, topic: topic)

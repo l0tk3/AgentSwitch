@@ -696,6 +696,10 @@ struct RoomMemberCard: View {
     /// A seat brought from another node given one of them; nil: the seat is not one of those.
     var takeSeat: ((String) -> Void)? = nil
     var loadSessions: () -> Void = {}
+    /// Its last turn's thinking and steps, in the room (user #350); nil: it has no terminal here.
+    var thinking: (() -> Void)? = nil
+    /// Its failed turn goes on.
+    var retry: () -> Void = {}
     let mention: () -> Void
     let kick: () -> Void
     /// Out of the room and its terminal closed; true: its conversation's record deleted too.
@@ -791,6 +795,18 @@ struct RoomMemberCard: View {
                 if let says = seat.byAgent ? "由别的会话拉起来的会话不能再拉人。" : seat.state?.says {
                     Text(says).font(.system(size: 12)).foregroundStyle(Look.faint).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                 }
+                if let failed = seat.failed, seat.here {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("上一轮出错结束：\(failed.line)").font(.system(size: 12)).foregroundStyle(Color.failed).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                        Button(action: retry) { BracketLabel(word: "Retry", key: "↩") }.buttonStyle(BracketButtonStyle(role: .primary))
+                            .help("让它接着做：在它的终端里发一句 continue。")
+                    }
+                    .padding(.top, 8)
+                } else if let retrying = seat.retrying {
+                    TimelineView(.periodic(from: .now, by: 1)) { t in
+                        Text(retrying.line(at: t.date)).font(.system(size: 12)).foregroundStyle(Color.waiting).padding(.top, 8)
+                    }
+                }
                 if let takeSeat {
                     Text("跟着群从 \(seat.from ?? "另一个节点") 搬来，这里还没有它的会话。给它一个这个节点上正在运行的会话，名字、头像和说过的话都不变。")
                         .font(.system(size: 12)).foregroundStyle(Look.ink).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 8)
@@ -815,6 +831,9 @@ struct RoomMemberCard: View {
                 HStack(spacing: 6) {
                     if let openTerminal, seat.state != .exited {
                         wide("Terminal", role: .primary, help: "跳到它自己的终端。", action: openTerminal)
+                    }
+                    if let thinking, seat.state != .exited {
+                        wide("Thinking", help: "就在这里看它这一轮在想什么、做了哪些步骤，每两秒刷新。", action: thinking)
                     }
                     wide("Mention", help: "在输入框里 @ 它。", action: mention)
                     Spacer(minLength: 0)
