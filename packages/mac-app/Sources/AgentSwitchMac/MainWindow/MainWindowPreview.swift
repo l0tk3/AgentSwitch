@@ -145,6 +145,9 @@ enum MainWindowPreview {
             ("search", { $0.searching = true; $0.query = "毫秒"; $0.show(demoFound: demo.room.messages.filter { $0.text.contains("毫秒") }.reversed(), attention: []) }),
             ("attention", { $0.show(demoFound: [], attention: RoomsDemo.attention); $0.attentionShown = true }),
             ("avatar", { $0.show(demoLibrary: RoomsDemo.library); $0.chooseAvatar("daemon") }),
+            // A member's thinking, at hand (user #350), and a turn that failed with Retry.
+            ("thinking", { RoomThinkingSheet.demoItems = RoomsDemo.thinking; $0.showThinking("mac-app") }),
+            ("failed", { $0.card = "mac-app" }),
         ]
         for (tail, setup) in steps {
             RoomsDemo.setup = setup

@@ -14,10 +14,12 @@ struct RoomThinkingSheet: View {
     @Environment(\.interfaceLook) private var look
 
     private var seat: RoomSeat? { model.room?.seat(handle) }
+    /// The design preview's made-up turn: shown as it is, nothing asked.
+    @MainActor static var demoItems: [RecordItem]?
 
     /// The items from the last thing it was asked on: its last turn.
     private var turn: [RecordItem] {
-        let items = record?.items ?? []
+        let items = record?.items ?? Self.demoItems ?? []
         guard let start = items.lastIndex(where: { $0.kind == .user }) else { return Array(items.suffix(6)) }
         return Array(items[start...])
     }
@@ -40,7 +42,7 @@ struct RoomThinkingSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if let problem { Text(problem).font(.system(size: 12.5)).foregroundStyle(Color.failed) }
-                        else if record == nil { BrailleSpinner().frame(maxWidth: .infinity) }
+                        else if record == nil && Self.demoItems == nil { BrailleSpinner().frame(maxWidth: .infinity) }
                         else if turn.isEmpty { Text("它还没有做过什么。").font(.system(size: 12.5)).foregroundStyle(Look.faint) }
                         ForEach(turn) { item in itemView(item) }
                         now.id("end")
@@ -118,6 +120,7 @@ struct RoomThinkingSheet: View {
 
     /// Read again every two seconds while the sheet is up.
     private func follow() async {
+        if Self.demoItems != nil { return }
         guard let id = seat?.terminal else { problem = "它在这个节点上没有终端。"; return }
         while !Task.isCancelled {
             do {
