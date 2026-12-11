@@ -227,6 +227,10 @@ final class LiveActivity {
     }
 
 
+    fileprivate var chatActions: IslandActions {
+        IslandActions(card: actions, openRoom: { [weak self] id, node in self?.openRoom(id, node) })
+    }
+
     private func sync() {
         let visible = presenter.visible
         if visible && item == nil { makeItem() }
@@ -402,7 +406,9 @@ struct LiveCardRoot: View {
 
     var body: some View {
         if activity.presenter.isOpen {
-            LiveCard(presenter: activity.presenter, actions: activity.cardActions, pending: activity.pending, live: true)
+            // The chat app's card (LiveChat.swift, user #418): what waits, the rooms as a chat list, what is at work; a
+            // room's message for you on its own.
+            IslandContent(presenter: activity.presenter, actions: activity.chatActions, pending: activity.pending)
                 .fixedSize()
                 .followsWindow()
         }

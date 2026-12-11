@@ -34,6 +34,26 @@ enum LivePreview {
         for (name, p) in cards {
             try write(Wall { LiveCard(presenter: p) }, to: directory.appendingPathComponent("live-card-\(name).png"))
         }
+        // The card as a chat app's (LiveChat.swift, user #418): members in rooms, the rooms, a room's message for you.
+        let chats: [(String, LivePresenter)] = [
+            ("busy", presenter([s.seated(s.bug, "alpha", 0), s.downloads], now: now)),
+            ("waiting", presenter([s.seated(s.terminal, "beta", 3), s.bug], now: now)),
+            ("mixed", presenter([s.seated(s.terminal, "beta", 3), s.seated(s.bug, "alpha", 0), s.downloads], now: now, rooms: [s.launch, s.docs])),
+            ("rooms", presenter([], now: now, rooms: [s.launch, s.docs])),
+            ("message", message(s, now: now)),
+            ("done", ended(s.done, now: now)),
+        ]
+        for (name, p) in chats {
+            try write(Wall { IslandContent(presenter: p, still: true, now: now) }, to: directory.appendingPathComponent("live-chat-\(name).png"))
+        }
+    }
+
+    /// A room's message for you just came: seen once before it, then with it.
+    private static func message(_ s: Samples, now: Date) -> LivePresenter {
+        var p = LivePresenter()
+        p.receive(LiveSnapshot(rows: [], now: now, rooms: [s.launchBefore]), at: now)
+        p.receive(LiveSnapshot(rows: [], now: now, rooms: [s.launch]), at: now)
+        return p
     }
 
     /// Seen once empty (the app's start), then with these rows: nothing counts as new, the card is drawn as opened.
