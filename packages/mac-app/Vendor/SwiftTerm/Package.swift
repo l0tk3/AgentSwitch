@@ -2,7 +2,7 @@
 // SwiftTerm 1.18.0 (github.com/migueldeicaza/SwiftTerm at 7691f85b222a67a66b58499e1b2647443cf0dda7), vendored: only the
 // library, with AgentSwitch's patch — an input method's marked text drawn inline on the cell grid at the cursor, the
 // caret hidden while it composes, the candidate window placed at the character (docs/terminal-v0.md §1 Mac "输入法",
-// PATCHES.md). The iPhone app keeps the upstream package (its screen never takes the keyboard).
+// PATCHES.md, with the others listed there). The iPhone app uses it too (packages/ios-app/project.yml).
 
 import PackageDescription
 

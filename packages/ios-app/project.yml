@@ -12,11 +12,11 @@ packages:
   AgentSwitchKit:
     path: .
   # The terminals tab's screen (docs/terminal-v0.md §0: SwiftTerm on macOS and iOS, not a terminal core of our own).
-  # 1.18.x: from 1.19 SwiftTerm runs a build-tool plugin of its own (build info from git) that every build would have
-  # to trust; nothing here needs it.
+  # The Mac's vendored copy (1.18.0 with AgentSwitch's patches, packages/mac-app/Vendor/SwiftTerm/PATCHES.md): a wide
+  # character half overwritten was drawn as a white block on the phone too. 1.18: from 1.19 SwiftTerm runs a build-tool
+  # plugin of its own (build info from git) that every build would have to trust; nothing here needs it.
   SwiftTerm:
-    url: https://github.com/migueldeicaza/SwiftTerm
-    minorVersion: 1.18.0
+    path: ../mac-app/Vendor/SwiftTerm
 
 settings:
   base:

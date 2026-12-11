@@ -905,7 +905,13 @@ extension TerminalView {
             } else if col >= cols {
                 break
             }
-            let ch: CharData = line[col]
+            var ch: CharData = line[col]
+            // AgentSwitch patch (PATCHES.md, "A wide character half overwritten"): a wide character's second half is
+            // passed over with its character, so one reached here has none before it — a blank, not a cell in the
+            // colours it was given (its background drew a block of the foreground colour).
+            if ch.width == 0 {
+                ch = CharData.Null
+            }
             let width = max(1, Int(ch.width))
             let attr = ch.attribute
             let hasUrl = shouldUnderlineLink(row: row, column: col, width: width, cell: ch)

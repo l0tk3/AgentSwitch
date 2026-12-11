@@ -2,7 +2,8 @@
 
 SwiftTerm 1.18.0 from https://github.com/migueldeicaza/SwiftTerm at `7691f85b222a67a66b58499e1b2647443cf0dda7` (MIT,
 `LICENSE`): only the library target (`Sources/SwiftTerm`). The first commit that added it (`chore(mac): vendor SwiftTerm
-1.18.0 unchanged`) is upstream as it was; everything after it is listed here. The iPhone app uses the upstream package.
+1.18.0 unchanged`) is upstream as it was; everything after it is listed here. The iPhone app uses this copy too (since 2026-12-11; the
+Mac-only patches are compiled for macOS alone).
 
 ## An input method's marked text (2026-09-30)
 
@@ -91,6 +92,23 @@ up than the first had been (user, 2026-10-15: 当A session 向上滚动而非处
 - `Tests/AgentSwitchPatchTests/ResetScrollTests.swift`: output after a reset follows the bottom though the viewport had
   been scrolled back; without a reset a scrolled-back viewport stays.
 
+## A wide character half overwritten (2026-12-11)
+
+User, 2026-12-11: Codex's answers in Chinese showed white blocks where a space was, on the Mac and the phone alike, and a
+scroll drew them away or back. Codex redraws only the cells that changed, and when a line moves by one cell it writes
+over half of a wide character. Upstream wrote the new cell and left the other half: a second half (width 0) with no
+character before it, which the view, drawing it as a cell of width 1, filled with its background — the colours it had
+been given put the foreground colour there — or a first half whose glyph went on under the new text. xterm turns the
+other half into a blank.
+
+- `Buffer.swift`: `breakWideCharacters(in:at:width:)`, called by `insertCharacter` and `insertAsciiRun` before they
+  write — a second half at the first cell written blanks its character, a first half at the last cell written blanks
+  its second half (a blank in the wide character's colours).
+- `Apple/AppleTerminalView.swift`: a second half reached while drawing a row (a wide character passes over its own) is
+  drawn as an empty cell.
+- `Tests/AgentSwitchPatchTests/WideCellTests.swift`: either half overwritten by a narrow or a wide character, and a line of
+  Chinese written again one cell over, leave no second half without its character.
+
 To take a newer SwiftTerm: replace `Sources/SwiftTerm` with its library sources, then apply the changes above again (or
 drop them once upstream draws marked text inline and joins rows more strictly, draws these cells from its colour
-cache, and sends only changed rows to be drawn).
+cache, sends only changed rows to be drawn, and blanks the other half of a wide character written over).

@@ -1599,6 +1599,10 @@ public final class Buffer {
             let available = right - _x + 1
             let runLen = min(available, bytes.endIndex - idx)
             let row = _lines[_y + _yBase]
+            // AgentSwitch patch (PATCHES.md, "A wide character half overwritten"): the run's two ends.
+            if runLen > 0 {
+                breakWideCharacters(in: row, at: _x, width: runLen)
+            }
             for i in 0..<runLen {
                 var cell = CharData(attribute: attribute, code: Int32(bytes[idx + i]), size: 1)
                 cell.setSemanticContent(semanticContent)   // buffer's own classification (D.1)
@@ -1673,6 +1677,8 @@ public final class Buffer {
         if _x >= _cols {
             _x = _cols-1
         }
+        // AgentSwitch patch (PATCHES.md, "A wide character half overwritten").
+        breakWideCharacters(in: bufferRow, at: _x, width: chWidth)
         bufferRow[_x] = charData
         _x += 1
 
@@ -1692,6 +1698,27 @@ public final class Buffer {
         
     }
     
+    /// AgentSwitch patch (PATCHES.md, "A wide character half overwritten"): a character about to be written over
+    /// `width` cells from `x` takes a wide character it covers only half of with it — the other half becomes a blank in
+    /// that character's colours, as xterm does. Upstream left the half: a second half with no character before it,
+    /// which the view drew as a block of the foreground colour, or a first half whose glyph spilled over the new text.
+    func breakWideCharacters(in row: BufferLine, at x: Int, width: Int) {
+        let cols = min(row.count, _cols)
+        guard x >= 0, x < cols else { return }
+        func blank(_ i: Int, like attribute: Attribute) {
+            row[i] = CharData(attribute: attribute, scalar: " ", size: 1)
+        }
+        // The first cell written is a second half: its character, before it, goes.
+        if row[x].width == 0, x > 0, row[x - 1].width == 2 {
+            blank(x - 1, like: row[x - 1].attribute)
+        }
+        // The last cell written is a first half: its second half, after it, goes.
+        let last = min(x + max(width, 1) - 1, cols - 1)
+        if row[last].width == 2, last + 1 < cols, row[last + 1].width == 0 {
+            blank(last + 1, like: row[last].attribute)
+        }
+    }
+
     func dumpConsole ()
     {
         let debugBuffer = self
