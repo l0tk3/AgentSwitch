@@ -115,7 +115,7 @@ import { removeOwnBrowserFiles, sharedBrowser, sweepOwnBrowserFiles } from "./br
 import { newEngineKit } from "./browser/engine/setup.js";
 import { stdioServePorts } from "./harness/opencodeStdio.js";
 
-export const VERSION = "1.5.4";
+export const VERSION = "1.5.5";
 export const DEFAULT_PORT = 4711;
 /** How often Clash Integration looks whether its subscription is due to be fetched again. */
 /** This Mac's addresses are looked up again this often for the phones' Clash address (§12). */
