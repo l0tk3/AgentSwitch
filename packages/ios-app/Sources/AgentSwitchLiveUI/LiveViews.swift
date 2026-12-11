@@ -58,6 +58,12 @@ public enum LiveLook {
     public static let islandSide: CGFloat = 104
     /// The expanded island's clock: room for `1:02:25` in either look's 13 pt digits.
     public static let islandClock: CGFloat = 57
+    /// The lock screen's Live Activity: about 160 pt high at most, the rest cut at its top (user #445); as narrow as
+    /// on a 375 pt phone, where text wraps the most.
+    public static let lockHeight: CGFloat = 160
+    public static let lockWidth: CGFloat = 343
+    /// What the lock screen lists: two, each two lines high, under the title line.
+    public static let lockEntries = 2
 
     /// A tap opens what matters most: the terminal waiting for you, else the newest.
     public static func link(_ state: LiveState) -> URL? {
@@ -525,7 +531,9 @@ public struct LockScreenCard: View {
             HStack(spacing: 8) {
                 LiveMark(state: state)
                 Text("AgentSwitch").font(LiveLook.mono(classic ? 13 : 12, .semibold, classic: classic)).foregroundStyle(LiveLook.text)
-                Text("· \(mac)").font(LiveLook.mono(12, classic: classic)).foregroundStyle(LiveLook.faint).lineLimit(1)
+                // Out of date: said here rather than on a line of its own, which the 160 pt had no room for (user #445).
+                Text(stale ? "· 可能已过期" : "· \(mac)").font(LiveLook.mono(12, classic: classic))
+                    .foregroundStyle(stale ? LiveLook.waiting(in: classic) : LiveLook.faint).lineLimit(1)
                 Spacer(minLength: 4)
                 if state.chat {
                     ChatTally(state: state)
@@ -542,7 +550,7 @@ public struct LockScreenCard: View {
                 ChatList(state: state, island: false, linked: linked)
             } else {
             VStack(alignment: .leading, spacing: 9) {
-                ForEach(state.rows) { row in
+                ForEach(state.rows.prefix(LiveLook.lockEntries)) { row in
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(spacing: 8) {
                             RowGlyph(color: LiveLook.waiting(in: classic), busy: !row.needsYou)
@@ -558,12 +566,9 @@ public struct LockScreenCard: View {
                 }
             }
             }
-            if stale {
-                Text("内容可能已过期，打开 AgentSwitch 以刷新。").font(.system(size: 11)).foregroundStyle(LiveLook.faint).padding(.top, 10)
-            }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
         .environment(\.liveClassic, classic)
     }
 }

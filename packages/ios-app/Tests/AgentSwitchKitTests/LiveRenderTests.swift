@@ -123,6 +123,25 @@ final class LiveRenderTests: XCTestCase {
         }
     }
 
+    /// The lock screen gives a Live Activity about 160 pt; what is taller is cut at its top, the title line first
+    /// (user #445). Every state, in both looks and when stale, fits at the card's width.
+    @MainActor func testTheLockScreenCardFitsItsHeight() {
+        // The longest message the phone sends (LiveSummary's 100 characters, a 20-character room, a 12-character handle).
+        let face = LiveState.Avatar(handle: "abcdefghijkl", bits: 0b01110_10101_11111_01010_10001, color: 2)
+        let long = LiveState.Room(id: "r9", name: String(repeating: "长", count: 20), unread: 99, forYou: true, questions: 3, working: 9,
+                                  last: .init(from: "abcdefghijkl", text: String(repeating: "很长的一句话，", count: 15).prefix(100).description,
+                                              at: Self.now, face: face), faces: [face, face, face, face])
+        let longest = LiveState(rows: [], running: 9, waiting: 9, rooms: [long, long], message: long)
+        let states = Self.states + [("longest", longest)]
+        for (name, state) in states + states.map({ ("\($0.0)-classic", $0.1.looking(classic: true)) }) {
+            for stale in [false, true] {
+                let card = LockScreenCard(state: state, mac: "Studio Mac", stale: stale, linked: false).frame(width: LiveLook.lockWidth)
+                let height = NSHostingView(rootView: card).fittingSize.height
+                XCTAssertLessThanOrEqual(height, LiveLook.lockHeight, "\(name)\(stale ? " (stale)" : "")")
+            }
+        }
+    }
+
     func testRenderEveryStateForALook() throws {
         let dir = try renderDir()
         // Each state in the pixel look, then in the classic one (`…-classic`).

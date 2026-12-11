@@ -185,7 +185,7 @@ struct LiveTap<Content: View>: View {
 }
 
 /// A room's new message for you, by itself (Discord's, WeChat's notification): who said it, the room, `@who`, what was
-/// said in up to three lines, and how many more are unread.
+/// said in up to two lines (three cut the lock screen's title, user #445), and how many more are unread.
 struct MessageBanner: View {
     let room: LiveState.Room
     let linked: Bool
@@ -201,7 +201,7 @@ struct MessageBanner: View {
                         if let at = room.last?.at { Text(at, style: .time).font(.system(size: 11.5)).foregroundStyle(LiveLook.faint) }
                     }
                     Text(LiveLook.who(room.last?.from ?? "")).font(.system(size: 14.5, weight: .semibold)).foregroundStyle(LiveLook.text).lineLimit(1)
-                    Text(room.last?.text ?? "").font(.system(size: 13.5)).foregroundStyle(LiveLook.secondary).lineLimit(3)
+                    Text(room.last?.text ?? "").font(.system(size: 13.5)).foregroundStyle(LiveLook.secondary).lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                     if room.unread > 1 {
                         Text("还有 \(room.unread - 1) 条未读").font(.system(size: 12)).foregroundStyle(LiveLook.faint).padding(.top, 1)
@@ -213,8 +213,8 @@ struct MessageBanner: View {
     }
 }
 
-/// The list with the rooms on: what waits for you, then the rooms, then what is at work — three at most on the lock
-/// screen, two in the island (each is 160 pt high at most, the island's top taken by the camera's row); a room is never
+/// The list with the rooms on: what waits for you, then the rooms, then what is at work — two at most, on the lock
+/// screen as in the island (each is 160 pt high at most; three cut the lock screen's title line, user #445); a room is never
 /// crowded out by terminals, nor are they all by rooms.
 struct ChatList: View {
     let state: LiveState
@@ -246,7 +246,7 @@ struct ChatList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: island ? 8 : 10) {
-            ForEach(Self.entries(state, limit: island ? 2 : 3)) { entry in
+            ForEach(Self.entries(state, limit: island ? 2 : LiveLook.lockEntries)) { entry in
                 switch entry {
                 case .asks(let row): rowLine(row, asks: true)
                 case .room(let room): roomLine(room)
