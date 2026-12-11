@@ -229,8 +229,6 @@ struct LiveCard: View {
     var pending: Set<String> = []
     /// The card is in its panel, on screen: the classic look's rings turn. A card drawn into a picture has them still.
     var live = false
-    /// Inside the island (LiveIsland.swift): its bar says the mark and the tally, and the island is its ground.
-    var inIsland = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.onScreen) private var onScreen
     /// The look kept in the settings: the card is drawn again when it changes.
@@ -254,10 +252,10 @@ struct LiveCard: View {
                 content(frame: spins ? Motion.step(at: now, every: Motion.run) : 3, now: now)
             }
         }
-        .padding(EdgeInsets(top: inIsland ? 6 : 14, leading: inIsland ? 20 : 16, bottom: inIsland ? 20 : 15, trailing: inIsland ? 20 : 16))
-        .frame(width: inIsland ? IslandMetrics.openWidth : 360, alignment: .leading)
-        .background { if !inIsland { RoundedRectangle(cornerRadius: 22, style: .continuous).fill(LiveLook.card) } }
-        .overlay { if !inIsland { RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5) } }
+        .padding(EdgeInsets(top: 14, leading: 16, bottom: 15, trailing: 16))
+        .frame(width: 360, alignment: .leading)
+        .background { RoundedRectangle(cornerRadius: 22, style: .continuous).fill(LiveLook.card) }
+        .overlay { RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5) }
         .environment(\.colorScheme, .dark)
         .environment(\.interfaceLook, InterfaceLook.load(lookRaw))
         .id(lookRaw)
@@ -268,10 +266,8 @@ struct LiveCard: View {
 
     private func content(frame: Int, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if !inIsland {
-                header(frame: frame)
-                HairRule().padding(.top, 11).padding(.bottom, 9)
-            }
+            header(frame: frame)
+            HairRule().padding(.top, 11).padding(.bottom, 9)
             if !presenter.cardEnds.isEmpty {
                 VStack(alignment: .leading, spacing: 11) {
                     ForEach(presenter.cardEnds, id: \.key) { end in endRow(end) }

@@ -16,7 +16,6 @@ struct GeneralView: View {
     @AppStorage(AppDelegate.quitWithoutAskingKey) private var quitWithoutAsking = false
     @AppStorage(LiveActivity.enabledKey) private var liveActivity = true
     @AppStorage(LiveActivity.soundKey) private var liveSound = true
-    @AppStorage(LiveActivity.islandKey) private var liveIsland = true
     @AppStorage(SleepGuard.enabledKey) private var keepAwake = true
     /// The interface's look (docs/ui-v0.md §8), this Mac's own; every window follows it at once (`followsWindow`).
     @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
@@ -107,14 +106,12 @@ struct GeneralView: View {
 
             Section {
                 Toggle("Show in Menu Bar", isOn: $liveActivity)
-                Toggle("Island at the Notch", isOn: $liveIsland)
-                    .disabled(!liveActivity)
                 Toggle("Sounds", isOn: $liveSound)
                     .disabled(!liveActivity)
             } header: {
                 SectionLabel("Live Activity")
             } footer: {
-                Footer("任务或终端在进行、等你处理或刚有结果时显示：打开 Island at the Notch 时是刘海两侧的灵动岛，鼠标停在上面或点一下就展开，有新请求时自己展开；关掉时是菜单栏里的小胶囊。展开后可以直接批准或拒绝。等你、完成、失败各有一段提示音；失败的结果会一直留着，直到你点开看过。")
+                Footer("任务或终端在进行、等你处理或刚有结果时显示：是菜单栏里的小胶囊，点一下展开，可以直接批准或拒绝。等你、完成、失败各有一段提示音；失败的结果会一直留着，直到你点开看过。")
             }
 
             Section {

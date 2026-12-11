@@ -34,59 +34,6 @@ enum LivePreview {
         for (name, p) in cards {
             try write(Wall { LiveCard(presenter: p) }, to: directory.appendingPathComponent("live-card-\(name).png"))
         }
-        // The island around the notch (LiveIsland.swift, user #333, #338, #340): a MacBook's notch, and a screen
-        // without one; members in rooms, the rooms, a room's message for you.
-        let islands: [(String, LivePresenter)] = [
-            ("busy", presenter([s.seated(s.bug, "alpha", 0), s.downloads], now: now)),
-            ("waiting", presenter([s.seated(s.terminal, "beta", 3), s.bug], now: now)),
-            ("mixed", presenter([s.seated(s.terminal, "beta", 3), s.seated(s.bug, "alpha", 0), s.downloads], now: now, rooms: [s.launch, s.docs])),
-            ("rooms", presenter([], now: now, rooms: [s.launch, s.docs])),
-            ("message", message(s, now: now)),
-            ("done", ended(s.done, now: now)),
-        ]
-        let screens: [(String, IslandMetrics)] = [("notch", IslandMetrics(notchWidth: 185, barHeight: 32)), ("bar", IslandMetrics(notchWidth: 0, barHeight: 24))]
-        for (screen, metrics) in screens {
-            for (name, p) in islands {
-                try write(Top(presenter: p, metrics: metrics, open: false), to: directory.appendingPathComponent("live-island-\(screen)-\(name).png"))
-                try write(Top(presenter: p, metrics: metrics, open: true), to: directory.appendingPathComponent("live-island-\(screen)-open-\(name).png"))
-            }
-        }
-    }
-
-    /// A room's message for you just came: seen once before it, then with it.
-    private static func message(_ s: Samples, now: Date) -> LivePresenter {
-        var p = LivePresenter()
-        p.receive(LiveSnapshot(rows: [], now: now, rooms: [s.launchBefore]), at: now)
-        p.receive(LiveSnapshot(rows: [], now: now, rooms: [s.launch]), at: now)
-        return p
-    }
-
-    /// The top of a screen: the island hanging from it over a wallpaper, compact or open.
-    private struct Top: View {
-        let presenter: LivePresenter
-        let metrics: IslandMetrics
-        let open: Bool
-
-        var body: some View {
-            let island = IslandState()
-            island.metrics = metrics
-            island.shown = true
-            island.hovered = open
-            if open {
-                let card = NSHostingView(rootView: LiveCard(presenter: presenter, inIsland: true).fixedSize(horizontal: false, vertical: true))
-                island.cardHeight = card.fittingSize.height
-            }
-            if !metrics.hasNotch {
-                let bar = NSHostingView(rootView: HStack(spacing: 10) { LiveMark(look: presenter.look); Text("Allow?").font(.system(size: 12, weight: .semibold)) })
-                island.contentWidth = bar.fittingSize.width
-            }
-            return ZStack(alignment: .top) {
-                LinearGradient(colors: [Color.indigo.opacity(0.55), Color.black.opacity(0.9)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                Rectangle().fill(Color.black.opacity(0.18)).frame(height: metrics.barHeight)
-                IslandView(presenter: presenter, island: island, still: true)
-            }
-            .frame(width: 520, height: open || presenter.isOpen ? 560 : 70)
-        }
     }
 
     /// Seen once empty (the app's start), then with these rows: nothing counts as new, the card is drawn as opened.
