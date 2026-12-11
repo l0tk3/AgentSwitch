@@ -88,8 +88,9 @@ struct RoomThinkingSheet: View {
                 .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Look.raised))
         case .answer, .note:
-            Text(item.text).font(.system(size: 13, design: item.thinking ? .default : .default)).italic(item.thinking)
-                .foregroundStyle(item.thinking ? Look.ink2 : Look.ink).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            // Model output, read as the simple view reads it: its Markdown drawn, not shown as marks (user #467).
+            MarkdownBlocks(text: item.text, size: 13, color: item.thinking ? Look.ink2 : Look.ink, lineSpacing: 3, blockSpacing: 6)
+                .fixedSize(horizontal: false, vertical: true)
         case .work:
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(item.steps.enumerated()), id: \.offset) { _, step in stepView(step) }
@@ -104,7 +105,7 @@ struct RoomThinkingSheet: View {
             // (user #354: 脑子有点难看).
             HStack(alignment: .top, spacing: 10) {
                 Capsule().fill(Look.ink2.opacity(0.35)).frame(width: 2)
-                Text(step.text).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                MarkdownBlocks(text: step.text, size: 12.5, color: Look.ink2, lineSpacing: 2, blockSpacing: 6).fixedSize(horizontal: false, vertical: true)
             }
             .padding(.leading, 7)
             .fixedSize(horizontal: false, vertical: true)

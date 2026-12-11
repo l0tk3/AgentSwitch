@@ -195,14 +195,14 @@ struct RoomsDemo {
     @MainActor static let thinking: [RecordItem] = [
         RecordItem(id: "u1", kind: .user, text: "[Room 重构登录模块 · #12] @mac-app 把 token 过期后的自动刷新接上，然后在群里说一下。"),
         RecordItem(id: "w1", kind: .work, seconds: 48, steps: [
-            RecordStep(kind: .think, text: "过期分两种：access token 过期可以用 refresh token 换；refresh 也过期就只能回登录页。先看 Session.swift 里现在怎么处理 401。"),
+            RecordStep(kind: .think, text: "**过期分两种**：\n- access token 过期：用 refresh token 换；\n- refresh 也过期：只能回登录页。\n\n先看 `Session.swift` 里现在怎么处理 401。"),
             RecordStep(kind: .read, text: "Sources/Session.swift"),
             RecordStep(kind: .search, text: "refreshToken"),
             RecordStep(kind: .think, text: "现在 401 直接登出了。在 request() 里拦一次 401：刷新成功就重放原请求，只重放一次，避免死循环。"),
             RecordStep(kind: .edit, text: "Sources/Session.swift", added: 34, removed: 6),
             RecordStep(kind: .run, text: "swift test --filter SessionTests", note: "跑登录相关的测试"),
         ]),
-        RecordItem(id: "a1", kind: .answer, text: "401 时先用 refresh token 换新的 access token，成功就重放原请求（只重放一次）；refresh 也失效才回登录页。SessionTests 12 个都过了。"),
+        RecordItem(id: "a1", kind: .answer, text: "401 时先用 **refresh token** 换新的 access token，成功就重放原请求（只重放一次）；refresh 也失效才回登录页。`SessionTests` 12 个都过了。"),
     ]
     @MainActor static var card: String?
     @MainActor static var draft: String?
