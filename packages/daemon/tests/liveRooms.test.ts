@@ -5,7 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { liveSnapshot, withNodes } from "../src/api/live.js";
+import { liveSnapshot, plain, withNodes } from "../src/api/live.js";
 import { RoomStore } from "../src/rooms/store.js";
 import type { TerminalHost, TerminalInfo } from "../src/terminals/host.js";
 
@@ -71,5 +71,13 @@ describe("a member whose turn failed (user #350)", () => {
     expect(seatView(seat, at("idle", true, 100)).failed).toBeNull();
     expect(seatView(seat, at("working", false, 200)).failed).toBeNull();
     expect(seatView(seat, at("working", false, 200)).retrying).toMatchObject({ attempt: "2/10" });
+  });
+});
+
+describe("a room's line on the Live Activity (user #445)", () => {
+  it("is plain: Markdown's marks off, what they mark kept", () => {
+    expect(plain("@you 一共成功 **74** 个，`npm test` 过了")).toBe("@you 一共成功 74 个，npm test 过了");
+    expect(plain("## 结果\n- [x] 改好 [文档](http://a/b)\n> 引用 ~~旧~~")).toBe("结果 改好 文档 引用 旧");
+    expect(plain("a*b*c 2*3*4 *斜体*")).toBe("a*b*c 2*3*4 斜体");
   });
 });

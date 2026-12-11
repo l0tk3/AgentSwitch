@@ -238,7 +238,7 @@ export function liveRooms(rooms: RoomStore, terminals: TerminalHost | undefined)
       .map((s) => ({ handle: s.handle, face: s.face, avatar: rooms.avatarOf(s), working: busy(s) }));
     out.push({
       id: room.id, name: clip(room.name, TITLE_CHARS), unread: unread.count, forYou: unread.forYou, questions, working, faces,
-      last: m ? { seq: m.seq, from: m.from, text: m.deleted ? "（已删除）" : clip(readable(m.text.replace(/\s+/g, " ")), ROOM_LINE_CHARS) || (m.files?.length ? "[文件]" : ""), at: m.at, toYou: m.from !== "you" && m.to.includes("you"), face: from?.face ?? null, avatar: from ? rooms.avatarOf(from) : null } : null,
+      last: m ? { seq: m.seq, from: m.from, text: m.deleted ? "（已删除）" : clip(readable(plain(m.text)), ROOM_LINE_CHARS) || (m.files?.length ? "[文件]" : ""), at: m.at, toYou: m.from !== "you" && m.to.includes("you"), face: from?.face ?? null, avatar: from ? rooms.avatarOf(from) : null } : null,
     });
   }
   return out.sort((a, b) => b.questions - a.questions || Number(b.forYou) - Number(a.forYou) || (b.last?.at ?? 0) - (a.last?.at ?? 0)).slice(0, LIVE_ROOMS);
@@ -375,6 +375,21 @@ function terminalEnds(terminals: TerminalHost | undefined, now: number): LiveEnd
 /** Text as a person reads it: each ciphertext a lock. */
 function readable(text: string): string {
   return text.replace(TOKEN, "🔒");
+}
+
+/** A message as one plain line (user #445: \`**74\` on the lock screen): Markdown's marks off — emphasis, code, links,
+ *  headings, quotes, list bullets — what they mark kept. */
+export function plain(text: string): string {
+  return text
+    .replace(/```[^\n]*\n?/g, " ")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?)/gm, "")
+    .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, "$2")
+    .replace(/(^|[^\w*])\*(?=\S)([^*\n]*?\S)\*(?!\w)/g, "$1$2")
+    .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "$1")
+    .replace(/`+([^`]*)`+/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function clip(text: string, n: number): string {
