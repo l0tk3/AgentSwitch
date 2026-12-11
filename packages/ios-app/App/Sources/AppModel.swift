@@ -312,7 +312,10 @@ final class AppModel {
     /// itself for a few seconds — the island expands for it while the app is not in front (`alert`).
     func syncLive(alert: LiveActivities.Alert? = nil) {
         if let until = liveMessageUntil, until <= Date() { liveMessage = nil; liveMessageUntil = nil }
-        let state = LiveSummary.state(terminals: terminals.terminals, feed: liveFeed, message: liveMessage)
+        // The members' chosen avatars as pictures, drawn before the state that names them (user #432).
+        let classic = InterfaceLook.current.isClassic
+        LivePictureDrawer.draw(LiveSummary.pictures(liveFeed, classic: classic), classic: classic)
+        let state = LiveSummary.state(terminals: terminals.terminals, feed: liveFeed, message: liveMessage, classic: classic)
         let mac = profile?.name ?? "Mac"
         let live = live
         let previous = liveSync

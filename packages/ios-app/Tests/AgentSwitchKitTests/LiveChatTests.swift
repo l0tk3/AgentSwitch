@@ -77,6 +77,11 @@ final class LiveChatTests: XCTestCase {
         // An old state, saved before the rooms, still reads.
         let old = #"{"rows":[],"running":0,"waiting":0}"#
         XCTAssertTrue(try JSONDecoder().decode(LiveState.self, from: Data(old.utf8)).roomList.isEmpty)
+        // A face as 1.5.5 wrote it, with its long keys; and back and forth with the short ones.
+        let long = try JSONDecoder().decode(LiveState.Avatar.self, from: Data(#"{"handle":"api","bits":1,"color":3}"#.utf8))
+        XCTAssertEqual(long, LiveState.Avatar(handle: "api", bits: 1, color: 3))
+        let short = LiveState.Avatar(handle: "api", bits: nil, color: 3, pic: "abc")
+        XCTAssertEqual(try JSONDecoder().decode(LiveState.Avatar.self, from: JSONEncoder().encode(short)), short)
     }
 
     /// ActivityKit keeps a state under 4 KB: the longest it can be — three terminals and three rooms with every text at its
@@ -84,18 +89,21 @@ final class LiveChatTests: XCTestCase {
     func testTheLongestStateIsUnderFourKilobytes() throws {
         let long = String(repeating: "群", count: 400)
         let member = (0..<6).map { RoomFace(rows: ["#####", "#####", "#####", "#####", "#####"], color: $0) }
+        // Every one with a chosen avatar drawn as a picture: its name rides too (user #432).
+        let chosen = (0..<6).map { RoomAvatar(classic: RoomClassicAvatar(emoji: "🦊", bg: $0)) }
         let rooms = (0..<6).map { i in
             LiveFeed.Room(id: String(repeating: "r", count: 30) + "\(i)", name: long, unread: 120, forYou: true, questions: 2, working: 3,
-                          last: .init(seq: 1, from: long, text: long, at: now, toYou: true, face: member[i]),
-                          faces: member.map { .init(handle: long, face: $0) })
+                          last: .init(seq: 1, from: long, text: long, at: now, toYou: true, face: member[i], avatar: chosen[i]),
+                          faces: (0..<6).map { .init(handle: long, face: member[$0], avatar: chosen[$0]) })
         }
-        let seats = Dictionary(uniqueKeysWithValues: (0..<3).map { ("t\($0)", LiveFeed.Seat(room: String(repeating: "r", count: 31), roomName: long, handle: long, face: member[0])) })
-        let state = try XCTUnwrap(LiveSummary.state(terminals: [], feed: LiveFeed(rooms: rooms, seats: seats, now: now), message: rooms[0], now: now))
+        let seats = Dictionary(uniqueKeysWithValues: (0..<3).map { ("t\($0)", LiveFeed.Seat(room: String(repeating: "r", count: 31), roomName: long, handle: long, face: member[0], avatar: chosen[$0])) })
+        let state = try XCTUnwrap(LiveSummary.state(terminals: [], feed: LiveFeed(rooms: rooms, seats: seats, now: now), message: rooms[0], now: now, classic: true))
         let rows = (0..<3).map { i in
             LiveSummary.row(TerminalInfo(id: "t\(i)", harness: "claude-code", cwd: "/Users/me/p", name: long, status: .waiting, createdAt: 1, lastOutputAt: 1,
-                                         permissions: [TerminalPermission(id: "p", tool: "Bash", summary: long, at: 1)]), seat: seats["t\(i)"])
+                                         permissions: [TerminalPermission(id: "p", tool: "Bash", summary: long, at: 1)]), seat: seats["t\(i)"], classic: true)
         }
-        let list = try XCTUnwrap(LiveSummary.state(terminals: [], feed: LiveFeed(rooms: rooms, seats: seats, now: now), now: now))
+        let list = try XCTUnwrap(LiveSummary.state(terminals: [], feed: LiveFeed(rooms: rooms, seats: seats, now: now), now: now, classic: true))
+        XCTAssertNotNil(list.roomList.first?.faces.first?.pic)
         for full in [LiveState(rows: rows, running: 3, waiting: 0, classic: true, rooms: state.roomList, message: state.message),
                      LiveState(rows: rows, running: 3, waiting: 0, classic: true, rooms: list.roomList)] {
             let bytes = try JSONEncoder().encode(full).count
@@ -119,4 +127,54 @@ final class LiveChatTests: XCTestCase {
         XCTAssertEqual(two(LiveState(rows: [row("b1", asks: false)], running: 1, waiting: 0, rooms: rooms)), ["r:r1", "t:b1"])
         XCTAssertEqual(two(LiveState(rows: [row("w1", asks: true), row("w2", asks: true)], running: 0, waiting: 2, rooms: [])), ["a:w1", "a:w2"])
     }
+}
+
+/// The members' chosen avatars on the island (user #432): a picture's name in the state, never the picture; a 5 × 5 one
+/// as its bits.
+final class LivePictureTests: XCTestCase {
+    private let grid = RoomAvatar(pixel: .grid(id: "p-cat", palette: ["ffffff", "000000"], rows: Array(repeating: "0101010101010101", count: 16)))
+    private let emoji = RoomAvatar(classic: RoomClassicAvatar(emoji: "🦊", bg: 4))
+
+    func testWhatIsDrawnAsAPictureInEachLook() throws {
+        let pixel = try XCTUnwrap(LiveSummary.picture(grid, classic: false))
+        XCTAssertEqual(pixel.name.count, 12)
+        XCTAssertEqual(pixel.name, LiveSummary.picture(grid, classic: false)?.name, "the same picture, the same name")
+        XCTAssertNil(LiveSummary.picture(grid, classic: true), "no emoji chosen: the classic look draws a face")
+        XCTAssertNotEqual(LiveSummary.picture(emoji, classic: true)?.name, pixel.name)
+        XCTAssertNil(LiveSummary.picture(emoji, classic: false))
+        XCTAssertNil(LiveSummary.picture(nil, classic: false))
+        // A 5 × 5 face chosen rides as bits.
+        let drawn = RoomAvatar(pixel: .face(id: nil, face: RoomFace(rows: ["#....", ".....", ".....", ".....", "....#"], color: 7)))
+        let a = LiveSummary.avatar("cat", RoomFace(rows: ["#####"], color: 1), drawn)
+        XCTAssertNil(a.pic)
+        XCTAssertEqual(a.color, 7)
+        XCTAssertTrue(a.lit(0, 0) && a.lit(4, 4) && !a.lit(1, 0))
+    }
+
+    func testTheStateNamesThePicturesTheAppDraws() throws {
+        let seat = LiveFeed.Seat(room: "r1", roomName: "Launch", handle: "cat", avatar: grid)
+        let room = LiveFeed.Room(id: "r1", name: "Launch", unread: 1, last: .init(seq: 1, from: "fox", text: "hi", at: Date(), avatar: emoji),
+                                 faces: [.init(handle: "cat", avatar: grid), .init(handle: "fox", avatar: emoji)])
+        let feed = LiveFeed(rooms: [room], seats: ["t1": seat], now: Date())
+        XCTAssertEqual(Set(LiveSummary.pictures(feed, classic: false).keys), [LiveSummary.picture(grid, classic: false)!.name])
+        XCTAssertEqual(Set(LiveSummary.pictures(feed, classic: true).keys), [LiveSummary.picture(emoji, classic: true)!.name])
+        let state = try XCTUnwrap(LiveSummary.state(terminals: [], feed: feed, classic: true))
+        XCTAssertEqual(state.roomList.first?.last?.face?.pic, LiveSummary.picture(emoji, classic: true)?.name)
+        XCTAssertEqual(state.roomList.first?.faces.map(\.pic), [nil, LiveSummary.picture(emoji, classic: true)?.name])
+        XCTAssertNil(LivePictures.url("../x", in: URL(fileURLWithPath: "/tmp")), "only a name the app made")
+    }
+
+    #if os(macOS)
+    func testTheWidgetReadsThePictureAndOtherwiseDrawsTheFace() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("live-pictures-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let image = NSImage(size: NSSize(width: 4, height: 4), flipped: false) { r in NSColor.red.setFill(); r.fill(); return true }
+        let png = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation))?.representation(using: .png, properties: [:]))
+        try png.write(to: folder.appendingPathComponent("abc123.png"))
+        XCTAssertNotNil(LiveAvatar.picture("abc123", in: folder))
+        XCTAssertNil(LiveAvatar.picture("missing", in: folder))
+        XCTAssertNil(LiveAvatar.picture(nil, in: folder))
+    }
+    #endif
 }

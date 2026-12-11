@@ -56,7 +56,31 @@ public struct LiveState: Codable, Hashable, Sendable {
         public let handle: String
         public let bits: Int?
         public let color: Int
-        public init(handle: String, bits: Int?, color: Int) { self.handle = handle; self.bits = bits; self.color = color }
+        /// The member's chosen avatar as the app drew it (a 16 × 16 character, an emoji): a picture's name in the app
+        /// group's `LivePictures` folder, drawn instead of the face when it is there (user #432).
+        public let pic: String?
+        public init(handle: String, bits: Int?, color: Int, pic: String? = nil) { self.handle = handle; self.bits = bits; self.color = color; self.pic = pic }
+
+        // Short keys: up to eighteen of them ride in a state of 4 KB at most. The long ones are read too (a state saved by
+        // 1.5.5).
+        private enum CodingKeys: String, CodingKey { case handle = "h", bits = "b", color = "c", pic = "p" }
+        private enum Long: String, CodingKey { case handle, bits, color }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if c.contains(.handle) {
+                handle = try c.decode(String.self, forKey: .handle)
+                bits = try c.decodeIfPresent(Int.self, forKey: .bits)
+                color = try c.decodeIfPresent(Int.self, forKey: .color) ?? 0
+                pic = try c.decodeIfPresent(String.self, forKey: .pic)
+            } else {
+                let l = try decoder.container(keyedBy: Long.self)
+                handle = try l.decode(String.self, forKey: .handle)
+                bits = try l.decodeIfPresent(Int.self, forKey: .bits)
+                color = try l.decodeIfPresent(Int.self, forKey: .color) ?? 0
+                pic = nil
+            }
+        }
 
         /// Whether the cell at column `x`, row `y` is lit.
         public func lit(_ x: Int, _ y: Int) -> Bool { (bits ?? 0) >> (y * 5 + x) & 1 == 1 }
@@ -160,6 +184,32 @@ public struct LiveState: Codable, Hashable, Sendable {
 
     /// Where a tap on the whole activity goes: the message's room, the lead terminal, else the first room.
     public var link: URL? { message?.link ?? lead?.link ?? roomList.first?.link }
+}
+
+/// The members' chosen avatars as pictures, for the activity (user #432: 灵动岛上的头像要和群里的一样): ActivityKit's 4 KB
+/// carries no picture, so the app draws each into the app group's folder and the state names it; the widget reads it
+/// from there. Names are made from what is drawn, so a picture once drawn is never drawn again.
+public enum LivePictures {
+    public static let folderName = "live-avatars"
+
+    /// The folder; nil where the build has no app group.
+    public static var folder: URL? { ChannelsShelf.folder?.appendingPathComponent(folderName, isDirectory: true) }
+
+    public static func url(_ name: String, in folder: URL? = folder) -> URL? {
+        guard name.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
+        return folder?.appendingPathComponent(name + ".png")
+    }
+
+    /// A short name for what is drawn: FNV-1a of its description, 12 hex digits.
+    public static func name(for description: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in description.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+        return String(String(hash, radix: 16).leftPadded(16).prefix(12))
+    }
+}
+
+private extension String {
+    func leftPadded(_ n: Int) -> String { count >= n ? self : String(repeating: "0", count: n - count) + self }
 }
 
 /// The links the activity opens: a terminal in the app.

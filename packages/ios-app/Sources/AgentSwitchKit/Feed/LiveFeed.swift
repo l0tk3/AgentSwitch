@@ -10,16 +10,18 @@ public struct LiveFeed: Decodable, Sendable, Equatable {
         public let roomName: String
         public let handle: String
         public let face: RoomFace?
-        public init(room: String, roomName: String, handle: String, face: RoomFace? = nil) {
-            self.room = room; self.roomName = roomName; self.handle = handle; self.face = face
+        public let avatar: RoomAvatar?
+        public init(room: String, roomName: String, handle: String, face: RoomFace? = nil, avatar: RoomAvatar? = nil) {
+            self.room = room; self.roomName = roomName; self.handle = handle; self.face = face; self.avatar = avatar
         }
-        private enum CodingKeys: String, CodingKey { case room, roomName, handle, face }
+        private enum CodingKeys: String, CodingKey { case room, roomName, handle, face, avatar }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             room = try c.decode(String.self, forKey: .room)
             roomName = (try? c.decodeIfPresent(String.self, forKey: .roomName)) ?? ""
             handle = try c.decode(String.self, forKey: .handle)
             face = (try? c.decodeIfPresent(RoomFace.self, forKey: .face)).flatMap { $0 }
+            avatar = (try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)).flatMap { $0 }
         }
     }
 
@@ -27,12 +29,14 @@ public struct LiveFeed: Decodable, Sendable, Equatable {
         public struct Member: Decodable, Sendable, Equatable {
             public let handle: String
             public let face: RoomFace?
-            public init(handle: String, face: RoomFace? = nil) { self.handle = handle; self.face = face }
-            private enum CodingKeys: String, CodingKey { case handle, face }
+            public let avatar: RoomAvatar?
+            public init(handle: String, face: RoomFace? = nil, avatar: RoomAvatar? = nil) { self.handle = handle; self.face = face; self.avatar = avatar }
+            private enum CodingKeys: String, CodingKey { case handle, face, avatar }
             public init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
                 handle = try c.decode(String.self, forKey: .handle)
                 face = (try? c.decodeIfPresent(RoomFace.self, forKey: .face)).flatMap { $0 }
+                avatar = (try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)).flatMap { $0 }
             }
         }
 
@@ -44,10 +48,11 @@ public struct LiveFeed: Decodable, Sendable, Equatable {
             /// An answer to what the user said, or naming the user.
             public let toYou: Bool
             public let face: RoomFace?
-            public init(seq: Int, from: String, text: String, at: Date, toYou: Bool = false, face: RoomFace? = nil) {
-                self.seq = seq; self.from = from; self.text = text; self.at = at; self.toYou = toYou; self.face = face
+            public let avatar: RoomAvatar?
+            public init(seq: Int, from: String, text: String, at: Date, toYou: Bool = false, face: RoomFace? = nil, avatar: RoomAvatar? = nil) {
+                self.seq = seq; self.from = from; self.text = text; self.at = at; self.toYou = toYou; self.face = face; self.avatar = avatar
             }
-            private enum CodingKeys: String, CodingKey { case seq, from, text, at, toYou, face }
+            private enum CodingKeys: String, CodingKey { case seq, from, text, at, toYou, face, avatar }
             public init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
                 seq = try c.decode(Int.self, forKey: .seq)
@@ -56,6 +61,7 @@ public struct LiveFeed: Decodable, Sendable, Equatable {
                 at = Date(timeIntervalSince1970: ((try? c.decodeIfPresent(Double.self, forKey: .at)) ?? 0) / 1000)
                 toYou = (try? c.decodeIfPresent(Bool.self, forKey: .toYou)) ?? false
                 face = (try? c.decodeIfPresent(RoomFace.self, forKey: .face)).flatMap { $0 }
+                avatar = (try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)).flatMap { $0 }
             }
         }
 

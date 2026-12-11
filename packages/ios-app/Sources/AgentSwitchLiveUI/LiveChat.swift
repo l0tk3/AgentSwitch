@@ -1,5 +1,10 @@
 import AgentSwitchLive
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // The rooms in the Live Activity (2026-12-11, user #418: 聊天风格的群聊列表和群消息弹窗 改进胶囊里和iPhone的灵动岛里; the Mac's
 // capsule card, LiveChat.swift there). Drawn as a chat app's: faces in circles, names in full weight, what was said in the
@@ -36,7 +41,10 @@ public struct LiveAvatar: View {
     public var body: some View {
         let color = LiveLook.faceColor(avatar.color)
         Group {
-            if avatar.bits != nil {
+            if let picture = LiveAvatar.picture(avatar.pic) {
+                // The member's chosen avatar as the app drew it (user #432); the face where it is not there.
+                picture.resizable().interpolation(.none).scaledToFill().background(Color.white.opacity(0.1))
+            } else if avatar.bits != nil {
                 Canvas { context, size in
                     let cell = (size.width * 0.62 / 5).rounded(.down)
                     let origin = CGPoint(x: ((size.width - 5 * cell) / 2).rounded(), y: ((size.height - 5 * cell) / 2).rounded())
@@ -54,6 +62,20 @@ public struct LiveAvatar: View {
         .frame(width: side, height: side)
         .clipShape(Circle())
         .accessibilityLabel(LiveLook.who(avatar.handle))
+    }
+}
+
+extension LiveAvatar {
+    /// The picture the app drew into the app group, if it is there.
+    static func picture(_ name: String?, in folder: URL? = LivePictures.folder) -> Image? {
+        guard let name, let url = LivePictures.url(name, in: folder), let data = try? Data(contentsOf: url) else { return nil }
+        #if canImport(UIKit)
+        return UIImage(data: data).map { Image(uiImage: $0) }
+        #elseif canImport(AppKit)
+        return NSImage(data: data).map { Image(nsImage: $0) }
+        #else
+        return nil
+        #endif
     }
 }
 

@@ -13,13 +13,14 @@ public enum LiveSummary {
     ///
     /// With `GET /live` (user #418): each terminal's room and face, up to three rooms with something going on, and a
     /// room's new message for the user — never over a terminal waiting for you. Rooms alone keep the activity.
-    public static func state(terminals: [TerminalInfo], feed: LiveFeed? = nil, message: LiveFeed.Room? = nil, now: Date = Date()) -> LiveState? {
-        let rows = terminals.filter { $0.waitsForYou || $0.status == .working }.map { row($0, seat: feed?.seats[$0.id]) }
+    /// `classic`: the look the members' chosen avatars are drawn in (`picture`).
+    public static func state(terminals: [TerminalInfo], feed: LiveFeed? = nil, message: LiveFeed.Room? = nil, now: Date = Date(), classic: Bool = false) -> LiveState? {
+        let rows = terminals.filter { $0.waitsForYou || $0.status == .working }.map { row($0, seat: feed?.seats[$0.id], classic: classic) }
         let ordered = rows.sorted { ($0.needsYou ? 0 : 1, $1.startedAt) < ($1.needsYou ? 0 : 1, $0.startedAt) }
         let waiting = rows.filter(\.needsYou).count
-        let shown = waiting == 0 ? message.map { room($0, text: messageChars) } : nil
+        let shown = waiting == 0 ? message.map { room($0, text: messageChars, classic: classic) } : nil
         // Under a message on show only the rooms' counts are drawn: what they said waits for the next update.
-        let rooms = (feed?.islandRooms(now: now) ?? []).prefix(maxRooms).map { room($0, text: lastChars, counts: shown != nil) }
+        let rooms = (feed?.islandRooms(now: now) ?? []).prefix(maxRooms).map { room($0, text: lastChars, counts: shown != nil, classic: classic) }
         guard !rows.isEmpty || !rooms.isEmpty || shown != nil else { return nil }
         return LiveState(rows: Array(ordered.prefix(maxRows)), running: rows.count - waiting, waiting: waiting, rooms: Array(rooms), message: shown)
     }
@@ -32,27 +33,55 @@ public enum LiveSummary {
     static let roomFaces = 4
 
     /// A room as the activity carries it: short texts, faces without pictures.
-    static func room(_ room: LiveFeed.Room, text: Int, counts: Bool = false) -> LiveState.Room {
+    static func room(_ room: LiveFeed.Room, text: Int, counts: Bool = false, classic: Bool = false) -> LiveState.Room {
         LiveState.Room(id: room.id, name: counts ? "" : clip(room.name, nameChars), unread: room.unread, forYou: room.forYou, questions: room.questions,
                        working: room.working,
                        last: counts ? nil : room.last.map { .init(from: clip($0.from, handleChars), text: clip(MessageDisplay.readable($0.text), text), at: $0.at,
-                                                                  face: $0.from == "you" ? nil : avatar($0.from, $0.face, letter: true)) },
-                       faces: counts ? [] : room.faces.prefix(roomFaces).map { avatar($0.handle, $0.face, letter: true) })
+                                                                  face: $0.from == "you" ? nil : avatar($0.from, $0.face, $0.avatar, classic: classic, letter: true)) },
+                       faces: counts ? [] : room.faces.prefix(roomFaces).map { avatar($0.handle, $0.face, $0.avatar, classic: classic, letter: true) })
     }
 
     /// A face as 25 bits and its colour; a member without one, its letter on the colour its handle picks. `letter`: only
     /// the handle's first letter is kept (where the name is said beside it, or not at all).
-    static func avatar(_ handle: String, _ face: RoomFace?, letter: Bool = false) -> LiveState.Avatar {
+    ///
+    /// A chosen avatar (user #432): a 5 × 5 one drawn is its bits; a 16 × 16 character or an emoji is a picture the app
+    /// draws into the app group (`picture`), named in the state.
+    static func avatar(_ handle: String, _ face: RoomFace?, _ chosen: RoomAvatar? = nil, classic: Bool = false, letter: Bool = false) -> LiveState.Avatar {
         let name = letter ? String(handle.prefix(1)) : clip(handle, handleChars)
-        guard let face else { return LiveState.Avatar(handle: name, bits: nil, color: handle.unicodeScalars.reduce(0) { $0 + Int($1.value) } % 10) }
-        let bits = face.cells.reduce(0) { $0 | 1 << ($1.y * 5 + $1.x) }
-        return LiveState.Avatar(handle: name, bits: bits, color: face.color)
+        let pic = picture(chosen, classic: classic)?.name
+        var face = face
+        if !classic, case .face(_, let drawn)? = chosen?.pixel { face = drawn }
+        guard let face else { return LiveState.Avatar(handle: name, bits: nil, color: handle.unicodeScalars.reduce(0) { $0 + Int($1.value) } % 10, pic: pic) }
+        // With a picture the face is not drawn: its letter on its colour stands in while the picture is missing.
+        let bits = pic != nil ? nil : face.cells.reduce(0) { $0 | 1 << ($1.y * 5 + $1.x) }
+        return LiveState.Avatar(handle: name, bits: bits, color: face.color, pic: pic)
+    }
+
+    /// What of a chosen avatar is drawn as a picture in this look, and its name: the classic look's emoji, the pixel
+    /// look's 16 × 16 character. Nil where the look draws a face (or nothing was chosen).
+    public static func picture(_ chosen: RoomAvatar?, classic: Bool) -> (name: String, avatar: RoomAvatar)? {
+        if classic {
+            guard let c = chosen?.classic else { return nil }
+            return (LivePictures.name(for: "v1|c|\(c.emoji)|\(c.bg)"), RoomAvatar(classic: c))
+        }
+        guard case .grid(let id, let palette, let rows)? = chosen?.pixel else { return nil }
+        return (LivePictures.name(for: "v1|g|\(palette.joined(separator: ","))|\(rows.joined(separator: "/"))"),
+                RoomAvatar(pixel: .grid(id: id, palette: palette, rows: rows)))
+    }
+
+    /// Every picture the activity may name for this feed in this look, by name.
+    public static func pictures(_ feed: LiveFeed?, classic: Bool) -> [String: RoomAvatar] {
+        guard let feed else { return [:] }
+        let chosen = feed.seats.values.map(\.avatar) + feed.rooms.flatMap { [$0.last?.avatar] + $0.faces.prefix(roomFaces).map(\.avatar) }
+        var all: [String: RoomAvatar] = [:]
+        for avatar in chosen { if let p = picture(avatar, classic: classic) { all[p.name] = p.avatar } }
+        return all
     }
 
     /// A terminal waiting for you: its name, what it asks to run ("Bash: npm test"), its agent, since when it asks. At
     /// work: what it is using ("运行 npm test", else 进行中), since this turn began.
-    static func row(_ terminal: TerminalInfo, seat: LiveFeed.Seat? = nil) -> LiveState.Row {
-        let seat = seat.map { LiveState.Seat(room: $0.room, roomName: clip($0.roomName, nameChars), face: avatar($0.handle, $0.face)) }
+    static func row(_ terminal: TerminalInfo, seat: LiveFeed.Seat? = nil, classic: Bool = false) -> LiveState.Row {
+        let seat = seat.map { LiveState.Seat(room: $0.room, roomName: clip($0.roomName, nameChars), face: avatar($0.handle, $0.face, $0.avatar, classic: classic)) }
         let agent = ModelName.harness(terminal.harness)
         guard terminal.waitsForYou else {
             return LiveState.Row(id: terminal.id, title: clip(terminal.name.isEmpty ? agent : terminal.name, titleChars),
