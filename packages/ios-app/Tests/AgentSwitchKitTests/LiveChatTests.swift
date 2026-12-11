@@ -91,18 +91,19 @@ final class LiveChatTests: XCTestCase {
         let member = (0..<6).map { RoomFace(rows: ["#####", "#####", "#####", "#####", "#####"], color: $0) }
         // Every one with a chosen avatar drawn as a picture: its name rides too (user #432).
         let chosen = (0..<6).map { RoomAvatar(classic: RoomClassicAvatar(emoji: "🦊", bg: $0)) }
+        let drawn = Set(chosen.compactMap { LiveSummary.picture($0, classic: true)?.name })
         let rooms = (0..<6).map { i in
             LiveFeed.Room(id: String(repeating: "r", count: 30) + "\(i)", name: long, unread: 120, forYou: true, questions: 2, working: 3,
                           last: .init(seq: 1, from: long, text: long, at: now, toYou: true, face: member[i], avatar: chosen[i]),
                           faces: (0..<6).map { .init(handle: long, face: member[$0], avatar: chosen[$0]) })
         }
         let seats = Dictionary(uniqueKeysWithValues: (0..<3).map { ("t\($0)", LiveFeed.Seat(room: String(repeating: "r", count: 31), roomName: long, handle: long, face: member[0], avatar: chosen[$0])) })
-        let state = try XCTUnwrap(LiveSummary.state(terminals: [], feed: LiveFeed(rooms: rooms, seats: seats, now: now), message: rooms[0], now: now, classic: true))
+        let state = try XCTUnwrap(LiveSummary.state(terminals: [], feed: LiveFeed(rooms: rooms, seats: seats, now: now), message: rooms[0], now: now, classic: true, drawn: drawn))
         let rows = (0..<3).map { i in
             LiveSummary.row(TerminalInfo(id: "t\(i)", harness: "claude-code", cwd: "/Users/me/p", name: long, status: .waiting, createdAt: 1, lastOutputAt: 1,
-                                         permissions: [TerminalPermission(id: "p", tool: "Bash", summary: long, at: 1)]), seat: seats["t\(i)"], classic: true)
+                                         permissions: [TerminalPermission(id: "p", tool: "Bash", summary: long, at: 1)]), seat: seats["t\(i)"], look: .init(classic: true, drawn: drawn))
         }
-        let list = try XCTUnwrap(LiveSummary.state(terminals: [], feed: LiveFeed(rooms: rooms, seats: seats, now: now), now: now, classic: true))
+        let list = try XCTUnwrap(LiveSummary.state(terminals: [], feed: LiveFeed(rooms: rooms, seats: seats, now: now), now: now, classic: true, drawn: drawn))
         XCTAssertNotNil(list.roomList.first?.faces.first?.pic)
         for full in [LiveState(rows: rows, running: 3, waiting: 0, classic: true, rooms: state.roomList, message: state.message),
                      LiveState(rows: rows, running: 3, waiting: 0, classic: true, rooms: list.roomList)] {
@@ -158,9 +159,13 @@ final class LivePictureTests: XCTestCase {
         let feed = LiveFeed(rooms: [room], seats: ["t1": seat], now: Date())
         XCTAssertEqual(Set(LiveSummary.pictures(feed, classic: false).keys), [LiveSummary.picture(grid, classic: false)!.name])
         XCTAssertEqual(Set(LiveSummary.pictures(feed, classic: true).keys), [LiveSummary.picture(emoji, classic: true)!.name])
-        let state = try XCTUnwrap(LiveSummary.state(terminals: [], feed: feed, classic: true))
-        XCTAssertEqual(state.roomList.first?.last?.face?.pic, LiveSummary.picture(emoji, classic: true)?.name)
-        XCTAssertEqual(state.roomList.first?.faces.map(\.pic), [nil, LiveSummary.picture(emoji, classic: true)?.name])
+        let fox = try XCTUnwrap(LiveSummary.picture(emoji, classic: true)?.name)
+        let state = try XCTUnwrap(LiveSummary.state(terminals: [], feed: feed, classic: true, drawn: [fox]))
+        XCTAssertEqual(state.roomList.first?.last?.face?.pic, fox)
+        XCTAssertEqual(state.roomList.first?.faces.map(\.pic), [nil, fox])
+        // No app group (a free signature without it): nothing drawn, nothing named — the faces as before.
+        let bare = try XCTUnwrap(LiveSummary.state(terminals: [], feed: feed, classic: true))
+        XCTAssertEqual(bare.roomList.first?.faces.map(\.pic), [nil, nil])
         XCTAssertNil(LivePictures.url("../x", in: URL(fileURLWithPath: "/tmp")), "only a name the app made")
     }
 

@@ -314,8 +314,8 @@ final class AppModel {
         if let until = liveMessageUntil, until <= Date() { liveMessage = nil; liveMessageUntil = nil }
         // The members' chosen avatars as pictures, drawn before the state that names them (user #432).
         let classic = InterfaceLook.current.isClassic
-        LivePictureDrawer.draw(LiveSummary.pictures(liveFeed, classic: classic), classic: classic)
-        let state = LiveSummary.state(terminals: terminals.terminals, feed: liveFeed, message: liveMessage, classic: classic)
+        let drawn = LivePictureDrawer.draw(LiveSummary.pictures(liveFeed, classic: classic), classic: classic)
+        let state = LiveSummary.state(terminals: terminals.terminals, feed: liveFeed, message: liveMessage, classic: classic, drawn: drawn)
         let mac = profile?.name ?? "Mac"
         let live = live
         let previous = liveSync
