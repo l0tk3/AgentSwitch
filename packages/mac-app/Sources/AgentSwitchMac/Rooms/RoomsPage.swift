@@ -214,6 +214,43 @@ struct RoomsDemo {
     let room: Room
 }
 
+/// The rooms list's right edge: 7 points to take hold of, nothing drawn but while it is held or under the pointer.
+/// Dragged it sets the list's width; a double click puts it back.
+private struct RoomsListEdge: View {
+    static let width: CGFloat = 236, min: CGFloat = 180, max: CGFloat = 460
+    static func clamped(_ width: Double) -> CGFloat { Swift.min(Swift.max(CGFloat(width), min), max) }
+
+    @Binding var width: Double
+    @State private var hovering = false
+    @State private var dragging = false
+    /// The width when the drag began.
+    @State private var start: CGFloat?
+
+    var body: some View {
+        Rectangle()
+            .fill(hovering || dragging ? Look.ink2.opacity(0.6) : .clear)
+            .frame(width: 1)
+            .frame(maxHeight: .infinity)
+            .overlay {
+                Color.clear.frame(width: 7).contentShape(Rectangle())
+                    .onHover { inside in
+                        hovering = inside
+                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    }
+                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { value in
+                            dragging = true
+                            let from = start ?? Self.clamped(width)
+                            start = from
+                            width = Double(Self.clamped(Double(from + value.translation.width)))
+                        }
+                        .onEnded { _ in dragging = false; start = nil })
+                    .simultaneousGesture(TapGesture(count: 2).onEnded { width = Double(Self.width) })
+            }
+            .help("Drag · Double-Click Resets")
+    }
+}
+
 private struct RoomsColumns: View {
     @Bindable var model: RoomsModel
     let state: MainWindowState
@@ -221,11 +258,14 @@ private struct RoomsColumns: View {
     /// The list of rooms on the left (not on the Dispatch page, which has the one room).
     var list = true
     @Environment(\.interfaceLook) private var look
+    /// The list's width, dragged at its right edge and kept (user #468: 侧边栏应该也做成可拉伸的).
+    @AppStorage("rooms.listWidth") private var listWidth = Double(RoomsListEdge.width)
 
     var body: some View {
         HStack(spacing: 0) {
             if list {
-                RoomsList(model: model).frame(width: 236 + Look.panelGap)
+                RoomsList(model: model).frame(width: RoomsListEdge.clamped(listWidth) + Look.panelGap)
+                    .overlay(alignment: .trailing) { RoomsListEdge(width: $listWidth) }
                 // The classic look's place kept as it was (a clear point); the pixel look's columns are decks now.
                 if look.isClassic { HairRule(color: .clear, vertical: true) }
             }
