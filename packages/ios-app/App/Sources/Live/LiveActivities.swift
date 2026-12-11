@@ -35,7 +35,14 @@ final class LiveActivities: @unchecked Sendable {
     /// Whether iOS lets this app show Live Activities (the user can turn them off per app).
     var allowed: Bool { ActivityAuthorizationInfo().areActivitiesEnabled }
 
-    func sync(_ summary: LiveState?, macName: String) async {
+    /// What the island says as it expands for a room's message (an update's alert: shown while the phone is in use,
+    /// on a lit lock screen as a banner).
+    struct Alert: Sendable {
+        let title: String
+        let body: String
+    }
+
+    func sync(_ summary: LiveState?, macName: String, alert: Alert? = nil) async {
         // The look rides with the state: the widget extension reads none of the app's settings (docs/ui-v0.md §8).
         let classic = InterfaceLook.current.isClassic
         let state = summary?.looking(classic: classic)
@@ -54,7 +61,12 @@ final class LiveActivities: @unchecked Sendable {
         shown = state
         let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(Self.staleAfter))
         if let current = live().first {
-            await current.update(content)
+            if let alert {
+                await current.update(content, alertConfiguration: AlertConfiguration(title: LocalizedStringResource(stringLiteral: alert.title),
+                                                                                     body: LocalizedStringResource(stringLiteral: alert.body), sound: .default))
+            } else {
+                await current.update(content)
+            }
         } else {
             // Only allowed while the app is in the foreground; otherwise the next sync in the foreground starts it.
             do {

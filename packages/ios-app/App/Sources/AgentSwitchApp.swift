@@ -92,7 +92,11 @@ struct AgentSwitchApp: App {
                 // Any link without the system's "Open in" prompt: `-openLink agentswitch://terminal/<id>`.
                 .task { if let link = UserDefaults.standard.string(forKey: "openLink"), let url = URL(string: link) { open(url) } }
                 // A sample Live Activity for looking at the island and the lock screen: `-liveDemo YES`.
-                .task { if UserDefaults.standard.bool(forKey: "liveDemo") { await model.live.sync(LiveDemo.state, macName: "Mac mini") } }
+                .task {
+                    guard UserDefaults.standard.bool(forKey: "liveDemo") else { return }
+                    let chat = UserDefaults.standard.string(forKey: "liveDemoChat")
+                    await model.live.sync(chat == nil ? LiveDemo.state : LiveDemo.chat(message: chat == "message"), macName: "Mac mini")
+                }
                 #endif
         }
         .onChange(of: scenePhase) { _, phase in

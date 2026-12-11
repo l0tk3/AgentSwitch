@@ -32,7 +32,34 @@ final class LiveRenderTests: XCTestCase {
                   startedAt: now.addingTimeInterval(-42), needsYou: true, doing: "Allow?"),
             .init(id: "b", title: "整理下载目录", step: "交给 DeepSeek Flash", model: "DeepSeek Flash", startedAt: now.addingTimeInterval(-40), needsYou: false),
         ], running: 1, waiting: 1)),
+        ("rooms", chat(message: false, waits: false)),
+        ("roomsWaiting", chat(message: false, waits: true)),
+        ("roomsOnly", LiveState(rows: [], running: 0, waiting: 0, rooms: Array(chat(message: false, waits: false).roomList))),
+        ("message", chat(message: true, waits: false)),
     ]
+
+    /// The rooms on the island (user #418): made-up rooms and members.
+    static func chat(message: Bool, waits: Bool) -> LiveState {
+        func face(_ handle: String, _ bits: Int, _ color: Int) -> LiveState.Avatar { .init(handle: handle, bits: bits, color: color) }
+        let api = face("api", 0b01110_10101_11111_01010_10001, 2), web = face("web", 0b10001_01110_11011_01110_00100, 6)
+        let docs = face("docs", 0b00100_01110_11111_10101_01010, 0), ops = LiveState.Avatar(handle: "ops", bits: nil, color: 8)
+        let launch = LiveState.Room(id: "r1", name: "接口联调", unread: 3, forYou: true, working: 2,
+                                    last: .init(from: "api", text: "登录接口改好了，@你 看一下返回的字段名要不要改成驼峰？顺便把错误码也对一下。", at: now.addingTimeInterval(-40), face: api),
+                                    faces: [api, web, docs, ops])
+        let docsRoom = LiveState.Room(id: "r2", name: "文档整理", unread: 1, questions: 1,
+                                      last: .init(from: "docs", text: "目录分三级还是两级？", at: now.addingTimeInterval(-300), face: docs), faces: [docs])
+        let release = LiveState.Room(id: "r3", name: "发版", unread: 0, last: .init(from: "you", text: "好的，今晚发", at: now.addingTimeInterval(-900), face: nil), faces: [ops, web])
+        var rows: [LiveState.Row] = [
+            .init(id: "b", title: "api-refactor", step: "运行 npm test", model: "Codex", startedAt: now.addingTimeInterval(-640), needsYou: false,
+                  doing: "Run", seat: .init(room: "r1", roomName: "接口联调", face: api)),
+            .init(id: "c", title: "整理下载目录", step: "交给 DeepSeek Flash", model: "DeepSeek Flash", startedAt: now.addingTimeInterval(-40), needsYou: false),
+        ]
+        if waits {
+            rows.insert(.init(id: "a", title: "fix-login", step: "Bash: npm test -- --watch=false", model: "Claude Code", startedAt: now.addingTimeInterval(-42),
+                              needsYou: true, doing: "Allow?", seat: .init(room: "r1", roomName: "接口联调", face: web)), at: 0)
+        }
+        return LiveState(rows: rows, running: 2, waiting: waits ? 1 : 0, rooms: [launch, docsRoom, release], message: message ? launch : nil)
+    }
 
     private func renderDir() throws -> URL {
         guard let dir = ProcessInfo.processInfo.environment["AGENTSWITCH_RENDER_DIR"], !dir.isEmpty else {
@@ -152,7 +179,7 @@ private struct CompactIsland: View {
 private struct LockScreen: View {
     let state: LiveState
     var body: some View {
-        LockScreenCard(state: state, mac: "Studio Mac", stale: false)
+        LockScreenCard(state: state, mac: "Studio Mac", stale: false, linked: false)
             .frame(width: 370, alignment: .leading)
             .background(LiveLook.background, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .padding(16)

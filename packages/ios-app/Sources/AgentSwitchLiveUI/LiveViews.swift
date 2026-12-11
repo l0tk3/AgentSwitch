@@ -38,6 +38,7 @@ public enum LiveLook {
         switch state.phase {
         case .needsYou: return waiting(in: classic)
         case .running: return busy(in: classic)
+        case .chat, .message: return text
         }
     }
 
@@ -47,6 +48,8 @@ public enum LiveLook {
         switch state.phase {
         case .needsYou: return classic ? "Needs You" : "Waiting"
         case .running: return classic ? "Working" : "Busy"
+        case .chat: return "Rooms"
+        case .message: return "Message"
         }
     }
 
@@ -58,7 +61,7 @@ public enum LiveLook {
 
     /// A tap opens what matters most: the terminal waiting for you, else the newest.
     public static func link(_ state: LiveState) -> URL? {
-        state.lead?.link
+        state.link
     }
 
     /// "+2 More" when the island shows one of several.
@@ -158,6 +161,7 @@ public struct LiveMark: View {
         let end: Color? = switch state.phase {
         case .needsYou: LiveLook.waiting
         case .running: LiveLook.busy
+        case .chat, .message: nil
         }
         // A whole number of pixels a cell: 3 in the island (17 pt with the shadow, clear of the 37 pt circle's edge),
         // 4 on the lock screen. The block where the app's mark has it on its fourth beat.
@@ -373,7 +377,15 @@ public struct IslandCompactLeading: View {
     public init(state: LiveState) { self.state = state }
 
     public var body: some View {
-        LiveMark(state: state, pixel: LiveLook.islandPixel).padding(.leading, 4).environment(\.liveClassic, state.isClassic)
+        Group {
+            // Who spoke or is at work (user #418), else the app's mark.
+            if state.chat, let face = state.face {
+                LiveAvatar(avatar: face, side: 21)
+            } else {
+                LiveMark(state: state, pixel: LiveLook.islandPixel)
+            }
+        }
+        .padding(.leading, 4).environment(\.liveClassic, state.isClassic)
     }
 }
 
@@ -397,7 +409,9 @@ public struct IslandCompactTrailing: View {
     public var body: some View {
         let classic = state.isClassic
         Group {
-            if state.running + state.waiting > 1 {
+            if state.chat {
+                ChatTally(state: state)
+            } else if state.running + state.waiting > 1 {
                 Tally(state: state)
             } else if let lead = state.lead {
                 Text(lead.doing ?? (lead.needsYou ? (classic ? "Needs You" : "Waiting") : (classic ? "Working" : "Busy")))
@@ -424,7 +438,7 @@ public struct IslandLeading: View {
         let classic = state.isClassic
         HStack(spacing: 8) {
             LiveMark(state: state)
-            if let lead = state.lead {
+            if state.message == nil, let lead = state.lead {
                 // Wide enough for hours (`1:02:25`), so it is never cut between two updates; it keeps to the mark.
                 LiveClock(since: lead.startedAt, width: LiveLook.islandClock, leading: true)
                     .font(LiveLook.mono(13, .medium, classic: classic)).foregroundStyle(LiveLook.secondary)
@@ -461,7 +475,11 @@ public struct IslandBottom: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let lead = state.lead {
+            if let message = state.message {
+                MessageBanner(room: message, linked: linked)
+            } else if state.chat {
+                ChatList(state: state, island: true, linked: linked)
+            } else if let lead = state.lead {
                 Text(lead.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(LiveLook.text).lineLimit(1)
                 StepLine(text: lead.step, asks: lead.needsYou, lines: 2).padding(.top, 3)
                 HairRule().padding(.top, 12).padding(.bottom, 10)
@@ -491,11 +509,14 @@ public struct LockScreenCard: View {
     let state: LiveState
     let mac: String
     let stale: Bool
+    let linked: Bool
 
-    public init(state: LiveState, mac: String, stale: Bool) {
+    /// `linked` false: rows without their links, for a picture of the card (LiveRenderTests).
+    public init(state: LiveState, mac: String, stale: Bool, linked: Bool = true) {
         self.state = state
         self.mac = mac
         self.stale = stale
+        self.linked = linked
     }
 
     public var body: some View {
@@ -506,13 +527,20 @@ public struct LockScreenCard: View {
                 Text("AgentSwitch").font(LiveLook.mono(classic ? 13 : 12, .semibold, classic: classic)).foregroundStyle(LiveLook.text)
                 Text("· \(mac)").font(LiveLook.mono(12, classic: classic)).foregroundStyle(LiveLook.faint).lineLimit(1)
                 Spacer(minLength: 4)
-                if state.running + state.waiting > 1 {
+                if state.chat {
+                    ChatTally(state: state)
+                } else if state.running + state.waiting > 1 {
                     Tally(state: state)
                 } else {
                     Text(LiveLook.word(state)).font(LiveLook.mono(13, .semibold, classic: classic)).foregroundStyle(LiveLook.tint(state)).fixedSize()
                 }
             }
             HairRule().padding(.top, 11).padding(.bottom, 9)
+            if let message = state.message {
+                MessageBanner(room: message, linked: linked)
+            } else if state.chat {
+                ChatList(state: state, island: false, linked: linked)
+            } else {
             VStack(alignment: .leading, spacing: 9) {
                 ForEach(state.rows) { row in
                     VStack(alignment: .leading, spacing: 1) {
@@ -528,6 +556,7 @@ public struct LockScreenCard: View {
                         StepLine(text: row.step, asks: row.needsYou, lines: 1, size: 13).padding(.leading, 20)
                     }
                 }
+            }
             }
             if stale {
                 Text("内容可能已过期，打开 AgentSwitch 以刷新。").font(.system(size: 11)).foregroundStyle(LiveLook.faint).padding(.top, 10)

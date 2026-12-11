@@ -169,7 +169,11 @@ struct RoomPage: View {
         .onChange(of: model.detail != nil, initial: true) { _, here in if here { openAsked() } }
         // Deleted, here or from another screen: back to the list.
         .onChange(of: model.gone) { _, gone in if gone { Task { await app.rooms.refresh(app.api) }; dismiss() } }
-        .onDisappear { Task { await app.rooms.refresh(app.api) } }
+        .onDisappear {
+            if app.viewedRoom == model.id { app.viewedRoom = nil }
+            Task { await app.rooms.refresh(app.api) }
+        }
+        .onAppear { app.viewedRoom = model.id }
         // The user's own avatar, one for every room (user #495).
         .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: model, handle: RoomSeat.you).followsLook() }
         .sheet(item: $members) { asked in

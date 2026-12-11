@@ -44,6 +44,15 @@ final class AppModel {
     let notifier = Notifier()
     /// The terminal whose page is on screen: nothing is notified of it while the app is in front.
     var viewedTerminal: String? { didSet { if let viewedTerminal { notifier.clear(terminal: viewedTerminal) } } }
+    /// The room whose page is on screen: its messages do not pop up in the Live Activity.
+    var viewedRoom: String?
+    /// `GET /live`'s rooms and each terminal's room (user #418); nil before it is read, or from a service without it.
+    @ObservationIgnored private var liveFeed: LiveFeed?
+    @ObservationIgnored private var liveUnsupported = false
+    @ObservationIgnored private var liveMessages = LiveMessages()
+    /// A room's new message for you, on show by itself in the activity until `liveMessageUntil`.
+    @ObservationIgnored private var liveMessage: LiveFeed.Room?
+    @ObservationIgnored private var liveMessageUntil: Date?
     /// The app is in front (the scene is active).
     var inFront = true
     var sheet: HomeSheet?
@@ -188,6 +197,10 @@ final class AppModel {
         terminals.reset()
         browser.reset()
         rooms.reset()
+        liveFeed = nil
+        liveUnsupported = false
+        liveMessages = LiveMessages()
+        liveMessage = nil
         syncLive()
     }
 
@@ -295,14 +308,47 @@ final class AppModel {
     // MARK: - data
 
     /// The Live Activity follows the terminals at work and the ones waiting for you (assistant-v0 §4).
-    func syncLive() {
-        let state = LiveSummary.state(terminals: terminals.terminals)
+    /// With the rooms (user #418): up to three rooms with something going on, and a room's new message for you shown by
+    /// itself for a few seconds — the island expands for it while the app is not in front (`alert`).
+    func syncLive(alert: LiveActivities.Alert? = nil) {
+        if let until = liveMessageUntil, until <= Date() { liveMessage = nil; liveMessageUntil = nil }
+        let state = LiveSummary.state(terminals: terminals.terminals, feed: liveFeed, message: liveMessage)
         let mac = profile?.name ?? "Mac"
         let live = live
         let previous = liveSync
         liveSync = Task {
             await previous?.value
-            await live.sync(state, macName: mac)
+            await live.sync(state, macName: mac, alert: state?.message != nil ? alert : nil)
+        }
+    }
+
+    /// `GET /live` for the rooms: what each terminal's room is, the rooms with something going on, and a room's new
+    /// message for you (not of the room on screen). A service without it is not asked again on this connection.
+    func refreshLive() async {
+        guard let api, !liveUnsupported else { return }
+        let asked = session
+        do {
+            let feed = try await api.live()
+            guard asked == session else { return }
+            liveFeed = feed
+            guard let said = liveMessages.receive(feed, watching: inFront ? viewedRoom : nil) else {
+                if let shown = liveMessage { liveMessage = feed.rooms.first { $0.id == shown.id } ?? shown }
+                return
+            }
+            liveMessage = said
+            liveMessageUntil = Date().addingTimeInterval(LiveMessages.shown)
+            let alert = inFront ? nil : LiveActivities.Alert(title: said.name, body: "\(said.last.map { "@\($0.from)：\($0.text)" } ?? "")")
+            syncLive(alert: alert)
+            // Then back to the list; a suspended app leaves it until the next update.
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(LiveMessages.shown))
+                guard let self, asked == self.session, self.liveMessage?.id == said.id else { return }
+                self.syncLive()
+            }
+        } catch APIError.http(let status, _) where status == 404 || status == 403 {
+            liveUnsupported = true
+        } catch {
+            // Not answering now: the rooms on show stay until the next read.
         }
     }
 
@@ -363,6 +409,8 @@ final class AppModel {
         for terminal in terminalDone.newlyDone(terminals.terminals) where terminal.id != seen {
             notifier.post(terminal: terminal.id, title: "\(terminal.noticeName) · Done", body: "这一轮结束了")
         }
+        await refreshLive()
+        guard asked == session else { return }
         syncLive()
     }
 
