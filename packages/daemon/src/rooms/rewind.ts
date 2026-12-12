@@ -176,14 +176,16 @@ export function cutBeforeRead(lines: readonly string[], room: string, seq: numbe
 }
 
 /** The agent's last reply was refused on Claude's usage policy (its "safeguard": `stop_reason: refusal`, or the API
- *  error it shows for one). */
+ *  error it shows for one — "…usage policy…" before, "…'s safeguards flagged this message (…/legal/aup)" since
+ *  Claude Code 2.1.33x, user #481). */
+const REFUSAL = /usage polic|safeguards? (?:flagged|stopped)|anthropic\.com\/legal\/aup/i;
 export function refusedLast(lines: readonly string[]): { readonly line: number; readonly uuid: string } | null {
   for (let i = lines.length - 1; i >= 0; i--) {
     const e = parse(lines[i]!);
     if (!e || e.type !== "assistant" || e.isSidechain === true) continue;
     const m = obj(e.message);
     const text = Array.isArray(m.content) ? m.content.map((p) => str(obj(p).text)).join("\n") : "";
-    const refused = m.stop_reason === "refusal" || (e.isApiErrorMessage === true && /usage polic/i.test(text));
+    const refused = m.stop_reason === "refusal" || (e.isApiErrorMessage === true && REFUSAL.test(text));
     return refused ? { line: i, uuid: str(e.uuid) } : null;
   }
   return null;
@@ -221,7 +223,9 @@ export function cutBeforeRefused(lines: readonly string[], room: string, refused
       }
       return cutAt(lines, first, room);
     }
-    if (e.type === "user" && !/\[Room |<task-notification|<system-reminder/.test(text)) return fromRead();
+    // What Claude Code says itself (its retry after a safeguard's stop, "continuing once with that noted") is not a
+    // prompt the user typed.
+    if (e.type === "user" && e.isMeta !== true && !/\[Room |<task-notification|<system-reminder/.test(text)) return fromRead();
   }
   return fromRead();
 }

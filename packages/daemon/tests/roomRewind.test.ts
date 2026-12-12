@@ -57,6 +57,16 @@ describe("cutting a record", () => {
     expect(refusedLast(lines.slice(0, 8))).toBeNull();
   });
 
+  it("a refusal shown as Claude Code 2.1.33x words it, after its own retry note, is one too (user #481)", () => {
+    const error = (text: string) => JSON.stringify({ type: "assistant", uuid: "a9", sessionId: S, isApiErrorMessage: true, message: { role: "assistant", content: [{ type: "text", text }] } });
+    const note = JSON.stringify({ type: "user", uuid: "n1", sessionId: S, isMeta: true, message: { role: "user", content: "the response above was stopped; continue" } });
+    const now = [...lines.slice(0, 8), note, error("API Error: Opus 5's safeguards flagged this message (https://www.anthropic.com/legal/aup). Our intentionally broad safeguards…")];
+    const r = refusedLast(now)!;
+    expect(r.uuid).toBe("a9");
+    expect(cutBeforeRefused(now, "login", r.line)!.first).toEqual([4]);
+    expect(refusedLast([...lines.slice(0, 8), error("API Error: 529 overloaded")])).toBeNull();
+  });
+
   it("a refusal after a prompt the user typed is not the room's", () => {
     const typed = [...lines.slice(0, 8), JSON.stringify({ type: "user", uuid: "u9", message: { role: "user", content: "do this" } }), lines[8]!];
     expect(cutBeforeRefused(typed, "login", 9)).toBeNull();
