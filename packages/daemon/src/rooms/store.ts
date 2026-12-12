@@ -703,6 +703,21 @@ export class RoomStore {
     this.save({ ...room, seats: room.seats.map((s) => (s === seat ? { ...s, session } : s)) });
   }
 
+  /** An agent's session goes on under another id (Continue As moves a Claude Code session to another profile under a
+   *  new one): every seat that was that session is this one now, so it follows it to the terminal it goes on in
+   *  (rooms/follow.ts; user #498: continue as之后在房间里也应该是同一个人). The rooms changed. */
+  reidentified(agent: string, from: string, to: string): string[] {
+    const changed: string[] = [];
+    for (const room of this.list()) {
+      for (const seat of room.seats) {
+        if (seat.kind !== "session" || seat.left !== undefined || seat.session?.id !== from || (seat.was && seat.was.agent !== agent)) continue;
+        this.note(room.id, seat.handle, { ...seat.session, id: to });
+        changed.push(room.id);
+      }
+    }
+    return changed;
+  }
+
   /** A seat's terminal goes on under a new one (a resume, §6.2): its name, face, admin switch and mute stay. */
   rebind(id: string, handle: string, terminal: string, was: SeatWas): Seat {
     const room = this.get(id);

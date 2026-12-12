@@ -303,6 +303,19 @@ describe("seats follow their sessions", () => {
     expect(after.roomsOf("new-api")[0]?.seat.handle).toBe("api");
   });
 
+  it("go with a session Continue As moved to another profile under a new id, as the same member (user #498)", () => {
+    const store = new RoomStore(mkdtempSync(join(tmpdir(), "as-follow-")));
+    const room = store.create({ name: "r" });
+    store.seat(room.id, { terminal: "old", was: was("api") });
+    follow(store, [run("old", "api")]);
+    // The old terminal ended; the record went to the other profile as s-new; another session of Codex is left alone.
+    expect(store.reidentified("codex", "s-api", "s-new")).toEqual([]);
+    expect(store.reidentified("claude-code", "s-api", "s-new")).toEqual([room.id]);
+    expect(follow(store, [run("old", "api", { exited: true }), run("next", "api", { session: "s-new", resumedFrom: "s-new", was: { ...was("api"), profile: "p2" } })])).toEqual([room.id]);
+    expect(store.roomsOf("next")[0]?.seat.handle).toBe("api");
+    expect(store.get(room.id).seats.filter((s) => s.left === undefined && s.kind === "session")).toHaveLength(1);
+  });
+
   it("find a seat taken before sessions were kept by its agent and name, when exactly one fits", () => {
     const store = new RoomStore(mkdtempSync(join(tmpdir(), "as-follow-")));
     const room = store.create({ name: "r" });
