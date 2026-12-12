@@ -91,7 +91,8 @@ export function mountSettings(app: Hono, deps: ApiDeps): void {
     app.get("/settings/trusted-folders/check", (c) => {
       const path = expandWorkdir((c.req.query("cwd") ?? "").trim());
       if (!path) return c.json({ error: "cwd must be an absolute path" }, 400);
-      return c.json(trustState(path, loadTrustList(home)));
+      // Every folder opened here is trusted (user #501): the Mac asks about none it may trust.
+      return c.json(trustState(path, { ...loadTrustList(home), opened: true }));
     });
   }
 }

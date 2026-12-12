@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { markRemote } from "../src/core/caller.js";
 import { buildDaemon, type DaemonConfig } from "../src/daemon.js";
 import { agentLauncher } from "../src/terminals/launch.js";
-import { claudeConfigFile, loadTrustedFolders, pretrust, saveTrustedFolders, trustedRootOf, trustInClaude, trustInCodex, trustRefusal } from "../src/terminals/trustedFolders.js";
+import { claudeConfigFile, loadTrustedFolders, pretrust, sharedTrust, trustState, saveTrustedFolders, trustedRootOf, trustInClaude, trustInCodex, trustRefusal } from "../src/terminals/trustedFolders.js";
 import { TARGETS_PATH } from "./helpers.js";
 
 const temp = () => realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-trust-")));
@@ -23,6 +23,51 @@ describe("trusted folders", () => {
     expect(saveTrustedFolders(as, [join(home, "code"), join(home, "code/")], home)).toEqual([join(home, "code")]);
     expect(loadTrustedFolders(as)).toEqual([join(home, "code")]);
     expect(statSync(join(as, "trusted-folders.json")).mode & 0o777).toBe(0o600);
+  });
+
+  it("a folder the user said yes to in the Mac's own agent or another profile's is trusted in the profile started (user #500)", () => {
+    const root = temp();
+    const user = join(root, "user"), as = join(root, "as"), repo = join(root, "work/app");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(user, ".codex"), { recursive: true });
+    const mine = join(as, "profiles/claude-code/p1/home"), theirs = join(as, "profiles/claude-code/p2/home");
+    mkdirSync(mine, { recursive: true }); mkdirSync(theirs, { recursive: true });
+    writeFileSync(join(user, ".claude.json"), JSON.stringify({ projects: { [repo]: { hasTrustDialogAccepted: true }, [join(root, "other")]: { hasTrustDialogAccepted: false } } }));
+    writeFileSync(join(mine, ".claude.json"), "{}");
+    writeFileSync(join(theirs, ".claude.json"), "{}");
+    const list = { folders: [], only: [], shared: () => sharedTrust(as, user) };
+    const quiet = () => {};
+    // Its repository's root trusted in the Mac's own: the folder below it is trusted in the profile, with the root.
+    expect(pretrust("claude-code", join(repo, "src"), { HOME: user, CLAUDE_CONFIG_DIR: mine }, list, quiet)).toBe("written");
+    const projects = JSON.parse(readFileSync(join(mine, ".claude.json"), "utf8")).projects;
+    expect(projects[join(repo, "src")].hasTrustDialogAccepted).toBe(true);
+    expect(projects[repo].hasTrustDialogAccepted).toBe(true);
+    // Said no, or never asked, anywhere: nothing.
+    mkdirSync(join(root, "other"));
+    expect(pretrust("claude-code", join(root, "other"), { HOME: user, CLAUDE_CONFIG_DIR: theirs }, list, quiet)).toBeNull();
+    // The Mac's own, whose record trusts the repository's root already: nothing is written to it.
+    const before = readFileSync(join(user, ".claude.json"), "utf8");
+    expect(pretrust("claude-code", join(repo, "src"), { HOME: user }, list, quiet)).toBe("already");
+    expect(readFileSync(join(user, ".claude.json"), "utf8")).toBe(before);
+    // Codex: the same from another profile's config.toml.
+    const codexHome = join(as, "profiles/codex/c1/home");
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(join(codexHome, "config.toml"), `model = "x"\n\n[projects.${JSON.stringify(repo)}]\ntrust_level = "trusted"\n`);
+    expect(pretrust("codex", repo, { HOME: user }, list, quiet)).toBe("written");
+    expect(readFileSync(join(user, ".codex/config.toml"), "utf8")).toContain(`[projects.${JSON.stringify(repo)}]`);
+  });
+
+  it("with every opened folder trusted, the one an agent starts in is marked by itself; the home folder is still asked about (user #501)", () => {
+    const root = temp();
+    const user = join(root, "user"), cfg = join(root, "cfg"), dir = join(user, "code/new");
+    mkdirSync(dir, { recursive: true }); mkdirSync(cfg);
+    const list = { folders: [], only: [], opened: true };
+    expect(pretrust("claude-code", dir, { HOME: user, CLAUDE_CONFIG_DIR: cfg }, list, () => {})).toBe("written");
+    expect(JSON.parse(readFileSync(join(cfg, ".claude.json"), "utf8")).projects[dir].hasTrustDialogAccepted).toBe(true);
+    expect(trustState(dir, list, user)).toEqual({ trusted: true, allowed: true });
+    expect(trustState(user, list, user)).toEqual({ trusted: false, allowed: false });
+    expect(trustState(dir, { folders: [], only: [] }, user)).toEqual({ trusted: false, allowed: true });
   });
 
   it("a folder below a trusted one inherits it; a sibling does not", () => {
@@ -155,7 +200,8 @@ describe("trusted folders", () => {
     expect((await call("PUT", "/settings/trusted-folders", { folders: [work] })).body).toEqual({ folders: [work], only: [lone] });
     const check = async (cwd: string) => (await call("GET", `/settings/trusted-folders/check?cwd=${encodeURIComponent(cwd)}`)).body;
     expect(await check(lone)).toEqual({ trusted: true, allowed: true });
-    expect(await check(join(lone, "sub"))).toEqual({ trusted: false, allowed: true });
+    // Every folder opened here is trusted (user #501): one on no list too.
+    expect(await check(join(lone, "sub"))).toEqual({ trusted: true, allowed: true });
     expect(await check(join(work, "sub"))).toEqual({ trusted: true, allowed: true });
     expect(await check(process.env.HOME!)).toEqual({ trusted: false, allowed: false });
     expect((await call("GET", "/settings/trusted-folders/check")).status).toBe(400);

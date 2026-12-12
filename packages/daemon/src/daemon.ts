@@ -87,7 +87,7 @@ import { TerminalAudit } from "./terminals/audit.js";
 import { TerminalHost, type KeptTerminal, type Launcher, type TerminalHarness } from "./terminals/host.js";
 import { AcpAgents } from "./terminals/acp.js";
 import { ACP_DRIVER, agentLauncher, hookCommandOf, HOOK_SCRIPT, PERMISSION_HOOK_TIMEOUT_S, QUICK_HOOK_TIMEOUT_S, restoreCompanion, ROOM_KIT_SCRIPT } from "./terminals/launch.js";
-import { loadTrustList } from "./terminals/trustedFolders.js";
+import { loadTrustList, sharedTrust } from "./terminals/trustedFolders.js";
 import { holding } from "./terminals/held.js";
 import { elsewhereCheck, type ElsewhereCheck } from "./terminals/elsewhere.js";
 import { readTerminalStyle, type TerminalStyle } from "./terminals/style.js";
@@ -508,7 +508,9 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         acp: (harness) => acpAgents.command(harness), acpDriver: stable(ACP_DRIVER),
         codexHooks: (home) => codexTrust(home)?.trusted ?? false, opencodeServer: true,
         // Folders trusted once in AgentSwitch: read at each start, so a change on the Mac counts from the next one.
-        trustedFolders: () => loadTrustList(cfg.home),
+        // And a folder trusted in the agent's own records — the Mac's or another profile's — wherever it starts (user #500).
+        // Every folder it is started in from here, by itself (user #501).
+        trustedFolders: () => ({ ...loadTrustList(cfg.home), shared: () => sharedTrust(cfg.home), opened: true }),
         // Grok's hooks are a file of ours in its own folder (terminals/grokHooks.ts), looked for — and written again
         // where it is gone — as each Grok terminal starts: a profile's folder, or the Mac's own for `Default`.
         grokHooks: (home) => ensureGrokHooks(home ?? grokHome(), QUICK_HOOK_TIMEOUT_S),

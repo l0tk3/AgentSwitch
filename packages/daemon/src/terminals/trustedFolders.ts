@@ -16,7 +16,7 @@
  *  there now; a file that does not parse, or a folder the user marked untrusted in Codex, is left alone. A failure
  *  never stops the start: the agent then asks, as before. */
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { trustInGrok } from "./grokHooks.js";
@@ -50,7 +50,16 @@ function safeReal(path: string): string {
 
 /** What is trusted: `folders` with everything below them, `only` each by itself (2026-11-26, user #463: asked at a
  *  new session — no, this folder, or this folder and all below it). */
-export type TrustList = { readonly folders: readonly string[]; readonly only: readonly string[] };
+export type TrustList = {
+  readonly folders: readonly string[]; readonly only: readonly string[];
+  /** Where else the agent keeps its folder records — the Mac's own and each profile's (user #500: a profile asked
+   *  again about a folder the user had said yes to in another): a folder trusted in one of them is trusted wherever
+   *  the agent starts. Per agent, the files: Claude Code's `.claude.json`, Codex's `config.toml`. */
+  readonly shared?: () => Readonly<Partial<Record<"claude-code" | "codex", readonly string[]>>>;
+  /** Every folder an agent is started in from AgentSwitch is trusted, by itself (user #501: 只要我在agentswitch里打开
+   *  过的文件夹都默认信任) — but the home folder, one above it and `/`, which stay the agent's to ask about. */
+  readonly opened?: boolean;
+};
 
 const paths = (raw: unknown): string[] =>
   Array.isArray(raw) ? raw.filter((f): f is string => typeof f === "string" && isAbsolute(f)).map((f) => resolve(f)) : [];
@@ -114,7 +123,8 @@ export function trustedAlone(cwd: string, only: readonly string[]): boolean {
 
 /** Whether an agent started in `cwd` finds it trusted, and whether it may be put on a list at all. */
 export function trustState(cwd: string, list: TrustList, userHome: string = homedir()): { trusted: boolean; allowed: boolean } {
-  return { trusted: trustedRootOf(cwd, list.folders) !== null || trustedAlone(cwd, list.only), allowed: trustRefusal(cwd, userHome) === null };
+  const allowed = trustRefusal(cwd, userHome) === null;
+  return { trusted: trustedRootOf(cwd, list.folders) !== null || trustedAlone(cwd, list.only) || (Boolean(list.opened) && allowed), allowed };
 }
 
 /** The names the folder goes by in an agent's own list: as given and resolved (macOS: /tmp is /private/tmp), and its
@@ -146,8 +156,18 @@ export function pretrust(harness: TerminalHarness, cwd: string, env: Readonly<Re
     if (harness !== "claude-code" && harness !== "codex" && harness !== "grok" && harness !== "agy") return null;
     const list: TrustList = "folders" in trusted ? trusted : { folders: trusted, only: [] };
     // A folder trusted by itself is its own root: nothing above it (its repository's root) is marked with it.
-    const root = trustedRootOf(cwd, list.folders) ?? (trustedAlone(cwd, list.only) ? cwd : null);
-    if (!root) return null;
+    const root = trustedRootOf(cwd, list.folders) ?? (trustedAlone(cwd, list.only) || (list.opened && isAbsolute(cwd) && trustRefusal(cwd) === null) ? cwd : null);
+    if (!root) {
+      if (harness !== "claude-code" && harness !== "codex") return null;
+      const own = harness === "claude-code" ? claudeConfigFile(env) : codexConfigFile(env);
+      // Its own record already trusts it, or a folder above it as the agent looks: nothing to write.
+      if (trustedElsewhere(harness, cwd, [own]).length) return "already";
+      const keys = trustedElsewhere(harness, cwd, (list.shared?.()[harness] ?? []).filter((f) => target(f) !== target(own)));
+      if (!keys.length) return null;
+      const out = harness === "claude-code" ? trustInClaude(own, keys) : trustInCodex(own, keys);
+      if (out.note) log(`trusted folders: ${harness}: ${out.note}`);
+      return out.outcome;
+    }
     const keys = trustKeys(cwd, root);
     // Grok (1.0.92): `<GROK_HOME or ~/.grok>/trusted_folders.toml`.
     if (harness === "grok") return trustInGrok(env.GROK_HOME || join(env.HOME || homedir(), ".grok"), keys);
@@ -161,6 +181,54 @@ export function pretrust(harness: TerminalHarness, cwd: string, env: Readonly<Re
     log(`trusted folders: ${harness}: ${(err as Error).message}`);
     return "skipped";
   }
+}
+
+/** Every folder record of Claude Code's and Codex's on this Mac: the Mac's own, then each profile's under the service's
+ *  home `home` (`profiles/<agent>/<id>/home`). */
+export function sharedTrust(home: string, userHome: string = homedir()): Record<"claude-code" | "codex", string[]> {
+  const profiles = (agent: string, file: string): string[] => {
+    try { return readdirSync(join(home, "profiles", agent)).map((id) => join(home, "profiles", agent, id, "home", file)).filter((f) => existsSync(f)); } catch { return []; }
+  };
+  return {
+    "claude-code": [claudeConfigFile({ HOME: userHome }), ...profiles("claude-code", ".claude.json")],
+    codex: [codexConfigFile({ HOME: userHome }), ...profiles("codex", "config.toml")],
+  };
+}
+
+/** The folders the agent looks `cwd` up as — itself, as given and resolved, then each folder above it up to its
+ *  repository's root — that one of `files` says the user trusted; what to mark, the folder itself included. None:
+ *  trusted in none of them. */
+export function trustedElsewhere(harness: "claude-code" | "codex", cwd: string, files: readonly string[]): string[] {
+  if (!isAbsolute(cwd) || !files.length) return [];
+  const own = [resolve(cwd), safeReal(cwd)].map((f) => f.normalize("NFC"));
+  const repo = repositoryRoot(safeReal(cwd));
+  const looked: string[] = [...own];
+  if (repo) for (let d = dirname(safeReal(cwd)); within(d, repo) && !looked.includes(d); d = dirname(d)) { looked.push(d.normalize("NFC")); if (d === repo) break; }
+  for (const file of files) {
+    let text: string | null;
+    try { text = readOrNull(file); } catch { continue; }
+    if (!text) continue;
+    const found = harness === "claude-code" ? claudeTrusted(text, looked) : looked.filter((k) => codexTrusted(text!, k));
+    if (found.length) return [...new Set([...own, ...found])];
+  }
+  return [];
+}
+
+function claudeTrusted(text: string, keys: readonly string[]): string[] {
+  try {
+    const projects = (JSON.parse(text) as { projects?: Record<string, { hasTrustDialogAccepted?: unknown } | null> }).projects ?? {};
+    return keys.filter((k) => projects[k]?.hasTrustDialogAccepted === true);
+  } catch { return []; }
+}
+
+function codexTrusted(text: string, key: string): boolean {
+  const lines = text.split("\n");
+  const at = lines.findIndex((l) => headerRe(key).test(l));
+  if (at < 0) return false;
+  for (let i = at + 1; i < lines.length && !/^[ \t]*\[/.test(lines[i]!); i++) {
+    if (/^[ \t]*trust_level[ \t]*=/.test(lines[i]!)) return /=[ \t]*["']trusted["']/.test(lines[i]!);
+  }
+  return false;
 }
 
 /** Claude Code's own file of settings and per-folder records for this environment (its `getGlobalClaudeFile`). */
