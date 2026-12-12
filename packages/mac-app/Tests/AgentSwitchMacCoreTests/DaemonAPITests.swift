@@ -163,7 +163,9 @@ final class DaemonClientTests: XCTestCase {
             XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"ok":true}"#)
         }
         XCTAssertEqual(server.requests, 4)
-        XCTAssertEqual(server.connections, 1)
+        // Shared, they are fewer than the requests. Not always one: on CI's machines the system now and then opens a
+        // second at once (2026-12-12, the v1.5.6 run, twice), which a client of its own each would not keep either.
+        XCTAssertLessThan(server.connections, 3)
     }
 
     /// The Terminals page reads the earlier sessions every twenty seconds or so: with the version of the list it has,
