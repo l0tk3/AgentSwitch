@@ -715,6 +715,9 @@ struct RoomMemberCard: View {
     /// The mark of its last rewind seen; its files put back to before it (退代码, user #290).
     var rewindSeen: (() -> Void)? = nil
     var filesBack: (() -> Void)? = nil
+    /// `Continue As` (user #503): the profiles its session could go on under, and going on under one; empty: none.
+    var continueChoices: [AgentProfile] = []
+    var continueAs: (AgentProfile) -> Void = { _ in }
     @State private var renaming = false
     @State private var newName = ""
     @Environment(\.interfaceLook) private var look
@@ -837,6 +840,17 @@ struct RoomMemberCard: View {
                     wide("Rename", fill: true, help: "改它在这个房间里的名字。") { renaming.toggle(); newName = seat.handle }
                     wide(seat.muted ? "Unmute" : "Mute", fill: true, help: "禁言：还能读、还能干活，但不能发消息、不能写置顶笔记。") { setMuted(!seat.muted) }
                     if let avatar { wide("Avatar", fill: true, help: "换它的头像：像素外观一个、经典外观一个，所有房间都一样。", action: avatar) }
+                    if !continueChoices.isEmpty, seat.state != .exited {
+                        Menu {
+                            Text("会传递旧上下文，换新会话 ID；当前进程结束，正在做的会中断。")
+                            ForEach(continueChoices) { profile in
+                                Button(ProfileWords.line(profile)) { continueAs(profile) }
+                            }
+                        } label: { BracketLabel(word: "Continue As") }
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                            .buttonStyle(BracketButtonStyle(size: 12, fill: true))
+                            .help("用另一个档案接着这个会话；在群里还是同一个成员。")
+                    }
                     if let stage, seat.state != .exited {
                         Menu {
                             Button("Its Browser Tab") { stage(.tab) }

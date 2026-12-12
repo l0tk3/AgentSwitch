@@ -954,6 +954,37 @@ final class RoomsModel {
     }
 
     /// The sessions running on the node, for a seat to be given one.
+    /// Every agent's profiles (`profiles`, below) read again, for `Continue As` on a member's card (user #503).
+    func loadProfiles() {
+        guard !demo else { return }
+        Task { if let all = try? await client().profiles() { profiles = all } }
+    }
+
+    /// The profiles a member's terminal could go on under (`Continue As`): its agent's, but the one it runs under now;
+    /// empty when it cannot (not Claude Code or Codex, no session yet, or only the Mac's own).
+    func continueChoices(_ terminal: TerminalInfo) -> [AgentProfile] {
+        guard ["claude-code", "codex"].contains(terminal.harness), terminal.agentSessionId != nil,
+              let choices = profiles[terminal.harness], choices.several else { return [] }
+        return choices.profiles.filter { $0.id != (terminal.profileId ?? "default") }
+    }
+
+    /// `Continue As` from a member's card: its session goes on under `profile` in a new terminal, the old one ended;
+    /// its seat follows it there (the service's own doing), the same member.
+    func continueAs(seat: String, terminal: TerminalInfo, profile: AgentProfile) {
+        guard let session = terminal.agentSessionId else { return }
+        card = nil
+        act { c in
+            let request = ResumeTerminalRequest(harness: terminal.harness, cwd: terminal.cwd, agentSessionId: session, title: terminal.name,
+                                                mode: terminal.resumeMode, profile: profile.id, switchFrom: terminal.id, allowContextTransfer: true)
+            switch try await c.resumeTerminal(request) {
+            case .started, .existing: break
+            case .elsewhere: throw DaemonError.http(status: 409, message: "会话正在其他程序中运行，请先在那里退出。")
+            case .folderGone: throw DaemonError.http(status: 422, message: "会话的文件夹已不存在，请到终端页面选新目录后恢复。")
+            }
+        }
+        loadTerminals()
+    }
+
     func loadTerminals() {
         guard !demo else { return }
         Task { if let list = try? await client().terminals() { terminals = list.terminals.filter { $0.status != "exited" } } }

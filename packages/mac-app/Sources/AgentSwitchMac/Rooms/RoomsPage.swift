@@ -644,6 +644,7 @@ private struct RoomView: View {
         .overlay(alignment: .topLeading) { if model.drawer { RoomTaskDrawer(model: model, room: room).padding(.top, 40) } }
         .overlay(alignment: .topTrailing) {
             if let handle = model.card, let seat = room.seat(handle), !seat.isUser {
+                let running = seat.terminal.flatMap { id in model.terminals.first { $0.id == id } }
                 ZStack(alignment: .topTrailing) {
                     Color.clear.contentShape(Rectangle()).onTapGesture { model.card = nil }
                     RoomMemberCard(seat: seat, home: home, claim: room.claim(of: handle), setCanAdd: { model.setCanAdd($0, seat: handle) },
@@ -654,8 +655,11 @@ private struct RoomView: View {
                                    stage: seat.terminal == nil ? nil : { model.stagePut($0, handle: handle) },
                                    mention: { model.mention(handle) }, kick: { model.kick(seat: handle) }, end: { model.end(seat: handle, delete: $0) }, rename: { model.rename(seat: handle, to: $0) },
                                    openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.chooseAvatar(handle) },
-                                   rewindSeen: { model.rewindSeen(handle) }, filesBack: { model.card = nil; model.lookAtFilesBack(handle) })
+                                   rewindSeen: { model.rewindSeen(handle) }, filesBack: { model.card = nil; model.lookAtFilesBack(handle) },
+                                   continueChoices: running.map { model.continueChoices($0) } ?? [],
+                                   continueAs: { profile in if let running { model.continueAs(seat: handle, terminal: running, profile: profile) } })
                         .padding(.top, 48).padding(.trailing, 18)
+                        .onAppear { model.loadTerminals(); model.loadProfiles() }
                 }
             }
         }
