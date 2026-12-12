@@ -264,7 +264,7 @@ final class PaneRecord {
     /// not in them yet.
     /// The notice that says it tries again stands on the working row instead while `retry` does.
     func shown(working: Bool) -> [RecordItem] {
-        SessionRecord.shown(items: items, start: start, notices: retry == nil ? notices : notices.filter { $0.id != "trouble" }, sent: sent, working: working)
+        SessionRecord.shown(items: items, start: start, notices: (retry == nil ? notices : notices.filter { $0.id != "trouble" }).filter { $0.id != "setup" }, sent: sent, working: working)
     }
 
     /// There is more before what is shown: held here, or with the service.

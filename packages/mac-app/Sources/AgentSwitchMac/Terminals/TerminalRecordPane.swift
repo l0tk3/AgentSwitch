@@ -74,7 +74,15 @@ struct TerminalRecordPane: View {
                                     }
                                     .buttonStyle(.plain).foregroundStyle(Color.signal)
                                 }
-                                if !record.loaded {
+                                if let setup = record.notices.first(where: { $0.id == "setup" }) {
+                                    // Claude Code setting itself up on its screen (an isolated profile's first run): its
+                                    // steps are there alone, so it is said, with the way there (user #486/#487, #490).
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(setup.text).font(.system(size: Look.size(12.5, look))).foregroundStyle(Look.ink2)
+                                        Button { model.setSimple(false, pane: state.id) } label: { BracketLabel(word: "Open Terminal", key: "⌘⇧E") }.buttonStyle(.plain)
+                                    }
+                                    .padding(.top, 12)
+                                } else if !record.loaded {
                                     BrailleSpinner().foregroundStyle(Look.ink2).frame(maxWidth: .infinity).padding(.top, 24)
                                 } else if record.items.isEmpty, record.sent.isEmpty, record.notices.isEmpty, !working, requests.isEmpty, record.choices == nil {
                                     if !record.hasSession, info?.status == "exited" {

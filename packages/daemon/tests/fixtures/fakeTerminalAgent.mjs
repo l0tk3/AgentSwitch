@@ -93,6 +93,8 @@ async function handle(line) {
   // Claude Code's question about a folder it has not seen (2.1.299): rows without numbers, the mark on "No".
   if (line === "trust") { trust = 0; drawTrust(); return; }
   // Its service not reached: it says it tries again, counts, then the line is gone (`retry`).
+  if (line === "setup") { process.stdout.write("\x1b[2J\x1b[H Let's get started.\r\n\r\n Choose the text style that looks best with your terminal\r\n To change this later, run /theme\r\n\r\n ❯ ✔ Auto (match terminal)\r\n   Dark mode\r\n"); return; }
+  if (line === "setup-done") { process.stdout.write("\x1b[2J\x1b[H❯ \r\n"); return; }
   if (line === "retry") { process.stdout.write("\x1b[2J\x1b[H✻ Working…\r\n  ⎿  API Error (Connection error.) · Retrying in 5 seconds… (attempt 2/10)\r\n"); return; }
   if (line === "retry3") { process.stdout.write("\x1b[2J\x1b[H✻ Working…\r\n  ⎿  API Error (Connection error.) · Retrying in 9 seconds… (attempt 3/10)\r\n"); return; }
   if (line === "reached") { process.stdout.write("\x1b[2J\x1b[H✻ Working…\r\n"); return; }

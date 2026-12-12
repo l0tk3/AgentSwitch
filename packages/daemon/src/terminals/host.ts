@@ -20,6 +20,7 @@ import { attachHeld, endHeld, HoldError, startHeld, type HoldPlace, type Holding
 import { keySequence, replyBytes, type KeyContext } from "./keys.js";
 import { choicesOnScreen, type ScreenChoices } from "./screenChoices.js";
 import { retryOnScreen, type ScreenRetry } from "./screenTrouble.js";
+import { setupOnScreen } from "./screenSetup.js";
 import { screenView } from "./screenView.js";
 import { agyMeter, CLAUDE_METER_EVENT, claudeMeter, type TerminalMeter } from "./meter.js";
 
@@ -684,6 +685,8 @@ export type ScreenNotice = { readonly id: string; readonly text: string; readonl
 const MAX_NOTICES = 8;
 /** The one notice that says the agent is trying to reach its service again (`troubleLooks`). */
 const TROUBLE_NOTICE = "trouble";
+/** The one notice that says Claude Code is setting itself up on its screen (`setupLooks`). */
+const SETUP_NOTICE = "setup";
 const NOTICE_LOOKS_MS = [500, 1500];
 
 /** The lines `after` has that `before` had not, above the agent's input line: what a command printed. Each without
@@ -2577,6 +2580,7 @@ export class TerminalHost {
       s.choiceTimer = null;
       if (!this.sessions.has(s.id)) return;
       this.troubleLooks(s);
+      this.setupLooks(s);
       const now = this.choicesNow(s);
       if (JSON.stringify(now) === JSON.stringify(s.choices)) return;
       s.choices = now;
@@ -2602,6 +2606,16 @@ export class TerminalHost {
     s.trouble = text;
     const rest = s.notices.filter((n) => n.id !== TROUBLE_NOTICE);
     s.notices = (text ? [...rest, { id: TROUBLE_NOTICE, text, at: this.o.now() }] : rest).slice(-MAX_NOTICES);
+    s.emit({ type: "notices", notices: [...s.notices] });
+  }
+
+  /** Its screen is read for Claude Code's first-run setup (`setupOnScreen`): a notice of its own while it stands. */
+  private setupLooks(s: Session): void {
+    const text = s.status === "exited" ? null : setupOnScreen(this.screenAll(s), s.harness);
+    const had = s.notices.find((n) => n.id === SETUP_NOTICE);
+    if ((had?.text ?? null) === text) return;
+    const rest = s.notices.filter((n) => n.id !== SETUP_NOTICE);
+    s.notices = (text ? [...rest, { id: SETUP_NOTICE, text, at: this.o.now() }] : rest).slice(-MAX_NOTICES);
     s.emit({ type: "notices", notices: [...s.notices] });
   }
 
@@ -2643,6 +2657,10 @@ export class TerminalHost {
     if (status === "idle" || status === "exited") { s.activity = null; s.compactFrom = null; this.progressed(s, null); this.writes(s, null); }
     // A program that ended asks nothing: the list its screen still shows (the folder question, answered "No") is gone.
     if (status === "exited" && s.choices) { s.choices = null; s.emit({ type: "choices", choices: null }); }
+    if (status === "exited" && s.notices.some((n) => n.id === SETUP_NOTICE)) {
+      s.notices = s.notices.filter((n) => n.id !== SETUP_NOTICE);
+      s.emit({ type: "notices", notices: [...s.notices] });
+    }
     // At rest or ended it tries nothing again: the line may still stand on its screen, the notice does not.
     if (status === "idle" || status === "exited") this.retries(s, null);
     if ((status === "idle" || status === "exited") && s.trouble) {

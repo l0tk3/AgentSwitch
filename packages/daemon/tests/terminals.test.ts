@@ -695,6 +695,27 @@ describe("terminal host", () => {
     expect(host.get(info.id)!.retry).toBeNull();
   });
 
+  it("tells the record's screens while Claude Code sets itself up on its screen, and no longer once it is through (user #490)", async () => {
+    const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true), choiceLookMs: 30 });
+    closers.push(() => host.closeAll());
+    const info = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
+    await until(() => host.get(info.id)!.title === "fake agent");
+    const ids = () => host.get(info.id)!.notices.map((n) => n.id);
+    host.write(info.id, "setup\r");
+    await until(() => ids().includes("setup"));
+    expect(host.get(info.id)!.notices.find((n) => n.id === "setup")!.text).toContain("终端视图");
+    host.write(info.id, "setup-done\r");
+    await until(() => !ids().includes("setup"));
+  });
+
+  it("reads no setup off another agent's screen", async () => {
+    const { setupOnScreen } = await import("../src/terminals/screenSetup.js");
+    const screen = ["Choose the text style that looks best with your terminal", "❯ Auto"];
+    expect(setupOnScreen(screen, "claude-code")).not.toBeNull();
+    expect(setupOnScreen(screen, "codex")).toBeNull();
+    expect(setupOnScreen(["❯ hello", "Select a model"], "claude-code")).toBeNull();
+  });
+
   it("offers Claude Code's question about a folder — rows without numbers — and takes a row of it (2026-11-10)", async () => {
     const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true), choiceLookMs: 30 });
     closers.push(() => host.closeAll());
