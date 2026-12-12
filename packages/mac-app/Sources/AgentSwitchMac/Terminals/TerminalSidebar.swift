@@ -59,10 +59,19 @@ private struct SelectFoot: View {
 
     var body: some View {
         let count = model.pickedSessions.count
+        let terminals = model.pickedTerminals.count
         HStack(spacing: look.isClassic ? 6 : 4) {
-            Text(SessionDeleteWords.selected(count))
+            Text(SessionDeleteWords.selected(count + terminals))
                 .font(.system(size: 11.5, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Look.ink2)
             Spacer(minLength: 6)
+            if terminals > 0, count == 0, let all = model.pickedContinuable {
+                Menu {
+                    ForEach(all.profiles) { profile in
+                        Button(ProfileWords.line(profile)) { model.continueAs(all.terminals, profile: profile) }
+                    }
+                } label: { Text("Continue As").font(.system(size: 11.5, design: look.isClassic ? .default : .monospaced)) }
+                .menuStyle(.borderlessButton).fixedSize()
+            }
             if count > 0 { RowButton(word: "Delete", destructive: true) { model.deletePicked() } }
             RowButton(word: "Done", primary: true) { model.endSelecting() }
         }
@@ -474,10 +483,13 @@ private struct TerminalRow: View {
     private var out: Bool { !model.here(terminal.id) }
 
     var body: some View {
-        RowFrame(index: index, twig: twig, depth: depth, selected: selected,
-                 selectRow: { model.open(.terminal(terminal.id), beside: model.clickFlags.contains(.command)) },
+        RowFrame(index: index, twig: twig, depth: depth, selected: model.selecting ? picked : selected,
+                 selectRow: {
+                     if model.selecting { return model.pick(terminal, range: model.clickFlags.contains(.shift)) }
+                     model.open(.terminal(terminal.id), beside: model.clickFlags.contains(.command))
+                 },
                  renameRow: { model.startRename(terminal.id) }) {
-            statusMark
+            if model.selecting { pickMark } else { statusMark }
         } name: {
             if model.renaming == terminal.id { renameField } else {
                 Text(ListLook.marked(terminal.name, query: model.query, classic: look.isClassic))
@@ -566,8 +578,39 @@ private struct TerminalRow: View {
             .overlay(RoundedRectangle(cornerRadius: look.isClassic ? 5 : 0).strokeBorder(Color.signal.opacity(look.isClassic ? 0.45 : 1), lineWidth: look.isClassic ? 2.5 : 1))
     }
 
+    private var picked: Bool { model.selecting && model.picked.contains(TerminalsModel.pickID(terminal)) }
+
+    /// While rows are picked from, the row's mark is its box.
+    @ViewBuilder
+    private var pickMark: some View {
+        if look.isClassic {
+            Image(systemName: picked ? "checkmark.circle.fill" : "circle").font(.system(size: 12.5)).foregroundStyle(picked ? Color.signal : Look.faint)
+        } else {
+            Text(picked ? "■" : "□").font(.system(size: 12.5, design: .monospaced)).foregroundStyle(picked ? Color.signal : Look.faint)
+        }
+    }
+
     @ViewBuilder
     private var menu: some View {
+        if picked, model.pickedTerminals.count > 1 {
+            // Several picked: the menu is for all of them (user #494).
+            if let all = model.pickedContinuable {
+                Menu("Continue \(all.terminals.count) As") {
+                    ForEach(all.profiles) { profile in
+                        Button(ProfileWords.line(profile)) { model.continueAs(all.terminals, profile: profile) }
+                    }
+                }
+            } else {
+                Button("Continue As — 所选终端须是同一种 agent，且都已开始会话") {}.disabled(true)
+            }
+            Button("Done Selecting") { model.endSelecting() }
+        } else {
+            singleMenu
+        }
+    }
+
+    @ViewBuilder
+    private var singleMenu: some View {
         Button("Rename") { model.startRename(terminal.id) }
         if ["claude-code", "codex"].contains(terminal.harness), terminal.agentSessionId != nil,
            let choices = model.profiles[terminal.harness], choices.several {
@@ -587,6 +630,7 @@ private struct TerminalRow: View {
             Button("Open in New Window") { model.onDetach(terminal.id) }
         }
         Button("Open in \(CodeEditor.load(.standard).short)") { model.openInEditor(terminal) }
+        if !model.selecting { Button("Select") { model.startSelecting(terminal) } }
         Divider()
         Button("Close", role: .destructive) { model.close(terminal) }
             .keyboardShortcut("w", modifiers: .command)

@@ -454,6 +454,69 @@ extension TerminalsModel {
         TerminalTree.flatten(TerminalTree.filtered(tree, by: filter)).first { $0.folder.cwd == cwd }?.folder.sessions ?? []
     }
 
+    /// A running terminal's id among `picked` (a session's is its record's id).
+    static func pickID(_ terminal: TerminalInfo) -> String { "terminal:\(terminal.id)" }
+
+    /// The terminals picked that the list still has.
+    var pickedTerminals: [TerminalInfo] { terminals.filter { picked.contains(Self.pickID($0)) } }
+
+    /// `Select` on a terminal's row: the list's rows are picked from, this one first (user #491, #494: several
+    /// terminals continued as another profile at once).
+    func startSelecting(_ terminal: TerminalInfo) {
+        selecting = true
+        picked = [Self.pickID(terminal)]
+        pickAnchor = Self.pickID(terminal)
+    }
+
+    /// A terminal's row clicked while picking: in or out; with ⇧, every terminal row from the one clicked before to it.
+    func pick(_ terminal: TerminalInfo, range: Bool = false) {
+        let order = rows.compactMap { row -> String? in if case .terminal(let t, _, _, _) = row { Self.pickID(t) } else { nil } }
+        picked = SessionPick.clicked(Self.pickID(terminal), picked: picked, anchor: pickAnchor, order: order, range: range)
+        pickAnchor = Self.pickID(terminal)
+    }
+
+    /// What `Continue As` can be given for the terminals picked: their agent's profiles, when they are all of one agent
+    /// that has several and each has a session; nil otherwise.
+    var pickedContinuable: (harness: String, terminals: [TerminalInfo], profiles: [AgentProfile])? {
+        let list = pickedTerminals
+        guard let harness = list.first?.harness, list.allSatisfy({ $0.harness == harness && $0.agentSessionId != nil }),
+              ["claude-code", "codex"].contains(harness), let choices = profiles[harness], choices.several else { return nil }
+        return (harness, list, choices.profiles)
+    }
+
+    /// `Continue As` for several terminals at once: asked once, then each goes on under `profile` in turn, in the pane
+    /// it was shown in. One already under that profile is left as it is.
+    func continueAs(_ list: [TerminalInfo], profile: AgentProfile) {
+        let targets = list.filter { $0.agentSessionId != nil && ($0.profileId ?? "default") != profile.id }
+        guard !targets.isEmpty, opening == nil else { return }
+        if targets.count == 1 { endSelecting(); return continueAs(targets[0], profile: profile) }
+        let c = client()
+        Task {
+            let answer = await ask(TerminalSheet(title: "以 \(profile.name) 继续 \(targets.count) 个终端？", body: "每个终端都会传递旧上下文，包括原会话里的消息、代码、路径和工具输出。会话记录移到目标 Profile 并换新的会话 ID，工作文件不动。这些终端的当前进程将结束，正在执行的操作会中断。", confirm: "Continue"))
+            guard answer.ok, opening == nil else { return }
+            endSelecting()
+            var failed: [String] = []
+            for terminal in targets {
+                guard let session = terminal.agentSessionId else { continue }
+                opening = session
+                do {
+                    let request = ResumeTerminalRequest(harness: terminal.harness, cwd: terminal.cwd, agentSessionId: session,
+                        title: terminal.name, mode: terminal.resumeMode, cols: gridHere?.cols, rows: gridHere?.rows,
+                        profile: profile.id, switchFrom: terminal.id, allowContextTransfer: true)
+                    switch try await c.resumeTerminal(request) {
+                    case .started(let next), .existing(let next):
+                        if let pane = TerminalPanes.paneShowing(layout, terminal.id) { setLayout(TerminalPanes.show(layout, pane.id, next.id)) }
+                    case .elsewhere: failed.append("\(terminal.name)：正在其他程序中运行")
+                    case .folderGone: failed.append("\(terminal.name)：文件夹已不存在")
+                    }
+                } catch { failed.append("\(terminal.name)：\(Self.reason(error))") }
+                opening = nil
+            }
+            await refresh()
+            if !failed.isEmpty { say("有 \(failed.count) 个没有切换：" + failed.joined(separator: "；")) }
+        }
+    }
+
     /// `Select`: the list's session rows are picked from, this one first.
     func startSelecting(_ session: SessionSummary) {
         selecting = true
