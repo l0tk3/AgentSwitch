@@ -391,7 +391,7 @@ describe("the engine as the service has it (GET /browser/engine, POST /browser/e
 
 // ---- archives: fetched and unpacked with the system's tools ----
 import { execFileSync } from "node:child_process";
-import { camoufoxExecutable, downloadArchive, unpackArchive } from "../src/browser/engine/files.js";
+import { camoufoxExecutable, downloadArchive, fitPlaywrightToCamoufox, unpackArchive } from "../src/browser/engine/files.js";
 import { playwrightIn } from "../src/browser/engine/loader.js";
 
 describe("the engine looks after itself as browsers start (docs/browser-v0.md §7.2 第 6 条, 2026-11-11)", () => {
@@ -526,6 +526,24 @@ describe("an engine archive", () => {
     expect(copy.require("playwright-core")).toEqual({ made: "up" });
     expect(firefoxVersion(copy)).toBe("200.0");
     expect(playwrightIn(join(dir, "nowhere"))).toBeNull();
+  });
+
+  it("a Playwright 1.65 is unpacked fit for Camoufox: no legacyInterceptor unless asked for (user #483)", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-archive-")));
+    mkdirSync(join(dir, "src", "package", "lib"), { recursive: true });
+    writeFileSync(join(dir, "src", "package", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.65.2", main: "lib/index.js" }));
+    writeFileSync(join(dir, "src", "package", "lib", "index.js"),
+      "module.exports = () => ({ behavior: 'cancel', downloadsDir: 'd',\n  legacyInterceptor: !!process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS\n});");
+    execFileSync("tar", ["-czf", join(dir, "archive"), "-C", join(dir, "src"), "package"]);
+    const into = join(dir, "into");
+    mkdirSync(into);
+    await unpackArchive("playwright", join(dir, "archive"), into, new AbortController().signal);
+    const options = playwrightIn(into)!.require("playwright-core") as () => Record<string, unknown>;
+    delete process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS;
+    expect(options()).toEqual({ behavior: "cancel", downloadsDir: "d" });
+    process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS = "1";
+    try { expect(options()).toEqual({ behavior: "cancel", downloadsDir: "d", legacyInterceptor: true }); } finally { delete process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS; }
+    expect(fitPlaywrightToCamoufox(join(into, "node_modules", "playwright-core"))).toBe(0);
   });
 
   it("Camoufox's zip is unpacked as the app it holds; what is not an archive is refused", async () => {

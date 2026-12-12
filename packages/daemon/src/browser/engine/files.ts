@@ -1,7 +1,7 @@
 /** Getting an engine archive and unpacking it (docs/browser-v0.md §7.2 第 6 条), with the system's own tools. */
 
 import { spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -45,6 +45,37 @@ export async function unpackArchive(part: EnginePart, archive: string, into: str
   if (!existsSync(join(modules, "package", "package.json"))) throw new Error("解包失败：不是 npm 的包。");
   rmSync(join(modules, "playwright-core"), { recursive: true, force: true });
   renameSync(join(modules, "package"), join(modules, "playwright-core"));
+  fitPlaywrightToCamoufox(join(modules, "playwright-core"));
+}
+
+/** What a Playwright sends that Camoufox's Juggler does not know yet, and is refused for — with what it is to send
+ *  instead (the same, unless asked for). Each rewrite is made where its text is found, and is nothing where not.
+ *  - Playwright 1.65 gives `Browser.setDownloadOptions` a `legacyInterceptor` (false unless
+ *    `PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS` is set); Camoufox 159.0-beta.43/44 takes `behavior` and `downloadsDir`
+ *    alone, and no browser starts (2026-12-12, user #483). */
+const CAMOUFOX_FITS: readonly (readonly [string, string])[] = [
+  ["legacyInterceptor: !!process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS",
+    "...(process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS ? { legacyInterceptor: true } : {})"],
+];
+
+/** Rewrites an unpacked playwright-core's own code (`lib/**.js`) for Camoufox; how many rewrites were made. */
+export function fitPlaywrightToCamoufox(pkg: string): number {
+  let made = 0;
+  const walk = (dir: string): void => {
+    let names: string[];
+    try { names = readdirSync(dir); } catch { return; }
+    for (const name of names) {
+      const path = join(dir, name);
+      if (!name.includes(".")) { walk(path); continue; }
+      if (!name.endsWith(".js")) continue;
+      const text = readFileSync(path, "utf8");
+      let next = text;
+      for (const [from, to] of CAMOUFOX_FITS) if (next.includes(from)) { next = next.split(from).join(to); made++; }
+      if (next !== text) writeFileSync(path, next);
+    }
+  };
+  walk(join(pkg, "lib"));
+  return made;
 }
 
 /** The program to start in an unpacked Camoufox, or null when it is not there. */
