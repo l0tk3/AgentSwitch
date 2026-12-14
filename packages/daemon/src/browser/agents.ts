@@ -201,6 +201,8 @@ type Connection = {
   readonly cancelled: Set<JsonRpcId>;
   /** Calls waiting for a hand-back, by id: calling one ends the wait. */
   readonly waits: Map<JsonRpcId, () => void>;
+  /** `initialize` requests of a session with no gate, by id: their answers carry `BROWSER_MCP_INSTRUCTIONS`. */
+  readonly initializing: Set<JsonRpcId>;
   /** `tools/list` requests of a session with no gate, by id: their answers are the model's list (`directTools`). */
   readonly listing: Set<JsonRpcId>;
   /** Calls given up while the engine had them (cancelled by the agent, or past the deadline): a late answer is dropped. */
@@ -354,7 +356,7 @@ export class BrowserAgents {
     while (session.connections.has(connId)) connId = randomBytes(4).toString("hex");
     const outputDir = join(this.agentsDir, `${session.id}-${connId}`);
     mkdirSync(outputDir, { recursive: true, mode: 0o700 });
-    const conn: Connection = { id: connId, session, outputDir, out: send, onEnd, engine: null, pending: new Map(), queued: new Set(), cancelled: new Set(), waits: new Map(), listing: new Set(), abandoned: new Set(), closed: false };
+    const conn: Connection = { id: connId, session, outputDir, out: send, onEnd, engine: null, pending: new Map(), queued: new Set(), cancelled: new Set(), waits: new Map(), initializing: new Set(), listing: new Set(), abandoned: new Set(), closed: false };
     session.connections.set(connId, conn);
     try {
       conn.engine = await this.opts.engine({ owner: session.owner, outputDir, send: (m) => this.fromEngine(conn, m) });
@@ -413,7 +415,11 @@ export class BrowserAgents {
   private fromAgent(conn: Connection, message: JsonRpcMessage): void {
     if (conn.closed || !conn.engine) return;
     if (message.method === "tools/call" && isRequest(message)) { this.enqueue(conn, message); return; }
-    if (message.method === "initialize" && isRequest(message)) { conn.engine.receive(withRoots(message)); return; }
+    if (message.method === "initialize" && isRequest(message)) {
+      if (!conn.session.gate) conn.initializing.add(message.id!);
+      conn.engine.receive(withRoots(message));
+      return;
+    }
     if (message.method === "tools/list" && isRequest(message) && !conn.session.gate) conn.listing.add(message.id!);
     if (message.method === "notifications/cancelled") {
       const id = (message.params as { requestId?: JsonRpcId } | undefined)?.requestId;
@@ -436,6 +442,7 @@ export class BrowserAgents {
       const waiting = conn.pending.get(message.id!);
       if (waiting) { conn.pending.delete(message.id!); waiting(message); return; }
       if (conn.abandoned.delete(message.id!)) return;
+      if (conn.initializing.delete(message.id!)) { this.send(conn, withInstructions(message)); return; }
       if (conn.listing.delete(message.id!)) { this.send(conn, directTools(message)); return; }
     }
     this.send(conn, message);
@@ -735,6 +742,25 @@ export class BrowserAgents {
   private quietly(fn: () => void): void {
     try { fn(); } catch { /* the tab closed meanwhile */ }
   }
+}
+
+/** MCP `initialize` instructions for terminal agents (without a gate): clients that read it — such as Antigravity,
+ *  which writes `instructions.md` beside its cached tool schemas and has no `--append-system-prompt` flag — tell the
+ *  model what this shared browser is and to use it instead of starting another browser. */
+export const BROWSER_MCP_INSTRUCTIONS =
+  "This MCP server drives AgentSwitch's shared browser, signed in as the user, which the user watches and can take over " +
+  "from the Mac and the iPhone. To open, look at, check or operate anything in a web browser (a site, a local dev server, " +
+  "a page or picture you made), use this server's browser_* tools (browser_navigate, browser_snapshot, " +
+  "browser_take_screenshot, browser_click, browser_type and the rest). It opens http(s) pages only: serve a local file " +
+  "from a local server (python3 -m http.server on 127.0.0.1) and open that. Do not use any other browser unless the user " +
+  "asks for that one by name.";
+
+/** Adds `BROWSER_MCP_INSTRUCTIONS` to an `initialize` answer that does not already carry instructions. */
+export function withInstructions(answer: JsonRpcMessage): JsonRpcMessage {
+  const result = answer.result as ({ instructions?: unknown } & Record<string, unknown>) | undefined;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return answer;
+  if (typeof result.instructions === "string" && result.instructions.trim()) return answer;
+  return { ...answer, result: { ...result, instructions: BROWSER_MCP_INSTRUCTIONS } };
 }
 
 /** Playwright MCP's `initialize`, with the roots capability declared: it then asks for the workspace, answered with the

@@ -17,7 +17,7 @@
  *  `remove`, `enable`, `disable`), run under the profile's `GROK_HOME` / with agy's `--gemini_dir`; OpenCode adds with
  *  `opencode mcp add --global` and has no command to remove or switch one, so its `opencode.json` is changed itself
  *  (`enabled: false`); pi has no MCP servers at all — its skills, prompts and extensions are files. AgentSwitch's own
- *  server in Grok's and agy's configuration (`chatroom`, `agentswitch`) is not listed, as Codex's `browser` is not. */
+ *  server in Grok's and agy's configuration (`chatroom`, `agentswitch`, `agentswitch-browser`) is not listed, as Codex's `browser` is not. */
 
 import { execFile } from "node:child_process";
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -37,7 +37,7 @@ export const ADDON_KINDS: Readonly<Record<ProfileAgent, readonly AddonKind[]>> =
 /** The kinds that are files of the profile's own: copied and removed as files. */
 export const FILE_KINDS: ReadonlySet<AddonKind> = new Set(["skills", "agents", "commands", "prompts", "rules", "extensions", "workflows"]);
 /** AgentSwitch's own servers in an agent's configuration: not listed, not to be installed under that name. */
-export const OWN_SERVERS: ReadonlySet<string> = new Set(["browser", "chatroom", "agentswitch"]);
+export const OWN_SERVERS: ReadonlySet<string> = new Set(["browser", "chatroom", "agentswitch", "agentswitch-browser"]);
 /** How each agent's own command is called. */
 const CLI: Readonly<Record<ProfileAgent, string>> = { "claude-code": "claude", codex: "codex", opencode: "opencode", pi: "pi", grok: "grok", agy: "agy" };
 const TITLE: Readonly<Record<ProfileAgent, string>> = { "claude-code": "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", grok: "Grok", agy: "Antigravity" };

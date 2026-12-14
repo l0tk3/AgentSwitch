@@ -3,11 +3,15 @@
  *  this is its downstream, and Playwright MCP runs in the daemon on the agent's own tabs (agents.ts, agentMcp.ts).
  *
  *    node bridgeClient.js --url http://127.0.0.1:4711 --session <id> --token-file <file>
+ *    node bridgeClient.js --quiet-outside      (with AGENTSWITCH_BROWSER_URL / _SESSION / _TOKEN_FILE in the env)
  *    agentswitch browser-mcp --session <id> --token-file <file>          (the same, through the CLI)
  *
- *  The session's token is read from its file (or `AGENTSWITCH_BROWSER_TOKEN`), never taken from the command line, and
- *  sent only to the daemon. `--output-dir`, which the gate adds for a Playwright MCP of its own, is accepted and unused:
- *  Playwright MCP's files are written in the daemon's private folder for this connection.
+ *  The session's token is read from its file (`--token-file` or `AGENTSWITCH_BROWSER_TOKEN_FILE`, or
+ *  `AGENTSWITCH_BROWSER_TOKEN`), never taken from the command line, and sent only to the daemon. `--quiet-outside`
+ *  (as roomKitClient.ts): where an agent's global configuration names this server for every start (Antigravity's
+ *  mcp_config.json), a start outside an AgentSwitch browser session has a server with no tools instead of failing.
+ *  `--output-dir`, which the gate adds for a Playwright MCP of its own, is accepted and unused: Playwright MCP's files
+ *  are written in the daemon's private folder for this connection.
  *
  *  Wire: `GET /browser/agent/mcp` opens the connection (SSE: `endpoint {connection}`, then `message` events, each one
  *  JSON-RPC message for the agent); each message from the agent is `POST /browser/agent/mcp/<connection>`. Both carry
@@ -41,7 +45,7 @@ export function bridgeArgs(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   }
   const url = (values.get("url") ?? env.AGENTSWITCH_BROWSER_URL ?? "").replace(/\/+$/, "");
   const session = values.get("session") ?? env.AGENTSWITCH_BROWSER_SESSION ?? "";
-  const file = values.get("token-file");
+  const file = values.get("token-file") ?? env.AGENTSWITCH_BROWSER_TOKEN_FILE;
   let token = env.AGENTSWITCH_BROWSER_TOKEN ?? "";
   if (file) {
     try { token = readFileSync(file, "utf8").trim(); } catch { throw new Error(`cannot read the token file ${file}`); }
@@ -203,10 +207,56 @@ export async function runBridge(opts: BridgeOptions, input: NodeJS.ReadableStrea
   }
 }
 
+/** A quiet stand-in MCP server for `--quiet-outside` when started outside an AgentSwitch browser session: answers the
+ *  MCP handshake with no tools and exits 0 when stdin closes (as roomKitClient.ts). */
+export function runQuietBridge(input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout): Promise<number> {
+  const say = (message: unknown): void => { output.write(`${JSON.stringify(message)}\n`); };
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  lines.on("line", (line) => {
+    if (!line.trim()) return;
+    let m: Message & { readonly params?: Record<string, unknown> };
+    try { m = JSON.parse(line) as Message & { readonly params?: Record<string, unknown> }; } catch { return; }
+    const reply = (result: unknown): void => { if (m.id !== undefined) say({ jsonrpc: "2.0", id: m.id, result }); };
+    switch (m.method) {
+      case "initialize":
+        reply({
+          protocolVersion: typeof m.params?.protocolVersion === "string" ? m.params.protocolVersion : "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "agentswitch-browser", version: "1" },
+        });
+        return;
+      case "notifications/initialized":
+        return;
+      case "ping":
+        reply({});
+        return;
+      case "tools/list":
+        reply({ tools: [] });
+        return;
+      case "tools/call":
+        reply({ content: [{ type: "text", text: "AgentSwitch's shared browser is there only in an AgentSwitch terminal." }], isError: true });
+        return;
+      default:
+        if (m.id !== undefined && m.method) say({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
+    }
+  });
+  return new Promise<number>((resolve) => lines.on("close", () => resolve(0)));
+}
+
 /** As a script: run with this process's arguments, then exit (stdout flushed first). */
 const entry = (() => { try { return process.argv[1] ? pathToFileURL(realpathSync(process.argv[1])).href : ""; } catch { return ""; } })();
 if (import.meta.url === entry) {
+  const argv = process.argv.slice(2);
   let opts: BridgeOptions | null = null;
-  try { opts = bridgeArgs(process.argv.slice(2)); } catch (err) { process.stderr.write(`agentswitch browser: ${(err as Error).message}\n`); process.exitCode = 2; }
+  try {
+    opts = bridgeArgs(argv);
+  } catch (err) {
+    if (argv.includes("--quiet-outside")) {
+      void runQuietBridge().then((code) => { process.stdout.write("", () => process.exit(code)); });
+    } else {
+      process.stderr.write(`agentswitch browser: ${(err as Error).message}\n`);
+      process.exitCode = 2;
+    }
+  }
   if (opts) void runBridge(opts).then((code) => { process.stdout.write("", () => process.exit(code)); });
 }

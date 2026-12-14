@@ -18,7 +18,7 @@ import { agyOffer, ModelOffers } from "../src/models/modelOffers.js";
 import { agyGeminiDir, agyHome, agyMessages, agyToolCalls, agyTranscript } from "../src/sessions/agy.js";
 import { SessionMonitor, type SessionSources } from "../src/sessions/monitor.js";
 import { SessionSearch } from "../src/sessions/search.js";
-import { AGY_MCP_SERVER, agyDenyRules, agyInputEmpty, agyMcpEntry, agySettings, agyStatus, ensureAgyMcp } from "../src/terminals/agy.js";
+import { AGY_BROWSER_MCP_SERVER, AGY_BROWSER_TIMEOUT_S, AGY_MCP_SERVER, agyBrowserMcpEntry, agyDenyRules, agyInputEmpty, agyMcpEntry, agySettings, agyStatus, ensureAgyBrowserMcp, ensureAgyMcp } from "../src/terminals/agy.js";
 import { slashCommands } from "../src/terminals/commands.js";
 import { elsewhereCheck, type Proc } from "../src/terminals/elsewhere.js";
 import { choicesOnScreen, TerminalHost, type Launcher } from "../src/terminals/host.js";
@@ -590,5 +590,41 @@ describe("the Chat Room's tools for Antigravity", () => {
     writeFileSync(file, JSON.stringify({ mcpServers: { [AGY_MCP_SERVER]: { ...agyMcpEntry("/old/node", "/s/kit.js"), timeout: 5 } } }));
     expect(ensureAgyMcp(gem, "/new/node", "/s/kit.js", {})).toBe(true);
     expect(JSON.parse(readFileSync(file, "utf8")).mcpServers[AGY_MCP_SERVER]).toEqual({ command: "/new/node", args: ["/s/kit.js", "--quiet-outside"], timeout: 5 });
+  });
+
+  it("the shared browser entry lives beside it in mcp_config.json with a 300 s timeout, keeping user fields and disabled", () => {
+    const gem = tmp("mcp-browser");
+    const NODE = "/n/node", BRIDGE = "/b/bridgeClient.js";
+    const file = join(gem, "config", "mcp_config.json");
+    expect(agyBrowserMcpEntry(NODE, BRIDGE)).toEqual({ command: NODE, args: [BRIDGE, "--quiet-outside"], timeoutSeconds: AGY_BROWSER_TIMEOUT_S });
+    expect(ensureAgyBrowserMcp(join(gem, "nowhere"), NODE, BRIDGE, {})).toBe(false);
+    expect(ensureAgyBrowserMcp(gem, NODE, BRIDGE, { AGENTSWITCH_AGY_MCP: "0" })).toBe(false);
+    expect(existsSync(file)).toBe(false);
+    // Written beside the Chat Room entry and the user's own servers.
+    expect(ensureAgyMcp(gem, NODE, "/s/kit.js", {})).toBe(true);
+    expect(ensureAgyBrowserMcp(gem, NODE, BRIDGE, {})).toBe(true);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+      mcpServers: {
+        [AGY_MCP_SERVER]: agyMcpEntry(NODE, "/s/kit.js"),
+        [AGY_BROWSER_MCP_SERVER]: agyBrowserMcpEntry(NODE, BRIDGE),
+      },
+    });
+    const written = readFileSync(file, "utf8");
+    expect(ensureAgyBrowserMcp(gem, NODE, BRIDGE, {})).toBe(true);
+    expect(readFileSync(file, "utf8")).toBe(written);
+    // User overrides (custom timeout, eager tool settings, disabled) stay when the command moves.
+    writeFileSync(file, JSON.stringify({
+      mcpServers: {
+        [AGY_BROWSER_MCP_SERVER]: { command: "/old/node", args: ["/old/bridge.js", "--quiet-outside"], timeoutSeconds: 600, disabled: true, tools: { browser_navigate: { eager: true } } },
+      },
+    }));
+    expect(ensureAgyBrowserMcp(gem, NODE, BRIDGE, {})).toBe(false);
+    expect(JSON.parse(readFileSync(file, "utf8")).mcpServers[AGY_BROWSER_MCP_SERVER]).toEqual({
+      command: NODE,
+      args: [BRIDGE, "--quiet-outside"],
+      timeoutSeconds: 600,
+      disabled: true,
+      tools: { browser_navigate: { eager: true } },
+    });
   });
 });

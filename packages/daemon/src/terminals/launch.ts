@@ -77,6 +77,9 @@ export type LauncherOptions = {
   /** Antigravity gets the Chat Room's tools where AgentSwitch's entry is in its MCP configuration (agy.ts
    *  `ensureAgyMcp`), looked for as each of its terminals starts; else it goes without them. */
   readonly agyMcp?: () => boolean;
+  /** Antigravity gets the shared browser's tools where AgentSwitch's browser entry (`agentswitch-browser`) is in its
+   *  MCP configuration (agy.ts `ensureAgyBrowserMcp`), looked for when the terminal is given a browser bridge. */
+  readonly agyBrowserMcp?: () => boolean;
   /** OpenCode's TUI attaches to a private server the service starts and watches (status, permission requests;
    *  opencodeTerminal.ts); without it, or when that server does not start, it runs `--standalone` and its status is
    *  guessed. */
@@ -96,7 +99,7 @@ export type LauncherOptions = {
   /** The shared browser for the agent (docs/browser-v0.md §2 给 agent, terminal-v0 §3): the agent bridge's command for
    *  terminal `id`, made when it starts (a session of its own). It is the `browser` MCP server as it is: a terminal is
    *  not behind the credential gate (docs/profiles-v0.md §8, 2026-10-08), so its agent sees a page as the page is.
-   *  Codex, Claude Code and OpenCode; absent or null: no browser tool. */
+   *  Codex, Claude Code, OpenCode and Antigravity; absent or null: no browser tool. */
   /** Tests: the Chatroom Kit's tool server (default ROOM_KIT_SCRIPT). */
   readonly roomKitScript?: string;
   /** Where the rooms' shared folders are (docs/chatroom-v0.md §9): Claude Code (by a permission rule) and Codex (as
@@ -115,7 +118,7 @@ export type LauncherOptions = {
 export type BridgeCommand = readonly string[] & { readonly minted?: { readonly session: string; readonly token: string; readonly key?: string } };
 
 /** The agents that take MCP servers, and so the browser tool. */
-export const BROWSER_HARNESSES: ReadonlySet<TerminalHarness> = new Set(["claude-code", "codex", "opencode"]);
+export const BROWSER_HARNESSES: ReadonlySet<TerminalHarness> = new Set(["claude-code", "codex", "opencode", "agy"]);
 /** The MCP server's name in each agent's configuration: its tools show as `browser_navigate`, … under it. */
 export const BROWSER_SERVER = "browser";
 /** What a terminal's agent is told about the `browser` tools it has (docs/browser-v0.md §6 告诉 agent 用哪个, 2026-10-03,
@@ -154,6 +157,28 @@ export type BrowserServer = { readonly command: string; readonly args: readonly 
 export function browserServer(bridge: readonly string[]): BrowserServer | null {
   const [command, ...args] = bridge;
   return command ? { command, args, env: {} } : null;
+}
+
+/** The environment variables that point `bridgeClient.js --quiet-outside` at this terminal's browser session (for
+ *  agents like Antigravity whose MCP configuration is global and inherits the process's environment). Carries the
+ *  token file's path, never the token itself. */
+export function bridgeEnv(bridge: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i < bridge.length; i += 1) {
+    const arg = bridge[i]!;
+    const flag = (name: string): string | null => {
+      if (arg === `--${name}` && typeof bridge[i + 1] === "string") { i += 1; return bridge[i]!; }
+      if (arg.startsWith(`--${name}=`)) return arg.slice(name.length + 3);
+      return null;
+    };
+    const url = flag("url");
+    if (url !== null) { out.AGENTSWITCH_BROWSER_URL = url; continue; }
+    const session = flag("session");
+    if (session !== null) { out.AGENTSWITCH_BROWSER_SESSION = session; continue; }
+    const tokenFile = flag("token-file");
+    if (tokenFile !== null) out.AGENTSWITCH_BROWSER_TOKEN_FILE = tokenFile;
+  }
+  return out;
 }
 
 /** Codex with what it reports of itself switched off (config keys of 0.171: `analytics.enabled`, `feedback.enabled`,
@@ -215,10 +240,11 @@ export function codexKeyProviderArgs(node: string, script: string, api: { readon
   return ["-c", `model_provider=${JSON.stringify(CODEX_KEY_PROVIDER)}`, "-c", `model_providers.${CODEX_KEY_PROVIDER}=${provider}`];
 }
 
-/** Markers of the Claude Code session the service itself was started from (a developer running it from Claude Code):
- *  inherited, they make the new agent think it is a child session (no transcript) and hand it that session's messaging
- *  token. The user's own settings (ANTHROPIC_*, CLAUDE_CONFIG_DIR, …) stay. */
-const PARENT_SESSION = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(CHILD_SESSION|ENTRYPOINT|EXECPATH|SSE_PORT|SESSION_[A-Z_]+|MESSAGING_[A-Z_]+))$/;
+/** Markers of the Claude Code or AgentSwitch browser session the service itself was started from (a developer running
+ *  it from an agent terminal): inherited, they make the new agent think it is a child session (no transcript), hand it
+ *  that session's messaging token, or point its browser bridge at the parent's browser session. The user's own settings
+ *  (ANTHROPIC_*, CLAUDE_CONFIG_DIR, …) stay. */
+const PARENT_SESSION = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(CHILD_SESSION|ENTRYPOINT|EXECPATH|SSE_PORT|SESSION_[A-Z_]+|MESSAGING_[A-Z_]+)|AGENTSWITCH_BROWSER_(URL|SESSION|TOKEN_FILE|TOKEN))$/;
 
 export function withoutParentSession(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
@@ -581,9 +607,13 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // No look for a new version of its own at start (user #460): it starts an updater with every launch.
         env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
         if (opts.trustedFolders) pretrust("agy", req.cwd, env, opts.trustedFolders());
-        // The Chat Room's tools: an entry of ours in its own MCP configuration (agy.ts), looked for now. Its servers
-        // get its own environment, the terminal's three variables with it.
+        // The Chat Room's and shared browser's tools: entries of ours in its own MCP configuration (agy.ts), looked for
+        // now. Its servers get its own environment, the terminal's variables (and its browser session's) with it.
         opts.agyMcp?.();
+        if (bridge) {
+          opts.agyBrowserMcp?.();
+          Object.assign(env, bridgeEnv(bridge));
+        }
         // Settings of this one start, never saved: its status line is the hook program (status, the conversation it
         // writes, its title, its model), and asking each time is stated — it starts in `auto` unless told.
         // A profile that pays by a Gemini API key (docs/profiles-v0.md §6.4): `modelProvider: "gemini"` for this start

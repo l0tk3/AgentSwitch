@@ -10,7 +10,7 @@ import { basename, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { FillRefused, type FillResolver } from "../src/browser/fill.js";
-import { BrowserAgents, bridgeCommand, CALL_TIMED_OUT, describeCall, FILES_REFUSED, HELD_LOGS_REFUSED, NOT_UPLOADED, RESIZE_REFUSED, terminalOwner, USER_HOLDS_TAB, type AgentConnection, type EngineConnection, type EngineOptions, type JsonRpcMessage, directTools, withoutFileLinks } from "../src/browser/agents.js";
+import { BROWSER_MCP_INSTRUCTIONS, BrowserAgents, bridgeCommand, CALL_TIMED_OUT, describeCall, FILES_REFUSED, HELD_LOGS_REFUSED, NOT_UPLOADED, RESIZE_REFUSED, terminalOwner, USER_HOLDS_TAB, type AgentConnection, type EngineConnection, type EngineOptions, type JsonRpcMessage, directTools, withInstructions, withoutFileLinks } from "../src/browser/agents.js";
 import { BrowserAudit } from "../src/browser/audit.js";
 import { BrowserHost } from "../src/browser/host.js";
 import { YOU, type TabOwner } from "../src/browser/types.js";
@@ -209,7 +209,14 @@ describe("the MCP connection", () => {
   it("declares the roots capability and answers roots/list with its private folder, swept after every call", async () => {
     const { agents, engines, root } = setup();
     const c = await connect(agents, agents.mint(CODEX));
-    await c.ask("initialize", { protocolVersion: "2025-06-18", capabilities: { sampling: {} }, clientInfo: { name: "secret-gate-browser", version: "1" } });
+    const init = await c.ask("initialize", { protocolVersion: "2025-06-18", capabilities: { sampling: {} }, clientInfo: { name: "secret-gate-browser", version: "1" } });
+    // Direct terminal sessions (no gate) receive MCP instructions describing AgentSwitch's shared browser.
+    expect((init.result as { instructions?: string }).instructions).toBe(BROWSER_MCP_INSTRUCTIONS);
+    const gated = await connect(agents, agents.mint(CODEX, { gate: true }));
+    const gatedInit = await gated.ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "secret-gate-browser", version: "1" } });
+    expect((gatedInit.result as { instructions?: string }).instructions).toBeUndefined();
+    expect((withInstructions({ jsonrpc: "2.0", id: 1, result: { instructions: "custom" } }).result as { instructions?: string }).instructions).toBe("custom");
+    await gated.conn.close();
     const engine = engines[0]!;
     expect((engine.received[0]!.params as { capabilities: object }).capabilities).toEqual({ sampling: {}, roots: {} });
     const dir = engine.opts.outputDir;

@@ -204,7 +204,7 @@ describe("the other four agents (user #567)", () => {
     expect(readInstall("grok mcp add -s project -e K=V fs -- npx -y pkg", "grok")).toEqual({ name: "fs", args: ["mcp", "add", "-s", "user", "-e", "K=V", "fs", "--", "npx", "-y", "pkg"] });
     expect(readInstall("agy mcp add --env K=V gh -- docker run -i img", "agy")).toEqual({ name: "gh", args: ["mcp", "add", "--env", "K=V", "gh", "--", "docker", "run", "-i", "img"] });
     expect(readInstall("agy mcp add api https://x.example/mcp", "agy")).toEqual({ name: "api", args: ["mcp", "add", "api", "https://x.example/mcp"] });
-    for (const [bad, agent] of [["grok mcp add chatroom -- node x", "grok"], ["agy mcp add agentswitch -- node x", "agy"], ["claude mcp add fs -- x", "grok"], ["pi mcp add fs -- x", "pi"]] as const)
+    for (const [bad, agent] of [["grok mcp add chatroom -- node x", "grok"], ["agy mcp add agentswitch -- node x", "agy"], ["agy mcp add agentswitch-browser -- node x", "agy"], ["claude mcp add fs -- x", "grok"], ["pi mcp add fs -- x", "pi"]] as const)
       expect(readInstall(bad, agent), bad).toHaveProperty("err");
   });
 
@@ -274,7 +274,7 @@ describe("the other four agents (user #567)", () => {
 
   it("agy: its mcp_config.json read, its own commands with --gemini_dir; AgentSwitch's entry not shown; rules and workflows by name", async () => {
     const { agy, calls, addons } = places();
-    writeFileSync(agy.json!, JSON.stringify({ mcpServers: { agentswitch: { command: "node", args: ["kit.js"] }, fs: { command: "npx", args: ["-y", "pkg"], env: { K: "v" }, disabled: true }, api: { serverUrl: "https://x.example/mcp?k=1", headers: { A: "b" } } } }));
+    writeFileSync(agy.json!, JSON.stringify({ mcpServers: { agentswitch: { command: "node", args: ["kit.js"] }, "agentswitch-browser": { command: "node", args: ["bridgeClient.js", "--quiet-outside"], timeoutSeconds: 300 }, fs: { command: "npx", args: ["-y", "pkg"], env: { K: "v" }, disabled: true }, api: { serverUrl: "https://x.example/mcp?k=1", headers: { A: "b" } } } }));
     mkdirSync(join(agy.config, "rules"), { recursive: true });
     writeFileSync(join(agy.config, "rules", "style.md"), "x");
     mkdirSync(join(agy.config, "global_workflows"), { recursive: true });

@@ -16,12 +16,13 @@ const BRIDGE = ["/n/node", "/d/bridgeClient.js", "--url", "http://127.0.0.1:4711
 const closers: (() => void)[] = [];
 afterEach(() => { for (const c of closers.splice(0)) c(); });
 
-function launcher(browser: ((req: { id: string; harness: string; cwd: string }) => readonly string[] | null) | undefined) {
+function launcher(browser: ((req: { id: string; harness: string; cwd: string; browserKey?: string }) => readonly string[] | null) | undefined, extra: { env?: NodeJS.ProcessEnv; agyBrowserMcp?: () => boolean } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), "agentswitch-term-browser-"));
-  const asked: { id: string; harness: string; cwd: string }[] = [];
+  const asked: { id: string; harness: string; cwd: string; browserKey?: string }[] = [];
   const launch = agentLauncher({
-    binaries: { "claude-code": "/bin/claude", codex: "/bin/codex", opencode: "/bin/opencode", pi: "/bin/pi" }, hookUrl: () => "http://127.0.0.1:4711", stateDir,
-    node: "/n/node", hookScript: "/h/hook.js", piExtension: "/h/pi.ts", env: { PATH: "/usr/bin", HOME: "/Users/u" },
+    binaries: { "claude-code": "/bin/claude", codex: "/bin/codex", opencode: "/bin/opencode", pi: "/bin/pi", agy: "/bin/agy" }, hookUrl: () => "http://127.0.0.1:4711", stateDir,
+    node: "/n/node", hookScript: "/h/hook.js", piExtension: "/h/pi.ts", env: { PATH: "/usr/bin", HOME: "/Users/u", ...extra.env },
+    ...(extra.agyBrowserMcp ? { agyBrowserMcp: extra.agyBrowserMcp } : {}),
     ...(browser ? { browser: (req) => { asked.push(req); return browser(req); } } : {}),
   });
   return { launch, stateDir, asked };
@@ -87,6 +88,34 @@ describe("the browser tool in a terminal's session config", () => {
     const both = JSON.parse(readFileSync(withRules({ id: "o2", harness: "opencode", cwd: "/tmp", mode: "auto", hookToken: "tok" }).env.OPENCODE_CONFIG!, "utf8"));
     expect(both.mcp.browser.command[1]).toBe("/d/bridgeClient.js");
     expect(both.permission.read).toMatchObject({ "/as/gate": "deny" });
+  });
+
+  it("Antigravity: ensures its global browser MCP entry and passes the session's URL, id and token file path in the env", () => {
+    let ensured = 0;
+    const minted = { session: "s1", token: "secret-tok" };
+    const { launch, asked } = launcher(() => Object.assign([...BRIDGE], { minted }), {
+      agyBrowserMcp: () => { ensured += 1; return true; },
+      env: { AGENTSWITCH_BROWSER_URL: "http://127.0.0.1:9999", AGENTSWITCH_BROWSER_TOKEN: "stale-parent-tok" },
+    });
+    const plan = launch({ id: "a1", harness: "agy", cwd: "/Users/u/work", mode: "auto", hookToken: "tok" });
+    expect(asked).toEqual([{ id: "a1", harness: "agy", cwd: "/Users/u/work" }]);
+    expect(ensured).toBe(1);
+    expect(plan.env.AGENTSWITCH_BROWSER_URL).toBe("http://127.0.0.1:4711");
+    expect(plan.env.AGENTSWITCH_BROWSER_SESSION).toBe("s1");
+    expect(plan.env.AGENTSWITCH_BROWSER_TOKEN_FILE).toBe("/as/browser/sessions/s1.token");
+    expect(plan.env.AGENTSWITCH_BROWSER_TOKEN).toBeUndefined();
+    expect(plan.browser).toEqual(minted);
+    // Without the browser host, stale parent browser variables are stripped and the global entry is not touched.
+    let ensuredOff = 0;
+    const off = launcher(undefined, {
+      agyBrowserMcp: () => { ensuredOff += 1; return true; },
+      env: { AGENTSWITCH_BROWSER_URL: "http://127.0.0.1:9999", AGENTSWITCH_BROWSER_SESSION: "old", AGENTSWITCH_BROWSER_TOKEN_FILE: "/old.token" },
+    });
+    const noBrowser = off.launch({ id: "a2", harness: "agy", cwd: "/tmp", mode: "manual", hookToken: "tok" });
+    expect(ensuredOff).toBe(0);
+    expect(Object.keys(noBrowser.env).some((k) => k.startsWith("AGENTSWITCH_BROWSER_"))).toBe(false);
+    // Codex also strips stale parent browser variables.
+    expect(Object.keys(off.launch({ id: "x9", harness: "codex", cwd: "/tmp", mode: "manual", hookToken: "tok" }).env).some((k) => /BROWSER/.test(k))).toBe(false);
   });
 
   it("none for pi (no MCP), none when the browser is off or gives no bridge", () => {

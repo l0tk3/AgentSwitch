@@ -21,12 +21,12 @@
  *  - **The folder question** is a plain list (`> Yes, I trust this folder` / `No, exit`); a yes adds the folder to
  *    `trustedWorkspaces` in its settings.json, which is where AgentSwitch's trusted folders are written before a start
  *    (trustedFolders.ts).
- *  - **The Chat Room's tools.** MCP servers are files only (`~/.gemini/config/mcp_config.json`, shared with the
- *    Antigravity app). AgentSwitch adds one entry of its own there, `agentswitch`, as Grok's table is one of ours in
- *    its config.toml: the Chatroom Kit's server under the service's node, with `--quiet-outside` (roomKitClient.ts) —
- *    in a terminal of ours it speaks for that terminal (agy hands its own environment to the servers it starts:
- *    seen), and anywhere else it is a server with no tools.
- *    `AGENTSWITCH_AGY_MCP=0` keeps AgentSwitch from writing it. */
+ *  - **The Chat Room's and shared browser's tools.** MCP servers are files only (`~/.gemini/config/mcp_config.json`,
+ *    shared with the Antigravity app). AgentSwitch adds its entries there: `agentswitch` (the Chatroom Kit's server,
+ *    as Grok's table is one of ours in its config.toml) and `agentswitch-browser` (the shared browser's bridge,
+ *    docs/browser-v0.md §6), both under the service's node with `--quiet-outside` (roomKitClient.ts, bridgeClient.ts) —
+ *    in a terminal of ours each reads this terminal's variables from the environment agy hands it (seen), and anywhere
+ *    else each is a server with no tools. `AGENTSWITCH_AGY_MCP=0` keeps AgentSwitch from writing them. */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -129,21 +129,33 @@ export function agyInputEmpty(rows: readonly ScreenRow[]): boolean {
 
 // ── The Chat Room's tools ────────────────────────────────────────────────────────────────────────────────────────────
 
-/** The entry's name in `mcp_config.json`. */
+/** The entry's name in `mcp_config.json` for the Chat Room's tools. */
 export const AGY_MCP_SERVER = "agentswitch";
+/** The entry's name in `mcp_config.json` for the shared browser's tools (distinct from a user's own `browser`). */
+export const AGY_BROWSER_MCP_SERVER = "agentswitch-browser";
+/** Antigravity's default MCP tool timeout is 180 s: a browser call waits up to two minutes while a person holds its tab. */
+export const AGY_BROWSER_TIMEOUT_S = 300;
 
-/** The entry: the kit's server, which has no tools where it is started outside an AgentSwitch terminal — an `agy`
- *  started in iTerm, the Antigravity app (`--quiet-outside`, as Grok's table: grokHooks.ts `grokKitTable`). The
+/** The Chat Room entry: the kit's server, which has no tools where it is started outside an AgentSwitch terminal — an
+ *  `agy` started in iTerm, the Antigravity app (`--quiet-outside`, as Grok's table: grokHooks.ts `grokKitTable`). The
  *  terminal's three variables are in no file: the server has them from the environment agy hands it. */
 export const agyMcpEntry = (node: string, script: string): { command: string; args: string[] } => ({ command: node, args: [script, "--quiet-outside"] });
 
-/** AgentSwitch's entry is in `<gemini dir>/config/mcp_config.json`, written now when it was missing or read otherwise
- *  (`node`, `script`: the service's node and the kit's script, as `ensureGrokKit` takes them);
- *  everything else in the file is kept as it was (read, changed and replaced whole). False when it is not there and
- *  could not be written — no such folder (the program has never run here: this service does not make one for it), a
- *  file that does not parse (left alone), one that cannot be written — or the user turned it off
- *  (`AGENTSWITCH_AGY_MCP=0`): the terminal then starts without the room's tools. Never throws. */
-export function ensureAgyMcp(geminiDir: string | null, node: string, script: string, env: NodeJS.ProcessEnv = process.env): boolean {
+/** The shared browser entry: the bridge under the service's node, quiet outside an AgentSwitch browser session, with
+ *  room for a held tab. The session's URL, id and token file path come from the terminal's environment (never the token). */
+export const agyBrowserMcpEntry = (node: string, script: string): { command: string; args: string[]; timeoutSeconds: number } => ({
+  command: node,
+  args: [script, "--quiet-outside"],
+  timeoutSeconds: AGY_BROWSER_TIMEOUT_S,
+});
+
+function ensureAgyMcpEntry(
+  geminiDir: string | null,
+  name: string,
+  want: { readonly command: string; readonly args: readonly string[] },
+  defaults: Readonly<Record<string, unknown>>,
+  env: NodeJS.ProcessEnv,
+): boolean {
   if (!geminiDir || env.AGENTSWITCH_AGY_MCP === "0") return false;
   const dir = join(geminiDir, "config"), file = join(dir, "mcp_config.json");
   try {
@@ -159,11 +171,11 @@ export function ensureAgyMcp(geminiDir: string | null, node: string, script: str
     const had = config.mcpServers;
     if (had !== undefined && (!had || typeof had !== "object" || Array.isArray(had))) return false;
     const servers = { ...(had as Record<string, unknown> | undefined) };
-    const want = agyMcpEntry(node, script);
-    const now = servers[AGY_MCP_SERVER] as { command?: unknown; args?: unknown; disabled?: unknown } | undefined;
-    if (now && now.command === want.command && JSON.stringify(now.args) === JSON.stringify(want.args)) return now.disabled !== true;
-    // What the user set beside the command (it switched off with `agy mcp disable`) stays.
-    servers[AGY_MCP_SERVER] = { ...(now && typeof now === "object" ? now : {}), ...want };
+    const now = servers[name] as (Record<string, unknown> & { command?: unknown; args?: unknown; disabled?: unknown }) | undefined;
+    const hasDefaults = Object.keys(defaults).every((k) => now !== undefined && typeof now === "object" && k in now);
+    if (now && now.command === want.command && JSON.stringify(now.args) === JSON.stringify(want.args) && hasDefaults) return now.disabled !== true;
+    // What the user set beside the command (it switched off with `agy mcp disable`, or a custom timeout) stays.
+    servers[name] = { ...defaults, ...(now && typeof now === "object" ? now : {}), ...want };
     mkdirSync(dir, { recursive: true });
     let mode = 0o600;
     try { mode = statSync(file).mode & 0o777; } catch { /* a new file */ }
@@ -174,4 +186,22 @@ export function ensureAgyMcp(geminiDir: string | null, node: string, script: str
   } catch {
     return false;
   }
+}
+
+/** AgentSwitch's Chat Room entry is in `<gemini dir>/config/mcp_config.json`, written now when it was missing or read
+ *  otherwise (`node`, `script`: the service's node and the kit's script, as `ensureGrokKit` takes them);
+ *  everything else in the file is kept as it was (read, changed and replaced whole). False when it is not there and
+ *  could not be written — no such folder (the program has never run here: this service does not make one for it), a
+ *  file that does not parse (left alone), one that cannot be written — or the user turned it off
+ *  (`AGENTSWITCH_AGY_MCP=0`): the terminal then starts without the room's tools. Never throws. */
+export function ensureAgyMcp(geminiDir: string | null, node: string, script: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return ensureAgyMcpEntry(geminiDir, AGY_MCP_SERVER, agyMcpEntry(node, script), {}, env);
+}
+
+/** AgentSwitch's shared browser entry (`agentswitch-browser`) in `<gemini dir>/config/mcp_config.json`, following the
+ *  same rules as `ensureAgyMcp`: never creates `<gemini dir>`, leaves unparseable files alone, keeps user fields such
+ *  as `disabled: true` or a custom `timeoutSeconds`, and respects `AGENTSWITCH_AGY_MCP=0`. Never throws. */
+export function ensureAgyBrowserMcp(geminiDir: string | null, node: string, script: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const { timeoutSeconds, ...want } = agyBrowserMcpEntry(node, script);
+  return ensureAgyMcpEntry(geminiDir, AGY_BROWSER_MCP_SERVER, want, { timeoutSeconds }, env);
 }

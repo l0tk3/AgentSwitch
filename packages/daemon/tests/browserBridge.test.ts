@@ -14,7 +14,7 @@ import { AGENT_SESSION_HEADER } from "../src/api/browserAgents.js";
 import { LocalAuth } from "../src/api/localAuth.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import type { EngineConnection, EngineOptions, JsonRpcMessage } from "../src/browser/agents.js";
-import { bridgeArgs, runBridge } from "../src/browser/bridgeClient.js";
+import { bridgeArgs, runBridge, runQuietBridge } from "../src/browser/bridgeClient.js";
 import { sharedBrowser } from "../src/browser/setup.js";
 import { listenLocal } from "../src/daemon.js";
 import { FakeDriver } from "./fakeBrowser.js";
@@ -182,9 +182,44 @@ describe("the bridge script", () => {
     expect(bridgeArgs(["--url", "http://127.0.0.1:4711/", "--session", "ab12", "--token-file", file, "--output-dir=/gate/out"], {}))
       .toEqual({ url: "http://127.0.0.1:4711", session: "ab12", token: "tok-123" });
     expect(bridgeArgs(["--url=http://localhost:9", "--output-dir", "/gate/out", "--session=ab12"], { AGENTSWITCH_BROWSER_TOKEN: "env-tok" }).token).toBe("env-tok");
+    expect(bridgeArgs([], { AGENTSWITCH_BROWSER_URL: "http://127.0.0.1:4711", AGENTSWITCH_BROWSER_SESSION: "ab12", AGENTSWITCH_BROWSER_TOKEN_FILE: file }))
+      .toEqual({ url: "http://127.0.0.1:4711", session: "ab12", token: "tok-123" });
     expect(() => bridgeArgs(["--url", "https://evil.example", "--session", "ab12", "--token-file", file], {})).toThrow("local address");
     expect(() => bridgeArgs(["--url", "http://127.0.0.1:1", "--session", "ab12"], {})).toThrow("no token");
     expect(() => bridgeArgs(["--url", "http://127.0.0.1:1", "--token-file", file], {})).toThrow("--session");
     expect(() => bridgeArgs(["--url", "http://127.0.0.1:1", "--session", "ab", "--token-file", join(dir, "missing")], {})).toThrow("token file");
+  });
+
+  it("answers the MCP handshake with no tools in --quiet-outside mode (for global configs like Antigravity's)", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const received: JsonRpcMessage[] = [];
+    let buf = "";
+    output.on("data", (d: Buffer) => {
+      buf += d.toString();
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) received.push(JSON.parse(line) as JsonRpcMessage);
+      }
+    });
+    const done = runQuietBridge(input, output);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover" })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed" })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-06-18" } })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "browser_navigate", arguments: {} } })}\n`);
+    input.end();
+    expect(await done).toBe(0);
+    expect(received).toEqual([
+      { jsonrpc: "2.0", id: 1, error: { code: -32601, message: "Method not found: server/discover" } },
+      { jsonrpc: "2.0", id: 2, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "agentswitch-browser", version: "1" } } },
+      { jsonrpc: "2.0", id: 3, result: {} },
+      { jsonrpc: "2.0", id: 4, result: { tools: [] } },
+      { jsonrpc: "2.0", id: 5, result: { content: [{ type: "text", text: expect.stringContaining("only in an AgentSwitch terminal") }], isError: true } },
+    ]);
   });
 });

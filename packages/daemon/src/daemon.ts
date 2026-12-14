@@ -71,7 +71,7 @@ import { listenRemote, type RemoteListener } from "./remote/server.js";
 import { mergeLogged } from "./models/discovery.js";
 import { CodexHookTrust, codexHookArgs } from "./terminals/codexHooks.js";
 import { ensureGrokHooks, ensureGrokKit, grokHome } from "./terminals/grokHooks.js";
-import { AGY_HOME_VAR, agyGeminiDir, agyHome, ensureAgyMcp } from "./terminals/agy.js";
+import { AGY_HOME_VAR, agyGeminiDir, agyHome, ensureAgyBrowserMcp, ensureAgyMcp } from "./terminals/agy.js";
 import { agyErrors } from "./sessions/agy.js";
 import { listAgyKeyModels } from "./models/agyModels.js";
 import { ModelOffers } from "./models/modelOffers.js";
@@ -516,9 +516,10 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         grokHooks: (home) => ensureGrokHooks(home ?? grokHome(), QUICK_HOOK_TIMEOUT_S),
         // The Chatroom Kit's server in Grok's config.toml, under this service's node.
         grokKit: (home) => ensureGrokKit(home ?? grokHome(), process.execPath, ROOM_KIT_SCRIPT),
-        // Antigravity's Chat Room tools are an entry of ours in its own MCP configuration (terminals/agy.ts), looked
-        // for — and written again where it is gone — as each of its terminals starts: the kit under this service's node.
+        // Antigravity's Chat Room and shared browser tools are entries of ours in its own MCP configuration
+        // (terminals/agy.ts), looked for — and written again where gone — as each of its terminals starts.
         agyMcp: () => ensureAgyMcp(agyGeminiDir(), process.execPath, ROOM_KIT_SCRIPT),
+        agyBrowserMcp: () => ensureAgyBrowserMcp(agyGeminiDir(), stable(process.execPath), stable(BRIDGE_SCRIPT)),
         // Codex on its own, as its command line starts it (2026-10-08, user: 你直接改回命令行吧). Through an app-server of
         // the terminal's own a screen could set its model and effort (codexTerminal.ts), but a session made that way is
         // marked as an app's, not the command line's (`codex app-server` says so itself, with no option), and Codex's
