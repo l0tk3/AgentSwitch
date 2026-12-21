@@ -790,8 +790,12 @@ export function isTypingOnlySayBlock(reason: string): boolean {
 
 /** Whether the agent's input line (`›` / `❯` / `»`, `inputMarkEnd`) is on screen and empty, has non-dim text typed in
  *  it, or is not visible. Codex's earlier messages above it, with their dim `›`, are not taken for it. */
-/** The shell's input in place of the agent's (Codex's and Claude Code's `!`): what is typed there is run as a command. */
-const SHELL_MARK = /^\s*(?:[│|]\s*)?(!)(?=\s|$)/u;
+/** The shell's input in place of the agent's (Codex's and Claude Code's `!`): what is typed there is run as a command.
+ *  Only at the row's start, or right after a box's `│`, where the input's first line begins: a line the input continues
+ *  on is indented, and an `!` there is text typed (`› example` then `  ! example`, review #3929). */
+const SHELL_MARK = /^(?:\s*[│|]\s*)?(!)(?=\s|$)/u;
+/** The rule over the input's box, from the row's start: a line of `─` typed or pasted into the input is indented. */
+const INPUT_RULE = /^[─━]{8,}\s*$/u;
 
 export function inputState(rows: readonly ScreenRow[]): InputState {
   for (let i = rows.length - 1; i >= 0; i--) {
@@ -806,7 +810,7 @@ export function inputState(rows: readonly ScreenRow[]): InputState {
     // input is a line of a command being typed (`! ls` then `  › other`, review #3916).
     for (let j = i - 1; j >= 0; j--) {
       const above = rows[j]!;
-      if (/^\s*[─━]{8,}\s*$/u.test(above.text)) break;
+      if (INPUT_RULE.test(above.text)) break;
       const sh = SHELL_MARK.exec(above.text);
       if (sh && !above.dim[sh[0].length - 1]) return "missing";
     }
