@@ -530,26 +530,31 @@ final class PasswordsModel {
 
     /// A passphrase asked in a sheet: twice when one is being set (`confirm`). nil: cancelled.
     private func askPassphrase(_ title: String, info: String, confirm: Bool) -> String? {
+        var problem: String?
         while true {
             let alert = NSAlert()
             alert.messageText = title
-            alert.informativeText = info
+            // Why it asks again, in the dialog itself (user #3840): the page behind it is not seen while it is up.
+            alert.informativeText = problem.map { "⚠︎ \($0)\n\n\(info)" } ?? info
             let first = NSSecureTextField(frame: NSRect(x: 0, y: confirm ? 30 : 0, width: 260, height: 24))
             first.placeholderString = "口令（至少 8 个字符）"
             let second = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
             second.placeholderString = "再输一遍"
             let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: confirm ? 54 : 24))
             box.addSubview(first)
-            if confirm { box.addSubview(second) }
+            if confirm {
+                box.addSubview(second)
+                first.nextKeyView = second
+                second.nextKeyView = first
+            }
             alert.accessoryView = box
             alert.window.initialFirstResponder = first
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return nil }
             let value = first.stringValue
-            if value.count < 8 { said = "口令至少 8 个字符。"; continue }
-            if confirm && second.stringValue != value { said = "两次输入的口令不一样。"; continue }
-            return value
+            problem = Passphrase.problem(value, again: confirm ? second.stringValue : nil)
+            if problem == nil { return value }
         }
     }
 

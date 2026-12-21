@@ -106,3 +106,17 @@ public extension DaemonClient {
         return try decode(A.self, try await call("GET", "/passwords/generate?length=\(length)", timeout: 10)).password
     }
 }
+
+/// What is wrong with a passphrase typed for a sealed book, said in the dialog that asks for it again (user #3840:
+/// it was said on the page behind the dialog, and the dialog only came back empty, over and over). Nil: it will do.
+/// `again`: the second field's, when the passphrase is being set.
+public enum Passphrase {
+    public static let minimum = 8
+
+    public static func problem(_ value: String, again: String?) -> String? {
+        if value.isEmpty { return "请输入口令" }
+        if value.count < minimum { return "口令至少 \(minimum) 个字符，刚才输入的只有 \(value.count) 个" }
+        if let again, again != value { return again.isEmpty ? "请在第二个框里再输一遍同样的口令" : "两次输入的口令不一样，请重新输入" }
+        return nil
+    }
+}
