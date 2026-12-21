@@ -771,6 +771,7 @@ export const SAY_BLOCK_REASONS = {
   learning: "正在读取命令列表",
   setup: "正在做首次设置",
   choices: "屏幕上有选项列表",
+  draft: "输入框里有字",
   noInput: "屏幕上没看到输入框",
 } as const;
 
@@ -779,6 +780,7 @@ const TYPING_ONLY_SAY_BLOCKS: ReadonlySet<string> = new Set([
   SAY_BLOCK_REASONS.learning,
   SAY_BLOCK_REASONS.setup,
   SAY_BLOCK_REASONS.choices,
+  SAY_BLOCK_REASONS.draft,
   SAY_BLOCK_REASONS.noInput,
 ]);
 
@@ -2491,10 +2493,9 @@ export class TerminalHost {
     if (input !== "empty") {
       if (s.learning) return SAY_BLOCK_REASONS.learning;
       if (setupOnScreen(this.screenAll(s), s.harness)) return SAY_BLOCK_REASONS.setup;
-      // What is typed in its input no longer holds a message back (user #3903: 太蠢了 把这个机制暂时去掉吧，不保证不会冲掉
-      // 用户草稿): the message is typed after it and the two are entered together. No input on its screen still does —
-      // Codex's `!` shell would run the message as a command.
-      if (input === "missing") return SAY_BLOCK_REASONS.noInput;
+      // What is typed in its input holds a message back again (user #3972, after #3903 took it out): the message would be
+      // entered with the user's unsent words. No input on its screen too — Codex's `!` shell would run it as a command.
+      return input === "draft" ? SAY_BLOCK_REASONS.draft : SAY_BLOCK_REASONS.noInput;
     }
     return null;
   }
@@ -2503,7 +2504,7 @@ export class TerminalHost {
    *  §12), for the agents that leave no program waiting: through its companion's server where that takes one
    *  (OpenCode), else typed into its terminal and entered (Codex, Antigravity; OpenCode before it has a session). Only at rest,
    *  with nothing asked of the user, no list on its screen and its input on the screen: it never answers a question in
-   *  the user's place. What the user left typed in its input is entered with it (user #3903). False: not given now. */
+   *  the user's place, and nothing typed in its input (user #3972): never mixed with what the user is typing. False: not given now. */
   async say(id: string, text: string): Promise<boolean> {
     const s = this.sessions.get(id);
     if (!s || s.mainStatus !== "idle" || s.status === "exited" || !s.proc || this.stillWaiting(s) || this.retryBusy(s) || s.agyHolding || s.codexLook !== null) return false;
@@ -2557,7 +2558,7 @@ export class TerminalHost {
 
   /** 戳一下 (user #236): a text put in front of the agent now, not when it next rests — what it is doing is interrupted
    *  (Esc, as the user would), then the text is typed in and entered. Never while it asks the user something (a
-   *  permission, a list on its screen: Esc would answer it in the user's place) nor with no input on its screen. False:
+   *  permission, a list on its screen: Esc would answer it in the user's place), nor over what is in its input, nor with no input on its screen. False:
    *  not given; `why` says. */
   async poke(id: string, text: string, o: { stepMs?: number; waitMs?: number } = {}): Promise<{ readonly given: boolean; readonly why?: string }> {
     const s = this.sessions.get(id);
@@ -2573,9 +2574,11 @@ export class TerminalHost {
     }
     const asking = (): boolean => s.status === "waiting" || this.stillWaiting(s) || !!this.choicesNow(s);
     if (asking()) return { given: false, why: "它在等你回答或批准，先处理那个" };
-    // Typed in after whatever is in its input (user #3903), but not where there is none to type in, nor on a first-run
-    // screen — looked at before the Esc too, which such a screen would take (review #3916).
-    if (this.inputStatus(s) === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
+    // Not over what the user has typed in its input (user #3972, after #3903 took it out), not where there is no input
+    // to type in, nor on a first-run screen — looked at before the Esc too, which such a screen would take (review #3916).
+    const input = this.inputStatus(s);
+    if (input === "draft") return { given: false, why: "它的输入框里有没发出的字" };
+    if (input === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
     if (setupOnScreen(this.screenAll(s), s.harness)) return { given: false, why: "它正在做首次设置" };
     if (s.status !== "idle") {
       this.learnCut(s);

@@ -29,7 +29,9 @@ it.each([['! example','  ›'],['! example','  › other'],['! example','  › o
 });
 it.each([['› example','  ! example'],['› example','  ! example','  › other'],['» example','  text']])('normal Codex multiline draft %#',async (...lines)=>{
  const {id,writes}=await testScreen([rule,...lines,rule,'  GPT-6.3-Astra default · ~/work'].join('\r\n'),false,'codex');
+ // Read as a draft, not Shell mode: held back as one (user #3972).
+ expect(host.sayBlocked(id)).toBe('输入框里有字');
  await host.say(id,'room-text');
- await host.poke(id,'poke-text',opts);
- expect(writes).toEqual(['room-text\r','poke-text\r']);
+ expect(await host.poke(id,'poke-text',opts)).toEqual({given:false,why:'它的输入框里有没发出的字'});
+ expect(writes).toEqual([]);
 });

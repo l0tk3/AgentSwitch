@@ -1,6 +1,6 @@
 /** 戳一下 (user #236) looks at the agent's screen again after its Esc (review #3907): interrupted, it may have left its
  *  input (its `!` shell, a first-run screen), and then only the Esc is sent — never the words, never an Enter. A draft in
- *  its input no longer holds a poke back (user #3903). */
+ *  its input holds a poke back, before any Esc (user #3972). */
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -44,12 +44,12 @@ describe("poke", () => {
     expect(written(events)).not.toContain("poke-words");
   }, 15_000);
 
-  it("is given over a draft in its input (user #3903)", async () => {
+  it("is not given over a draft in its input, not even its Esc (user #3972)", async () => {
     const { host, id, sent } = await atWork();
     host.write(id, "typed a-draft\r");
     await until(() => host.screen(id).rows.some((r) => r.includes("a-draft")));
     sent.length = 0;
-    expect(await host.poke(id, "poke-words", { stepMs: 40, waitMs: 300 })).toEqual({ given: true });
-    expect(sent.join("")).toContain("poke-words");
+    expect(await host.poke(id, "poke-words", { stepMs: 40, waitMs: 300 })).toEqual({ given: false, why: "它的输入框里有没发出的字" });
+    expect(sent.join("")).toBe("");
   }, 15_000);
 });

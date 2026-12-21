@@ -1,5 +1,6 @@
-// The auditor's cases for the drafts let through (review #3910, #3916; user #3903): a first-run screen, Codex's `!`
-// shell (one line or more) and a screen that changes after a poke's Esc get nothing typed (but that Esc); a draft does.
+// The auditor's cases from when drafts were let through (review #3910, #3916; user #3903): a first-run screen, Codex's
+// `!` shell (one line or more) and a screen that changes after a poke's Esc get nothing typed (but that Esc). A draft is
+// held back again (user #3972).
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, it, expect } from 'vitest';
@@ -37,15 +38,16 @@ it.each(['› 示例\r\n! ls','› 示例\r\n│ ! ls','› 示例\r\n!','› �
  expect(writes).toEqual([]);
 });
 it.each([setup,'› 示例\r\n! ls','Select login method\r\n❯ option','no input'])('changes after esc %s',async screen=>{
- const {id,writes,draw}=await testScreen('❯ draft',true);
+ const {id,writes,draw}=await testScreen('❯ ',true);
  const run=host.poke(id,'poke-text',opts);
  await draw(screen);
  expect((await run).given).toBe(false);
  expect(writes).toEqual(['\x1b']);
 });
-it.each(['❯ draft','› draft','» draft'])('lets drafts through %s',async screen=>{
+it.each(['❯ draft','› draft','» draft'])('holds drafts back %s',async screen=>{
  const {id,writes}=await testScreen(screen);
- expect(await host.say(id,'room-text')).toBe(true);
- expect((await host.poke(id,'poke-text',opts)).given).toBe(true);
- expect(writes).toEqual(['room-text\r','poke-text\r']);
+ expect(host.sayBlocked(id)).toBe('输入框里有字');
+ expect(await host.say(id,'room-text')).toBe(false);
+ expect(await host.poke(id,'poke-text',opts)).toEqual({given:false,why:'它的输入框里有没发出的字'});
+ expect(writes).toEqual([]);
 });

@@ -1,4 +1,4 @@
-/** A resting seat tells the truth when `host.say` cannot deliver to it (lead #2895): list on
+/** A resting seat tells the truth when `host.say` cannot deliver to it (lead #2895): draft in input box, list on
  *  screen, first-run setup, auto-retry in flight, post-turn confirmation hold, missing prompt, or unsupported harness
  *  without a live waiter. Never leaks terminal input text; delivers automatically on `look()` once the blocker clears. */
 
@@ -49,7 +49,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
   const closers: (() => void)[] = [];
   afterEach(() => { for (const c of closers.splice(0)) c(); });
 
-  it("a draft in agy's input does not hold a message back, and is never shown (user #3903)", async () => {
+  it("reports draft in agy input without leaking its text, keeps receipt sent, and delivers via look() once cleared (user #3972: back after #3903)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "as-seat-truth-"));
     closers.push(() => rmSync(dir, { recursive: true, force: true }));
     const host = new TerminalHost({ launcher: fakeLauncher(), choiceLookMs: 20 });
@@ -76,20 +76,45 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     host.write(pixel.id, `agy-typed ${secret}\r`);
     await until(() => host.screen(pixel.id).rows.some((r) => r.includes(secret)));
 
-    // A draft no longer holds the message back (user #3903): the seat is ready, and room_info never shows the draft.
     const pixelInfo = host.get(pixel.id)!;
     expect(pixelInfo.status).toBe("idle");
-    expect(seatLive(pixelInfo)?.sayBlocked).toBeUndefined();
-    expect(seatView(pixelSeat, host).sayBlocked).toBeUndefined();
-    const info = (await kit.call(lead.id, "room_info", { show: "members" })).text;
-    expect(info.slice(info.indexOf(`@${pixelSeat.handle}`))).toContain("idle: it gets the message now");
-    expect(info).not.toContain(secret);
+    expect(seatState(pixelInfo)).toBe("idle");
+    expect(seatLive(pixelInfo)).toMatchObject({ state: "idle", sayBlocked: "输入框里有字" });
+    expect(seatView(pixelSeat, host).sayBlocked).toBe("输入框里有字");
+
+    // room_info reports the truth and NEVER leaks the draft contents.
+    const infoBlocked = (await kit.call(lead.id, "room_info", { show: "members" })).text;
+    expect(infoBlocked).toContain("idle，但现在打不进去：输入框里有字");
+    expect(infoBlocked).not.toContain(secret);
     expect(JSON.stringify(pixelInfo)).not.toContain(secret);
 
-    // room_post types the message in after the draft and enters both; the receipt is delivered.
+    // room_post also reports blocked status; receipt stays "sent" and nothing is typed into pixel's terminal.
     const posted = (await kit.call(lead.id, "room_post", { text: `@${pixelSeat.handle} 看下这个需求` })).text;
-    expect(posted).not.toContain("打不进去");
+    expect(posted).toContain(`@${pixelSeat.handle}: idle，但现在打不进去：输入框里有字`);
     expect(posted).not.toContain(secret);
+    await sleep(30);
+    expect(store.get(room.id).receipts[1]?.[pixelSeat.handle]).toBe("sent");
+    expect(outText(pixelEvents)).not.toContain("看下这个需求");
+
+    // Repeated look() while draft remains keeps receipt "sent" without typing.
+    delivery.look();
+    await sleep(30);
+    expect(store.get(room.id).receipts[1]?.[pixelSeat.handle]).toBe("sent");
+    expect(outText(pixelEvents)).not.toContain("看下这个需求");
+
+    // Clear the draft -> empty `> ` prompt returns -> room_info reports ready, look() delivers automatically.
+    host.write(pixel.id, "agy-answer\r");
+    await until(() => !host.screen(pixel.id).rows.some((r) => r.includes(secret)) && host.screen(pixel.id).rows.some((r) => r.includes("pong")));
+    expect(seatLive(host.get(pixel.id))).toMatchObject({ state: "idle" });
+    expect(seatLive(host.get(pixel.id))?.sayBlocked).toBeUndefined();
+    expect(seatView(pixelSeat, host).sayBlocked).toBeUndefined();
+
+    const infoClear = (await kit.call(lead.id, "room_info", { show: "members" })).text;
+    const pixelSection = infoClear.slice(infoClear.indexOf(`@${pixelSeat.handle}`));
+    expect(pixelSection).toContain("idle: it gets the message now");
+    expect(pixelSection).not.toContain("打不进去");
+
+    delivery.look();
     await until(() => outText(pixelEvents).includes("看下这个需求"));
     await until(() => store.get(room.id).receipts[1]?.[pixelSeat.handle] === "delivered");
     expect(leadSeat.handle).toBe("lead");
