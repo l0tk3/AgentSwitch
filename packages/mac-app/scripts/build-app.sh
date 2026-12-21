@@ -16,6 +16,7 @@
 #   APP_OUT=build/next/AgentSwitch.app scripts/build-app.sh    same, assembled elsewhere (build/AgentSwitch.app is running)
 #   SKIP_RUNTIME=1 scripts/build-app.sh                        reuse build/stage/runtime from the previous run (UI-only changes)
 #   SIGN_IDENTITY=- scripts/build-app.sh                       ad-hoc signature (default: an "Apple Development" identity if any)
+#   SIGN_IDENTITY="Developer ID Application: …" scripts/build-app.sh   hardened runtime, every Mach-O signed (then notarize.sh)
 # A build staged at build/next/AgentSwitch.app is offered by the running app (menu, or the phone's settings); on the
 # user's go-ahead the app swaps it in itself and puts itself back if the new one does not start (assistant-v0 §5).
 set -euo pipefail
@@ -235,9 +236,34 @@ check_no_build_paths
 # one (`-` = ad-hoc); by default the first "Apple Development" identity in the keychain, else ad-hoc.
 SIGN="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)}"
 SIGN="${SIGN:--}"
-codesign --force --deep --timestamp=none --sign "$SIGN" "$APP"
+case "$SIGN" in
+  "Developer ID Application"*)
+    # For downloads outside the App Store (notarized afterwards, scripts/notarize.sh): the hardened runtime and a
+    # secure timestamp on every Mach-O inside, signed inside out — libraries and modules, then executables with the
+    # runtime's entitlements (signing/runtime.entitlements), then the app with its own. No --deep: it would put the
+    # app's entitlements on every executable inside.
+    log "signing for distribution: $SIGN"
+    # SIGN_KEYCHAIN: the keychain the identity is in, when it is not in the user's search list (CI's own, made for
+    # the build with HOME elsewhere).
+    kc=(); [ -n "${SIGN_KEYCHAIN:-}" ] && kc=(--keychain "$SIGN_KEYCHAIN")
+    while IFS= read -r -d '' f; do
+      file -b "$f" | grep -q 'Mach-O' || continue
+      if file -b "$f" | grep -q 'executable'; then
+        codesign --force --timestamp --options runtime --entitlements "$HERE/signing/runtime.entitlements" ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$f"
+      else
+        codesign --force --timestamp --options runtime ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$f"
+      fi
+    done < <(find "$APP/Contents/Resources" -type f \( -perm -u+x -o -name '*.dylib' -o -name '*.so' -o -name '*.node' \) -print0)
+    codesign --force --timestamp --options runtime --entitlements "$HERE/signing/app.entitlements" ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$APP"
+    ;;
+  *) codesign --force --deep --timestamp=none --sign "$SIGN" "$APP" ;;
+esac
 codesign --verify --deep --strict "$APP" || die "the signature does not verify: $APP"
-if [ "$SIGN" = "-" ]; then echo "signature ok (ad-hoc)"; else echo "signature ok (development identity: stable across builds)"; fi
+case "$SIGN" in
+  -) echo "signature ok (ad-hoc)" ;;
+  "Developer ID Application"*) echo "signature ok (Developer ID, hardened runtime: notarize next)" ;;
+  *) echo "signature ok (development identity: stable across builds)" ;;
+esac
 # Only now where it was asked for: whole and signed.
 rm -rf "$OUT"
 mkdir -p "$(dirname "$OUT")"
