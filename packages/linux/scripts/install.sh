@@ -256,6 +256,13 @@ for left in "$RUNTIMES"/*.partial; do
   [ -e "$left" ] || continue
   rm -rf "$left" && echo "removed an unfinished runtime: $(basename "$left")"
 done
+# Two installs in the same second get the same name: the second takes the next free one, never an existing runtime's
+# (review #3938). No dot in it either.
+if [ -e "$RUNTIMES/$STAMP" ]; then
+  n=2
+  while [ -e "$RUNTIMES/$STAMP-$n" ]; do n=$((n + 1)); done
+  STAMP="$STAMP-$n"
+fi
 trap 'rm -rf "$RUNTIMES/$STAMP.partial" "$RUNTIMES/.download"' EXIT
 if [ "$SOURCE" = build ]; then
   "$HERE/scripts/build-runtime.sh" "$RUNTIMES/$STAMP.partial"

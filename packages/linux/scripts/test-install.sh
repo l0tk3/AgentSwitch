@@ -294,7 +294,7 @@ release() {
   [ "${1:-}" != outside ] || echo x > "$tmp/elsewhere"
   (cd "$tmp" && tar -czf "$W/release/agentswitch-runtime-linux-$arch.tar.gz" runtime $([ "${1:-}" != outside ] || echo elsewhere))
   (cd "$W/release" && if command -v sha256sum >/dev/null; then sha256sum ./*.tar.gz; else shasum -a 256 ./*.tar.gz; fi | sed 's# \./# #' > SHA256SUMS.txt)
-  [ "${1:-}" != badsum ] || sed -i.bak 's/^./0/' "$W/release/SHA256SUMS.txt"
+  [ "${1:-}" != badsum ] || sed -i.bak 's/^[0-9a-f]\{64\}/'"$(printf '0%.0s' $(seq 64))"'/' "$W/release/SHA256SUMS.txt"
   # The script by itself, as downloaded: no build-runtime.sh beside it.
   mkdir -p "$W/alone"; cp "$SRC" "$W/alone/agentswitch-install.sh"
 }
@@ -342,6 +342,19 @@ cp "$W/release/"*.tar.gz "$W/state/local.tar.gz"; rm -rf "$W/release"
 alone none 0 --from "$W/state/local.tar.gz"
 expect "succeeds" "$status/$(current)/$(running)" "0/9/9"
 expect "nothing was downloaded" "$(grep -c '^curl https://github.com' "$W/state/calls" 2>/dev/null || true)" 0
+show
+
+echo "two installs in the same second (review #3938)"
+mark=$failures
+world second
+release
+cp "$W/release/"*.tar.gz "$W/state/local.tar.gz"
+printf '#!/usr/bin/env bash\necho 20260101-000001\n' > "$W/stubs/date"; chmod 755 "$W/stubs/date"
+alone none 0 --from "$W/state/local.tar.gz"
+alone none 0 --from "$W/state/local.tar.gz"
+expect "both succeed, each its own runtime" "$status/$(runtimes)" "0/2"
+expect "the second is current" "$(readlink "$W/home/.local/share/agentswitch/runtime/current")" "20260101-000001-file-2"
+expect "nothing put inside the first" "$([ -e "$W/home/.local/share/agentswitch/runtime/20260101-000001-file/runtime" ] && echo nested || echo none)" none
 show
 
 echo "from one of the node's terminals, the downloaded script gone before the queued restart runs (review #3889)"
