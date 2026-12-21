@@ -34,6 +34,21 @@ describe("Codex at ultra effort (» for ›)", () => {
   it("with no input on screen, an old message's dim › is not taken for one", () => {
     expect(inputState([...history, row("  Select a model"), row("  1. gpt-6.3-astra")])).toBe("missing");
   });
+  it("old messages and Shell mode's ! (no input mark on screen) read missing", () => {
+    expect(inputState([...history, rule, row("!"), rule, row("                                    Shell mode")])).toBe("missing");
+  });
+  it("a dim › below the input (an old message shown under it) is passed over for the input above", () => {
+    expect(inputState([rule, placeholder("›"), rule, old("› first old message")])).toBe("empty");
+    expect(inputState([rule, placeholder("»"), rule, old("› first old message")])).toBe("empty");
+    expect(inputState([rule, row("» hi"), rule, old("› first old message")])).toBe("draft");
+  });
+  it("behind indent or a pane's border, the dim of the mark itself is what counts", () => {
+    const behind = (text: string, dimMark: boolean) => row(text, (i) => (dimMark && text[i] === "›") || (!dimMark && i > text.indexOf("›") + 1));
+    expect(inputState([behind("  │ › old message", true)])).toBe("missing");
+    expect(inputState([behind("    › old message", true)])).toBe("missing");
+    expect(inputState([behind("  │ › Ask Codex to do anything", false)])).toBe("empty");
+    expect(inputState([row("  │ » hi")])).toBe("draft");
+  });
   it("what a command printed stops at the » input", () => {
     const before = ["› old", "» Ask Codex to do anything"];
     const after = ["› old", "• Model changed to gpt-6.3-astra ultra", "» Ask Codex to do anything", "  ← for agents · ? for shortcuts"];
