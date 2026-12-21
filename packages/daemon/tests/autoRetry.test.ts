@@ -260,6 +260,9 @@ describe("TerminalHost automatic one-shot retry", () => {
       await hook("StopFailure", { last_assistant_message: msg });
       expected += 1;
       await until(() => retryCount() === expected);
+      // Redraw the empty prompt as the real CLI does; history pushes the old one above the bottom rows inputState reads.
+      host.write(info.id, "setup-done\r");
+      await until(() => host.screen(info.id).rows.length === 1 && host.screen(info.id).rows[0]!.includes("❯"));
     }
   });
 
@@ -585,13 +588,13 @@ describe("TerminalHost automatic one-shot retry", () => {
     // 1. Room 1 wakes the terminal; delivery marks startedBy=room, turnRoom=room1, lastGiven=room1 #1.
     store.post(room1.id, { from: "you", text: `@${seat1.handle} 修一下登录`, expects: "answer" });
     delivery.look();
-    await until(() => outText(events).includes("[Room 开发群"));
+    await until(() => outText(events).includes("[Room 开发群") && delivery.turnByRoom(info.id));
     expect(delivery.turnByRoom(info.id)).toBe(true);
     expect(delivery.turnRoomOf(info.id)).toBe(room1.id);
 
     // Redraw empty `❯ ` prompt (the long room envelope scrolled row 0 off the 24-row fake terminal).
     host.write(info.id, "setup-done\r");
-    await until(() => host.screen(info.id).rows.some((r) => r.includes("❯")));
+    await until(() => host.screen(info.id).rows.length === 1 && host.screen(info.id).rows[0]!.includes("❯"));
 
     await hook("UserPromptSubmit", { prompt: `[Room 开发群 · #1]\n@${seat1.handle} 修一下登录` });
     await hook("StopFailure", { last_assistant_message: "API Error: 503 Service Unavailable" });
@@ -625,7 +628,7 @@ describe("TerminalHost automatic one-shot retry", () => {
     expect(liveSnapshot(host, Date.now(), store, (t) => delivery.turnByRoom(t), (t, r) => delivery.workingFor(t, r), (t) => delivery.turnRoomOf(t)).ended).toEqual([]);
     expect(store.messages(room1.id).some((m) => m.from === seat1.handle && m.text.includes("登录问题已修好"))).toBe(true);
     // And Stop's mail handoff delivered room2's waiting message now that room1's turn completed.
-    expect(store.get(room2.id).receipts[1]?.[seat2.handle]).toBe("delivered");
+    await until(() => store.get(room2.id).receipts[1]?.[seat2.handle] === "delivered");
 
     // 5. A hand-typed `继续` from the user on a later turn MUST NOT be ignored: treated as user speech in terminal.
     await hook("Stop", { last_assistant_message: "二号群也好了" });
@@ -640,10 +643,11 @@ describe("TerminalHost automatic one-shot retry", () => {
 
     // 6. If the agent never fires a working hook after auto-retry, both the say guard and the prompt claim expire after autoRetryStartMs.
     store.post(room1.id, { from: "you", text: `@${seat1.handle} 再看一条`, expects: "answer" });
+    const again = store.messages(room1.id).at(-1)!;
     delivery.look();
-    await until(() => outText(events).includes("再看一条"));
+    await until(() => outText(events).includes("再看一条") && store.get(room1.id).receipts[again.seq]?.[seat1.handle] === "delivered");
     host.write(info.id, "setup-done\r");
-    await until(() => host.screen(info.id).rows.some((r) => r.includes("❯")));
+    await until(() => host.screen(info.id).rows.length === 1 && host.screen(info.id).rows[0]!.includes("❯"));
     await hook("UserPromptSubmit", { prompt: `[Room 开发群 · #4]\n@${seat1.handle} 再看一条` });
     await hook("StopFailure", { last_assistant_message: "API Error: 502 Bad Gateway" });
     await until(() => (outText(events).match(new RegExp(`got: ${AUTO_RETRY_TEXT}`, "g")) ?? []).length === 2);
@@ -657,7 +661,7 @@ describe("TerminalHost automatic one-shot retry", () => {
 
     // And `host.say` itself unblocks once autoRetryStartMs expires even with no hooks at all.
     host.write(info.id, "setup-done\r");
-    await until(() => host.screen(info.id).rows.some((r) => r.includes("❯")));
+    await until(() => host.screen(info.id).rows.length === 1 && host.screen(info.id).rows[0]!.includes("❯"));
     await hook("UserPromptSubmit", { prompt: "x" });
     await hook("StopFailure", { last_assistant_message: "API Error: 503 Service Unavailable" });
     await until(() => (outText(events).match(new RegExp(`got: ${AUTO_RETRY_TEXT}`, "g")) ?? []).length === 3);
@@ -1004,7 +1008,7 @@ describe("TerminalHost automatic one-shot retry", () => {
     const seat = store.seat(room.id, { terminal: info.id, was: seatLive(host.get(info.id))!.card });
     store.post(room.id, { from: "you", text: `@${seat.handle} 查一下`, expects: "answer" });
     delivery.look();
-    await until(() => outText(events).includes("[Room 开发群"));
+    await until(() => outText(events).includes("[Room 开发群") && delivery.turnByRoom(info.id));
     host.write(info.id, "setup-done\r");
     await until(() => host.screen(info.id).rows.some((r) => r.includes("❯")));
 

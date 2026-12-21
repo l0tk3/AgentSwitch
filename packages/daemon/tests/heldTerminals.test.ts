@@ -4,7 +4,7 @@
  *  meanwhile seen; a holder that is gone forgotten. No model is called; no systemd scope is made (`scope: false`). */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -102,6 +102,71 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(exit).toMatchObject({ code: 3 });
     expect(existsSync(meta)).toBe(false);
     await until(() => !existsSync(kept.hold.socket));
+  });
+
+  it("remembers bracketed paste across a restart, and old meta defaults it on for codex, claude-code and agy (T11)", async () => {
+    const separate = (launcher: Launcher, d = mkdtempSync(join(base, "u"))) => {
+      const h = new TerminalHost({ launcher, killGraceMs: 300, hold: { holding, dir: d } });
+      hosts.push(h);
+      return { h, d };
+    };
+    // A program that asks for bracketed paste: meta.json keeps it for the next daemon.
+    const a = separate(shLauncher("printf '\\033[?2004h'; echo ready; read x"));
+    const info = await a.h.spawn({ harness: "claude-code", cwd: tmpdir() });
+    const seen: TerminalEvent[] = [];
+    a.h.subscribe(info.id, null, (e) => seen.push(e));
+    await until(() => text(seen).includes("ready"));
+    await new Promise((r) => setTimeout(r, 80));
+    a.h.rename(info.id, "paste on");
+    expect(JSON.parse(readFileSync(join(a.d, info.id, "meta.json"), "utf8"))).toMatchObject({ bracketedPaste: true });
+    a.h.closeAll();
+    const b = separate(shLauncher("unused"), a.d);
+    expect(await b.h.restore()).toBe(1);
+    expect(b.h.bracketedPaste(info.id)).toBe(true);
+    b.h.endHeld();
+    await until(() => !b.h.list().some((t) => t.id === info.id && t.status !== "exited"));
+
+    // An older daemon's meta has no field: codex and claude-code come back with bracketed paste on, others off; an
+    // explicit field is kept as saved. agy comes back on even from an explicit false: T11's restore bug wrote false
+    // for held agy terminals, and agy always turns bracketed paste on at TUI start.
+    for (const [harness, field, want] of [
+      ["claude-code", undefined, true],
+      ["codex", undefined, true],
+      ["agy", undefined, true],
+      ["agy", false, true],
+      ["pi", undefined, false],
+      ["pi", true, true],
+      ["claude-code", false, false],
+    ] as const) {
+      const first = separate(shLauncher("echo ready; read x"));
+      const kept = await first.h.spawn({ harness, cwd: tmpdir() });
+      first.h.closeAll();
+      const file = join(first.d, kept.id, "meta.json");
+      const meta = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+      if (field === undefined) delete meta.bracketedPaste; else meta.bracketedPaste = field;
+      writeFileSync(file, JSON.stringify(meta));
+      const second = separate(shLauncher("unused"), first.d);
+      expect(await second.h.restore()).toBe(1);
+      expect(second.h.bracketedPaste(kept.id), `${harness} ${String(field)}`).toBe(want);
+      second.h.endHeld();
+      await until(() => !second.h.list().some((t) => t.id === kept.id && t.status !== "exited"));
+    }
+  });
+
+  it("writes bracketed paste mode to meta.json as soon as the program changes it", async () => {
+    const d = mkdtempSync(join(base, "u"));
+    const h = new TerminalHost({ launcher: shLauncher("printf '\\033[?2004h'; echo on; sleep 0.4; printf '\\033[?2004l'; echo off; read x"), killGraceMs: 300, hold: { holding, dir: d } });
+    hosts.push(h);
+    const info = await h.spawn({ harness: "pi", cwd: tmpdir() });
+    const meta = () => JSON.parse(readFileSync(join(d, info.id, "meta.json"), "utf8")) as { bracketedPaste?: boolean };
+    const seen: TerminalEvent[] = [];
+    h.subscribe(info.id, null, (e) => seen.push(e));
+    await until(() => text(seen).includes("on"));
+    await until(() => meta().bracketedPaste === true);
+    await until(() => text(seen).includes("off"));
+    await until(() => meta().bracketedPaste === false);
+    h.endHeld();
+    await until(() => !h.list().some((t) => t.id === info.id && t.status !== "exited"));
   });
 
   it("output made while no daemon was there is not lost", async () => {

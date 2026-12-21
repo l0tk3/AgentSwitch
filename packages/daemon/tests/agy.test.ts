@@ -18,7 +18,7 @@ import { agyOffer, ModelOffers } from "../src/models/modelOffers.js";
 import { agyGeminiDir, agyHome, agyMessages, agyToolCalls, agyTranscript } from "../src/sessions/agy.js";
 import { SessionMonitor, type SessionSources } from "../src/sessions/monitor.js";
 import { SessionSearch } from "../src/sessions/search.js";
-import { AGY_MCP_SERVER, agyDenyRules, agyInputEmpty, agyMcpEntry, agySettings, agyStatus, ensureAgyMcp } from "../src/terminals/agy.js";
+import { AGY_MCP_SERVER, agyDenyRules, agyInputEmpty, agyInputState, agyMcpEntry, agySettings, agyStatus, ensureAgyMcp } from "../src/terminals/agy.js";
 import { slashCommands } from "../src/terminals/commands.js";
 import { elsewhereCheck, type Proc } from "../src/terminals/elsewhere.js";
 import { choicesOnScreen, TerminalHost, type Launcher } from "../src/terminals/host.js";
@@ -288,6 +288,43 @@ describe("an Antigravity terminal", () => {
     expect(agyInputEmpty([row("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", 2)])).toBe(true);
     expect(agyInputEmpty([row("> half a thought")])).toBe(false);
     expect(agyInputEmpty([row("Requesting permission for:"), row("   rm x")])).toBe(false);
+  });
+
+  it("reads its split-view input from the box above the bottom border, never a transcript row (T12)", () => {
+    const row = (text: string, dimFrom = Infinity) => ({ text, dim: [...text].map((_, i) => i >= dimFrom) });
+    const pad = " ".repeat(49);
+    const border = `${pad}│ ────────────────────────────────────────────────────────────────`;
+    const status = " ? all keys · alt+[ list                         │ Gemini 4 Neon (Medium)";
+    // Real snapshot (t12-agy-screen-0bd3675b): transcript rows look like `│ > [Room …]` / `│ > ↑ N more lines`;
+    // the bottom box has a top border, then `│ >` (or `│` when empty), then its bottom border and the status line.
+    const splitEmpty = [row(`${pad}│ > [Room pipeline 团队 · #777]`), row(`${pad}│ > ↑ 7 more lines`), row(border), row(`${pad}│`), row(border), row(status)];
+    expect(agyInputState(splitEmpty)).toBe("empty");
+    expect(agyInputEmpty(splitEmpty)).toBe(true);
+    // Non-dim typing on the input row above the border is a draft.
+    const splitDraft = [row(`${pad}│ > [Room pipeline 团队 · #777]`), row(`${pad}│ > ↑ 7 more lines`), row(border), row(`${pad}│ > half a thought`), row(border), row(status)];
+    expect(agyInputState(splitDraft)).toBe("draft");
+    // Returning from Agent View can briefly keep the `alt+] chat` footer; the bordered input box still decides.
+    const splitAltChat = [row(border), row(`${pad}│ >`), row(border), row(" ? all keys · alt+] chat                         │ Gemini 4 Neon (Medium)")];
+    expect(agyInputState(splitAltChat)).toBe("empty");
+    // Agent View search overlay (2026-12-20, 0bd3675b): a transcript preview sits between a top separator and the bottom
+    // border, with no top border next to the preview's last row -> no input box, not a draft.
+    const agentViewSearch = [
+      row(" Agent View"),
+      row(" Search: of progress at each step."),
+      row(" No matching conversations."),
+      row(border),
+      row(`${pad}│ > From: @安全bp (Claude Code ·`),
+      row(`${pad}│   OK、session_capture 未变。**阻断（#853 未实现）**：全文件仍无`),
+      row(border),
+      row(" ↑/↓ move · enter open · esc clear               │ Gemini 4 Neon (Medium)"),
+    ];
+    expect(agyInputState(agentViewSearch)).toBe("missing");
+    // Agent View list after Esc clears the search: same structure, footer names chat shortcut.
+    const agentViewList = [...agentViewSearch.slice(0, -1), row(" ? all keys · alt+] chat                         │ Gemini 4 Neon (Medium)")];
+    expect(agyInputState(agentViewList)).toBe("missing");
+    // No bottom border (single pane): the prompt at the line start still decides.
+    expect(agyInputEmpty([row("  done"), row("──────"), row(">"), row("──────")])).toBe(true);
+    expect(agyInputEmpty([row("> half a thought")])).toBe(false);
   });
 });
 

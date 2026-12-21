@@ -1078,7 +1078,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       if (!files.length) {
         // (A command of the agent's own, entered: Antigravity's wants a moment before its Enter, `host.command`.)
         if (body.data.submit && isAgentCommand(text) && !text.trim().includes("\n")) await host.command(id, text);
-        else host.write(id, replyBytes(text, bracketed, body.data.submit));
+        else if (body.data.submit) await host.writeSubmit(id, text, bracketed);
+        else host.write(id, replyBytes(text, bracketed, false));
       } else {
         for (const piece of pieces) {
           if (!piece) continue;

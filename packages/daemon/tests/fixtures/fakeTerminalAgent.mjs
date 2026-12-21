@@ -112,6 +112,23 @@ async function handle(line) {
   if (line === "agy-retry") { process.stdout.write("\x1b[2J\x1b[H" + "─".repeat(60) + "\r\n> ping\r\n⣿  Model unavailable (attempt 1/9), retrying in 2s...\r\n└ Tip: Use /diff to view uncommitted changes in your workspace.\r\n" + "─".repeat(60) + "\r\n> \r\n" + "─".repeat(60) + "\r\nGemini 4 Neon (Medium)\r\n"); return; }
   if (line === "agy-answer") { process.stdout.write("\x1b[2J\x1b[H" + "─".repeat(60) + "\r\n> ping\r\npong\r\n" + "─".repeat(60) + "\r\n> \r\n" + "─".repeat(60) + "\r\nGemini 4 Neon (Medium)\r\n"); return; }
   if (line.startsWith("agy-typed ")) { process.stdout.write("\x1b[2J\x1b[H" + "─".repeat(60) + "\r\n> ping\r\npong\r\n" + "─".repeat(60) + `\r\n> ${line.slice(10)}\r\n` + "─".repeat(60) + "\r\nGemini 4 Neon (Medium)\r\n"); return; }
+  // Antigravity CLI's Agent View search overlay (2026-12-20): transcript preview above a bottom border, no input box.
+  if (line === "agy-agent-view") {
+    const pad = " ".repeat(49);
+    const border = `${pad}│ ${"─".repeat(60)}`;
+    const rows = [
+      " Agent View",
+      " Search: of progress at each step.",
+      " No matching conversations.",
+      border,
+      `${pad}│ > From: @安全bp (Claude Code ·`,
+      `${pad}│   OK、session_capture 未变。`,
+      border,
+      " ↑/↓ move · enter open · esc clear               │ Gemini 4 Neon (Medium)",
+    ];
+    process.stdout.write("\x1b[2J\x1b[H" + rows.join("\r\n") + "\r\n");
+    return;
+  }
   // Antigravity CLI (1.5.31) proactive feedback survey replacing the bottom input box (lead #2956/#2962).
   if (line === "agy-rating") {
     rating = true;
@@ -150,6 +167,22 @@ async function handle(line) {
   // Claude Code's input line as it rests: empty, with dim words it offers as the next message, or with typing in it.
   if (line.startsWith("suggest ")) { process.stdout.write(`❯ \x1b[2m${line.slice(8)}\x1b[22m\r\n`); return; }
   if (line.startsWith("typed ")) { process.stdout.write(`❯ ${line.slice(6)}\r\n`); return; }
+  // Its prompt suggestion as RGB #5f5f5f truecolor: not dim, but still a suggestion (T12).
+  if (line === "ghost") { process.stdout.write("\x1b[2J\x1b[H\x1b[38;2;95;95;95m❯ add both\x1b[39m\r\n"); return; }
+  // Codex ultra's bordered input with `»` and a transcript `› ...` row at the top of the screen (T13).
+  if (line === "codex-ultra") {
+    const rows = [
+      "\x1b[2m› \x1b[22m[Room pipeline×训练 对接 · #970]",
+      ...Array.from({ length: 20 }, (_, i) => `  line ${i}`),
+      "─".repeat(100),
+      "» \x1b[2mAsk Codex to do anything\x1b[22m",
+      "─".repeat(100),
+      "  GPT-6.3-Astra ultra · /mnt/sda2/Project/quic-fingerprint/flow_transcriptor",
+      "  ← for agents · ? for shortcuts",
+    ];
+    process.stdout.write("\x1b[2J\x1b[H" + rows.join("\r\n") + "\r\n");
+    return;
+  }
   process.stdout.write(`got: ${line}\r\n`);
 }
 

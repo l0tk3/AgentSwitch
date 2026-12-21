@@ -508,6 +508,9 @@ export type KeptTerminal = {
   readonly given: { readonly proxy?: string; readonly apiBaseUrl?: string; readonly browser?: { readonly session: string; readonly token: string; readonly key?: string } };
   readonly hold: HoldPlace;
   readonly companion: Record<string, unknown> | null;
+  /** Whether the program asked for bracketed paste when the terminal's state was kept (the `?2004h` that asked for it
+   *  may have rolled out of the holder's ring buffer by the time the next daemon takes it up). */
+  readonly bracketedPaste?: boolean;
 };
 
 export class TerminalError extends Error {
@@ -717,8 +720,9 @@ export function modeOnScreen(lines: readonly string[]): ClaudeMode {
   return "default";
 }
 
-/** One row of a screen for `suggestionOnScreen`: its text, and for each character whether it is drawn dim. */
-export type ScreenRow = { readonly text: string; readonly dim: readonly boolean[] };
+/** One row of a screen for `suggestionOnScreen` and `inputState`: its text, and for each character whether it is drawn
+ *  dim and whether it carries Claude Code's prompt-suggestion color. */
+export type ScreenRow = { readonly text: string; readonly dim: readonly boolean[]; readonly ghost?: readonly boolean[] };
 
 /** Claude Code's own line while it compacts its context, as its screen draws it: at the row's start one of the
  *  glyphs its spinner turns through, the words, and soon a clock — `✻ Compacting conversation… (1m 5s · ↓ 3.3k tokens)`
@@ -789,22 +793,54 @@ export function isTypingOnlySayBlock(reason: string): boolean {
   return TYPING_ONLY_SAY_BLOCKS.has(reason);
 }
 
-/** Whether the agent's input line (`›` / `❯`) is on screen and empty, has non-dim text typed in it, or is not visible. */
-export function inputState(rows: readonly ScreenRow[]): InputState {
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i]!;
-    const m = /^\s*(?:[│|]\s*)?[›❯](?:\s|$)/u.exec(row.text);
+/** Claude Code draws a prompt suggestion as RGB #5f5f5f truecolor text, without the dim attribute (isDim() is
+ *  false), so color is what tells its ghost text from what the user typed. */
+const CLAUDE_SUGGESTION_FG = 0x5f5f5f;
+/** Codex ultra draws its input between two horizontal rules with `»` as the prompt (`» Ask Codex to do anything`),
+ *  while an older transcript message can still start with `› [Room ...]` at the top of the screen. */
+const INPUT_PROMPT = /^\s*(?:[│|]\s*)?[›❯»](?:\s|$)/u;
+const INPUT_RULE = /^\s*[─━—]{4,}\s*$/u;
+/** How many non-blank rows at the bottom of the screen are searched for an unbordered input line. Transcript rows at the
+ *  top of the terminal must not be taken for what the person is typing. */
+const INPUT_SCAN_ROWS = 12;
+function inputTextHasDraft(row: ScreenRow, from: number, suggestion: boolean): boolean {
+  for (let x = from; x < row.text.length; x++) {
+    if (row.text[x]!.trim() && !row.dim[x] && !(suggestion && row.ghost?.[x]) && !/[│|]/.test(row.text[x]!)) return true;
+  }
+  return false;
+}
+/** Whether the agent's input line (`›` / `❯` / `»`) is on screen and empty, has non-dim text typed in it, or is not
+ *  visible. `suggestion`: Claude Code's #5f5f5f prompt suggestion counts as empty, not a draft. */
+export function inputState(rows: readonly ScreenRow[], suggestion = false): InputState {
+  const floor = Math.max(0, rows.length - INPUT_SCAN_ROWS);
+  // A bordered input box near the bottom (Codex ultra): read the rows between its two rules, never the transcript.
+  for (let bottom = rows.length - 1; bottom > floor; bottom--) {
+    if (!INPUT_RULE.test(rows[bottom]!.text)) continue;
+    let top = bottom - 1;
+    while (top >= floor && !INPUT_RULE.test(rows[top]!.text)) top--;
+    if (top < floor || top >= bottom - 1) continue;
+    const promptAt = rows.findIndex((row, i) => i > top && i < bottom && INPUT_PROMPT.test(row.text));
+    if (promptAt < 0) continue;
+    const m = INPUT_PROMPT.exec(rows[promptAt]!.text);
     if (!m) continue;
-    for (let x = m[0].length; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x] && !/[│|]/.test(row.text[x]!)) return "draft";
+    if (inputTextHasDraft(rows[promptAt]!, m[0].length, suggestion)) return "draft";
+    for (let i = promptAt + 1; i < bottom; i++) if (inputTextHasDraft(rows[i]!, 0, suggestion)) return "draft";
     return "empty";
+  }
+  // No bordered box: look only at the bottom rows. A transcript `› ...` row higher up is history, not the input.
+  for (let i = rows.length - 1; i >= floor; i--) {
+    const row = rows[i]!;
+    const m = INPUT_PROMPT.exec(row.text);
+    if (!m) continue;
+    return inputTextHasDraft(row, m[0].length, suggestion) ? "draft" : "empty";
   }
   return "missing";
 }
 
 /** The agent's input line is on the screen and holds nothing typed: its mark, then nothing or only its dim words (a
- *  placeholder, what it suggests). Rows from `screenRows`. */
-export function inputEmpty(rows: readonly ScreenRow[]): boolean {
-  return inputState(rows) === "empty";
+ *  placeholder, what it suggests), or Claude Code's suggestion when `suggestion` is true. Rows from `screenRows`. */
+export function inputEmpty(rows: readonly ScreenRow[], suggestion = false): boolean {
+  return inputState(rows, suggestion) === "empty";
 }
 const COMMAND_STEP_MS = 90;
 const COMMAND_STEPS = 60;
@@ -1006,17 +1042,21 @@ export function workingOnScreen(lines: readonly string[]): TurnProgress | null {
 export function suggestionOnScreen(rows: readonly ScreenRow[]): string | null {
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    if (!/^❯[ \u00a0]/.test(row.text)) continue;
-    const said = row.text.slice(2);
+    const m = /^\s*(?:[│|]\s*)?❯[ \u00a0]/u.exec(row.text);
+    if (!m) continue;
+    const said = row.text.slice(m[0].length);
     if (!said.trim()) return null;
-    for (let x = 2; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x]) return null;
+    for (let x = m[0].length; x < row.text.length; x++) {
+      if (row.text[x]!.trim() && !row.dim[x] && !row.ghost?.[x] && !/[│|]/.test(row.text[x]!)) return null;
+    }
     const text = said.trim().replace(/\s+/g, " ");
     return /^Try "|^Press /.test(text) || text.length > 300 ? null : text;
   }
   return null;
 }
 
-/** The last `count` rows of a screen with anything on them, each with which of its characters are dim. */
+/** The last `count` rows of a screen with anything on them, each with which of its characters are dim and which
+ *  carry Claude Code's suggestion color. */
 export function screenRows(term: { readonly rows: number; readonly cols: number; readonly buffer: { readonly active: import("@xterm/headless").IBuffer } }, count = 10): ScreenRow[] {
   const buffer = term.buffer.active;
   const out: ScreenRow[] = [];
@@ -1025,14 +1065,16 @@ export function screenRows(term: { readonly rows: number; readonly cols: number;
     if (!line) continue;
     let text = "";
     const dim: boolean[] = [];
+    const ghost: boolean[] = [];
     for (let x = 0; x < term.cols; x++) {
       const cell = line.getCell(x);
       if (!cell) break;
       const chars = cell.getChars();
       if (!chars && cell.getWidth() === 0) continue;   // the second half of a wide character
-      for (const ch of chars || " ") { text += ch; dim.push(!!cell.isDim()); }
+      const isGhost = Boolean(cell.isFgRGB?.() && cell.getFgColor?.() === CLAUDE_SUGGESTION_FG);
+      for (const ch of chars || " ") { text += ch; dim.push(!!cell.isDim()); ghost.push(isGhost); }
     }
-    if (text.trim()) out.unshift({ text: text.replace(/\s+$/, ""), dim });
+    if (text.trim()) out.unshift({ text: text.replace(/\s+$/, ""), dim, ghost });
   }
   return out;
 }
@@ -1305,6 +1347,12 @@ class Session {
   held = "";
   /** The program asked for mouse reports in SGR form. */
   sgrMouse = false;
+  /** Bracketed paste mode tracked across pty-hold restarts (where ?2004h may have rolled out of the ring buffer). */
+  restoredBracketedPaste = false;
+  /** Called when the program changes bracketed paste mode, so the held meta.json records it even if the daemon stops abruptly. */
+  onBracketedPaste?: () => void;
+  /** True while `say()` is in the paste→Enter submit window, preventing concurrent `say()` overlap. */
+  saying = false;
   /** The program hid the terminal's cursor (`CSI ? 25 l`) and has not shown it again. */
   cursorHidden = false;
   /** The kitty keyboard protocol's flags, the current ones last. */
@@ -1323,6 +1371,11 @@ class Session {
     const sgr = (on: boolean) => (params: (number | number[])[]) => {
       const has = (n: number) => params.some((p) => p === n || (Array.isArray(p) && p.includes(n)));
       if (has(1006)) this.sgrMouse = on;
+      if (has(2004) && this.restoredBracketedPaste !== on) {
+        this.restoredBracketedPaste = on;
+        // After xterm itself has applied the mode (this handler returns false), persist what the program asked for.
+        queueMicrotask(() => { try { this.onBracketedPaste?.(); } catch { /* a failed save never stops the screen */ } });
+      }
       if (has(25)) this.cursorHidden = !on;
       return false;   // the terminal still handles the sequence itself
     };
@@ -1410,6 +1463,7 @@ export class TerminalHost {
       throw new TerminalError("unavailable", (err as Error).message);
     }
     const s = new Session(id, req.harness, req.cwd, req.model ?? null, req.mode ?? "manual", hookToken, this.o.now(), req.cols ?? 120, req.rows ?? 36, this.o.scrollback);
+    s.onBracketedPaste = () => { if (this.sessions.get(s.id) === s && s.status !== "exited") this.persist(s); };
     s.hooks = plan.hooks;
     s.acp = plan.acp === true;
     // (Only a pi whose extension is loaded can say it is through: one without is not waited for.)
@@ -1529,6 +1583,7 @@ export class TerminalHost {
       cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, effort: s.effort, customName: s.customName, givenName: s.givenName,
       resumedFrom: s.resumedFrom, forked: s.forked, ...(s.attachedBg ? { attachedBg: true } : {}), agentSessionId: s.agentSessionId, ownSessionId: s.ownSessionId, sessionByHook: s.sessionByHook,
       profile: s.profile, browserKey: s.browserKey, given: s.given, hold: s.hold, companion: s.companion?.keep?.() ?? null,
+      bracketedPaste: Boolean(s.term.modes.bracketedPasteMode || s.restoredBracketedPaste),
     };
     const file = join(hold.dir, s.id, "meta.json");
     try {
@@ -1580,10 +1635,16 @@ export class TerminalHost {
     await hold.restoring?.(kept);
     const held = await attachHeld(kept.hold, 0);
     const s = new Session(kept.id, kept.harness, kept.cwd, kept.model, kept.mode, kept.hookToken, kept.createdAt, kept.cols, kept.rows, this.o.scrollback);
+    s.onBracketedPaste = () => { if (this.sessions.get(s.id) === s && s.status !== "exited") this.persist(s); };
     s.hooks = kept.hooks; s.acp = kept.acp === true; s.program = kept.program; s.effort = kept.effort; s.customName = kept.customName; s.givenName = kept.givenName;
     s.resumedFrom = kept.resumedFrom; s.forked = kept.forked; s.attachedBg = Boolean(kept.attachedBg); s.ownSessionId = kept.ownSessionId; s.sessionByHook = kept.sessionByHook;
     if (s.attachedBg) s.notices = [{ id: BG_ATTACH_NOTICE, text: BG_ATTACH_TEXT, at: this.o.now() }];
     s.profile = kept.profile; s.apiBaseUrl = kept.given.apiBaseUrl?.trim() || null; s.browserKey = kept.browserKey; s.given = kept.given; s.hold = kept.hold;
+    // agy always enables bracketed paste at TUI start (\x1b[?2004h). A daemon with T11's restore bug saved false for
+    // a held agy terminal, and that meta.json otherwise kept it broken across every later restart: don't trust it.
+    s.restoredBracketedPaste = kept.harness === "agy" || (typeof kept.bracketedPaste === "boolean"
+      ? kept.bracketedPaste
+      : (kept.harness === "codex" || kept.harness === "claude-code"));
     s.device = this.device(s);
     if (kept.harness === "codex") {
       s.term.parser.registerOscHandler(9, () => { s.attention = true; this.mainWaitingStarted(s); return true; });
@@ -1671,9 +1732,20 @@ export class TerminalHost {
     if (s.learnSlash) { s.learnSlash = false; s.proc!.write("\x7f"); }
   }
 
+  /** Delay between pasting text and sending Enter (`\r`) so TUIs (e.g. Codex PasteBurst) submit reliably. */
+  static PASTE_SUBMIT_MS = 180;
   /** Whether the program in the terminal asked for bracketed paste (then a reply is pasted as one block). */
   bracketedPaste(id: string): boolean {
-    return this.need(id).term.modes.bracketedPasteMode;
+    const s = this.need(id);
+    return s.term.modes.bracketedPasteMode || s.restoredBracketedPaste;
+  }
+  /** Paste text first, wait briefly for TUI paste handling to settle, then send Enter (`\r`) separately. */
+  async writeSubmit(id: string, text: string, bracketed = this.bracketedPaste(id)): Promise<void> {
+    const s = this.live(id);
+    if (s.acp) { this.write(id, replyBytes(text, true, true)); return; }
+    this.write(id, replyBytes(text, bracketed, false));
+    await new Promise((r) => setTimeout(r, TerminalHost.PASTE_SUBMIT_MS));
+    if (this.sessions.get(id) === s && s.status !== "exited" && s.proc) this.write(id, "\r");
   }
 
   applicationCursor(id: string): boolean {
@@ -2367,6 +2439,13 @@ export class TerminalHost {
       case "PermissionRequest": {
         const tool = String(p.tool_name ?? "tool");
         const input = p.tool_input ?? null;
+        // In bypass mode the agent has already been told to act without permission cards; a hook request
+        // (e.g. an MCP tool) is allowed here. The protected-path floor still refuses first.
+        if (s.modeNow === "bypassPermissions") {
+          const refused = this.opts.floor?.(tool, (input ?? {}) as Record<string, unknown>, s.cwd) ?? null;
+          if (refused) return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: refused } } };
+          return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } };
+        }
         // The call it is for: the latest begun with this tool and this input that no request is tied to yet.
         const tied = new Set([...s.pending.values()].map((x) => x.call));
         const wanted = JSON.stringify(input);
@@ -2421,6 +2500,7 @@ export class TerminalHost {
     if (this.stillWaiting(s)) return SAY_BLOCK_REASONS.waiting;
     if (s.mainStatus !== "idle") return SAY_BLOCK_REASONS.working;
     if (this.retryBusy(s)) return SAY_BLOCK_REASONS.autoRetry;
+    if (s.saying) return SAY_BLOCK_REASONS.sending;
     if (s.agyHolding || s.codexLook !== null) return SAY_BLOCK_REASONS.confirming;
     if (!afterCompanion && s.companion?.say) {
       const state = s.companion.sayState ? s.companion.sayState() : "ready";
@@ -2451,7 +2531,7 @@ export class TerminalHost {
    *  the user's place and never mixes with what the user is typing. False: not given now. */
   async say(id: string, text: string): Promise<boolean> {
     const s = this.sessions.get(id);
-    if (!s || s.mainStatus !== "idle" || s.status === "exited" || !s.proc || this.stillWaiting(s) || this.retryBusy(s) || s.agyHolding || s.codexLook !== null) return false;
+    if (!s || s.mainStatus !== "idle" || s.status === "exited" || !s.proc || this.stillWaiting(s) || this.retryBusy(s) || s.saying || s.agyHolding || s.codexLook !== null) return false;
     // Given: a list its screen puts up next is its own, not one a command of the person's opened (`byPerson`).
     if (s.companion?.say && await s.companion.say(text).catch(() => false)) { this.ownEnds(s); return true; }
     // Claude Code is woken by the program its turn's end left waiting (hookClient `wait`); typed in only when that
@@ -2459,7 +2539,12 @@ export class TerminalHost {
     // an update was never woken, its messages said `idle: it gets the message now` and stayed `sent`).
     if (this.sessions.get(id) !== s || this.sayBlockReason(s, true) !== null) return false;
     this.ownEnds(s);
-    this.write(id, replyBytes(text, s.acp ? true : this.bracketedPaste(id), true));
+    s.saying = true;
+    try {
+      await this.writeSubmit(id, text, s.acp ? true : this.bracketedPaste(id));
+    } finally {
+      s.saying = false;
+    }
     return true;
   }
 
@@ -2493,7 +2578,7 @@ export class TerminalHost {
   private inputStatus(s: Session): InputState {
     if (s.acp) return "empty";   // the driver takes a message whenever: one sent during a turn waits for its end
     const rows = screenRows(s.term, s.rows);
-    return s.harness === "agy" ? agyInputState(rows, s.agyModel) : inputState(rows);
+    return s.harness === "agy" ? agyInputState(rows, s.agyModel) : inputState(rows, s.harness === "claude-code");
   }
 
   private inputClear(s: Session): boolean {
@@ -2530,7 +2615,7 @@ export class TerminalHost {
     }
     if (this.sessions.get(id) !== s || (s.status as string) === "exited") return { given: false, why: "它的终端已经结束" };
     if (asking()) return { given: false, why: "它在等你回答或批准，先处理那个" };
-    this.write(id, replyBytes(text, this.bracketedPaste(id), true));
+    await this.writeSubmit(id, text, this.bracketedPaste(id));
     return { given: true };
   }
 
@@ -3396,7 +3481,7 @@ export class TerminalHost {
   async learnCommands(id: string): Promise<void> {
     const s = this.sessions.get(id);
     if (!s || s.acp || s.learning || !s.program || this.learned.has(`${s.harness}\n${s.program}`)) return;
-    const ready = () => s.status === "idle" && !this.retryBusy(s) && !s.agyHolding && s.codexLook === null && !this.stillWaiting(s) && !this.choicesNow(s) && inputEmpty(screenRows(s.term, s.rows));
+    const ready = () => s.status === "idle" && !this.retryBusy(s) && !s.agyHolding && s.codexLook === null && !this.stillWaiting(s) && !this.choicesNow(s) && inputEmpty(screenRows(s.term, s.rows), s.harness === "claude-code");
     if (!ready()) return;
     s.learning = true;
     s.learnCut = false;
@@ -3421,7 +3506,7 @@ export class TerminalHost {
       // The `/` out again; once more if its list is still up. Not over what was typed in meanwhile (`learnCut` took it out).
       try {
         for (let i = 0; i < 2 && !s.learnCut && this.sessions.has(id) && s.status !== "exited"; i++) {
-          if (i > 0 && inputEmpty(screenRows(s.term, s.rows))) break;
+          if (i > 0 && inputEmpty(screenRows(s.term, s.rows), s.harness === "claude-code")) break;
           this.typed(this.live(id), "\x7f");
           await pause(200);
         }

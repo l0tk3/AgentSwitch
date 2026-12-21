@@ -173,13 +173,41 @@ export function agyRatingOnScreen(lines: readonly string[], statusLine?: string)
   return false;
 }
 
-/** Whether Antigravity's input line (`>`) is on screen and empty, has non-dim text typed in it, or is not visible. */
+/** Whether Antigravity's input line (`>`) is on screen and empty, has non-dim text typed in it, or is not visible.
+ *  In its split view the input sits in the right pane behind a `│` border, inside a box whose bottom border is the
+ *  row just above the status line:
+ *      … │ ────────────────
+ *      … │ > typed…
+ *      … │ ────────────────
+ *      ? all keys · alt+[ list │ model
+ *  Transcript rows can look like `│ > [Room …]` or `│ > ↑ N more lines`; only the row sandwiched between two borders
+ *  is the input. Other full-screen views (Agent View search/list) put a transcript preview above a bottom border with
+ *  no top border next to it, so they have no input box. Without a bordered box (the older single-pane view) fall back
+ *  to a prompt at the line start. */
+const AGY_INPUT_BOTTOM_BORDER = /^(?:([\s\S]*)[│|]\s*)?─{4,}\s*$/u;
+const AGY_INPUT_PROMPT_AT_START = /^\s*>(?:\s|$)/u;
+function agyBorderedInputState(top: ScreenRow | undefined, input: ScreenRow | undefined, bottom: ScreenRow): InputState | null {
+  const bm = AGY_INPUT_BOTTOM_BORDER.exec(bottom.text);
+  if (!bm) return null;
+  if (!top || !AGY_INPUT_BOTTOM_BORDER.test(top.text)) return null;
+  if (!input) return "missing";
+  const divider = bm[1] !== undefined ? bm[1]!.length : -1;
+  let start = divider >= 0 && /[│|]/.test(input.text[divider] ?? "") ? divider + 1 : 0;
+  while (start < input.text.length && /\s/u.test(input.text[start]!)) start++;
+  if (input.text[start] === ">" && (start + 1 >= input.text.length || /\s/u.test(input.text[start + 1]!))) start++;
+  for (let x = start; x < input.text.length; x++) if (input.text[x]!.trim() && !input.dim[x]) return "draft";
+  return "empty";
+}
 export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): InputState {
   // When the bottom rating prompt replaces the input box, do not scan up into prior `> user message` history as draft.
   if (agyRatingOnScreen(rows.map((r) => r.text), statusLine)) return "missing";
+  if (rows.length >= 2 && AGY_INPUT_BOTTOM_BORDER.test(rows[rows.length - 2]!.text)) {
+    const bordered = agyBorderedInputState(rows[rows.length - 4], rows[rows.length - 3], rows[rows.length - 2]!);
+    return bordered ?? "missing";
+  }
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    const m = /^\s*>(?:\s|$)/u.exec(row.text);
+    const m = AGY_INPUT_PROMPT_AT_START.exec(row.text);
     if (!m) continue;
     for (let x = m[0].length; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x]) return "draft";
     return "empty";
@@ -187,8 +215,8 @@ export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): 
   return "missing";
 }
 
-/** Its input line is on the screen and holds nothing typed: the last row that begins with its mark (`>`), with
- *  nothing after it but dim words (in `auto` it names the mode there). */
+/** Its input line is on the screen and holds nothing typed: the input row above the bottom border (split view), or
+ *  the last row that begins with its mark (`>`), with nothing after it but dim words (in `auto` it names the mode there). */
 export function agyInputEmpty(rows: readonly ScreenRow[]): boolean {
   return agyInputState(rows) === "empty";
 }

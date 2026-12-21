@@ -8,14 +8,14 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureLocalToken, LocalAuth } from "../src/api/localAuth.js";
 import { buildDaemon, listenLocal, type DaemonConfig } from "../src/daemon.js";
 import { remoteAllowed } from "../src/remote/routes.js";
 import { markRemote } from "../src/core/caller.js";
 import { registerDevice } from "../src/remote/devices.js";
 import { folderFiles, matchFiles } from "../src/terminals/files.js";
-import { answerText, askQuestions, checkPicks, cleanTitle, fellBack, goesOnWith, meaningfulTitle, permissionSummary, piTool, safeCut, TerminalHost, terminalName, type Launcher, type TerminalEvent, compactingOnScreen, codexCompactingOnScreen, workingOnScreen, choicesOnScreen, printedSince, isAgentCommand, commandRows, inputEmpty, screenRows, modeOnScreen, suggestionOnScreen, type ScreenRow } from "../src/terminals/host.js";
+import { answerText, askQuestions, checkPicks, cleanTitle, fellBack, goesOnWith, meaningfulTitle, permissionSummary, piTool, safeCut, TerminalHost, terminalName, type Launcher, type TerminalEvent, compactingOnScreen, codexCompactingOnScreen, workingOnScreen, choicesOnScreen, printedSince, isAgentCommand, commandRows, inputEmpty, inputState, screenRows, modeOnScreen, suggestionOnScreen, SAY_BLOCK_REASONS, type ScreenRow } from "../src/terminals/host.js";
 import { DEFAULT_STYLE } from "../src/terminals/style.js";
 import { keySequence, replyBytes } from "../src/terminals/keys.js";
 import { agentLauncher, claudeHookSettings, CODEX_ATTENTION, codexRoomArgs, HOOK_SCRIPT, ROOM_KIT_SCRIPT, withoutParentSession } from "../src/terminals/launch.js";
@@ -1490,6 +1490,106 @@ describe("terminal host", () => {
     expect(inputEmpty([row("no input line here")])).toBe(false);
   });
 
+  it("reads Claude Code's truecolor prompt suggestion as empty, and Codex ultra's bordered » input without a transcript › row (T12, T13)", () => {
+    const row = (text: string, dimFrom = Infinity, ghostFrom = Infinity) => ({ text, dim: [...text].map((_, i) => i >= dimFrom), ghost: [...text].map((_, i) => i >= ghostFrom) });
+    // Claude Code's suggestion is #5f5f5f truecolor: `ghost`; only claude-code counts it as empty, not a draft.
+    const ghost = row("❯ add both", Infinity, 2);
+    expect(inputState([ghost], true)).toBe("empty");
+    expect(inputState([ghost])).toBe("draft");
+    expect(inputState([row("❯ add both")], true)).toBe("draft");
+    expect(suggestionOnScreen([ghost])).toBe("add both");
+    expect(suggestionOnScreen([row("❯ add more", Infinity, 6)])).toBeNull();
+    expect(suggestionOnScreen([row("│ ❯ add both", Infinity, 4)])).toBe("add both");
+    // screenRows marks the color off the xterm cells (isFgRGB true, 0x5f5f5f).
+    const text = "❯ add both";
+    const cell = (ch: string, isGhost: boolean) => ({ getChars: () => ch, getWidth: () => 1, isDim: () => false, isFgRGB: () => isGhost, getFgColor: () => (isGhost ? 0x5f5f5f : 0) });
+    const line = { getCell: (x: number) => cell(text[x] ?? " ", x >= 2) };
+    const term = { rows: 1, cols: text.length, buffer: { active: { baseY: 0, getLine: (y: number) => (y === 0 ? line : undefined) } } } as unknown as Parameters<typeof screenRows>[0];
+    expect(screenRows(term, 5)).toEqual([{ text, dim: [...text].map(() => false), ghost: [...text].map((_, i) => i >= 2) }]);
+
+    // Codex ultra: a transcript row at the top beginning `› [Room …]` must not be taken for the input.
+    const t0 = "› [Room pipeline×训练 对接 · #970]";
+    const transcript: ScreenRow = { text: t0, dim: [...t0].map((_, i) => i < 2), ghost: [...t0].map(() => false) };
+    expect(inputState([transcript, ...Array.from({ length: 12 }, (_, i) => row(`  history ${i}`))])).toBe("missing");
+    const rule = "─".repeat(40);
+    const box = (input: ScreenRow | string, extra: ScreenRow[] = []) => [
+      transcript,
+      ...Array.from({ length: 20 }, (_, i) => row(`  line ${i}`)),
+      row(rule),
+      typeof input === "string" ? row(input) : input,
+      ...extra,
+      row(rule),
+      row("  GPT-6.3-Astra ultra · /mnt/sda2/Project/quic-fingerprint/flow_transcriptor"),
+      row("  ← for agents · ? for shortcuts"),
+    ];
+    expect(inputState(box(row("» Ask Codex to do anything", 2)))).toBe("empty");
+    expect(inputState(box(row("» half a thought")))).toBe("draft");
+    // A wrapped draft on a row inside the borders is a draft too.
+    expect(inputState([row(rule), row("» "), row("  half a thought"), row(rule), row("  status")])).toBe("draft");
+    // The prompt row inside the borders is the only one read, even when the transcript above looks the same.
+    expect(inputState(box(row("» ", 2)))).toBe("empty");
+  });
+
+  it("takes Claude Code's truecolor suggestion and Codex ultra's bordered input for empty on the real screen (T12, T13)", async () => {
+    const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true) });
+    closers.push(() => host.closeAll());
+    const claude = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
+    const codex = await host.spawn({ harness: "codex", cwd: tmpdir() });
+    const tokenOf = (id: string) => (host as unknown as { sessions: Map<string, { hookToken: string }> }).sessions.get(id)!.hookToken;
+    await until(() => host.get(claude.id)!.title === "fake agent" && host.get(codex.id)!.title === "fake agent");
+    host.write(claude.id, "ghost\r");
+    await until(() => host.screen(claude.id).rows.some((r) => r.includes("add both")));
+    await host.hook(claude.id, tokenOf(claude.id), { event: "Stop", payload: {} });
+    expect(host.sayBlocked(claude.id)).toBeNull();
+    host.write(claude.id, "typed real draft\r");
+    await until(() => host.screen(claude.id).rows.some((r) => r.includes("real draft")));
+    await host.hook(claude.id, tokenOf(claude.id), { event: "Stop", payload: {} });
+    expect(host.sayBlocked(claude.id)).toBe("输入框里有字");
+    host.write(codex.id, "codex-ultra\r");
+    await until(() => host.screen(codex.id).rows.some((r) => r.includes("Ask Codex to do anything")));
+    await host.hook(codex.id, tokenOf(codex.id), { event: "Stop", payload: {} });
+    expect(host.sayBlocked(codex.id)).toBeNull();
+  });
+
+  it("submits text as a paste, waits, then sends Enter separately; ACP keeps its one reply and say blocks overlaps (T11)", async () => {
+    const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true) });
+    closers.push(() => host.closeAll());
+    const info = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
+    await until(() => host.get(info.id)!.title === "fake agent");
+    host.write(info.id, "setup-done\r");
+    await until(() => host.screen(info.id).rows.some((r) => /^❯\s*$/u.test(r)));
+    const token = (host as unknown as { sessions: Map<string, { hookToken: string }> }).sessions.get(info.id)!.hookToken;
+    await host.hook(info.id, token, { event: "Stop", payload: {} });
+    const writes: { data: string; at: number }[] = [];
+    vi.spyOn(host, "write").mockImplementation((_id, data) => { writes.push({ data, at: Date.now() }); });
+    await host.writeSubmit(info.id, "hello\nworld", true);
+    expect(writes.map((w) => w.data)).toEqual(["\x1b[200~hello\nworld\x1b[201~", "\r"]);
+    expect(writes[1]!.at - writes[0]!.at).toBeGreaterThanOrEqual(150);
+    writes.length = 0;
+    await host.writeSubmit(info.id, "plain", false);
+    expect(writes.map((w) => w.data)).toEqual(["plain", "\r"]);
+    // ACP still sends one reply with Enter, no wait.
+    writes.length = 0;
+    const session = (host as unknown as { sessions: Map<string, { acp: boolean }> }).sessions.get(info.id)!;
+    const before = session.acp;
+    session.acp = true;
+    await host.writeSubmit(info.id, "acp text");
+    expect(writes.map((w) => w.data)).toEqual(["\x1b[200~acp text\x1b[201~\r"]);
+    session.acp = before;
+    // say() marks the submit window and refuses an overlapping say(); poke() also uses writeSubmit.
+    writes.length = 0;
+    expect(host.sayBlocked(info.id)).toBeNull();
+    const first = host.say(info.id, "first message");
+    expect(host.sayBlocked(info.id)).toBe(SAY_BLOCK_REASONS.sending);
+    expect(await host.say(info.id, "second message")).toBe(false);
+    expect(await first).toBe(true);
+    expect(writes.map((w) => w.data)).toEqual(["first message", "\r"]);
+    expect(host.sayBlocked(info.id)).toBeNull();
+    writes.length = 0;
+    expect(await host.poke(info.id, "poked")).toEqual({ given: true });
+    expect(writes.map((w) => w.data)).toEqual(["poked", "\r"]);
+  });
+
   it("goes on with a Chat Room's waiting messages when a turn ends: Claude Code as added context, Codex as the reason not to stop (docs/chatroom-v0.md §12)", async () => {
     const waiting = new Map<string, string>();
     const told: string[] = [];
@@ -1772,6 +1872,40 @@ describe("terminal host", () => {
       .toEqual({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "denied by AgentSwitch" } });
     expect(await host.hook(info.id, token, { event: "PreToolUse", payload: { tool_name: "Bash", tool_input: { command: "ls" } } })).toBeNull();
     expect(host.get(info.id)!.status).toBe("working");
+  });
+
+  it("lets a PermissionRequest through in bypass mode, keeps the protected-path floor, and still asks outside it (#766)", async () => {
+    const asked: { tool: string; input: Record<string, unknown>; cwd: string }[] = [];
+    const floor = (tool: string, input: Record<string, unknown>, cwd: string): string | null => {
+      asked.push({ tool, input, cwd });
+      return tool === "mcp__fs__write" && String(input.path).startsWith("/etc") ? "protected path: /etc" : null;
+    };
+    const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true), floor });
+    closers.push(() => host.closeAll());
+    const info = await host.spawn({ harness: "claude-code", cwd: tmpdir(), mode: "bypass" });
+    const token = (host as unknown as { sessions: Map<string, { hookToken: string }> }).sessions.get(info.id)!.hookToken;
+    const hook = (event: string, payload: Record<string, unknown>) => host.hook(info.id, token, { event, payload });
+    await hook("UserPromptSubmit", { permission_mode: "bypassPermissions", prompt: "go" });
+    // An MCP tool asks through a hook even in bypass mode: allowed at once, no card.
+    expect(await hook("PermissionRequest", { tool_name: "mcp__fs__read", tool_input: { path: "/tmp/a" }, permission_mode: "bypassPermissions" }))
+      .toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+    expect(asked).toEqual([{ tool: "mcp__fs__read", input: { path: "/tmp/a" }, cwd: info.cwd }]);
+    expect(host.get(info.id)!.permissions).toEqual([]);
+    // The floor still refuses a protected path first.
+    expect(await hook("PermissionRequest", { tool_name: "mcp__fs__write", tool_input: { path: "/etc/passwd" } }))
+      .toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: "protected path: /etc" } } });
+    expect(host.get(info.id)!.permissions).toEqual([]);
+    // No tool_input: the floor sees {}.
+    expect(await hook("PermissionRequest", { tool_name: "mcp__x" })).toMatchObject({ hookSpecificOutput: { decision: { behavior: "allow" } } });
+    expect(asked.at(-1)!.input).toEqual({});
+    // auto / manual are unchanged: the request still opens a card and waits for an answer.
+    await hook("UserPromptSubmit", { permission_mode: "auto", prompt: "go" });
+    const gone = new AbortController();
+    const pending = host.hook(info.id, token, { event: "PermissionRequest", payload: { tool_name: "mcp__fs__read", tool_input: { path: "/tmp/a" } } }, gone.signal);
+    await until(() => host.get(info.id)!.permissions.length === 1);
+    expect(host.get(info.id)!.status).toBe("waiting");
+    gone.abort();
+    expect(await pending).toBeNull();
   });
 
   it("owns only the session it started: a fork's new one, never the original or one `/resume`d inside it", async () => {
@@ -2499,6 +2633,31 @@ describe("terminals over HTTP", () => {
     const late = follow(base, token, id, "?view=record");
     await until(() => late.some((e) => e.event === "sent"));
     expect(late.find((e) => e.event === "sent")!.data.replies).toMatchObject([{ text: "hello there" }]);
+  });
+
+  it("enters a submitted input through writeSubmit, and a non-submitted one without Enter (T11)", async () => {
+    const { cwd, call, daemon } = await start();
+    const id = (await call("POST", "/terminals", { harness: "claude-code", cwd })).json.terminal.id as string;
+    const host = daemon.terminals!;
+    await until(() => host.screen(id).rows.some((r) => r.includes("fake agent ready")));
+    const writes: string[] = [];
+    const realWrite = host.write.bind(host);
+    vi.spyOn(host, "write").mockImplementation((tid, data) => { writes.push(data); realWrite(tid, data); });
+    const submit = vi.spyOn(host, "writeSubmit");
+    expect((await call("POST", `/terminals/${id}/input`, { text: "sent by phone", seal: false })).status).toBe(200);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit.mock.calls[0]!.slice(0, 3)).toEqual([id, "sent by phone", false]);
+    expect(writes).toContain("sent by phone");
+    expect(writes.at(-1)).toBe("\r");
+    // One of the agent's own commands still goes through host.command.
+    submit.mockClear(); writes.length = 0;
+    expect((await call("POST", `/terminals/${id}/input`, { text: "/status", seal: false })).status).toBe(200);
+    expect(submit).not.toHaveBeenCalled();
+    // Without submit, the text is written once with no Enter.
+    writes.length = 0;
+    expect((await call("POST", `/terminals/${id}/input`, { text: "not sent", submit: false, seal: false })).status).toBe(200);
+    expect(writes).toEqual(["not sent"]);
+    vi.restoreAllMocks();
   });
 
   it("a reply is typed as written, whatever an older screen asks for", async () => {

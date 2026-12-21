@@ -219,7 +219,7 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
     expect(host.get(agy.id)!.sayBlocked).toBeNull();
 
     delivery.look();
-    await until(() => outText(agyEvents).includes("请处理这条消息"));
+    await until(() => outText(agyEvents).includes("请处理这条消息") && store.get(room.id)!.receipts[1]?.[agySeat.handle] === "delivered");
     expect(store.get(room.id)!.receipts[1]?.[agySeat.handle]).toBe("delivered");
   });
 
@@ -256,7 +256,7 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
     expect(info.sayBlocked).toBeNull();
 
     await kit.call(lead.id, "room_post", { text: "@agy 正常闲置投递" });
-    await until(() => outText(agyEvents).includes("正常闲置投递"));
+    await until(() => outText(agyEvents).includes("正常闲置投递") && store.get(room.id)!.receipts[1]?.[agySeat.handle] === "delivered");
     expect(store.get(room.id)!.receipts[1]?.[agySeat.handle]).toBe("delivered");
   });
 

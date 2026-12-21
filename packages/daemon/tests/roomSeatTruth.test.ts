@@ -172,6 +172,15 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     host.write(agy.id, "agy-answer\r");
     await until(() => host.screen(agy.id).rows.some((r) => r.includes("pong")));
     expect(seatLive(host.get(agy.id))?.sayBlocked).toBeUndefined();
+
+    // 5. Agent View search overlay (0bd3675b, 2026-12-20): no input box on screen -> "屏幕上没看到输入框", not draft.
+    host.write(agy.id, "agy-agent-view\r");
+    await until(() => host.screen(agy.id).rows.some((r) => r.includes("No matching conversations")));
+    expect(seatLive(host.get(agy.id))).toMatchObject({ state: "idle", sayBlocked: SAY_BLOCK_REASONS.noInput });
+    expect(await host.say(agy.id, "blocked-by-agent-view")).toBe(false);
+    host.write(agy.id, "agy-answer\r");
+    await until(() => host.screen(agy.id).rows.some((r) => r.includes("pong")) && !host.screen(agy.id).rows.some((r) => r.includes("No matching conversations")));
+    expect(seatLive(host.get(agy.id))?.sayBlocked).toBeUndefined();
   }, 20_000);
 
   it("reports auto-retry in flight and post-turn confirmation holds (codexLook, agyHolding), then delivers when settled", async () => {
