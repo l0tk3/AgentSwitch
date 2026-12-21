@@ -353,7 +353,7 @@ struct LiveCard: View {
                 .foregroundColor(LiveLook.waiting)
         case .question(_, let text, _)?:
             // Answered in its terminal: the question's words, or what the service says it waits for.
-            return Text(text.isEmpty ? row.step : text).font(.system(size: 13)).foregroundColor(LiveLook.waiting)
+            return Text(LiveSnapshot.Ask.questionLine(text, step: row.step)).font(.system(size: 13)).foregroundColor(LiveLook.waiting)
         case nil:
             return Text(row.step).font(.system(size: 13)).foregroundColor(row.needsYou ? LiveLook.waiting : LiveLook.ink2)
         }

@@ -298,6 +298,14 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(try ask(#"{"kind":"form","id":"q4","tool":"Bash","target":"ls"}"#), .question(id: "q4", text: "", options: []))
         XCTAssertEqual(try ask(#"{"id":"p5","tool":"Bash","target":"ls","where":"~"}"#), .decide(id: "p5", tool: "Bash", target: "ls", place: "~"))
         XCTAssertEqual(try ask(#"{"kind":"permission","id":"p6","tool":"Bash","target":"npm test","where":"~/w"}"#), .decide(id: "p6", tool: "Bash", target: "npm test", place: "~/w"))
+        // Only an ask with no kind at all is an old service's; blanks around a tool are not a tool (review #3934).
+        XCTAssertEqual(try ask(#"{"kind":null,"id":"q7","tool":"Bash"}"#), .question(id: "q7", text: "", options: []))
+        XCTAssertEqual(try ask(#"{"kind":42,"id":"q8","tool":"Bash"}"#), .question(id: "q8", text: "", options: []))
+        XCTAssertEqual(try ask(#"{"kind":"permission","id":"q9","tool":" "}"#), .question(id: "q9", text: "", options: []))
+        XCTAssertEqual(try ask(#"{"kind":"permission","id":"q10","tool":" AskUserQuestion "}"#), .question(id: "q10", text: "", options: []))
+        XCTAssertEqual(LiveSnapshot.Ask.questionLine("", step: ""), "它在问你问题")
+        XCTAssertEqual(LiveSnapshot.Ask.questionLine("", step: "等你处理"), "等你处理")
+        XCTAssertEqual(LiveSnapshot.Ask.questionLine("用哪个？", step: "等你处理"), "用哪个？")
 
         // Nor is it ever sent as an answer to a permission.
         let stub = StubTransport { _ in (200, #"{"ok":true}"#) }

@@ -43,6 +43,11 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
             }
         }
 
+        /// What a question card says it asks: its words, else what the row says it waits for, else that it asks.
+        public static func questionLine(_ text: String, step: String) -> String {
+            !text.isEmpty ? text : !step.isEmpty ? step : "它在问你问题"
+        }
+
         /// The tool by which an agent asks the user, which a permission from a service may carry when it could not read
         /// the question (Claude Code's).
         static let askTool = "AskUserQuestion"
@@ -108,11 +113,13 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
             if c.contains(.ask), try !c.decodeNil(forKey: .ask) {
                 let a = try c.nestedContainer(keyedBy: AskKeys.self, forKey: .ask)
                 let askID = try a.decode(String.self, forKey: .id)
-                // A permission only as such (a service before kinds sent none): one of a kind not known, with no tool,
-                // or with the question's tool is put to you in its terminal, never as Allow or Deny (review #3922).
-                let kind = (try? a.decodeIfPresent(String.self, forKey: .kind)) ?? "permission"
+                // A permission only as such: its kind says so, or it has none at all (a service before kinds); a kind
+                // null, not a word or not known, no tool (blanks are none), or the question's tool is put to you in its
+                // terminal, never as Allow or Deny (review #3922, #3934).
+                let kind: String? = a.contains(.kind) ? (try? a.decode(String.self, forKey: .kind)) : "permission"
                 let tool = (try? a.decodeIfPresent(String.self, forKey: .tool)) ?? ""
-                if kind == "permission", !tool.isEmpty, tool != Ask.askTool {
+                let bare = tool.trimmingCharacters(in: .whitespacesAndNewlines)
+                if kind == "permission", !bare.isEmpty, bare != Ask.askTool {
                     ask = .decide(id: askID, tool: tool, target: (try? a.decodeIfPresent(String.self, forKey: .target)) ?? "",
                                   place: (try? a.decodeIfPresent(String.self, forKey: .where)) ?? "")
                 } else {

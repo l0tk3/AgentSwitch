@@ -229,13 +229,23 @@ struct IslandContent: View {
         }
     }
 
+    /// What a waiting row waits for: a permission your yes or no, a question your answer, anything else (a list on its
+    /// screen, a question the service could not read) you (review #3934).
+    private func waitsFor(_ row: LiveSnapshot.Row) -> String {
+        switch row.ask {
+        case .decide?: return "等你批准"
+        case .question?: return "等你回答"
+        case nil: return "等你处理"
+        }
+    }
+
     private func askRow(_ row: LiveSnapshot.Row) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
                 avatar(row)
                 VStack(alignment: .leading, spacing: 1) {
                     who(row)
-                    Text("\(row.ask.flatMap { if case .question = $0 { "等你回答" } else { nil } } ?? "等你批准") · \(LiveLook.clock(since: row.startedAt, now: now))")
+                    Text("\(waitsFor(row)) · \(LiveLook.clock(since: row.startedAt, now: now))")
                         .font(.system(size: 12)).foregroundStyle(LiveLook.waiting)
                 }
                 Spacer(minLength: 0)
@@ -260,7 +270,7 @@ struct IslandContent: View {
             } else if case .question(_, let text, let options)? = row.ask {
                 // A question is answered in its terminal: its words and choices, and the way there (user #3917).
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(text.isEmpty ? row.step : text).font(.system(size: 12.5)).foregroundStyle(LiveLook.ink).lineLimit(4).truncationMode(.tail)
+                    Text(LiveSnapshot.Ask.questionLine(text, step: row.step)).font(.system(size: 12.5)).foregroundStyle(LiveLook.ink).lineLimit(4).truncationMode(.tail)
                     ForEach(Array(options.prefix(4).enumerated()), id: \.offset) { i, option in
                         Text("\(i + 1). \(option)").font(.system(size: 11.5)).foregroundStyle(LiveLook.ink2).lineLimit(1).truncationMode(.tail)
                     }
