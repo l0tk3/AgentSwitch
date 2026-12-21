@@ -46,8 +46,16 @@ jobs:
           unset MAC_CERT_PASSWORD
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
           rm -f "$RUNNER_TEMP/cert.p12"
+          # The intermediate the certificate is issued by (Developer ID G2), which the runner lacks: without it the
+          # identity is not trusted, not "valid" (the first try, 2026-12-22). Apple's, checked against its SHA-256.
+          curl -fsSLo "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  $RUNNER_TEMP/DeveloperIDG2CA.cer" | shasum -a 256 -c -
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc"
           identity="$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
-          [ -n "$identity" ] || { echo "no Developer ID Application identity in MAC_CERT_P12" >&2; exit 1; }
+          if [ -z "$identity" ]; then
+            echo "no valid Developer ID Application identity in MAC_CERT_P12 ($(security find-identity -p codesigning "$kc" | grep -c 'Developer ID Application' || true) found, not valid)" >&2
+            exit 1
+          fi
           echo "SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: build-app.sh (Developer ID, hardened runtime)
