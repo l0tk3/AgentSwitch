@@ -49,6 +49,14 @@ describe("Codex at ultra effort (» for ›)", () => {
     expect(inputState([behind("  │ › Ask Codex to do anything", false)])).toBe("empty");
     expect(inputState([row("  │ » hi")])).toBe("draft");
   });
+  it("an indented old message under an error is not the error's wrapped tail (review #3892)", () => {
+    for (const prefix of ["  › ", "  » ", "  │ › "]) {
+      const text = `${prefix}old question`, at = prefix.search(/[›»]/u);
+      const lines = [row("■ 503 Service Unavailable"), row(text, (i) => i === at), rule, placeholder("»"), rule];
+      expect(codexErrorOnScreen(lines)).toBeNull();
+    }
+    expect(codexErrorOnScreen([row("■ 503 Service Unavailable"), row("  still offline"), rule, placeholder("»"), rule])).toBe("503 Service Unavailable still offline");
+  });
   it("what a command printed stops at the » input", () => {
     const before = ["› old", "» Ask Codex to do anything"];
     const after = ["› old", "• Model changed to gpt-6.3-astra ultra", "» Ask Codex to do anything", "  ← for agents · ? for shortcuts"];

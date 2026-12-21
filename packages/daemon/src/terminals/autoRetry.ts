@@ -97,6 +97,8 @@ export function codexErrorOnScreen(lines: readonly (string | { readonly text: st
   let head = content.length - 1;
   while (head > 0 && content.length - 1 - head < 4 && !CODEX_ERROR.test(content[head]!.text.trim())) {
     if (content[head]!.index - content[head - 1]!.index !== 1 || !CODEX_ERROR_WRAP.test(content[head]!.text)) return null;
+    // A message's row (`  » …`, `  │ › …`), dim or not, is never the error's wrapped tail: no dim asked here (review #3892).
+    if (inputMarkEnd(content[head]!.text) >= 0) return null;
     head -= 1;
   }
   const m = CODEX_ERROR.exec(content[head]!.text.trim());
