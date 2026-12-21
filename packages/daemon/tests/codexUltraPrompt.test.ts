@@ -42,6 +42,16 @@ describe("Codex at ultra effort (» for ›)", () => {
     expect(inputState([rule, placeholder("»"), rule, row("! old", (i) => i < 1)])).toBe("empty");
   });
 
+  it("a line of Shell mode's command under its ! reads missing, empty or not; the input's own second line does not (review #3918, #3919)", () => {
+    const below = [rule, row("  GPT-6.3-Astra ultra · ~/work"), row("                                    Shell mode")];
+    // As real Codex 0.177.3 drew it at 80 columns: `! example`, a pasted line `  › other` (#3918).
+    expect(inputState([...history, rule, row("! example"), row("  › other"), ...below])).toBe("missing");
+    // At 36 columns the pasted line held only `› `: `  ›` (#3919).
+    expect(inputState([...history, rule, row("! example"), row("  ›"), ...below])).toBe("missing");
+    // The agent's input on two lines is still its input, with something in it.
+    expect(inputState([...history, rule, row("› first line"), row("  second line"), rule, ...footer])).toBe("draft");
+  });
+
   it("old messages and Shell mode's ! (no input mark on screen) read missing", () => {
     expect(inputState([...history, rule, row("!"), rule, row("                                    Shell mode")])).toBe("missing");
   });
