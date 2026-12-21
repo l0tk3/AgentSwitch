@@ -73,7 +73,10 @@ final class DispatchMarkdownTests: XCTestCase {
     }
 
     func testBoldBesideChinesePunctuation() {
-        for (source, bold) in [("**未解决阻塞。**本次只读查询", "未解决阻塞。"), ("结论是**「正常」**。", "「正常」")] {
+        for (source, bold) in [("**未解决阻塞。**本次只读查询", "未解决阻塞。"), ("结论是**「正常」**。", "「正常」"),
+                               // Code at the bold's end, then punctuation or a letter (user #3826).
+                               ("编号 **`pbw-a8875ce8`**；下一步", "pbw-a8875ce8"), ("**都已识别为 `none`**：读出", "都已识别为 none"),
+                               ("维护 **1 个 `config.yaml`**(放进", "1 个 config.yaml"), ("**`x`**中文", "x")] {
             let out = DispatchMarkdown.inline(source)
             let text = String(out.characters)
             XCTAssertFalse(text.contains("*"), text)

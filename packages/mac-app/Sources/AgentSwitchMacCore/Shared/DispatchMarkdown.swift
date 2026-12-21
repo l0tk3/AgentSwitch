@@ -128,8 +128,10 @@ public enum DispatchMarkdown {
     /// `**未解决阻塞。**本次`: CommonMark does not close a `**` that follows punctuation and precedes a letter (or open
     /// one the other way round), which Chinese text does all the time. A zero-width space between the punctuation and
     /// the `**` makes it count (it is neither space nor punctuation); inline() takes it out again.
-    private static let closingAfterPunctuation = try! NSRegularExpression(pattern: #"(\p{P})(\*\*)(?=[^\s\p{P}*])"#)
-    private static let openingBeforePunctuation = try! NSRegularExpression(pattern: #"(?<=[^\s\p{P}*])(\*\*)(\p{P})"#)
+    /// Punctuation as CommonMark has it: Unicode's, and all of ASCII's — `$+<=>^`|~` are symbols to Unicode, and a
+    /// backtick read as a letter put a space after `**`…`code`**` before `；` and broke a bold that was fine (user #3826).
+    private static let closingAfterPunctuation = try! NSRegularExpression(pattern: #"([\p{P}$+<=>^`|~])(\*\*)(?=[^\s\p{P}$+<=>^`|~*])"#)
+    private static let openingBeforePunctuation = try! NSRegularExpression(pattern: #"(?<=[^\s\p{P}$+<=>^`|~*])(\*\*)([\p{P}$+<=>^`|~])"#)
 
     static func cjkEmphasis(_ text: String) -> String {
         guard text.contains("**") else { return text }

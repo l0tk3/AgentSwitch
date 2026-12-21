@@ -92,9 +92,11 @@ object Markdown {
      * `**未解决阻塞。**本次`: CommonMark does not close a `**` that follows punctuation and precedes a letter (or open
      * one the other way round), which Chinese text does all the time. A zero-width space between the punctuation and
      * the `**` makes it count (it is neither space nor punctuation); inline() takes it out again.
+     * Punctuation as CommonMark has it: Unicode's, and all of ASCII's — `$+<=>^`|~` are symbols to Unicode, and a
+     * backtick read as a letter put a space after `**`…`code`**` before `；` and broke a bold that was fine (user #3826).
      */
-    private val closingAfterPunctuation: Pattern = unicodePattern("(\\p{P})(\\*\\*)(?=[^\\s\\p{P}*])")
-    private val openingBeforePunctuation: Pattern = unicodePattern("(?<=[^\\s\\p{P}*])(\\*\\*)(\\p{P})")
+    private val closingAfterPunctuation: Pattern = unicodePattern("([\\p{P}\$+<=>^`|~])(\\*\\*)(?=[^\\s\\p{P}\$+<=>^`|~*])")
+    private val openingBeforePunctuation: Pattern = unicodePattern("(?<=[^\\s\\p{P}\$+<=>^`|~*])(\\*\\*)([\\p{P}\$+<=>^`|~])")
 
     internal fun cjkEmphasis(text: String): String {
         if (!text.contains("**")) return text
