@@ -281,4 +281,28 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(sent, [#"POST /terminals/k%201/permissions/p1 {"decision":"allow"}"#, #"POST /terminals/k2/permissions/p2 {"decision":"deny"}"#],
                        "a row with nothing to allow sends nothing")
     }
+
+    /// A question the agent asks is put to you as a question, answered in its terminal: never as Allow or Deny (user
+    /// #3917: the Mac's card showed an empty 同意/拒绝 for it). So is any ask not plainly a permission (review #3922): a
+    /// permission with the question's tool (a service that could not read the question), one with no tool, a kind
+    /// not known. A service from before kinds, with a tool, is still a permission.
+    func testAQuestionIsNeverAllowOrDeny() async throws {
+        func ask(_ json: String) throws -> LiveSnapshot.Ask? {
+            let row = #"{"rows":[{"id":"k1","kind":"terminal","title":"t","step":"等你处理","startedAt":0,"needsYou":true,"ask":"# + json + #"}],"ended":[]}"#
+            return try JSONDecoder().decode(LiveSnapshot.self, from: Data(row.utf8)).rows.first?.ask
+        }
+        XCTAssertEqual(try ask(#"{"kind":"question","id":"q1","questionId":"","text":"用哪个数据库？","options":["Postgres","SQLite"],"answerable":false}"#),
+                       .question(id: "q1", text: "用哪个数据库？", options: ["Postgres", "SQLite"]))
+        XCTAssertEqual(try ask(#"{"kind":"permission","id":"q2","tool":"AskUserQuestion","target":"","where":"~/w"}"#), .question(id: "q2", text: "", options: []))
+        XCTAssertEqual(try ask(#"{"kind":"permission","id":"q3","tool":"","target":"","where":"~/w"}"#), .question(id: "q3", text: "", options: []))
+        XCTAssertEqual(try ask(#"{"kind":"form","id":"q4","tool":"Bash","target":"ls"}"#), .question(id: "q4", text: "", options: []))
+        XCTAssertEqual(try ask(#"{"id":"p5","tool":"Bash","target":"ls","where":"~"}"#), .decide(id: "p5", tool: "Bash", target: "ls", place: "~"))
+        XCTAssertEqual(try ask(#"{"kind":"permission","id":"p6","tool":"Bash","target":"npm test","where":"~/w"}"#), .decide(id: "p6", tool: "Bash", target: "npm test", place: "~/w"))
+
+        // Nor is it ever sent as an answer to a permission.
+        let stub = StubTransport { _ in (200, #"{"ok":true}"#) }
+        let client = DaemonClient(port: 4811, transport: stub)
+        try await client.decide(row("k1", waiting: true, ask: .question(id: "q1", text: "用哪个数据库？", options: ["Postgres"])), allow: true)
+        XCTAssertEqual(stub.requests.count, 0)
+    }
 }

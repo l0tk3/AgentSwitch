@@ -330,6 +330,9 @@ struct LiveCard: View {
             if case .decide(_, _, _, let place)? = row.ask, !place.isEmpty {
                 Text(place).mono(11.5).foregroundStyle(LiveLook.ink3).lineLimit(1).truncationMode(.middle).padding(.leading, 43)
             }
+            if case .question(_, _, let options)? = row.ask, !options.isEmpty {
+                Text(options.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(LiveLook.ink3).lineLimit(2).truncationMode(.tail).padding(.leading, 43)
+            }
             if row.needsYou {
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
@@ -348,6 +351,9 @@ struct LiveCard: View {
             // The tool as a short word; what it runs on is a command or a path (code in both looks' reading font).
             return (Text(tool + "  ").font(.system(size: 12.5, weight: .semibold, design: LiveLook.classic ? .default : .monospaced)) + Text(target).font(.system(size: 13)))
                 .foregroundColor(LiveLook.waiting)
+        case .question(_, let text, _)?:
+            // Answered in its terminal: the question's words, or what the service says it waits for.
+            return Text(text.isEmpty ? row.step : text).font(.system(size: 13)).foregroundColor(LiveLook.waiting)
         case nil:
             return Text(row.step).font(.system(size: 13)).foregroundColor(row.needsYou ? LiveLook.waiting : LiveLook.ink2)
         }
@@ -358,7 +364,7 @@ struct LiveCard: View {
         case .decide?:
             LiveButton(title: "Deny") { actions.decide(row, false) }
             LiveButton(title: "Allow", primary: true) { actions.decide(row, true) }
-        case nil:
+        case .question?, nil:
             LiveButton(title: "Open", primary: true) { actions.open(row) }
         }
     }

@@ -235,7 +235,8 @@ struct IslandContent: View {
                 avatar(row)
                 VStack(alignment: .leading, spacing: 1) {
                     who(row)
-                    Text("等你批准 · \(LiveLook.clock(since: row.startedAt, now: now))").font(.system(size: 12)).foregroundStyle(LiveLook.waiting)
+                    Text("\(row.ask.flatMap { if case .question = $0 { "等你回答" } else { nil } } ?? "等你批准") · \(LiveLook.clock(since: row.startedAt, now: now))")
+                        .font(.system(size: 12)).foregroundStyle(LiveLook.waiting)
                 }
                 Spacer(minLength: 0)
             }
@@ -256,6 +257,22 @@ struct IslandContent: View {
                     IslandButton(title: "允许", primary: true) { actions.card.decide(row, true) }
                 }
                 .disabled(pending.contains(row.ask?.id ?? row.id))
+            } else if case .question(_, let text, let options)? = row.ask {
+                // A question is answered in its terminal: its words and choices, and the way there (user #3917).
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(text.isEmpty ? row.step : text).font(.system(size: 12.5)).foregroundStyle(LiveLook.ink).lineLimit(4).truncationMode(.tail)
+                    ForEach(Array(options.prefix(4).enumerated()), id: \.offset) { i, option in
+                        Text("\(i + 1). \(option)").font(.system(size: 11.5)).foregroundStyle(LiveLook.ink2).lineLimit(1).truncationMode(.tail)
+                    }
+                    if options.count > 4 { Text("…").font(.system(size: 11.5)).foregroundStyle(LiveLook.ink3) }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Color.white.opacity(0.08)))
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    IslandButton(title: "去终端回答", primary: true) { actions.card.open(row) }
+                }
             } else {
                 HStack {
                     Text(row.step).font(.system(size: 12.5)).foregroundStyle(LiveLook.ink2).lineLimit(2)

@@ -25,6 +25,8 @@ enum LivePreview {
             ("busy-3", presenter([s.bug, s.downloads, s.browse], now: now)),
             ("terminal", presenter([s.terminal, s.bug], now: now)),
             ("approval", presenter([s.approval], now: now)),
+            // A question the agent asks (user #3917): its words and choices, answered in its terminal; no Allow or Deny.
+            ("question", presenter([s.question, s.bug], now: now)),
             ("more", presenter([s.terminal, s.approval, s.bug, s.downloads, s.browse], now: now)),
             // docs/mesh-v0.md §5.2 跨节点的提醒: a request on another node this Mac uses, beside this Mac's own.
             ("node", presenter([s.onNode, s.terminal], now: now)),
@@ -38,6 +40,7 @@ enum LivePreview {
         let chats: [(String, LivePresenter)] = [
             ("busy", presenter([s.seated(s.bug, "alpha", 0), s.downloads], now: now)),
             ("waiting", presenter([s.seated(s.terminal, "beta", 3), s.bug], now: now)),
+            ("question", presenter([s.seated(s.question, "beta", 3), s.bug], now: now)),
             ("mixed", presenter([s.seated(s.terminal, "beta", 3), s.seated(s.bug, "alpha", 0), s.downloads], now: now, rooms: [s.launch, s.docs])),
             ("rooms", presenter([], now: now, rooms: [s.launch, s.docs])),
             // A room's messages set alpha and beta going (lead #2241): the room's line tells of alpha, beta waits for you.
@@ -101,6 +104,10 @@ enum LivePreview {
             .init(id: "k9", title: "整理发布脚本", step: "Bash: ./release.sh --dry-run", model: "Codex", agent: "codex",
                   startedAt: now - 17, needsYou: true, ask: .decide(id: "p9", tool: "Bash", target: "./release.sh --dry-run", place: "~/Projects/site"), doing: "Allow?",
                   node: .init(id: "7c1e5a90b3d2", name: "Studio"))
+        }
+        var question: LiveSnapshot.Row {
+            .init(id: "k8", title: "迁移用户表", step: "用哪个数据库存会话？", model: "Claude Code", agent: "claude-code", startedAt: now - 25, needsYou: true,
+                  ask: .question(id: "q8", text: "用哪个数据库存会话？", options: ["Postgres（推荐）", "SQLite", "Redis"]), doing: "Answer")
         }
         var approval: LiveSnapshot.Row {
             .init(id: "k6", title: "登录 x.com 发一条动态", step: "浏览器 · 点击", model: "Claude Code", agent: "claude-code", startedAt: now - 130, needsYou: true,

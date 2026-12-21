@@ -32,12 +32,20 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
         /// Allow or deny a terminal's permission request. `target`: the command, file or page; `place`: the folder
         /// it works in.
         case decide(id: String, tool: String, target: String, place: String)
+        /// A question the agent asks (AskUserQuestion, Codex's own): its words and choices, answered in its terminal,
+        /// never by Allow or Deny (user #3917: a question put up an empty 同意/拒绝 card). Also any ask not plainly a
+        /// permission: of a kind not known, or a permission with no tool or one that is a question's.
+        case question(id: String, text: String, options: [String])
 
         public var id: String {
             switch self {
-            case .decide(let id, _, _, _): return id
+            case .decide(let id, _, _, _), .question(let id, _, _): return id
             }
         }
+
+        /// The tool by which an agent asks the user, which a permission from a service may carry when it could not read
+        /// the question (Claude Code's).
+        static let askTool = "AskUserQuestion"
     }
 
     public struct Row: Decodable, Equatable, Sendable, Identifiable {
@@ -82,7 +90,7 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
         }
 
         private enum CodingKeys: String, CodingKey { case id, title, step, model, agent, startedAt, needsYou, ask, doing, node, seat, forRoom }
-        private enum AskKeys: String, CodingKey { case id, tool, target, `where` }
+        private enum AskKeys: String, CodingKey { case kind, id, tool, target, `where`, text, options }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -99,9 +107,18 @@ public struct LiveSnapshot: Decodable, Equatable, Sendable {
             needsYou = try c.decodeIfPresent(Bool.self, forKey: .needsYou) ?? false
             if c.contains(.ask), try !c.decodeNil(forKey: .ask) {
                 let a = try c.nestedContainer(keyedBy: AskKeys.self, forKey: .ask)
-                ask = .decide(id: try a.decode(String.self, forKey: .id), tool: try a.decodeIfPresent(String.self, forKey: .tool) ?? "",
-                              target: try a.decodeIfPresent(String.self, forKey: .target) ?? "",
-                              place: try a.decodeIfPresent(String.self, forKey: .where) ?? "")
+                let askID = try a.decode(String.self, forKey: .id)
+                // A permission only as such (a service before kinds sent none): one of a kind not known, with no tool,
+                // or with the question's tool is put to you in its terminal, never as Allow or Deny (review #3922).
+                let kind = (try? a.decodeIfPresent(String.self, forKey: .kind)) ?? "permission"
+                let tool = (try? a.decodeIfPresent(String.self, forKey: .tool)) ?? ""
+                if kind == "permission", !tool.isEmpty, tool != Ask.askTool {
+                    ask = .decide(id: askID, tool: tool, target: (try? a.decodeIfPresent(String.self, forKey: .target)) ?? "",
+                                  place: (try? a.decodeIfPresent(String.self, forKey: .where)) ?? "")
+                } else {
+                    ask = .question(id: askID, text: (try? a.decodeIfPresent(String.self, forKey: .text)) ?? "",
+                                    options: (try? a.decodeIfPresent([String].self, forKey: .options)) ?? [])
+                }
             } else {
                 ask = nil
             }
