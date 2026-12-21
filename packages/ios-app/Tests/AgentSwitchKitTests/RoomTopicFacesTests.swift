@@ -81,8 +81,10 @@ final class RoomTopicFacesTests: XCTestCase {
     /// Review #2388: the topics are read alone — one begun after a rename does not take the answer of one begun before.
     func testTheTopicsAreReadAlone() async throws {
         let name = LockedBox("小林")
+        let reads = LockedBox(0)
         let transport = FakeTransport { req, _ in
             let now = name.value
+            reads.withLock { $0 += 1 }
             try await Task.sleep(for: .milliseconds(300))
             let body = #"{"topics":[{"room":"r","n":1,"faces":[{"handle":"you","kind":"user","face":null,"avatar":null,"name":"\#(now)"}]}]}"#
             return (Data(body.utf8), httpResponse(req.url))
@@ -91,7 +93,9 @@ final class RoomTopicFacesTests: XCTestCase {
         built.coalescer = ReadCoalescer()
         let api = built
         async let before = api.followedTopics(etag: nil)
-        try await Task.sleep(for: .milliseconds(50))
+        // The rename after the first read has begun, however slow the machine (a CI runner once started it later than
+        // 50 ms: both read 阿木).
+        while reads.value == 0 { try await Task.sleep(for: .milliseconds(5)) }
         name.withLock { $0 = "阿木" }
         let after = try await api.followedTopics(etag: nil)
         let first = try await before
