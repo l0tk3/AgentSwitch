@@ -3,6 +3,7 @@
  *  and distinguishes actual user typing from terminal focus/mouse reports. */
 
 import type { TerminalHarness } from "./host.js";
+import { inputMarkEnd } from "./inputLine.js";
 
 /** What AgentSwitch types into a resting terminal to continue an interrupted turn (no leading `/`, never re-sends the
  *  user's previous prompt). */
@@ -62,8 +63,6 @@ export function isTransientTurnError(raw: string): boolean {
   return TRANSIENT.some((re) => re.test(text));
 }
 
-const CODEX_PROMPT = /^(?:[│|]\s*)?[›❯](?:\s|$)/u;
-const CODEX_EMPTY_PROMPT = /^(?:[│|]\s*)?[›❯]\s*$/u;
 const CODEX_RULE = /^[─━]{4,}$/u;
 const CODEX_FOOTER = /^(?:[─━]{4,}|.*\b(?:for\s+shortcuts|context\s+left|shift\+tab|esc\s+to\s+interrupt)\b.*)$/iu;
 const CODEX_ERROR = /^(?:■|ERROR:|Error:)\s*(\S.*)$/u;
@@ -80,11 +79,12 @@ export function codexErrorOnScreen(lines: readonly string[]): string | null {
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 4); i--) {
     const trimmed = rows[i]!.text.trim();
     if (CODEX_ERROR.test(trimmed)) break;
-    if (!CODEX_PROMPT.test(trimmed)) continue;
+    const from = inputMarkEnd(trimmed);
+    if (from < 0) continue;
     const below = rows.slice(i + 1);
     const hasRule = (i > 0 && CODEX_RULE.test(rows[i - 1]!.text.trim())) || (i + 1 < rows.length && CODEX_RULE.test(rows[i + 1]!.text.trim()));
     const onlyFooterBelow = below.length > 0 && below.every((r) => CODEX_FOOTER.test(r.text.trim()));
-    if (CODEX_EMPTY_PROMPT.test(trimmed) || hasRule || onlyFooterBelow) {
+    if (!trimmed.slice(from).trim() || hasRule || onlyFooterBelow) {
       end = i;
       if (end > 0 && CODEX_RULE.test(rows[end - 1]!.text.trim())) end -= 1;
       break;

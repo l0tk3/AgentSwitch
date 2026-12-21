@@ -21,6 +21,7 @@ import { attachHeld, endHeld, HoldError, startHeld, type HoldPlace, type Holding
 import { keySequence, replyBytes, type KeyContext } from "./keys.js";
 import { asksAgyRating, asksYesOrNo, choicesOnScreen, type ScreenChoices } from "./screenChoices.js";
 import { agyLoadingOnScreen, agyRelayNotice, retryOnScreen, type ScreenRetry } from "./screenTrouble.js";
+import { inputMarkEnd } from "./inputLine.js";
 import { AUTO_RETRY_DELAY_MS, AUTO_RETRY_HARNESSES, AUTO_RETRY_NOTICE_ID, AUTO_RETRY_NOTICE_TEXT, AUTO_RETRY_TEXT, codexErrorOnScreen, isExplicitNonTransientTurnError, isTransientTurnError, isUserTyping } from "./autoRetry.js";
 import { setupOnScreen } from "./screenSetup.js";
 import { screenView } from "./screenView.js";
@@ -789,13 +790,14 @@ export function isTypingOnlySayBlock(reason: string): boolean {
   return TYPING_ONLY_SAY_BLOCKS.has(reason);
 }
 
-/** Whether the agent's input line (`›` / `❯`) is on screen and empty, has non-dim text typed in it, or is not visible. */
+/** Whether the agent's input line (`›` / `❯` / `»`, `inputMarkEnd`) is on screen and empty, has non-dim text typed in
+ *  it, or is not visible. Codex's earlier messages above it, with their dim `›`, are not taken for it. */
 export function inputState(rows: readonly ScreenRow[]): InputState {
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    const m = /^\s*(?:[│|]\s*)?[›❯](?:\s|$)/u.exec(row.text);
-    if (!m) continue;
-    for (let x = m[0].length; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x] && !/[│|]/.test(row.text[x]!)) return "draft";
+    const from = inputMarkEnd(row.text, row.dim);
+    if (from < 0) continue;
+    for (let x = from; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x] && !/[│|]/.test(row.text[x]!)) return "draft";
     return "empty";
   }
   return "missing";
@@ -894,12 +896,15 @@ const chrome = (row: string): boolean => SPINNER_ROW.test(row) || TIP_ROW.test(r
  *  path it begins with (`/Users/…`, user #940). */
 export const isAgentCommand = (text: string): boolean => /^\s*\/[A-Za-z][\w:.-]*(?:\s|$)/u.test(text);
 
+/** An input line (`inputMarkEnd`), or one marked `>` as some agents mark theirs and what was typed into it. */
+const promptRow = (row: string): boolean => inputMarkEnd(row) >= 0 || /^\s*(?:[│|]\s*)?>(?:\s|$)/u.test(row);
+
 export function printedSince(before: readonly string[], after: readonly string[]): string {
   const had = new Set(before.map((l) => l.trim()));
   let end = after.length;
-  for (let i = after.length - 1; i >= 0; i--) if (/^\s*(?:[│|]\s*)?[›❯>](?:\s|$)/u.test(after[i]!)) { end = i; break; }
+  for (let i = after.length - 1; i >= 0; i--) if (promptRow(after[i]!)) { end = i; break; }
   return after.slice(0, end)
-    .filter((l) => l.trim() && !had.has(l.trim()) && !/^[\s─━╭╮╰╯│|]+$/u.test(l) && !/^\s*[›❯>]\s/u.test(l) && !chrome(l))
+    .filter((l) => l.trim() && !had.has(l.trim()) && !/^[\s─━╭╮╰╯│|]+$/u.test(l) && !promptRow(l) && !chrome(l))
     .map((l) => l.replace(/^\s*(?:[•⏺●]|⎿)\s*/u, "").trim())
     .filter(Boolean).slice(-6).join("\n").slice(0, 600);
 }
