@@ -1,0 +1,55 @@
+/** 戳一下 (user #236) looks at the agent's screen again after its Esc (review #3907): interrupted, it may have left its
+ *  input (its `!` shell, a first-run screen), and then only the Esc is sent — never the words, never an Enter. A draft in
+ *  its input no longer holds a poke back (user #3903). */
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { TerminalHost, type Launcher, type TerminalEvent } from "../src/terminals/host.js";
+
+const FAKE = join(import.meta.dirname, "fixtures", "fakeTerminalAgent.mjs");
+const launcher: Launcher = (req) => ({ file: process.execPath, args: [FAKE], env: { ...(process.env as Record<string, string>), AGENTSWITCH_TERMINAL_ID: req.id }, hooks: true });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const until = async (ok: () => boolean, ms = 5000) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) throw new Error("timed out"); await sleep(15); } };
+const written = (events: readonly TerminalEvent[]) => events.filter((e) => e.type === "output").map((e) => e.data).join("");
+
+describe("poke", () => {
+  const hosts: TerminalHost[] = [];
+  afterEach(() => { for (const h of hosts.splice(0)) h.closeAll(); });
+
+  async function atWork(): Promise<{ host: TerminalHost; id: string; events: TerminalEvent[]; sent: string[] }> {
+    const host = new TerminalHost({ launcher });
+    hosts.push(host);
+    const { id } = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
+    const events: TerminalEvent[] = [];
+    host.subscribe(id, null, (e) => events.push(e));
+    await until(() => host.get(id)!.title === "fake agent");
+    host.write(id, "setup-done\r");
+    await until(() => host.screen(id).rows.some((r) => r.includes("❯")));
+    const token = (host as unknown as { sessions: Map<string, { hookToken: string }> }).sessions.get(id)!.hookToken;
+    await host.hook(id, token, { event: "UserPromptSubmit", payload: {} });
+    await until(() => host.get(id)!.status === "working");
+    // What the host writes into the terminal, seen as the agent's input.
+    const sent: string[] = [];
+    const real = host.write.bind(host);
+    (host as unknown as { write: (id: string, data: string) => void }).write = (tid, data) => { sent.push(data); real(tid, data); };
+    return { host, id, events, sent };
+  }
+
+  it("sends only the Esc when its input is gone after it (review #3907)", async () => {
+    const { host, id, events, sent } = await atWork();
+    host.write(id, "noinput-in 80 shell-now\r");
+    sent.length = 0;
+    expect(await host.poke(id, "poke-words", { stepMs: 40, waitMs: 300 })).toEqual({ given: false, why: "屏幕上没看到它的输入框" });
+    expect(sent.join("")).not.toContain("poke-words");
+    expect(written(events)).not.toContain("poke-words");
+  }, 15_000);
+
+  it("is given over a draft in its input (user #3903)", async () => {
+    const { host, id, sent } = await atWork();
+    host.write(id, "typed a-draft\r");
+    await until(() => host.screen(id).rows.some((r) => r.includes("a-draft")));
+    sent.length = 0;
+    expect(await host.poke(id, "poke-words", { stepMs: 40, waitMs: 300 })).toEqual({ given: true });
+    expect(sent.join("")).toContain("poke-words");
+  }, 15_000);
+});

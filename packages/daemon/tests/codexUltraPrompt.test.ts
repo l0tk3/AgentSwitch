@@ -34,6 +34,14 @@ describe("Codex at ultra effort (» for ›)", () => {
   it("with no input on screen, an old message's dim › is not taken for one", () => {
     expect(inputState([...history, row("  Select a model"), row("  1. gpt-6.3-astra")])).toBe("missing");
   });
+  it("Shell mode's ! below an answer that quotes a non-dim `› 示例` reads missing, not a draft (review #3907)", () => {
+    expect(inputState([...history, row("› 示例"), rule, row("!"), rule, row("                                    Shell mode")])).toBe("missing");
+    expect(inputState([...history, row("› 示例"), rule, row("! ls"), rule])).toBe("missing");
+    expect(inputState([row("› 示例"), row("  │ ! ls")])).toBe("missing");
+    // A `!` that is the start of an old line's words, dim, is not the shell.
+    expect(inputState([rule, placeholder("»"), rule, row("! old", (i) => i < 1)])).toBe("empty");
+  });
+
   it("old messages and Shell mode's ! (no input mark on screen) read missing", () => {
     expect(inputState([...history, rule, row("!"), rule, row("                                    Shell mode")])).toBe("missing");
   });

@@ -149,6 +149,9 @@ async function handle(line) {
   if (line === "compacted") { process.stdout.write("\x1b[1A\r\x1b[2K  ⎿  Compacted (ctrl+o to see full summary)\r\n"); return; }
   // Claude Code's input line as it rests: empty, with dim words it offers as the next message, or with typing in it.
   if (line.startsWith("suggest ")) { process.stdout.write(`❯ \x1b[2m${line.slice(8)}\x1b[22m\r\n`); return; }
+  // A screen with words on it and no input line (user #3903: a draft no longer holds a room's message back; this does).
+  if (line.startsWith("noinput-in ")) { const [ms, word] = line.slice(11).split(" "); setTimeout(() => process.stdout.write(`\x1b[2J\x1b[H${word}\r\n`), Number(ms)); return; }
+  if (line.startsWith("noinput ")) { process.stdout.write(`\x1b[2J\x1b[H${line.slice(8)}\r\n`); return; }
   if (line.startsWith("typed ")) { process.stdout.write(`❯ ${line.slice(6)}\r\n`); return; }
   process.stdout.write(`got: ${line}\r\n`);
 }

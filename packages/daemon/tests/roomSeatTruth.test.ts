@@ -1,4 +1,4 @@
-/** A resting seat tells the truth when `host.say` cannot deliver to it (lead #2895): draft in input box, list on
+/** A resting seat tells the truth when `host.say` cannot deliver to it (lead #2895): list on
  *  screen, first-run setup, auto-retry in flight, post-turn confirmation hold, missing prompt, or unsupported harness
  *  without a live waiter. Never leaks terminal input text; delivers automatically on `look()` once the blocker clears. */
 
@@ -49,7 +49,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
   const closers: (() => void)[] = [];
   afterEach(() => { for (const c of closers.splice(0)) c(); });
 
-  it("reports draft in agy input without leaking its text, keeps receipt sent, and delivers via look() once cleared", async () => {
+  it("a draft in agy's input does not hold a message back, and is never shown (user #3903)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "as-seat-truth-"));
     closers.push(() => rmSync(dir, { recursive: true, force: true }));
     const host = new TerminalHost({ launcher: fakeLauncher(), choiceLookMs: 20 });
@@ -76,45 +76,20 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     host.write(pixel.id, `agy-typed ${secret}\r`);
     await until(() => host.screen(pixel.id).rows.some((r) => r.includes(secret)));
 
+    // A draft no longer holds the message back (user #3903): the seat is ready, and room_info never shows the draft.
     const pixelInfo = host.get(pixel.id)!;
     expect(pixelInfo.status).toBe("idle");
-    expect(seatState(pixelInfo)).toBe("idle");
-    expect(seatLive(pixelInfo)).toMatchObject({ state: "idle", sayBlocked: "输入框里有字" });
-    expect(seatView(pixelSeat, host).sayBlocked).toBe("输入框里有字");
-
-    // room_info reports the truth and NEVER leaks the draft contents.
-    const infoBlocked = (await kit.call(lead.id, "room_info", { show: "members" })).text;
-    expect(infoBlocked).toContain("idle，但现在打不进去：输入框里有字");
-    expect(infoBlocked).not.toContain(secret);
+    expect(seatLive(pixelInfo)?.sayBlocked).toBeUndefined();
+    expect(seatView(pixelSeat, host).sayBlocked).toBeUndefined();
+    const info = (await kit.call(lead.id, "room_info", { show: "members" })).text;
+    expect(info.slice(info.indexOf(`@${pixelSeat.handle}`))).toContain("idle: it gets the message now");
+    expect(info).not.toContain(secret);
     expect(JSON.stringify(pixelInfo)).not.toContain(secret);
 
-    // room_post also reports blocked status; receipt stays "sent" and nothing is typed into pixel's terminal.
+    // room_post types the message in after the draft and enters both; the receipt is delivered.
     const posted = (await kit.call(lead.id, "room_post", { text: `@${pixelSeat.handle} 看下这个需求` })).text;
-    expect(posted).toContain(`@${pixelSeat.handle}: idle，但现在打不进去：输入框里有字`);
+    expect(posted).not.toContain("打不进去");
     expect(posted).not.toContain(secret);
-    await sleep(30);
-    expect(store.get(room.id).receipts[1]?.[pixelSeat.handle]).toBe("sent");
-    expect(outText(pixelEvents)).not.toContain("看下这个需求");
-
-    // Repeated look() while draft remains keeps receipt "sent" without typing.
-    delivery.look();
-    await sleep(30);
-    expect(store.get(room.id).receipts[1]?.[pixelSeat.handle]).toBe("sent");
-    expect(outText(pixelEvents)).not.toContain("看下这个需求");
-
-    // Clear the draft -> empty `> ` prompt returns -> room_info reports ready, look() delivers automatically.
-    host.write(pixel.id, "agy-answer\r");
-    await until(() => !host.screen(pixel.id).rows.some((r) => r.includes(secret)) && host.screen(pixel.id).rows.some((r) => r.includes("pong")));
-    expect(seatLive(host.get(pixel.id))).toMatchObject({ state: "idle" });
-    expect(seatLive(host.get(pixel.id))?.sayBlocked).toBeUndefined();
-    expect(seatView(pixelSeat, host).sayBlocked).toBeUndefined();
-
-    const infoClear = (await kit.call(lead.id, "room_info", { show: "members" })).text;
-    const pixelSection = infoClear.slice(infoClear.indexOf(`@${pixelSeat.handle}`));
-    expect(pixelSection).toContain("idle: it gets the message now");
-    expect(pixelSection).not.toContain("打不进去");
-
-    delivery.look();
     await until(() => outText(pixelEvents).includes("看下这个需求"));
     await until(() => store.get(room.id).receipts[1]?.[pixelSeat.handle] === "delivered");
     expect(leadSeat.handle).toBe("lead");
@@ -273,7 +248,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     expect(store.get(room.id).receipts[1]?.pi).toBe("delivered");
 
     // 2. Claude Code with draft + active waiter -> wakes via waiter; after waiter aborts & GONE_MS passes -> blocked by draft!
-    host.write(cc.id, "typed draft-secret\r");
+    host.write(cc.id, "noinput draft-secret\r");
     await until(() => host.screen(cc.id).rows.some((r) => r.includes("draft-secret")));
     const ctl = new AbortController();
     const ccWait = delivery.wait(cc.id, ctl.signal);
@@ -282,8 +257,8 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     await ccWait;
     expect(seatLive(host.get(cc.id), delivery.waiterState(cc.id))).toMatchObject({ state: "idle", sayBlocked: WAITER_RECONNECTING });
     now += 20_000;
-    expect(seatLive(host.get(cc.id), delivery.waiterState(cc.id))).toMatchObject({ state: "idle", sayBlocked: "输入框里有字" });
-    expect((await kit.call(pi.id, "room_info", { show: "members" })).text).toContain("idle，但现在打不进去：输入框里有字");
+    expect(seatLive(host.get(cc.id), delivery.waiterState(cc.id))).toMatchObject({ state: "idle", sayBlocked: "屏幕上没看到输入框" });
+    expect((await kit.call(pi.id, "room_info", { show: "members" })).text).toContain("idle，但现在打不进去：屏幕上没看到输入框");
 
     // 3. OpenCode companion ready -> not blocked even with no prompt line; when companion has no session yet -> falls back to typing checks.
     expect(seatLive(ocHost.get(oc.id))?.sayBlocked).toBeUndefined();
@@ -291,9 +266,9 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     expect(ocSent).toEqual(["hello-oc"]);
     ocReady = false;
     expect(seatLive(ocHost.get(oc.id))).toMatchObject({ state: "idle", sayBlocked: "屏幕上没看到输入框" });
-    ocHost.write(oc.id, "typed oc-draft\r");
+    ocHost.write(oc.id, "noinput oc-draft\r");
     await until(() => ocHost.screen(oc.id).rows.some((r) => r.includes("oc-draft")));
-    expect(seatLive(ocHost.get(oc.id))).toMatchObject({ state: "idle", sayBlocked: "输入框里有字" });
+    expect(seatLive(ocHost.get(oc.id))).toMatchObject({ state: "idle", sayBlocked: "屏幕上没看到输入框" });
     expect(await ocHost.say(oc.id, "blocked-oc")).toBe(false);
 
     // 4. ACP terminal: ready even without prompt line; blocked during auto-retry.
@@ -339,7 +314,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     store.seat(room.id, { terminal: cc.id, was: { agent: "claude-code", name: "cc", cwd: tmpdir(), model: null, profile: null } });
 
     const secret = "grace-secret-draft-77";
-    host.write(cc.id, `typed ${secret}\r`);
+    host.write(cc.id, `noinput ${secret}\r`);
     await until(() => host.screen(cc.id).rows.some((r) => r.includes(secret)));
 
     // 1. Live waiter picks up message -> room_post answers as delivered ("idle: it gets the message now"), NOT reconnecting!
@@ -381,7 +356,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     await sleep(25);
     expect(store.get(room.id).receipts[2]?.cc).toBe("sent");
     const info15000 = (await kit.call(sender.id, "room_info", { show: "members" })).text;
-    expect(info15000.slice(info15000.indexOf("@cc"))).toContain("idle，但现在打不进去：输入框里有字");
+    expect(info15000.slice(info15000.indexOf("@cc"))).toContain("idle，但现在打不进去：屏幕上没看到输入框");
     expect(info15000).not.toContain(secret);
     expect(outText(ccEvents)).not.toContain("宽限期内");
 
@@ -504,14 +479,14 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     // A (#2903): GET finds ses_1, POST returns 503 while terminal has draft -> sending during post, failed afterwards (no 503/draft leaked), recovers on 204!
     {
       const { host, sender, oc, store, delivery, kit, room } = await spawnOc();
-      host.write(oc.id, "typed oc-secret-draft\r");
+      host.write(oc.id, "noinput oc-secret-draft\r");
       await until(() => host.screen(oc.id).rows.some((r) => r.includes("oc-secret-draft")));
       sessions = [{ id: "ses_1", time: { created: Date.now() } }];
       promptHandler = () => ({ status: 503, body: '{"error":"upstream-secret-503"}' });
 
       const postText = (await kit.call(sender.id, "room_post", { text: "@oc 试一下" })).text;
       expect(postText).toContain("@oc: idle，正在尝试投递");
-      expect(postText).not.toContain("输入框里有字");
+      expect(postText).not.toContain("屏幕上没看到输入框");
       expect(postText).not.toContain("oc-secret-draft");
 
       await until(() => host.get(oc.id)?.sayBlocked === SAY_BLOCK_REASONS.companionFailed);
@@ -533,14 +508,14 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     // B (#2903 reverse): first GET finds ses_ok and POST returns 204 while terminal has draft -> room_post says 正在尝试投递 (not 输入框里有字), then delivered!
     {
       const { host, sender, oc, store, kit, room } = await spawnOc();
-      host.write(oc.id, "typed oc-reverse-draft\r");
+      host.write(oc.id, "noinput oc-reverse-draft\r");
       await until(() => host.screen(oc.id).rows.some((r) => r.includes("oc-reverse-draft")));
       sessions = [{ id: "ses_ok", time: { created: Date.now() } }];
       promptHandler = () => ({ status: 204 });
 
       const postText = (await kit.call(sender.id, "room_post", { text: "@oc 首次成功" })).text;
       expect(postText).toContain("@oc: idle，正在尝试投递");
-      expect(postText).not.toContain("输入框里有字");
+      expect(postText).not.toContain("屏幕上没看到输入框");
       await until(() => store.get(room.id).receipts[1]?.oc === "delivered");
       const okInfo = (await kit.call(sender.id, "room_info", { show: "members" })).text;
       expect(okInfo.slice(okInfo.indexOf("@oc"))).toContain("idle: it gets the message now");
@@ -550,7 +525,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     {
       postedSessions.length = 0;
       const { host, sender, oc, store, delivery, kit, room } = await spawnOc();
-      host.write(oc.id, "typed oc-404-draft\r");
+      host.write(oc.id, "noinput oc-404-draft\r");
       await until(() => host.screen(oc.id).rows.some((r) => r.includes("oc-404-draft")));
       sessions = [{ id: "ses_old", time: { created: Date.now() } }];
       promptHandler = (sid) => (sid === "ses_new" ? { status: 204 } : { status: 404 });
@@ -574,7 +549,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     {
       postedSessions.length = 0;
       const { host, sender, oc, store, kit, room } = await spawnOc();
-      host.write(oc.id, "typed oc-child-draft\r");
+      host.write(oc.id, "noinput oc-child-draft\r");
       await until(() => host.screen(oc.id).rows.some((r) => r.includes("oc-child-draft")));
       const t0 = Date.now();
       sessions = [{ id: "ses_1", time: { created: t0 } }];
@@ -596,7 +571,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
       // Only a sub-agent session is listed -> must NOT POST to ses_child; falls back to typing (blocked by draft).
       sessions = [{ id: "ses_child", parentID: "ses_1", time: { created: t0 + 200 } }];
       await kit.call(sender.id, "room_post", { text: "@oc 只有子会话" });
-      await until(() => host.get(oc.id)?.sayBlocked === "输入框里有字");
+      await until(() => host.get(oc.id)?.sayBlocked === "屏幕上没看到输入框");
       expect(postedSessions).toEqual(["ses_1", "ses_1"]);
       expect(store.get(room.id).receipts[3]?.oc).toBe("sent");
     }
@@ -613,7 +588,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
       await until(() => host.get(oc.id)?.status === "working" && host.get(oc.id)?.agentSessionId === "ses_1");
       activeSessions = {};
       await until(() => host.get(oc.id)?.status === "idle");
-      host.write(oc.id, "typed oc-active-404-draft\r");
+      host.write(oc.id, "noinput oc-active-404-draft\r");
       await until(() => host.screen(oc.id).rows.some((r) => r.includes("oc-active-404-draft")));
 
       promptHandler = (sid) => (sid === "ses_2" ? { status: 204 } : { status: 404 });
@@ -635,7 +610,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
       await until(() => e2.host.get(e2.oc.id)?.status === "working" && e2.host.get(e2.oc.id)?.agentSessionId === "ses_a");
       activeSessions = {};
       await until(() => e2.host.get(e2.oc.id)?.status === "idle");
-      e2.host.write(e2.oc.id, "typed oc-503-draft\r");
+      e2.host.write(e2.oc.id, "noinput oc-503-draft\r");
       await until(() => e2.host.screen(e2.oc.id).rows.some((r) => r.includes("oc-503-draft")));
 
       sessions = [{ id: "ses_b", time: { created: Date.now() } }];
@@ -651,7 +626,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
       postedSessions.length = 0;
       activeSessions = {};
       const e3 = await spawnOc({ args: ["--session", "ses_pin"] });
-      e3.host.write(e3.oc.id, "typed oc-pin-draft\r");
+      e3.host.write(e3.oc.id, "noinput oc-pin-draft\r");
       await until(() => e3.host.screen(e3.oc.id).rows.some((r) => r.includes("oc-pin-draft")));
       sessions = [{ id: "ses_other", time: { created: Date.now() } }];
       promptHandler = (sid) => (sid === "ses_other" ? { status: 204 } : { status: 404 });
@@ -674,7 +649,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
       await until(() => e4.host.get(e4.oc.id)?.status === "working" && e4.host.get(e4.oc.id)?.agentSessionId === "ses_A");
       activeSessions = {};
       await until(() => e4.host.get(e4.oc.id)?.status === "idle");
-      e4.host.write(e4.oc.id, "typed oc-late-404-draft\r");
+      e4.host.write(e4.oc.id, "noinput oc-late-404-draft\r");
       await until(() => e4.host.screen(e4.oc.id).rows.some((r) => r.includes("oc-late-404-draft")));
 
       let finishA!: (r: { status: number }) => void;
@@ -709,7 +684,7 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
       sessions = [{ id: "ses_5a", time: { created: t5 } }];
       promptHandler = (sid) => (sid === "ses_5b" ? { status: 204 } : { status: 503 });
       const e5 = await spawnOc();
-      e5.host.write(e5.oc.id, "typed oc-503-latest-draft\r");
+      e5.host.write(e5.oc.id, "noinput oc-503-latest-draft\r");
       await until(() => e5.host.screen(e5.oc.id).rows.some((r) => r.includes("oc-503-latest-draft")));
 
       await e5.kit.call(e5.sender.id, "room_post", { text: "@oc 无活跃会话 503 后投最新主会话" });

@@ -771,7 +771,6 @@ export const SAY_BLOCK_REASONS = {
   learning: "正在读取命令列表",
   setup: "正在做首次设置",
   choices: "屏幕上有选项列表",
-  draft: "输入框里有字",
   noInput: "屏幕上没看到输入框",
 } as const;
 
@@ -780,7 +779,6 @@ const TYPING_ONLY_SAY_BLOCKS: ReadonlySet<string> = new Set([
   SAY_BLOCK_REASONS.learning,
   SAY_BLOCK_REASONS.setup,
   SAY_BLOCK_REASONS.choices,
-  SAY_BLOCK_REASONS.draft,
   SAY_BLOCK_REASONS.noInput,
 ]);
 
@@ -792,9 +790,16 @@ export function isTypingOnlySayBlock(reason: string): boolean {
 
 /** Whether the agent's input line (`›` / `❯` / `»`, `inputMarkEnd`) is on screen and empty, has non-dim text typed in
  *  it, or is not visible. Codex's earlier messages above it, with their dim `›`, are not taken for it. */
+/** The shell's input in place of the agent's (Codex's and Claude Code's `!`): what is typed there is run as a command. */
+const SHELL_MARK = /^\s*(?:[│|]\s*)?(!)(?=\s|$)/u;
+
 export function inputState(rows: readonly ScreenRow[]): InputState {
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
+    // Its shell's input below anything that looks like the agent's (an answer quoting `› 示例`): there is no input of
+    // the agent's to type into (review #3907) — a message would be run as a command there.
+    const shell = SHELL_MARK.exec(row.text);
+    if (shell && !row.dim[shell[0].length - 1]) return "missing";
     const from = inputMarkEnd(row.text, row.dim);
     if (from < 0) continue;
     for (let x = from; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x] && !/[│|]/.test(row.text[x]!)) return "draft";
@@ -2471,7 +2476,10 @@ export class TerminalHost {
     if (input !== "empty") {
       if (s.learning) return SAY_BLOCK_REASONS.learning;
       if (setupOnScreen(this.screenAll(s), s.harness)) return SAY_BLOCK_REASONS.setup;
-      return input === "draft" ? SAY_BLOCK_REASONS.draft : SAY_BLOCK_REASONS.noInput;
+      // What is typed in its input no longer holds a message back (user #3903: 太蠢了 把这个机制暂时去掉吧，不保证不会冲掉
+      // 用户草稿): the message is typed after it and the two are entered together. No input on its screen still does —
+      // Codex's `!` shell would run the message as a command.
+      if (input === "missing") return SAY_BLOCK_REASONS.noInput;
     }
     return null;
   }
@@ -2479,8 +2487,8 @@ export class TerminalHost {
   /** A text put in front of a resting agent from outside its own screens (a Chat Room message, docs/chatroom-v0.md
    *  §12), for the agents that leave no program waiting: through its companion's server where that takes one
    *  (OpenCode), else typed into its terminal and entered (Codex, Antigravity; OpenCode before it has a session). Only at rest,
-   *  with nothing asked of the user, no list on its screen and nothing in its input: it never answers a question in
-   *  the user's place and never mixes with what the user is typing. False: not given now. */
+   *  with nothing asked of the user, no list on its screen and its input on the screen: it never answers a question in
+   *  the user's place. What the user left typed in its input is entered with it (user #3903). False: not given now. */
   async say(id: string, text: string): Promise<boolean> {
     const s = this.sessions.get(id);
     if (!s || s.mainStatus !== "idle" || s.status === "exited" || !s.proc || this.stillWaiting(s) || this.retryBusy(s) || s.agyHolding || s.codexLook !== null) return false;
@@ -2534,7 +2542,7 @@ export class TerminalHost {
 
   /** 戳一下 (user #236): a text put in front of the agent now, not when it next rests — what it is doing is interrupted
    *  (Esc, as the user would), then the text is typed in and entered. Never while it asks the user something (a
-   *  permission, a list on its screen: Esc would answer it in the user's place) nor over what is in its input. False:
+   *  permission, a list on its screen: Esc would answer it in the user's place) nor with no input on its screen. False:
    *  not given; `why` says. */
   async poke(id: string, text: string, o: { stepMs?: number; waitMs?: number } = {}): Promise<{ readonly given: boolean; readonly why?: string }> {
     const s = this.sessions.get(id);
@@ -2550,7 +2558,8 @@ export class TerminalHost {
     }
     const asking = (): boolean => s.status === "waiting" || this.stillWaiting(s) || !!this.choicesNow(s);
     if (asking()) return { given: false, why: "它在等你回答或批准，先处理那个" };
-    if (!this.inputClear(s)) return { given: false, why: "它的输入框里有没发出的字" };
+    // Typed in after whatever is in its input (user #3903), but not where there is none to type in.
+    if (this.inputStatus(s) === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
     if (s.status !== "idle") {
       this.learnCut(s);
       s.proc!.write("\x1b");
@@ -2562,6 +2571,10 @@ export class TerminalHost {
     }
     if (this.sessions.get(id) !== s || (s.status as string) === "exited") return { given: false, why: "它的终端已经结束" };
     if (asking()) return { given: false, why: "它在等你回答或批准，先处理那个" };
+    // Looked at again after the Esc: interrupted, it may have gone to its shell (`!`) or a first-run screen, where the
+    // words would be run or chosen (review #3907). Then only the Esc was sent.
+    if (this.inputStatus(s) === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
+    if (setupOnScreen(this.screenAll(s), s.harness)) return { given: false, why: "它正在做首次设置" };
     this.write(id, replyBytes(text, this.bracketedPaste(id), true));
     return { given: true };
   }
