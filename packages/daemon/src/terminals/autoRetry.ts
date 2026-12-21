@@ -72,19 +72,21 @@ const CODEX_ROWS = 24;
 /** Reads Codex's trailing error block (`■ ...` or `Error: ...`, with contiguous indented wrapped lines) immediately
  *  above its bottom input prompt; returns null when no error block stands at the end (preferring false negatives over
  *  retrying an unknown or older error). */
-export function codexErrorOnScreen(lines: readonly string[]): string | null {
-  const rows = lines.map((text, index) => ({ text, index })).filter((r) => r.text.trim()).slice(-CODEX_ROWS);
+export function codexErrorOnScreen(lines: readonly (string | { readonly text: string; readonly dim: readonly boolean[] })[]): string | null {
+  const rows = lines.map((line, index) => (typeof line === "string" ? { text: line, dim: undefined, index } : { text: line.text, dim: line.dim, index }))
+    .filter((r) => r.text.trim()).slice(-CODEX_ROWS);
   if (!rows.length) return null;
   let end = rows.length;
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 4); i--) {
     const trimmed = rows[i]!.text.trim();
     if (CODEX_ERROR.test(trimmed)) break;
-    const from = inputMarkEnd(trimmed);
+    // With each row's dim (`screenAllRows`), an old message's dim `›` is not the input (review #3883).
+    const from = inputMarkEnd(rows[i]!.text, rows[i]!.dim);
     if (from < 0) continue;
     const below = rows.slice(i + 1);
     const hasRule = (i > 0 && CODEX_RULE.test(rows[i - 1]!.text.trim())) || (i + 1 < rows.length && CODEX_RULE.test(rows[i + 1]!.text.trim()));
     const onlyFooterBelow = below.length > 0 && below.every((r) => CODEX_FOOTER.test(r.text.trim()));
-    if (!trimmed.slice(from).trim() || hasRule || onlyFooterBelow) {
+    if (!rows[i]!.text.slice(from).trim() || hasRule || onlyFooterBelow) {
       end = i;
       if (end > 0 && CODEX_RULE.test(rows[end - 1]!.text.trim())) end -= 1;
       break;

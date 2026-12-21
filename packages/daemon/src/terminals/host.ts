@@ -896,13 +896,20 @@ const chrome = (row: string): boolean => SPINNER_ROW.test(row) || TIP_ROW.test(r
  *  path it begins with (`/Users/…`, user #940). */
 export const isAgentCommand = (text: string): boolean => /^\s*\/[A-Za-z][\w:.-]*(?:\s|$)/u.test(text);
 
-/** An input line (`inputMarkEnd`), or one marked `>` as some agents mark theirs and what was typed into it. */
-const promptRow = (row: string): boolean => inputMarkEnd(row) >= 0 || /^\s*(?:[│|]\s*)?>(?:\s|$)/u.test(row);
+/** An input line (`inputMarkEnd`, with the row's dim when known), or one marked `>` as some agents mark theirs. */
+const promptRow = (row: string, dim?: readonly boolean[]): boolean => inputMarkEnd(row, dim) >= 0 || /^\s*(?:[│|]\s*)?>(?:\s|$)/u.test(row);
 
-export function printedSince(before: readonly string[], after: readonly string[]): string {
+/** What is new on `after` above its input line. With `after` as `screenRows` reads it, an old message's dim `›` is
+ *  not where that ends (one may stand below the input, or be all there is while the input is not drawn yet); and an
+ *  old message, dim or not, is never itself what was printed. */
+export function printedSince(before: readonly string[], afterRows: readonly (string | ScreenRow)[]): string {
   const had = new Set(before.map((l) => l.trim()));
+  const after = afterRows.map((r) => (typeof r === "string" ? r : r.text));
   let end = after.length;
-  for (let i = after.length - 1; i >= 0; i--) if (promptRow(after[i]!)) { end = i; break; }
+  for (let i = after.length - 1; i >= 0; i--) {
+    const r = afterRows[i]!;
+    if (promptRow(after[i]!, typeof r === "string" ? undefined : r.dim)) { end = i; break; }
+  }
   return after.slice(0, end)
     .filter((l) => l.trim() && !had.has(l.trim()) && !/^[\s─━╭╮╰╯│|]+$/u.test(l) && !promptRow(l) && !chrome(l))
     .map((l) => l.replace(/^\s*(?:[•⏺●]|⎿)\s*/u, "").trim())
@@ -1028,18 +1035,38 @@ export function screenRows(term: { readonly rows: number; readonly cols: number;
   for (let y = buffer.baseY + term.rows - 1; y >= buffer.baseY && out.length < count; y--) {
     const line = buffer.getLine(y);
     if (!line) continue;
-    let text = "";
-    const dim: boolean[] = [];
-    for (let x = 0; x < term.cols; x++) {
-      const cell = line.getCell(x);
-      if (!cell) break;
-      const chars = cell.getChars();
-      if (!chars && cell.getWidth() === 0) continue;   // the second half of a wide character
-      for (const ch of chars || " ") { text += ch; dim.push(!!cell.isDim()); }
-    }
-    if (text.trim()) out.unshift({ text: text.replace(/\s+$/, ""), dim });
+    const row = lineRow(line, term.cols);
+    if (row.text) out.unshift(row);
   }
   return out;
+}
+
+/** The screen as it stands, blank rows too (none after the last): what `codexErrorOnScreen` reads, row for row as
+ *  the screen's text, with each row's dim characters, so an old message's dim `›` is not taken for the input. */
+export function screenAllRows(term: Parameters<typeof screenRows>[0]): ScreenRow[] {
+  const buffer = term.buffer.active;
+  const out: ScreenRow[] = [];
+  for (let y = buffer.baseY; y < buffer.baseY + term.rows; y++) {
+    const line = buffer.getLine(y);
+    out.push(line ? lineRow(line, term.cols) : { text: "", dim: [] });
+  }
+  while (out.length && !out[out.length - 1]!.text) out.pop();
+  return out;
+}
+
+/** One row's text, its trailing blanks cut, and which of its characters are dim. */
+function lineRow(line: import("@xterm/headless").IBufferLine, cols: number): ScreenRow {
+  let text = "";
+  const dim: boolean[] = [];
+  for (let x = 0; x < cols; x++) {
+    const cell = line.getCell(x);
+    if (!cell) break;
+    const chars = cell.getChars();
+    if (!chars && cell.getWidth() === 0) continue;   // the second half of a wide character
+    for (const ch of chars || " ") { text += ch; dim.push(!!cell.isDim()); }
+  }
+  text = text.replace(/\s+$/, "");
+  return { text: text.trim() ? text : "", dim: dim.slice(0, text.length) };
 }
 
 export function permissionTarget(tool: string, input: unknown): string {
@@ -2801,7 +2828,7 @@ export class TerminalHost {
     // An error is a turn that ended badly (as Claude Code's StopFailure; its words are in the record, record.ts); an
     // interruption is no result to tell of (as Grok's StopCancelled).
     if (state === "error") {
-      const rawErr = codexErrorOnScreen(this.screenAll(s));
+      const rawErr = codexErrorOnScreen(screenAllRows(s.term));
       // Ignore a stale error that was already sitting on screen when this turn started (review #2806): wait for the
       // delayed look to read this turn's actual error block instead.
       const screenErr = rawErr && rawErr !== s.codexTurnStartError ? rawErr : null;
@@ -2838,7 +2865,7 @@ export class TerminalHost {
         if (s.mainStatus === "idle") this.stripRetrying(s);
         return;
       }
-      const raw = codexErrorOnScreen(this.screenAll(s));
+      const raw = codexErrorOnScreen(screenAllRows(s.term));
       const screenErr = raw && raw !== s.codexTurnStartError ? raw : null;
       if (!screenErr) {
         this.stripRetrying(s);
@@ -3010,7 +3037,7 @@ export class TerminalHost {
     // Codex: re-verify the latest trailing screen error right before sending so a late 4xx or stale error from a prior
     // turn never gets retried (review #2806).
     if (s.harness === "codex" && !s.acp) {
-      const latest = codexErrorOnScreen(this.screenAll(s));
+      const latest = codexErrorOnScreen(screenAllRows(s.term));
       const fresh = latest && latest !== s.codexTurnStartError ? latest : null;
       if (!fresh || !isTransientTurnError(fresh)) {
         if (fresh && s.lastTurn && !s.lastTurn.ok) s.lastTurn = { ...s.lastTurn, line: errorNote(fresh).slice(0, 400) };
@@ -3449,7 +3476,7 @@ export class TerminalHost {
     for (const ms of NOTICE_LOOKS_MS) {
       setTimeout(() => {
         if (!this.sessions.has(id) || s.status === "exited" || s.agentSessionId !== record) return;
-        const after = this.screenTail(id, s.rows);
+        const after = screenRows(s.term, s.rows);
         // A list it opened is offered as one (`choices`), not said as a notice.
         const text = this.choicesNow(s) ? "" : printedSince(before, after);
         if (!text || text === told) return;
@@ -3472,7 +3499,7 @@ export class TerminalHost {
       this.relayLooks(s);
       this.setupLooks(s);
       // Codex: if a prior turn's trailing error disappeared while a new turn works, clear the stale-error marker.
-      if (s.harness === "codex" && !s.acp && s.status === "working" && s.codexTurnStartError !== null && codexErrorOnScreen(this.screenAll(s)) !== s.codexTurnStartError) {
+      if (s.harness === "codex" && !s.acp && s.status === "working" && s.codexTurnStartError !== null && codexErrorOnScreen(screenAllRows(s.term)) !== s.codexTurnStartError) {
         s.codexTurnStartError = null;
       }
       const rating = s.harness === "agy" && !s.acp && s.mainStatus !== "exited" && agyRatingOnScreen(this.screenAll(s), s.agyModel);
@@ -3719,7 +3746,7 @@ export class TerminalHost {
           s.retryTicket.phase = "running";
         }
         this.cancelAutoRetry(s, false);
-        s.codexTurnStartError = s.harness === "codex" && !s.acp ? codexErrorOnScreen(this.screenAll(s)) : null;
+        s.codexTurnStartError = s.harness === "codex" && !s.acp ? codexErrorOnScreen(screenAllRows(s.term)) : null;
         s.agyTurnEndInputSeq = null;
         s.agyTurnActive = false;
         if (s.harness === "agy") s.agyTurnStartAt = this.o.now();
