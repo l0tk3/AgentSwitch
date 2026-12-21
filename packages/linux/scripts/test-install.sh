@@ -78,9 +78,20 @@ echo "systemd-run $*" >> "$STATE/calls"
 found=0; : > "$STATE/queued"
 for a in "$@"; do case "$a" in */install.sh) found=1 ;; esac; [ "$found" = 0 ] || printf '%s\n' "$a" >> "$STATE/queued"; done
 SH
-  # The daemon answers unless what runs is the generation told not to.
+  # GitHub: the latest release is v9.9.9, its files are in $W/release. Else the daemon, which answers unless what runs
+  # is the generation told not to.
   cat > "$W/stubs/curl" <<'SH'
 #!/usr/bin/env bash
+url=""; out=""; prev=""
+for a in "$@"; do
+  case "$a" in https://api.github.com/*) printf '{\n  "tag_name": "v9.9.9",\n  "draft": false\n}\n'; exit 0 ;; https://github.com/*) url="$a" ;; esac
+  [ "$prev" = "-o" ] && out="$a"; prev="$a"
+done
+if [ -n "$url" ]; then
+  echo "curl $url" >> "$STATE/calls"
+  [ -f "$RELEASE/$(basename "$url")" ] || exit 22
+  cp "$RELEASE/$(basename "$url")" "$out"; exit 0
+fi
 [ -f "$STATE/running" ] || exit 7
 if [ "$FAIL" = health ] && [ "$(cat "$STATE/running")" = "$FAIL_GEN" ]; then exit 7; fi
 echo '{"ok":true}'
@@ -109,7 +120,7 @@ invoke() {
   local fail="$1" gen="$2"; shift 2
   set +e
   env -i HOME="$W/home" PATH="$W/stubs:/usr/bin:/bin" XDG_DATA_HOME="$W/home/.local/share" XDG_CONFIG_HOME="$W/home/.config" \
-    STATE="$W/state" RUNTIMES="$W/home/.local/share/agentswitch/runtime" UNIT_FILE="$W/home/.config/systemd/user/agentswitch.service" \
+    STATE="$W/state" RELEASE="$W/release" RUNTIMES="$W/home/.local/share/agentswitch/runtime" UNIT_FILE="$W/home/.config/systemd/user/agentswitch.service" \
     FAIL="$fail" FAIL_GEN="$gen" AGENTSWITCH_INSTALL_CGROUP="$W/state/cgroup" \
     bash "$@" > "$W/state/out" 2>&1
   status=$?
@@ -269,5 +280,95 @@ if [ "$(id -u)" != 0 ]; then
   expect "and what failed first" "$(said "writing the service's unit failed")" 1
   show
 fi
+
+# A release in $W/release, as CI publishes one (user #3885): this machine's runtime tarball, generation 9, version
+# 9.9.9, and SHA256SUMS.txt. `$1`: "outside" puts an entry outside runtime/ in it; "badsum" a wrong checksum.
+release() {
+  local arch tmp
+  case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; *) arch=aarch64 ;; esac
+  tmp="$W/state/rel"; rm -rf "$tmp"; mkdir -p "$tmp" "$W/release"
+  STATE="$W/state" bash "$W/repo/packages/linux/scripts/build-runtime.sh" "$tmp/runtime"
+  echo 9 > "$tmp/runtime/generation"
+  printf '{\n  "name": "agentswitch",\n  "version": "9.9.9"\n}\n' > "$tmp/runtime/daemon/package.json"
+  : > "$tmp/runtime/daemon/dist/cli.js"
+  [ "${1:-}" != outside ] || echo x > "$tmp/elsewhere"
+  (cd "$tmp" && tar -czf "$W/release/agentswitch-runtime-linux-$arch.tar.gz" runtime $([ "${1:-}" != outside ] || echo elsewhere))
+  (cd "$W/release" && if command -v sha256sum >/dev/null; then sha256sum ./*.tar.gz; else shasum -a 256 ./*.tar.gz; fi | sed 's# \./# #' > SHA256SUMS.txt)
+  [ "${1:-}" != badsum ] || sed -i.bak 's/^./0/' "$W/release/SHA256SUMS.txt"
+  # The script by itself, as downloaded: no build-runtime.sh beside it.
+  mkdir -p "$W/alone"; cp "$SRC" "$W/alone/agentswitch-install.sh"
+}
+alone() { invoke "$1" "$2" "$W/alone/agentswitch-install.sh" "${@:3}"; }
+runtimes() { ls "$W/home/.local/share/agentswitch/runtime" 2>/dev/null | grep -vc '^current$' || true; }
+
+echo "the script alone installs the latest release, checked, without a build"
+mark=$failures
+world release
+release
+alone none 0
+expect "succeeds" "$status" 0
+expect "current is the release's runtime, and it runs" "$(current)/$(running)" "9/9"
+expect "the checksum was checked" "$(said 'checksum ok')" 1
+expect "nothing was built" "$(ls "$W/home/.local/share/agentswitch/runtime" | grep -c -- '-local$' || true)" 0
+expect "the runtime keeps the script" "$([ -x "$W/home/.local/share/agentswitch/runtime/current/install.sh" ] && echo kept)" kept
+expect "no download is left" "$([ -e "$W/home/.local/share/agentswitch/runtime/.download" ] && echo left || echo none)" none
+show
+
+echo "a release whose checksum does not match installs nothing"
+mark=$failures
+world badsum
+release badsum
+alone none 0
+expect "fails" "$status" 1
+expect "says why" "$(said 'is not what v9.9.9')" 1
+expect "no runtime, no current" "$(runtimes)/$([ -e "$W/home/.local/share/agentswitch/runtime/current" ] && echo current || echo none)" "0/none"
+show
+
+echo "a tarball with an entry outside runtime/ installs nothing"
+mark=$failures
+world outside
+release outside
+alone none 0
+expect "fails" "$status" 1
+expect "says why" "$(said 'entries outside runtime/')" 1
+expect "no runtime" "$(runtimes)" 0
+show
+
+echo "--from a tarball already here, offline"
+mark=$failures
+world from
+release
+cp "$W/release/"*.tar.gz "$W/state/local.tar.gz"; rm -rf "$W/release"
+alone none 0 --from "$W/state/local.tar.gz"
+expect "succeeds" "$status/$(current)/$(running)" "0/9/9"
+expect "nothing was downloaded" "$(grep -c '^curl https://github.com' "$W/state/calls" 2>/dev/null || true)" 0
+show
+
+echo "from one of the node's terminals, the downloaded script gone before the queued restart runs (review #3889)"
+mark=$failures
+world gone
+release
+alone none 0
+expect "first install" "$status/$(current)" "0/9"
+as_terminal
+alone none 0
+expect "queues the restart" "$status" 0
+expect "from the runtime's own copy" "$(head -n 1 "$W/state/queued" | grep -c '/runtime/[0-9]*-[0-9]*-release/install.sh$')" 1
+rm -rf "$W/alone" "$W/release"
+run_queued none 0
+expect "the restart goes through" "$status/$(running)" "0/9"
+expect "on the new runtime" "$(readlink "$W/home/.local/share/agentswitch/runtime/current")" "$(sed -n 's#.*/runtime/\([^/]*\)/install.sh$#\1#p' "$W/state/queued" | head -n 1)"
+show
+
+echo "a release update whose daemon does not answer goes back"
+mark=$failures
+world relhealth
+release
+alone none 0
+before="$(readlink "$W/home/.local/share/agentswitch/runtime/current")"
+alone health 9
+expect "fails" "$status" 1
+expect "current is the runtime before" "$(readlink "$W/home/.local/share/agentswitch/runtime/current")" "$before"
+show
 
 [ "$failures" = 0 ] && echo "all passed" || { echo "$failures failed"; exit 1; }

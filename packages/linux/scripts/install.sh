@@ -23,6 +23,16 @@
 #   scripts/install.sh               build, switch, (re)start
 #   scripts/install.sh --now         the same (kept for older instructions: there is nothing to wait for)
 #   scripts/install.sh --no-service  build and switch only
+#   install.sh --release [v1.2.3]    no build (user #3885): the runtime of a GitHub release (the latest by default),
+#                                    its SHA-256 checked against the release's SHA256SUMS.txt. What a copy of this
+#                                    script does by itself when there is no build-runtime.sh beside it (downloaded alone:
+#                                    curl -fLO https://github.com/<repo>/releases/latest/download/agentswitch-install.sh)
+#   install.sh --from <tar.gz>       the same from a runtime tarball already here (offline)
+#   install.sh --build               build even so
+#
+# Every runtime keeps the install.sh that put it in place (`<runtime>/install.sh`): the restart a terminal of this node
+# leaves to a unit of its own runs that one, which is still there when the script that was run (a download in a
+# temporary folder, or one piped into bash) is not (review #3889).
 #
 # Run from a terminal that is not held (one opened before terminals were, or with node.json "holdTerminals": false),
 # the script is in the service's cgroup: restarting the service would end it with that terminal, before it checked the
@@ -39,14 +49,35 @@ BIN="$HOME/.local/bin"
 UNIT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/agentswitch.service"
 # Whose cgroup this script is in (scripts/test-install.sh gives another file).
 CGROUP="${AGENTSWITCH_INSTALL_CGROUP:-/proc/self/cgroup}"
-SERVICE=1
-case "${1:-}" in
-  --no-service) SERVICE=0 ;;
-  --now) ;;
-esac
+# Where a release's runtime comes from (a fork's own releases: AGENTSWITCH_RELEASE_REPO=owner/name).
+RELEASES="${AGENTSWITCH_RELEASE_REPO:-l0tk3/AgentSwitch}"
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+SERVICE=1
+# build: build-runtime.sh from the repository this script is in; release: a GitHub release's runtime; file: --from.
+SOURCE=build
+[ -f "$HERE/scripts/build-runtime.sh" ] || SOURCE=release
+WANT=""
+FROM=""
+if [ "${1:-}" != "--finish" ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-service) SERVICE=0 ;;
+      --now) ;;
+      --build) [ -f "$HERE/scripts/build-runtime.sh" ] || die "--build needs the repository: there is no $HERE/scripts/build-runtime.sh"; SOURCE=build ;;
+      --release)
+        SOURCE=release
+        case "${2:-}" in v[0-9]*|[0-9]*) WANT="${2#v}"; shift ;; esac ;;
+      --from)
+        [ -n "${2:-}" ] && [ -f "$2" ] || die "--from needs a runtime tarball (agentswitch-runtime-linux-<arch>.tar.gz)"
+        SOURCE=file; FROM="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+    shift
+  done
+fi
 switch() { ln -sfn "$1" "$RUNTIMES/current.new" && mv -T "$RUNTIMES/current.new" "$RUNTIMES/current"; }
 
 # The local port the daemon answers on (node.json may move it).
@@ -164,7 +195,58 @@ if [ "${1:-}" = "--finish" ]; then
   exit 0
 fi
 
-STAMP="$(date -u +%Y%m%d-%H%M%S)-$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo local)"
+# The release's runtime for this machine into $1 (which must not exist): fetched (or --from's), its SHA-256 checked
+# against the release's SHA256SUMS.txt, every entry under `runtime/` (none absolute, none with `..`, as the daemon's own
+# updater takes them: files/releaseUpdate.ts), and it must run here.
+fetch_runtime() {
+  local out="$1" arch asset tarball sums want got entries version dl="$RUNTIMES/.download"
+  case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) die "no release runtime for $(uname -m): build one (install.sh --build, in the repository)" ;;
+  esac
+  asset="agentswitch-runtime-linux-$arch.tar.gz"
+  rm -rf "$dl" && mkdir -p "$dl"
+  if [ "$SOURCE" = file ]; then
+    tarball="$FROM"
+  else
+    if [ -z "$WANT" ]; then
+      WANT="$(curl -fsSL -m 30 --retry 3 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$RELEASES/releases/latest" \
+        | sed -n 's/.*"tag_name": *"v\([0-9][0-9A-Za-z.-]*\)".*/\1/p' | head -n 1)" || true
+      [ -n "$WANT" ] || die "could not find the latest release of $RELEASES (no network, or GitHub's API refused: try --release v<version>)"
+    fi
+    log "AgentSwitch $WANT for $arch, from github.com/$RELEASES"
+    local base="https://github.com/$RELEASES/releases/download/v$WANT"
+    curl -fL --retry 3 -m 900 -o "$dl/$asset" "$base/$asset" || die "could not download $base/$asset"
+    curl -fsSL --retry 3 -m 60 -o "$dl/SHA256SUMS.txt" "$base/SHA256SUMS.txt" || die "could not download $base/SHA256SUMS.txt"
+    want="$(awk -v a="$asset" '$2 == a || $2 == "*" a { print $1; exit }' "$dl/SHA256SUMS.txt")"
+    [ -n "$want" ] || die "SHA256SUMS.txt of v$WANT does not list $asset"
+    if command -v sha256sum >/dev/null; then got="$(sha256sum "$dl/$asset" | awk '{ print $1 }')"; else got="$(shasum -a 256 "$dl/$asset" | awk '{ print $1 }')"; fi
+    [ "$got" = "$want" ] || die "$asset is not what v$WANT's SHA256SUMS.txt says (got $got): nothing was installed"
+    echo "checksum ok: $got"
+    tarball="$dl/$asset"
+  fi
+  entries="$(tar -tzf "$tarball")" || die "$tarball is not a tar.gz"
+  if printf '%s\n' "$entries" | awk '$0 == "" { next } /^\// || /(^|\/)\.\.(\/|$)/ || !/^runtime(\/|$)/ { bad = 1 } END { exit !bad }'; then
+    die "$tarball has entries outside runtime/: not a runtime of AgentSwitch's"
+  fi
+  mkdir "$out"
+  tar -xzf "$tarball" -C "$out" --no-same-owner || die "could not unpack $tarball"
+  [ -x "$out/runtime/node/bin/node" ] && [ -f "$out/runtime/daemon/package.json" ] || die "$tarball is not a runtime: no node/bin/node or daemon/package.json"
+  version="$(sed -n 's/^  "version": *"\([^"]*\)".*/\1/p' "$out/runtime/daemon/package.json" | head -n 1)"
+  [ -z "$WANT" ] || [ "$version" = "$WANT" ] || die "the runtime in it is $version, not $WANT"
+  "$out/runtime/node/bin/node" --no-warnings=ExperimentalWarning "$out/runtime/daemon/dist/cli.js" --help >/dev/null 2>&1 \
+    || die "the runtime does not run on this machine (glibc too old?): build one instead (install.sh --build, in the repository)"
+  echo "runtime ${version:-?} unpacked"
+  rm -rf "$dl"
+}
+
+case "$SOURCE" in
+  build) STAMP="$(date -u +%Y%m%d-%H%M%S)-$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo local)" ;;
+  # No dot in it: the old runtimes are told by their names (finish()).
+  release) STAMP="$(date -u +%Y%m%d-%H%M%S)-release" ;;
+  file) STAMP="$(date -u +%Y%m%d-%H%M%S)-file" ;;
+esac
 mkdir -p "$RUNTIMES" "$BIN"
 # One install at a time; then what an earlier one left unfinished (a build that was stopped) can go, about a gigabyte
 # each. A build that fails now takes its own unfinished folder with it.
@@ -174,10 +256,25 @@ for left in "$RUNTIMES"/*.partial; do
   [ -e "$left" ] || continue
   rm -rf "$left" && echo "removed an unfinished runtime: $(basename "$left")"
 done
-trap 'rm -rf "$RUNTIMES/$STAMP.partial"' EXIT
-"$HERE/scripts/build-runtime.sh" "$RUNTIMES/$STAMP.partial"
-mv "$RUNTIMES/$STAMP.partial" "$RUNTIMES/$STAMP"
+trap 'rm -rf "$RUNTIMES/$STAMP.partial" "$RUNTIMES/.download"' EXIT
+if [ "$SOURCE" = build ]; then
+  "$HERE/scripts/build-runtime.sh" "$RUNTIMES/$STAMP.partial"
+  mv "$RUNTIMES/$STAMP.partial" "$RUNTIMES/$STAMP"
+else
+  fetch_runtime "$RUNTIMES/$STAMP.partial"
+  mv "$RUNTIMES/$STAMP.partial/runtime" "$RUNTIMES/$STAMP"
+  rm -rf "$RUNTIMES/$STAMP.partial"
+fi
 trap - EXIT
+# This script, kept with the runtime it put in place: what a queued restart runs (review #3889). Piped into bash there
+# is no file of it; then the one the runtime came with, if it has one.
+if [ -f "$0" ] && [ -r "$0" ]; then
+  cp "$0" "$RUNTIMES/$STAMP/install.sh"
+elif [ ! -f "$RUNTIMES/$STAMP/install.sh" ]; then
+  rm -rf "${RUNTIMES:?}/$STAMP"
+  die "run this script from a file (download it, then bash it), not piped into bash"
+fi
+chmod 755 "$RUNTIMES/$STAMP/install.sh"
 
 # The command, the same for every runtime (through `current`): written before the switch, so that after it nothing
 # but the steps finish() goes back from can fail.
@@ -203,7 +300,7 @@ if grep -q '/agentswitch\.service$' "$CGROUP" 2>/dev/null; then
   systemd-run --user --quiet --collect --unit "$unit" --on-active="${delay}s" \
     ${AGENTSWITCH_HOME:+--setenv=AGENTSWITCH_HOME="$AGENTSWITCH_HOME"} ${XDG_DATA_HOME:+--setenv=XDG_DATA_HOME="$XDG_DATA_HOME"} \
     ${XDG_CONFIG_HOME:+--setenv=XDG_CONFIG_HOME="$XDG_CONFIG_HOME"} \
-    "$HERE/scripts/install.sh" --finish "$PREVIOUS" "$STAMP" || {
+    "$RUNTIMES/$STAMP/install.sh" --finish "$PREVIOUS" "$STAMP" || {
     # Nothing of the service was touched yet: only `current` goes back.
     [ -z "$PREVIOUS" ] || switch "$PREVIOUS"
     die "the restart could not be started as a unit of its own (systemd-run)${PREVIOUS:+; current is $PREVIOUS again}"

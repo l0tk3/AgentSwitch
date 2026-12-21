@@ -238,6 +238,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The Linux installer, published beside the runtimes (user #3885): `agentswitch-install.sh` installs a release's
+      # runtime without a build.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: packages/linux/scripts/install.sh
+          sparse-checkout-cone-mode: false
+          path: source
       - uses: actions/download-artifact@v8
         with:
           name: AgentSwitch-mac-arm64.zip
@@ -266,7 +273,9 @@ jobs:
             echo 'Expected a version tag such as v0.1.0 or v0.1.0-beta.1' >&2
             exit 1
           fi
-          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz)
+          cp ../source/packages/linux/scripts/install.sh agentswitch-install.sh
+          bash -n agentswitch-install.sh
+          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz agentswitch-install.sh)
           for asset in "${assets[@]}"; do test -s "$asset"; done
           unzip -tq AgentSwitch-mac-arm64.zip
           tar -tzf agentswitch-runtime-linux-x86_64.tar.gz > /dev/null
@@ -275,8 +284,9 @@ jobs:
           cat > release-notes.md <<'NOTES'
           Packages built and tested from this version tag:
           - macOS Apple Silicon: AgentSwitch-mac-arm64.zip (ad-hoc signed, not notarized).
-          - Linux: self-contained runtimes for x86_64 and aarch64.
-          - SHA256SUMS.txt: SHA-256 checksums for all three packages.
+          - Linux: self-contained runtimes for x86_64 and aarch64, and agentswitch-install.sh, which installs or updates
+            one without a build: `curl -fLO https://github.com/${{ github.repository }}/releases/latest/download/agentswitch-install.sh && bash agentswitch-install.sh`
+          - SHA256SUMS.txt: SHA-256 checksums for all of them.
 
           iOS simulator compilation is checked, but this release does not include an IPA or Android APK.
           Downloading or publishing this release does not update an existing installation automatically.

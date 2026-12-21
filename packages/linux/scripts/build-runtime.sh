@@ -7,6 +7,7 @@
 #                                 native/build/pty-hold: the terminals' holder)
 #   <out>/python/bin/secret-gate  CPython from python-build-standalone with secret-gate and its hash-pinned dependencies
 #   <out>/secret-gate/AGENTS.md   what every executor is told about ciphertexts
+#   <out>/install.sh              the installer (scripts/install.sh) that puts this runtime in place
 #   <out>/VERSIONS
 #
 #   scripts/build-runtime.sh <out>   <out> must not exist yet. Needs curl, tar, rsync, sha256sum and what node-gyp needs
@@ -170,6 +171,8 @@ smoke_runtime() {
 build_node
 build_daemon
 build_python
+# The installer that puts this runtime in place, with it (install.sh: a queued restart runs the runtime's own copy).
+cp "$HERE/scripts/install.sh" "$OUT/install.sh" && chmod 755 "$OUT/install.sh"
 write_versions
 smoke_runtime
 log "built $OUT"

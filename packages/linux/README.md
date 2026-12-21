@@ -8,9 +8,22 @@ other node.
 
 ## Install
 
-Needs x86_64 or aarch64, glibc, systemd, and to build: `curl tar rsync sha256sum make`, a C++ compiler and `python3`
-(node-pty is compiled here). Nothing is installed as root, except the gate under its own account (below), which takes
-one `sudo` you run yourself.
+Needs x86_64 or aarch64, glibc, systemd, `curl tar` and `sha256sum` (or `shasum`). Nothing is installed as root,
+except the gate under its own account (below), which takes one `sudo` you run yourself.
+
+Without a checkout, nothing to build: the installer takes the runtime a release published for this machine (built and
+tested by CI from the version tag), checks it against the release's `SHA256SUMS.txt`, and puts it in place:
+
+```bash
+curl -fLO https://github.com/l0tk3/AgentSwitch/releases/latest/download/agentswitch-install.sh
+bash agentswitch-install.sh                 # the latest release
+bash agentswitch-install.sh --release v1.2.3   # that one
+bash agentswitch-install.sh --from agentswitch-runtime-linux-x86_64.tar.gz   # a tarball you downloaded, offline
+```
+
+In a checkout, `install.sh` builds the runtime here instead (`--build`; also needs `rsync make`, a C++ compiler and
+`python3`, node-pty is compiled here); `--release` and `--from` work there too. Every runtime carries its own
+`install.sh`, which the queued restart runs, so the file you started from may be deleted afterwards.
 
 ```bash
 packages/linux/scripts/install.sh       # build a runtime, switch to it, install or restart the service
@@ -67,7 +80,7 @@ than the service's. What `sudo` runs is your own runtime, which your agents coul
 it, as you trust the Mac app when typing the administrator password there (gate-simple-v0 §6). Without sudo the gate
 stays as it is, as you.
 
-Run `install.sh` again to update (one at a time; an earlier build that was stopped is removed first): the new runtime is built beside the old one, `current` is switched, the service
+Run `install.sh` again to update (one at a time; an earlier build that was stopped is removed first): the new runtime is built or downloaded beside the old one, `current` is switched, the service
 restarted; if the daemon does not answer within a minute, `current` goes back. The two newest runtimes are kept, and
 any older one a terminal still runs on.
 
