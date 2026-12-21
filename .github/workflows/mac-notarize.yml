@@ -34,13 +34,16 @@ jobs:
           MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
           kc="$RUNNER_TEMP/signing.keychain-db"
           kcpass="$(uuidgen)"
           printf '%s' "$MAC_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          unset MAC_CERT_P12
           security create-keychain -p "$kcpass" "$kc"
           security set-keychain-settings -lut 21600 "$kc"
           security unlock-keychain -p "$kcpass" "$kc"
           security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
+          unset MAC_CERT_PASSWORD
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
           rm -f "$RUNNER_TEMP/cert.p12"
           identity="$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
@@ -58,8 +61,10 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           set -euo pipefail
+          umask 077
           export ASC_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
           printf '%s\n' "$ASC_KEY_P8" > "$ASC_KEY_PATH"
+          unset ASC_KEY_P8
           scripts/notarize.sh build/AgentSwitch.app "$RUNNER_TEMP/AgentSwitch-mac-arm64.zip"
           rm -f "$ASC_KEY_PATH"
       - uses: actions/upload-artifact@v7
@@ -67,8 +72,13 @@ jobs:
           path: ${{ runner.temp }}/AgentSwitch-mac-arm64.zip
           archive: false
           retention-days: 7
-      - name: remove the keychain
+      # Whatever step failed: the key files go first, then the keychain if it was made at all — a failure to delete it
+      # fails the run (review #4011).
+      - name: remove the keys and the keychain
         if: always()
         run: |
-          [ -z "${SIGN_KEYCHAIN:-}" ] || security delete-keychain "$SIGN_KEYCHAIN" || true
+          set -euo pipefail
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          if [ -e "$kc" ]; then security delete-keychain "$kc"; fi
+          [ ! -e "$kc" ]
