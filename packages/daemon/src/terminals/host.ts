@@ -799,6 +799,17 @@ const SHELL_MARK = /^(?:\s*[│|]\s*)?(!)(?=\s|$)/u;
 /** The rule over the input's box, from the row's start: a line of `─` typed or pasted into the input is indented. */
 const INPUT_RULE = /^[─━]{8,}\s*$/u;
 
+/** Whether `row` holds a character typed, from column `from`: not dim, not space, and not the `│` / `|` of a box the row
+ *  is drawn in (one that also begins it: a `|` typed after the mark is text, review #3975). */
+function typedFrom(row: ScreenRow, from: number): boolean {
+  const boxed = /^\s*[│|]/u.test(row.text);
+  for (let x = from; x < row.text.length; x++) {
+    const c = row.text[x]!;
+    if (c.trim() && !row.dim[x] && !(boxed && /[│|]/u.test(c))) return true;
+  }
+  return false;
+}
+
 export function inputState(rows: readonly ScreenRow[]): InputState {
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
@@ -810,13 +821,20 @@ export function inputState(rows: readonly ScreenRow[]): InputState {
     if (from < 0) continue;
     // A line of its shell's input above it in the same box (to the rule over the box): what looked like the agent's
     // input is a line of a command being typed (`! ls` then `  › other`, review #3916).
+    let top = -1;
     for (let j = i - 1; j >= 0; j--) {
       const above = rows[j]!;
-      if (INPUT_RULE.test(above.text)) break;
+      if (INPUT_RULE.test(above.text)) { top = j; break; }
       const sh = SHELL_MARK.exec(above.text);
       if (sh && !above.dim[sh[0].length - 1]) return "missing";
     }
-    for (let x = from; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x] && !/[│|]/.test(row.text[x]!)) return "draft";
+    if (typedFrom(row, from)) return "draft";
+    // In a box (a rule over it and one under it), any line of it typed in is a draft too: a continued line (`› first`
+    // then `  ›`), or the line under an empty first one (review #3975). Without both rules nothing else is read as
+    // the input — an answer above it or hints below are not.
+    let bottom = -1;
+    for (let j = i + 1; j < rows.length; j++) if (INPUT_RULE.test(rows[j]!.text)) { bottom = j; break; }
+    if (top >= 0 && bottom >= 0) for (let j = top + 1; j < bottom; j++) if (j !== i && typedFrom(rows[j]!, 0)) return "draft";
     return "empty";
   }
   return "missing";
@@ -2593,7 +2611,10 @@ export class TerminalHost {
     if (asking()) return { given: false, why: "它在等你回答或批准，先处理那个" };
     // Looked at again after the Esc: interrupted, it may have gone to its shell (`!`) or a first-run screen, where the
     // words would be run or chosen (review #3907). Then only the Esc was sent.
-    if (this.inputStatus(s) === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
+    // And what is in its input then: typed by the user meanwhile, or put back by the agent (review #3975).
+    const after = this.inputStatus(s);
+    if (after === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
+    if (after === "draft") return { given: false, why: "它的输入框里有没发出的字" };
     if (setupOnScreen(this.screenAll(s), s.harness)) return { given: false, why: "它正在做首次设置" };
     this.write(id, replyBytes(text, this.bracketedPaste(id), true));
     return { given: true };
