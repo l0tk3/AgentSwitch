@@ -37,12 +37,19 @@ public enum DispatchMarkdown {
     public static func inline(_ text: String, base: URL? = nil) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace,
                                                               failurePolicy: .returnPartiallyParsedIfPossible)
-        let source = cjkEmphasis(text)
-        var out = markdown(source, options: options) ?? AttributedString(text)
+        var out = chineseMarkdown(text, options: options) ?? AttributedString(text)
         for run in out.runs {
             guard let link = run.link, !isWebLink(link) else { continue }
             out[run.range].link = base.flatMap { fileLink(link, from: $0) }
         }
+        return out
+    }
+
+    /// `markdown` with bold beside Chinese punctuation read as bold (`cjkEmphasis`), the zero-width spaces that took
+    /// out again — unless the text had its own. A room's lines too (user #3826).
+    public static func chineseMarkdown(_ text: String, options: AttributedString.MarkdownParsingOptions) -> AttributedString? {
+        let source = cjkEmphasis(text)
+        guard var out = markdown(source, options: options) else { return nil }
         if source.contains(zeroWidthSpace), !text.contains(zeroWidthSpace) {
             while let space = out.range(of: zeroWidthSpace) { out.removeSubrange(space) }
         }

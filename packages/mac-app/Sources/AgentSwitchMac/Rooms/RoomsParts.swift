@@ -736,7 +736,7 @@ enum RoomRich {
         var out = AttributedString()
         let size = Look.scaled(base)
         var lineStart = true
-        for piece in RoomText.pieces(text, handles: handles) {
+        for piece in RoomText.pieces(text, handles: handles, inlineCode: false) {
             defer {
                 switch piece {
                 case .plain(let s), .code(let s): lineStart = s.hasSuffix("\n")
@@ -791,7 +791,7 @@ enum RoomRich {
                 if let m = line.firstMatch(of: /^#{1,6}\s+/) { line = line[m.range.upperBound...]; heading = true }
                 else if let m = line.firstMatch(of: /^(\s*)[-*+]\s+/) { out += AttributedString(m.output.1 + "• "); line = line[m.range.upperBound...] }
             }
-            var run = DispatchMarkdown.markdown(String(line), options: .init(allowsExtendedAttributes: false, interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsedIfPossible)) ?? AttributedString(line)
+            var run = DispatchMarkdown.chineseMarkdown(String(line), options: .init(allowsExtendedAttributes: false, interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsedIfPossible)) ?? AttributedString(line)
             // An e-mail address is words, not a link to open (user #282: 这种邮箱就不要出现超链接).
             for r in run.runs where r.link?.scheme == "mailto" { run[r.range].link = nil }
             // A written-out address ends where its own characters end, Chinese text right after it or not (user #458).

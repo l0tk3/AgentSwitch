@@ -76,7 +76,8 @@ final class DispatchMarkdownTests: XCTestCase {
         for (source, bold) in [("**未解决阻塞。**本次只读查询", "未解决阻塞。"), ("结论是**「正常」**。", "「正常」"),
                                // Code at the bold's end, then punctuation or a letter (user #3826).
                                ("编号 **`pbw-a8875ce8`**；下一步", "pbw-a8875ce8"), ("**都已识别为 `none`**：读出", "都已识别为 none"),
-                               ("维护 **1 个 `config.yaml`**(放进", "1 个 config.yaml"), ("**`x`**中文", "x")] {
+                               ("维护 **1 个 `config.yaml`**(放进", "1 个 config.yaml"), ("**`x`**中文", "x"),
+                               ("见**`x`**即可", "x"), ("**`x`**后", "x"), ("前**`x`**", "x"), ("**`a`**，**`b`**。", "ab")] {
             let out = DispatchMarkdown.inline(source)
             let text = String(out.characters)
             XCTAssertFalse(text.contains("*"), text)

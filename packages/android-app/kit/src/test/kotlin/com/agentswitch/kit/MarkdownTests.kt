@@ -115,7 +115,8 @@ class MarkdownTests {
         for ((source, bold) in listOf("**未解决阻塞。**本次只读查询" to "未解决阻塞。", "结论是**「正常」**。" to "「正常」",
             // Code at the bold's end, then punctuation or a letter (user #3826).
             "编号 **`pbw-a8875ce8`**；下一步" to "pbw-a8875ce8", "**都已识别为 `none`**：读出" to "都已识别为 none",
-            "维护 **1 个 `config.yaml`**(放进" to "1 个 config.yaml", "**`x`**中文" to "x")) {
+            "维护 **1 个 `config.yaml`**(放进" to "1 个 config.yaml", "**`x`**中文" to "x",
+            "见**`x`**即可" to "x", "**`x`**后" to "x", "前**`x`**" to "x", "**`a`**，**`b`**。" to "ab")) {
             val out = Markdown.inline(source)
             val text = out.text
             assertFalse(text.contains("*"), text)

@@ -1260,8 +1260,10 @@ public enum RoomText {
     }
 
     /// A text cut into its pieces. An `@name` is a mention only when it names a seat of the room (or `all`), and
-    /// stands where a word begins: an address in an e-mail is not one.
-    public static func pieces(_ text: String, handles: Set<String>) -> [Piece] {
+    /// stands where a word begins: an address in an e-mail is not one. `inlineCode: false`: code between backticks
+    /// stays in the plain text, backticks and all, for Markdown to read with what is around it — a bold that ends in
+    /// code (`**1 个 `a.yaml`**`) is one bold (user #3826); no `@name` in it is a mention all the same.
+    public static func pieces(_ text: String, handles: Set<String>, inlineCode: Bool = true) -> [Piece] {
         var out: [Piece] = []
         var plain = ""
         func flush() { if !plain.isEmpty { out.append(.plain(plain)); plain = "" } }
@@ -1293,6 +1295,11 @@ public enum RoomText {
                 continue
             }
             if c == "`", let end = chars[(i + 1)...].firstIndex(of: "`"), end > i + 1, !chars[(i + 1)..<end].contains("\n") {
+                if !inlineCode {
+                    plain += String(chars[i...end])
+                    i = end + 1
+                    continue
+                }
                 flush()
                 out.append(.code(String(chars[(i + 1)..<end])))
                 i = end + 1

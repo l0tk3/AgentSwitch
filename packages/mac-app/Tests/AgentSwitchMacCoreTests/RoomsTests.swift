@@ -448,6 +448,27 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(RoomText.quote("@daemon 接口 `/login`\n改完了", handles: handles), "接口 /login 改完了")
     }
 
+    /// A room's message as it is drawn (RoomRich): inline code stays with the words around it, so a bold that ends in
+    /// code is one bold, and bold beside Chinese punctuation is bold (user #3826).
+    func testABoldWithCodeInARoomIsOneBold() {
+        let handles: Set<String> = ["daemon"]
+        XCTAssertEqual(RoomText.pieces("@daemon 看 `a@daemon` **`x`**；", handles: handles, inlineCode: false),
+                       [.mention("daemon"), .plain(" 看 `a@daemon` **`x`**；")])
+        let options = AttributedString.MarkdownParsingOptions(allowsExtendedAttributes: false, interpretedSyntax: .inlineOnlyPreservingWhitespace,
+                                                              failurePolicy: .returnPartiallyParsedIfPossible)
+        for (source, bold, code) in [("编号 **`pbw-a8875ce8`**；下一步", "pbw-a8875ce8", "pbw-a8875ce8"),
+                                     ("维护 **1 个 `config.yaml`**(放进", "1 个 config.yaml", "config.yaml"),
+                                     ("**`a`**，**`b`**。", "ab", "ab"), ("**未解决阻塞。**本次", "未解决阻塞。", "")] {
+            guard case .plain(let s) = RoomText.pieces(source, handles: handles, inlineCode: false).first else { return XCTFail(source) }
+            let out = DispatchMarkdown.chineseMarkdown(s, options: options) ?? AttributedString(s)
+            let text = String(out.characters)
+            XCTAssertFalse(text.contains("*") || text.contains("`") || text.contains("\u{200B}"), text)
+            func joined(_ f: (AttributedString.Runs.Run) -> Bool) -> String { out.runs.filter(f).map { String(out[$0.range].characters) }.joined() }
+            XCTAssertEqual(joined { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }, bold, source)
+            XCTAssertEqual(joined { $0.inlinePresentationIntent?.contains(.code) == true }, code, source)
+        }
+    }
+
     func testNamesAreOfferedForWhatIsTypedAfterAt() throws {
         let room = try room()
         XCTAssertEqual(RoomText.mentionQuery("看一下 @da"), "da")
