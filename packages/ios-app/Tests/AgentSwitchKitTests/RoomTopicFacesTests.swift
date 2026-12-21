@@ -79,26 +79,33 @@ final class RoomTopicFacesTests: XCTestCase {
     }
 
     /// Review #2388: the topics are read alone — one begun after a rename does not take the answer of one begun before.
+    /// Both requests held and let go in order, not timed: on a slow CI runner sleeps let either one go first (#3960, #3963).
     func testTheTopicsAreReadAlone() async throws {
         let name = LockedBox("小林")
-        let reads = LockedBox(0)
-        let transport = FakeTransport { req, _ in
+        let gates = ReadsInOrderTests.Gates()
+        let transport = FakeTransport { req, n in
             let now = name.value
-            reads.withLock { $0 += 1 }
-            try await Task.sleep(for: .milliseconds(300))
+            await gates.pass(n, held: n < 2)
             let body = #"{"topics":[{"room":"r","n":1,"faces":[{"handle":"you","kind":"user","face":null,"avatar":null,"name":"\#(now)"}]}]}"#
             return (Data(body.utf8), httpResponse(req.url))
         }
         var built = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4713, kind: .lan)), transport: transport, token: "tok")
-        built.coalescer = ReadCoalescer()
+        built.coalescer = ReadCoalescer(joined: { _ in gates.end() })
         let api = built
         async let before = api.followedTopics(etag: nil)
-        // The rename after the first read has begun, however slow the machine (a CI runner once started it later than
-        // 50 ms: both read 阿木).
-        while reads.value == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        guard await gates.out(0) else {
+            gates.openAll()
+            return XCTFail("First request never reached the transport")
+        }
         name.withLock { $0 = "阿木" }
-        let after = try await api.followedTopics(etag: nil)
+        async let second = api.followedTopics(etag: nil)
+        let separate = await gates.out(1)
+        gates.open(0)
+        defer { gates.openAll() }
+        XCTAssertTrue(separate, "The second request must reach the transport while the first is pending")
         let first = try await before
+        gates.open(1)
+        let after = try await second
         let said: (String??) = after.flatMap { RoomFollowedTopic.yourName(in: $0.topics) }
         let saidBefore: (String??) = first.flatMap { RoomFollowedTopic.yourName(in: $0.topics) }
         XCTAssertEqual(said, .some("阿木"))
