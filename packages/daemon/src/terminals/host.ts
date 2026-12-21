@@ -802,6 +802,14 @@ export function inputState(rows: readonly ScreenRow[]): InputState {
     if (shell && !row.dim[shell[0].length - 1]) return "missing";
     const from = inputMarkEnd(row.text, row.dim);
     if (from < 0) continue;
+    // A line of its shell's input above it in the same box (to the rule over the box): what looked like the agent's
+    // input is a line of a command being typed (`! ls` then `  › other`, review #3916).
+    for (let j = i - 1; j >= 0; j--) {
+      const above = rows[j]!;
+      if (/^\s*[─━]{8,}\s*$/u.test(above.text)) break;
+      const sh = SHELL_MARK.exec(above.text);
+      if (sh && !above.dim[sh[0].length - 1]) return "missing";
+    }
     for (let x = from; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x] && !/[│|]/.test(row.text[x]!)) return "draft";
     return "empty";
   }
@@ -2472,6 +2480,9 @@ export class TerminalHost {
       if (setupOnScreen(this.screenAll(s), s.harness)) return SAY_BLOCK_REASONS.setup;
       return SAY_BLOCK_REASONS.choices;
     }
+    // A first-run screen, its input empty or not (`Paste code here if prompted` over an empty `❯`): what is typed
+    // there is chosen or pasted, not said (review #3916).
+    if (setupOnScreen(this.screenAll(s), s.harness)) return SAY_BLOCK_REASONS.setup;
     const input = this.inputStatus(s);
     if (input !== "empty") {
       if (s.learning) return SAY_BLOCK_REASONS.learning;
@@ -2558,8 +2569,10 @@ export class TerminalHost {
     }
     const asking = (): boolean => s.status === "waiting" || this.stillWaiting(s) || !!this.choicesNow(s);
     if (asking()) return { given: false, why: "它在等你回答或批准，先处理那个" };
-    // Typed in after whatever is in its input (user #3903), but not where there is none to type in.
+    // Typed in after whatever is in its input (user #3903), but not where there is none to type in, nor on a first-run
+    // screen — looked at before the Esc too, which such a screen would take (review #3916).
     if (this.inputStatus(s) === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
+    if (setupOnScreen(this.screenAll(s), s.harness)) return { given: false, why: "它正在做首次设置" };
     if (s.status !== "idle") {
       this.learnCut(s);
       s.proc!.write("\x1b");
