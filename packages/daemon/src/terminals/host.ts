@@ -799,10 +799,15 @@ const SHELL_MARK = /^(?:\s*[│|]\s*)?(!)(?=\s|$)/u;
 /** The rule over the input's box, from the row's start: a line of `─` typed or pasted into the input is indented. */
 const INPUT_RULE = /^[─━]{8,}\s*$/u;
 
-/** Whether `row` holds a character typed, from column `from`: not dim, not space, and not the `│` / `|` of a box the row
- *  is drawn in (one that also begins it: a `|` typed after the mark is text, review #3975). */
-function typedFrom(row: ScreenRow, from: number): boolean {
-  const boxed = /^\s*[│|]/u.test(row.text);
+/** Whether the input's line `row` (its mark's line) is drawn in a box with sides: it begins with `│` / `|`. */
+function boxSides(row: ScreenRow): boolean {
+  return /^\s*[│|]/u.test(row.text);
+}
+
+/** Whether `row` holds a character typed, from column `from`: not dim, not space, and not a side of the box the input
+ *  is drawn in — `boxed` read off the mark's line, not this row's: with no sides, a `|` typed on a continued line is text
+ *  (review #3975, #3982). */
+function typedFrom(row: ScreenRow, from: number, boxed: boolean): boolean {
   for (let x = from; x < row.text.length; x++) {
     const c = row.text[x]!;
     if (c.trim() && !row.dim[x] && !(boxed && /[│|]/u.test(c))) return true;
@@ -828,13 +833,14 @@ export function inputState(rows: readonly ScreenRow[]): InputState {
       const sh = SHELL_MARK.exec(above.text);
       if (sh && !above.dim[sh[0].length - 1]) return "missing";
     }
-    if (typedFrom(row, from)) return "draft";
+    const boxed = boxSides(row);
+    if (typedFrom(row, from, boxed)) return "draft";
     // In a box (a rule over it and one under it), any line of it typed in is a draft too: a continued line (`› first`
     // then `  ›`), or the line under an empty first one (review #3975). Without both rules nothing else is read as
     // the input — an answer above it or hints below are not.
     let bottom = -1;
     for (let j = i + 1; j < rows.length; j++) if (INPUT_RULE.test(rows[j]!.text)) { bottom = j; break; }
-    if (top >= 0 && bottom >= 0) for (let j = top + 1; j < bottom; j++) if (j !== i && typedFrom(rows[j]!, 0)) return "draft";
+    if (top >= 0 && bottom >= 0) for (let j = top + 1; j < bottom; j++) if (j !== i && typedFrom(rows[j]!, 0, boxed)) return "draft";
     return "empty";
   }
   return "missing";

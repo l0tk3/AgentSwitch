@@ -1,5 +1,5 @@
 // The auditor's cases for a draft held back (review #3975, user #3972): one that comes after a poke's Esc (typed meanwhile
-// or put back by the agent), a line of a box's input other than the mark's, and a `|` typed after the mark.
+// or put back by the agent), a line of a box's input other than the mark's, and a `|` or `│` typed (review #3982).
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, it, expect } from 'vitest';
@@ -32,7 +32,7 @@ it.each(['❯ newly typed','› recovered','» restored'])('poke draft appears a
  expect(result.given).toBe(false);
 });
 const rule='─'.repeat(36);
-it.each([['› first','  ›'],['» first','  »'],['›','  next line'],['› |'],['› first','  more']])('multiline or symbol draft %#',async (...lines)=>{
+it.each([['› first','  ›'],['» first','  »'],['›','  next line'],['› |'],['› first','  more'],['›','  |'],['»','  │'],['› │']])('multiline or symbol draft %#',async (...lines)=>{
  const {id,writes}=await testScreen([rule,...lines,rule,'  GPT-6.3-Astra default · ~/work'].join('\r\n'),false,'codex');
  const reason=host.sayBlocked(id);
  await host.say(id,'room-text');
@@ -42,6 +42,12 @@ it.each([['› first','  ›'],['» first','  »'],['›','  next line'],['› |
 });
 it.each(['›','»','❯'])('empty %s',async screen=>{
  const {id,writes}=await testScreen([rule,screen,rule].join('\r\n'));
+ expect(await host.say(id,'room-text')).toBe(true);
+ expect(writes).toEqual(['room-text\r']);
+});
+// A dim placeholder in the input and the bar under the box are not typed (review #3982).
+it.each(['›','»','❯'])('empty placeholder with footer %s',async mark=>{
+ const {id,writes}=await testScreen([rule,mark+' \x1b[2mAsk Codex to do anything\x1b[0m',rule,'  GPT-6.3-Astra default · ~/work','  ? for shortcuts'].join('\r\n'),false,'codex');
  expect(await host.say(id,'room-text')).toBe(true);
  expect(writes).toEqual(['room-text\r']);
 });
