@@ -168,6 +168,28 @@ class RoomImportTest {
         }
     }
 
+    @Test
+    fun aRoomIsCarriedByAFileThatIsGoneAfter() = run {
+        val dir = java.nio.file.Files.createTempDirectory("carried").toFile()
+        try {
+            var sent: ByteArray? = null
+            suspend fun carry(export: suspend (java.io.File) -> Unit = { it.writeBytes(byteArrayOf(1, 2)) }, import: suspend (java.io.File) -> RoomImported) =
+                carryRoom(dir, "周末小组", "Studio", export, import).also { assertEquals(0, dir.listFiles().orEmpty().size) }
+            assertEquals("new", carry { sent = it.readBytes(); made }.room)
+            assertEquals(listOf<Byte>(1, 2), sent?.toList())
+            // Not out of this Mac: nothing was sent; no answer from the other: it may have it.
+            sent = null
+            assertTrue("失败" in carry({ throw APIError.Transport("lost") }) { sent = it.readBytes(); made }.words)
+            assertNull(sent)
+            assertTrue("可能已经搬过去" in carry { throw APIError.Transport("lost") }.words)
+            assertEquals("搬到 Studio 失败：太大了", carry { throw APIError.Http(413, "太大了") }.words)
+            assertFailsWith<CancellationException> { carry { throw CancellationException("left") } }
+            assertEquals(0, dir.listFiles().orEmpty().size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     /** A Mac with one room, [id]; a change of it waits for [gate]. */
     private class Mac(private val id: String, private val refuses: Boolean = false) : HTTPTransport {
         val gate = CompletableDeferred<Unit>()

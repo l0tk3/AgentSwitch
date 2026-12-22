@@ -10,6 +10,7 @@ import com.agentswitch.kit.api.RoomInfo
 import com.agentswitch.kit.api.RoomLife
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomSummary
+import com.agentswitch.kit.api.exportRoom
 import com.agentswitch.kit.api.importRoom
 import com.agentswitch.kit.support.KitJson
 import kotlin.test.Test
@@ -83,6 +84,28 @@ class RoomCarryTests {
             assertEquals(2, transport.requests.size)
         } finally {
             file.delete()
+        }
+    }
+
+    @Test
+    fun anExportIsWrittenToItsFileUpToTheLimit() = kotlinx.coroutines.test.runTest {
+        val dir = java.nio.file.Files.createTempDirectory("export").toFile()
+        try {
+            val file = java.io.File(dir, "a/room.zip")
+            suspend fun export(chunks: List<ByteArray>, headers: Map<String, String> = emptyMap(), status: Int = 200) {
+                val transport = FakeTransport(streamHandler = { _, _ -> Triple(com.agentswitch.kit.api.HTTPResponse(status, headers), chunks, null) })
+                AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = transport, token = "tok").exportRoom("r", file, limit = 100_000)
+                assertEquals("/rooms/r/export", transport.requests.single().path)
+            }
+            export(listOf(ByteArray(60_000), ByteArray(40_000)))
+            assertEquals(100_000, file.length())
+            // Said to be too long, or found to be: refused, and nothing left.
+            assertFailsWith<java.io.IOException> { export(listOf(ByteArray(1)), mapOf("Content-Length" to "100001")) }
+            assertFailsWith<java.io.IOException> { export(listOf(ByteArray(60_000), ByteArray(40_001))) }
+            assertFalse(file.exists())
+            assertEquals("没有这个群", assertFailsWith<APIError.Http> { export(listOf("""{"error":"没有这个群"}""".toByteArray()), status = 404) }.message)
+        } finally {
+            dir.deleteRecursively()
         }
     }
 

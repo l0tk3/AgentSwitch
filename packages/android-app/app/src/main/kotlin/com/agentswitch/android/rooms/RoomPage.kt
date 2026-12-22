@@ -270,17 +270,14 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     fun move(fingerprint: String, node: String) {
         val title = model.detail?.room?.name ?: return
         val api = app.api ?: return
+        if (model.elsewhere()) return
         carrying = Carrying("正在把“$title”搬到 $node…", busy = true)
         scope.launch {
-            carrying = try {
-                val zip = api.exportRoom(id)
-                val done = app.onMac(fingerprint) { it.importRoom(zip) }
-                Carrying(RoomCarry.imported(done, at = node))
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Carrying("搬到 $node 失败：${e.message ?: e.javaClass.simpleName}", failed = true)
-            }
+            val came = carryRoom(
+                RoomArchiveFile.dir(context.cacheDir), title, node,
+                export = { api.exportRoom(id, it) }, import = { zip -> app.onMac(fingerprint) { it.importRoom(zip) } },
+            )
+            carrying = Carrying(came.words, failed = came.room == null)
         }
     }
 
@@ -288,21 +285,25 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     fun export() {
         val title = model.detail?.room?.name ?: return
         val api = app.api ?: return
+        if (model.elsewhere()) return
         carrying = Carrying("正在导出“$title”…", busy = true)
         scope.launch {
             carrying = try {
-                val zip = api.exportRoom(id)
                 // Under the folder the FileProvider shares (res/xml/file_paths.xml), one archive at a time — but one just
                 // handed to another app, which may still be reading it.
                 val file = withContext(Dispatchers.IO) {
                     val rooms = java.io.File(com.agentswitch.android.files.FileCache.root(context), "rooms")
                     com.agentswitch.kit.storage.PhoneStorage.clear(listOf(rooms))
                     val dir = java.io.File(rooms, java.util.UUID.randomUUID().toString())
-                    java.io.File(dir, RoomCarry.archiveName(title)).also {
-                        com.agentswitch.kit.storage.PhoneStorage.lend(it)
-                        dir.mkdirs()
-                        it.writeBytes(zip)
-                    }
+                    java.io.File(dir, RoomCarry.archiveName(title))
+                }
+                // In use while it comes, however long that takes; then left to the app it is handed to.
+                com.agentswitch.kit.storage.PhoneStorage.hold(file)
+                try {
+                    api.exportRoom(id, file)
+                    com.agentswitch.kit.storage.PhoneStorage.lend(file)
+                } finally {
+                    com.agentswitch.kit.storage.PhoneStorage.release(file)
                 }
                 context.startActivity(shareIntent(context, listOf(file)))
                 null

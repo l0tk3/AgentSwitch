@@ -14,8 +14,12 @@ data class RoomImported(val room: RoomSummary, val files: Int = 0, val missing: 
 @Serializable private class TakeSeatBody(val terminal: String)
 @Serializable private class TakenSeat(val seat: RoomSeat)
 
-/** The room as one zip archive (`GET /rooms/:id/export`), to be imported on another node or kept. */
-suspend fun AgentSwitchAPI.exportRoom(id: String): ByteArray = bytes(listOf("rooms", id, "export"))
+/**
+ * The room as one zip archive (`GET /rooms/:id/export`), to be imported on another node or kept: into [to] as it comes,
+ * never whole in memory; nothing is left there when it fails.
+ */
+suspend fun AgentSwitchAPI.exportRoom(id: String, to: File, limit: Long = RoomCarry.maxArchive) =
+    download(listOf("rooms", id, "export"), emptyList(), to, limit) { }
 
 /**
  * An archive made a new room on this node (`POST /rooms/import`); the room it came from is not touched. Sent from the
@@ -32,11 +36,6 @@ suspend fun AgentSwitchAPI.importRoom(archive: File): RoomImported {
         throw error
     }
 }
-
-/** The same, of a room just exported from another node ([exportRoom]). */
-suspend fun AgentSwitchAPI.importRoom(archive: ByteArray): RoomImported =
-    perform("POST", listOf("rooms", "import"), emptyList(), archive, RoomImported.serializer(),
-        timeout = AgentSwitchAPI.uploadTimeout, contentType = "application/octet-stream")
 
 /** A session running on this node takes a seat brought from another node: its name, face and what it said stay. */
 suspend fun AgentSwitchAPI.takeSeat(handle: String, room: String, terminal: String): RoomSeat =

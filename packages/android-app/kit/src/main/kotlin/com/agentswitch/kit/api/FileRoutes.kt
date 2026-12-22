@@ -40,10 +40,13 @@ suspend fun AgentSwitchAPI.fileThumbnail(path: String): ByteArray = bytes(listOf
  * complete file protection); here it is the `File` itself, its folder made when missing. A refusal or a failure leaves
  * nothing behind: the file is removed.
  */
-suspend fun AgentSwitchAPI.downloadFile(path: String, to: File, progress: (Double) -> Unit) {
+suspend fun AgentSwitchAPI.downloadFile(path: String, to: File, progress: (Double) -> Unit) =
+    download(listOf("files", "content"), pathQuery(path), to, null, progress)
+
+/** The same of any route that answers with bytes. More than [limit] of them, said or not beforehand: [tooLarge]. */
+internal suspend fun AgentSwitchAPI.download(segments: List<String>, query: List<URLQueryItem>, to: File, limit: Long?, progress: (Double) -> Unit) {
     val endpoint = endpoints.endpoint()
-    val req = request("GET", endpoint, listOf("files", "content"), pathQuery(path), null, accept = "*/*",
-        timeout = AgentSwitchAPI.uploadTimeout)
+    val req = request("GET", endpoint, segments, query, null, accept = "*/*", timeout = AgentSwitchAPI.uploadTimeout)
     try {
         transport.stream(req) { response, body ->
             if (response.statusCode !in 200..299) {
@@ -56,8 +59,10 @@ suspend fun AgentSwitchAPI.downloadFile(path: String, to: File, progress: (Doubl
                 return@stream
             }
             val total = (response.header("Content-Length")?.trim()?.toLongOrNull() ?: 0L).coerceAtLeast(0L).toDouble()
+            if (limit != null && total > limit) throw tooLarge(limit)
             withContext(Dispatchers.IO) {
                 to.absoluteFile.parentFile?.mkdirs()
+                if (limit != null && total > to.absoluteFile.parentFile.usableSpace) throw java.io.IOException("手机空间不够")
                 to.writeBytes(ByteArray(0))
             }
             // The stream's chunks end at each newline (it is read for events): a text file's lines are written, and
@@ -69,6 +74,7 @@ suspend fun AgentSwitchAPI.downloadFile(path: String, to: File, progress: (Doubl
                     if (waiting.size() == 0) return
                     withContext(Dispatchers.IO) { waiting.writeTo(out) }
                     got += waiting.size().toDouble()
+                    if (limit != null && got > limit) throw tooLarge(limit)
                     waiting.reset()
                     if (total > 0) progress(minOf(1.0, got / total))
                 }
@@ -90,6 +96,9 @@ suspend fun AgentSwitchAPI.downloadFile(path: String, to: File, progress: (Doubl
         throw error
     }
 }
+
+/** What a file over [limit] bytes is refused with, coming or going. */
+fun tooLarge(limit: Long) = java.io.IOException("太大了（最多 ${limit / 1024 / 1024} MB）")
 
 /**
  * A JSON GET sent with the version the screen has (`If-None-Match`): null when the Mac says it is unchanged. `alone`:

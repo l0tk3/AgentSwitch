@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.RoomCarry
 import com.agentswitch.kit.api.RoomImported
+import com.agentswitch.kit.api.tooLarge
 import com.agentswitch.kit.storage.PhoneStorage
 import java.io.File
 import java.io.IOException
@@ -97,10 +98,35 @@ class RoomImport(private val scope: CoroutineScope) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val lost = sending && (e is APIError.Transport && !e.unsent || e is APIError.Decoding || e is APIError.Http && e.status in 502..504)
+            val lost = sending && unsure(e)
             Done(if (lost) "没有收到 Mac 的回答，$name 可能已经导入，请先看群列表再决定要不要重试。" else "导入 $name 失败：${e.message ?: e.javaClass.simpleName}")
         }
         return if (still()) Came(done, sending) else null
+    }
+}
+
+/** An archive was on its way and no answer of the Mac's came back: it may have it. */
+private fun unsure(e: Exception): Boolean =
+    e is APIError.Transport && !e.unsent || e is APIError.Decoding || e is APIError.Http && e.status in 502..504
+
+/** A room carried to another node (user #330) by way of a file in [dir]: [export]ed into it, then [import]ed there. */
+suspend fun carryRoom(dir: File, title: String, node: String, export: suspend (File) -> Unit, import: suspend (File) -> RoomImported): RoomImport.Done {
+    val file = withContext(Dispatchers.IO) { RoomArchiveFile.new(dir) }
+    var sending = false
+    return try {
+        export(file)
+        sending = true
+        val made = import(file)
+        RoomImport.Done(RoomCarry.imported(made, at = node), made.room.id)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        RoomImport.Done(
+            if (sending && unsure(e)) "没有收到 $node 的回答，“$title”可能已经搬过去，请先到 $node 上看群列表再决定要不要重试。"
+            else "搬到 $node 失败：${e.message ?: e.javaClass.simpleName}",
+        )
+    } finally {
+        RoomArchiveFile.drop(file)
     }
 }
 
@@ -111,13 +137,9 @@ object RoomArchiveFile {
      * whatever [size] the picker's app gave (-1: none): it may be wrong. Blocking: on an IO thread.
      */
     fun take(dir: File, size: Long, limit: Long = RoomCarry.maxArchive, room: Long? = null, open: () -> InputStream?): File {
-        // What an import cut short left behind; one still being sent is in use and stays.
-        PhoneStorage.clear(listOf(dir))
         if (size > limit) throw tooLarge(limit)
-        val file = File(dir, UUID.randomUUID().toString() + ".zip")
-        PhoneStorage.hold(file)
+        val file = new(dir)
         try {
-            dir.mkdirs()
             if (size > (room ?: dir.usableSpace)) throw IOException("手机空间不够")
             (open() ?: throw IOException("读不了这个文件")).use { from ->
                 file.outputStream().use { to ->
@@ -139,6 +161,16 @@ object RoomArchiveFile {
         }
     }
 
+    /** A place in [dir] for one archive, in use until [drop]; what one cut short left there before goes. */
+    fun new(dir: File): File {
+        // One still being sent is in use and stays.
+        PhoneStorage.clear(listOf(dir))
+        val file = File(dir, UUID.randomUUID().toString() + ".zip")
+        PhoneStorage.hold(file)
+        dir.mkdirs()
+        return file
+    }
+
     fun dir(caches: File): File = File(caches, "room-imports")
 
     /** [take] on an IO thread; cancelled as the file is handed back, nobody has it: let go here (review #4412). */
@@ -153,6 +185,4 @@ object RoomArchiveFile {
     }
 
     fun drop(file: File) { file.delete(); PhoneStorage.release(file) }
-
-    private fun tooLarge(limit: Long) = IOException("太大了（最多 ${limit / 1024 / 1024} MB）")
 }
