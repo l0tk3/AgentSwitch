@@ -980,26 +980,38 @@ class RoomPageModel(
 
     /**
      * What the user is asked about before it is done to these messages (none: Clear Messages), as they were when it was
-     * asked, and how far the room was cleared ([upTo]) and what was chosen ([picks]) then: a yes is to that only.
+     * asked, and how far the room was cleared then ([upTo]): a yes is to that only. [kind]: null for one message's menu,
+     * whose box has the kinds; what was pressed under the several chosen.
      */
     class Asking(
         val messages: List<RoomMessage>, val kind: RoomDeedKind?, /** The members a recall takes back. */ val back: List<String>,
-        val upTo: Int?, val picks: Set<Int>?,
+        val upTo: Int?,
     )
 
     /** One message's `删除消息…` (its kind chosen in the box), or what was pressed under several chosen; null: nothing. */
     var asking: Asking? by mutableStateOf(null)
 
+    /**
+     * [messages] as they were drawn when it was pressed. Under the several chosen ([kind]) they are to be the ones chosen
+     * now: chosen otherwise since and not drawn yet, nothing is asked (review #4647).
+     */
     fun ask(messages: List<RoomMessage>, kind: RoomDeedKind? = null) {
         cleared(clearedElsewhere())
-        val going = messages.filter { RoomPicks.can(it) && !RoomClear.gone(it.seq, clearedUpTo) }.ifEmpty { return }
-        asking = Asking(going, kind, detail?.let { RoomPicks.takenBack(it, going) }.orEmpty(), clearedUpTo, picks)
+        if (messages.isEmpty() || !stands(messages, kind)) return
+        asking = Asking(messages, kind, detail?.let { RoomPicks.takenBack(it, messages) }.orEmpty(), clearedUpTo)
+    }
+
+    /** Whether these are still what it is about: the ones chosen, or the one of the menu, there still. */
+    private fun stands(messages: List<RoomMessage>, kind: RoomDeedKind?): Boolean = when (kind) {
+        RoomDeedKind.Clear -> true
+        null -> messages.all { m -> kept[m.seq]?.let(RoomPicks::can) == true }
+        else -> messages.map { it.seq } == picked.map { it.seq }
     }
 
     /** `Clear Messages…`: the box that asks. */
     fun askClear() {
         cleared(clearedElsewhere())
-        asking = Asking(emptyList(), RoomDeedKind.Clear, emptyList(), clearedUpTo, picks)
+        asking = Asking(emptyList(), RoomDeedKind.Clear, emptyList(), clearedUpTo)
     }
 
     /** The messages chosen after `Select` (user #4561), by number; null: none are being chosen. */
@@ -1031,7 +1043,7 @@ class RoomPageModel(
         asking = null
         if (api == null || elsewhere()) return
         cleared(clearedElsewhere())
-        if (asked.upTo != clearedUpTo || asked.picks != picks) return
+        if (asked.upTo != clearedUpTo || !stands(asked.messages, asked.kind)) return
         deeds.start(api, id, kind, asked.messages.map { it.seq }, after = asked.upTo ?: 0)
     }
 

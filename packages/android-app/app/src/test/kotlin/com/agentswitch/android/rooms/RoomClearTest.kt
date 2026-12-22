@@ -184,7 +184,7 @@ class RoomClearTest {
         model.ended(deeds.of("r")!!, api)
         // Not marked by guess; still chosen, for the user to look and decide.
         assertTrue(model.allMessages.none { it.deleted })
-        assertEquals(setOf(3), model.picks)
+        assertEquals(setOf(3, 4), model.picks)
     }
 
     @Test
@@ -313,7 +313,8 @@ class RoomClearTest {
 
     /** Asked, and yes. */
     private fun RoomPageModel.yes(deeds: RoomDeeds, api: AgentSwitchAPI, kind: RoomDeedKind, vararg seqs: Int) {
-        if (kind == RoomDeedKind.Clear) askClear() else ask(seqs.map { message(it)!! }, kind)
+        if (kind == RoomDeedKind.Clear) askClear()
+        else { select(null); select(seqs.first()); seqs.drop(1).forEach(::toggle); ask(picked, kind) }
         begin(deeds, api, asking!!, kind)
     }
 
@@ -329,6 +330,14 @@ class RoomClearTest {
         val chosen = model.asking!!
         model.toggle(3)
         model.begin(store.deeds, api, chosen, RoomDeedKind.Recall)
+        // Pressed under the ones drawn before, as many as now but others: nothing is asked (review #4647).
+        model.toggle(3)
+        val drawn = model.picked
+        model.toggle(3); model.toggle(4)
+        model.ask(drawn, RoomDeedKind.Recall)
+        assertNull(model.asking)
+        model.ask(model.picked, RoomDeedKind.Recall)
+        assertEquals(listOf(2, 4), model.asking!!.messages.map { it.seq })
         // Cleared since, and the page not told yet: neither a clearing nor a deletion goes.
         model.select(null); model.askClear()
         val clear = model.asking!!
