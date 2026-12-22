@@ -156,9 +156,14 @@ class RoomsStore(
         clearings[room] = upTo
         // From the disk first: the app may be gone before the Mac is read again.
         api()?.cache?.cleared(room, upTo)
-        list?.let { had ->
+        val had = list
+        if (had != null) {
             val left = had.clearedUpTo(room, upTo)
             if (left != had) { list = left; etag = null; onList?.invoke(left) }
+        } else {
+            // A room opened before the list was read (the app started again): the widget still has the copy of the run
+            // before (review #4632). It gets the list kept on the disk without what went; with none kept, nothing.
+            onList?.invoke(api()?.cached(listOf("rooms"), RoomList.serializer())?.first?.clearedUpTo(room, upTo))
         }
         onCleared(room, upTo)
         followed = followed.filterNot(::gone)
@@ -1028,6 +1033,9 @@ class RoomPageModel(
         reads.forget()
         refresh(api)
     }
+
+    /** Whether message [n] is cleared, by the latest known here or from the list: asked as an answer comes. */
+    internal fun goneNow(n: Int): Boolean { cleared(clearedElsewhere()); return RoomClear.gone(n, clearedUpTo) }
 
     /** Its messages up to this were cleared (Clear Messages, user #4555), as far as the page knows; null: never. */
     var clearedUpTo: Int? by mutableStateOf(null)

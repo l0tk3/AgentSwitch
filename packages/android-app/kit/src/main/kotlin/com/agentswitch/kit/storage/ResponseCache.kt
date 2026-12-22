@@ -26,6 +26,9 @@ class ResponseCache(val folder: File) {
         /** One for all: a Mac's folder may have more than one of these over it (its API made anew). */
         private val lock = Any()
         private const val FLOORS = "cleared.json"
+
+        /** Under `/rooms`, but no room: nothing reads these back, and the topics hold what was said (review #4630). */
+        private val notRooms = setOf("attention", "search", "avatars", "topics", "settings", "models")
         private val floorsOf = MapSerializer(String.serializer(), Int.serializer())
 
         /** The Mac's own folder under [caches] (the app's cache directory). */
@@ -40,7 +43,7 @@ class ResponseCache(val folder: File) {
             if (query.any { it.name == "before" || it.name == "q" || it.name == "after" }) return false
             return when (path.size) {
                 1 -> path[0] in setOf("terminals", "sessions", "rooms")
-                2 -> path[0] == "rooms" && path[1] !in setOf("attention", "search", "avatars")
+                2 -> path[0] == "rooms" && path[1] !in notRooms
                 4 -> path[0] == "sessions" && path[3] == "record"
                 else -> false
             }
@@ -56,7 +59,13 @@ class ResponseCache(val folder: File) {
      * What is kept goes in by here. An answer from before a clearing ([cleared]) that comes after it does not put back
      * what is gone: the rooms' list without that room's last words, the room itself not at all.
      */
-    fun save(data: ByteArray, path: List<String>) = synchronized(lock) { current(data, path)?.let { write(it, file(path)) } ?: Unit }
+    fun save(data: ByteArray, path: List<String>) = synchronized(lock) {
+        if (path == listOf("rooms")) dropTopics()
+        current(data, path)?.let { write(it, file(path)) } ?: Unit
+    }
+
+    /** What a version before this one kept of the topics, by the same rule as a room. */
+    private fun dropTopics() { file(listOf("rooms", "topics")).delete() }
 
     private fun current(data: ByteArray, path: List<String>): ByteArray? {
         if (path.firstOrNull() != "rooms") return data
@@ -75,6 +84,7 @@ class ResponseCache(val folder: File) {
      * written again by an answer that comes late. Kept with this Mac's copies, over a restart; never back to a lower one.
      */
     fun cleared(room: String, upTo: Int) = synchronized(lock) {
+        dropTopics()
         val floors = floors()
         if ((floors[room] ?: -1) >= upTo) return@synchronized
         write(KitJson.encodeToString(floorsOf, floors + (room to upTo)).toByteArray(), File(folder, FLOORS))

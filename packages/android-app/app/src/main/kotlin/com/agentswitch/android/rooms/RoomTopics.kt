@@ -81,7 +81,6 @@ import com.agentswitch.kit.api.RoomTopicInfo
 import com.agentswitch.kit.api.RoomTopicWords
 import com.agentswitch.kit.api.markTopic
 import com.agentswitch.kit.api.say
-import com.agentswitch.kit.api.RoomClear
 import com.agentswitch.kit.api.topicMessages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -254,7 +253,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
         } catch (e: Exception) {
             return if (ask == asks) Brought.Failed else Brought.Late
         }
-        if (ask != asks) return Brought.Late
+        if (ask != asks || room.past || room.goneNow(n)) return Brought.Late
         if (part == null) return Brought.Elsewhere
         // Nothing to show there: the page stays where it is.
         if (part.any { it.seq == seq && it.deleted }) return Brought.Deleted
@@ -284,7 +283,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
                 val at = around
                 if (at != null) {
                     val part = part(api, at)
-                    if (room.past || RoomClear.gone(n, room.clearedUpTo)) return
+                    if (room.past || room.goneNow(n)) return
                     // Another asked for, or a reply sent, meanwhile: read again at the next turn.
                     if (ask != asks) { readAt = -1; return }
                     val deleted = part?.any { it.seq == at && it.deleted } == true
@@ -304,7 +303,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
                 val asked = tookTurns
                 val read = api.topicMessages(room.id, n)
                 // Another Mac by now, whose sent messages these say nothing of (review #4613); or cleared meanwhile.
-                if (room.past || RoomClear.gone(n, room.clearedUpTo)) return
+                if (room.past || room.goneNow(n)) return
                 // A message asked for meanwhile: what the page has for it stays (review #4247), read again at the next turn.
                 if (jump != jumps) { readAt = -1; return }
                 // Taken before this read went out: it says what they are. Taken meanwhile: not in it yet, so put in.

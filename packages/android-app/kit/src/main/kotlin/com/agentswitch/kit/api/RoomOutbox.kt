@@ -319,6 +319,11 @@ class RoomOutbox(
                 error is Refused -> error.why
                 else -> error?.message?.ifEmpty { null } ?: error?.javaClass?.simpleName
             }
+            // An answer to a message cleared meanwhile: its quote is let go, here where it is known, and it waits for the
+            // user to say whom it is for (lead #4590, review #4632). Another 409 leaves the quote.
+            if (error is APIError.Http && error.status == 409 && RoomClear.refusesQuote(next.replyTo, why)) {
+                all.update { list -> list.map { if (it.cid == next.cid) it.copy(replyTo = null) else it } }
+            }
             notSent(next.cid, why)
         }
     }

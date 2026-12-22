@@ -95,6 +95,14 @@ class RoomClearTests {
                 assertTrue("other" in kept() && "later" in kept(), "the rest as the Mac sent it")
                 cache().save(list(old), listOf("rooms")); cache().save(room, listOf("rooms", "r"))
             }
+            // The topics are no room: not kept, and what a version before kept of them goes.
+            for (n in listOf("topics", "settings", "models", "attention", "search", "avatars")) assertFalse(com.agentswitch.kit.storage.ResponseCache.keeps(listOf("rooms", n), emptyList()), n)
+            assertTrue(com.agentswitch.kit.storage.ResponseCache.keeps(listOf("rooms", "r"), emptyList()))
+            for (then in listOf({ cache().save(list(""), listOf("rooms")) }, { cache().cleared("r", 5) })) {
+                cache().save("secret topic".toByteArray(), listOf("rooms", "topics"))
+                then()
+                assertTrue(tmp.walk().none { it.isFile && "secret topic" in it.readText() })
+            }
             // Never back to a lower one; what is said since is kept; another Mac's room of the same number is its own.
             cache().cleared("r", 2); cache().save(room, listOf("rooms", "r"))
             assertNull(cache().load(listOf("rooms", "r")))

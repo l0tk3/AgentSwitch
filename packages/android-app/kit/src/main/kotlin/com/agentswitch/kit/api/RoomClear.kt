@@ -22,6 +22,10 @@ data class RoomCleared(val at: Long = 0, val seq: Int = 0)
  * cleared from another device, and more said in it since. The Mac's `RoomClear`, in its words.
  */
 object RoomClear {
+    /** The service's refusal of an answer to message [n], cleared meanwhile: 「你回复的 #N 已随群消息一起清空。…」, a 409. */
+    fun refusesQuote(n: Int?, why: String?): Boolean =
+        n != null && why != null && "你回复的 #$n " in why && "清空" in why
+
     const val says = "群里的消息和话题都会删掉，找不回来；还没送到成员手里的消息也不再送。成员、任务、笔记和共享文件都留着。成员看过的内容，它们自己的会话里还记得。\n\n想留一份，先点 Export First… 导出。"
 
     fun question(name: String): String = "清空“$name”的消息？"

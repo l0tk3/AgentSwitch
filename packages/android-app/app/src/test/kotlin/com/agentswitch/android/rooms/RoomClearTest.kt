@@ -238,8 +238,8 @@ class RoomClearTest {
         assertEquals(1, said().size, "not sent again by itself")
         val one = store.outbox.items.value.single()
         assertEquals(says, one.why); assertEquals("好，去吧", one.text)
-        store.cleared("r", 5)
-        // Tapped: without the quote.
+        // The list has not told of the clearing yet. Tapped: without the quote, by what the refusal said.
+        assertNull(one.replyTo); assertNull(store.clearedUpTo("r"))
         store.outbox.retry(one.cid)
         while (said().size < 2 || store.outbox.items.value.single().state == RoomOutgoing.State.Sending) kotlinx.coroutines.delay(1)
         assertTrue("replyTo" in said()[0]); assertFalse("replyTo" in said()[1])
@@ -248,6 +248,7 @@ class RoomClearTest {
         model.edit(store, store.outbox.items.value.single())
         assertEquals("@web\n好，去吧", model.draft)
         assertTrue(store.outbox.items.value.isEmpty())
+        store.cleared("r", 5)
         // The list told of the clearing, the page has not read since: the quote does not go either.
         model.replyTo = 4; mac.asked.clear()
         model.send(store, api)
@@ -293,6 +294,63 @@ class RoomClearTest {
         assertEquals(emptyList(), model.allMessages)
     }
 
+    @Test
+    fun aTopicReadBeforeItWasClearedIsNotShown() = runBlocking {
+        val mac = Mac(); val api = api(mac)
+        var known: Int? = null
+        val model = RoomPageModel("r", clearedElsewhere = { known })
+        val topic = RoomTopicModel(model, 2)
+        for (read in listOf<suspend () -> Unit>({ topic.load(api, force = true) }, { topic.bring(api, 4) })) {
+            known = null
+            val hold = CompletableDeferred<Unit>(); mac.hold = hold
+            val going = launch { read() }
+            kotlinx.coroutines.yield()
+            known = 5
+            hold.complete(Unit); going.join()
+            assertNull(topic.messages)
+        }
+    }
+
+    /** Review #4632: the app started again, and a room says it was cleared before the list is read. */
+    @Test
+    fun aClearingKnownBeforeTheListReachesTheWidget() = runBlocking {
+        for (kept in listOf(true, false)) {
+            val tmp = kotlin.io.path.createTempDirectory().toFile()
+            try {
+                val mac = Mac()
+                val api = api(mac).apply { if (kept) cache = com.agentswitch.kit.storage.ResponseCache.forMac(tmp, "deviceA") }
+                var widget: com.agentswitch.kit.api.RoomList? = null
+                RoomsStore(this) { api }.apply { onList = { widget = it } }.refresh(api)
+                assertEquals("m5", widget?.rooms?.single()?.last?.text)
+                val after = RoomsStore(this) { api }.apply { onList = { widget = it } }
+                after.cleared("r", 5)
+                assertNull(after.list)
+                // The room stays in it when the list is kept, without its last words; else there is nothing to show.
+                assertEquals(if (kept) listOf("r") else null, widget?.rooms?.map { it.id })
+                assertNull(widget?.rooms?.single()?.last)
+            } finally { tmp.deleteRecursively() }
+        }
+    }
+
+    /** Review #4632: only the refusal that names the quote lets go of it. */
+    @Test
+    fun anotherRefusalKeepsTheQuote() = runBlocking {
+        val mac = Mac(); val api = api(mac)
+        val store = RoomsStore(this) { api }
+        val model = RoomPageModel("r", outbox = store.outbox, clearedElsewhere = { store.clearedUpTo("r") })
+        model.refresh(api)
+        mac.status = 409
+        for (says in listOf("正在退回，等它完成再试", "你回复的 #30 已随群消息一起清空。请去掉引用，写明 @谁 再发。")) {
+            mac.reply = """{"error":"$says"}"""
+            model.replyTo = 3; model.draft = "好"
+            model.send(store, api)
+            while (store.outbox.items.value.last().state == RoomOutgoing.State.Sending) kotlinx.coroutines.delay(1)
+            assertEquals(says, store.outbox.items.value.last().why)
+            assertEquals(3, store.outbox.items.value.last().replyTo)
+        }
+        store.reset()
+    }
+
     /** Review #4615: cleared, then no network, then the app started again. */
     @Test
     fun whatWasClearedIsNotOnTheDiskAnyMore() = runBlocking {
@@ -309,6 +367,7 @@ class RoomClearTest {
             assertEquals(5, model.allMessages.size)
             fun onDisk() = tmp.walk().filter { it.isFile }.joinToString("\n") { it.readText() }
             assertTrue("m5" in onDisk())
+            assertFalse("\"topics\"" in onDisk(), "the followed topics are not kept")
             mac.reply = """{"ok":true,"cleared":{"at":9,"seq":5}}"""
             model.begin(store.deeds, api, RoomDeedKind.Clear)
             while (store.deeds.running("r")) kotlinx.coroutines.delay(1)
