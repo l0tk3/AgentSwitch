@@ -5,9 +5,7 @@ import Foundation
 /// refuses is said by name. Never `/input` in its place: that types whatever is there.
 public enum SeatRetry {
     public static let tooOld = "它那台 Mac 的服务版本较旧，请先更新"
-    /// A 404 a node reached from here answers in the same words for a terminal that is no more and for a route it does
-    /// not know (review #4325).
-    public static let gone = "它的终端已经不在了，或者那台 Mac 的服务版本较旧：请到终端里看一眼，或先更新"
+    public static let gone = "它的终端已经不在了"
 
     /// One after another, all by the client given; nil when every one was taken, else who was not and why, those it is
     /// not known of first.
@@ -33,8 +31,10 @@ public enum SeatRetry {
     static func why(_ error: Error) -> String? {
         switch error as? DaemonError {
         case .unreachable, .http(status: 500..., _), nil: nil
-        case .notSupported: tooOld
-        case .http(status: 404, _): gone
+        case .gone: gone
+        // A node reached from here answers a route it does not know as "not found" too; a terminal that is no more has
+        // a code of its own (review #4325, lead #4335).
+        case .notSupported, .http(status: 404, _): tooOld
         case .http(status: 409, let message): message
         case .some(let other): other.errorDescription ?? String(describing: other)
         }

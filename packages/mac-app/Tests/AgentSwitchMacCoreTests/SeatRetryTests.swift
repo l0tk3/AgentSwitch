@@ -27,7 +27,7 @@ final class SeatRetryTests: XCTestCase {
 
     func testOneRefusedIsSaidAndTheRestAreStillTried() async throws {
         let transport = DispatchFakeTransport { _, n in
-            n == 0 ? (409, Data(#"{"error":"输入框里有字","code":"blocked"}"#.utf8)) : n == 1 ? (404, Data(#"{"error":"not found"}"#.utf8)) : (200, Data(#"{"ok":true}"#.utf8))
+            n == 0 ? (409, Data(#"{"error":"输入框里有字","code":"blocked"}"#.utf8)) : n == 1 ? (404, Data(#"{"error":"not found","code":"gone"}"#.utf8)) : (200, Data(#"{"ok":true}"#.utf8))
         }
         let failed = #"{"at":5,"line":"x","session":"s"}"#
         let said = await SeatRetry.run([try seat("a", failed: failed), try seat("b", failed: failed), try seat("c", failed: failed)], client: DaemonClient(port: 1, transport: transport))
@@ -88,6 +88,10 @@ final class SeatRetryTests: XCTestCase {
         let noRoute = await SeatRetry.run([try seat("a", failed: #"{"at":5,"line":"x","session":"s"}"#)], client: client)
         XCTAssertEqual(noRoute, old)
         XCTAssertEqual(transport.lines, ["POST /terminals/t-a/retry"])
+        // Another node's: its 404 is JSON, without a code.
+        let node = DaemonClient(port: 1, transport: DispatchFakeTransport { _, _ in (404, Data(#"{"error":"not found"}"#.utf8)) }).onNode("n")
+        let far = await SeatRetry.run([try seat("a", failed: #"{"at":5,"line":"x","session":"s"}"#)], client: node)
+        XCTAssertEqual(far, old)
     }
 }
 

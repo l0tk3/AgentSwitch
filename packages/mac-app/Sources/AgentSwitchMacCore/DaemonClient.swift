@@ -30,6 +30,8 @@ public enum DaemonError: LocalizedError, Equatable, Sendable {
     case http(status: Int, message: String)
     /// 404 on a management route: the bundled daemon predates it (or remote mode is off).
     case notSupported(String)
+    /// 404 with `code: "gone"`: the route is there, what it was asked about is no more (a terminal's Retry).
+    case gone(String)
     case decoding(String)
 
     public var errorDescription: String? {
@@ -37,6 +39,7 @@ public enum DaemonError: LocalizedError, Equatable, Sendable {
         case .unreachable(let why): return "无法连接服务：\(why)"
         case .http(let status, let message): return "服务返回 \(status)：\(message)"
         case .notSupported(let path): return "服务不支持 \(path)（404）：内置服务版本较旧，或 iPhone 连接已关闭。"
+        case .gone(let path): return "已经不在了：\(path)"
         case .decoding(let why): return "无法解析服务的响应：\(why)"
         }
     }
@@ -279,6 +282,7 @@ public struct DaemonClient: Sendable {
         switch response.statusCode {
         case 200..<300: return data
         case 404 where DaemonClient.jsonError(data) == nil: throw DaemonError.notSupported(what)
+        case 404 where (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["code"] as? String == "gone": throw DaemonError.gone(what)
         default: throw DaemonError.http(status: response.statusCode, message: DaemonClient.errorMessage(data))
         }
     }
