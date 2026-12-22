@@ -222,7 +222,7 @@ struct RoomAvatarPicker: View {
             return
         }
         #endif
-        guard let api = app.api else { error = "没有连上 Mac。"; return }
+        guard let api = model.here(app.api) else { error = "没有连上 Mac。"; return }
         do { library = try await api.roomAvatars() } catch { self.error = error.localizedDescription }
     }
 

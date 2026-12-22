@@ -61,12 +61,14 @@ struct SettingsView: View {
                 Text(model.macs.servers.count > 1 ? "将切换到其他已配对的 Mac" : "之后需要重新扫码配对")
             }
             .sheet(isPresented: $addingMac) { AddMacSheet() }
-            .task(id: connected) { await loadProxies(); await loadRoomSettings() }
+            .task(id: Shown(ticket: model.rooms.turn.ticket, connected: connected)) { await loadProxies(); await loadRoomSettings() }
             .refreshable { await loadProxies(); await loadRoomSettings() }
             // Back from a proxy's page: what it changed is on its row.
             // Another Mac: none of this one's pages stay open (review #1149: Storage would clear the other's).
-            .onChange(of: model.profile?.fingerprint) {
+            // The turn, not the certificate: one paired again is a new connection, which the open pages do not have.
+            .onChange(of: model.rooms.turn.ticket) {
                 path = []
+                proxies = ProxiesOverview()
                 if let mac = model.profile?.fingerprint { roomSettings.show(mac) }
             }
             .onChange(of: path) { old, new in
@@ -155,15 +157,18 @@ struct SettingsView: View {
         }
     }
 
+    private struct Shown: Hashable { let ticket: Int; let connected: Bool }
+
     private func loadProxies() async {
-        guard let api = model.api else {
+        guard let call = model.macCall else {
             #if DEBUG
             proxies = DemoData.proxies
             #endif
             return
         }
         guard connected else { return }
-        proxies = await ProxiesOverview.load(api, keeping: proxies)
+        let last = proxies
+        if case .success(let now)? = await call.ask({ await ProxiesOverview.load($0, keeping: last) }) { proxies = now }
     }
 
     private func loadRoomSettings() async {

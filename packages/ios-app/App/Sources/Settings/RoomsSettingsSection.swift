@@ -33,13 +33,13 @@ struct RoomsSettingsSection: View {
 
     private func hold(_ on: Bool) {
         // The Mac as it is now (lead #2326).
-        guard let api = model.api, let mac = model.profile?.fingerprint else {
+        guard let call = model.macCall, let mac = model.profile?.fingerprint else {
             #if DEBUG
             if var demo = holder.settings { demo.holdForDraft = on; holder.demo(demo) }
             #endif
             return
         }
-        holder.setHoldForDraft(on, on: mac, write: { try await api.setHoldForDraft(on) }) { [model] error in model.handle(error) }
+        holder.setHoldForDraft(on, on: mac, write: { try await call.api.setHoldForDraft(on) }) { [model] error in model.handle(error, of: call) }
     }
 }
 
@@ -87,13 +87,13 @@ struct SafeguardRewindPage: View {
 
     private func pick(_ one: RoomSettings.SafeguardRewind) {
         // The Mac and its asking as they are now (lead #2326).
-        guard let api = model.api, let mac = model.profile?.fingerprint else {
+        guard let call = model.macCall, let mac = model.profile?.fingerprint else {
             #if DEBUG
             if var demo = holder.settings { demo.safeguardRewind = one; holder.demo(demo) }
             #endif
             return
         }
-        holder.set(one, on: mac, write: { try await api.setSafeguardRewind(one) }) { [model] error in model.handle(error) }
+        holder.set(one, on: mac, write: { try await call.api.setSafeguardRewind(one) }) { [model] error in model.handle(error, of: call) }
     }
 
     static func word(_ one: RoomSettings.SafeguardRewind) -> String {

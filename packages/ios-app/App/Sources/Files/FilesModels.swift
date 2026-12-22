@@ -191,6 +191,26 @@ final class FilesSession {
     var sharing: Sharing?
     /// A change the Mac refused, said in a sentence.
     var refused: String?
+    /// The Mac this browser is on, from the first it asks of it (lead #4416): its paths are that Mac's, so once another
+    /// is chosen nothing more is read, changed or sent from here.
+    @ObservationIgnored private var call: MacCall?
+
+    private func on(_ app: AppModel) -> MacCall? {
+        if call == nil { call = app.macCall }
+        return call
+    }
+
+    /// That Mac's files; nil once it is not the one in use. The sample screens: theirs.
+    func source(_ app: AppModel) -> (any MacFileSource)? {
+        guard let call = on(app) else { return app.demoFiles }
+        return call.isNow ? call.api : nil
+    }
+
+    /// Where files picked here go (`FileUploads`): that Mac, while it is the one in use.
+    func uploadTarget(_ app: AppModel) -> UploadTarget? {
+        guard let call = on(app) else { return app.demoFiles.map { UploadTarget(only: $0) } }
+        return call.isNow ? UploadTarget(call) : nil
+    }
 
     struct Naming: Identifiable {
         enum Kind: Equatable { case folder(in: String), file(in: String), rename(String) }

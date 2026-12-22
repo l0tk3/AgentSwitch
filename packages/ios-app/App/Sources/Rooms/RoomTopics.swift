@@ -285,8 +285,12 @@ final class RoomTopicModel {
     /// The talk's first message as the service gave it last.
     private(set) var head: Int?
 
-    init(room: String, n: Int, around: Int? = nil, box: RoomTopicBox<RoomAttachment> = RoomTopicBox()) {
+    /// The Mac its room is on (`RoomPageModel.mac`): nothing of it is asked of another (lead #4416).
+    let mac: String?
+
+    init(room: String, mac: String? = YourName.mac, n: Int, around: Int? = nil, box: RoomTopicBox<RoomAttachment> = RoomTopicBox()) {
         self.room = room
+        self.mac = mac
         self.n = n
         self.around = around
         self.box = box
@@ -311,8 +315,12 @@ final class RoomTopicModel {
         return more.isEmpty ? thread : thread + more.sorted { $0.seq < $1.seq }
     }
 
+    /// Another Mac is in use than its room's.
+    private func elsewhere(_ api: AgentSwitchAPI?) -> Bool { api != nil && mac != nil && mac != YourName.mac }
+
     /// Read again; what the user has now seen of it marked so.
     func load(_ api: AgentSwitchAPI?, seen: Int?) async {
+        guard !elsewhere(api) else { return }
         guard let api else {
             #if DEBUG
             if !loaded { thread = DemoRooms.topicThread(n) }
@@ -359,7 +367,7 @@ final class RoomTopicModel {
     /// it is of another talk (the page read stays), nil where it could not be read.
     /// Asked as `ask`: nothing written where another is asked since — the caller checks `still` before it acts.
     func bring(_ seq: Int, api: AgentSwitchAPI?, ask: Int) async -> Bool? {
-        guard let api else { return false }
+        guard let api, !elsewhere(api) else { return false }
         guard let got = try? await api.conversation(seq, in: room) else { return nil }
         guard ask == asked, got.messages.contains(where: { $0.seq == seq }), got.head == head || got.head == n else { return false }
         around = seq
@@ -372,7 +380,7 @@ final class RoomTopicModel {
     /// Sending until the Mac has it, in its room's line of the outbox — its pictures put into the room's shared folder
     /// first, as the room's messages' are.
     func send(into rooms: RoomsStore, api: AgentSwitchAPI?) {
-        guard canSend else { return }
+        guard canSend, !elsewhere(api) else { return }
         let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = words.isEmpty ? RoomPageModel.wordsForFiles(attachments) : words
         guard api != nil else {
@@ -398,7 +406,7 @@ final class RoomTopicModel {
 
     /// Closed with what it came to (`""`: opened again), followed or not.
     func mark(_ api: AgentSwitchAPI?, closed: String? = nil, follow: Bool? = nil) async -> Bool {
-        guard let api, writable else { return false }
+        guard let api, !elsewhere(api), writable else { return false }
         do {
             try await api.markTopic(topic, in: room, closed: closed, follow: follow)
             error = nil
@@ -442,7 +450,7 @@ struct RoomTopicPage: View {
     init(room: RoomPageModel, n: Int, focus: Int? = nil, leave: ((Int) -> Void)? = nil) {
         self.room = room
         self.leave = leave
-        let model = RoomTopicModel(room: room.id, n: n, around: focus, box: room.topicBoxes.box(n))
+        let model = RoomTopicModel(room: room.id, mac: room.mac, n: n, around: focus, box: room.topicBoxes.box(n))
         #if DEBUG
         // `-uiDemoScreen roomtopicmention`: a `@` typed in the box, the members offered (lead #2656).
         if DemoRooms.screen == "roomtopicmention", model.draft.isEmpty { model.draft = "看一下 @" }

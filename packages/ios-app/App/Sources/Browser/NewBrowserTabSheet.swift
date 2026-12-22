@@ -108,16 +108,17 @@ struct NewBrowserTabSheet: View {
 
     /// Opens it on the Mac; a refusal or a missing file stays here with the Mac's reason.
     private func open(_ target: BrowserTarget?, typed: String?) async {
-        guard let target, let api = model.browserAPI, !opening else { return }
+        guard let target, let call = model.browserCall, !opening else { return }
         opening = true
         defer { opening = false }
-        do {
-            let tab = try await api.openBrowserTab(target)
+        switch await call.ask({ try await $0.openBrowserTab(target) }) {
+        case .success(let tab)?:
             if let typed { model.browser.remember(typed) }
             dismiss()
             opened(tab)
-        } catch {
-            self.error = error.localizedDescription
+        case .failure(let error)?: self.error = error.localizedDescription
+        // Another Mac chosen meanwhile: the sheet has closed with it.
+        case nil: break
         }
     }
 }

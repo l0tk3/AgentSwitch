@@ -85,6 +85,8 @@ struct ProxiesSection: View {
 struct ProxyFormView: View {
     let target: ProxyTarget
     @Environment(AppModel.self) private var model
+    /// The Mac this page was opened on: all it asks goes there (lead #4402).
+    @State private var call: MacCall?
     @State private var current: ProxySetting?
     @State private var exit: String?
     @State private var problem: String?
@@ -102,7 +104,7 @@ struct ProxyFormView: View {
                 LabeledContent("Exit") { Text(exit ?? none).mono(13).textSelection(.enabled) }
                 if let fingerprint { LabeledContent("Fingerprint") { Text(fingerprint).mono(13) } }
                 if let problem { Text(problem).font(.footnote).foregroundStyle(Theme.waiting) }
-                if current != nil, case .profile = target { Button("Check Exit") { run { try await check($0) } }.disabled(busy) }
+                if current != nil, case .profile = target { Button("Check Exit") { checkExit() }.disabled(busy) }
             } footer: {
                 Text([current == nil ? (isBrowser ? "浏览器现在直接从这台 Mac 出去" : "这个配置现在从这台 Mac 自己的出口出去") : nil,
                       fingerprint == nil ? nil : "指纹在 Mac 上更换"].compactMap { $0 }.joined(separator: "，"))
@@ -122,8 +124,8 @@ struct ProxyFormView: View {
                     SecureField("Password", text: $draft.password, prompt: Text(current?.sealed == true ? "Kept" : "None")).multilineTextAlignment(.trailing)
                 }
                 if let said = draft.split().problem { Text(said).font(.footnote).foregroundStyle(Theme.failed) }
-                Button(isBrowser ? "Apply" : "Apply & Check") { run { try await apply($0) } }.disabled(busy || !draft.split().canApply)
-                Button(isBrowser ? "Direct" : "No Proxy", role: .destructive) { run { try await clear($0) } }.disabled(busy || current == nil)
+                Button(isBrowser ? "Apply" : "Apply & Check") { apply() }.disabled(busy || !draft.split().canApply)
+                Button(isBrowser ? "Direct" : "No Proxy", role: .destructive) { clear() }.disabled(busy || current == nil)
             } header: {
                 SectionLabel("Proxy")
             } footer: {
@@ -133,7 +135,7 @@ struct ProxyFormView: View {
             }
             if restartNeeded {
                 Section {
-                    Button("Restart Browser") { run { try await restart($0) } }.disabled(busy)
+                    Button("Restart Browser") { run { .browser(try await $0.restartBrowser()) } }.disabled(busy)
                 } footer: {
                     Text(ProxyText.restartHint + "，重新启动后已打开的标签按网址恢复")
                 }
@@ -142,7 +144,7 @@ struct ProxyFormView: View {
         .navigationTitle(target.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if busy { ToolbarItem(placement: .topBarTrailing) { ProgressView() } } }
-        .task { await load() }
+        .task { call = call ?? model.macCall; await load() }
         .refreshable { await load() }
     }
 
@@ -150,66 +152,88 @@ struct ProxyFormView: View {
     private var none: String { isBrowser ? "Direct" : "This Mac" }
 
     private func load() async {
-        guard let api = model.api else {
+        guard let call else {
             #if DEBUG
             show(DemoData.proxyState(target), resetDraft: true)
             #endif
             return
         }
-        do {
+        let target = target
+        switch await call.ask({ api -> Answer in
             switch target {
-            case .browser: if let state = try await api.browserProxy() { show(state, resetDraft: current == nil) }
-            case .profile(let agent, let profile): show(try await api.profiles()[agent]?.profiles.first { $0.id == profile.id }, problem: nil, resetDraft: current == nil)
+            case .browser: .browser(try await api.browserProxy())
+            case .profile(let agent, let profile): .profile(try await api.profiles()[agent]?.profiles.first { $0.id == profile.id }, problem: nil)
             }
-        } catch {
-            model.handle(error)
-            self.error = error.localizedDescription
+        }) {
+        case .success(let now)?: show(now, resetDraft: current == nil)
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
         }
     }
 
-    /// One call to the Mac; said to be under way meanwhile, and what went wrong is said.
-    private func run(_ work: @escaping (AgentSwitchAPI) async throws -> Void) {
-        guard !busy, let api = model.api else { return }
+    /// What the Mac has of this proxy.
+    private enum Answer: Sendable {
+        case browser(BrowserProxyState?)
+        case profile(ProfileChoice?, problem: String?)
+    }
+
+    /// One call to the page's Mac; said to be under way meanwhile, what it has afterwards shown, and what went wrong said.
+    private func run(resetDraft: Bool = false, _ work: @escaping (AgentSwitchAPI) async throws -> Answer) {
+        guard !busy, let call else { return }
         busy = true
         Task {
-            do { try await work(api); error = nil } catch APIError.http(status: 404, message: "not found") {
-                // The Mac's listener for phones does not know the route: an AgentSwitch from before proxies were a phone's.
-                error = "这台 Mac 上的 AgentSwitch 还不能从手机设代理：在 Mac 上更新 AgentSwitch"
-            } catch {
-                model.handle(error)
-                self.error = error.localizedDescription
-            }
+            let answer = await call.ask(work)
             busy = false
+            switch answer {
+            case .success(let now)?: error = nil; show(now, resetDraft: resetDraft)
+            // The Mac's listener for phones does not know the route: an AgentSwitch from before proxies were a phone's.
+            case .failure(APIError.http(status: 404, message: "not found"))?: error = "这台 Mac 上的 AgentSwitch 还不能从手机设代理：在 Mac 上更新 AgentSwitch"
+            case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+            case nil: break
+            }
         }
     }
 
-    private func apply(_ api: AgentSwitchAPI) async throws {
+    private func apply() {
         let typed = draft.split()
         draft = typed
-        // A typed password is sealed by the Mac that keeps it, under its own vault key; the token is what is sent.
-        var ciphertext: String?
-        if let password = typed.passwordToSeal { ciphertext = try await api.vaultSeal(password) }
-        try await send(api, typed.request(ciphertext: ciphertext, current: current))
-    }
-
-    private func clear(_ api: AgentSwitchAPI) async throws { try await send(api, nil) }
-
-    private func send(_ api: AgentSwitchAPI, _ request: ProxyRequest?) async throws {
-        switch target {
-        case .browser: show(try await api.setBrowserProxy(request), resetDraft: true)
-        case .profile(let agent, let profile):
-            let reply = try await api.setProfileProxy(agent: agent, id: profile.id, proxy: request)
-            show(reply.agents[agent]?.profiles.first { $0.id == profile.id }, problem: reply.problem, resetDraft: true)
+        let (target, current) = (target, current)
+        run(resetDraft: true) { api in
+            // A typed password is sealed by the Mac that keeps it, under its own vault key; the token is what is sent.
+            var ciphertext: String?
+            if let password = typed.passwordToSeal { ciphertext = try await api.vaultSeal(password) }
+            return try await Self.set(typed.request(ciphertext: ciphertext, current: current), for: target, on: api)
         }
     }
 
-    private func check(_ api: AgentSwitchAPI) async throws {
-        guard case .profile(let agent, let profile) = target else { return }
-        let reply = try await api.checkProfileExit(agent: agent, id: profile.id)
-        show(reply.agents[agent]?.profiles.first { $0.id == profile.id }, problem: reply.problem, resetDraft: false)
+    private func clear() {
+        let target = target
+        run(resetDraft: true) { try await Self.set(nil, for: target, on: $0) }
     }
 
-    private func restart(_ api: AgentSwitchAPI) async throws { show(try await api.restartBrowser(), resetDraft: false) }
+    private static func set(_ request: ProxyRequest?, for target: ProxyTarget, on api: AgentSwitchAPI) async throws -> Answer {
+        switch target {
+        case .browser: return .browser(try await api.setBrowserProxy(request))
+        case .profile(let agent, let profile):
+            let reply = try await api.setProfileProxy(agent: agent, id: profile.id, proxy: request)
+            return .profile(reply.agents[agent]?.profiles.first { $0.id == profile.id }, problem: reply.problem)
+        }
+    }
+
+    private func checkExit() {
+        guard case .profile(let agent, let profile) = target else { return }
+        run { api in
+            let reply = try await api.checkProfileExit(agent: agent, id: profile.id)
+            return .profile(reply.agents[agent]?.profiles.first { $0.id == profile.id }, problem: reply.problem)
+        }
+    }
+
+    private func show(_ now: Answer, resetDraft: Bool) {
+        switch now {
+        case .browser(let state): if let state { show(state, resetDraft: resetDraft) }
+        case .profile(let profile, let problem): show(profile, problem: problem, resetDraft: resetDraft)
+        }
+    }
 
     private func show(_ state: BrowserProxyState, resetDraft: Bool) {
         current = state.proxy

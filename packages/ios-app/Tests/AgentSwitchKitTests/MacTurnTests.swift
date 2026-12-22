@@ -41,6 +41,39 @@ final class MacTurnTests: XCTestCase {
         XCTAssertTrue(turn.isNow(turn.ticket))
     }
 
+    /// Lead #4390, #4402: A asked, B chosen, A's 401 (or any other failure) last — nothing is said of B; A come back to
+    /// does not take it either. B's own 401 still counts.
+    func testAnEarlierMacsLateFailureSaysNothingOfTheOneNow() async {
+        let turn = MacTurn()
+        let a = MacCall(AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: FakeTransport { req, _ in
+            (json(["error": "revoked"]), httpResponse(req.url, status: 401))
+        }, token: "a"), turn: turn)
+        var late: (any Error)?
+        do { _ = try await a.api.passwords() } catch { late = error }
+        XCTAssertEqual(late as? APIError, .unauthorized)
+        XCTAssertEqual(a.failure(late!), .unpaired(APIError.unauthorized.localizedDescription), "while it is the one")
+        turn.next()                                       // B chosen
+        XCTAssertNil(a.failure(late!))
+        XCTAssertNil(a.failure(APIError.http(status: 500, message: "x")))
+        let b = MacCall(a.api, turn: turn)
+        XCTAssertEqual(b.failure(late!), .unpaired(APIError.unauthorized.localizedDescription), "B's own")
+        XCTAssertEqual(b.failure(APIError.http(status: 500, message: "x")), .said("x"))
+        XCTAssertNil(b.failure(APIError.transport("down")), "the connection line's")
+        XCTAssertNil(b.failure(CancellationError()))
+        turn.next()                                       // A again: another turn
+        XCTAssertNil(a.failure(late!))
+    }
+
+    /// A page opened on A, tapped after B was chosen: nothing goes to B, nor to A.
+    func testAPagesTapAfterAnotherMacIsChosenSendsNothing() async {
+        let turn = MacTurn(), sent = FakeTransport()
+        let page = MacCall(AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: sent, token: "a"), turn: turn)
+        turn.next()
+        let answer = await page.ask { try await $0.deletePassword("p1") }
+        XCTAssertNil(answer)
+        XCTAssertTrue(sent.requests.isEmpty)
+    }
+
     /// A room read in the order asked (review #1251, #1276): an answer to an earlier one — new, unchanged, gone or an
     /// error — after a later one was taken changes nothing; a later one after an earlier error still counts.
     func testReadingsAreTakenInTheOrderAsked() {

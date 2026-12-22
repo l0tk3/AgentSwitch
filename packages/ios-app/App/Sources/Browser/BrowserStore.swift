@@ -22,6 +22,8 @@ final class BrowserStore {
     private(set) var zoomMemory: BrowserZoomMemory = BrowserStore.keptZoom()
     /// Bumped by `reset` (another Mac): a read that started before it is dropped.
     @ObservationIgnored private var generation = 0
+    /// Bumped by `reset` alone.
+    @ObservationIgnored private var round = 0
     /// The link's speed last measured, and over which address (browser-v0 §1 iPhone, 2026-10-03): used again on the
     /// same address for a minute; another address is measured afresh.
     @ObservationIgnored private var measured: (endpoint: APIEndpoint, mbps: Double?, at: Date)?
@@ -56,7 +58,10 @@ final class BrowserStore {
 
     /// The browsers there are now. One that was shown and is gone gives the tab back to the shared one.
     func refreshBrowsers(_ api: AgentSwitchAPI?) async {
-        guard let api, let fresh = try? await api.browsers(), !fresh.isEmpty else { return }
+        guard let api else { return }
+        let asked = round
+        // Another Mac chosen meanwhile: not its browsers. Another browser shown (`show`) changes nothing of this list.
+        guard let fresh = try? await api.browsers(), asked == round, !fresh.isEmpty else { return }
         if fresh != browsers { browsers = fresh }
         if let key, !fresh.contains(where: { $0.key == key }) { show(nil) }
     }
@@ -116,6 +121,7 @@ final class BrowserStore {
     /// phone's).
     func reset() {
         generation += 1
+        round += 1
         measured = nil
         measuring = nil
         list = nil

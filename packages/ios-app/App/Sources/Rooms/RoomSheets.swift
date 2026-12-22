@@ -330,7 +330,7 @@ private struct SeatCardPage: View {
     /// Something done to the member, then the room read again.
     /// What putting its files back would do, read before anything is done.
     private func lookAtFilesBack() async {
-        guard let api = app.api else { return }
+        guard let api = model.here(app.api) else { return }
         busy = true
         defer { busy = false }
         do { filesBack = try await api.rewindFiles(handle, in: model.id); model.error = nil }
@@ -453,6 +453,8 @@ struct RoomSessionsSheet: View {
         }
         .presentationDetents(creating ? [.large] : [.medium, .large])
         .task { await app.refreshTerminals() }
+        // Its sessions, folders and room are of the Mac it was opened on.
+        .onChange(of: app.rooms.turn.ticket) { dismiss() }
         #if DEBUG
         // `roomnew`: one new session asked for, as the sample shows it.
         .onAppear { if DemoRooms.isDemo, DemoRooms.screen == "roomnew", fresh.isEmpty { addFresh() } }

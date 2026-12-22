@@ -96,6 +96,15 @@ struct BrowserTab: View {
                 await store.refreshBrowsers(model.api)
                 await store.refreshServers(model.browserAPI)
             }
+            // Another Mac: the page, the questions and what was being opened are the one before's (lead #4416).
+            .onChange(of: model.rooms.turn.ticket) {
+                path = NavigationPath()
+                creating = false
+                menuFor = nil
+                closing = nil
+                failure = nil
+                opening = nil
+            }
             .onAppear { openRequested() }
             .onChange(of: model.openBrowserRequest) { openRequested() }
             .onChange(of: store.list == nil) { openRequested() }
@@ -187,25 +196,26 @@ struct BrowserTab: View {
     }
 
     private func close(_ tab: BrowserTabInfo) async {
-        guard let api = model.browserAPI else { return }
-        do {
-            try await api.closeBrowserTab(tab.id)
-            model.browser.remove(tab.id)
-        } catch {
-            failure = error.localizedDescription
+        guard let call = model.browserCall else { return }
+        switch await call.ask({ try await $0.closeBrowserTab(tab.id) }) {
+        case .success?: model.browser.remove(tab.id)
+        case .failure(let error)?: failure = error.localizedDescription
+        case nil: break
         }
     }
 
     private func openServer(_ server: BrowserLocalServer) async {
-        guard let api = model.browserAPI else { return }
+        guard let call = model.browserCall else { return }
         opening = server.port
-        defer { opening = nil }
-        do {
-            let tab = try await api.openBrowserTab(.port(server.port))
+        let got = await call.ask { try await $0.openBrowserTab(.port(server.port)) }
+        // Nil: another Mac is in use, and what it opens is its own.
+        guard let got else { return }
+        opening = nil
+        switch got {
+        case .success(let tab):
             model.browser.add(tab)
             path.append(BrowserRoute.tab(tab))
-        } catch {
-            failure = error.localizedDescription
+        case .failure(let error): failure = error.localizedDescription
         }
     }
 

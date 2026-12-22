@@ -302,10 +302,12 @@ private struct RoomTopicCard: View {
         guard !said.isEmpty, !sending else { return }
         sending = true
         problem = nil
+        // The Mac in use as Send was tapped, whichever is by the time this runs.
+        let api = app.api
         Task {
             defer { sending = false }
             do {
-                try await app.rooms.reply(to: topic, said, api: app.api)
+                try await app.rooms.reply(to: topic, said, api: api)
                 if text.trimmingCharacters(in: .whitespacesAndNewlines) == said { text = "" }
                 writing = false
             } catch {

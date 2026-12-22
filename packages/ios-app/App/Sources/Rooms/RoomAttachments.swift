@@ -18,6 +18,8 @@ struct RoomFileRef: Hashable {
     let path: String
     /// Under the shared folder; nil for a file elsewhere on the Mac.
     let under: String?
+    /// The Mac it is on: the same room and path on another is another file (Android's #4518).
+    let mac = YourName.mac
 
     init(room: String, path: String, folder: String) {
         self.room = room
@@ -25,7 +27,8 @@ struct RoomFileRef: Hashable {
         under = RoomFiles.relative(path, in: folder)
     }
 
-    var key: String { "\(room)|\(path)" }
+    var key: String { Self.key(mac, room, path) }
+    static func key(_ mac: String?, _ room: String, _ path: String) -> String { "\(mac ?? "")|\(room)|\(path)" }
     var name: String { RoomMessage.fileName(path) }
     var isPicture: Bool { RoomMessage.isPicture(path) }
 }
@@ -107,15 +110,16 @@ final class RoomFileStore {
         if unsized.contains(ref.key) { return nil }
         if ref.under != nil {
             // One list tells of every file of the folder; asked again only for a file that came after it.
-            if let at = listed[ref.room], Date().timeIntervalSince(at) < 10 { return nil }
-            listed[ref.room] = Date()
+            let folderKey = RoomFileRef.key(ref.mac, ref.room, "")
+            if let at = listed[folderKey], Date().timeIntervalSince(at) < 10 { return nil }
+            listed[folderKey] = Date()
             var list: RoomFiles?
             #if DEBUG
             if api == nil, DemoRooms.isDemo { list = DemoRooms.files }
             #endif
             if list == nil, let api { list = try? await api.roomFiles(ref.room) }
             for file in list?.files ?? [] {
-                sizes["\(ref.room)|\(RoomFiles.whole(file.path, in: list?.folder ?? ""))"] = file.size
+                sizes[RoomFileRef.key(ref.mac, ref.room, RoomFiles.whole(file.path, in: list?.folder ?? ""))] = file.size
                 if let under = ref.under, file.path == under { sizes[ref.key] = file.size }
             }
             return sizes[ref.key]

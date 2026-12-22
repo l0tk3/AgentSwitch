@@ -6,7 +6,8 @@ import SwiftUI
 struct MacAppSection: View {
     @Environment(AppModel.self) private var model
     @State private var update: AppUpdateInfo?
-    @State private var confirming = false
+    /// The install asked about, and the Mac it is of: another chosen meanwhile, it is not asked of that one (lead #4402).
+    @State private var confirming: MacCall?
     @State private var error: String?
 
     /// The Mac shown; an install asked of it is waited on in the model (review #994), so the wait outlives this section,
@@ -18,7 +19,8 @@ struct MacAppSection: View {
     var body: some View {
         Section {
             if let staged = update?.staged, !installing {
-                Button { confirming = true } label: {
+                let call = model.macCall
+                Button { confirming = call } label: {
                     LabeledContent("Install New Version") { Text(staged).mono(13) }
                 }
             } else if installing {
@@ -41,9 +43,10 @@ struct MacAppSection: View {
             Text("安装时正在进行的任务将中断；新版本无法启动时将自动恢复至上一版本")
         }
         .task(id: mac) { await load() }
+        .onChange(of: model.rooms.turn.ticket) { update = nil; confirming = nil; error = nil; Task { await load() } }
         .task(id: Following(mac: mac, installing: installing)) { if installing { await follow() } }
-        .confirmationDialog("安装新版本？", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Install and Restart") { Task { await install() } }
+        .confirmationDialog("安装新版本？", isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }), titleVisibility: .visible) {
+            if let call = confirming { Button("Install and Restart") { Task { await install(on: call) } } }
         } message: {
             Text("正在进行的任务将中断")
         }
@@ -57,15 +60,16 @@ struct MacAppSection: View {
         take(now, from: mac)
     }
 
-    private func install() async {
-        guard let api = model.api, let mac else { return }
+    private func install(on call: MacCall) async {
+        guard call.isNow, let mac else { return }
         do {
             let before = update
-            try await api.installUpdate()
+            try await call.api.installUpdate()
+            // Waited for on that Mac, another chosen since or not.
             model.macInstalls[mac] = InstallWait(before: before)
-            error = nil
+            if call.isNow { error = nil }
         } catch {
-            self.error = error.localizedDescription
+            if call.isNow { self.error = error.localizedDescription }
         }
     }
 

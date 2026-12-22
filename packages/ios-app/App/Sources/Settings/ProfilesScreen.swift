@@ -13,6 +13,8 @@ private let AGENTS = ["claude-code", "codex", "opencode", "pi", "grok", "agy"]
 /// The list: a section an agent, a row a profile.
 struct ProfilesView: View {
     @Environment(AppModel.self) private var model
+    /// The Mac this page was opened on: all it asks goes there (lead #4402).
+    @State private var call: MacCall?
     @State private var profiles: [String: ProfileChoices] = [:]
     @State private var health: [String: ProfileHealth] = [:]
     @State private var error: String?
@@ -37,28 +39,32 @@ struct ProfilesView: View {
         }
         .navigationTitle("Profiles")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await load() }
+        .task { call = call ?? model.macCall; await load() }
         .refreshable { await load() }
         .sheet(item: Binding(get: { creating.map(AgentRef.init) }, set: { creating = $0?.id })) { ref in
-            NewProfileSheet(agent: ref.id, kinds: profiles[ref.id]?.kinds ?? []) { profiles = $0 }
+            NewProfileSheet(agent: ref.id, kinds: profiles[ref.id]?.kinds ?? [], call: call) { profiles = $0 }
         }
     }
 
     private func load() async {
-        guard let api = model.api else {
+        guard let call else {
             #if DEBUG
             profiles = DemoData.profiles
             #endif
             return
         }
-        do {
+        switch await call.ask({ api in
             async let all = api.profiles()
             async let found = api.profileHealth()
-            profiles = try await all
-            health = (try? await found) ?? health
-        } catch {
-            model.handle(error)
+            return (try await all, try? await found)
+        }) {
+        case .success(let (all, found))?:
+            profiles = all
+            health = found ?? health
+        case .failure(let error)?:
+            model.handle(error, of: call)
             self.error = error.localizedDescription
+        case nil: break
         }
     }
 }
@@ -100,6 +106,8 @@ struct ProfileDetailView: View {
     let agent: String
     let id: String
     @Environment(AppModel.self) private var model
+    /// The Mac this page was opened on: all it asks goes there (lead #4402).
+    @State private var call: MacCall?
     @State private var all: [String: ProfileChoices] = [:]
     @State private var health: ProfileHealth?
     @State private var name = ""
@@ -125,9 +133,9 @@ struct ProfileDetailView: View {
                         if let health { HealthWord(health: health) } else { Text("Unknown").mono(12).foregroundStyle(.secondary) }
                     }
                     if let health, !health.message.isEmpty, health.status != "healthy" { Text(health.message).font(.footnote).foregroundStyle(Theme.waiting) }
-                    Button("Check Now") { run { api in health = try await api.checkProfileHealth(agent: agent, id: id) } }.disabled(busy)
+                    Button("Check Now") { run { try await $0.checkProfileHealth(agent: agent, id: id) } then: { health = $0 } }.disabled(busy)
                     if let list, list.several, list.current != id {
-                        Button("Use for New Terminals") { run { all = try await $0.setCurrentProfile(agent: agent, id: id) } }.disabled(busy)
+                        Button("Use for New Terminals") { run { try await $0.setCurrentProfile(agent: agent, id: id) } then: { all = $0 } }.disabled(busy)
                     }
                 }
                 if !profile.isDefault {
@@ -135,7 +143,7 @@ struct ProfileDetailView: View {
                         LabeledContent("Name") {
                             TextField("Name", text: $name).multilineTextAlignment(.trailing).onSubmit(rename)
                         }
-                        Picker("Color", selection: Binding(get: { profile.color ?? .violet }, set: { color in run { all = try await $0.setProfileColor(agent: agent, id: id, color: color) } })) {
+                        Picker("Color", selection: Binding(get: { profile.color ?? .violet }, set: { color in run { try await $0.setProfileColor(agent: agent, id: id, color: color) } then: { all = $0 } })) {
                             ForEach(ProfileColor.allCases, id: \.self) { color in Text(color.rawValue.capitalized).tag(color) }
                         }
                         if name.trimmingCharacters(in: .whitespaces) != profile.name { Button("Rename", action: rename).disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty) }
@@ -176,30 +184,32 @@ struct ProfileDetailView: View {
         .navigationTitle(profile?.name ?? "Profile")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if busy { ToolbarItem(placement: .topBarTrailing) { PixelSpinner() } } }
-        .task { await load() }
+        .task { call = call ?? model.macCall; await load() }
         .refreshable { await load() }
         .confirmationDialog("删除「\(profile?.name ?? "")」？", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) { run { all = try await $0.deleteProfile(agent: agent, id: id); dismiss() } }
+            Button("Delete", role: .destructive) { run { try await $0.deleteProfile(agent: agent, id: id) } then: { all = $0; dismiss() } }
         }
         .sheet(isPresented: $isolating) {
-            CodexIsolateSheet(id: id, name: profile?.name ?? "") { all = $0 }
+            CodexIsolateSheet(id: id, name: profile?.name ?? "", call: call) { all = $0 }
         }
     }
 
     private func load() async {
-        guard let api = model.api else {
+        guard let call else {
             #if DEBUG
             show(DemoData.profiles)
             #endif
             return
         }
-        do {
-            show(try await api.profiles())
-            health = (try? await api.profileHealth())?["\(agent).\(id)"] ?? health
-        } catch {
-            model.handle(error)
+        switch await call.ask({ try await $0.profiles() }) {
+        case .success(let agents)?: show(agents)
+        case .failure(let error)?:
+            model.handle(error, of: call)
             self.error = error.localizedDescription
+            return
+        case nil: return
         }
+        if case .success(let found)? = await call.ask({ try await $0.profileHealth() }) { health = found["\(agent).\(id)"] ?? health }
     }
 
     private func show(_ agents: [String: ProfileChoices]) {
@@ -213,7 +223,7 @@ struct ProfileDetailView: View {
     private func rename() {
         let said = name.trimmingCharacters(in: .whitespaces)
         guard !said.isEmpty, said != profile?.name else { return }
-        run { all = try await $0.renameProfile(agent: agent, id: id, name: said) }
+        run { try await $0.renameProfile(agent: agent, id: id, name: said) } then: { all = $0 }
     }
 
     private func saveApi() {
@@ -221,21 +231,26 @@ struct ProfileDetailView: View {
         run { api in
             // A new key is sealed by the Mac under its own vault key: the ciphertext is what is sent and kept.
             let sealed = typedKey.isEmpty ? nil : try await api.vaultSeal(typedKey)
-            all = try await api.setProfileApi(agent: agent, id: id, key: sealed, baseUrl: base.isEmpty ? nil : base, model: chosen.isEmpty ? nil : chosen)
+            return try await api.setProfileApi(agent: agent, id: id, key: sealed, baseUrl: base.isEmpty ? nil : base, model: chosen.isEmpty ? nil : chosen)
+        } then: {
             key = ""
-            show(all)
+            show($0)
         }
     }
 
-    /// One call to the Mac; what went wrong is said.
-    private func run(_ work: @escaping (AgentSwitchAPI) async throws -> Void) {
-        guard !busy, let api = model.api else { return }
+    /// One call to the page's Mac; `show`, what it has afterwards, and what went wrong is said.
+    private func run<T: Sendable>(_ work: @escaping (AgentSwitchAPI) async throws -> T, then show: @escaping (T) -> Void) {
+        guard !busy, let call else { return }
         busy = true
         Task {
-            do { try await work(api); error = nil }
-            catch APIError.http(status: 404, message: _) { error = "这台 Mac 上的 AgentSwitch 还不能从手机管理配置：在 Mac 上更新 AgentSwitch" }
-            catch { model.handle(error); self.error = error.localizedDescription }
+            let answer = await call.ask(work)
             busy = false
+            switch answer {
+            case .success(let now)?: error = nil; show(now)
+            case .failure(APIError.http(status: 404, message: _))?: error = "这台 Mac 上的 AgentSwitch 还不能从手机管理配置：在 Mac 上更新 AgentSwitch"
+            case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+            case nil: break
+            }
         }
     }
 }
@@ -247,6 +262,8 @@ struct ProfileDetailView: View {
 struct NewProfileSheet: View {
     let agent: String
     let kinds: [String]
+    /// The Mac of the page it was opened from.
+    let call: MacCall?
     let done: ([String: ProfileChoices]) -> Void
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -309,7 +326,7 @@ struct NewProfileSheet: View {
             }
             .task {
                 if kinds.count == 1 { kind = kinds[0] }
-                if agent == "codex", let api = model.api { copyOptions = (try? await api.codexCopyOptions()) ?? [] }
+                if agent == "codex", case .success(let options)? = await call?.ask({ try await $0.codexCopyOptions() }) { copyOptions = options }
             }
         }
     }
@@ -319,18 +336,23 @@ struct NewProfileSheet: View {
     }
 
     private func create() {
-        guard let api = model.api, ready else { return }
+        guard let call, ready else { return }
         busy = true
         let typed = (name: name.trimmingCharacters(in: .whitespaces), key: key.trimmingCharacters(in: .whitespacesAndNewlines),
                      base: baseUrl.trimmingCharacters(in: .whitespaces), model: modelName.trimmingCharacters(in: .whitespaces))
         let chosen = agent == "codex" ? copyOptions.filter(copies.contains) : nil
         Task {
-            do {
+            let byKey = byKey, agent = agent
+            let answer = await call.ask { api in
                 let sealed = byKey ? try await api.vaultSeal(typed.key) : nil
-                done(try await api.createProfile(agent: agent, name: typed.name, key: sealed, baseUrl: typed.base.isEmpty ? nil : typed.base, model: typed.model.isEmpty ? nil : typed.model, copyCodex: chosen))
-                dismiss()
-            } catch { model.handle(error); self.error = error.localizedDescription }
+                return try await api.createProfile(agent: agent, name: typed.name, key: sealed, baseUrl: typed.base.isEmpty ? nil : typed.base, model: typed.model.isEmpty ? nil : typed.model, copyCodex: chosen)
+            }
             busy = false
+            switch answer {
+            case .success(let agents)?: done(agents); dismiss()
+            case .failure(let error)?: model.handle(error, of: call); self.error = error.localizedDescription
+            case nil: break
+            }
         }
     }
 }
@@ -342,6 +364,8 @@ struct NewProfileSheet: View {
 struct CodexIsolateSheet: View {
     let id: String
     let name: String
+    /// The Mac of the page it was opened from.
+    let call: MacCall?
     let done: ([String: ProfileChoices]) -> Void
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -376,8 +400,9 @@ struct CodexIsolateSheet: View {
                 }
             }
             .task {
-                guard let api = model.api else { options = ["config.toml", "AGENTS.md", "skills", "rules", "prompts", "plugins"]; carry = Set(options!); return }
-                let got = (try? await api.codexCopyOptions()) ?? []
+                guard let call else { options = ["config.toml", "AGENTS.md", "skills", "rules", "prompts", "plugins"]; carry = Set(options!); return }
+                guard let answer = await call.ask({ try await $0.codexCopyOptions() }) else { return }
+                let got = (try? answer.get()) ?? []
                 options = got
                 carry = Set(got)
             }
@@ -385,17 +410,20 @@ struct CodexIsolateSheet: View {
     }
 
     private func go(endTerminals: Bool) {
-        guard let api = model.api else { return }
+        guard let call else { return }
         let chosen = (options ?? []).filter(carry.contains)
         busy = true
         Task {
-            do { done(try await api.isolateCodexProfile(id: id, carry: chosen, endTerminals: endTerminals)); dismiss() }
-            catch {
-                if case APIError.http(status: 409, message: _) = error { inUse = true }
-                model.handle(error)
-                self.error = error.localizedDescription
-            }
+            let answer = await call.ask { try await $0.isolateCodexProfile(id: id, carry: chosen, endTerminals: endTerminals) }
             busy = false
+            switch answer {
+            case .success(let agents)?: done(agents); dismiss()
+            case .failure(let error)?:
+                if case APIError.http(status: 409, message: _) = error { inUse = true }
+                model.handle(error, of: call)
+                self.error = error.localizedDescription
+            case nil: break
+            }
         }
     }
 }
@@ -408,6 +436,8 @@ struct ProfileAddonsView: View {
     let agent: String
     let id: String
     @Environment(AppModel.self) private var model
+    /// The Mac this page was opened on: all it asks goes there (lead #4402).
+    @State private var call: MacCall?
     @State private var data: ProfileAddons?
     @State private var busy = false
     @State private var error: String?
@@ -433,7 +463,7 @@ struct ProfileAddonsView: View {
         .navigationTitle("Add-Ons")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if busy { ToolbarItem(placement: .topBarTrailing) { PixelSpinner() } } }
-        .task { await load() }
+        .task { call = call ?? model.macCall; await load() }
         .refreshable { await load() }
         .confirmationDialog("移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
             Button("Remove", role: .destructive) { if let item = removing { remove(item) } }
@@ -461,10 +491,13 @@ struct ProfileAddonsView: View {
     }
 
     private func load() async {
-        guard let api = model.api else { return }
-        do { data = try await api.profileAddons(agent: agent) }
-        catch APIError.http(status: 404, message: _) { error = "这台 Mac 上的 AgentSwitch 还不能从手机看 Add-Ons：在 Mac 上更新 AgentSwitch" }
-        catch { model.handle(error); self.error = error.localizedDescription }
+        guard let call else { return }
+        switch await call.ask({ try await $0.profileAddons(agent: agent) }) {
+        case .success(let got)?: data = got
+        case .failure(APIError.http(status: 404, message: _))?: error = "这台 Mac 上的 AgentSwitch 还不能从手机看 Add-Ons：在 Mac 上更新 AgentSwitch"
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
+        }
     }
 
     private func remove(_ item: ProfileAddon) {
@@ -477,13 +510,14 @@ struct ProfileAddonsView: View {
 
     /// A change under this profile; a refusal there is said, and the list read again.
     private func run(_ work: @escaping (AgentSwitchAPI) async throws -> [AddonResult]) {
-        guard !busy, let api = model.api else { return }
+        guard !busy, let call else { return }
         busy = true
         Task {
-            do {
-                let results = try await work(api)
-                error = results.first { !$0.ok }.map { $0.said.isEmpty ? "没有改成" : $0.said }
-            } catch { model.handle(error); self.error = error.localizedDescription }
+            switch await call.ask(work) {
+            case .success(let results)?: error = results.first { !$0.ok }.map { $0.said.isEmpty ? "没有改成" : $0.said }
+            case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+            case nil: break
+            }
             await load()
             busy = false
         }

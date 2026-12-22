@@ -24,10 +24,11 @@ struct FilesTab: View {
         .onAppear { session.closes = inSheet; start() }
         .onChange(of: model.files.openRequest) { start() }
         // Another Mac: where the tab was on that one.
-        .onChange(of: model.profile?.fingerprint) {
-            session.endSelecting()
-            session.root = model.files.lastPlace(on: model.profile?.fingerprint)
-            session.stack = []
+        .onChange(of: model.rooms.turn.ticket) {
+            // A browser of its own: the questions, picks and pages of the one before are that Mac's.
+            let next = FilesSession(mode: .tab, root: model.files.lastPlace(on: model.profile?.fingerprint))
+            next.closes = inSheet
+            session = next
         }
     }
 
@@ -84,7 +85,7 @@ extension FilesTab {
             session.selecting = true
             session.togglePick(MacPick(path: "\(p)/src/app.ts", isFolder: false))
             session.togglePick(MacPick(path: "\(p)/src/store.ts", isFolder: false))
-        case "filesshare": session.root = "\(p)/docs"; session.stack = [.file("\(p)/docs/logo.png")]; session.share(["\(p)/docs/logo.png"], model.fileSource)
+        case "filesshare": session.root = "\(p)/docs"; session.stack = [.file("\(p)/docs/logo.png")]; session.share(["\(p)/docs/logo.png"], session.source(model))
         case "filesupload", "filesclash":
             session.root = "\(p)/docs"
             let made = ["IMG_0412.HEIC", "IMG_0413.HEIC"] + (UserDefaults.standard.string(forKey: "uiDemoScreen") == "filesclash" ? ["logo.png"] : [])
@@ -92,7 +93,7 @@ extension FilesTab {
                 let to = FilesStore.holder().appendingPathComponent(name)
                 return (try? Data(count: 2_400_000).write(to: to)) != nil ? to : nil
             }
-            guard let target = model.uploadTarget else { break }
+            guard let target = session.uploadTarget(model) else { break }
             let asking = model.files.uploads.send(files, to: "\(p)/docs", taken: ["files-v0.md", "logo.png"], on: target)
             if !asking.isEmpty { session.clashing = FilesSession.Clashing(uploads: asking, names: ["logo.png"]) }
         default: break

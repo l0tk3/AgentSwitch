@@ -342,6 +342,11 @@ final class RoomPageModel {
         if let you = detail?.seat(RoomSeat.you) { YourName.note(you.name, mac: mac, kept: kept) }
     }
 
+    /// `api`, while it is of the Mac this room is on; nil once another is in use: a tap as the page closes, or a question
+    /// answered after the change, asks nothing of a Mac this room is not on — its rooms may have the same ids and
+    /// numbers, one copied from the other (lead #4402, #4416).
+    func here(_ api: AgentSwitchAPI?) -> AgentSwitchAPI? { mac == nil || mac == YourName.mac ? api : nil }
+
     /// Words, or pictures alone.
     var canSend: Bool { !preparing && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
 
@@ -354,7 +359,7 @@ final class RoomPageModel {
     }
 
     func refresh(_ api: AgentSwitchAPI?) async {
-        guard let api, !gone else { return }
+        guard let api = here(api), !gone else { return }
         // The room as it was last time, while this read is on its way (ResponseCache).
         let first = detail == nil
         if first {
@@ -453,7 +458,7 @@ final class RoomPageModel {
         #if DEBUG
         if api == nil, DemoRooms.isDemo { return [34, 31].flatMap(DemoRooms.topicThread).first { $0.seq == seq }.map(Found.message) ?? .none }
         #endif
-        guard let api else { return .failed }
+        guard let api = here(api) else { return .failed }
         guard let page = try? await api.roomMessages(id, before: seq + 1, limit: 1) else { return .failed }
         return page.messages.first { $0.seq == seq }.map(Found.message) ?? .none
     }
@@ -470,6 +475,7 @@ final class RoomPageModel {
     /// Asked for as jump `jump` (`self.jump()`; nil: a jump of its own): given up, saying nothing, once another is.
     @discardableResult
     func reveal(_ seq: Int, api: AgentSwitchAPI?, jump: Int? = nil) async -> String? {
+        guard api == nil || here(api) != nil else { return nil }
         let jump = jump ?? self.jump()
         if !(shown.contains { $0.seq == seq }), let api {
             var tries = 0
@@ -510,7 +516,7 @@ final class RoomPageModel {
 
     /// The page above the oldest the page has (Android's `loadOlder`), put above it.
     func readAbove(api: AgentSwitchAPI?) async -> Above {
-        guard let api, !readingAbove, !noneAbove, let top = shown.first?.seq, top > 1 else { return .skipped }
+        guard let api = here(api), !readingAbove, !noneAbove, let top = shown.first?.seq, top > 1 else { return .skipped }
         readingAbove = true
         defer { readingAbove = false }
         let era = startedOver
@@ -527,7 +533,7 @@ final class RoomPageModel {
     /// The words found in the room, newest first.
     func search(_ query: String, api: AgentSwitchAPI?) async throws -> [RoomMessage] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return [] }
+        guard !q.isEmpty, api == nil || here(api) != nil else { return [] }
         guard let api else {
             // The sample screens: what the page has.
             return shown.filter { $0.text.range(of: q, options: [.caseInsensitive]) != nil }.reversed()
@@ -593,7 +599,7 @@ final class RoomPageModel {
     /// The user's words go (batch2-send.md): the box emptied at once and the message in the room as the user's own,
     /// Sending until the Mac has it — its pictures put into the room's shared folder first, by the outbox.
     func send(into rooms: RoomsStore, api: AgentSwitchAPI?) {
-        guard api != nil, canSend else { return }
+        guard here(api) != nil, canSend else { return }
         let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = words.isEmpty ? Self.wordsForFiles(attachments) : words
         let outgoing = RoomOutgoing(room: id, text: text, replyTo: replyTo, files: attachments.count)
@@ -608,7 +614,7 @@ final class RoomPageModel {
     /// Something done to the room or one of its seats, then the room read again; false and why when the Mac refuses.
     @discardableResult
     func run(_ api: AgentSwitchAPI?, _ work: (AgentSwitchAPI) async throws -> Void) async -> Bool {
-        guard let api else { return false }
+        guard let api = here(api) else { return false }
         do {
             try await work(api)
             await readAfterDoing(api)
@@ -622,7 +628,7 @@ final class RoomPageModel {
     /// 戳一下: what waits for each of these members is given to it now, and the room read again; who could not be
     /// given it says why, in the page's error line.
     func poke(_ handles: [String], api: AgentSwitchAPI?) async {
-        guard let api, !handles.isEmpty else { return }
+        guard let api = here(api), !handles.isEmpty else { return }
         var missed: [String] = []
         do {
             for h in handles {
@@ -640,7 +646,7 @@ final class RoomPageModel {
     /// 删除消息 (user #278): its words and files go, its place stays as 「这条消息已删除」; `tell`: the members who had it
     /// already are told to leave it aside. The room read again.
     func deleteMessage(_ seq: Int, tell: Bool, api: AgentSwitchAPI?) async {
-        guard let api else { return }
+        guard let api = here(api) else { return }
         do {
             try await api.deleteRoomMessage(room: id, seq: seq, tell: tell)
             if replyTo == seq { replyTo = nil }
@@ -654,7 +660,7 @@ final class RoomPageModel {
     /// 撤回 (user #288, on the phone #888): deleted, and its sender and those who had it taken back to before it. Who
     /// could not be is said (they were told to leave it aside instead).
     func recallMessage(_ seq: Int, api: AgentSwitchAPI?) async {
-        guard let api else { return }
+        guard let api = here(api) else { return }
         do {
             let missed = try await api.recallRoomMessage(room: id, seq: seq)
             if replyTo == seq { replyTo = nil }
@@ -667,7 +673,7 @@ final class RoomPageModel {
     }
 
     func delete(_ api: AgentSwitchAPI?) async {
-        guard let api else { return }
+        guard let api = here(api) else { return }
         do { try await api.deleteRoom(id); gone = true } catch { self.error = error.localizedDescription }
     }
 }

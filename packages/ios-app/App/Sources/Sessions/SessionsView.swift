@@ -6,6 +6,8 @@ import SwiftUI
 /// 10 s. The Mac reads the executors' own records; nothing here changes them.
 struct SessionsView: View {
     @Environment(AppModel.self) private var model
+    /// The Mac this page was opened on: all it asks goes there (lead #4402).
+    @State private var call: MacCall?
     @State private var sessions: [SessionSummary] = []
     @State private var loaded = false
     @State private var error: String?
@@ -41,6 +43,7 @@ struct SessionsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await load() }
         .task {
+            call = call ?? model.macCall
             await load()
             // Only a running session changes by itself; a quiet list is fetched again on a pull.
             while !Task.isCancelled, sessions.contains(where: \.active) {
@@ -52,22 +55,21 @@ struct SessionsView: View {
     }
 
     private func load() async {
-        guard let api = model.api else {
+        guard let call else {
             #if DEBUG
             sessions = DemoData.sessions
             #endif
             loaded = true
             return
         }
-        do {
-            sessions = try await api.sessions()
+        switch await call.ask({ try await $0.sessions() }) {
+        case .success(let got)?:
+            sessions = got
             error = nil
             unsupported = false
-        } catch APIError.http(status: 404, message: _) {
-            unsupported = true
-        } catch {
-            model.handle(error)
-            self.error = error.localizedDescription
+        case .failure(APIError.http(status: 404, message: _))?: unsupported = true
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: return
         }
         loaded = true
     }

@@ -240,7 +240,7 @@ struct FileChangeQuestions: ViewModifier {
 
     @MainActor
     private func commitName() async {
-        guard let n = session.naming, let source = model.fileSource else { return }
+        guard let n = session.naming, let source = session.source(model) else { return }
         let renamingName: String? = { if case .rename(let p) = n.kind { return MacPath.name(p) } else { return nil } }()
         let check = FileNames.check(n.value, taken: n.taken, renaming: renamingName)
         if case .error(let why) = check { session.naming?.error = why; return }
@@ -280,7 +280,7 @@ struct FileChangeQuestions: ViewModifier {
     @MainActor
     private func rename(_ r: FilesSession.RenameAsk) async {
         session.renameAsk = nil
-        guard let source = model.fileSource else { return }
+        guard let source = session.source(model) else { return }
         do {
             let to = try await source.rename(r.path, to: r.name, force: true)
             moved(r.path, to: to)
@@ -308,7 +308,7 @@ struct FileChangeQuestions: ViewModifier {
     @MainActor
     private func trash(_ t: FilesSession.Trashing) async {
         session.trashing = nil
-        guard let source = model.fileSource else { return }
+        guard let source = session.source(model) else { return }
         do {
             _ = try await source.trash(t.paths, force: t.terminal != nil, permanent: t.permanent)
             gone(t.paths)

@@ -86,14 +86,14 @@ struct MacDetailsView: View {
 
     /// Read-only here (control-v0 §2); a Mac without the route shows nothing.
     private func loadWorkdir() async {
-        guard let api = model.api else {
+        guard let call = model.macCall else {
             #if DEBUG
             workdir = DemoData.workdir
             #endif
             return
         }
         guard model.connection.endpoint != nil else { return }
-        workdir = try? await api.workdir()
+        if case .success(let got)? = await call.ask({ try await $0.workdir() }) { workdir = got }
     }
 }
 

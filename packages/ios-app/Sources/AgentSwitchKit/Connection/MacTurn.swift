@@ -1,4 +1,6 @@
+import Foundation
 import Observation
+
 /// Which Mac the app is on, as a count moved on at each change (review #1037 §5): an action takes its ticket before its
 /// first wait, and what it brings back — a list, a widget's copy, an alert, an error, a page to open — is kept only
 /// while the ticket is still the one now. A Mac's answer coming late, after another was chosen, goes nowhere.
@@ -40,10 +42,32 @@ public struct MacCall: Hashable {
         return isNow ? got : nil
     }
 
+    /// What is to be said of its failure, for every page alike; nil: nothing, or it is not the Mac now — what an earlier
+    /// one still answers is not said of the one chosen since, its 401 above all, which would show that one as no longer
+    /// paired (lead #4390, #4402).
+    public func failure(_ error: any Error) -> MacFailure? { isNow ? MacFailure(error) : nil }
+
     public nonisolated static func == (a: MacCall, b: MacCall) -> Bool { a.turn === b.turn && a.ticket == b.ticket }
     public nonisolated func hash(into hasher: inout Hasher) {
         hasher.combine(ObjectIdentifier(turn))
         hasher.combine(ticket)
+    }
+}
+
+/// What went wrong in a call to a Mac, as the app says it.
+public enum MacFailure: Sendable, Equatable {
+    /// A 401: that Mac no longer knows this phone.
+    case unpaired(String)
+    case said(String)
+
+    /// Nil: given up, or the network's, which the connection line says better and which goes away by itself.
+    public init?(_ error: any Error) {
+        if error is CancellationError { return nil }
+        if let api = error as? APIError {
+            if api == .unauthorized { self = .unpaired(api.localizedDescription); return }
+            if api.isNetworkFailure { return nil }
+        }
+        self = .said(error.localizedDescription)
     }
 }
 

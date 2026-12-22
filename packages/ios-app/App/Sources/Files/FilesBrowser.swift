@@ -25,6 +25,8 @@ struct FilesBrowser: View {
         }
         .sensitiveQuestion(session)
         .fileChangeQuestions(session)
+        // Another Mac's browser is another one: nothing of the pages before is kept.
+        .id(ObjectIdentifier(session))
     }
 }
 
@@ -94,7 +96,7 @@ struct FolderPage: View {
     }
 
     private var here: UploadPlace? {
-        guard let target = model.uploadTarget, let dir = folder.folder?.path else { return nil }
+        guard let target = session.uploadTarget(model), let dir = folder.folder?.path else { return nil }
         return UploadPlace(target: target, dir: dir)
     }
 
@@ -111,7 +113,7 @@ struct FolderPage: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                if model.showsConnectionLine && model.fileSource == nil { ConnectionBanner().padding(Theme.Space.l) }
+                if model.showsConnectionLine && session.source(model) == nil { ConnectionBanner().padding(Theme.Space.l) }
                 content
             }
         }
@@ -126,7 +128,7 @@ struct FolderPage: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if session.selecting {
                 SelectBar(session: session, give: { give(session.picked) },
-                          share: session.asksTerminal ? { session.share(session.picked.map(\.path), model.fileSource) } : nil,
+                          share: session.asksTerminal ? { session.share(session.picked.map(\.path), session.source(model)) } : nil,
                           trash: session.asksTerminal ? { askTrash(session.picked.map(\.path)) } : nil)
             }
         }
@@ -134,13 +136,13 @@ struct FolderPage: View {
         .navigationBarBackButtonHidden(false)
         .toolbar(session.selecting && session.inTab ? .hidden : .automatic, for: .tabBar)
         .toolbar { toolbar }
-        .task(id: hidden) { await folder.follow({ model.fileSource }, hidden: { hidden }) }
+        .task(id: hidden) { await folder.follow({ session.source(model) }, hidden: { hidden }) }
         #if DEBUG
         // `filesopen`: the pixel look's `▸` on `src`, as a tap would open it in place.
         .task {
             guard first, UserDefaults.standard.string(forKey: "uiDemoScreen") == "filesopen" else { return }
             try? await Task.sleep(for: .milliseconds(400))
-            await folder.toggle("\(DemoFiles.project)/src", model.fileSource, hidden: hidden)
+            await folder.toggle("\(DemoFiles.project)/src", session.source(model), hidden: hidden)
         }
         #endif
         .onChange(of: folder.folder?.path) { _, path in
@@ -149,9 +151,9 @@ struct FolderPage: View {
         }
         // Back on this page from one further in: this is where the tab is now.
         .onAppear { if session.inTab, let path = folder.folder?.path { model.files.remember(path, on: model.profile?.fingerprint) } }
-        .refreshable { await folder.load(model.fileSource, hidden: hidden) }
+        .refreshable { await folder.load(session.source(model), hidden: hidden) }
         // Changed from this phone just now (made, renamed, moved, landed): read again at once.
-        .onChange(of: model.files.changed) { Task { await folder.load(model.fileSource, hidden: hidden) } }
+        .onChange(of: model.files.changed) { Task { await folder.load(session.source(model), hidden: hidden) } }
         // What was just made or landed lights up once.
         .task(id: model.files.lit) {
             guard model.files.lit != nil else { return }
@@ -310,7 +312,7 @@ struct FolderPage: View {
         let pick = MacPick(path: path, isFolder: entry.isFolder)
         // A tap on the row, not a button around it: the pixel look's `▸` in it is a button of its own.
         return FileRow(entry: entry, picked: session.isPicked(path) || model.files.lit == path, selecting: session.selecting, last: last, depth: depth, underLast: underLast,
-                       open: folder.isOpen(path), toggle: entry.isFolder && depth == 0 && !entry.locked ? { Task { await folder.toggle(path, model.fileSource, hidden: hidden) } } : nil)
+                       open: folder.isOpen(path), toggle: entry.isFolder && depth == 0 && !entry.locked ? { Task { await folder.toggle(path, session.source(model), hidden: hidden) } } : nil)
             .onTapGesture {
                 guard !entry.locked else { return }
                 if session.selecting { session.togglePick(pick) } else { session.stack.append(entry.isFolder ? .folder(path) : .file(path)) }
@@ -325,7 +327,7 @@ struct FolderPage: View {
     @ViewBuilder private func rowMenu(_ entry: MacFileEntry, path: String, dir: String) -> some View {
         Section {
             Button(session.asksTerminal ? "Add to Reply…" : "Add to Reply", systemImage: "arrowshape.turn.up.left") { give([MacPick(path: path, isFolder: entry.isFolder)]) }
-            if !entry.isFolder { Button("Share…", systemImage: "square.and.arrow.up") { session.share([path], model.fileSource) } }
+            if !entry.isFolder { Button("Share…", systemImage: "square.and.arrow.up") { session.share([path], session.source(model)) } }
             Button("Copy Path", systemImage: "doc.on.doc") { UIPasteboard.general.string = path }
         }
         if entry.changeable {
@@ -343,7 +345,7 @@ struct FolderPage: View {
     private func give(_ picks: [MacPick]) {
         guard !picks.isEmpty else { return }
         Task {
-            let checked = await session.checked(picks, model.fileSource)
+            let checked = await session.checked(picks, session.source(model))
             if session.asksTerminal {
                 session.choosing = checked
             } else {

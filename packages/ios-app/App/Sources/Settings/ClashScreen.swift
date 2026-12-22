@@ -19,11 +19,12 @@ final class ClashModel {
     /// How long every node took when all were tried, whatever they are used for; and that they are being tried.
     var allDelays: [String: Int?] = [:]
     var testingAll = false
-    @ObservationIgnored var api: AgentSwitchAPI?
-    @ObservationIgnored var failed: (Error) -> Void = { _ in }
+    /// The Mac the page was opened on: all it asks goes there, and what an earlier one answers late is let go (lead #4402).
+    @ObservationIgnored var call: MacCall?
+    @ObservationIgnored var failed: (Error, MacCall) -> Void = { _, _ in }
 
     func load() async {
-        guard let api else {
+        guard let call else {
             #if DEBUG
             view = DemoData.clash
             delays = DemoData.clashDelays
@@ -33,23 +34,35 @@ final class ClashModel {
             #endif
             return
         }
-        do { view = try await api.clash(); error = nil } catch { if view == nil { say(error) } }
+        switch await call.ask({ try await $0.clash() }) {
+        case .success(let now)?: view = now; error = nil
+        case .failure(let error)?: if view == nil { say(error, of: call) }
+        case nil: return
+        }
         loaded = true
     }
 
     /// One call to the Mac; what it has afterwards is shown.
     func run(_ work: @escaping (AgentSwitchAPI) async throws -> ClashView) {
-        guard let api else { return }
-        Task { do { view = try await work(api); error = nil } catch { say(error) } }
+        guard let call else { return }
+        Task { take(await call.ask(work), from: call) }
     }
 
     /// The same for a call that fetches from the subscription service: said to be under way meanwhile.
     func fetch(_ work: @escaping (AgentSwitchAPI) async throws -> ClashView) {
-        guard let api, !fetching else { return }
+        guard let call, !fetching else { return }
         fetching = true
         Task {
-            do { view = try await work(api); error = nil } catch { say(error) }
+            take(await call.ask(work), from: call)
             fetching = false
+        }
+    }
+
+    private func take(_ answer: Result<ClashView, any Error>?, from call: MacCall) {
+        switch answer {
+        case .success(let now)?: view = now; error = nil
+        case .failure(let error)?: say(error, of: call)
+        case nil: break
         }
     }
 
@@ -60,7 +73,7 @@ final class ClashModel {
         edit(&next)
         guard next != now else { return }
         #if DEBUG
-        if api == nil { view = DemoData.clash(with: next) }
+        if call == nil { view = DemoData.clash(with: next) }
         #endif
         run { try await $0.saveClash(next) }
     }
@@ -68,32 +81,42 @@ final class ClashModel {
     func select(_ service: ClashService, node: String?) { run { try await $0.selectClash(service, node: node) } }
 
     func test(_ service: ClashService, all: Bool) {
-        guard let api, !testing.contains(service) else { return }
+        guard let call, !testing.contains(service) else { return }
         testing.insert(service)
         Task {
-            do {
-                let tried = try await api.clashDelays(service, all: all)
+            switch await call.ask({ try await $0.clashDelays(service, all: all) }) {
+            case .success(let tried)?:
                 delays[service] = (delays[service] ?? [:]).merging(tried) { _, new in new }
                 error = nil
-            } catch { say(error) }
+            case .failure(let error)?: say(error, of: call)
+            case nil: break
+            }
             testing.remove(service)
         }
     }
 
     func testAll() {
-        guard let api, !testingAll else { return }
+        guard let call, !testingAll else { return }
         testingAll = true
         Task {
-            do { allDelays = try await api.clashDelays(); error = nil } catch { say(error) }
+            switch await call.ask({ try await $0.clashDelays() }) {
+            case .success(let tried)?: allDelays = tried; error = nil
+            case .failure(let error)?: say(error, of: call)
+            case nil: break
+            }
             testingAll = false
         }
     }
 
     func check() {
-        guard let api, !checking else { return }
+        guard let call, !checking else { return }
         checking = true
         Task {
-            do { checked = try await api.checkClash(); error = nil } catch { say(error) }
+            switch await call.ask({ try await $0.checkClash() }) {
+            case .success(let rows)?: checked = rows; error = nil
+            case .failure(let error)?: say(error, of: call)
+            case nil: break
+            }
             checking = false
         }
     }
@@ -101,19 +124,18 @@ final class ClashModel {
     /// What was edited is kept — a rule template's own rules, or the DNS template's own text (`template` nil);
     /// `text` nil: the built-in one again. What the Mac says is wrong with it is the answer.
     func keep(_ template: ClashTemplate?, text: String?) async -> String? {
-        guard let api, var next = view?.settings else { return "还没有读到设置" }
+        guard let call, var next = view?.settings else { return "还没有读到设置" }
         if let template { next.templates[template].rules = text.map(ClashText.lines) } else { next.dns.text = text }
-        do {
-            view = try await api.saveClash(next)
-            return nil
-        } catch {
-            failed(error)
-            return error.localizedDescription
+        let asked = next
+        switch await call.ask({ try await $0.saveClash(asked) }) {
+        case .success(let now)?: view = now; return nil
+        case .failure(let error)?: failed(error, call); return error.localizedDescription
+        case nil: return "已经换了一台 Mac"
         }
     }
 
-    private func say(_ error: Error) {
-        failed(error)
+    private func say(_ error: Error, of call: MacCall) {
+        failed(error, call)
         self.error = error.localizedDescription
     }
 }
@@ -158,8 +180,8 @@ struct ClashScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if clash.fetching { ToolbarItem(placement: .topBarTrailing) { ProgressView() } } }
         .task {
-            clash.api = model.api
-            clash.failed = { [model] in model.handle($0) }
+            clash.call = clash.call ?? model.macCall
+            clash.failed = { [model] in model.handle($0, of: $1) }
             await clash.load()
             #if DEBUG
             await demo(reader)
@@ -718,7 +740,7 @@ private struct ClashTextScreen: View {
 
     private func load() async {
         guard !loaded else { return }
-        guard let api = clash.api else {
+        guard let call = clash.call else {
             #if DEBUG
             text = DemoData.clashRules
             initial = text
@@ -726,17 +748,22 @@ private struct ClashTextScreen: View {
             #endif
             return
         }
-        do {
+        let template = template
+        switch await call.ask({ api -> (String, Bool) in
             if let template {
                 let rules = try await api.clashTemplate(template)
-                (text, custom) = (rules.rules.joined(separator: "\n"), rules.custom)
-            } else {
-                let dns = try await api.clashDNS()
-                (text, custom) = (dns.text, dns.custom)
+                return (rules.rules.joined(separator: "\n"), rules.custom)
             }
+            let dns = try await api.clashDNS()
+            return (dns.text, dns.custom)
+        }) {
+        case .success(let got)?:
+            (text, custom) = got
             initial = text
             loaded = true
-        } catch { problem = error.localizedDescription }
+        case .failure(let error)?: problem = error.localizedDescription
+        case nil: break
+        }
     }
 
     private func keep(_ edited: String?) {

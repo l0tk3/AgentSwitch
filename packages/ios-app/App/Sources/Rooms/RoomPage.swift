@@ -611,7 +611,7 @@ struct RoomPage: View {
 
     /// Exported here, imported there, the bytes only in this phone's memory on the way; the room here is not touched.
     private func move(to mac: ServerProfile) {
-        guard let api = app.api, carrying == nil else { return }
+        guard let api = model.here(app.api), carrying == nil else { return }
         let name = model.detail?.room.name ?? ""
         carrying = "正在把“\(name)”搬到 \(mac.name)…"
         Task {
@@ -628,7 +628,7 @@ struct RoomPage: View {
 
     /// The archive handed to the share sheet, from a folder of its own under this phone's temporary files.
     private func export() {
-        guard let api = app.api, carrying == nil else { return }
+        guard let api = model.here(app.api), carrying == nil else { return }
         let name = model.detail?.room.name ?? ""
         carrying = "正在导出“\(name)”…"
         Task {

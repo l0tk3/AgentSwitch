@@ -119,8 +119,6 @@ final class AppModel {
     var openRoomAt: RoomRoute.Open?
     /// Where the Mac's files are read from: the API, or the demo screens' made-up disk.
     var fileSource: (any MacFileSource)? { api ?? demoFiles }
-    /// Where files picked now go: the Mac in use, and no other after it (`FileUploads`).
-    var uploadTarget: UploadTarget? { api.map { UploadTarget(MacCall($0, turn: rooms.turn)) } ?? demoFiles.map { UploadTarget(only: $0) } }
     /// The demo screens' made-up disk (`-uiDemo YES`); nil otherwise.
     var demoFiles: (any MacFileSource)?
     /// A browser tab to open (a demo screen), or "new"; the Browser tab takes it.
@@ -148,6 +146,7 @@ final class AppModel {
         self.store = store
         self.vault = vault
         loadSaved()
+        TerminalFolders().adopt(profile?.fingerprint)
         rooms.newAttention = { [weak self] items in self?.tellAttention(items) }
         // The outbox sends with the API of the Mac in use when each message goes.
         rooms.apiNow = { [weak self] in self?.api }
@@ -198,6 +197,8 @@ final class AppModel {
     var isPaired: Bool { !macs.isEmpty }
     /// The Mac in use, for an action to go through from its first step to its last (`MacCall`, lead #4187).
     var macCall: MacCall? { api.map { MacCall($0, turn: rooms.turn) } }
+    /// The same for the browser shown (`browserAPI`).
+    var browserCall: MacCall? { browserAPI.map { MacCall($0, turn: rooms.turn) } }
 
     // MARK: - pairing
 
@@ -269,6 +270,7 @@ final class AppModel {
         try? vault.delete(account: old.tokenAccount)
         ResponseCache(fingerprint: old.fingerprint)?.clear()
         macInstalls[old.fingerprint] = nil
+        TerminalFolders().forget(old.fingerprint)
         save(macs.removing(old.fingerprint))
         sheet = nil
         connectCurrent()
@@ -288,7 +290,7 @@ final class AppModel {
             let value = try await body(api)
             return asked == session ? value : nil
         } catch {
-            if asked == session && !quiet { handle(error) }
+            if asked == session && !quiet { say(MacFailure(error)) }
             return nil
         }
     }
@@ -752,18 +754,19 @@ final class AppModel {
         await manager?.update(book: updated)
     }
 
-    /// Central error funnel: a 401 anywhere means this phone is no longer paired. A network failure is left to the
-    /// connection line (无法连接（第 N 次）…), which says it better and goes away by itself once the Mac is back.
-    func handle(_ error: Error) {
-        if error is CancellationError { return }
-        if let api = error as? APIError, api == .unauthorized {
+    /// Central error funnel: a 401 anywhere means this phone is no longer paired. `call`: the Mac it was asked of; once
+    /// another is chosen its failures are nobody's (`MacCall.failure`).
+    func handle(_ error: Error, of call: MacCall) { say(call.failure(error)) }
+
+    private func say(_ failure: MacFailure?) {
+        switch failure {
+        case .unpaired(let words):
             connection = .unauthorized
             lineChanged()
-            banner = api.localizedDescription
-            return
+            banner = words
+        case .said(let words): banner = words
+        case nil: break
         }
-        if let api = error as? APIError, api.isNetworkFailure { return }
-        banner = error.localizedDescription
     }
 
 }

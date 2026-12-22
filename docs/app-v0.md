@@ -293,6 +293,11 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
     - 应用连上 Mac 后，把这台 Mac 的地址（正在用的排第一）、证书指纹、令牌和外观写进应用和小组件共用的钥匙串组（`团队前缀.com.agentswitch.shared`，`WidgetLink`）。开发描述文件本来就允许团队前缀下的所有组，免费团队也签得上，不用注册。这一项只存在本机，首次解锁后可读，因为小组件在锁屏时也要画。换 Mac 或移除 Mac 时删掉。应用自己的钥匙串组排在第一，所以令牌照旧存在原来的地方。
     - 小组件按顺序试最多 4 个地址，每个等 6 秒，用钉住指纹的连接读一次频道列表，每 15 分钟一次（系统可能推迟）。
     - 小组件编辑里加了 `Look`：`Same as App` / `Classic` / `Pixel`。`Same as App` 用应用写的外观，读不到时用 Classic。
+- **换 Mac 时，页面只管自己那台**（2026-12-22，lead #4402、#4416、#4448）：打开时认定一台（`MacCall`，群页是 `RoomPageModel.mac`），之后换了别台就不再读、不再发，晚到的回答和报错也不显示。晚到的 401 不会把新的那台说成没配对（`MacCall.failure`）。
+  - 设置各页、会话删除、群和话题里的发送、删除、撤回、戳一下、导出，浏览器标签的开和关都照这样；`New Terminal`、`New Room` 和加会话的面板在换 Mac 时关掉，Browser 标签回到列表。
+  - `Files`：每台 Mac 一个浏览器（`FilesSession`），换 Mac 就换一个新的，旧目录、勾选和没答完的问题不留下。
+  - `New Terminal` 的文件夹按 Mac 记（`TerminalFolders`，键是 `terminal.folder.<证书指纹>`，和安卓一样）：没记过的只用它自己最近用过的预填。以前共用的那一个，更新后第一次打开时归当时那台。移除 Mac 时一起删掉。
+  - 群里的图片和文件大小按 Mac 分开记，同群号同路径不会串。
 
 ## 5b. Android 应用（2026-11-11）
 

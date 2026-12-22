@@ -12,7 +12,11 @@ struct NewTerminalSheet: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("terminal.agent") private var agent = "claude-code"
     @AppStorage("terminal.mode") private var mode = "manual"
-    @AppStorage("terminal.folder") private var folder = ""
+    /// Kept for each Mac (`TerminalFolders`).
+    @State private var folder = ""
+    /// The Mac the sheet was opened on: its folder, its agents; started there or nowhere (lead #4416).
+    @State private var call: MacCall?
+    @State private var mac: String?
     /// The profile chosen this time, by its id; "": the one the Mac offers (the one last chosen).
     @State private var profileId = ""
     @State private var modelId = ""
@@ -189,6 +193,9 @@ struct NewTerminalSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
             .onAppear {
+                call = model.macCall
+                mac = model.profile?.fingerprint
+                folder = TerminalFolders().folder(of: mac)
                 if folder.isEmpty, let first = store.recentFolders.first { folder = MacPath.tilde(first) }
                 if !installed.contains(agent), let first = Self.agents.first(where: { installed.contains($0.id) }) { agent = first.id }
                 if !Self.modes.contains(where: { $0.id == mode }) { mode = "manual" }
@@ -203,6 +210,8 @@ struct NewTerminalSheet: View {
                 }
                 #endif
             }
+            .onChange(of: folder) { TerminalFolders().keep(folder, of: mac) }
+            .onChange(of: model.rooms.turn.ticket) { dismiss() }
             .onChange(of: agent) { modelId = ""; effortId = "" }
             // Another model may not take the level chosen: then its own default.
             .onChange(of: modelId) { effortId = EffortDisplay.kept(effortId, in: levels) }
@@ -258,17 +267,18 @@ struct NewTerminalSheet: View {
     }
 
     private func start() async {
-        guard let api = model.api else { return }
+        guard let call else { return }
         starting = true
         defer { starting = false }
-        do {
-            let terminal = try await api.createTerminal(NewTerminalRequest(harness: agent, cwd: folder.trimmingCharacters(in: .whitespaces),
-                                                                           model: modelId.isEmpty ? nil : modelId,
-                                                                           effort: effortId.isEmpty ? nil : effortId, mode: mode, profile: chosenProfile))
+        let asked = NewTerminalRequest(harness: agent, cwd: folder.trimmingCharacters(in: .whitespaces), model: modelId.isEmpty ? nil : modelId,
+                                       effort: effortId.isEmpty ? nil : effortId, mode: mode, profile: chosenProfile)
+        switch await call.ask({ try await $0.createTerminal(asked) }) {
+        case .success(let terminal)?:
             dismiss()
             started(terminal)
-        } catch {
-            self.error = error.localizedDescription
+        case .failure(let error)?: self.error = error.localizedDescription
+        // Another Mac chosen: not asked, or its terminal is not opened on that one.
+        case nil: dismiss()
         }
     }
 }

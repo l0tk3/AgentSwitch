@@ -49,7 +49,7 @@ struct FilePreviewPage: View {
                 // Share (HIG Activity views: the Share button opens the system's sheet), and what else may be done to it.
                 if markdown != nil { ToolbarItem(placement: .primaryAction) { MarkdownShowPicker(show: $show) } }
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button { session.share([path], model.fileSource) } label: {
+                    Button { session.share([path], session.source(model)) } label: {
                         if look.isClassic { Image(systemName: "square.and.arrow.up") } else { PixelSprite(rows: PixelArt.share, pixel: 2, color: Theme.ink, strength: 1, shadow: false) }
                     }
                     .tint(look.isClassic ? Theme.signal : Theme.ink)
@@ -174,7 +174,7 @@ struct FilePreviewPage: View {
     /// Read again each time the page shows (back from a file it links to): what it showed before goes with what it
     /// is now, not left over from a read before (review #1835); a read the page has left behind writes nothing.
     private func load() async {
-        guard let source = model.fileSource else { return }
+        guard let source = session.source(model) else { return }
         // The file's details stand where they came and its preview did not (not text after all: shown as a document).
         var told: MacFileDetails?
         do {
@@ -213,7 +213,7 @@ struct FilePreviewPage: View {
 
     /// The whole file into the app's caches (emptied at each start), then the system's Quick Look.
     private func openPreview() async {
-        guard let source = model.fileSource, !tooLarge else { return }
+        guard let source = session.source(model), !tooLarge else { return }
         var file: URL?
         do {
             let url = try Self.cacheURL(path)

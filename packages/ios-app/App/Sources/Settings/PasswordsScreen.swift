@@ -13,6 +13,8 @@ import UniformTypeIdentifiers
 /// The list: searched by name, account, site and tag; `+` for a new one or a CSV.
 struct PasswordsView: View {
     @Environment(AppModel.self) private var model
+    /// The Mac this page was opened on: all it asks goes there (lead #4402).
+    @State private var call: MacCall?
     @State private var entries: [PasswordEntry] = []
     @State private var loaded = false
     @State private var query = ""
@@ -55,10 +57,10 @@ struct PasswordsView: View {
                 .accessibilityLabel("Add")
             }
         }
-        .task { await load() }
+        .task { call = call ?? model.macCall; await load() }
         .refreshable { await load() }
         .sheet(isPresented: $creating) {
-            PasswordEditor(draft: PasswordDraft(), reveal: nil) { _ in Task { await load() } }
+            PasswordEditor(draft: PasswordDraft(), call: call, reveal: nil) { _ in Task { await load() } }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.commaSeparatedText, .plainText]) { result in
             switch result {
@@ -76,14 +78,17 @@ struct PasswordsView: View {
     }
 
     private func load() async {
-        guard let api = model.api else {
+        guard let call else {
             #if DEBUG
             entries = DemoPasswords.entries; loaded = true
             #endif
             return
         }
-        do { entries = try await api.passwords(); loaded = true; error = nil }
-        catch { model.handle(error); self.error = error.localizedDescription }
+        switch await call.ask({ try await $0.passwords() }) {
+        case .success(let got)?: entries = got; loaded = true; error = nil
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
+        }
     }
 
     /// The file's text, held for the user's yes; a copy the system made for this app is removed at once.
@@ -110,12 +115,14 @@ struct PasswordsView: View {
     }
 
     private func send(_ csv: String) async {
-        guard let api = model.api else { return }
-        do {
-            let r = try await api.importPasswords(csv: csv)
+        guard let call else { return }
+        switch await call.ask({ try await $0.importPasswords(csv: csv) }) {
+        case .success(let r)?:
             said = "新增 \(r.added)、替换 \(r.replaced)、跳过 \(r.skipped)"
             await load()
-        } catch { model.handle(error); self.error = error.localizedDescription }
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
+        }
     }
 }
 
@@ -154,6 +161,8 @@ struct PasswordDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
+    /// The Mac this page was opened on: all it asks goes there (lead #4402).
+    @State private var call: MacCall?
     @State private var unlock = PasswordUnlock()
     @State private var secret: PasswordSecret?
     @State private var showing: Set<Field> = []
@@ -218,8 +227,9 @@ struct PasswordDetailView: View {
             Button("Delete", role: .destructive) { Task { await remove() } }
         } message: { Text("删除后无法恢复") }
         .sheet(isPresented: $editing) {
-            PasswordEditor(draft: PasswordDraft(editing: entry), reveal: { await fetch("显示原来的密码") }) { saved in entry = saved; forget() }
+            PasswordEditor(draft: PasswordDraft(editing: entry), call: call, reveal: { await fetch("显示原来的密码") }) { saved in entry = saved; forget() }
         }
+        .onAppear { call = call ?? model.macCall }
         // The code's countdown; at 0 a new one is asked while the minute lasts, else it is hidden.
         .task(id: showing.contains(.code)) {
             while showing.contains(.code), !Task.isCancelled {
@@ -297,11 +307,12 @@ struct PasswordDetailView: View {
         }
         if let secret, !fresh { return secret }
         await refresh()
-        return secret
+        // Another Mac chosen while it was asked: nothing of the one before is shown or copied.
+        return call.map(\.isNow) ?? true ? secret : nil
     }
 
     private func refresh() async {
-        guard let api = model.api else {
+        guard let call else {
             #if DEBUG
             secret = DemoPasswords.secret
             #endif
@@ -309,8 +320,12 @@ struct PasswordDetailView: View {
         }
         busy = true
         defer { busy = false }
-        do { secret = try await api.revealPassword(entry.id) }
-        catch { model.handle(error); self.error = error.localizedDescription; showing = [] }
+        let id = entry.id
+        switch await call.ask({ try await $0.revealPassword(id) }) {
+        case .success(let got)?: secret = got
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription; showing = []
+        case nil: forget()
+        }
     }
 
     /// The minute over, the page left or the app in the background: nothing shown, nothing held, Face ID asked again.
@@ -322,11 +337,15 @@ struct PasswordDetailView: View {
     }
 
     private func remove() async {
-        guard let api = model.api else { dismiss(); return }
+        guard let call else { dismiss(); return }
         busy = true
         defer { busy = false }
-        do { try await api.deletePassword(entry.id); dismiss() }
-        catch { model.handle(error); self.error = error.localizedDescription }
+        let id = entry.id
+        switch await call.ask({ try await $0.deletePassword(id) }) {
+        case .success?: dismiss()
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
+        }
     }
 }
 
@@ -336,6 +355,8 @@ struct PasswordDetailView: View {
 /// left as they are); `Generate` asks the Mac for a new password.
 private struct PasswordEditor: View {
     @State var draft: PasswordDraft
+    /// The Mac of the page it was opened from: what is typed here goes to that one.
+    let call: MacCall?
     /// The entry's own secrets, after Face ID; nil for a new one.
     let reveal: (() async -> PasswordSecret?)?
     let saved: (PasswordEntry) -> Void
@@ -399,25 +420,29 @@ private struct PasswordEditor: View {
     }
 
     private func generate() async {
-        guard let api = model.api else {
+        guard let call else {
             #if DEBUG
             draft.password = "Demo-9fK2#xLq7!wPz4"; plain = true
             #endif
             return
         }
-        do { draft.password = try await api.generatePassword(); plain = true }
-        catch { model.handle(error); self.error = error.localizedDescription }
+        switch await call.ask({ try await $0.generatePassword() }) {
+        case .success(let made)?: draft.password = made; plain = true
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
+        }
     }
 
     private func save() async {
-        guard let api = model.api else { dismiss(); return }
+        guard let call else { dismiss(); return }
         busy = true
         defer { busy = false }
-        do {
-            let entry = if let e = draft.original { try await api.updatePassword(e.id, draft.change) } else { try await api.addPassword(draft.change) }
-            saved(entry)
-            dismiss()
-        } catch { model.handle(error); self.error = error.localizedDescription }
+        let (id, change) = (draft.original?.id, draft.change)
+        switch await call.ask({ api in if let id { try await api.updatePassword(id, change) } else { try await api.addPassword(change) } }) {
+        case .success(let entry)?: saved(entry); dismiss()
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
+        }
     }
 }
 
