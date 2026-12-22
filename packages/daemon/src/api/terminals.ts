@@ -1269,7 +1269,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const id = c.req.param("id");
     const body = await parseBody(c, RetryFailed);
     if (!body.ok) return c.json({ error: body.error }, 400);
-    if (!host.get(id)) return c.json({ error: "not found" }, 404);
+    if (!host.get(id)) return c.json({ error: "not found", code: "gone" }, 404);   // told from a service that has no such route
     let not: Awaited<ReturnType<TerminalHost["retryFailed"]>>;
     try { not = await host.retryFailed(id, body.data); } catch (err) { return failed(c, err); }
     if (not) return c.json({ error: not.why, code: not.code }, 409);

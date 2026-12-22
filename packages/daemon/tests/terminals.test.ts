@@ -1910,7 +1910,7 @@ describe("terminals over HTTP", () => {
     expect(not.json.code).toMatch(/^(changed|blocked)$/);
     expect(not.json.error).toBeTruthy();
     expect((await call("POST", `/terminals/${id}/retry`, { session: null })).status).toBe(400);
-    expect((await call("POST", "/terminals/none/retry", { session: null, failedAt: 1 })).status).toBe(404);
+    expect(await call("POST", "/terminals/none/retry", { session: null, failedAt: 1 })).toMatchObject({ status: 404, json: { code: "gone" } });
     expect(screen()).not.toContain("continue");
   });
 
