@@ -484,12 +484,12 @@ class RecordTests {
         fun terminal(profile: String): TerminalInfo =
             KitJson.decodeFromString(TerminalInfo.serializer(), """{"id":"t1","harness":"claude-code","cwd":"/w","name":"a","status":"idle","createdAt":1,"profile":$profile}""")
         assertEquals(
-            TerminalProfile(name = "work01", color = ProfileColor.Violet),
+            TerminalProfile(name = "work01", color = ProfileColor.Violet, id = "abc123def0"),
             terminal("""{"id":"abc123def0","name":"work01","exit":{"ip":"203.0.113.9","place":"Tokyo"},"color":"violet"}""").profile,
         )
         // No colour, or one this app does not know yet: the profile all the same, without a dot.
-        assertEquals(TerminalProfile(name = "work01"), terminal("""{"id":"abc123def0","name":"work01"}""").profile)
-        assertEquals(TerminalProfile(name = "work01"), terminal("""{"id":"abc123def0","name":"work01","color":"plaid"}""").profile)
+        assertEquals(TerminalProfile(name = "work01", id = "abc123def0"), terminal("""{"id":"abc123def0","name":"work01"}""").profile)
+        assertEquals(TerminalProfile(name = "work01", id = "abc123def0"), terminal("""{"id":"abc123def0","name":"work01","color":"plaid"}""").profile)
         // The Mac's own, and a Mac that does not say.
         assertNull(terminal("null").profile)
         assertNull(KitJson.decodeFromString(TerminalInfo.serializer(), """{"id":"t1","harness":"codex"}""").profile)
@@ -510,6 +510,14 @@ class RecordTests {
         val allowed = named.copy(allowContextTransfer = true)
         assertEquals("true", (KitJson.encodeToJsonElementOf(allowed)["allowContextTransfer"] as JsonPrimitive).content)
         assertEquals(true, allowed.continuing("/elsewhere").allowContextTransfer)
+        // `Continue As`: the running terminal it takes over from, and the profile a terminal runs under, by its id.
+        assertNull(KitJson.encodeToJsonElementOf(named)["switchFrom"])
+        val switching = allowed.copy(switchFrom = "t1")
+        assertEquals("t1", (KitJson.encodeToJsonElementOf(switching)["switchFrom"] as JsonPrimitive).content)
+        assertEquals("t1", switching.continuing("/elsewhere").switchFrom)
+        val running = KitJson.decodeFromString(TerminalInfo.serializer(), """{"id":"t1","harness":"claude-code","cwd":"/w","name":"a","status":"idle","createdAt":0,"lastOutputAt":0,"profile":{"id":"abc123def0","name":"work","color":"violet"}}""")
+        assertEquals("abc123def0", running.profile?.id)
+        assertNull(KitJson.decodeFromString(TerminalInfo.serializer(), """{"id":"t1","harness":"claude-code","cwd":"/w","name":"a","status":"idle","createdAt":0,"lastOutputAt":0,"profile":{"name":"work"}}""").profile?.id)
 
         // The list says which profile a conversation last ran under, when it is not the Mac's own.
         val listed = KitJson.decodeFromString(

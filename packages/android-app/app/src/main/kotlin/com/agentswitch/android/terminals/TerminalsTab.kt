@@ -93,6 +93,7 @@ import com.agentswitch.kit.api.RestartAsked
 import com.agentswitch.kit.api.RestartFlow
 import com.agentswitch.kit.api.RestartPlan
 import com.agentswitch.kit.api.RestartWords
+import com.agentswitch.kit.api.ProfileChoice
 import com.agentswitch.kit.api.ResumeOutcome
 import com.agentswitch.kit.api.ResumeTerminalRequest
 import com.agentswitch.kit.api.SessionDeleteWords
@@ -127,6 +128,9 @@ import kotlinx.coroutines.launch
 // Left out on this phone: the iPhone's haptics (`model.feedback…`: a tap when a menu opens, a tick as a session is
 // picked) and sounds.
 
+/** The agents whose running terminal can go on under another profile (`Continue As`, as the iPhone). */
+private val continuable = setOf("claude-code", "codex")
+
 /** The sessions are read every this many rounds (20 s, as the web page). */
 private const val sessionsEvery = 5
 
@@ -143,7 +147,7 @@ private class SessionBatch(val sessions: List<SessionSummary>)
 
 /** A menu opened by a long press: its rows, and where the row it belongs to is. */
 @Stable
-private class RowMenu(val actions: List<PixelBox.Action>, val anchor: Rect, val width: androidx.compose.ui.unit.Dp = PixelBox.menuWidth)
+private class RowMenu(val actions: List<PixelBox.Action>, val anchor: Rect, val width: androidx.compose.ui.unit.Dp = PixelBox.menuWidth, val head: String? = null)
 
 private class Reveal(val key: String, val at: Long = System.currentTimeMillis())
 
@@ -156,6 +160,9 @@ private class Elsewhere(val session: SessionSummary, val app: String, val mode: 
 
 /** `Resume As` another profile, asked first: its old context goes along (lead #4183); `mac`: the Mac it was asked on. */
 private class ContextTransfer(val session: SessionSummary, val profile: String, val name: String, val mac: Int)
+
+/** `Continue As`: a running terminal going on under another profile, asked first (lead #4183); `mac`: the Mac it was asked on. */
+private class ContinueAs(val terminal: TerminalInfo, val profile: ProfileChoice, val mac: Int)
 
 /** A folder a line sits in, and where that folder's own line falls. */
 private class Within(val key: String, val at: Int)
@@ -223,6 +230,9 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
 
     /** A session last run in bypass, asked about before it goes on. */
     var bypassResume by mutableStateOf<SessionSummary?>(null)
+
+    /** A `Continue As` waiting for the user's yes. */
+    var continueAs by mutableStateOf<ContinueAs?>(null)
 
     /** A `Resume As` waiting for the user's yes to take the old context along. */
     var contextTransfer by mutableStateOf<ContextTransfer?>(null)
@@ -414,6 +424,14 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
         if (t.isRunning && t.restartPending) items.add(PixelBox.Action("Cancel Restart") { cancelRestart(t) })
         else if (t.isRunning && t.outdated) items.add(PixelBox.Action(RestartWords.one) { askRestart(listOf(t.id), RestartWords.one) })
         items.add(PixelBox.Action("Show in Files") { model.showInFiles(t.workdir) })
+        // Its session going on under another profile (the iPhone's `Continue As`), where the agent has more than the
+        // Mac's own: the profiles in a menu of their own, as the iPhone's submenu — their names whole, however many.
+        if (t.harness in continuable && t.agentSessionId != null) model.terminals.profiles[t.harness]?.takeIf { it.several }?.let { choices ->
+            val others = choices.profiles.filter { it.id != (t.profile?.id ?: "default") }
+            if (others.isNotEmpty()) items.add(PixelBox.Action("Continue As…") {
+                menu = RowMenu(others.map { p -> PixelBox.Action(p.name) { continueAs = ContinueAs(t, p, model.session) } }, anchor, head = "Continue As")
+            })
+        }
         // `Restart on New Version` whole (the usual menu cuts it).
         return RowMenu(items, anchor, if (items.size > 1) 240.dp else PixelBox.menuWidth)
     }
@@ -606,6 +624,35 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
         }
     }
 
+    /**
+     * `Continue As`: the Mac ends the running terminal and goes on with its session under `profile`, its old context
+     * along (a Bypass one in Auto); the new terminal takes its place and opens. One at a time, as `resume`.
+     */
+    suspend fun continueAs(t: TerminalInfo, profile: ProfileChoice) {
+        val api = model.api ?: return
+        val session = t.agentSessionId ?: return
+        if (opening != null) return
+        opening = session
+        try {
+            val request = ResumeTerminalRequest(
+                harness = t.harness, cwd = t.cwd, agentSessionId = session, title = t.name,
+                mode = if (t.mode == "bypass") "auto" else t.mode, profile = profile.id, allowContextTransfer = true, switchFrom = t.id,
+            )
+            when (val outcome = api.resumeTerminal(request)) {
+                is ResumeOutcome.Started -> { model.terminals.remove(t.id); opened(outcome.terminal) }
+                is ResumeOutcome.Existing -> { model.terminals.remove(t.id); opened(outcome.terminal) }
+                is ResumeOutcome.Elsewhere -> failure = "The session is open in another program. Quit it there first."
+                is ResumeOutcome.FolderGone -> failure = "The session's folder is gone. Resume it from its earlier session and pick a folder."
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = e.message ?: e.javaClass.simpleName
+        } finally {
+            opening = null
+        }
+    }
+
     private fun opened(t: TerminalInfo) {
         model.terminals.add(t)
         unfold(t.cwd)
@@ -693,6 +740,13 @@ fun TerminalsTab() {
             "terminalresumeprofile" -> firstSessions.firstOrNull { it.harness == "claude-code" }?.let {
                 state.contextTransfer = ContextTransfer(it, "abc123def0", "work", model.session)
             }
+            // `Continue As` on a running Claude Code terminal (lead #4183): its menu, and the question.
+            "terminalmenucontinueprofile", "terminalpickcontinueprofile", "terminalcontinueprofile" -> store.list?.terminals?.firstOrNull { it.harness == "claude-code" && it.agentSessionId != null }?.let { t ->
+                val menu = state.terminalMenu(t, Rect(16 * density, 150 * density, 376 * density, 186 * density))
+                if (demoScreen == "terminalmenucontinueprofile") state.menu = menu
+                else if (demoScreen == "terminalpickcontinueprofile") menu.actions.firstOrNull { it.label == "Continue As…" }?.run?.invoke()
+                else model.terminals.profiles[t.harness]?.profiles?.firstOrNull { it.id != "default" }?.let { state.continueAs = ContinueAs(t, it, model.session) }
+            }
             "terminalsearch" -> state.query = "终端"
             "terminaldelete" -> state.deletingSession = first
             // Sessions being picked, two of them in.
@@ -746,7 +800,7 @@ fun TerminalsTab() {
     }
 
     // MARK: boxes
-    PixelBoxEffect(state.menu, onDismiss = { state.menu = null }) { m -> PixelBox(cancel = null, actions = m.actions, anchor = m.anchor, width = m.width) }
+    PixelBoxEffect(state.menu, onDismiss = { state.menu = null }) { m -> PixelBox(head = m.head, cancel = null, actions = m.actions, anchor = m.anchor, width = m.width) }
     PixelBoxEffect(state.bypassResume, onDismiss = { state.bypassResume = null }) { s ->
         PixelBox(
             head = "Bypass", tone = PixelBox.Tone.Amber, message = "「${s.displayTitle}」上次以 Bypass 运行。$bypassNote",
@@ -781,6 +835,14 @@ fun TerminalsTab() {
         state.restartAsk?.let { if (it.session != session) state.restartAsk = null }
         state.restartSaid?.let { if (it.session != session) state.restartSaid = null }
         state.contextTransfer?.let { if (it.mac != session) state.contextTransfer = null }
+        state.continueAs?.let { if (it.mac != session) state.continueAs = null }
+    }
+    PixelBoxEffect(state.continueAs?.takeIf { it.mac == session }, onDismiss = { state.continueAs = null }) { c ->
+        PixelBox(
+            head = "Continue As ${c.profile.name}?", tone = PixelBox.Tone.Amber,
+            message = "Its old context goes along: messages, code, paths and tool output. The conversation's record moves to ${c.profile.name} and gets a new session ID; your working files stay as they are. This terminal ends, and what it is doing now is cut off. A Bypass session goes on in Auto.",
+            actions = listOf(PixelBox.Action("Continue", PixelBox.Action.Role.Primary) { state.scope.launch { state.continueAs(c.terminal, c.profile) } }),
+        )
     }
     PixelBoxEffect(state.contextTransfer?.takeIf { it.mac == session }, onDismiss = { state.contextTransfer = null }) { t ->
         PixelBox(

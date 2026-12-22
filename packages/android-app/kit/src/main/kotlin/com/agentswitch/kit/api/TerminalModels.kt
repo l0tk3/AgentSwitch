@@ -265,12 +265,15 @@ data class TerminalProfile(
     val name: String,
     /** Null: it has none, or one this app does not know yet. */
     val color: ProfileColor? = null,
+    /** Its id (`Continue As` leaves it out of the choices); null from a Mac that does not say. */
+    val id: String? = null,
 )
 
 internal object TerminalProfileSerializer : ObjectReader<TerminalProfile>("TerminalProfile") {
     override fun read(o: JsonObject) = TerminalProfile(
         name = o.lenientString("name") ?: "",
         color = o.lenientString("color")?.let(ProfileColor::fromRaw),
+        id = o.lenientString("id"),
     )
 }
 
@@ -617,6 +620,11 @@ data class ResumeTerminalRequest(
      * that down (409) unless the user said yes to it (lead #4183).
      */
     val allowContextTransfer: Boolean? = null,
+    /**
+     * `Continue As`: the running terminal it takes over from, by its id — the Mac ends that one and goes on with its
+     * session under `profile` (lead #4183; the iPhone's `switchFrom`).
+     */
+    val switchFrom: String? = null,
 ) {
     /** The same, going on in `folder` (the session's own folder is gone). */
     fun continuing(folder: String): ResumeTerminalRequest = copy(cwd = folder)
