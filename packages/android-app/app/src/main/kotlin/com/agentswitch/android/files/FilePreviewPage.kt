@@ -4,10 +4,10 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -33,13 +33,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.design.BarBack
+import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.BrailleSpinner
 import com.agentswitch.android.design.CharMeter
 import com.agentswitch.android.design.ClassicBar
@@ -54,7 +52,6 @@ import com.agentswitch.android.design.HairRule
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.NavBar
 import com.agentswitch.android.design.PixelBox
-import com.agentswitch.android.design.PixelBoxEffect
 import com.agentswitch.android.design.SquareButton
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.code
@@ -63,6 +60,7 @@ import com.agentswitch.android.design.plain
 import com.agentswitch.kit.api.FileRefusal
 import com.agentswitch.kit.api.FileSize
 import com.agentswitch.kit.api.MacFileDetails
+import com.agentswitch.kit.api.MacFileSource
 import com.agentswitch.kit.api.MacFilePreview
 import com.agentswitch.kit.api.MacFileType
 import com.agentswitch.kit.api.MacPath
@@ -70,14 +68,17 @@ import com.agentswitch.kit.api.MacPick
 import com.agentswitch.kit.api.maxFileDownload
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.design.PixelArt
+import com.agentswitch.kit.feed.MarkdownFile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 
 // A file of the Mac's, opened from the browser (docs/files-v0.md §5 预览): a text file's first 64 KB shown here
-// (monospaced, long lines wrapped, numbered in the pixel look); a picture's small copy, then `Open Preview` fetches the
+// (monospaced, long lines wrapped, numbered in the pixel look), a Markdown one rendered (MarkdownFileView.kt); a picture's small copy, then `Open Preview` fetches the
 // whole of it for the phone's own viewer, as for a PDF and the rest; a file over 25 MB is not fetched. Under it
 // `Add to Reply` (`Add to Reply…` on the Files tab) and `Copy Path`; in the bar `Share` (fetched, then the system's
 // share sheet) and `⋯` with `Rename…`, `Move to Trash` (files-v0 §12.3) and `Save` (to a place the person picks).
@@ -107,6 +108,18 @@ private fun cacheFile(context: android.content.Context, path: String): File {
     return File(dir, MacPath.name(path))
 }
 
+/** A file's whole text, its copy let go; null when it does not come, or is larger than is rendered. */
+private suspend fun wholeText(source: MacFileSource, path: String, file: File): String? = try {
+    source.downloadFile(path, file) { }
+    withContext(Dispatchers.IO) { if (file.length() <= MarkdownFile.renderedUpTo) file.readText() else null }
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    null
+} finally {
+    file.delete()
+}
+
 @Composable
 fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>) -> Unit, shareMode: ShareMode) {
     val model = LocalAppModel.current
@@ -124,9 +137,9 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
     /** The fetched copy no app on the phone could open. */
     var unopenable by remember { mutableStateOf<File?>(null) }
     var copied by remember { mutableStateOf(false) }
-    var menu by remember { mutableStateOf<List<PixelBox.Action>?>(null) }
-    var menuAnchor by remember { mutableStateOf(Rect.Zero) }
-    var moreBounds by remember { mutableStateOf(Rect.Zero) }
+    /** A Markdown file's whole text, to be shown rendered (user #1764); null for another, or one too large. */
+    var markdown by remember { mutableStateOf<String?>(null) }
+    var rendered by remember { mutableStateOf(true) }
     val tooLarge = (details?.size ?: 0) > AgentSwitchAPI.maxFileDownload
 
     LaunchedEffect(path, model.api) {
@@ -135,7 +148,14 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
             val d = source.fileDetails(path)
             details = d
             when (d.type) {
-                MacFileType.Text -> preview = source.filePreview(path)
+                MacFileType.Text -> {
+                    val p = source.filePreview(path)
+                    // Rendered only where every size told of it is within the limit, and what came is too (review #1821).
+                    val whole = if (!MarkdownFile.isMarkdown(path) || d.size > MarkdownFile.renderedUpTo || p.size > MarkdownFile.renderedUpTo) null
+                    else if (p.truncated) wholeText(source, path, cacheFile(context, path)) else p.text
+                    markdown = whole
+                    preview = p
+                }
                 MacFileType.Image -> thumbnail = try {
                     source.fileThumbnail(path).let { b -> BitmapFactory.decodeByteArray(b, 0, b.size)?.asImageBitmap() }
                 } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
@@ -149,7 +169,6 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
         }
     }
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
-    PixelBoxEffect(menu, { menu = null }) { PixelBox(cancel = null, actions = it, anchor = menuAnchor) }
 
     suspend fun openPreview() {
         val source = model.fileSource ?: return
@@ -175,30 +194,35 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
         session.land(listOf(pick)) { landed -> onPick(landed) }
     }
 
+    @Composable
+    fun BarShare() = BarIcon(PixelArt.share, "Share", details != null && (details?.size ?: 0) <= FilesStore.MAX_FILE_SHARE) {
+        shareMode.save = false
+        session.share(listOf(path), model.fileSource, model.files, scope)
+    }
+
+    fun changes(d: MacFileDetails) = listOf(
+        PixelBox.Action("Rename…") { session.naming = FilesSession.Naming(FilesSession.Naming.Kind.Rename(path), emptySet(), d.name) },
+        PixelBox.Action("Save") { shareMode.save = true; session.share(listOf(path), model.fileSource, model.files, scope) },
+        PixelBox.Action("Move to Trash", PixelBox.Action.Role.Destructive) { session.trashing = FilesSession.Trashing(listOf(path)) },
+    )
+
     Column(Modifier.fillMaxSize().background(Theme.base)) {
         NavBar(
             title = MacPath.name(path),
             subtitle = { details?.let { Text(filePreviewFacts(it), color = Theme.secondaryInk, style = mono(11), maxLines = 1, overflow = TextOverflow.Ellipsis) } },
             leading = { BarBack({ session.stack = session.stack.dropLast(1) }) },
             trailing = {
-                BarIcon(PixelArt.share, "Share", details != null && (details?.size ?: 0) <= FilesStore.MAX_FILE_SHARE) {
-                    shareMode.save = false
-                    session.share(listOf(path), model.fileSource, model.files, scope)
-                }
+                if (markdown != null) BarWord(markdownOther(rendered), { rendered = !rendered })
+                BarShare()
                 val d = details
-                if (d != null && !d.fixed) {
-                    Box(
-                        Modifier.onGloballyPositioned { moreBounds = it.boundsInRoot() }.heightIn(min = 44.dp).width(44.dp)
-                            .clickable(role = Role.Button, onClickLabel = "More") {
-                                menuAnchor = moreBounds
-                                menu = listOf(
-                                    PixelBox.Action("Rename…") { session.naming = FilesSession.Naming(FilesSession.Naming.Kind.Rename(path), emptySet(), d.name) },
-                                    PixelBox.Action("Save") { shareMode.save = true; session.share(listOf(path), model.fileSource, model.files, scope) },
-                                    PixelBox.Action("Move to Trash", PixelBox.Action.Role.Destructive) { session.trashing = FilesSession.Trashing(listOf(path)) },
-                                )
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) { MoreGlyph(Theme.ink) }
+                if (d != null && !d.fixed) BarMore { changes(d) }
+            },
+            // Narrow, or the text large: what the word does is in `⋯`, so the name keeps its room.
+            narrowTrailing = {
+                BarShare()
+                val d = details
+                if (d != null && (!d.fixed || markdown != null)) BarMore {
+                    listOfNotNull(if (markdown != null) PixelBox.Action(markdownOther(rendered)) { rendered = !rendered } else null) + if (d.fixed) emptyList() else changes(d)
                 }
             },
         )
@@ -209,8 +233,13 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
             when {
                 r != null -> Note(r.sentence(mac))
                 failure != null && d == null -> Note(failure ?: "")
-                p != null -> TextView(p)
-                d != null -> Other(d, thumbnail, tooLarge, downloading, failure, mac, unopenable, { scope.launch { openPreview() } }) {
+                p != null -> {
+                    val whole = markdown
+                    if (whole != null && rendered) MarkdownFileBody(whole, path) { session.stack = session.stack + FilesRoute.File(it) }
+                    else TextView(whole ?: p.text, if (whole == null && p.truncated) p.size else null)
+                }
+                // A text on its way (a long Markdown one is fetched whole) is not yet one that cannot be shown.
+                d != null && (d.type != MacFileType.Text || failure != null) -> Other(d, thumbnail, tooLarge, downloading, failure, mac, unopenable, { scope.launch { openPreview() } }) {
                     unopenable?.let { f -> shareMode.save = false; try { context.startActivity(shareIntent(context, listOf(f))) } catch (_: Exception) { } }
                 }
                 else -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
@@ -222,7 +251,11 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
         }
         Column(Modifier.fillMaxWidth().background(Theme.base).then(if (session.inTab) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars))) {
             HairRule()
-            Row(Modifier.padding(horizontal = Theme.Space.l, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(Theme.Space.m)) {
+            // One under the other where they do not fit side by side (large text).
+            FlowRow(
+                Modifier.padding(horizontal = Theme.Space.l, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(Theme.Space.m), verticalArrangement = Arrangement.spacedBy(Theme.Space.s),
+            ) {
                 SquareButton(if (session.asksTerminal) "Add to Reply…" else "Add to Reply", { give() }, prominent = true, expand = false, enabled = details != null && !session.checking)
                 SquareButton(if (copied) "Copied" else "Copy Path", {
                     (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
@@ -241,13 +274,13 @@ private fun Note(words: String) {
 
 /**
  * The text a line to a row, long lines wrapped to the page's width (a minified file is one line); in the pixel look
- * each row's number beside its first row, in a column as wide as the largest number.
+ * each row's number beside its first row, in a column as wide as the largest number. `cutOf`: the size of the file it is
+ * only the first of.
  */
 @Composable
-private fun TextView(p: MacFilePreview) {
+private fun TextView(text: String, cutOf: Long?) {
     val classic = LocalLook.current.isClassic
-    val body = p.text.removeSuffix("\n")
-    val lines = remember(p) { body.split("\n") }
+    val lines = remember(text) { text.removeSuffix("\n").split("\n") }
     val digits = lines.size.toString().length
     val style = code(12).copy(fontSize = 11.5.sp)
     SelectionContainer {
@@ -258,7 +291,7 @@ private fun TextView(p: MacFilePreview) {
                     Text(line.ifEmpty { " " }, Modifier.weight(1f), color = Theme.ink, style = style)
                 }
             }
-            if (p.truncated) item { Text("仅显示前 64 KB（共 ${FileSize.short(p.size)}）。", Modifier.padding(top = Theme.Space.m), color = Theme.secondaryInk, style = plain(13)) }
+            if (cutOf != null) item { Text("仅显示前 64 KB（共 ${FileSize.short(cutOf)}）。", Modifier.padding(top = Theme.Space.m), color = Theme.secondaryInk, style = plain(13)) }
         }
     }
 }

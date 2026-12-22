@@ -14,6 +14,9 @@ import kotlinx.serialization.KSerializer
 /** The most of one file the Mac gives a phone: what is bigger is not asked for (it would answer 413). */
 val AgentSwitchAPI.Companion.maxFileDownload: Long get() = 25L * 1024 * 1024
 
+/** How much of a file is gathered before it is written and its progress told. */
+private const val downloadWrite = 64 * 1024
+
 private fun pathQuery(path: String?): List<URLQueryItem> = if (path == null) emptyList() else listOf(URLQueryItem("path", path))
 
 suspend fun AgentSwitchAPI.folder(path: String?, hidden: Boolean, etag: String?): VersionedFolder? {
@@ -57,14 +60,24 @@ suspend fun AgentSwitchAPI.downloadFile(path: String, to: File, progress: (Doubl
                 to.absoluteFile.parentFile?.mkdirs()
                 to.writeBytes(ByteArray(0))
             }
+            // The stream's chunks end at each newline (it is read for events): a text file's lines are written, and
+            // told of, many at a time. A turn of threads and of the page to each line took seconds for 600 KB.
             to.outputStream().use { out ->
+                val waiting = java.io.ByteArrayOutputStream(downloadWrite + 4096)
                 var got = 0.0
-                progress(0.0)
-                body.collect { chunk ->
-                    withContext(Dispatchers.IO) { out.write(chunk) }
-                    got += chunk.size.toDouble()
+                suspend fun write() {
+                    if (waiting.size() == 0) return
+                    withContext(Dispatchers.IO) { waiting.writeTo(out) }
+                    got += waiting.size().toDouble()
+                    waiting.reset()
                     if (total > 0) progress(minOf(1.0, got / total))
                 }
+                progress(0.0)
+                body.collect { chunk ->
+                    waiting.write(chunk)
+                    if (waiting.size() >= downloadWrite) write()
+                }
+                write()
                 progress(1.0)
             }
         }

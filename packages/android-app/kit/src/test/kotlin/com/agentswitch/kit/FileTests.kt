@@ -119,9 +119,11 @@ class FileTests {
 
     @Test
     fun testADownloadWritesTheBytesAndSaysHowFarItHasCome() = runTest {
-        val body = ByteArray(10_000) { 7 }
+        // As the stream gives a text file: a chunk to each of its lines (its own newline at the end of each).
+        val lines = List(20_000) { "line %04d\n".format(it % 10_000).toByteArray() }
+        val body = ByteArray(200_000).also { all -> lines.forEachIndexed { i, line -> line.copyInto(all, i * 10) } }
         val transport = FakeTransport(streamHandler = { _, _ ->
-            Triple(HTTPResponse(200, mapOf("Content-Length" to "10000")), listOf(body.copyOfRange(0, 4000), body.copyOfRange(4000, 10_000)), null)
+            Triple(HTTPResponse(200, mapOf("Content-Length" to "200000")), lines, null)
         })
         val api = api(transport)
         val dir = kotlin.io.path.createTempDirectory("files-test").toFile()
@@ -132,7 +134,9 @@ class FileTests {
             assertContentEquals(body, file.readBytes())
             assertEquals(0.0, seen.first())
             assertEquals(1.0, seen.last())
-            assertTrue(seen.contains(0.4))
+            // Told on the way, but not at every line: 600 KB of short ones took seconds.
+            assertTrue(seen.any { it > 0.3 && it < 0.4 })
+            assertTrue(seen.size in 4..10, "told ${seen.size} times")
             assertEquals("/files/content", transport.requests.first().path)
             // Refused: the error, and nothing left behind.
             val refusing = FakeTransport(streamHandler = { req, _ -> Triple(httpResponse(req.url, status = 413), listOf("""{"error":"too-large"}""".toByteArray()), null) })

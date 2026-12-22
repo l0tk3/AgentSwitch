@@ -40,6 +40,7 @@ import com.agentswitch.android.design.plain
 import com.agentswitch.kit.feed.InlineText
 import com.agentswitch.kit.feed.Markdown
 import com.agentswitch.kit.feed.MarkdownBlock
+import com.agentswitch.kit.feed.MarkdownFile
 
 // Model output rendered by blocks (AgentSwitchKit `Markdown`): headings, lists, quotes, code (CodeBlock) and tables,
 // with inline Markdown inside each (its code on the code wash). A link tapped is handed to `LocalOpenLink` (the iPhone:
@@ -48,6 +49,9 @@ import com.agentswitch.kit.feed.MarkdownBlock
 
 /** Where a tapped link goes; the root provides it. Nothing happens by default. */
 val LocalOpenLink = compositionLocalOf<(String) -> Unit> { { } }
+
+/** Links to Markdown files beside this one are links too, handed to `LocalOpenLink` (files/MarkdownFileView.kt). */
+val LocalMarkdownFileLinks = compositionLocalOf { false }
 
 /**
  * Inline runs as an `AnnotatedString`: bold, italic, strikethrough, code (mono, on the `wash`) and links (clickable,
@@ -80,19 +84,22 @@ private fun inline(text: String): AnnotatedString {
     val onLink = LocalOpenLink.current
     val signal = Theme.signal
     val wash = Theme.code
-    return remember(text, onLink, signal, wash) { inlineAnnotated(Markdown.inline(text), onLink, signal, wash) }
+    val files = LocalMarkdownFileLinks.current
+    return remember(text, onLink, signal, wash, files) {
+        inlineAnnotated(if (files) Markdown.inline(text, MarkdownFile::isFileLink) else Markdown.inline(text), onLink, signal, wash)
+    }
 }
 
 @Composable
 fun MarkdownView(text: String, modifier: Modifier = Modifier) {
     val blocks = remember(text) { Markdown.readableBlocks(text) }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        for (block in blocks) BlockView(block)
+        for (block in blocks) MarkdownBlockView(block)
     }
 }
 
 @Composable
-private fun BlockView(block: MarkdownBlock) {
+fun MarkdownBlockView(block: MarkdownBlock) {
     when (block) {
         is MarkdownBlock.Heading -> {
             val style = when (block.level) {

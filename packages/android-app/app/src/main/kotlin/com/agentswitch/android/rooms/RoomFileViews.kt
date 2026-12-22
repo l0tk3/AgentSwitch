@@ -69,6 +69,7 @@ import com.agentswitch.android.AppModel
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.LocalNav
 import com.agentswitch.android.Nav
+import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.BrailleSpinner
 import com.agentswitch.android.design.CharMeter
@@ -88,6 +89,9 @@ import com.agentswitch.android.design.lookShape
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.files.BarIcon
+import com.agentswitch.android.files.BarMore
+import com.agentswitch.android.files.MarkdownFileBody
+import com.agentswitch.android.files.markdownOther
 import com.agentswitch.android.files.FileGlyph
 import com.agentswitch.android.files.FileKind
 import com.agentswitch.android.files.FileKinds
@@ -114,6 +118,7 @@ import com.agentswitch.kit.design.PixelIcon
 import com.agentswitch.kit.api.maxFileDownload
 import com.agentswitch.kit.api.roomFileContent
 import com.agentswitch.kit.design.PixelArt
+import com.agentswitch.kit.feed.MarkdownFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -287,9 +292,9 @@ private fun localCopy(context: Context, room: String, path: String): File {
     return File(dir, RoomFilePath.name(path))
 }
 
-/** The first of a file as text, or null when it is not text (a zero byte in it). */
-private fun textOf(file: File): String? {
-    val bytes = file.inputStream().use { input -> ByteArray(minOf(file.length(), maxText.toLong()).toInt()).also { var at = 0; while (at < it.size) { val n = input.read(it, at, it.size - at); if (n < 0) break; at += n } } }
+/** The first `most` of a file as text, or null when it is not text (a zero byte in it). */
+private fun textOf(file: File, most: Int = maxText): String? {
+    val bytes = file.inputStream().use { input -> ByteArray(minOf(file.length(), most.toLong()).toInt()).also { var at = 0; while (at < it.size) { val n = input.read(it, at, it.size - at); if (n < 0) break; at += n } } }
     if (bytes.any { it == 0.toByte() }) return null
     return String(bytes, Charsets.UTF_8)
 }
@@ -298,10 +303,10 @@ private fun textOf(file: File): String? {
  * One of a room's files, whole, in a sheet over the page: a picture fills it (pinch to zoom, double tap); a text file
  * is read as text; anything else is fetched with `Open Preview` and handed to the app on the phone that opens it — and
  * when none does, to `Share`. `Share` in the bar gives the fetched copy to the system's share sheet. A file over 25 MB
- * is not fetched.
+ * is not fetched. A Markdown file is shown rendered, its source a tap away; one it links to opens over it (`linked`).
  */
 @Composable
-fun RoomFilePage(model: RoomPageModel, path: String) {
+fun RoomFilePage(model: RoomPageModel, path: String, linked: Boolean = false) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
     val context = LocalContext.current
@@ -318,6 +323,9 @@ fun RoomFilePage(model: RoomPageModel, path: String) {
     var picture by remember { mutableStateOf<Bitmap?>(null) }
     var text by remember { mutableStateOf<String?>(null) }
     var truncated by remember { mutableStateOf(false) }
+    /** [text] is the whole of a Markdown file, to be shown rendered. */
+    var markdown by remember { mutableStateOf(false) }
+    var rendered by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(true) }
     var downloading by remember { mutableStateOf<Double?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
@@ -378,8 +386,11 @@ fun RoomFilePage(model: RoomPageModel, path: String) {
                     if ((size ?: 0) <= 4L * 1024 * 1024) {
                         val file = whole()
                         if (file != null) {
-                            text = withContext(Dispatchers.IO) { textOf(file) }
-                            truncated = file.length() > maxText
+                            // A Markdown one whole, to be shown rendered (user #1764).
+                            val whole = MarkdownFile.isMarkdown(path) && file.length() <= MarkdownFile.renderedUpTo
+                            text = withContext(Dispatchers.IO) { textOf(file, if (whole) MarkdownFile.renderedUpTo.toInt() else maxText) }
+                            truncated = !whole && file.length() > maxText
+                            markdown = whole && text != null
                         }
                     }
                 } else {
@@ -390,6 +401,7 @@ fun RoomFilePage(model: RoomPageModel, path: String) {
                             val preview = source.filePreview(path)
                             text = preview.text
                             truncated = preview.truncated
+                            markdown = MarkdownFile.isMarkdown(path) && !preview.truncated
                             size = preview.size
                         } catch (e: CancellationException) {
                             throw e
@@ -421,14 +433,22 @@ fun RoomFilePage(model: RoomPageModel, path: String) {
         NavBar(
             title = name,
             subtitle = { Text(facts(path, size), color = Theme.secondaryInk, style = mono(11), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            leading = { BarWord("Done", { nav.pop() }, color = agentInk) },
-            trailing = { BarIcon(PixelArt.share, "Share", !tooLarge && downloading == null) { share() } },
+            leading = { if (linked) BarBack({ nav.pop() }) else BarWord("Done", { nav.pop() }, color = agentInk) },
+            trailing = {
+                if (markdown) BarWord(markdownOther(rendered), { rendered = !rendered })
+                BarIcon(PixelArt.share, "Share", !tooLarge && downloading == null) { share() }
+            },
+            narrowTrailing = {
+                BarIcon(PixelArt.share, "Share", !tooLarge && downloading == null) { share() }
+                if (markdown) BarMore { listOf(PixelBox.Action(markdownOther(rendered)) { rendered = !rendered }) }
+            },
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val shown = picture
             val body = text
             when {
                 shown != null -> ZoomableImage(shown)
+                body != null && markdown && rendered -> MarkdownFileBody(body, path) { to -> nav.push("roomfile:${model.id}:$to") { RoomFilePage(model, to, linked = true) } }
                 body != null -> TextBody(body, truncated)
                 loading -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     BrailleSpinner(color = Theme.secondaryInk)

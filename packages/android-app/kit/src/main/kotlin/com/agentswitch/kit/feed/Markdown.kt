@@ -75,12 +75,13 @@ object Markdown {
     /**
      * Inline Markdown of one block; the text as is when it does not parse. Only http(s) links stay links: a model
      * could otherwise put this app's own `agentswitch://pair` link (or any other scheme) behind friendly text.
-     * Images are only their alt text; raw HTML stays text.
+     * Images are only their alt text; raw HTML stays text. `keeping`: links to keep besides (a Markdown file's to others
+     * beside it, `MarkdownFile.isFileLink`), for who takes them.
      */
-    fun inline(text: String): InlineText {
+    fun inline(text: String, keeping: (String) -> Boolean = { false }): InlineText {
         val source = cjkEmphasis(text)
         var runs = InlineParser.parse(source)
-        runs = runs.map { if (it.link != null && !isWebLink(it.link)) it.copy(link = null) else it }
+        runs = runs.map { if (it.link != null && !isWebLink(it.link) && !keeping(it.link)) it.copy(link = null) else it }
         runs = relinked(InlineText.of(runs)).runs
         if (source != text) runs = runs.map { it.copy(text = it.text.replace(zeroWidthSpace, "")) }
         return InlineText.of(runs)
