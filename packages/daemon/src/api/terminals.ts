@@ -1272,7 +1272,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (!host.get(id)) return c.json({ error: "not found", code: "gone" }, 404);   // told from a service that has no such route
     let not: Awaited<ReturnType<TerminalHost["retryFailed"]>>;
     try { not = await host.retryFailed(id, body.data); } catch (err) { return failed(c, err); }
-    if (not) return c.json({ error: not.why, code: not.code }, 409);
+    // 409: nothing was sent. 504: it went out and nobody said it was taken.
+    if (not?.code === "unknown") audit.record({ terminal: id, action: "input", via: via(c), detail: { retry: "unknown" } });
+    if (not) return c.json({ error: not.why, code: not.code }, not.code === "unknown" ? 504 : 409);
     host.replied(id, RETRY_TEXT);
     audit.record({ terminal: id, action: "input", via: via(c), detail: { retry: true } });
     return c.json({ ok: true });

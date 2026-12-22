@@ -72,7 +72,7 @@ it("goes through the agent's own server where it has one, to that session; not t
   const { retry, writes, s } = await failedOn("❯ ");
   const said: unknown[] = [];
   let takes = true;
-  s.companion = { say: async (...a: unknown[]) => { said.push(a); return takes; }, stop() {} };
+  s.companion = { sayTo: async (...a: unknown[]) => { said.push(a); return takes ? "given" : "refused"; }, stop() {} };
   expect(await retry()).toBeNull();
   expect(said).toEqual([["continue", "s1"]]);
   s.retried = null;
@@ -87,18 +87,22 @@ it("two presses at once: one is given", async () => {
   expect(writes).toHaveLength(1);
   s.retried = null;
   let said = 0;
-  s.companion = { say: async () => { said += 1; return true; }, stop() {} };
+  s.companion = { sayTo: async () => { said += 1; return "given"; }, stop() {} };
   expect((await Promise.all([retry(), retry()])).filter((r) => r === null)).toHaveLength(1);
   expect(said).toBe(1);
 });
 
-it("an ACP driver from before the question never answers: refused, nothing typed as a message", async () => {
+it("an ACP driver from before the question never answers: not known, nothing typed as a message; a turn begun meanwhile is the answer", async () => {
   const { retry, writes, s } = await failedOn("");
   s.acp = true;
-  expect(await retry()).toMatchObject({ code: "blocked" });
+  expect(await retry()).toMatchObject({ code: "unknown" });
   expect(writes).toHaveLength(1);
   expect(writes[0]).toMatch(/^\x1b\]7502;.*\x07$/);
-}, 10_000);
+  s.retried = null;
+  const again = retry();
+  s.turnSeq += 1;
+  expect(await again).toBeNull();
+}, 15_000);
 
 it("a failure is of the session and the turn it happened in: not another session's, not after a turn stopped since (review #4318)", async () => {
   const { s, id, writes, pass } = await failedOn("❯ ");
@@ -150,18 +154,36 @@ it("OpenCode: to the session its screen is on, not the one it was started with; 
     expect(posts).toHaveLength(1);
     s.agentSessionId = "s1"; s.lastTurn = { ...s.lastTurn, session: "s1" };
     companion([], "s1"); lost = true;
-    expect(await retry()).toMatchObject({ code: "blocked" });
+    expect(await retry()).toMatchObject({ code: "unknown" });
     expect(await retry()).toMatchObject({ code: "changed" });
     expect(posts).toHaveLength(2);
     // Still on its way after the ten seconds: not sent again.
     let release!: () => void;
     let calls = 0;
     s.retried = null;
-    s.companion = { say: () => { calls += 1; return new Promise<boolean>((r) => { release = () => r(true); }); }, stop() {} };
+    s.companion = { sayTo: () => { calls += 1; return new Promise<string>((r) => { release = () => r("given"); }); }, stop() {} };
     const one = retry(); pass(10_001);
     expect(await retry()).toMatchObject({ code: "changed" });
     release(); expect(await one).toBeNull();
     expect(calls).toBe(1);
   } finally { s.companion = null; }
   expect(writes).toEqual([]);
+});
+
+it("OpenCode: a failure its server says of another session is that session's, not the one on the screen (review #4327)", async () => {
+  const { s, id, writes } = await failedOn("❯ ");
+  s.lastTurn = null;
+  let link: any;
+  const posts: string[] = [];
+  s.companion = { attach: (l: unknown) => { link = l; }, sayTo: async (_t: string, to: string) => { posts.push(to); return "given"; }, stop() {} };
+  (host as any).wire(s, s.proc);
+  link.failed("400 invalid request", "s2");
+  const end = host.lastTurn(id)!;
+  expect(end).toMatchObject({ ok: false, session: "s2" });
+  for (const session of ["s1", "s2"]) expect(await host.retryFailed(id, { session, failedAt: end.at })).toMatchObject({ code: "changed" });
+  link.failed("400 invalid request", "s1");
+  expect(await host.retryFailed(id, { session: "s1", failedAt: host.lastTurn(id)!.at })).toBeNull();
+  expect(posts).toEqual(["s1"]);
+  expect(writes).toEqual([]);
+  s.companion = null;
 });

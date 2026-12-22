@@ -294,7 +294,10 @@ export type Companion = {
   sayState?(): "ready" | "sending" | "failed" | "none";
   /** A text for the session the program is on, as a message to it, where the companion's server takes one
    *  (OpenCode's `prompt`: it starts a turn, or is taken after the one at work). False: it has no session yet. */
-  say?(text: string, session?: string): Promise<boolean>;
+  say?(text: string): Promise<boolean>;
+  /** The same for `session` only: not sent when the program is on another ("refused"); "unknown" when it was sent and
+   *  nothing says whether it was taken. */
+  sayTo?(text: string, session: string): Promise<"given" | "refused" | "unknown">;
   /** How a switch of the agent's own stands for the session the program is on, where the terminal has it (Codex's
    *  Daybreak, read from its server). The switch itself is turned in the program, by its own command. */
   daybreak?(session?: string | null): Promise<boolean>;
@@ -318,7 +321,7 @@ export type CompanionLink = {
   writing?(writing: Writing | null): void;
   /** Its turn ended on an error, where the companion hears it (OpenCode's `session.execution.failed`): what went wrong
    *  (`Error: …`). The turn ends as a failed one. */
-  failed?(said: string): void;
+  failed?(said: string, session?: string): void;
 };
 
 /** pi's built-in tools under the names and fields the protected-path floor reads (Claude Code's); anything else, an
@@ -816,6 +819,8 @@ export const RETRY_TEXT = "continue";
 /** A second Retry of one failure within this long is the same press come twice (the Mac's and a phone's): the agent
  *  has not said yet that it began. */
 const RETRY_AGAIN_MS = 10_000;
+/** Sent, with no word on whether it was taken. */
+const RETRY_UNKNOWN = "没有收到回应，可能已经重试了，请先看终端";
 /** How long the ACP driver has to say whether it took a Retry; one from before 2026-12-22 never says. */
 const ACP_RETRY_MS = 4_000;
 
@@ -1673,7 +1678,7 @@ export class TerminalHost {
       session: (id) => { if (id && id !== s.agentSessionId) this.reported(s, id); },
       subagents: (list) => this.subagentsAre(s, list),
       writing: (w) => this.writes(s, w),
-      failed: (said) => { this.settleAll(s); this.noSubagents(s); this.turnEnded(s, false, said, true); this.setMainStatus(s, "idle"); this.handleFailure(s, said, false); },
+      failed: (said, session) => { this.settleAll(s); this.noSubagents(s); this.turnEnded(s, false, said, true, false, session); this.setMainStatus(s, "idle"); this.handleFailure(s, said, false); },
     });
   }
 
@@ -2686,8 +2691,8 @@ export class TerminalHost {
    *  stands — the session it failed in, no turn begun since the one that ended at `failedAt` — and nothing is in the way:
    *  looked at here, right before it is written, since a screen's copy is always a little old. Unlike a room's message,
    *  text in the input holds it back whatever the setting says: Enter would send the user's unsent words. Null: given;
-   *  else why not. */
-  async retryFailed(id: string, seen: { readonly session: string | null; readonly failedAt: number }): Promise<{ readonly code: "changed" | "blocked"; readonly why: string } | null> {
+   *  `unknown`: it went out and nothing came back, so it may have been (review #4328); else nothing was sent, and why. */
+  async retryFailed(id: string, seen: { readonly session: string | null; readonly failedAt: number }): Promise<{ readonly code: "changed" | "blocked" | "unknown"; readonly why: string } | null> {
     const s = this.sessions.get(id);
     if (!s) return { code: "blocked", why: SAY_BLOCK_REASONS.exited };
     const state = this.stateBlockReason(s);
@@ -2699,20 +2704,24 @@ export class TerminalHost {
     const take = (): void => { s.retried = { end: seen.failedAt, at: this.o.now() }; this.byPerson(id, { plain: true }); };
     // By its own server, to the session the user saw and no other. Not typed in when that fails: a server that took it
     // and was slow to say so would have it twice.
-    if (s.companion?.say) {
+    if (s.companion?.sayTo) {
       if (this.choicesNow(s)) return { code: "blocked", why: SAY_BLOCK_REASONS.choices };
       if (!seen.session) return { code: "blocked", why: SAY_BLOCK_REASONS.notReady };
       take();
       s.retrySending = true;
-      const given = await s.companion.say(RETRY_TEXT, seen.session).catch(() => false).finally(() => { s.retrySending = false; });
-      return given ? null : { code: "blocked", why: SAY_BLOCK_REASONS.companionFailed };
+      const got = await s.companion.sayTo(RETRY_TEXT, seen.session).catch(() => "unknown" as const).finally(() => { s.retrySending = false; });
+      if (got === "refused") s.retried = null;
+      return got === "given" ? null : got === "unknown" ? { code: "unknown", why: RETRY_UNKNOWN } : { code: "blocked", why: SAY_BLOCK_REASONS.companionFailed };
     }
     // The driver holds what is typed itself, on no screen read here (review #4315): it is asked, and looks right before
     // it starts the turn. Never typed in: Enter there sends the draft with it.
     if (s.acp) {
       take();
       s.retrySending = true;
+      const begun = s.turnSeq;
       const why = await this.askAcpRetry(s).finally(() => { s.retrySending = false; });
+      // A turn it said it began while its answer was waited for: that is the answer.
+      if (why === RETRY_UNKNOWN) return s.turnSeq !== begun ? null : { code: "unknown", why };
       return why ? { code: "blocked", why } : null;
     }
     const why = !SAY_HARNESSES.has(s.harness) ? SAY_BLOCK_REASONS.unsupported
@@ -2730,7 +2739,7 @@ export class TerminalHost {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const why = await new Promise<string | null>((answer) => {
       s.acpRetry = { ask, answer };
-      timer = setTimeout(() => answer("终端没有回应，重开这个终端后再试"), ACP_RETRY_MS);
+      timer = setTimeout(() => answer(RETRY_UNKNOWN), ACP_RETRY_MS);
       timer.unref?.();
       this.acpControl(s, { retry: RETRY_TEXT, ask });
     });
@@ -3237,7 +3246,7 @@ export class TerminalHost {
   }
 
   /** A turn ended: from work (a repeated Stop, a start-up idle is none), or `always` (the program exited on an error). */
-  private turnEnded(s: Session, ok: boolean, said: unknown, always = false, deferReset = false): void {
+  private turnEnded(s: Session, ok: boolean, said: unknown, always = false, deferReset = false, session: string | null = s.agentSessionId ?? null): void {
     this.workDone(s);
     if (!always && s.mainStatus !== "working" && !this.hasMainWait(s)) return;
     if (s.retryTicket) {
@@ -3245,7 +3254,7 @@ export class TerminalHost {
       s.retryTicket.claimPrompt = false;
     }
     const text = typeof said === "string" ? said.replace(/\s+/g, " ").trim() : "";
-    s.lastTurn = { at: this.o.now(), ok, line: text.slice(0, 400), byRoom: this.opts.turnByRoom?.(s.id) ?? false, session: s.agentSessionId ?? null, turn: s.turnSeq };
+    s.lastTurn = { at: this.o.now(), ok, line: text.slice(0, 400), byRoom: this.opts.turnByRoom?.(s.id) ?? false, session, turn: s.turnSeq };
     if (ok && !deferReset) this.settleRetryTicket(s, "succeeded");
   }
 

@@ -242,7 +242,7 @@ export class OpenCodeCompanion implements Companion {
           // Its turn ended on an error (an API's 400, say; Esc is `session.execution.interrupted`): said here, with
           // the API's message (OpenCode 2, seen 2026-11-28). Such a turn is over within milliseconds, between two of
           // the looks: they never saw it run, and the terminal knew nothing of it.
-          if (event.type === "session.execution.failed") this.link?.failed?.(openCodeFailure((event.data ?? {}) as Json));
+          if (event.type === "session.execution.failed") this.link?.failed?.(openCodeFailure((event.data ?? {}) as Json), sid);
         }, ctl.signal);
       } catch { /* the server went, or the stream broke: looked at again */ }
       feed.clear();
@@ -438,16 +438,15 @@ export class OpenCodeCompanion implements Companion {
   /** A message to the session the TUI is on (docs/chatroom-v0.md §12): the server starts a turn with it, or takes it
    *  after the one at work. False before the TUI has a session, or when the server refuses the prompt.
    *  When neither `--session` nor `lastActive` is known, failed deliveries do not pin a target: each retry picks the
-   *  latest main session from `/api/session` so a newer main session the user is actively using takes it (lead #2922).
-   *  `session`: only that one; false, and nothing sent, when the TUI is on another. */
-  async say(text: string, session?: string): Promise<boolean> {
+   *  latest main session from `/api/session` so a newer main session the user is actively using takes it (lead #2922). */
+  async say(text: string): Promise<boolean> {
     if (!this.server || this.stopped) return false;
     this.saying += 1;
     let id: string | null = null;
     try {
-      id = session === undefined ? await this.session() : (this.lastActive ?? this.pinnedSession()) === session ? session : null;
+      id = await this.session();
       if (!id) {
-        if (session === undefined) this.sayOutcome = "none";
+        this.sayOutcome = "none";
         return false;
       }
       await this.call("POST", `/api/session/${encodeURIComponent(id)}/prompt?${this.loc}`, { text });
@@ -462,6 +461,24 @@ export class OpenCodeCompanion implements Companion {
       }
       this.sayOutcome = "failed";
       return false;
+    } finally {
+      this.saying -= 1;
+    }
+  }
+
+  /** A message to `session` and no other: "refused", and nothing sent, when the TUI is on another. "unknown": sent, and
+   *  no answer that says it was not taken (review #4328). */
+  async sayTo(text: string, session: string): Promise<"given" | "refused" | "unknown"> {
+    if (!this.server || this.stopped || (this.lastActive ?? this.pinnedSession()) !== session) return "refused";
+    this.saying += 1;
+    try {
+      await this.call("POST", `/api/session/${encodeURIComponent(session)}/prompt?${this.loc}`, { text });
+      this.sayOutcome = "ok";
+      return "given";
+    } catch (err) {
+      this.sayOutcome = "failed";
+      const status = (err as { status?: unknown })?.status;
+      return typeof status === "number" && status < 500 ? "refused" : "unknown";
     } finally {
       this.saying -= 1;
     }
