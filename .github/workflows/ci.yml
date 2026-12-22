@@ -136,7 +136,7 @@ jobs:
   mac-app:
     name: macOS · AgentSwitch.app
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 100
     defaults:
       run:
         working-directory: packages/mac-app
@@ -147,20 +147,58 @@ jobs:
         with:
           path: packages/mac-app/.build-cache
           key: mac-runtime-${{ hashFiles('packages/mac-app/scripts/runtime-pins.sh', 'packages/mac-app/scripts/python-*.txt') }}
-      # A home of its own: build-app.sh refuses a bundle carrying "$HOME/", and the wheels it installs (msgpack,
-      # markupsafe, cryptography, …) were built on GitHub's macOS runners, whose home this runner's is too.
-      - name: build-app.sh (ad-hoc signature)
-        run: mkdir -p "$HOME" && scripts/build-app.sh
+      # A version tag's build is the release's: signed with the Developer ID and notarized by Apple, so Gatekeeper opens
+      # it without a warning (tried first by mac-notarize.yml, 2026-12-22). Others are signed ad hoc, with no secrets.
+      # Secrets: MAC_CERT_P12, MAC_CERT_PASSWORD, ASC_KEY_P8, ASC_KEY_ID, ASC_ISSUER_ID (see mac-notarize.yml).
+      - name: signing keychain (release)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
-          SIGN_IDENTITY: "-"
-          HOME: ${{ runner.temp }}/home
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: scripts/ci-signing-keychain.sh
+      # A home of its own: build-app.sh refuses a bundle carrying "$HOME/", and the wheels it installs (msgpack,
+      # markupsafe, cryptography, …) were built on GitHub's macOS runners, whose home this runner's is too. codesign
+      # runs from the real home (SIGN_HOME): from the build's own the imported identity is not valid.
+      - name: build-app.sh
+        run: |
+          set -euo pipefail
+          export SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+          export SIGN_HOME="$HOME"
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          scripts/build-app.sh
+          if [ -n "${SIGN_KEYCHAIN:-}" ]; then security lock-keychain "$SIGN_KEYCHAIN"; fi
+      - name: notarize.sh (release)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export ASC_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$ASC_KEY_PATH"
+          unset ASC_KEY_P8
+          scripts/notarize.sh build/AgentSwitch.app "$RUNNER_TEMP/AgentSwitch-mac-arm64.zip"
+          rm -f "$ASC_KEY_PATH"
       - name: pack
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         run: ditto -c -k --keepParent build/AgentSwitch.app "$RUNNER_TEMP/AgentSwitch-mac-arm64.zip"
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ runner.temp }}/AgentSwitch-mac-arm64.zip
           archive: false
           retention-days: 7
+      # Whatever step failed: the key files go first, then the keychain if it was made at all (review #4011).
+      - name: remove the keys and the keychain
+        if: always() && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          if [ -e "$kc" ]; then security delete-keychain "$kc"; fi
+          [ ! -e "$kc" ]
 
   ios-app:
     name: iOS · AgentSwitchKit, simulator build
@@ -283,7 +321,7 @@ jobs:
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           cat > release-notes.md <<'NOTES'
           Packages built and tested from this version tag:
-          - macOS Apple Silicon: AgentSwitch-mac-arm64.zip (ad-hoc signed, not notarized).
+          - macOS Apple Silicon: AgentSwitch-mac-arm64.zip (signed with a Developer ID and notarized by Apple).
           - Linux: self-contained runtimes for x86_64 and aarch64, and agentswitch-install.sh, which installs or updates
             one without a build: `curl -fLO https://github.com/${{ github.repository }}/releases/latest/download/agentswitch-install.sh && bash agentswitch-install.sh`
           - SHA256SUMS.txt: SHA-256 checksums for all of them.

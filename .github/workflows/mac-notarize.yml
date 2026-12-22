@@ -1,6 +1,6 @@
 # A try of the Mac app signed with the Developer ID and notarized, run by hand (Actions › Mac notarize › Run workflow):
 # nothing is published. The app it makes is kept as an artifact for a week; Apple's log for the submission is in the
-# run's output. Once it passes, ci.yml's release build signs the same way.
+# run's output. ci.yml's release build (a version tag) signs and notarizes the same way.
 #
 # Secrets: MAC_CERT_P12 (the Developer ID Application certificate and its key, .p12 in base64), MAC_CERT_PASSWORD,
 # ASC_KEY_P8 (the App Store Connect API key's text), ASC_KEY_ID, ASC_ISSUER_ID.
@@ -32,34 +32,7 @@ jobs:
         env:
           MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
           MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
-        run: |
-          set -euo pipefail
-          umask 077
-          kc="$RUNNER_TEMP/signing.keychain-db"
-          kcpass="$(uuidgen)"
-          printf '%s' "$MAC_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          unset MAC_CERT_P12
-          security create-keychain -p "$kcpass" "$kc"
-          security set-keychain-settings -lut 21600 "$kc"
-          security unlock-keychain -p "$kcpass" "$kc"
-          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
-          unset MAC_CERT_PASSWORD
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
-          rm -f "$RUNNER_TEMP/cert.p12"
-          # The intermediate the certificate is issued by (Developer ID G2), which the runner lacks: without it the
-          # identity is not trusted, not "valid" (the first try, 2026-12-22). Apple's, checked against its SHA-256.
-          curl -fsSLo "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
-          echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  $RUNNER_TEMP/DeveloperIDG2CA.cer" | shasum -a 256 -c -
-          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc"
-          identity="$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
-          if [ -z "$identity" ]; then
-            echo "no valid Developer ID Application identity in MAC_CERT_P12 ($(security find-identity -p codesigning "$kc" | grep -c 'Developer ID Application' || true) found, not valid)" >&2
-            exit 1
-          fi
-          # codesign looks for the identity in the search list even with --keychain: put the keychain on it.
-          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
-          echo "SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
-          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+        run: scripts/ci-signing-keychain.sh
       - name: build-app.sh (Developer ID, hardened runtime)
         # The home of its own does not see the imported identity as valid (2026-12-22, twice "no identity found", even
         # with the keychain on its search list): codesign runs from the real home, SIGN_HOME.
@@ -69,6 +42,7 @@ jobs:
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
           scripts/build-app.sh
+          security lock-keychain "$SIGN_KEYCHAIN"
       - name: notarize.sh
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
