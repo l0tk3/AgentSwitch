@@ -396,9 +396,10 @@ export type TerminalHostOptions = {
    *  an agent that does not, it is only told. `ok`: true when the main turn ended cleanly on `Stop` (separate from
    *  `takes` so safeguard fallback protection still clears when a sub-agent wait holds back `takes`, review #2888). */
   readonly mail?: (id: string, takes: boolean, ok?: boolean) => string | null;
-  /** A terminal's turn was stopped (Esc, a refusal the agent gave up on) with no result to tell of: what it was given
-   *  is dealt with all the same. Told before it rests: what comes for it then is new. */
-  readonly stopped?: (id: string) => void;
+  /** A terminal's main turn is over, however it ended: well, on an error no retry follows, or stopped (Esc, a refusal
+   *  the agent gave up on). What it was given is dealt with. Nothing is given here (`mail` does), and it is told before
+   *  something new can be. Not told when the program ended in the middle of a turn. */
+  readonly turnOver?: (id: string) => void;
   /** A terminal's turn ended with these words of its agent's last (Claude Code's and Codex's end of turn say them):
    *  told before `mail`, which may give it more (a room posts them for it when it posted nothing; user #586). */
   readonly turnSaid?: (id: string, said: unknown) => void;
@@ -1520,7 +1521,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "stopped" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -1842,7 +1843,7 @@ export class TerminalHost {
       if (this.sessions.get(s.id) !== s || !stopped() || this.choicesNow(s) || workingOnScreen(this.screenTail(s.id, s.rows))) return;
       this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
       this.abortAutoRetry(s);
-      this.opts.stopped?.(s.id);
+      this.opts.turnOver?.(s.id);
       this.workDone(s); this.setMainStatus(s, "idle");
     }, this.o.titleRestMs);
     s.titleRestTimer.unref();
@@ -2416,7 +2417,7 @@ export class TerminalHost {
         if (agentId) { this.clearSubagent(s, agentId); return null; }
         this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
         this.abortAutoRetry(s);
-        this.opts.stopped?.(s.id);
+        this.opts.turnOver?.(s.id);
         this.workDone(s); this.setMainStatus(s, "idle");
         return null;
       }
@@ -2436,6 +2437,7 @@ export class TerminalHost {
           }
         } else if (!agentId && kind === "idle_prompt") {
           // Only updates main's own state: preserves any sub-agent wait and never claims main's retry ticket (#2876, #2879).
+          if (s.mainStatus === "working") this.opts.turnOver?.(s.id);
           this.setMainStatus(s, "idle");
         } else {
           this.syncStatus(s);
@@ -2770,6 +2772,7 @@ export class TerminalHost {
     s.quietSince ??= now;
     if (now - s.quietSince < RESTING_MS) return false;
     s.quietSince = null;
+    this.opts.turnOver?.(s.id);
     this.setMainStatus(s, "idle");
     return true;
   }
@@ -3145,11 +3148,11 @@ export class TerminalHost {
         // before the screen error draws (#2803); stripped if no fresh transient error appears.
         if (s.lastTurn) s.lastTurn = { ...s.lastTurn, retrying: true };
         this.codexErrorLook(s);
-      }
+      } else this.opts.turnOver?.(s.id);
       return true;
     }
     this.abortAutoRetry(s);
-    this.opts.stopped?.(s.id);
+    this.opts.turnOver?.(s.id);
     this.workDone(s);
     this.setMainStatus(s, "idle");
     return true;
@@ -3260,7 +3263,8 @@ export class TerminalHost {
     }
     const text = typeof said === "string" ? said.replace(/\s+/g, " ").trim() : "";
     s.lastTurn = { at: this.o.now(), ok, line: text.slice(0, 400), byRoom: this.opts.turnByRoom?.(s.id) ?? false, session, turn: s.turnSeq };
-    if (ok && !deferReset) this.settleRetryTicket(s, "succeeded");
+    // (Deferred: Antigravity's, told of by `mail` once its second look found no error.)
+    if (ok && !deferReset) { this.settleRetryTicket(s, "succeeded"); this.opts.turnOver?.(s.id); }
   }
 
   /** True while a retry ticket is waiting to send, sending, or awaiting the agent's working hook (`say` / `learnCommands` hold off). */
@@ -3400,6 +3404,8 @@ export class TerminalHost {
       return;
     }
     s.retrySettledTurnSeq = settledTurn;
+    // The failed turn stands: no retry goes on with what it was given.
+    if (s.mainStatus === "idle") this.opts.turnOver?.(s.id);
     if (outcome === "send-failed") {
       s.retryBudget = "ready";
       this.stripRetrying(s);

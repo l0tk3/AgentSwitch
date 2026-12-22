@@ -14,7 +14,7 @@ const until = async (get: () => boolean, ms = 8000) => { const end = Date.now() 
 
 async function atWork() {
   const stopped: string[] = [];
-  const host = new TerminalHost({ launcher, idleAfterMs: 10_000_000, titleRestMs: 150, stopped: (id) => stopped.push(id) });
+  const host = new TerminalHost({ launcher, idleAfterMs: 10_000_000, titleRestMs: 150, turnOver: (id) => stopped.push(id) });
   closers.push(() => host.closeAll());
   const { id } = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
   await until(() => host.screenTail(id, 20).join("\n").includes("fake agent ready"));

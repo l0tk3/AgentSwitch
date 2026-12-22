@@ -875,7 +875,7 @@ describe("terminal host", () => {
 
   it("ends a Codex turn its hooks never end: an error (no Stop comes) and an interruption, as Codex says them on its screen (OSC 7501)", async () => {
     const stopped: string[] = [];
-    const host = new TerminalHost({ stopped: (id) => stopped.push(id), launcher: fakeLauncher(() => "http://127.0.0.1:9", true) });
+    const host = new TerminalHost({ turnOver: (id) => stopped.push(id), launcher: fakeLauncher(() => "http://127.0.0.1:9", true) });
     closers.push(() => host.closeAll());
     const info = await host.spawn({ harness: "codex", cwd: tmpdir() });
     await until(() => host.get(info.id)!.title === "fake agent");
@@ -900,6 +900,7 @@ describe("terminal host", () => {
     expect(host.lastTurn(info.id)).toMatchObject({ ok: false, line: "这一轮出错结束" });
 
     // Interrupted (Esc): `state=idle`, nothing else; it rests, and that is no result to tell of.
+    stopped.length = 0;
     await hook("UserPromptSubmit");
     host.write(info.id, "state idle\r");
     await until(() => status() === "idle");
