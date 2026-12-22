@@ -199,7 +199,11 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         app.rooms.refresh(app.api)
     }
     // Cleared: a menu open on a message that is gone goes with it.
-    LaunchedEffect(model.clearedUpTo) { if (model.clearedUpTo != null) menu = null }
+    // The box that asks to clear, too: it was asked of what was there then.
+    LaunchedEffect(model.clearedUpTo) { if (model.clearedUpTo != null) { menu = null; confirmClear = false } }
+    // Told by the answer to the clearing itself, or by the list: at once, not at the page's next read.
+    val clearedHere = app.rooms.clearedUpTo(id)
+    LaunchedEffect(clearedHere) { if (!model.past) model.cleared(clearedHere) }
     // How large the files the messages come with are is what the shared folder's list says: read when there are such
     // files, and again when a message brings another.
     val shared = remember(detail?.messages, detail?.folder) {
@@ -742,7 +746,7 @@ private fun Timeline(
                 val picks = model.picks
                 if (picks == null) one() else PickRow(row.message, row.message.seq in picks, { if (!model.toggle(row.message.seq)) app.banner = "一次最多选 ${RoomPicks.most} 条" }, one)
             }
-            items(pending, key = { "out:" + it.cid }) { PendingRow(it, detail, handles, showMenu) }
+            items(pending, key = { "out:" + it.cid }) { PendingRow(it, detail, handles, edit = { o -> model.edit(app.rooms, o) }, showMenu) }
             item("end") { Spacer(Modifier.height(10.dp)) }
         }
         if (!atEnd) {
@@ -960,7 +964,7 @@ internal fun MessageRow(
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun PendingRow(o: RoomOutgoing, detail: RoomDetail, handles: Set<String>, showMenu: (PixelBox) -> Unit) {
+internal fun PendingRow(o: RoomOutgoing, detail: RoomDetail, handles: Set<String>, edit: ((RoomOutgoing) -> Unit)? = null, showMenu: (PixelBox) -> Unit) {
     val classic = LocalLook.current.isClassic
     val rooms = LocalAppModel.current.rooms
     val clipboard = LocalClipboardManager.current
@@ -968,6 +972,8 @@ internal fun PendingRow(o: RoomOutgoing, detail: RoomDetail, handles: Set<String
     val notSent = o.state == RoomOutgoing.State.NotSent
     fun menu() = showMenu(PixelBox(anchor = bounds, cancel = null, width = 200.dp, actions = listOfNotNull(
         if (notSent) PixelBox.Action("Retry") { rooms.outbox.retry(o.cid) } else null,
+        // Refused (not one the Mac may have): its words back in the box, as to say whom it is for (lead #4590).
+        if (notSent && o.why != null && !o.mayBeThere && o.attachments == 0 && edit != null) PixelBox.Action("Edit") { edit(o) } else null,
         PixelBox.Action("Copy", icon = "doc.on.clipboard") { clipboard.setText(AnnotatedString(o.text)) },
         PixelBox.Action("Delete", PixelBox.Action.Role.Destructive, icon = "trash") { rooms.forget(o.cid) },
     )))

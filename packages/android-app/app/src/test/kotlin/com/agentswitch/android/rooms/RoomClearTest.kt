@@ -35,6 +35,7 @@ class RoomClearTest {
         var status = 200
         var reply = """{"ok":true}"""
         var lost = false
+        var attention = """{"items":[]}"""
 
         override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
             val uri = java.net.URI(request.url)
@@ -45,7 +46,7 @@ class RoomClearTest {
                 request.method != "GET" -> reply
                 uri.path == "/rooms" -> """{"rooms":[{"id":"r","name":"dev"$c}]}"""
                 uri.path == "/rooms/topics" -> """{"topics":[{"room":"r","n":2},{"room":"r","n":12}]}"""
-                uri.path == "/rooms/attention" -> """{"items":[]}"""
+                uri.path == "/rooms/attention" -> attention
                 else -> {
                     val after = Regex("after=(\\d+)").find(query)?.groupValues?.get(1)?.toInt() ?: 0
                     val before = Regex("before=(\\d+)").find(query)?.groupValues?.get(1)?.toInt() ?: Int.MAX_VALUE
@@ -202,6 +203,54 @@ class RoomClearTest {
         deeds.reset(); hold.complete(Unit)
         kotlinx.coroutines.yield()
         assertNull(deeds.of("r"))
+    }
+
+    @Test
+    fun aLateListOfWhatWaitsBringsBackNoQuestionThatIsGone() = runBlocking {
+        val mac = Mac(); val api = api(mac)
+        val store = RoomsStore(CoroutineScope(Dispatchers.Unconfined + Job())) { api }
+        store.refreshAttention(api)
+        store.cleared("r", 5)
+        mac.attention = """{"items":[{"room":"r","kind":"question","seq":3,"handle":"web"},{"room":"r","kind":"blocked","task":1,"topic":2},{"room":"r","kind":"question","seq":6,"handle":"web"}]}"""
+        // Neither listed nor told of; a stuck topic waits still, without the topic that is gone.
+        val told = store.refreshAttention(api)
+        assertEquals(listOf("blocked", "question"), store.attention!!.map { it.kind })
+        assertEquals(listOf("blocked", "question"), told.map { it.kind })
+        assertNull(store.attention!!.first().topic)
+        assertEquals(6, store.attention!!.last().seq)
+    }
+
+    @Test
+    fun anAnswerToWhatIsGoneIsRefusedOnceAndKeepsItsWords() = runBlocking {
+        val mac = Mac(); val api = api(mac)
+        val store = RoomsStore(this) { api }
+        val model = RoomPageModel("r", outbox = store.outbox, clearedElsewhere = { store.clearedUpTo("r") }); model.refresh(api)
+        val says = "你回复的 #3 已随群消息一起清空。请去掉引用，写明 @谁 再发。"
+        mac.status = 409; mac.reply = """{"error":"$says"}"""
+        model.replyTo = 3; model.draft = "好，去吧"
+        model.send(store, api)
+        while (store.outbox.items.value.single().state == RoomOutgoing.State.Sending) kotlinx.coroutines.delay(1)
+        kotlinx.coroutines.delay(30)
+        val said = { mac.writes.filter { "/messages " in it } }
+        assertEquals(1, said().size, "not sent again by itself")
+        val one = store.outbox.items.value.single()
+        assertEquals(says, one.why); assertEquals("好，去吧", one.text)
+        store.cleared("r", 5)
+        // Tapped: without the quote.
+        store.outbox.retry(one.cid)
+        while (said().size < 2 || store.outbox.items.value.single().state == RoomOutgoing.State.Sending) kotlinx.coroutines.delay(1)
+        assertTrue("replyTo" in said()[0]); assertFalse("replyTo" in said()[1])
+        // Or back in the box, after what is written there.
+        model.draft = "@web"
+        model.edit(store, store.outbox.items.value.single())
+        assertEquals("@web\n好，去吧", model.draft)
+        assertTrue(store.outbox.items.value.isEmpty())
+        // The list told of the clearing, the page has not read since: the quote does not go either.
+        model.replyTo = 4; mac.asked.clear()
+        model.send(store, api)
+        while (said().isEmpty()) kotlinx.coroutines.delay(1)
+        assertFalse("replyTo" in said().single())
+        store.reset()
     }
 
     @Test

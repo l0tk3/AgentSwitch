@@ -68,7 +68,7 @@ class RoomsStore(
      * of its room's or topic's page, Sending… or Not Sent, until the Mac has it.
      */
     val outbox: RoomOutbox
-        get() = made ?: RoomOutbox(scope ?: kotlinx.coroutines.MainScope(), send = ::deliver, said = ::took, gone = { release(it.cid) }).also { made = it }
+        get() = made ?: RoomOutbox(scope ?: kotlinx.coroutines.MainScope(), send = ::deliver, said = ::took, gone = { release(it.cid) }, clearedUpTo = ::clearedUpTo).also { made = it }
 
     /** A sent message's pictures and files, by its number, until the Mac has it; and where each is on the Mac once put. */
     private val outgoingFiles = HashMap<String, List<RoomAttachment>>()
@@ -152,14 +152,21 @@ class RoomsStore(
         clearings[room] = upTo
         followed = followed.filterNot(::gone)
         followedRead = false
-        attention = attention?.filterNot(::gone)
+        attention = attention?.let(::current)
         val lost = made?.cleared(room, upTo) ?: 0
         if (lost > 0) notice("消息已清空，$lost 条还没发出的话题回复也一起没了")
     }
 
     private fun gone(t: RoomFollowedTopic): Boolean = RoomClear.gone(t.n, clearings[t.room])
-    /** Only what a message asked: a member's screen or a stuck topic waits on the user still. */
-    private fun gone(i: RoomAttentionItem): Boolean = i.kind == "question" && RoomClear.gone(i.seq, clearings[i.room])
+    /**
+     * What still waits on the user after the clearings: a question went with its message; a member's screen or a stuck
+     * topic waits still, opened at the room where its message or topic is gone.
+     */
+    private fun current(items: List<RoomAttentionItem>): List<RoomAttentionItem> = items.mapNotNull { i ->
+        val upTo = clearings[i.room]
+        if (i.kind == "question" && RoomClear.gone(i.seq, upTo)) null
+        else i.copy(seq = i.seq?.takeUnless { RoomClear.gone(it, upTo) }, topic = i.topic?.takeUnless { RoomClear.gone(it, upTo) })
+    }
 
     /** The list was read before a clearing known by now: its last words and counts are of what is gone. */
     private fun stale(list: RoomList): Boolean = list.rooms.any { (clearings[it.id] ?: -1) > (it.cleared?.seq ?: -1) }
@@ -211,9 +218,11 @@ class RoomsStore(
         if (api == null || past(api)) return emptyList()
         val asked = generation
         return try {
-            val items = api.roomAttention()
+            val read = api.roomAttention()
             if (asked != generation) return emptyList()
-            attention = items.filterNot(::gone)
+            // Read before a clearing known by now: what is gone is neither listed nor told of.
+            val items = current(read)
+            attention = items
             attentionError = null
             attentionAt = System.currentTimeMillis()
             attentionTracker.fresh(items)
@@ -881,9 +890,17 @@ class RoomPageModel(
     fun send(store: RoomsStore, api: AgentSwitchAPI?) {
         // Before the box is emptied: what was written stays in it (review #4413).
         if (api == null || elsewhere()) return
+        // Cleared, as the list has it and the page has not read yet: an answer to what is gone goes without it.
+        cleared(clearedElsewhere())
         val (text, going) = writing.take() ?: return
         store.say(RoomOutgoing(cid = RoomOutgoing.newCid(), room = id, text = text, replyTo = replyTo, attachments = going.size), going)
         replyTo = null
+    }
+
+    /** One the Mac refused (Not Sent), back in the box after what is written there, to be put right and sent anew. */
+    fun edit(store: RoomsStore, o: RoomOutgoing) {
+        store.forget(o.cid)
+        draft = listOf(draft, o.text).filter { it.isNotBlank() }.joinToString("\n")
     }
 
     /** One the user sent, as the Mac took it: in its place at once (the next read brings the rest). */

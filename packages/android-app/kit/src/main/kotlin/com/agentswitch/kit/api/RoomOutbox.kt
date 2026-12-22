@@ -96,6 +96,8 @@ class RoomOutbox(
     /** Off the line without its answer (a read held it, Delete): what it came with can be let go. */
     private val gone: (RoomOutgoing) -> Unit = {},
     private val retry: RetrySchedule = RetrySchedule.standard,
+    /** How far a room was cleared (user #4555); null: never. */
+    private val clearedUpTo: (String) -> Int? = { null },
 ) {
     /** The Mac would not take it (the app's words for why, a picture too large): Not Sent, not tried again by itself. */
     class Refused(val why: String) : Exception(why)
@@ -142,11 +144,12 @@ class RoomOutbox(
 
     /**
      * Tapped: sent again, with its number, after those waiting now — the user's choice, whether or not the Mac may have
-     * it already; from then on only what that send does counts.
+     * it already; from then on only what that send does counts. An answer to a message cleared since goes without its
+     * quote: with it, the Mac refuses it each time (409; lead #4590).
      */
     fun retry(cid: String) {
         val item = all.value.firstOrNull { it.cid == cid } ?: return
-        all.update { list -> list.filterNot { it.cid == cid } + item.copy(state = RoomOutgoing.State.Sending, why = null, mayBeThere = false) }
+        all.update { list -> list.filterNot { it.cid == cid } + item.copy(state = RoomOutgoing.State.Sending, why = null, mayBeThere = false, replyTo = item.replyTo?.takeUnless { RoomClear.gone(it, clearedUpTo(item.room)) }) }
         drain(item.room)
     }
 

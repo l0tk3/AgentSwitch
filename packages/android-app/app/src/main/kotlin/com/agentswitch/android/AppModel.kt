@@ -212,6 +212,8 @@ class AppModel(
         if (asked != session) return
         if (feed == null) { rooms.liveUnsupported = true; return }
         val told = synchronized(rooms.said) { rooms.said.receive(feed, watching = if (looking) rooms.watching else null) }
+            // Read before the room was cleared: its message is gone.
+            .filterNot { com.agentswitch.kit.api.RoomClear.gone(it.last?.seq, rooms.clearedUpTo(it.id)) }
         for (room in told) {
             val last = room.last ?: continue
             notifier?.postRoom(room.id, "said:${room.id}", room.name.ifEmpty { "Rooms" }, last.notice(), topic = null, seq = last.seq, card = null)

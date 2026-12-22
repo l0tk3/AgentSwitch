@@ -421,6 +421,8 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
         }
     }
 
+    val clearedHere = app.rooms.clearedUpTo(model.id)
+    LaunchedEffect(clearedHere) { if (!model.past) model.cleared(clearedHere) }
     // Gone with the room's messages (Clear Messages), here or on another device: so is its page, and what is over it.
     LaunchedEffect(model.clearedUpTo) {
         if (!com.agentswitch.kit.api.RoomClear.gone(n, model.clearedUpTo)) return@LaunchedEffect
