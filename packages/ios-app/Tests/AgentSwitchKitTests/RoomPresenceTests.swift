@@ -142,28 +142,62 @@ final class RoomPresenceTests: XCTestCase {
         XCTAssertEqual(transport.requests.map { $0.url?.path }, ["/terminals/t 1"])
     }
 
-    func testRetryGoesOnlyOnTheFailureItWasPressedOn() throws {
-        func seat(_ extra: String) throws -> RoomSeat {
-            try JSONDecoder().decode(RoomSeat.self, from: Data(#"{"handle":"a","kind":"session","terminal":"t1","state":"idle"\#(extra)}"#.utf8))
+    /// The session a turn failed in: said, said to be none, or not said at all (a service from before the route).
+    func testAFailureSaysItsSession() throws {
+        func seat(_ failed: String) throws -> RoomSeat {
+            try JSONDecoder().decode(RoomSeat.self, from: Data(#"{"handle":"a","kind":"session","terminal":"t1","failed":\#(failed)}"#.utf8))
         }
-        func terminal(_ status: TerminalStatus, session: String? = "s1", id: String = "t1") -> TerminalInfo {
-            TerminalInfo(id: id, harness: "codex", cwd: "/w", name: "a", status: status, createdAt: 0, lastOutputAt: 0, agentSessionId: session)
+        let said = try seat(#"{"at":7,"line":"529","session":"s1"}"#)
+        XCTAssertEqual(said.failedSession, RoomSeat.FailedSession(id: "s1"))
+        XCTAssertEqual(said.failedAt, 7)
+        XCTAssertEqual(try seat(#"{"at":7,"line":"529","session":null}"#).failedSession, RoomSeat.FailedSession(id: nil))
+        let old = try seat(#"{"at":7,"line":"529"}"#)
+        XCTAssertNil(old.failedSession)
+        XCTAssertEqual(old.failedLine, "529")
+    }
+
+    /// Retry goes by its own route, once, and each answer says whether anything went (lead #4311, #4335).
+    func testRetryAsksTheServiceOnceAndSaysWhatBecameOfIt() async throws {
+        func ask(_ status: Int, _ body: [String: Any], session: String? = "s1") async throws -> (RoomTurn.Retried, FakeTransport) {
+            nonisolated(unsafe) let body = body
+            let transport = FakeTransport { req, _ in (json(body), httpResponse(req.url, status: status)) }
+            let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4713, kind: .lan)), transport: transport, token: "tok")
+            let became = await api.retryFailedTurn(RoomTurn.Failure(terminal: "t1", session: session, at: 7))
+            XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "")" }, ["POST /terminals/t1/retry"], "once, never /input")
+            return (became, transport)
         }
-        let failed = try seat(#","failed":{"at":7,"line":"529"}"#)
-        XCTAssertEqual(failed.failedAt, 7)
-        let pressed = RoomTurn.Failure(terminal: "t1", session: "s1", at: 7)
-        XCTAssertTrue(RoomTurn.mayRetry(pressed, seat: failed, terminal: terminal(.idle)))
-        XCTAssertFalse(RoomTurn.mayRetry(pressed, seat: failed, terminal: terminal(.working)), "at work again")
-        XCTAssertFalse(RoomTurn.mayRetry(pressed, seat: failed, terminal: terminal(.idle, session: "s2")), "another session")
-        XCTAssertFalse(RoomTurn.mayRetry(pressed, seat: failed, terminal: terminal(.idle, id: "t2")), "another terminal")
-        XCTAssertFalse(RoomTurn.mayRetry(pressed, seat: try seat(#","failed":{"at":9,"line":"529"}"#), terminal: terminal(.idle)), "a later failure")
-        XCTAssertFalse(RoomTurn.mayRetry(pressed, seat: try seat(""), terminal: terminal(.idle)), "no longer failed")
-        XCTAssertFalse(RoomTurn.mayRetry(pressed, seat: try seat(#","left":5,"failed":{"at":7,"line":"529"}"#), terminal: terminal(.idle)), "gone from the room")
-        XCTAssertFalse(RoomTurn.mayRetry(pressed, seat: nil, terminal: terminal(.idle)))
-        // Not known well enough to be the same (review #1216): no time on the failure, no session in the terminal.
-        let noTime = try seat(#","failed":{"line":"529"}"#)
-        XCTAssertFalse(RoomTurn.mayRetry(RoomTurn.Failure(terminal: "t1", session: "s1", at: nil), seat: noTime, terminal: terminal(.idle)))
-        XCTAssertFalse(RoomTurn.mayRetry(RoomTurn.Failure(terminal: "t1", session: nil, at: 7), seat: failed, terminal: terminal(.idle, session: nil)))
+        func sent(_ t: FakeTransport) throws -> NSDictionary {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(t.requests.first?.httpBody)) as? NSDictionary)
+        }
+        let (ok, t) = try await ask(200, ["ok": true])
+        XCTAssertEqual(ok, .sent)
+        XCTAssertEqual(try sent(t), ["session": "s1", "failedAt": 7])
+        let (none, t2) = try await ask(200, ["ok": true], session: nil)
+        XCTAssertEqual(none, .sent)
+        XCTAssertEqual(try sent(t2), ["session": NSNull(), "failedAt": 7])
+        let changed = try await ask(409, ["error": "它已经接着做了", "code": "changed"]).0
+        XCTAssertEqual(changed, .refused("没有重试：它已经接着做了"))
+        let gone = try await ask(404, ["error": "no such terminal", "code": "gone"]).0
+        XCTAssertEqual(gone, .refused(RoomTurn.gone))
+        let old = try await ask(404, ["error": "not found"]).0
+        XCTAssertEqual(old, .refused(RoomTurn.tooOld))
+        for status in [500, 502, 504] {
+            let lost = try await ask(status, ["error": "x", "code": "unknown"]).0
+            XCTAssertEqual(lost, .unsure, "\(status)")
+        }
+    }
+
+    /// No answer: it may have gone, unless it never left the phone.
+    func testARetryWithNoAnswerMayHaveGone() async throws {
+        func ask(_ error: APIError) async -> (RoomTurn.Retried, Int) {
+            let transport = FakeTransport(handler: { _, _ in throw error })
+            let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4713, kind: .lan)), transport: transport, token: "tok")
+            return (await api.retryFailedTurn(RoomTurn.Failure(terminal: "t1", session: "s1", at: 7)), transport.requests.count)
+        }
+        let lost = await ask(.transport("timed out"))
+        XCTAssertEqual(lost.0, .unsure)
+        XCTAssertEqual(lost.1, 1, "not sent again by itself")
+        guard case .refused = await ask(.unsent("refused")).0 else { return XCTFail("nothing left the phone") }
     }
 
     /// One question, then 45 steps (review #1205): the pages before are read until the question is there; a turn
@@ -213,14 +247,15 @@ final class RoomPresenceTests: XCTestCase {
                 "items": Array(items[start..<before]), "more": start > 0, "cursor": start, "rev": "r"]
     }
 
-    func testARetryPressedIsNotPressedAgainOnTheSameFailure() throws {
+    func testARetryOnItsWayIsNotPressedAgainOnTheSameFailure() throws {
         var ledger = RetryLedger()
         let a = RetryLedger.Key(mac: "mac-a", failure: RoomTurn.Failure(terminal: "t1", session: "s1", at: 7))
         XCTAssertTrue(ledger.begin(a))
         XCTAssertFalse(ledger.begin(a), "on its way")
         ledger.end(a, .unsure)
         XCTAssertEqual(ledger.state(a), .unsure)
-        XCTAssertFalse(ledger.begin(a), "may have gone: a card opened again does not send it twice")
+        XCTAssertTrue(ledger.begin(a), "ended: the service keeps the same failure from being taken twice")
+        ledger.end(a, .unsure)
         XCTAssertTrue(ledger.begin(RetryLedger.Key(mac: "mac-a", failure: RoomTurn.Failure(terminal: "t1", session: "s1", at: 9))), "a later failure")
         XCTAssertTrue(ledger.begin(RetryLedger.Key(mac: "mac-b", failure: RoomTurn.Failure(terminal: "t1", session: "s1", at: 7))), "another Mac's")
         let b = RetryLedger.Key(mac: "mac-a", failure: RoomTurn.Failure(terminal: "t2", session: "s1", at: 7))

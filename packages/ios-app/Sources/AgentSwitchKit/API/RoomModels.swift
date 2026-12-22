@@ -205,11 +205,30 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     public var failedLine: String?
     /// When that turn failed, in milliseconds: which failure it is (nil: none, or a Mac that does not say).
     public var failedAt: Int64?
+    /// The session that turn failed in, as the Mac says it, and as Retry gives it back (`retryFailedTurn`); nil: a
+    /// service from before Retry had a route of its own, which does not say.
+    public var failedSession: FailedSession?
+    public struct FailedSession: Sendable, Hashable {
+        /// Nil: said, and the agent had none yet.
+        public let id: String?
+        public init(id: String?) { self.id = id }
+    }
     /// It waits to try its service again.
     public var retrying = false
 
     private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound, from, name, elsewhere, compacting, failed, retrying }
-    private struct Failed: Decodable { let at: Int64?; let line: String? }
+    private struct Failed: Decodable {
+        let at: Int64?, line: String?, session: FailedSession?
+        private enum Keys: String, CodingKey { case at, line, session }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            at = try c.decodeIfPresent(Int64.self, forKey: .at)
+            line = try c.decodeIfPresent(String.self, forKey: .line)
+            if !c.contains(.session) { session = nil }
+            else if try c.decodeNil(forKey: .session) { session = FailedSession(id: nil) }
+            else { session = (try? c.decode(String.self, forKey: .session)).map { FailedSession(id: $0) } }
+        }
+    }
 
     public init(handle: String, isUser: Bool = false, terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = RoomSeat.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, muted: Bool = false, mutedBy: String? = nil, avatar: RoomAvatar? = nil,
@@ -259,6 +278,7 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
         let failed = (try? c.decodeIfPresent(Failed.self, forKey: .failed)).flatMap { $0 }
         failedLine = failed.map { $0.line ?? "" }
         failedAt = failed?.at
+        failedSession = failed?.session
         retrying = ((try? c.decodeNil(forKey: .retrying)) == false)
     }
 }

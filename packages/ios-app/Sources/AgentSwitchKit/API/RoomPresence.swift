@@ -1,3 +1,5 @@
+import Foundation
+
 /// Who is in a room and what each is at (#1045, as the Mac's room page: user #543): the members' faces under the room's
 /// name, each with its state's dot, and those answering now at the timeline's end, three dots in a bubble.
 public extension RoomSeat {
@@ -133,24 +135,66 @@ public enum RoomTurn {
     public static let pages = 5
     public static let pageSize = 40
 
-    /// What Retry types into its terminal: it goes on from where it stopped (the Mac's).
-    public static let retry = "continue"
-
-    /// The failure Retry was pressed on, as it was seen then.
+    /// The failure Retry was pressed on, as the room said it then.
     public struct Failure: Sendable, Hashable {
         public let terminal: String
+        /// Nil: the agent had not said its session (sent as null).
         public let session: String?
-        public let at: Int64?
-        public init(terminal: String, session: String?, at: Int64?) { self.terminal = terminal; self.session = session; self.at = at }
+        public let at: Int64
+        public init(terminal: String, session: String?, at: Int64) { self.terminal = terminal; self.session = session; self.at = at }
     }
 
-    /// Retry still meets what it was pressed on (review #1204): the seat, read again, still in that terminal and still
-    /// failed of the same failure; the terminal, read again, the same, at rest, in the same session. A failure without
-    /// its time, or a terminal without its session, is not known well enough to be the same (review #1216).
-    public static func mayRetry(_ failure: Failure, seat: RoomSeat?, terminal: TerminalInfo) -> Bool {
-        guard let at = failure.at, let session = failure.session else { return false }
-        guard let seat, seat.here, seat.terminal == failure.terminal, seat.failedLine != nil, seat.failedAt == at else { return false }
-        return terminal.id == failure.terminal && terminal.status == .idle && terminal.agentSessionId == session
+    /// What became of a Retry.
+    public enum Retried: Sendable, Equatable {
+        case sent
+        /// Nothing went, and why.
+        case refused(String)
+        /// It may have gone: no answer, one lost further on, or the agent did not confirm it (504).
+        case unsure
+    }
+
+    public static let tooOld = "Mac 上的服务版本较旧，不能从这里重试，请先更新 Mac。"
+    public static let gone = "它的终端已经不在了。"
+}
+
+extension AgentSwitchAPI {
+    /// OpenCode is given it through its own service, which may take a moment.
+    static let retryTimeout: TimeInterval = 20
+
+    /// A member's failed turn goes on (docs/terminal-v0.md 失败后点 Retry): the service looks, right before it types,
+    /// that it is still that failure in that session, at rest, its input box empty, and takes the same failure once.
+    /// Sent once; never `/input` in its place, which types whatever is there by then (review #4301, lead #4311).
+    public func retryFailedTurn(_ failure: RoomTurn.Failure) async -> RoomTurn.Retried {
+        struct Body: Encodable {
+            let session: String?, failedAt: Int64
+            enum Keys: String, CodingKey { case session, failedAt }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: Keys.self)
+                try c.encode(session, forKey: .session)
+                try c.encode(failedAt, forKey: .failedAt)
+            }
+        }
+        struct Coded: Decodable { let code: String? }
+        do {
+            let body = try JSONEncoder().encode(Body(session: failure.session, failedAt: failure.at))
+            let (data, response) = try await exchange("POST", ["terminals", failure.terminal, "retry"], query: [], body: body, timeout: Self.retryTimeout)
+            // A route it does not know and a terminal that is no more are both 404; the second has a code (lead #4335).
+            if response.statusCode == 404 {
+                let code = (try? JSONDecoder().decode(Coded.self, from: data))?.code
+                return .refused(code == "gone" ? RoomTurn.gone : RoomTurn.tooOld)
+            }
+            try Self.check(data, response)
+            return .sent
+        } catch APIError.http(let status, _) where status >= 500 {
+            return .unsure
+        } catch let error as APIError {
+            switch error {
+            case .http, .unauthorized: return .refused("没有重试：\(error.localizedDescription)")
+            default: return error.neverLeft ? .refused("没有重试：\(error.localizedDescription)") : .unsure
+            }
+        } catch {
+            return .unsure
+        }
     }
 }
 
@@ -200,8 +244,8 @@ extension AgentSwitchAPI {
 }
 
 /// The Retries pressed, kept beyond one card (review #1238): for each failure — on its Mac, in its terminal and
-/// session, at its time — whether `continue` is on its way, went, or may have gone. A failure pressed on is not pressed
-/// again, from this card or one opened again; a later failure is another, free.
+/// session, at its time — whether Retry is on its way, went, or may have gone. While one is on its way the same failure
+/// is not pressed again, from this card or one opened again; a later failure is another, free.
 public struct RetryLedger: Sendable, Equatable {
     public enum State: Sendable, Equatable {
         case sending
@@ -228,15 +272,15 @@ public struct RetryLedger: Sendable, Equatable {
 
     public func state(_ key: Key) -> State? { states[key]?.state }
 
-    /// Pressed: true when nothing was pressed on this failure before; it is then on its way.
+    /// Pressed: true, and on its way, unless one on this failure is already. One that ended may be pressed again: the
+    /// service takes the same failure once, and again only when nothing came of it (lead #4311).
     public mutating func begin(_ key: Key) -> Bool {
-        guard states[key] == nil else { return false }
+        guard states[key]?.state != .sending else { return false }
         states[key] = Entry(state: .sending)
         return true
     }
 
-    /// What became of it: `.sent` or `.unsure` kept, from `at`; nil — nothing went (not read, no longer that
-    /// failure) — frees it.
+    /// What became of it: `.sent` or `.unsure` kept, from `at`; nil — nothing went — frees it.
     public mutating func end(_ key: Key, _ state: State?, at: ContinuousClock.Instant = .now) {
         states[key] = state.map { Entry(state: $0, endedAt: at) }
     }
@@ -249,7 +293,7 @@ public struct RetryLedger: Sendable, Equatable {
         for (key, entry) in states where key.mac == mac && entry.state != .sending {
             guard let ended = entry.endedAt, askedAt > ended else { continue }
             guard let seat = seats.first(where: { $0.terminal == key.failure.terminal }) else { continue }
-            if let at = seat.failedAt, let pressed = key.failure.at, at <= pressed, seat.failedLine != nil {
+            if let at = seat.failedAt, at <= key.failure.at, seat.failedLine != nil {
                 // The same failure, or one from before it: not over.
                 continue
             }

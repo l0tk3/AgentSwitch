@@ -22,21 +22,21 @@ struct SeatTurnSection: View {
     /// What became of the last Retry pressed here, when nothing went.
     @State private var said: String?
 
-    /// The failure shown, as Retry would be pressed on it: its Mac, terminal, session and time (nil: not known well
-    /// enough to press on).
+    /// The failure shown, as the room says it and Retry gives it back; nil: it does not say when.
     private var failureKey: RetryLedger.Key? {
-        guard let terminal = seat.terminal, let at = seat.failedAt, let info, info.id == terminal, let session = info.agentSessionId else { return nil }
-        return RetryLedger.Key(mac: model.mac, failure: RoomTurn.Failure(terminal: terminal, session: session, at: at))
+        guard let terminal = seat.terminal, let at = seat.failedAt else { return nil }
+        return RetryLedger.Key(mac: model.mac, failure: RoomTurn.Failure(terminal: terminal, session: seat.failedSession?.id, at: at))
     }
 
-    /// What became of a Retry on this failure, from this card or an earlier one (review #1238): pressed once, not again.
+    /// What became of a Retry on this failure, from this card or an earlier one (review #1238).
     private var pressed: RetryLedger.State? { failureKey.flatMap { app.rooms.retries.state($0) } }
 
     private var pressedSays: String? {
         switch pressed {
-        case .unsure: "未能确认 continue 是否已发送，请先打开终端查看。"
-        case .sent: "已发送 continue。"
-        case .sending, nil: said
+        case .unsure: "可能已经重试，请先打开终端查看。"
+        case .sent: "已重试。"
+        case .sending: nil
+        case nil: said
         }
     }
 
@@ -84,7 +84,7 @@ struct SeatTurnSection: View {
     var body: some View {
         Section {
             if let line = seat.failedLine, seat.state != .exited {
-                FailedTurnRow(line: line, said: pressedSays, busy: failureKey == nil || pressed != nil || !reachable) { retry() }
+                FailedTurnRow(line: line, said: pressedSays, busy: failureKey == nil || pressed == .sending || !reachable) { retry() }
             }
             // Waiting for the user: said first, answered at the end of its terminal's page (user #1525: 群里不能批准权限).
             if let first = asks.first {
@@ -101,51 +101,29 @@ struct SeatTurnSection: View {
         .onChange(of: seat.failedAt) { said = nil }
     }
 
-    /// `continue` typed into its terminal — only if, read again just before, it is still the failure Retry was
-    /// pressed on: the same terminal and session, at rest, the room still saying that failure; and the Mac still the
-    /// one (review #1204). Otherwise nothing goes and the card shows what is there now.
+    /// Asked of the service, which looks right before it types that it is still this failure (`retryFailedTurn`), once
+    /// at a time, and only of the Mac the card came up on (review #1204). What it refuses is said; what got no answer
+    /// may have gone, and is not sent again by itself (lead #4335).
     private func retry() {
-        // Pressed on what the card has read: its terminal as it was, the failure the room said — both known, and not
-        // pressed on before (here or on a card opened earlier).
-        guard let api, let ticket, let key = failureKey, app.rooms.retries.begin(key) else { return }
-        let failure = key.failure
-        let terminal = failure.terminal
-        let handle = seat.handle
-        let room = model.id
+        guard let api, let ticket, let key = failureKey else { return }
+        // A service that does not name the failure's session has no such route either.
+        guard seat.failedSession != nil else { said = RoomTurn.tooOld; return }
+        guard app.rooms.retries.begin(key) else { return }
         said = nil
         Task {
             guard live(ticket) else { app.rooms.retries.end(key, nil); return }
-            // Past this, `continue` may have reached it even if no answer came back.
-            var sending = false
-            do {
-                // The room and the terminal as the Mac says them now — this reading's own, not the page's copy, which
-                // another reading may have left behind (review #1216). Either not read: nothing goes.
-                guard let fresh = try await api.room(room, etag: nil)?.room else { throw RetryNotRead() }
-                guard live(ticket) else { app.rooms.retries.end(key, nil); return }
-                let now = try await api.terminal(terminal)
-                guard live(ticket) else { app.rooms.retries.end(key, nil); return }
-                info = now
-                guard RoomTurn.mayRetry(failure, seat: fresh.seat(handle), terminal: now) else {
-                    app.rooms.retries.end(key, nil)
-                    said = "它已经不在这次出错的状态了，没有发送。"
-                    return
-                }
-                sending = true
-                _ = try await api.sendTerminalInput(terminal, text: RoomTurn.retry, sealed: false)
-                app.rooms.retries.end(key, .sent)
-                guard live(ticket) else { return }
-                await model.refresh(api)
-            } catch {
-                // A send with no answer may still have gone: kept as such, so this failure is not pressed on again —
-                // its terminal is where to look (review #1230, #1238). Nothing went: free again.
-                app.rooms.retries.end(key, sending ? .unsure : nil)
-                guard live(ticket) else { return }
-                if !sending { said = "没重试：读不到它现在的状态（\(error.localizedDescription)）。" }
+            let became = await api.retryFailedTurn(key.failure)
+            switch became {
+            case .sent: app.rooms.retries.end(key, .sent)
+            case .unsure: app.rooms.retries.end(key, .unsure)
+            case .refused: app.rooms.retries.end(key, nil)
             }
+            guard live(ticket) else { return }
+            // Not under a later failure, which it was not pressed on.
+            if case .refused(let why) = became, failureKey == key { said = why }
+            await model.refresh(api)
         }
     }
-
-    private struct RetryNotRead: LocalizedError { var errorDescription: String? { "群没有读到" } }
 
     /// A row that opens its terminal's page — the simple view the Terminals tab opens, with its permissions, questions
     /// and reply box — over the card; as it is when there is no terminal here to open.
@@ -277,7 +255,7 @@ private struct FailedTurnRow: View {
             Button(action: retry) { Text("Retry") }
                 .buttonStyle(SquareButtonStyle(prominent: true, expand: false))
                 .disabled(busy)
-                .accessibilityHint("让它接着做：在它的终端里发一句 continue。")
+                .accessibilityHint("让它接着做上一轮没做完的事。")
         }
     }
 }

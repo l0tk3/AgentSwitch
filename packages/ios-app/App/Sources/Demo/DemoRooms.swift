@@ -80,7 +80,7 @@ enum DemoRooms {
         {"room":{"id":"\(roomId)","name":"接口联调","topic":"让手机上的 Stash 和 Clash 拉到适配的配置","paused":\(paused),"createdAt":1,"createdBy":"you","lastSeq":43,"readSeq":35,"rounds":\(rounds),"roundsLimit":6\(ends)},
          "seats":[
           {"handle":"you","kind":"user","terminal":null,"face":null,"joinedAt":1,"addedBy":"you","canAdd":true,"byAgent":false,"left":null,"state":null,"card":null,"name":"小林"},
-          \(seat("daemon", "#.#.# .###. ##.## .###. #.#.#", 0, screen == "roomturnfailed" ? "idle" : asks ? "waiting" : "busy", agent: "claude-code", model: "claude-fable-5-2", profile: "Work", dot: "violet", canAdd: true, extra: screen == "roomturnfailed" ? #","failed":{"at":1,"line":"API Error: 529 Overloaded — the service is busy, try again later."}"# : "")),
+          \(seat("daemon", "#.#.# .###. ##.## .###. #.#.#", 0, screen == "roomturnfailed" ? "idle" : asks ? "waiting" : "busy", agent: "claude-code", model: "claude-fable-5-2", profile: "Work", dot: "violet", canAdd: true, extra: screen == "roomturnfailed" ? #","failed":{"at":1,"session":"s-daemon","line":"API Error: 529 Overloaded — the service is busy, try again later."}"# : "")),
           \(seat("mac-app", "##.## #...# ..#.. #.#.# .###.", 2, ended || carried != nil ? "exited" : "idle", agent: "claude-code", model: "claude-opus-5-5", profile: "Work", dot: "violet", from: carried)),
           \(seat("ios-app", ".###. #.#.# ##### ..#.. ##.##", 6, "waiting", agent: "codex", model: "gpt-6-sol", profile: nil, dot: nil)),
           \(seat("android", "#...# .#.#. ##.## #.#.# .###.", 4, "limited", agent: "opencode", model: "deepseek-flash", profile: "Side", dot: "mint", byAgent: true, by: "daemon")),
