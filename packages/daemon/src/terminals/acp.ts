@@ -6,9 +6,10 @@
  *  The switch counts when a terminal is opened; those already open stay as they were. */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type { AcpSpec } from "./acpDriver.js";
+import { agyGeminiDir } from "./agy.js";
 import type { LaunchPlan, LaunchRequest, TerminalHarness } from "./host.js";
 
 export const ACP_AGENTS = ["claude-code", "codex", "opencode", "pi", "agy"] as const;
@@ -195,6 +196,98 @@ export function claudeAcpSettings(file: string): string | null {
   return out;
 }
 
+/** Resolve symlinks on the deepest existing ancestor of `p`, then re-join any non-existent trailing segments. */
+function canonicalPath(p: string): string {
+  const abs = resolve(p);
+  const tail: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  const base = existsSync(cur) ? realpathSync(cur) : cur;
+  return tail.length ? join(base, ...tail) : base;
+}
+
+/** Pulls `permissions.deny` rules from `launch.ts`'s `--settings <JSON>` argument for Antigravity CLI. */
+function agySettingsDeny(args: readonly string[]): readonly string[] {
+  const at = args.indexOf("--settings");
+  const raw = at >= 0 ? args[at + 1] : undefined;
+  if (!raw) return [];
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return []; }
+  const perms = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>).permissions : undefined;
+  const deny = perms && typeof perms === "object" && !Array.isArray(perms) ? (perms as Record<string, unknown>).deny : undefined;
+  return Array.isArray(deny) ? deny.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+}
+
+/** Merges the user's `<geminiDir>/antigravity-cli/settings.json` (read-only) with AgentSwitch's protected-path
+ *  `permissions.deny` rules (appended after the user's own `deny`, preserving `allow`/`ask`/other keys) into a
+ *  per-terminal `settings.json` (0600) under `<terminalDir>/agy-acp/`, and returns the `--cli_dir_name` relative path
+ *  from `<geminiDir>/antigravity-cli`. Fails closed if the user's file exists but cannot be read or is malformed
+ *  (lead #4262). */
+export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: readonly string[]): string {
+  if (!geminiDir) throw new Error("无法确定 agy 的数据目录，为保护敏感路径已拒绝启动 ACP");
+  const appDataDir = join(geminiDir, "antigravity-cli");
+  const origFile = join(appDataDir, "settings.json");
+  let base: Record<string, unknown> = {};
+  let origExists = false;
+  try {
+    lstatSync(origFile);
+    origExists = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw new Error(`无法读取 ${origFile}（${code ?? (err instanceof Error ? err.message : String(err))}），为避免丢失权限规则已拒绝启动 agy ACP`);
+    }
+  }
+  if (origExists) {
+    let raw: string;
+    try {
+      raw = readFileSync(origFile, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      throw new Error(`无法读取 ${origFile}（${code ?? (err instanceof Error ? err.message : String(err))}），为避免丢失权限规则已拒绝启动 agy ACP`);
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch {
+      throw new Error(`无法解析 ${origFile}，为避免丢失权限规则已拒绝启动 agy ACP`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${origFile} 格式无效，为避免丢失权限规则已拒绝启动 agy ACP`);
+    }
+    base = parsed as Record<string, unknown>;
+  }
+  let userPerms: Record<string, unknown> = {};
+  if (base.permissions !== undefined) {
+    if (!base.permissions || typeof base.permissions !== "object" || Array.isArray(base.permissions)) {
+      throw new Error(`${origFile} 中的 permissions 字段格式无效，已拒绝启动 agy ACP`);
+    }
+    userPerms = base.permissions as Record<string, unknown>;
+  }
+  for (const key of ["allow", "deny", "ask"] as const) {
+    const list = userPerms[key];
+    if (list !== undefined && (!Array.isArray(list) || list.some((x) => typeof x !== "string"))) {
+      throw new Error(`${origFile} 中的 permissions.${key} 格式无效，已拒绝启动 agy ACP`);
+    }
+  }
+  const userDeny = (userPerms.deny as string[] | undefined) ?? [];
+  const mergedDeny = [...userDeny];
+  const seen = new Set(userDeny);
+  for (const rule of deny) {
+    if (!seen.has(rule)) { seen.add(rule); mergedDeny.push(rule); }
+  }
+  const cliDir = join(terminalDir, "agy-acp");
+  mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+  const merged = { ...base, permissions: { ...userPerms, deny: mergedDeny } };
+  writeFileSync(join(cliDir, "settings.json"), `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
+  const rel = relative(canonicalPath(appDataDir), canonicalPath(cliDir));
+  if (!rel) throw new Error("agy ACP 终端配置目录不能与原配置目录相同");
+  return rel;
+}
+
 /** A word for sh, in single quotes. */
 const shWord = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
 
@@ -216,9 +309,22 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
   const keyed = (name: string) => { if (req.api) cmd = ["/bin/sh", "-c", ACP_KEYED, "sh", ctx.node, ctx.hookScript, name, ...cmd]; };
 
   switch (req.harness) {
-    case "agy":
+    case "agy": {
       // Its own folder where the terminal names one (`--gemini_dir`, AgentSwitch's AGENTSWITCH_AGY_HOME): the same store.
-      for (const a of plan.args) if (a.startsWith("--gemini_dir=")) cmd.push(a);
+      let geminiDirArg: string | null = null;
+      for (const a of plan.args) {
+        if (a.startsWith("--gemini_dir=")) { cmd.push(a); geminiDirArg = a.slice("--gemini_dir=".length); }
+      }
+      // Protected paths over ACP (user #4189, lead #4262): `agy acp` has no `--settings`, never calls client fs/terminal
+      // RPCs, and skips `session/request_permission` for in-cwd reads and in bypass mode. Pointing `--cli_dir_name` at a
+      // per-terminal folder under `ctx.dir` merges user `settings.json` (read-only) with our `permissions.deny` (0600,
+      // removed when the terminal ends) while keeping auth, conversations, brain, and MCP in `<geminiDir>`.
+      const deny = agySettingsDeny(plan.args);
+      if (deny.length) {
+        if (!ctx.dir) throw new Error("agy ACP 需要终端专属目录来写入受保护路径规则");
+        const geminiDir = geminiDirArg || agyGeminiDir(env);
+        cmd.push(`--cli_dir_name=${agyAcpCliDir(geminiDir, ctx.dir, deny)}`);
+      }
       // Its modes over ACP are default / accept-edits / plan (1.5.18): its own `auto` is refused there ("needs the OS
       // terminal sandbox"), so auto is accept-edits — edits without asking, a command still asks; bypass is no mode
       // but its flag. (Measured, acp-build/launch-spec.md §agy 4.)
@@ -233,6 +339,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       // conversation's file when given, not when inherited).
       kitEnv = false;
       break;
+    }
     case "opencode":
       // Over ACP it asks nothing unless its configuration says so (2.3.2, measured: in manual a command ran with no
       // request at all). In manual its commands, edits and fetches ask — in a configuration of this terminal's beside

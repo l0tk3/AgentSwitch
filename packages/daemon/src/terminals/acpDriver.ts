@@ -110,9 +110,12 @@ class Agent {
   private buf = "";
   private next = 1;
   private readonly waiting = new Map<number, Pending>();
+  private readonly stderrLines: string[] = [];
+  private stderrRest = "";
   onUpdate: (update: Json) => void = () => undefined;
   onAsk: (method: string, params: Json) => Promise<Json> = async () => { throw new Error("not supported"); };
   onExit: (code: number | null, signal: string | null) => void = () => undefined;
+  stderrTail(): readonly string[] { return this.stderrRest.trim() ? [...this.stderrLines, this.stderrRest.trim()] : this.stderrLines; }
 
   constructor(spec: AcpSpec) {
     const own = { ...process.env };
@@ -122,13 +125,16 @@ class Agent {
     this.child.stdout!.setEncoding("utf8");
     this.child.stdout!.on("data", (d: string) => this.read(d));
     this.child.stderr!.setEncoding("utf8");
-    let err = "";
     this.child.stderr!.on("data", (d: string) => {
-      err += d;
-      for (let i = err.indexOf("\n"); i >= 0; i = err.indexOf("\n")) {
-        const l = err.slice(0, i).trim();
-        err = err.slice(i + 1);
-        if (l && !quiet?.test(l)) line(`${DIM}${plain(l, 300)}${OFF}`);
+      this.stderrRest += d;
+      for (let i = this.stderrRest.indexOf("\n"); i >= 0; i = this.stderrRest.indexOf("\n")) {
+        const l = this.stderrRest.slice(0, i).trim();
+        this.stderrRest = this.stderrRest.slice(i + 1);
+        if (l) {
+          this.stderrLines.push(l);
+          if (this.stderrLines.length > 20) this.stderrLines.shift();
+          if (!quiet?.test(l)) line(`${DIM}${plain(l, 300)}${OFF}`);
+        }
       }
     });
     this.child.on("error", (e) => { line(`${RED}${plain(e.message)}${OFF}`); this.gone(null, null); });
@@ -481,10 +487,14 @@ async function main(): Promise<void> {
     if (spec.effort) await setOption("effort", spec.effort).catch((e: Error) => line(`${YELLOW}level ${plain(spec.effort)}: ${plain(e.message)}${OFF}`));
   } catch (e) {
     loading = false;
-    line(`${RED}ACP: ${plain(e instanceof Error ? e.message : e, 600)}${OFF}`);
+    const unsupportedCliDir = agent.stderrTail().some((l) => /flags provided but not defined:.*cli_dir_name/i.test(l));
+    const msg = unsupportedCliDir
+      ? "当前 agy 版本不支持 --cli_dir_name，无法在 ACP 下保护敏感路径，请升级 agy 或关闭 agy 的 ACP 开关"
+      : `ACP: ${plain(e instanceof Error ? e.message : e, 600)}`;
+    line(`${RED}${msg}${OFF}`);
     // Not signed in: over ACP there is no sign-in screen of the agent's. Said, so the terminal's end is understood.
-    if (/authenticat|sign.?in|log.?in|unauthori/i.test(String(e instanceof Error ? e.message : e))) line("这个 agent 还没有登录。ACP 下没有它自己的登录界面：先在「设置 › Profiles」里为这个配置登录（或关掉它的 ACP 开关开一个终端登录），再开会话。");
-    await tell("AcpTurnEnd", { error: `ACP: ${plain(e instanceof Error ? e.message : e, 600)}`, start: true });
+    if (!unsupportedCliDir && /authenticat|sign.?in|log.?in|unauthori/i.test(String(e instanceof Error ? e.message : e))) line("这个 agent 还没有登录。ACP 下没有它自己的登录界面：先在「设置 › Profiles」里为这个配置登录（或关掉它的 ACP 开关开一个终端登录），再开会话。");
+    await tell("AcpTurnEnd", { error: msg, start: true });
     finish(1);
     return;
   }
