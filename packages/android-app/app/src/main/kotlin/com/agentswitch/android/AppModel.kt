@@ -616,18 +616,9 @@ class AppModel(
      * [asked] is the Mac the call went to: what an earlier one still answers after a switch (that this phone is not
      * paired with it, say) is not said of the one that is connected now.
      */
-    fun handle(error: Throwable, asked: AgentSwitchAPI?) {
-        if (error is CancellationException || asked !== api) return
-        if (error is APIError) {
-            if (error == APIError.Unauthorized) {
-                connection = ConnectionState.Unauthorized
-                banner = error.message
-                return
-            }
-            if (error.isNetworkFailure) return
-        }
-        banner = error.message ?: error.javaClass.simpleName
-    }
+    fun handle(error: Throwable, asked: AgentSwitchAPI?) = errors.handle(error, asked)
+
+    private val errors = MacErrors({ api }, { connection = ConnectionState.Unauthorized; banner = it }, { banner = it })
 
     /**
      * The sample screens (a debug build's `uiDemo`): a paired Mac and a connection that were never made, no network.
