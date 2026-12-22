@@ -165,9 +165,8 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     val trust = remember { FolderTrust() }
     val trustBox = trust.box(agent, folder)
     LaunchedEffect(agent, folder.trim(), model.api) {
-        // A moment after typing stops.
-        delay(250)
-        model.api?.let { trust.ask(it, agent, folder) }
+        val asked = model.api ?: return@LaunchedEffect
+        trust.askSoon(asked, agent, folder) { model.session == opened && model.api === asked }
     }
     var confirmBypass by remember { mutableStateOf(false) }
     var modelMenu by remember { mutableStateOf<Rect?>(null) }
@@ -213,10 +212,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
 
     fun start() {
         if (model.session != opened) return
-        // As the fields are at this tap, not as they were last drawn.
-        val box = trust.box(agentKept.value, folderKept.value)
-        if (NewSessionTrust.blocks(box, trust.ticked)) return
-        val trusted = NewSessionTrust.request(box, trust.ticked)
+        val trusted = (trust.go(agent, folder, agentKept.value, folderKept.value) ?: return).trust
         forRoom?.let { take ->
             take(NewTerminalRequest(harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null }, effort = effortId.ifEmpty { null }, mode = "bypass", profile = chosenProfile, trust = trusted))
             back()
@@ -229,7 +225,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
                 val terminal = api.createTerminal(
                     NewTerminalRequest(
                         harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null },
-                        effort = effortId.ifEmpty { null }, mode = mode, profile = chosenProfile, trust = trusted,
+                        effort = effortId.ifEmpty { null }, mode = modeKept.value, profile = chosenProfile, trust = trusted,
                     ),
                 )
                 // Started on the Mac it was asked of; another one shown meanwhile lists no terminal of it.

@@ -11,7 +11,9 @@ import com.agentswitch.kit.api.NewSessionTrust.Box
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /** What the Mac says of a folder is said of that folder and that agent only. */
@@ -62,5 +64,36 @@ class FolderTrustTest {
         trust.ask(mac.api, "codex", "  ")
         assertTrue(mac.asked.isEmpty())
         assertEquals(Box.Hidden, trust.box("codex", " "))
+    }
+
+    /** A tap that comes before the sheet is drawn again (review #4563). */
+    @Test
+    fun aTapStartsOnlyWhatIsInTheFields() = runBlocking {
+        val mac = Mac()
+        val trust = FolderTrust()
+        trust.ask(mac.api, "codex", "/A")
+        trust.ticked = false
+        assertEquals(FolderTrust.Go(false), trust.go("codex", "/A", "codex", "/A "))
+        for ((agent, folder) in listOf("codex" to "", "codex" to "  ", "opencode" to "/A", "codex" to "/B", "pi" to "/A"))
+            assertEquals(null, trust.go("codex", "/A", agent, folder), "$agent $folder")
+        // Drawn with it, and not known yet.
+        assertEquals(null, trust.go("codex", "/B", "codex", "/B"))
+        assertEquals(FolderTrust.Go(null), trust.go("opencode", "/A", "opencode", "/A"))
+        trust.ticked = true
+        assertEquals(FolderTrust.Go(null), trust.go("codex", "/A", "codex", "/A"))
+        assertEquals(null, trust.go("codex", "", "codex", ""))
+    }
+
+    @Test
+    fun anotherMacChosenWhileTypingRestsIsNotAsked() = runBlocking {
+        val a = Mac()
+        val trust = FolderTrust()
+        var now = true
+        val waits = launch(start = CoroutineStart.UNDISPATCHED) { trust.askSoon(a.api, "codex", "/A") { now } }
+        now = false
+        waits.join()
+        assertTrue(a.asked.isEmpty())
+        trust.askSoon(a.api, "codex", "/A") { true }
+        assertEquals(1, a.asked.size)
     }
 }
