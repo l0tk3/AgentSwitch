@@ -9,12 +9,15 @@ public struct TerminalSettings: Codable, Equatable, Sendable {
 }
 
 public enum BypassAllow {
-    /// Not "safe": what is checked is whether it deletes, no more.
-    public static let title = "Auto-Allow Commands That Don't Delete"
+    /// What is found, not what is so: only the command's words are looked at (review #4685, #4687).
+    public static let title = "Auto-Allow Commands With No Detected Deletion"
     /// Said whether it is on or off: the user reads it before switching it on.
-    public static let says = "Claude Code still asks about some commands in Bypass. When this is on, those that show no deletion run without asking. Commands that may delete, or can't be read for certain, still ask. Overwritten files and what a script does inside aren't checked."
+    public static let says = "Claude Code still asks about some commands in Bypass. When this is on, AgentSwitch allows those where it finds no sign of deletion. It only looks at the command's text, so it can miss one. Overwritten files and what scripts do aren't checked."
     public static let unread = "Couldn't read this setting: "
+    /// Refused by the service.
     public static let unset = "Couldn't change this setting: "
+    /// No clear answer: it may have been taken, or be taken yet.
+    public static let unsure = "Couldn't confirm this change. Reopen Agents to check."
 }
 
 public extension DaemonClient {
@@ -27,58 +30,87 @@ public extension DaemonClient {
     }
 }
 
-/// The switch as Settings shows it, of one node. What it shows is what the service said last, never what was hoped for:
-/// after a change with no clear answer it is read again, and with no answer to that either there is no switch to show.
+/// The switch of each node ("" this Mac) as Settings shows it, kept by the app past the page: a page made anew, its node
+/// left and come back to, knows a change still on its way and reads after it (review #4687). What it shows is what the
+/// service said last, never what was hoped for: after a change with no clear answer it is read again, and with no answer
+/// to that either there is no switch to show.
 @MainActor @Observable
 public final class BypassAllowHolder {
-    /// nil: not read, or not known any more.
-    public private(set) var on: Bool?
-    /// The way it is being set, until answered: the switch waits.
-    public private(set) var setting: Bool?
-    /// The node's service is from before it (404): nothing is shown.
-    public private(set) var unsupported = false
-    public private(set) var problem: String?
-    /// Counts what was asked: an answer to one before the last is not taken.
-    @ObservationIgnored private var asked = 0
+    public struct State: Equatable, Sendable {
+        /// nil: not read, or not known any more.
+        public var on: Bool?
+        /// The way it is being set, until answered: the switch waits.
+        public var setting: Bool?
+        /// The node's service is from before it (404): nothing is shown.
+        public var unsupported = false
+        public var problem: String?
+        public init() {}
+    }
+
+    private var states: [String: State] = [:]
+    @ObservationIgnored private var changing: [String: Task<Void, Never>] = [:]
+    /// Counts what was asked of each node: an answer to one before the last is not taken.
+    @ObservationIgnored private var asked: [String: Int] = [:]
 
     public init() {}
 
-    public func load(_ client: DaemonClient) async {
-        guard setting == nil else { return }
-        asked += 1
-        let mine = asked
+    public func state(_ node: String) -> State { states[node] ?? State() }
+
+    /// Read from `node`, after any change on its way to it.
+    public func load(_ node: String, _ client: DaemonClient) async {
+        await changing[node]?.value
+        guard !Task.isCancelled, changing[node] == nil else { return }
+        let mine = next(node)
         do {
             let got = try await client.terminalSettings()
-            guard asked == mine else { return }
-            on = got.bypassAllow
-            unsupported = false
-            problem = nil
+            guard asked[node] == mine else { return }
+            var now = State()
+            now.on = got.bypassAllow
+            states[node] = now
         } catch {
-            guard asked == mine, !Task.isCancelled else { return }
-            on = nil
-            unsupported = RoomSettingsHolder.predates(error)
-            problem = unsupported ? nil : BypassAllow.unread + Self.why(error)
+            guard asked[node] == mine, !Task.isCancelled else { return }
+            var now = State()
+            now.unsupported = RoomSettingsHolder.predates(error)
+            now.problem = now.unsupported ? nil : BypassAllow.unread + Self.why(error)
+            states[node] = now
         }
     }
 
-    public func set(_ want: Bool, _ client: DaemonClient) async {
-        guard let now = on, now != want, setting == nil else { return }
-        asked += 1
-        setting = want
-        problem = nil
-        do {
-            on = try await client.setTerminalSettings(.init(bypassAllow: want)).bypassAllow
-            setting = nil
-        } catch {
-            // It may have been taken all the same.
-            on = try? await client.terminalSettings().bypassAllow
-            setting = nil
-            if on != want { problem = BypassAllow.unset + Self.why(error) }
+    /// Set on `node`: known to be on its way from the click on.
+    @discardableResult
+    public func set(_ want: Bool, on node: String, _ client: DaemonClient) -> Task<Void, Never>? {
+        guard let now = states[node]?.on, now != want, changing[node] == nil else { return nil }
+        _ = next(node)
+        states[node]?.setting = want
+        states[node]?.problem = nil
+        let task = Task {
+            var now = State()
+            do { now.on = try await client.setTerminalSettings(.init(bypassAllow: want)).bypassAllow } catch {
+                // It may have been taken all the same.
+                now.on = try? await client.terminalSettings().bypassAllow
+                if now.on == nil || (now.on != want && !Self.refused(error)) { now.problem = BypassAllow.unsure }
+                else if now.on != want { now.problem = BypassAllow.unset + Self.why(error) }
+            }
+            states[node] = now
+            changing[node] = nil
         }
+        changing[node] = task
+        return task
     }
 
     /// The design preview's.
-    public func demo(_ on: Bool) { self.on = on }
+    public func demo(_ on: Bool) { states[""] = { var s = State(); s.on = on; return s }() }
+
+    private func next(_ node: String) -> Int { asked[node, default: 0] += 1; return asked[node]! }
+
+    /// The service said no: nothing was changed.
+    private static func refused(_ error: Error) -> Bool {
+        switch error as? DaemonError {
+        case .http(let status, _)?: (400..<500).contains(status)
+        case .notSupported?, .gone?: true
+        default: false
+        }
+    }
 
     private static func why(_ error: Error) -> String { (error as? DaemonError)?.reason ?? error.localizedDescription }
 }

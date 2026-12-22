@@ -93,6 +93,8 @@ final class AppModel {
     /// The rooms' settings of the node Settings › Channels shows (lead #2493), kept past the page: a change on its way
     /// is still known when the page is made anew.
     let roomSettings = RoomSettingsHolder()
+    /// Each node's Auto-Allow in Bypass (Settings › Agents), kept past the page as those are (review #4687).
+    let bypassAllow = BypassAllowHolder()
     /// The newest release, looked for every six hours and offered in the window and the menu (lead #3512).
     let releases = ReleaseUpdates(defaults: .standard)
     /// The device list has been read at least once; until then the checklist and the first-run wizard do not know

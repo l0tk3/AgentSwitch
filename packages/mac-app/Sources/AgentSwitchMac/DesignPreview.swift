@@ -41,6 +41,14 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Keep Terminals Running) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "bypass" {
+                    model.bypassAllow.demo(true)
+                    for (name, look) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                        try await renderSheet(Form { BypassAllowSection() }.settingsForm().frame(width: 640, height: 200), model: model, appearance: NSAppearance(named: look), to: directory.appendingPathComponent("settings-agents-bypass-\(name).png"))
+                    }
+                    FileHandle.standardError.write(Data("design preview (Bypass) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "newsession" {
                     try await MainWindowPreview.renderNewSession(model: model, into: directory)
                     FileHandle.standardError.write(Data("design preview (a channel's new session) written to \(directory.path)\n".utf8))
@@ -433,9 +441,8 @@ enum DesignPreview {
         try await renderSheet(Form { AcpSection() }.formStyle(.grouped).frame(width: 640, height: 420), model: model, appearance: appearance, to: file("settings-agents-acp"))
         BypassAllowSection.demo = true
         defer { BypassAllowSection.demo = nil }
-        let bypass = BypassAllowHolder()
-        bypass.demo(true)
-        try await renderSheet(Form { BypassAllowSection(holder: bypass) }.formStyle(.grouped).frame(width: 640, height: 200), model: model, appearance: appearance, to: file("settings-agents-bypass"))
+        model.bypassAllow.demo(true)
+        try await renderSheet(Form { BypassAllowSection() }.formStyle(.grouped).frame(width: 640, height: 200), model: model, appearance: appearance, to: file("settings-agents-bypass"))
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents"))
         model.loadDemoAgents(fresh: true)
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents-fresh"))
