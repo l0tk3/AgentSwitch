@@ -35,6 +35,7 @@ import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.terminals.NowLine
 import com.agentswitch.android.terminals.TerminalPage
+import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RecordItem
 import com.agentswitch.kit.api.RetryLedger
@@ -137,7 +138,12 @@ class SeatTurn(
                 stale = null
                 return
             }
-            val fresh = api.lastTurn(now.harness, session, previous = read)
+            // A session just begun has no record until something is said in it: nothing done yet, not a fault. One that
+            // was read and is gone since is said below (stale).
+            val fresh = try { api.lastTurn(now.harness, session, previous = read) } catch (e: APIError.Http) {
+                if (e.status != 404 || e.detail != "no such session" || shown?.items?.isNotEmpty() == true) throw e
+                TurnRead(now.harness, session, emptyList(), cut = false)
+            }
             // Kept only while its terminal is still in that session.
             if (!live() || info?.agentSessionId != session) return
             read = fresh

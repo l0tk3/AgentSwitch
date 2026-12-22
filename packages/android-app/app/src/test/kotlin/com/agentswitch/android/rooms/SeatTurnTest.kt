@@ -33,6 +33,9 @@ class SeatTurnTest {
         var inputLost = false
         var refusal: Pair<Int, String>? = null
 
+        /** What the session's routes answer in place of its record. */
+        var recordRefusal: Pair<Int, String>? = null
+
         /** Holds the answer of the next path that ends so. */
         val gates = HashMap<String, CompletableDeferred<Unit>>()
         val asked = mutableListOf<String>()
@@ -50,6 +53,7 @@ class SeatTurnTest {
                 else -> """{"room":{"id":"r","name":"dev","lastSeq":0,"readSeq":0},"seats":[{"handle":"a","terminal":"t1","state":"idle"${failedAt?.let { ""","failed":{"at":$it,"line":"529","session":"s1"}""" } ?: ""}}],"messages":[]}"""
             }
             gates.entries.firstOrNull { path.endsWith(it.key) }?.value?.await()
+            recordRefusal?.takeIf { path.startsWith("/sessions/") }?.let { (status, words) -> return words.toByteArray() to HTTPResponse(status, mapOf("Content-Type" to "application/json")) }
             refusal?.takeIf { path.endsWith("/retry") }?.let { (status, words) -> return words.toByteArray() to HTTPResponse(status, mapOf("Content-Type" to "application/json")) }
             return body.toByteArray() to HTTPResponse(200, mapOf("Content-Type" to "application/json"))
         }
@@ -70,6 +74,29 @@ class SeatTurnTest {
     private val seat = RoomSeat(handle = "a", terminal = "t1", stateName = "idle", failed = RoomSeat.Failed(at = 7, line = "529", session = RoomSeat.Failed.Session("s1")))
     private fun run(body: suspend CoroutineScope.(Mac, Phone) -> Unit) = runBlocking { withTimeout(5_000) { val mac = Mac(); body(mac, Phone(mac, this)) } }
     private suspend fun settle() = repeat(50) { yield() }
+
+    /** A member just seated, nothing said to it yet: its session has no record, which is no fault (lead #4440). */
+    @Test
+    fun aSessionWithNothingSaidYetHasDoneNothing() = run { mac, phone ->
+        val card = phone.card()
+        mac.recordRefusal = 404 to """{"error":"no such session"}"""
+        card.look()
+        assertEquals(null, card.problem)
+        assertEquals(emptyList(), card.shown?.items)
+        // Something said: its turn. The record gone after that is said, over what was read.
+        mac.recordRefusal = null
+        card.look()
+        assertEquals(1, card.shown?.items?.size)
+        mac.recordRefusal = 404 to """{"error":"no such session"}"""
+        card.look()
+        assertEquals(1, card.shown?.items?.size)
+        assertTrue(card.stale != null)
+        // Any other refusal is one.
+        val other = phone.card()
+        mac.recordRefusal = 500 to """{"error":"broken"}"""
+        other.look()
+        assertEquals("broken", other.problem)
+    }
 
     @Test
     fun retryIsAskedOnceWhileItIsOnItsWay() = run { mac, phone ->
