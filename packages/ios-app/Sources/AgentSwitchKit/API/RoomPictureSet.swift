@@ -36,14 +36,16 @@ public struct RoomPictureSet: Equatable, Identifiable, Sendable {
     /// A picture drawn small in the message `seq`.
     public static func zoomID(seq: Int, path: String) -> String { "\(seq)|\(path)" }
 
-    /// The pictures of `messages` (deleted ones left out), opened on `tapped` in the message `tappedIn`. A picture sent
+    /// The pictures shown under `messages` (deleted ones left out) — those they came with and those their words name, read
+    /// from the folder their writer works in (`cwd`, by handle; lead #4225) — opened on `tapped` in the message `tappedIn`. A picture sent
     /// again is paged through once, where it first was — as the one tapped, when it is (review #1064, #1106: its sender
     /// and time, and where it opens out of, even from a topic's reply the room has not).
-    public static func of(_ messages: [RoomMessage], tapped: String, in tappedIn: RoomMessage? = nil) -> RoomPictureSet {
+    public static func of(_ messages: [RoomMessage], tapped: String, in tappedIn: RoomMessage? = nil,
+                          cwd: (String) -> String? = { _ in nil }) -> RoomPictureSet {
         var all: [Item] = []
         var place: [String: Int] = [:]
         for message in messages where !message.deleted {
-            for file in message.files where RoomMessage.isPicture(file) && place[file] == nil {
+            for file in RoomTextFiles.shown(under: message, cwd: cwd(message.from)) where RoomMessage.isPicture(file) && place[file] == nil {
                 place[file] = all.count
                 all.append(Item(path: file, from: message.from, at: message.at, seq: message.seq))
             }

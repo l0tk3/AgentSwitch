@@ -394,13 +394,13 @@ struct RoomPage: View {
         // The pictures large, paged through (user #813): on the first; on the second; zoomed.
         case "roompicture", "roompicturepage", "roompicturezoom":
             if let m = model.roomMessages.first(where: { $0.files.contains(where: RoomMessage.isPicture) }), let first = m.files.first(where: RoomMessage.isPicture) {
-                viewing = RoomPictureSet.of(model.roomMessages, tapped: first, in: m)
+                viewing = RoomPictureSet.of(model.roomMessages, tapped: first, in: m, cwd: { model.detail?.cwd(of: $0) })
             }
         // Opened out of the last picture as a tap would (user #978), then closed into it, or paged back first.
         case "roompictureopen", "roompictureback":
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 if let m = model.roomMessages.last(where: { $0.files.contains(where: RoomMessage.isPicture) }), let last = m.files.last(where: RoomMessage.isPicture) {
-                    openRoomPictures(RoomPictureSet.of(model.roomMessages, tapped: last, in: m), into: $viewing)
+                    openRoomPictures(RoomPictureSet.of(model.roomMessages, tapped: last, in: m, cwd: { model.detail?.cwd(of: $0) }), into: $viewing)
                 }
             }
         // The talk where topics are: a closed one's line, a foot, a reply sent to the room as well.
@@ -766,7 +766,7 @@ struct RoomPage: View {
                                        fromTopic: m.alsoRoom ? m.topic.map { n in RoomTopicWords.title(model.message(n), n: n, detail: detail) } : nil,
                                        openTopic: { openTopic = $0 },
                                        topicOf: { topicRoot(of: $0, detail: detail) },
-                                       viewPicture: { openRoomPictures(RoomPictureSet.of(model.roomMessages, tapped: $1, in: $0), into: $viewing) },
+                                       viewPicture: { openRoomPictures(RoomPictureSet.of(model.roomMessages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
                                        seen: { withAnimation(.easeOut(duration: 0.8)) { _ = seenForMe.insert(m.seq) } },
                                        outgoing: waitingOne, rooms: app.rooms)
                             .opacity(flight?.row.id == row.id ? 0 : 1)
@@ -1296,7 +1296,7 @@ struct RoomMessageRow: View {
                     }
                     // With the files it came with, those its words name (a picture by its path, a Markdown link's file),
                     // read from where its writer works (§9.3, user #934).
-                    let files = m.deleted ? [] : m.files + RoomTextFiles.paths(in: m.text, cwd: detail.seats.first { $0.handle == m.from }?.card?.cwd).filter { !m.files.contains($0) }
+                    let files = RoomTextFiles.shown(under: m, cwd: detail.cwd(of: m.from))
                     if !files.isEmpty { RoomMessageFiles(room: detail.room.id, folder: detail.folder, paths: files, seq: m.seq, showInFiles: openFile, viewPicture: viewPicture.map { view in { view(m, $0) } }, swiping: { swiping }) }
         }
         .padding(.horizontal, classic ? 11 : 10).padding(.vertical, classic ? 7 : 6)

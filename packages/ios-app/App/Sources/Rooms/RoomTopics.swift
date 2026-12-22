@@ -635,7 +635,7 @@ struct RoomTopicPage: View {
                        // An answer said in the room, or a reply sent there as well (user #725).
                        inRoom: row.message.seq != model.topic && (row.message.topic == nil || row.message.alsoRoom),
                        // Paged through: the topic's pictures as this page has them, not the room's.
-                       viewPicture: { openRoomPictures(RoomPictureSet.of(model.shown(with: app.rooms.said[model.room] ?? []), tapped: $1, in: $0), into: $viewing) },
+                       viewPicture: { openRoomPictures(RoomPictureSet.of(model.shown(with: app.rooms.said[model.room] ?? []), tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
                        outgoing: outgoing, rooms: app.rooms)
     }
 

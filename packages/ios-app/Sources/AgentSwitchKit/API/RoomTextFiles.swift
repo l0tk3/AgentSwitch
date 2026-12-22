@@ -37,6 +37,12 @@ public enum RoomTextFiles {
         return out
     }
 
+    /// The files shown under `message`: those it came with, then those its words name; none under a deleted one. What is
+    /// paged through is these too (`RoomPictureSet`, lead #4225).
+    public static func shown(under message: RoomMessage, cwd: String?) -> [String] {
+        message.deleted ? [] : message.files + paths(in: message.text, cwd: cwd).filter { !message.files.contains($0) }
+    }
+
     public static func isPicture(_ path: String) -> Bool { pictureKinds.contains((path as NSString).pathExtension.lowercased()) }
 
     /// `raw` as a whole path: as it is, or under `cwd`; nil for an address, `~`, or what does not look like a path.
@@ -59,4 +65,9 @@ public enum RoomTextFiles {
         guard !parts.isEmpty else { return nil }
         return "/" + parts.joined(separator: "/")
     }
+}
+
+extension RoomDetail {
+    /// The folder member `handle` works in, where a path in its words is read from.
+    public func cwd(of handle: String) -> String? { seats.first { $0.handle == handle }?.card?.cwd }
 }
