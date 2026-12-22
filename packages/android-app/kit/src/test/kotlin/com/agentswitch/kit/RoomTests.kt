@@ -710,6 +710,14 @@ class RoomTests {
         // Waiting on the user for what the service names.
         assertEquals("@web 未读 · agy 在请你打分", line(room("waiting", "\"agy 在请你打分\"", "queued")))
 
+        // Its card's Asks line says the same thing: said once there (review #4536).
+        val rating = room("waiting", "\"agy 在请你打分\"", "queued").seat("web")!!
+        assertEquals("agy 在请你打分", rating.waitingSays)
+        assertEquals("agy 在请你打分", rating.blockedOnCard)
+        assertNull(rating.copy(asks = com.agentswitch.kit.api.SeatAsks(title = "agy 在请你打分")).blockedOnCard)
+        assertNull(held.seat("web")!!.waitingSays)
+        assertEquals("打不进去：输入框里有字", held.seat("web")!!.copy(asks = com.agentswitch.kit.api.SeatAsks(title = "别的")).blockedOnCard)
+
         // At work, nothing said, given already, or ended: as before.
         assertEquals("@web 未读 · Queued", line(room("busy", "\"输入框里有字\"", "queued")))
         for (none in listOf("null", "\"\"")) assertEquals("@web 未读 · Sent", line(room("idle", none, "sent")))

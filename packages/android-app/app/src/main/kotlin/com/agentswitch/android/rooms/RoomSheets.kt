@@ -141,9 +141,9 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text("@${seat.handle}", color = Theme.ink, style = if (classic) plain(15, FontWeight.SemiBold) else mono(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Row {
-            Text(seat.state?.word(look) ?: "—", color = seat.state.wordColor(), style = mono(11), maxLines = 1)
+            Text(seat.waitingSays ?: seat.state?.word(look) ?: "—", color = seat.state.wordColor(), style = mono(11), maxLines = 1)
             // Why a message cannot be given to it now, its reason alone: the row is narrow, the card says it whole.
-            if (seat.blockedSays != null) Text(" · ${seat.sayBlocked}", color = if (seat.mark == SeatState.Mark.Amber) Theme.waiting else Theme.secondaryInk, style = mono(11), maxLines = 1)
+            if (seat.blockedSays != null && seat.waitingSays == null) Text(" · ${seat.sayBlocked}", color = if (seat.mark == SeatState.Mark.Amber) Theme.waiting else Theme.secondaryInk, style = mono(11), maxLines = 1)
             if (seat.canAdd) Text(" · Admin", color = Theme.secondaryInk, style = mono(11), maxLines = 1)
             if (seat.muted) Text(" · 禁言", color = Theme.waiting, style = mono(11), maxLines = 1)
             seat.unread?.takeIf { it > 0 }?.let { Text(" · $it 未读", color = Theme.secondaryInk, style = mono(11), maxLines = 1) }
@@ -232,7 +232,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
             }
             line("State", if (gone) "Left" else seat.state?.word(look) ?: "—", color = if (gone) Theme.secondaryInk else seat.state.wordColor())
             // A message for it waits: for what (the service's `sayBlocked`), in a line that shows it whole.
-            if (!gone) seat.blockedSays?.let { why ->
+            if (!gone) seat.blockedOnCard?.let { why ->
                 FormRow { Text(why, Modifier.weight(1f), color = if (seat.mark == SeatState.Mark.Amber) Theme.waiting else Theme.secondaryInk, style = plain(14)) }
             }
             if (seat.noKit) line("Kit", "No Kit", color = Theme.waiting)

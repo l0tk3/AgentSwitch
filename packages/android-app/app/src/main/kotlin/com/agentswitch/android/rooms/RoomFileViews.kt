@@ -115,6 +115,7 @@ import com.agentswitch.kit.api.FileRefusal
 import com.agentswitch.kit.api.FileSize
 import com.agentswitch.kit.api.RoomFilePath
 import com.agentswitch.kit.design.PixelIcon
+import com.agentswitch.kit.api.MacFileSource
 import com.agentswitch.kit.api.maxFileDownload
 import com.agentswitch.kit.api.roomFileContent
 import com.agentswitch.kit.design.PixelArt
@@ -175,24 +176,7 @@ suspend fun RoomPageModel.picture(app: AppModel, path: String): Bitmap? {
     val era = RoomPictures.era
     RoomPictures.get(id, path)?.let { return it }
     try {
-        val data = demoBytes[path] ?: run {
-            val api = app.api
-            val under = RoomFilePath.under(folder, path)
-            if (api != null && under != null) {
-                try {
-                    api.roomFileContent(id, under)
-                } catch (e: APIError.Http) {
-                    // Too large is too large; a Mac from before the room's route may still give it as one of its files.
-                    if (e.status == 413) throw e
-                    (app.fileSource ?: throw e).fileThumbnail(path)
-                }
-            } else {
-                // Elsewhere: through the room first — a file a message came with, or one under a member's folder, which
-                // the room gives whatever this phone may read of the Mac's other files (§9.3, user #934).
-                val viaRoom = if (api == null) null else try { api.roomFileContent(id, path) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-                viaRoom ?: (app.fileSource ?: return null).fileThumbnail(path)
-            }
-        }
+        val data = demoBytes[path] ?: pictureBytes(app.api, app.fileSource, path) ?: return null
         val bitmap = withContext(Dispatchers.Default) { ImagePrep.decode(data, RoomPictures.side) }
         if (past) return null
         if (bitmap == null) { noPicture[path] = true; return null }
@@ -201,11 +185,35 @@ suspend fun RoomPageModel.picture(app: AppModel, path: String): Bitmap? {
     } catch (e: CancellationException) {
         throw e
     } catch (e: APIError.Http) {
-        noPicture[path] = true
+        if (!past) noPicture[path] = true
         return null
     } catch (_: Exception) {
         return null
     }
+}
+
+/**
+ * A picture's bytes: through the room, else as one of the Mac's files. [api] and [source] are the Mac's asked first, both
+ * of them: its answer may come after another is chosen, and that one is not asked for a path of this one (review #4552).
+ * Null then, and with nothing to ask.
+ */
+internal suspend fun RoomPageModel.pictureBytes(api: AgentSwitchAPI?, source: MacFileSource?, path: String): ByteArray? {
+    val under = RoomFilePath.under(folder, path)
+    if (api != null && under != null) {
+        try {
+            return api.roomFileContent(id, under)
+        } catch (e: APIError.Http) {
+            if (past) return null
+            // Too large is too large; a Mac from before the room's route may still give it as one of its files.
+            if (e.status == 413) throw e
+            return (source ?: throw e).fileThumbnail(path)
+        }
+    }
+    // Elsewhere: through the room first — a file a message came with, or one under a member's folder, which the room
+    // gives whatever this phone may read of the Mac's other files (§9.3, user #934).
+    val viaRoom = if (api == null) null else try { api.roomFileContent(id, path) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+    if (viaRoom != null) return viaRoom
+    return if (past) null else source?.fileThumbnail(path)
 }
 
 /** Opens one of a room's files in a sheet over the page. */
@@ -314,6 +322,7 @@ internal suspend fun RoomPageModel.fetchWhole(app: AppModel, path: String, file:
         under != null -> api.roomFileContent(id, under)
         else -> try { api.roomFileContent(id, path) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }
+    if (past) throw APIError.Unreachable
     if (bytes != null) withContext(Dispatchers.IO) { file.writeBytes(bytes) }
     else (source ?: throw APIError.Unreachable).downloadFile(path, file, progress)
 }

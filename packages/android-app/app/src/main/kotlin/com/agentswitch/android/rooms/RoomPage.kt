@@ -1014,8 +1014,20 @@ private fun MentionPicker(offers: List<String>, seats: List<RoomSeat>, pick: (St
                 if (handle == RoomSeat.all) Spacer(Modifier.size(18.dp)) else RoomAvatarView(seat, handle = handle, side = 18.dp)
                 Text("@$handle", color = Theme.ink, style = if (classic) plain(14, FontWeight.SemiBold) else mono(14, FontWeight.SemiBold), maxLines = 1)
                 Text(
-                    if (handle == RoomSeat.all) "全体，只有你能用"
-                    else listOfNotNull(seat?.card?.let { RoomArt.agentName(it.agent) }, seat?.state?.word(LocalLook.current), seat?.blockedSays, if (seat?.muted == true) "已禁言" else null).joinToString(" · "),
+                    androidx.compose.ui.text.buildAnnotatedString {
+                        if (handle == RoomSeat.all) { append("全体，只有你能用"); return@buildAnnotatedString }
+                        // What it waits on the user for comes first, in amber: the line is one, its end is what is cut.
+                        val waits = seat?.waitingSays
+                        if (waits != null) {
+                            pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting)); append(waits); pop()
+                        }
+                        val rest = listOfNotNull(
+                            seat?.card?.let { RoomArt.agentName(it.agent) }, if (waits == null) seat?.state?.word(LocalLook.current) else null,
+                            if (waits == null) seat?.blockedSays else null, if (seat?.muted == true) "已禁言" else null,
+                        ).joinToString(" · ")
+                        if (waits != null && rest.isNotEmpty()) append(" · ")
+                        append(rest)
+                    },
                     Modifier.weight(1f), color = Theme.secondaryInk, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 seat?.card?.color?.let { ProfileDot(it) }

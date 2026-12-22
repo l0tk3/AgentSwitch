@@ -214,6 +214,12 @@ data class RoomSeat(
             }
         }
 
+    /** Waiting on the user for what the service names: said in place of `Waiting`, before all else (the Mac's list). */
+    val waitingSays: String? get() = if (state == SeatState.Waiting) blockedSays else null
+
+    /** [blockedSays] for its card, unless the card's `Asks` line says the same (review #4536). */
+    val blockedOnCard: String? get() = blockedSays?.takeIf { it != asks?.title }
+
     /** How its mark is drawn: as what waits on the user while it is held at rest, else as its state. */
     val mark: SeatState.Mark? get() = if (sayHeld) SeatState.Mark.Amber else state?.mark
 
