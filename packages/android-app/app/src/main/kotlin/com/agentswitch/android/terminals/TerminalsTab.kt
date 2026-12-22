@@ -154,6 +154,9 @@ private class RestartSaid(val head: String, val message: String, val session: In
 
 private class Elsewhere(val session: SessionSummary, val app: String, val mode: String?, val folder: String?)
 
+/** `Resume As` another profile, asked first: its old context goes along (lead #4183); `mac`: the Mac it was asked on. */
+private class ContextTransfer(val session: SessionSummary, val profile: String, val name: String, val mac: Int)
+
 /** A folder a line sits in, and where that folder's own line falls. */
 private class Within(val key: String, val at: Int)
 
@@ -220,6 +223,9 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
 
     /** A session last run in bypass, asked about before it goes on. */
     var bypassResume by mutableStateOf<SessionSummary?>(null)
+
+    /** A `Resume As` waiting for the user's yes to take the old context along. */
+    var contextTransfer by mutableStateOf<ContextTransfer?>(null)
 
     /** The profile named for a session being continued (`Resume As`), by the session's id. */
     private val resumeAs = HashMap<String, String?>()
@@ -390,7 +396,7 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
             items.add(PixelBox.Action("Resume") { scope.launch { resume(s) } })
             // Under another profile than the one it last ran under (docs/profiles-v0.md §3.3), where the agent has more than the Mac's own.
             model.terminals.profiles[s.harness]?.takeIf { it.several }?.let { choices ->
-                for (p in choices.profiles) if (p.id != (s.profile ?: "default")) items.add(PixelBox.Action("Resume As ${p.name}") { scope.launch { resume(s, profile = p.id) } })
+                for (p in choices.profiles) if (p.id != (s.profile ?: "default")) items.add(PixelBox.Action("Resume As ${p.name}") { contextTransfer = ContextTransfer(s, p.id, p.name, model.session) })
             }
         }
         // Its folder on the Files tab, as on the Mac's list (docs/files-v0.md §12.4).
@@ -569,6 +575,7 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
         val api = model.api ?: return
         // `Resume As`: the profile named is kept through the questions that may come in between (its mode, a fork,
         // another folder), each of which comes back here; asked afresh, what was named before is let go.
+        // Another profile is only named once the user said yes to taking the old context along (`contextTransfer`).
         if (chosen == null && !fork && folder == null) resumeAs[s.id] = profile
         val named = resumeAs[s.id]
         if (s.mode == "bypass" && chosen == null) {
@@ -580,7 +587,7 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
             val mode = chosen ?: s.mode
             val request = ResumeTerminalRequest(
                 harness = s.harness, cwd = s.cwd, agentSessionId = s.sessionId, title = s.title.ifEmpty { null },
-                mode = mode, fork = if (fork) true else null, profile = named,
+                mode = mode, fork = if (fork) true else null, profile = named, allowContextTransfer = if (named != null) true else null,
             )
             when (val outcome = api.resumeTerminal(folder?.let { request.continuing(it) } ?: request)) {
                 is ResumeOutcome.Started -> opened(outcome.terminal)
@@ -682,6 +689,10 @@ fun TerminalsTab() {
             "terminalmenu" -> state.menu = state.sessionMenu(first, anchor)
             // A Claude Code session where the agent has more than the Mac's own sign-in: `Resume As`.
             "terminalmenuprofile" -> firstSessions.firstOrNull { it.harness == "claude-code" }?.let { state.menu = state.sessionMenu(it, anchor) }
+            // `Resume As` another profile, asked first (lead #4183).
+            "terminalresumeprofile" -> firstSessions.firstOrNull { it.harness == "claude-code" }?.let {
+                state.contextTransfer = ContextTransfer(it, "abc123def0", "work", model.session)
+            }
             "terminalsearch" -> state.query = "终端"
             "terminaldelete" -> state.deletingSession = first
             // Sessions being picked, two of them in.
@@ -769,6 +780,14 @@ fun TerminalsTab() {
     LaunchedEffect(session) {
         state.restartAsk?.let { if (it.session != session) state.restartAsk = null }
         state.restartSaid?.let { if (it.session != session) state.restartSaid = null }
+        state.contextTransfer?.let { if (it.mac != session) state.contextTransfer = null }
+    }
+    PixelBoxEffect(state.contextTransfer?.takeIf { it.mac == session }, onDismiss = { state.contextTransfer = null }) { t ->
+        PixelBox(
+            head = "Resume As ${t.name}?", tone = PixelBox.Tone.Amber,
+            message = "Its old context goes along: messages, code, paths and tool output. The conversation's record moves to ${t.name} and gets a new session ID; your working files stay as they are.",
+            actions = listOf(PixelBox.Action("Continue", PixelBox.Action.Role.Primary) { state.scope.launch { state.resume(t.session, profile = t.profile) } }),
+        )
     }
     PixelBoxEffect(state.restartAsk?.takeIf { it.session == session }, onDismiss = { state.restartAsk = null }) { ask ->
         PixelBox(

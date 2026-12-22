@@ -102,7 +102,7 @@ fun MacDetailsView(profile: ServerProfile) {
             ActionRow("Choose Route Again") { model.reconnect() }
         }
         model.routeReport?.let { report ->
-            FormSection("Last Route Choice", footer = "${DateFormat.getTimeInstance(DateFormat.MEDIUM).format(Date(report.at))}}") {
+            FormSection("Last Route Choice", footer = "${DateFormat.getTimeInstance(DateFormat.MEDIUM).format(Date(report.at))}") {
                 for ((i, probe) in report.reports.withIndex()) FormRow(first = i == 0) { RouteProbeRow(probe, Modifier.weight(1f)) }
             }
         }

@@ -612,6 +612,11 @@ data class ResumeTerminalRequest(
     val rows: Int? = null,
     /** The profile it goes on under, by its id (`Resume As`); null: the one it last ran under. */
     val profile: String? = null,
+    /**
+     * Going on under another profile than it last ran under takes its old context along: a Mac since e72d6a22 turns
+     * that down (409) unless the user said yes to it (lead #4183).
+     */
+    val allowContextTransfer: Boolean? = null,
 ) {
     /** The same, going on in `folder` (the session's own folder is gone). */
     fun continuing(folder: String): ResumeTerminalRequest = copy(cwd = folder)

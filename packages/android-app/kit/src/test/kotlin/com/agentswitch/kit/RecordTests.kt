@@ -505,6 +505,11 @@ class RecordTests {
         val named = ResumeTerminalRequest(harness = "claude-code", cwd = "/w", agentSessionId = "s1", profile = "default")
         assertEquals("default", (KitJson.encodeToJsonElementOf(named)["profile"] as JsonPrimitive).content)
         assertEquals("default", named.continuing("/elsewhere").profile)
+        // Under another profile only once the user said its old context may go along (lead #4183).
+        assertNull(KitJson.encodeToJsonElementOf(named)["allowContextTransfer"])
+        val allowed = named.copy(allowContextTransfer = true)
+        assertEquals("true", (KitJson.encodeToJsonElementOf(allowed)["allowContextTransfer"] as JsonPrimitive).content)
+        assertEquals(true, allowed.continuing("/elsewhere").allowContextTransfer)
 
         // The list says which profile a conversation last ran under, when it is not the Mac's own.
         val listed = KitJson.decodeFromString(
