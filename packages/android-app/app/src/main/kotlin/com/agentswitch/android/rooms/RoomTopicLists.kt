@@ -24,7 +24,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,7 +68,6 @@ import com.agentswitch.kit.api.RoomTopicTask
 import com.agentswitch.kit.api.RoomTopicWords
 import com.agentswitch.kit.api.addTopicStatus
 import com.agentswitch.kit.api.deleteRoomTask
-import com.agentswitch.kit.api.say
 import com.agentswitch.kit.api.setRoomTask
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -268,8 +266,9 @@ private fun FollowedTopicCard(t: RoomFollowedTopic, open: () -> Unit) {
     val app = LocalAppModel.current
     val classic = LocalLook.current.isClassic
     val scope = rememberCoroutineScope()
-    val drafts = remember { draftsByTopic }
-    val key = "${t.room}:${t.n}"
+    val drafts = app.rooms.replyDrafts
+    // The Mac this card is of, as it was drawn: a tap that comes after a switch sends nothing to the other.
+    val key = TopicReplyDrafts.Key(app.profile?.fingerprint.orEmpty(), t.room, t.n)
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val task = RoomTopicTask.of(t.task)
@@ -314,19 +313,17 @@ private fun FollowedTopicCard(t: RoomFollowedTopic, open: () -> Unit) {
         error?.let { Text(it, color = Theme.failed, style = plain(12)) }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PlainField(
-                drafts[key].orEmpty(), { drafts[key] = it },
+                drafts[key], { drafts[key] = it },
                 Modifier.weight(1f).heightIn(min = 36.dp, max = 120.dp).grounded(Theme.panel, if (classic) 10.dp else 0.dp).framed(Theme.line, if (classic) 10.dp else 0.dp).padding(horizontal = 10.dp, vertical = 8.dp),
                 placeholder = "回复这个话题…", singleLine = false, enabled = !sending,
             )
             BarWord("Send", {
-                val text = drafts[key].orEmpty().trim()
                 val api = app.api ?: return@BarWord
+                val mac = app.profile?.fingerprint
                 sending = true
                 scope.launch {
                     try {
-                        // To its topic only: 同时发送到群 is the topic page's to ask for.
-                        api.say(text, t.room, topic = t.n, alsoRoom = false)
-                        drafts.remove(key)
+                        if (!drafts.send(key, api, mac)) return@launch
                         error = null
                         app.rooms.refreshFollowed(api)
                     } catch (e: CancellationException) {
@@ -337,14 +334,11 @@ private fun FollowedTopicCard(t: RoomFollowedTopic, open: () -> Unit) {
                         sending = false
                     }
                 }
-            }, enabled = drafts[key].orEmpty().isNotBlank() && !sending && app.api != null, color = Theme.signal)
+            }, enabled = drafts[key].isNotBlank() && !sending && app.api != null, color = Theme.signal)
             BarWord("打开", open)
         }
     }
 }
-
-/** What is written on the Topics page's cards, by room and topic, while the app is open. */
-private val draftsByTopic = mutableStateMapOf<String, String>()
 
 /** Under a room's bar: `话题 3`, a dot and `N 个有新回复` while followed ones have something unread; a tap lists them. */
 @Composable

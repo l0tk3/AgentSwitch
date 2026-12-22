@@ -102,6 +102,7 @@ class BrowserStore(private val scope: CoroutineScope, private val settings: AppS
     /** The browsers there are now. One that was shown and is gone gives the tab back to the shared one. */
     suspend fun refreshBrowsers(api: AgentSwitchAPI?) {
         if (api == null) return
+        val asked = generation
         val fresh = try {
             api.browsers()
         } catch (e: CancellationException) {
@@ -109,7 +110,7 @@ class BrowserStore(private val scope: CoroutineScope, private val settings: AppS
         } catch (_: Exception) {
             return
         }
-        if (fresh.isEmpty()) return
+        if (asked != generation || fresh.isEmpty()) return
         if (fresh != browsers) browsers = fresh
         val shown = key
         if (shown != null && fresh.none { it.key == shown }) show(null)

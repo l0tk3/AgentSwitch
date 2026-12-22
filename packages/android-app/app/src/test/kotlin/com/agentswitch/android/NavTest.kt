@@ -86,6 +86,8 @@ class NavTest {
         nav.present("files", stays = true) {}
         nav.present("pair", stays = true) {}
         nav.anotherMac()
+        // Gone from the stack, not on their way out: nothing of theirs runs once more, against the other Mac (review #4455).
+        assertEquals(listOf("files", "pair"), nav.stack.map { it.key })
         assertEquals(listOf("files", "pair"), nav.shown())
         nav.dismiss("pair")
         nav.dismiss("files")

@@ -85,10 +85,11 @@ class Nav {
     /**
      * Another Mac is the current one now: the pages and sheets of the one before go, whatever they were in the middle of,
      * so that nothing on them is done to this one (lead #4416). Those that stay: Files, which has the Macs to
-     * switch by on it, and pairing's own, which brought it and close themselves.
+     * switch by on it, and pairing's own, which brought it and close themselves. At once, not sliding out: while it did,
+     * a page would read what it shows, a path of the one before, from this one (review #4455).
      */
     fun anotherMac() {
-        for (entry in stack) if (!entry.stays) entry.visible.targetState = false
+        stack.removeAll { !it.stays }
     }
 
     /** An entry that has finished going out is dropped. */

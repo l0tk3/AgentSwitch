@@ -142,7 +142,12 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     val store = model.terminals
     val agentKept = remember { Kept("terminal.agent", "claude-code", settings::putString, settings::string) }
     val modeKept = remember { Kept("terminal.mode", "manual", settings::putString, settings::string) }
-    val folderKept = remember { Kept("terminal.folder", "", settings::putString, settings::string) }
+    // The Mac's the sheet was opened on (lead #4448).
+    val folderKept = remember {
+        val mac = model.profile?.fingerprint
+        val folders = TerminalFolders(settings::string, settings::putString)
+        Kept("", "", { _, folder -> folders.keep(folder, mac) }, { folders.folder(mac) })
+    }
     val agent = agentKept.value
     val mode = modeKept.value
     val folder = folderKept.value

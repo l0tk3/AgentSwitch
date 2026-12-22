@@ -128,6 +128,8 @@ class AppModel(
 
     /** The terminals tab (its list, the Mac's other sessions, the colours). */
     val terminals = TerminalsStore()
+    /** The New Terminal sheet's folder, each Mac's its own. */
+    private val terminalFolders = settings?.let { com.agentswitch.android.terminals.TerminalFolders(it::string, it::putString) }
     private var terminalCues = TerminalCueTracker()
     private var terminalDone = TerminalDoneTracker()
     private var turnEnds = com.agentswitch.kit.api.TurnEnds()
@@ -296,7 +298,10 @@ class AppModel(
 
     /** Reads what was saved and connects to the current Mac. Once, when the process starts. */
     fun start() {
-        try { macs = store?.loadMacs() ?: PairedMacs() } catch (e: Exception) { banner = e.message }
+        try {
+            macs = store?.loadMacs() ?: PairedMacs()
+            terminalFolders?.adopt(profile?.fingerprint)
+        } catch (e: Exception) { banner = e.message }
         connectCurrent()
     }
 
@@ -343,6 +348,8 @@ class AppModel(
         resetSession()
         try { vault.delete(old.tokenAccount) } catch (_: Exception) { /* nothing was kept */ }
         cacheDir?.let { com.agentswitch.kit.storage.ResponseCache.forMac(it, old.fingerprint).clear() }
+        terminalFolders?.forget(old.fingerprint)
+        rooms.replyDrafts.forget(old.fingerprint)
         save(macs.removing(old.fingerprint))
         connectCurrent()
     }

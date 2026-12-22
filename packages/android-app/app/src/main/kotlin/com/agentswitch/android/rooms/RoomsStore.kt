@@ -308,6 +308,9 @@ class RoomsStore(
     var avatars: com.agentswitch.kit.api.RoomAvatarLibrary? by mutableStateOf(null)
         private set
 
+    /** The replies being written on the Topics page, each Mac's its own: kept over a switch ([reset]). */
+    val replyDrafts = TopicReplyDrafts()
+
     suspend fun loadAvatars(api: AgentSwitchAPI?): String? {
         if (avatars != null) return null
         if (api == null) return "未连接 Mac。"
