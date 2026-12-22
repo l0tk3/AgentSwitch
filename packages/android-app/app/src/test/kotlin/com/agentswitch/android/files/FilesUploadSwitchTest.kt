@@ -119,4 +119,22 @@ class FilesUploadSwitchTest {
         settle()
         assertTrue(a.asked.isEmpty() && b.asked.isEmpty())
     }
+
+    /** How many were stopped is said: not one landed, nor one that failed and was told of already. */
+    @Test
+    fun thoseStoppedAreCounted() = scene { store, a, _, _, source ->
+        assertEquals(0, store.reset())
+        store.send(store.picked("landed.txt"), "/a", emptySet(), source)
+        settle()
+        assertEquals(0, store.reset())
+        val big = File(store.holder(), "big.bin").also { f -> java.io.RandomAccessFile(f, "rw").use { it.setLength(FilesStore.MAX_FILE_SHARE + 1) } }
+        a.gate = CompletableDeferred()
+        // Too large, being sent, waiting, and asked about.
+        store.send(listOf(big) + store.picked("one.txt", "two.txt", "taken.txt"), "/a", setOf("taken.txt"), source)
+        settle()
+        assertEquals(4, store.uploads.size)
+        assertEquals(3, store.reset())
+        assertEquals("3 个没传完的文件已停止上传", FilesStore.stoppedSays(3))
+        assertEquals(null, FilesStore.stoppedSays(0))
+    }
 }

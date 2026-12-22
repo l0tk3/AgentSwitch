@@ -1,7 +1,5 @@
 package com.agentswitch.android.rooms
 
-import androidx.compose.runtime.DisposableEffect
-import com.agentswitch.kit.storage.PhoneStorage
 import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
@@ -127,10 +125,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.MessageDigest
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import com.agentswitch.android.files.FileCache
+import com.agentswitch.android.files.rememberDownloads
 
 // A room message's files as a chat draws them (2026-11-23, user: 会话发的图片、我发的图片要能在聊天页直接预览；文件要有
 // 文件图标，点了能预览): a picture is shown in the timeline, any other file is a card with its kind's icon, its name
@@ -154,10 +151,18 @@ object RoomPictures {
 
     fun get(room: String, path: String): Bitmap? = held.get("$room\n$path")
 
-    fun keep(room: String, path: String, bitmap: Bitmap) { held.put("$room\n$path", bitmap) }
+    /** Which Mac's they are, counted: what was asked of one before does not come among those of the next (review #4518). */
+    var era = 0
+        private set
+
+    /** [asked]: the [era] in which the Mac was asked for it. */
+    fun keep(room: String, path: String, bitmap: Bitmap, asked: Int) { if (asked == era) held.put("$room\n$path", bitmap) }
 
     /** This phone's caches are cleared (Settings › Storage): read again as they show. */
     fun forget() = held.evictAll()
+
+    /** Another Mac is chosen: a room of the same number there may have another picture at the same place. */
+    fun anotherMac() { era += 1; forget() }
 }
 
 /**
@@ -166,6 +171,8 @@ object RoomPictures {
  * that only failed on the way is asked for the next time it is drawn.
  */
 suspend fun RoomPageModel.picture(app: AppModel, path: String): Bitmap? {
+    if (past) return null
+    val era = RoomPictures.era
     RoomPictures.get(id, path)?.let { return it }
     try {
         val data = demoBytes[path] ?: run {
@@ -187,8 +194,9 @@ suspend fun RoomPageModel.picture(app: AppModel, path: String): Bitmap? {
             }
         }
         val bitmap = withContext(Dispatchers.Default) { ImagePrep.decode(data, RoomPictures.side) }
+        if (past) return null
         if (bitmap == null) { noPicture[path] = true; return null }
-        RoomPictures.keep(id, path, bitmap)
+        RoomPictures.keep(id, path, bitmap, era)
         return bitmap
     } catch (e: CancellationException) {
         throw e
@@ -291,17 +299,12 @@ fun RoomFileCard(path: String, size: Long?, open: () -> Unit) {
 /** The most of a text file shown as text. */
 private const val maxText = 256 * 1024
 
-internal fun localCopy(context: Context, room: String, path: String): File {
-    val digest = MessageDigest.getInstance("SHA-256").digest("$room\n$path".toByteArray()).take(8).joinToString("") { "%02x".format(it) }
-    val dir = File(File(FileCache.root(context), "room"), digest).also { it.mkdirs() }
-    return File(dir, RoomFilePath.name(path))
-}
-
 /**
  * One of a room's files, whole, into [file] on this phone. One in the room's shared folder through the room's route;
  * elsewhere through the room first (a member's folder, a file a message came with), then as the Files pages read it.
  */
 internal suspend fun RoomPageModel.fetchWhole(app: AppModel, path: String, file: File, progress: (Double) -> Unit) {
+    if (past) throw APIError.Unreachable
     val api = app.api
     val source = app.fileSource
     val under = RoomFilePath.under(folder, path)
@@ -364,14 +367,15 @@ fun RoomFilePage(model: RoomPageModel, path: String, linked: Boolean = false) {
 
     fun words(e: Exception): String = fileWords(e, mac)
 
+    val downloads = rememberDownloads("room")
+
     /** The whole file on this phone, fetched once while the sheet is open; null and why when it can not be. */
     suspend fun whole(): File? {
         copy?.let { return it }
         if (tooLarge) return null
-        val file = localCopy(context, model.id, path)
         downloading = 0.0
         try {
-            model.fetchWhole(app, path, file) { p -> downloading = p }
+            val file = downloads.take(name) { to -> model.fetchWhole(app, path, to) { p -> downloading = p } }
             size = file.length()
             failure = null
             copy = file
@@ -386,12 +390,6 @@ fun RoomFilePage(model: RoomPageModel, path: String, linked: Boolean = false) {
         }
     }
 
-    // What the page fetched, or is fetching, stays through a clearing of the caches while it is open.
-    DisposableEffect(path) {
-        val dir = localCopy(context, model.id, path).parentFile
-        dir?.let(PhoneStorage::hold)
-        onDispose { dir?.let(PhoneStorage::release) }
-    }
     LaunchedEffect(path) {
         // How large it is, where the room's folder says: a large one is not fetched just to be looked at.
         if (under != null && model.files == null) model.loadFiles(app.api)

@@ -112,8 +112,12 @@ class FilesStore(
         settings?.putString(lastKey, o.toString())
     }
 
-    /** Another Mac: what was on its way, and what was picked, goes (what is kept per Mac stays). */
-    fun reset() {
+    /**
+     * Another Mac: what was on its way, and what was picked, goes (what is kept per Mac stays). How many files had not
+     * landed: one that had failed was told of already, and is not counted (as on the iPhone).
+     */
+    fun reset(): Int {
+        val left = uploads.count { it.state !is Upload.State.Failed }
         sending?.second?.cancel()
         sending = null
         for (u in uploads) holderOf(u.file)?.deleteRecursively()
@@ -121,6 +125,7 @@ class FilesStore(
         handoff = null
         home = null
         lit = null
+        return left
     }
 
     // MARK: uploads (the Swift's `extension FilesStore` in FilesChanging.swift)
@@ -244,6 +249,9 @@ class FilesStore(
 
         /** The most of one file the phone sends or fetches to share (`AgentSwitchAPI.maxFileShare`). */
         const val MAX_FILE_SHARE = 200L * 1024 * 1024
+
+        /** What is said of [n] files let go with another Mac chosen: the iPhone's words. */
+        fun stoppedSays(n: Int): String? = if (n > 0) "$n 个没传完的文件已停止上传" else null
     }
 }
 

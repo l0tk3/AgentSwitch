@@ -1,7 +1,5 @@
 package com.agentswitch.android.files
 
-import androidx.compose.runtime.DisposableEffect
-import com.agentswitch.kit.storage.PhoneStorage
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -77,7 +75,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.MessageDigest
 
 // A file of the Mac's, opened from the browser (docs/files-v0.md §5 预览): a text file's first 64 KB shown here
 // (monospaced, long lines wrapped, numbered in the pixel look), a Markdown one rendered (MarkdownFileView.kt); a picture's small copy, then `Open Preview` fetches the
@@ -86,7 +83,7 @@ import java.security.MessageDigest
 // share sheet) and `⋯` with `Rename…`, `Move to Trash` (files-v0 §12.3) and `Save` (to a place the person picks).
 //
 // What differs from the iPhone: the iPhone's Quick Look is `ACTION_VIEW` on the fetched copy through the `FileProvider`
-// (`cacheDir/agentswitch-files/mac/<digest>/<name>`: inside the folder `res/xml/file_paths.xml` already exposes; the
+// (`cacheDir/agentswitch-files/mac/<its own>/<name>`: inside the folder `res/xml/file_paths.xml` already exposes; the
 // cache is emptied at the first look in a process, `FileCache`); when no app can open it, the page says so and offers
 // `Share`. Save to Files / Photos is `Save` here, and the share sheet.
 
@@ -104,22 +101,18 @@ fun filePreviewFacts(d: MacFileDetails): String {
     return listOfNotNull(kind, FileSize.short(d.size), d.lines?.let { "$it Lines" }).joinToString(" · ")
 }
 
-private fun cacheFile(context: android.content.Context, path: String): File {
-    val digest = MessageDigest.getInstance("SHA-256").digest(path.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
-    val dir = File(File(FileCache.root(context), "mac"), digest).also { it.mkdirs() }
-    return File(dir, MacPath.name(path))
-}
-
 /** A file's whole text, its copy let go; null when it does not come, or is larger than is rendered. */
-private suspend fun wholeText(source: MacFileSource, path: String, file: File): String? = try {
-    source.downloadFile(path, file) { }
-    withContext(Dispatchers.IO) { if (file.length() <= MarkdownFile.renderedUpTo) file.readText() else null }
+private suspend fun wholeText(source: MacFileSource, path: String, downloads: Downloads): String? = try {
+    val file = downloads.take(MacPath.name(path)) { source.downloadFile(path, it) { } }
+    try {
+        withContext(Dispatchers.IO) { if (file.length() <= MarkdownFile.renderedUpTo) file.readText() else null }
+    } finally {
+        downloads.drop(file)
+    }
 } catch (e: CancellationException) {
     throw e
 } catch (_: Exception) {
     null
-} finally {
-    file.delete()
 }
 
 @Composable
@@ -144,12 +137,7 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
     var rendered by remember { mutableStateOf(true) }
     val tooLarge = (details?.size ?: 0) > AgentSwitchAPI.maxFileDownload
 
-    // What the page fetched, or is fetching, stays through a clearing of the caches while it is open.
-    DisposableEffect(path) {
-        val dir = cacheFile(context, path).parentFile
-        dir?.let(PhoneStorage::hold)
-        onDispose { dir?.let(PhoneStorage::release) }
-    }
+    val downloads = rememberDownloads("mac")
     LaunchedEffect(path, model.api) {
         val source = model.fileSource ?: return@LaunchedEffect
         try {
@@ -160,7 +148,7 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
                     val p = source.filePreview(path)
                     // Rendered only where every size told of it is within the limit, and what came is too (review #1821).
                     val whole = if (!MarkdownFile.isMarkdown(path) || d.size > MarkdownFile.renderedUpTo || p.size > MarkdownFile.renderedUpTo) null
-                    else if (p.truncated) wholeText(source, path, cacheFile(context, path)) else p.text
+                    else if (p.truncated) wholeText(source, path, downloads) else p.text
                     markdown = whole
                     preview = p
                 }
@@ -181,10 +169,9 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
     suspend fun openPreview() {
         val source = model.fileSource ?: return
         if (tooLarge) return
-        val file = cacheFile(context, path)
         downloading = 0.0
         try {
-            source.downloadFile(path, file) { p -> downloading = p }
+            val file = downloads.take(MacPath.name(path)) { to -> source.downloadFile(path, to) { p -> downloading = p } }
             failure = null
             if (!viewFile(context, file)) unopenable = file
         } catch (e: CancellationException) {

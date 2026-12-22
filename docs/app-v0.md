@@ -334,6 +334,8 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
   - 换 Mac（2026-12-22，lead #4416；`Nav.anotherMac`）：前一台的页面和面板立即拿掉，不滑出，免得滑出时拿前一台的路径去问新的那台（审计 #4455）。只有 Files 留着，它上面就能换 Mac，换后重新开始；配对页也留着，由它自己收。发请求时先取定当前的 Mac，回答晚到、已经换了 Mac 的，不写进新的那台，也不提示。配对链接在页面开着时也能换 Mac，不只是各标签顶上的菜单
   - 图片翻页（gap 3.7，用户 #4196；`rooms/RoomPictureViewer.kt`，kit `RoomPictureSet.kt`，规则同 iPhone）：点群里或话题里的图片，全屏黑底打开，左右滑翻这一页上的所有图片，正文里写到的也算，同一张只算一次。上面写第几张、谁发的、几点，点一下图片收起。双指或双击放大，放大时拖动只移动图片，缩回原大小才能再翻页。先显示小图，原图到了换上；打不开的写明原因。右上角 Share 分享当前这张。和 iPhone 不同：不从缩略图放大出来，是从下面升起
   - 1.5.30 实测的三处（2026-12-22，lead #4514）：消息还没交给成员、又打不进它的终端时，点 `0/1 已读` 看到的是原因（`@x 未读 · 打不进去：输入框里有字`），不再只写 `Sent`；成员列表、名片、@ 候选也写，标记是琥珀色，用词和规则同 Mac（服务的 `sayBlocked`，`RoomSeat.blockedSays`；`正在尝试投递` 不算要用户处理）。新的一页或弹出页盖上来之前先收键盘（`Nav.covering`），草稿留着，自己有输入框的页照样拿到键盘。底部标签的字跟着系统字号放大到放得下为止，五个一样大，不再截断（`TabWords`）
+  - 从 Mac 取来的文件每次下载单独一个目录（审计 #4518，`files/Downloads.kt`；群文件页、看图页、Files 预览都用它）：分享给别的 App 的那份不会再被同一路径的下一次下载换掉，换了 Mac 也一样。页面关了就删，分享出去的留着（`PhoneStorage.lend`），以后再下载或重开 App 时清。时间线的缩略图换 Mac 就清，换之前发出的读回来得晚也不再存（`RoomPictures.era`）
+  - 换 Mac 时停掉的上传说一声：`N 个没传完的文件已停止上传`（lead #4523，两端同一句）；已经失败、说过原因的不算（`FilesStore.reset` 返回个数）
   - 按 Mac 的证书指纹各记各的：Topics 页卡片上没发的回复（`rooms/TopicReplyDrafts.kt`，只在内存里），New Terminal 的文件夹（lead #4448；`terminals/TerminalFolders.kt`，设置键 `terminal.folder.<指纹>`）。没记过文件夹的 Mac 不拿别台的来填，只用它自己最近用过的；旧的 `terminal.folder` 搬给更新后第一次打开时的当前 Mac，搬完删掉。移除 Mac 时两样都删
   - 群列表每行显示 ⚠ 等你处理的件数；Mentions 不再列会话之间自己聊的；群的 `⋯` 里写 `Notes ·`（有笔记）和 `Board · n`；名片上有 Reset Avatar，两种外观一起恢复，先问。群页里改群、改成员的操作都先核对还是打开时那台 Mac（`RoomPageModel.run`）
   - 顺手修的：列表里未读数和 Paused 原来停在行中间，现在靠右；菜单或确认框开着时按系统返回，原来连下面那一页也退了，现在只关框（`PixelBoxHost`）

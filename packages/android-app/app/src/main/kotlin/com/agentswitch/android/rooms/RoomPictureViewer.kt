@@ -16,7 +16,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -59,7 +58,8 @@ import com.agentswitch.kit.api.RoomFilePath
 import com.agentswitch.kit.api.RoomPictureSet
 import com.agentswitch.kit.design.PixelArt
 import com.agentswitch.kit.design.PixelIcon
-import com.agentswitch.kit.storage.PhoneStorage
+import com.agentswitch.android.files.Downloads
+import com.agentswitch.android.files.rememberDownloads
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -87,12 +87,13 @@ private fun RoomPictureViewer(model: RoomPageModel, set: RoomPictureSet) {
     var bare by remember { mutableStateOf(false) }
     /** Those fetched since it was opened, by where each is on the Mac. */
     val copies = remember { mutableStateMapOf<String, File>() }
+    val downloads = rememberDownloads("room")
     DarkBarsEffect()
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(state, Modifier.fillMaxSize(), userScrollEnabled = !zoomed, key = { set.items[it].path }) { i ->
             val path = set.items[i].path
-            PicturePage(model, path, copies, onZoomed = { if (i == state.currentPage) zoomed = it }, onTap = { bare = !bare })
+            PicturePage(model, path, copies, downloads, onZoomed = { if (i == state.currentPage) zoomed = it }, onTap = { bare = !bare })
         }
         if (!bare) {
             val item = set.items[state.currentPage]
@@ -138,24 +139,15 @@ private fun RoundButton(label: String, classic: Boolean, modifier: Modifier, ena
 
 /** One picture: small, as the timeline has it, at once; then whole as it comes. */
 @Composable
-private fun PicturePage(model: RoomPageModel, path: String, copies: MutableMap<String, File>, onZoomed: (Boolean) -> Unit, onTap: () -> Unit) {
+private fun PicturePage(model: RoomPageModel, path: String, copies: MutableMap<String, File>, downloads: Downloads, onZoomed: (Boolean) -> Unit, onTap: () -> Unit) {
     val app = LocalAppModel.current
     val context = LocalContext.current
     var bitmap by remember { mutableStateOf<Bitmap?>(RoomPictures.get(model.id, path)) }
     var loading by remember { mutableStateOf(true) }
     var problem by remember { mutableStateOf<String?>(null) }
-    // What was fetched stays through a clearing of the caches while it is on show.
-    DisposableEffect(path) {
-        val dir = localCopy(context, model.id, path).parentFile
-        dir?.let(PhoneStorage::hold)
-        onDispose { dir?.let(PhoneStorage::release) }
-    }
     LaunchedEffect(path) {
         try {
-            val file = copies[path] ?: localCopy(context, model.id, path).also {
-                model.fetchWhole(app, path, it) { }
-                copies[path] = it
-            }
+            val file = copies[path] ?: downloads.take(RoomFilePath.name(path)) { model.fetchWhole(app, path, it) { } }.also { copies[path] = it }
             val whole = withContext(Dispatchers.IO) { ImagePrep.decode(file.readBytes(), 2048) }
             if (whole != null) bitmap = whole else problem = "这张图片打不开。".takeIf { bitmap == null }
         } catch (e: CancellationException) {

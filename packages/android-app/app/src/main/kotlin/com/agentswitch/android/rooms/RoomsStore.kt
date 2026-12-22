@@ -108,6 +108,7 @@ class RoomsStore(
     /** One message to the Mac: its pictures put into the room's shared folder first (each once), then the words. */
     private suspend fun deliver(o: RoomOutgoing): RoomSaid {
         val api = api() ?: throw APIError.Unreachable
+        val era = RoomPictures.era
         val files = outgoingFiles[o.cid].orEmpty()
         val put = outgoingPut.getOrPut(o.cid) { HashMap() }
         val paths = files.map { file ->
@@ -120,7 +121,7 @@ class RoomsStore(
             }
             put[file.id] = path
             // Shown from what is here already when the message comes back.
-            file.thumbnail?.let { RoomPictures.keep(o.room, path, it) }
+            file.thumbnail?.let { RoomPictures.keep(o.room, path, it, era) }
             path
         }
         if (!outbox.holds(o.cid)) throw RoomOutbox.Withdrawn()

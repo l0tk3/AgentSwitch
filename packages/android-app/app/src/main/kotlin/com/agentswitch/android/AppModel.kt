@@ -255,7 +255,10 @@ class AppModel(
     var demoFiles: com.agentswitch.kit.api.MacFileSource? = null
     val fileSource: com.agentswitch.kit.api.MacFileSource? get() = api?.asMacFileSource() ?: demoFiles
 
-    init { onReset { files.reset(); browser.reset(); rooms.reset(); com.agentswitch.android.rooms.RoomPictures.forget(); roomImport.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null; openTerminalRequest = null; openFilesRequest = null; filesShown = false } }
+    init { onReset { stoppedUploads(files.reset()); browser.reset(); rooms.reset(); com.agentswitch.android.rooms.RoomPictures.anotherMac(); roomImport.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null; openTerminalRequest = null; openFilesRequest = null; filesShown = false } }
+
+    /** Files that were on their way to the Mac before are not sent to the next one, and it is said (lead #4523). */
+    private fun stoppedUploads(n: Int) { com.agentswitch.android.files.FilesStore.stoppedSays(n)?.let { banner = it } }
 
     val isPaired: Boolean get() = !macs.isEmpty
     val deviceName: String get() = services?.deviceName ?: "Android"
