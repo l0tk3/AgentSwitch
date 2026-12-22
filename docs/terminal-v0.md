@@ -276,6 +276,9 @@ AgentSwitch 启动的会话，hook 通过**会话自己的配置**注入（命�
 | Grok | hook（与 Claude Code 同名同格式）：`SessionStart`→空闲（并报会话 id），`UserPromptSubmit`、`PreToolUse`（过禁区）→进行中，`Stop` / `StopCancelled`→空闲；等你：`Notification`（`permission_prompt`）和窗口标题里的 `⚠ Action required`（1.0.92 起 `required` 是小写，1.0.77 是 `Required`） | 没有经 hook 的请求：它在自己的屏幕上问，那张列表在简略视图里可以点 | 它目录里的一个文件 `~/.grok/hooks/agentswitch.json`，只在 AgentSwitch 的终端里起作用；其余走命令行参数（见下“Grok”） |
 | Antigravity | 它的状态栏命令：每次状态变了就把一份 JSON 交给 AgentSwitch 的 hook 程序——`agent_state` 是 `working` / `tool_use`→进行中，`idle`→空闲，`tool_confirmation_pending` 或 `reviewing`→等你；同一份里有对话 id、标题、模型、怎么问 | 没有经 hook 的请求：它在自己的屏幕上问，那张列表在简略视图里可以点 | `--settings '<JSON>'`（只管这一次启动，不落盘）：状态栏命令，和“逐项确认”；聊天室工具是它 MCP 配置里的一项（见下“Antigravity”） |
 
+- **Claude Code 被 Esc 打断**（2026-12-22，用户 #4189；2.1.354 实测）：打断时它不跑任何 hook，终端一直停在进行中。它的窗口标题会说：干活时是 `◐`/`◑` 交替，停下就是 `✳`。所以状态是进行中、标题停在 `✳` 满 1.5 秒、又没有在等你时，按被打断处理（空闲，不算结果）；在它自己的界面用 Esc 拒绝权限也一样。标题从没转过的（关了标题或动画）不据此判断，仍靠 `restingOnScreen`。
+- **更新后的检查**：`packages/daemon/scripts/cli_compat_probe.ts` 用真的 Claude Code 和 Codex、假模型、空的 HOME，走一遍启动、草稿、群消息、工具、打断。两家更新后跑一次。
+
 - **pi 刚启动时发的话**（2026-11-28，用户 #125；做 ACP 测量时发现）：pi 1.6 画出输入框后大约 0.5 秒内，回车还没有接上发送。这时发的话会被放回输入框，底下一行显示 `Startup is still in progress`，什么都没发出去，`/input` 却照样回 ok。pi 先接好回车，再给扩展发 `session_start`（`interactive-mode.js` 里 `setupEditorSubmitHandler` 在 `rebindCurrentSession` 之前），所以**扩展的第一次调用**就说明它能接话了，不用看屏幕。
   - 新开的 pi 终端从启动起算“还在启动”，扩展的任何一次调用一到就不算了。在这之前 `/input` 先等着，等到了再写，最长等 20 秒（第一次跑的 pi 要先下载 fd 和 rg）。20 秒还没等到就照写，以后不再等。等着的时候终端结束了，回 409。
   - 只管 `/input`。`/write` 和 `/keys` 是人在打字；`/attach` 只往输入框里放路径，启动中它也收；聊天室的消息由扩展自己送进去，不走这条路。服务重启后接回来的终端早就启动完了，不等。

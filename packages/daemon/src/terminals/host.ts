@@ -357,6 +357,8 @@ export type TerminalHostOptions = {
   readonly ownListMs?: number;
   /** How long a reply its record never took is still shown once the terminal is at rest. */
   readonly sentRestMs?: number;
+  /** How long Claude Code's title must say rest before a turn no hook ended is taken as stopped (`titleRestLooks`). */
+  readonly titleRestMs?: number;
   /** How long Codex is given to turn its Daybreak switch after its command was typed (default 5 s). */
   readonly daybreakWaitMs?: number;
   /** How long an Antigravity API-key terminal may stand on `Loading...` before its relay is probed (default 20 s). */
@@ -591,7 +593,10 @@ const COMPACT_GRACE_MS = 1500;
 /** How long Claude Code's screen must look at rest, and its state have said "working", before the state is put right
  *  (`restingOnScreen`): longer than any pause between its working lines. */
 const RESTING_MS = 20_000;
-const DEFAULTS = { scrollback: 5000, snapshotScrollback: 1000, idleAfterMs: 3000, compactLookMs: 400, progressLookMs: 1000, choiceLookMs: 250, sentRestMs: 5000, relayWaitMs: 20_000, relayTimeoutMs: 8_000, autoRetry: true, autoRetryDelayMs: AUTO_RETRY_DELAY_MS, autoRetryStartMs: AUTO_RETRY_START_MS, agyErrorLookMs: AGY_ERROR_LOOK_MS, codexErrorLookMs: CODEX_ERROR_LOOK_MS, permissionTimeoutMs: 30 * 60_000, killGraceMs: 3000, sizeReleaseMs: 3000 };
+/** Claude Code's window title while it works (`◐ …` and `◑ …` in turn; braille before that) and at rest (`✳ …`). */
+const CLAUDE_SPINS = /^\s*[◐◑◒◓⠀-⣿]/u;
+const CLAUDE_RESTS = /^\s*✳/u;
+const DEFAULTS = { scrollback: 5000, snapshotScrollback: 1000, idleAfterMs: 3000, compactLookMs: 400, progressLookMs: 1000, choiceLookMs: 250, sentRestMs: 5000, titleRestMs: 1500, relayWaitMs: 20_000, relayTimeoutMs: 8_000, autoRetry: true, autoRetryDelayMs: AUTO_RETRY_DELAY_MS, autoRetryStartMs: AUTO_RETRY_START_MS, agyErrorLookMs: AGY_ERROR_LOOK_MS, codexErrorLookMs: CODEX_ERROR_LOOK_MS, permissionTimeoutMs: 30 * 60_000, killGraceMs: 3000, sizeReleaseMs: 3000 };
 const MAX_TITLE = 200;
 /** A split escape sequence is held this long at most, and never more than this much of it. */
 const HOLD_MS = 50;
@@ -1270,6 +1275,10 @@ class Session {
   statusSince: number;
   /** Since when its screen has looked at rest while its state says it works (`restingOnScreen`); null: not so. */
   quietSince: number | null = null;
+  /** Claude Code's title: whether it has been seen to say its work (one that stands still says nothing), and says rest now. */
+  titleSpins = false;
+  titleRests = false;
+  titleRestTimer: NodeJS.Timeout | null = null;
   activity: { tool: string; target: string; note?: string } | null = null;
   /** What it is writing now (docs/simple-view-v0.md §5.14): never stored, gone when it rests. */
   writing: Writing | null = null;
@@ -1503,6 +1512,7 @@ export class TerminalHost {
       compactLookMs: opts.compactLookMs ?? DEFAULTS.compactLookMs,
       progressLookMs: opts.progressLookMs ?? DEFAULTS.progressLookMs,
       sentRestMs: opts.sentRestMs ?? DEFAULTS.sentRestMs,
+      titleRestMs: opts.titleRestMs ?? DEFAULTS.titleRestMs,
       choiceLookMs: opts.choiceLookMs ?? DEFAULTS.choiceLookMs,
       ownListMs: opts.ownListMs ?? OWN_LIST_MS,
       daybreakWaitMs: opts.daybreakWaitMs ?? DAYBREAK_WAIT_MS,
@@ -1781,11 +1791,35 @@ export class TerminalHost {
       if (after !== before) s.emit({ type: "name", name: after });
       this.titled(s);
     }
+    if (s.harness === "claude-code") {
+      if (CLAUDE_SPINS.test(raw)) { s.titleSpins = true; s.titleRests = false; }
+      else s.titleRests = CLAUDE_RESTS.test(raw);
+      this.titleRestLooks(s);
+    }
     if (!grok || s.mainStatus === "exited" || grok.attention === s.attention) return;
     s.attention = grok.attention;
     if (grok.attention) this.mainWaitingStarted(s);
     // Answered on its own screen: it goes on with the turn, or (refused, cancelled) the turn is over.
     else if (s.status === "waiting" && !this.stillWaiting(s)) { if (grok.working) this.busy(s); else this.setMainStatus(s, "idle"); }
+  }
+
+  /** Claude Code interrupted (Esc) runs no hook: its Stop does not come, and the terminal stayed "working" until the next
+   *  message (user #4189; seen on 2.1.354, scripts/cli_compat_probe.ts). Its title says it: `◐`/`◑` at work, `✳` from the
+   *  key on. So a state of work under a title at rest, for a moment (`titleRestMs`: a hook on its way goes first) and with
+   *  nothing asked of the user, is a turn that was stopped: no result to tell of, as Codex's `idle` and Grok's
+   *  StopCancelled. A title never seen at work (switched off, or kept still) says nothing. */
+  private titleRestLooks(s: Session): void {
+    const stopped = () => s.titleRests && s.titleSpins && !s.acp && s.status === "working" && s.mainStatus === "working" && s.compactFrom === null;
+    if (!stopped()) { if (s.titleRestTimer) { clearTimeout(s.titleRestTimer); s.titleRestTimer = null; } return; }
+    if (s.titleRestTimer) return;
+    s.titleRestTimer = setTimeout(() => {
+      s.titleRestTimer = null;
+      if (this.sessions.get(s.id) !== s || !stopped() || this.choicesNow(s) || workingOnScreen(this.screenTail(s.id, s.rows))) return;
+      this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
+      this.abortAutoRetry(s);
+      this.workDone(s); this.setMainStatus(s, "idle");
+    }, this.o.titleRestMs);
+    s.titleRestTimer.unref();
   }
 
   /** Bytes typed into the terminal, as they are. */
@@ -3949,6 +3983,7 @@ export class TerminalHost {
     this.sentRests(s);
     this.suggests(s);
     this.doing(s);
+    this.titleRestLooks(s);
   }
 
   /** What it is writing now, for the screens that show its record. */
