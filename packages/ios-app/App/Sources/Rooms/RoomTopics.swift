@@ -420,7 +420,7 @@ struct RoomTopicPage: View {
     @State private var model: RoomTopicModel
     @State private var closing = false
     @State private var conclusion = ""
-    /// The pictures being looked at (user #813): the room's, as on its page.
+    /// The pictures being looked at (user #813): the topic's.
     @State private var viewing: RoomPictureSet?
     /// The pictures drawn small, for the viewer to open out of (user #978).
     @Namespace private var pictureZoom
@@ -626,14 +626,16 @@ struct RoomTopicPage: View {
                        openCard: { if $0 == RoomSeat.you { ownAvatar = true } else { members = RoomPage.MembersRequest(card: $0) } },
                        reply: nil,
                        mention: { handle in mention(handle) },
-                       openFile: { _ in },
+                       // As the room's page: a file in its folder, on the Files page (lead #4198).
+                       openFile: { app.showInFiles(MacPath.parent($0) ?? $0) },
                        jump: { _ in },
                        poke: { handles in Task { await room.poke(handles, api: app.api) } },
                        delete: nil,
                        threadRoot: model.topic,
                        // An answer said in the room, or a reply sent there as well (user #725).
                        inRoom: row.message.seq != model.topic && (row.message.topic == nil || row.message.alsoRoom),
-                       viewPicture: { openRoomPictures(RoomPictureSet.of(room.roomMessages, tapped: $1, in: $0), into: $viewing) },
+                       // Paged through: the topic's pictures as this page has them, not the room's.
+                       viewPicture: { openRoomPictures(RoomPictureSet.of(model.shown(with: app.rooms.said[model.room] ?? []), tapped: $1, in: $0), into: $viewing) },
                        outgoing: outgoing, rooms: app.rooms)
     }
 
