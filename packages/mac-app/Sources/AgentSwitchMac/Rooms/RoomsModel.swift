@@ -1714,16 +1714,22 @@ final class RoomsModel {
         open(.thinking)
     }
 
-    /// A member whose turn failed goes on: `continue` typed into its terminal (user #350: 网络失败的时候点一下重试).
-    func retry(seat handle: String) {
-        guard let terminal = room?.seat(handle)?.terminal else { return }
+    /// Members whose turns failed go on (user #350: 网络失败的时候点一下重试), as the button's own view showed them:
+    /// the service refuses a failure that is past, and what it would type over (SeatRetry).
+    func retry(_ seats: [RoomSeat]) {
+        guard !demo, !retrying, !seats.isEmpty else { return }
         card = nil
-        act { _ = try await $0.replyToTerminal(id: terminal, text: "continue") }
+        retrying = true
+        let asked = client(), at = selected, node = nodeId
+        Task {
+            let said = await SeatRetry.run(seats, client: asked)
+            retrying = false
+            guard selected == at, nodeId == node else { return }
+            problem = said
+            await load()
+        }
     }
-
-    func retryAll() {
-        for seat in room?.sessions.filter({ $0.failed != nil && $0.here }) ?? [] { retry(seat: seat.handle) }
-    }
+    @ObservationIgnored private var retrying = false
 
     func delete() {
         guard let id = selected else { return }

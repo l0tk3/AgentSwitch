@@ -67,8 +67,10 @@ struct RoomThinkingSheet: View {
 
     /// What it is doing now, or what went wrong.
     @ViewBuilder private var now: some View {
-        if let failed = seat?.failed {
-            RoomFailedBox(failed: failed) { model.retry(seat: handle) }
+        if let seat, let failed = seat.failed {
+            RoomFailedBox(failed: failed) { model.retry([seat]) }
+            // The page says it too, behind this sheet.
+            if let said = model.problem { Text(said).font(.system(size: 12)).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true) }
         } else if let retry = seat?.retrying {
             TimelineView(.periodic(from: .now, by: 1)) { t in
                 Label(retry.line(at: t.date), systemImage: "arrow.clockwise").font(.system(size: 12.5)).foregroundStyle(Color.waiting)

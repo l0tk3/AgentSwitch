@@ -245,7 +245,19 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public struct Failed: Decodable, Equatable, Sendable {
         public let at: Int64
         public let line: String
-        public init(at: Int64, line: String) { self.at = at; self.line = line }
+        /// The agent's session it failed in, which Retry sends back (SeatRetry); its `id` is nil where the agent had
+        /// not said one. Nil: a service that does not say.
+        public struct Session: Equatable, Sendable { public let id: String? }
+        public let session: Session?
+        public init(at: Int64, line: String, session: Session? = nil) { self.at = at; self.line = line; self.session = session }
+
+        private enum CodingKeys: String, CodingKey { case at, line, session }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            at = try c.decode(Int64.self, forKey: .at)
+            line = try c.decode(String.self, forKey: .line)
+            session = c.contains(.session) ? Session(id: try c.decodeIfPresent(String.self, forKey: .session)) : nil
+        }
     }
     public let failed: Failed?
     /// It waits to try its service again, as its own screen counts it.

@@ -872,7 +872,7 @@ private struct RoomView: View {
                                setMuted: { model.setMuted($0, seat: handle) }, resume: { model.resume(seat: handle) },
                                sessions: model.terminals.filter { t in !room.seats.contains { $0.here && $0.terminal == t.id } },
                                takeSeat: seat.waitsForSession ? { model.takeSeat(handle, terminal: $0) } : nil, loadSessions: { model.loadTerminals() },
-                               thinking: seat.terminal == nil ? nil : { model.card = nil; model.showThinking(handle) }, retry: { model.retry(seat: handle) },
+                               thinking: seat.terminal == nil ? nil : { model.card = nil; model.showThinking(handle) }, retry: { model.retry([seat]) },
                                stage: seat.terminal == nil ? nil : { model.stagePut($0, handle: handle) },
                                mention: { model.mention(handle) }, kick: { model.kick(seat: handle) }, end: { model.end(seat: handle, delete: $0) }, rename: { model.rename(seat: handle, to: $0) },
                                openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.chooseAvatar(handle) },
@@ -927,7 +927,7 @@ private struct RoomView: View {
         if !failed.isEmpty {
             notice("\(failed.map { "@" + $0.handle }.joined(separator: " ")) 上一轮出错结束了（\(failed.first?.failed?.line ?? "")）。",
                    help: failed.compactMap { $0.failed.map { "\($0.line)" } }.joined(separator: "\n"),
-                   word: failed.count > 1 ? "Retry All" : "Retry") { model.retryAll() }
+                   word: failed.count > 1 ? "Retry All" : "Retry") { model.retry(failed) }
         }
         if !brought.isEmpty {
             let nodes = Array(Set(brought.compactMap(\.from))).sorted().joined(separator: "、")
