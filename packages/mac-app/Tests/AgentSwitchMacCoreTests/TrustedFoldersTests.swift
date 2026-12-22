@@ -23,7 +23,7 @@ final class TrustedFoldersTests: XCTestCase {
         XCTAssertEqual(box(open), .open)
         XCTAssertEqual(box(agent: "codex", TrustCheck(trusted: true, allowed: true, listed: true)), .listed)
         XCTAssertEqual(box(folder: "~", TrustCheck(trusted: false, allowed: false, listed: false)), .refused)
-        XCTAssertEqual(NewSessionTrust.note(.refused), "The home folder can't be trusted as a whole.")
+        XCTAssertEqual(NewSessionTrust.note(.refused), "This folder can't be trusted as a whole.")
         // Another node's folder, an agent that never asks, no folder: no box.
         XCTAssertEqual(box(remote: true, open), .hidden)
         XCTAssertEqual(box(agent: "opencode", open), .hidden)

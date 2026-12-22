@@ -119,7 +119,7 @@ public enum NewSessionTrust {
     /// What is said beside the box.
     public static func note(_ box: Box) -> String? {
         switch box {
-        case .refused: "The home folder can't be trusted as a whole."
+        case .refused: "This folder can't be trusted as a whole."
         case .unsure: "Update the service on this Mac to change this."
         case .hidden, .checking, .open, .listed: nil
         }
