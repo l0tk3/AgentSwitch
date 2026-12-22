@@ -811,6 +811,12 @@ export const SAY_BLOCK_REASONS = {
   noInput: "屏幕上没看到输入框",
 } as const;
 
+/** What a failed turn is tried again with, when the user presses Retry. */
+export const RETRY_TEXT = "continue";
+/** A second Retry of one failure within this long is the same press come twice (the Mac's and a phone's): the agent
+ *  has not said yet that it began. */
+const RETRY_AGAIN_MS = 10_000;
+
 const TYPING_ONLY_SAY_BLOCKS: ReadonlySet<string> = new Set([
   SAY_BLOCK_REASONS.unsupported,
   SAY_BLOCK_REASONS.learning,
@@ -1344,6 +1350,8 @@ class Session {
   /** How the last turn ended (assistant-v0 §4 "结果要提示"): the agent said it ended, or it failed (an API error the
    *  agent reported, the program exiting with an error). `line`: what to read — kept in memory only. */
   lastTurn: TurnEnd | null = null;
+  /** The failure last tried again by the user (`retryFailed`): its turn's end, and when. */
+  retried: { readonly end: number; readonly at: number } | null = null;
   /** The screen whose size the terminal has (the last one a user acted on); null: none said, or it left. */
   sizedBy: string | null = null;
   /** Screens following the stream, by their id: the size goes back when its owner's last stream ends. */
@@ -2661,6 +2669,45 @@ export class TerminalHost {
     this.ownEnds(s);
     this.write(id, replyBytes(text, s.acp ? true : this.bracketedPaste(id), true));
     return true;
+  }
+
+  /** The user's Retry of a failed turn (review #4301): `RETRY_TEXT` given to the agent only if what the user saw still
+   *  stands — the same session, its last turn still the failure that ended at `failedAt` — and nothing is in the way:
+   *  looked at here, right before it is written, since a screen's copy is always a little old. Unlike a room's message,
+   *  text in the input holds it back whatever the setting says: Enter would send the user's unsent words. Null: given;
+   *  else why not. */
+  async retryFailed(id: string, seen: { readonly session: string | null; readonly failedAt: number }): Promise<{ readonly code: "changed" | "blocked"; readonly why: string } | null> {
+    const s = this.sessions.get(id);
+    if (!s) return { code: "blocked", why: SAY_BLOCK_REASONS.exited };
+    const look = (): { readonly code: "changed" | "blocked"; readonly why: string } | null => {
+      if (this.sessions.get(id) !== s) return { code: "blocked", why: SAY_BLOCK_REASONS.exited };
+      const state = this.stateBlockReason(s);
+      if (state) return { code: "blocked", why: state };
+      const turn = s.lastTurn;
+      if ((s.agentSessionId ?? null) !== seen.session || !turn || turn.ok || turn.at !== seen.failedAt) return { code: "changed", why: "这次失败已经过去了" };
+      if (s.retried?.end === turn.at && this.o.now() - s.retried.at < RETRY_AGAIN_MS) return { code: "changed", why: "已经重试过了" };
+      return null;
+    };
+    const first = look();
+    if (first) return first;
+    const end = seen.failedAt;
+    if (s.companion?.say) {
+      if (this.choicesNow(s)) return { code: "blocked", why: SAY_BLOCK_REASONS.choices };
+      const mark = s.retried = { end, at: this.o.now() };
+      if (await s.companion.say(RETRY_TEXT).catch(() => false)) { this.byPerson(id, { plain: true }); return null; }
+      if (s.retried === mark) s.retried = null;
+      const again = look();
+      if (again) return again;
+    }
+    if (!s.acp) {
+      const why = !SAY_HARNESSES.has(s.harness) ? SAY_BLOCK_REASONS.unsupported
+        : this.screenBlockReason(s) ?? (this.inputStatus(s) === "empty" ? null : SAY_BLOCK_REASONS.draft);
+      if (why) return { code: "blocked", why };
+    }
+    s.retried = { end, at: this.o.now() };
+    this.byPerson(id, { plain: true });
+    this.write(id, replyBytes(RETRY_TEXT, s.acp ? true : this.bracketedPaste(id), true));
+    return null;
   }
 
   /** Claude Code at work by its state, at rest on its own screen — its turn's end was lost (user #878: a member at

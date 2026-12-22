@@ -1899,6 +1899,21 @@ describe("terminals over HTTP", () => {
     return events;
   }
 
+  it("Retry of a failure that is not there types nothing and says why (review #4301)", async () => {
+    const { cwd, base, token, call } = await start();
+    const id = (await call("POST", "/terminals", { harness: "claude-code", cwd })).json.terminal.id as string;
+    const events = follow(base, token, id);
+    const screen = () => events.filter((e) => e.event === "snapshot" || e.event === "output").map((e) => e.data.data).join("");
+    await until(() => screen().includes("fake agent ready"));
+    const not = await call("POST", `/terminals/${id}/retry`, { session: null, failedAt: 1 });
+    expect(not.status).toBe(409);
+    expect(not.json.code).toMatch(/^(changed|blocked)$/);
+    expect(not.json.error).toBeTruthy();
+    expect((await call("POST", `/terminals/${id}/retry`, { session: null })).status).toBe(400);
+    expect((await call("POST", "/terminals/none/retry", { session: null, failedAt: 1 })).status).toBe(404);
+    expect(screen()).not.toContain("continue");
+  });
+
   it("a screen that shows the record, not the terminal, gets no screen content and is told what the agent is doing (simple-view-v0 §4)", async () => {
     const { cwd, base, token, call } = await start();
     const id = (await call("POST", "/terminals", { harness: "claude-code", cwd })).json.terminal.id as string;

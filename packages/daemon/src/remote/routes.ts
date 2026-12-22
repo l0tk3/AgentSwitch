@@ -56,6 +56,7 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/terminals/:id/stream"],
   ["GET", "/terminals/:id/commands"],
   ["POST", "/terminals/:id/input"],
+  ["POST", "/terminals/:id/retry"],
   ["POST", "/terminals/:id/attach"],
   ["POST", "/terminals/:id/keys"],
   // Keystrokes as they are, for another node's real terminal screen; refused unless this node allows it

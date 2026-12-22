@@ -17,7 +17,7 @@ import type { TerminalAudit } from "../terminals/audit.js";
 import { attachable } from "../files/browse.js";
 import { viewerFor } from "./browse.js";
 import type { ElsewhereCheck } from "../terminals/elsewhere.js";
-import { BG_RUNNING_ACTIONS, BG_RUNNING_NOTICE, BG_STOPPED_ACTIONS, checkPicks, CLAUDE_BG_ID, goesOnWith, MAX_OTHER, PERMISSION_MODES, TERMINAL_HARNESSES, TerminalError, type QuestionPick, type TerminalEvent, type TerminalHarness, type TerminalHost, CLAUDE_MODES, isAgentCommand } from "../terminals/host.js";
+import { BG_RUNNING_ACTIONS, BG_RUNNING_NOTICE, BG_STOPPED_ACTIONS, checkPicks, CLAUDE_BG_ID, goesOnWith, MAX_OTHER, PERMISSION_MODES, RETRY_TEXT, TERMINAL_HARNESSES, TerminalError, type QuestionPick, type TerminalEvent, type TerminalHarness, type TerminalHost, CLAUDE_MODES, isAgentCommand } from "../terminals/host.js";
 import { sessionOf as seatSessionOf, wasOf as seatWasOf } from "./rooms.js";
 import type { TerminalStyle } from "../terminals/style.js";
 import { LEFTOVER_GRACE_MS, type Leftovers } from "../terminals/leftovers.js";
@@ -131,6 +131,8 @@ const Input = z.object({
     path: z.string().min(2).max(4096).regex(/^\/[^\x00-\x1f\x7f]*$/, "an absolute path").optional(),
   }).refine((a) => (a.upload === undefined) !== (a.path === undefined), "one of upload, path")).max(10).default([]),
 });
+/** Retry of a failed turn: the session and the failure the screen showed. */
+const RetryFailed = z.object({ session: SessionId.nullable(), failedAt: z.number() }).strict();
 /** Between the pastes of one reply: the agent takes each (Claude Code reads an image's path) before the next. */
 const PASTE_GAP_MS = 150;
 /** A paired node typing into a terminal is one line in the audit this often, not one a keystroke. */
@@ -1259,6 +1261,21 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     audit.record({ terminal: id, action: "input", via: via(c), detail: { length: body.data.text.length, files: files.length, bytes: files.reduce((n, f) => n + f.size, 0) } });
     // `sealed`: always none now; older screens read the field.
     return c.json({ ok: true, sealed: 0, attached: files.length });
+  });
+
+  // Retry of a failed turn, a route of its own and not a field of `/input` (review #4301): a service that does not know
+  // it answers 404 and types nothing, where an unknown field would be passed over and the words typed all the same.
+  app.post("/terminals/:id/retry", async (c) => {
+    const id = c.req.param("id");
+    const body = await parseBody(c, RetryFailed);
+    if (!body.ok) return c.json({ error: body.error }, 400);
+    if (!host.get(id)) return c.json({ error: "not found" }, 404);
+    let not: Awaited<ReturnType<TerminalHost["retryFailed"]>>;
+    try { not = await host.retryFailed(id, body.data); } catch (err) { return failed(c, err); }
+    if (not) return c.json({ error: not.why, code: not.code }, 409);
+    host.replied(id, RETRY_TEXT);
+    audit.record({ terminal: id, action: "input", via: via(c), detail: { retry: true } });
+    return c.json({ ok: true });
   });
 
   // Files for the agent (docs/terminal-v0.md §4; the phone's picture button): staged with POST /uploads, moved out of the
