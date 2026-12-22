@@ -49,7 +49,6 @@ if [ "${FAKE_AGENT:-0}" = "1" ]; then
   AGENT_ENV=(CLAUDE_BIN="$WORK/bin/claude" FAKE_HOOK_SCRIPT="$RUNTIME/daemon/dist/terminals/hookClient.js")
 fi
 
-env -i "${GATE_ENV[@]}" "$RUNTIME/python/bin/secret-gate" keys --json new default --use >/dev/null
 env -i "${GATE_ENV[@]}" "$RUNTIME/python/bin/secret-gate" proxy --port "$GATE" >"$WORK/logs/gate.log" 2>&1 &
 pids+=($!)
 env -i "${BASE_ENV[@]}" PATH="/usr/bin:/bin:/usr/sbin:/sbin" ${AGENT_ENV[@]+"${AGENT_ENV[@]}"} \
