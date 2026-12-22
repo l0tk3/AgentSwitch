@@ -12,9 +12,9 @@ public struct TerminalSettings: Codable, Equatable, Sendable {
 public enum BypassAllow {
     /// What is found, not what is so: a build it allows may delete (review #4687).
     public static let title = "Auto-Allow Commands With No Detected Deletion"
-    /// As the service has it (docs/terminal-v0.md, `bypassAsk.ts`; lead #4690). Said whether it is on or off: the user
+    /// As the service has it (docs/terminal-v0.md, `bypassAsk.ts`; lead #4690, #4697). Said whether it is on or off: the user
     /// reads it before switching it on.
-    public static let says = "Claude Code still asks about some commands in Bypass. When this is on, AgentSwitch allows the ones it can read in full, if they only run programs it knows and show no deletion. Everything else still asks. Files can still be overwritten, and builds and tests do whatever the project has them do."
+    public static let says = "Claude Code still asks about some commands in Bypass. When this is on, AgentSwitch allows those that only run programs it recognizes and show no deletion. It looks at the command itself, nothing else. Scripts and programs it doesn't recognize still ask. Files can still be overwritten. Builds and tests can run project code that deletes files."
     public static let unread = "Couldn't read this setting: "
     /// Refused by the service.
     public static let unset = "Couldn't change this setting: "
