@@ -1,7 +1,8 @@
 # Tests and builds every package on GitHub's runners, with the commands each package's README gives. No job calls a
-# real model or needs a secret: the scripts that do stay in each package's scripts/ and are run by hand (CLAUDE.md).
-# What it builds — the Linux runtimes (started once as a throw-away node) and the Mac app (ad-hoc signed) — is kept
-# as the run's artifacts for a week; the iPhone and Android apps are built and tested, not kept.
+# real model: the scripts that do stay in each package's scripts/ and are run by hand (CLAUDE.md). Only a version tag's
+# Mac app uses secrets, to be signed with the Developer ID and notarized; on other runs it is signed ad hoc.
+# What it builds — the Linux runtimes (started once as a throw-away node) and the Mac app — is kept as the run's
+# artifacts for a week; the iPhone and Android apps are built and tested, not kept.
 name: CI
 
 on:
@@ -167,7 +168,7 @@ jobs:
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
           scripts/build-app.sh
-          if [ -n "${SIGN_KEYCHAIN:-}" ]; then security lock-keychain "$SIGN_KEYCHAIN"; fi
+          if [ -n "${SIGN_KEYCHAIN:-}" ]; then HOME="$SIGN_HOME" security lock-keychain "$SIGN_KEYCHAIN"; fi
       - name: notarize.sh (release)
         if: startsWith(github.ref, 'refs/tags/v')
         env:

@@ -42,7 +42,7 @@ jobs:
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
           scripts/build-app.sh
-          security lock-keychain "$SIGN_KEYCHAIN"
+          HOME="$SIGN_HOME" security lock-keychain "$SIGN_KEYCHAIN"
       - name: notarize.sh
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
