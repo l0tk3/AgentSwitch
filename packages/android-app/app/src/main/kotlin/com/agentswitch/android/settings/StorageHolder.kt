@@ -50,6 +50,10 @@ class StorageHolder(private val scope: CoroutineScope, private val turn: () -> I
     var ticket by mutableStateOf<Int?>(null)
         private set
 
+    /** The Mac's rows with the turn they are of: taken together as they are drawn, so a tap never sends one Mac's to the next (review #4333). */
+    data class Rows(val report: StorageReport, val ticket: Int)
+    val rows: Rows? get() { val report = report ?: return null; return Rows(report, ticket ?: return null) }
+
     /** The turns a clearing is under way in: a Mac's holds back only that Mac's. */
     private var clearingIn by mutableStateOf<Set<Int>>(emptySet())
     private var clearingPhone by mutableStateOf(false)
@@ -123,7 +127,13 @@ class StorageHolder(private val scope: CoroutineScope, private val turn: () -> I
         }
     }
 
-    suspend fun measure(sizes: suspend () -> Map<PhoneStorage.Part, Long>) { phone = sizes() }
+    private var measured = 0
+
+    suspend fun measure(sizes: suspend () -> Map<PhoneStorage.Part, Long>) {
+        val n = ++measured
+        val got = sizes()
+        if (n == measured) phone = got // else one begun later, or a clearing, has the figures (review #4333)
+    }
 
     /** This phone's cleared with [wipe], then measured. */
     fun clearPhone(wipe: suspend () -> Unit, sizes: suspend () -> Map<PhoneStorage.Part, Long>) {
@@ -132,9 +142,11 @@ class StorageHolder(private val scope: CoroutineScope, private val turn: () -> I
         said = null
         scope.launch {
             try {
+                measured += 1
                 val before = sizes().values.sum()
                 wipe()
                 val left = sizes()
+                measured += 1 // so has one begun while it went on
                 phone = left
                 val kept = (left[PhoneStorage.Part.Files] ?: 0) > 0
                 said = Said(StorageWords.freed(maxOf(0, before - left.values.sum())), if (kept) listOf(inUse) else emptyList())

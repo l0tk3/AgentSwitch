@@ -145,4 +145,32 @@ class StorageHolderTest {
         yield()
         assertNull(sent)
     }
+
+    // review #4333
+    @Test fun latePhoneMeasure() = run { scope ->
+        val holder = StorageHolder(scope){turn[0]}
+        val slow = CompletableDeferred<Unit>()
+        var size=100L
+        val old=launch { holder.measure { val snapshot=size;slow.await(); mapOf(PhoneStorage.Part.Files to snapshot) } }
+        yield()
+        holder.clearPhone({size=0L}) { mapOf(PhoneStorage.Part.Files to size) }
+        until {holder.said!=null}
+        assertEquals(0L,holder.phone[PhoneStorage.Part.Files])
+        slow.complete(Unit)
+        old.join()
+        assertEquals(0L,holder.phone[PhoneStorage.Part.Files])
+    }
+
+    @Test fun oldCallbackMustNotUseNewTicket() = run {scope->
+        val holder=StorageHolder(scope){turn[0]}
+        holder.load{report(100)}
+        // As the page draws them: the rows with their turn.
+        val rows = holder.rows!!
+        turn[0]=2
+        holder.load{report(500)}
+        var sent=false
+        holder.clear(rows.report.places,rows.ticket,send={sent=true;StorageCleared(emptyList(),report(0))}){report(0)}
+        until{!holder.clearing}
+        assertFalse(sent)
+    }
 }

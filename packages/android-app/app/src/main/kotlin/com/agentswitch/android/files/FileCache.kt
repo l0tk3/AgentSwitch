@@ -1,6 +1,7 @@
 package com.agentswitch.android.files
 
 import android.content.Context
+import com.agentswitch.kit.storage.PhoneStorage
 import java.io.File
 
 /**
@@ -12,7 +13,7 @@ object FileCache {
 
     fun root(context: Context): File {
         val root = File(context.cacheDir, "agentswitch-files")
-        if (!cleared) { cleared = true; root.deleteRecursively() }
+        if (!cleared) { cleared = true; PhoneStorage.delete(root) }
         return root
     }
 }

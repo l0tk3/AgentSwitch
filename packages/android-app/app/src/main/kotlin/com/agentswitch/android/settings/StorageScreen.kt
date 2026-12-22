@@ -153,16 +153,18 @@ internal fun StoragePage() {
             }
         }
         if (demo || model.profile != null) {
-            val report = holder.report
+            // The rows and their turn, as drawn: a tap goes with these, whatever the holder has by then (review #4333).
+            val rows = holder.rows
             holder.problem?.let { FormSection { NoteRow(it, first = true, color = Theme.failed) } }
-            if (report != null) {
+            if (rows != null) {
+                val report = rows.report
                 FormSection("Channels") {
                     report.roomsBySize.forEachIndexed { i, room ->
-                        SizeRow(room.name, StorageWords.room(room), first = i == 0) { holder.ticket?.let { open(SettingsRoute.StorageRoom(room, it)) } }
+                        SizeRow(room.name, StorageWords.room(room), first = i == 0) { open(SettingsRoute.StorageRoom(room, rows.ticket)) }
                     }
                     if (report.rooms.isEmpty()) NoteRow("No channels.", first = true)
                 }
-                val ask = { places: List<StorageReport.Place> -> holder.ticket?.let { asking = Ask.Places(places, it) } ?: Unit }
+                val ask = { places: List<StorageReport.Place> -> asking = Ask.Places(places, rows.ticket) }
                 Places("Mac Caches", report.caches, holder.clearing, ask)
                 Places("Orphaned", report.orphans, holder.clearing, ask)
             } else if (holder.older) FormSection { NoteRow(StorageWords.older, first = true) }

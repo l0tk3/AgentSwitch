@@ -62,7 +62,7 @@ class ResponseCache(val folder: File) {
 
     /** A Mac removed or paired again: nothing of it stays. */
     fun clear() {
-        folder.deleteRecursively()
+        PhoneStorage.delete(folder)
     }
 }
 

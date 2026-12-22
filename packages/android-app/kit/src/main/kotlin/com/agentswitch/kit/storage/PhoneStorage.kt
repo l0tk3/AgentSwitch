@@ -1,6 +1,7 @@
 package com.agentswitch.kit.storage
 
 import java.io.File
+import java.nio.file.Files
 import java.util.UUID
 
 /**
@@ -27,8 +28,22 @@ object PhoneStorage {
         Part.Temporary -> listOf(File(caches, "record-pictures")) + caches.listFiles().orEmpty().filter { isAside(it.name) }
     }
 
-    /** What the files under [folders] hold. */
-    fun bytes(folders: List<File>): Long = folders.sumOf { folder -> folder.walkTopDown().filter { it.isFile }.sumOf { it.length() } }
+    /** What the files under [folders] hold. A link counts nothing: what it leads to is kept elsewhere (review #4332). */
+    fun bytes(folders: List<File>): Long = folders.sumOf(::bytes)
+
+    private fun bytes(file: File): Long = when {
+        isLink(file) -> 0
+        file.isDirectory -> file.listFiles().orEmpty().sumOf(::bytes)
+        else -> file.length()
+    }
+
+    private fun isLink(file: File): Boolean = Files.isSymbolicLink(file.toPath())
+
+    /** [file] and all in it deleted; of a link, the link alone, never what it leads to (review #4332). */
+    fun delete(file: File) {
+        if (!isLink(file)) file.listFiles()?.forEach(::delete)
+        file.delete()
+    }
 
     /**
      * Gone, each folder whole — but what is in use ([hold], [lend]) and the folders it is in stay (review #1116, #1299).
@@ -41,7 +56,8 @@ object PhoneStorage {
 
     private fun take(file: File, before: ((File) -> Unit)?) {
         before?.invoke(file)
-        val path = key(file)
+        // A link by its own name, not by where it leads.
+        val path = File(key(file.absoluteFile.parentFile), file.name).path
         // Asked and moved aside under the lock a hold takes: a hold either came first, and it stays, or comes after, and
         // finds the place empty to make again. The deleting, which may be long, is outside.
         var inside = false
@@ -49,11 +65,12 @@ object PhoneStorage {
             val now = clock()
             lent.values.removeAll { it <= now }
             val used = held.keys + lent.keys
-            if (path in used) return
-            inside = used.any { it.startsWith("$path/") }
+            // A folder it is in may have been taken into use since it was come to (review #4332).
+            if (used.any { it == path || path.startsWith("$it/") }) return
+            inside = !isLink(file) && used.any { it.startsWith("$path/") }
             if (inside) null else aside(file)
         }
-        if (inside) file.listFiles().orEmpty().forEach { take(it, before) } else gone?.deleteRecursively()
+        if (inside) file.listFiles().orEmpty().forEach { take(it, before) } else gone?.let(::delete)
     }
 
     private const val asidePrefix = ".cleared-"

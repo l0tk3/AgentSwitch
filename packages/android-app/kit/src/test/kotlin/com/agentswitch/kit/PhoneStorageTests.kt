@@ -99,4 +99,49 @@ class PhoneStorageTests {
         PhoneStorage.clear(all())
         assertEquals(setOf(".cleared-notes", ".cleared-"), caches.list()!!.toSet())
     }
+
+    // review #4332
+    @Test fun holdParentWhileWalking() {
+        val lent = put("agentswitch-files/mac/ab/lent")
+        val open = put("agentswitch-files/mac/ab/new")
+        val dir = open.parentFile
+        PhoneStorage.lend(lent)
+        var held=false
+        try {
+            PhoneStorage.clear(all()) { f -> if (f==open) { PhoneStorage.hold(dir);held=true } }
+            assertTrue(held)
+            assertTrue(lent.exists())
+            assertTrue(open.exists())
+        } finally {if(held)PhoneStorage.release(dir)}
+    }
+
+    @Test fun linkOutOfCache() {
+        val upload = put("uploads/work/new")
+        val link = at("agentswitch-files/out")
+        link.parentFile.mkdirs()
+        java.nio.file.Files.createSymbolicLink(link.toPath(),upload.parentFile.toPath())
+        PhoneStorage.clear(all())
+        assertTrue(upload.exists())
+    }
+
+    @Test fun linkNotMeasured() {
+        val upload = put("uploads/work/new")
+        val link = at("agentswitch-files/out")
+        link.parentFile.mkdirs()
+        java.nio.file.Files.createSymbolicLink(link.toPath(),upload.parentFile.toPath())
+        assertEquals(0L,PhoneStorage.bytes(all()))
+    }
+
+    @Test fun sameTitleExports() {
+        val rooms=at("agentswitch-files/rooms")
+        fun export(value:String):File {
+            PhoneStorage.clear(listOf(rooms))
+            val dir=File(rooms,UUID.randomUUID().toString())
+            return File(dir,"同名.zip").also {PhoneStorage.lend(it);dir.mkdirs();it.writeText(value)}
+        }
+        val a=export("A")
+        val b=export("B")
+        PhoneStorage.clear(all())
+        assertEquals("A",a.readText());assertEquals("B",b.readText())
+    }
 }
