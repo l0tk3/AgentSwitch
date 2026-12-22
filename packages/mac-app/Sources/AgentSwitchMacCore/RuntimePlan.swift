@@ -22,11 +22,13 @@ public struct RuntimeConfig: Sendable, Equatable {
     public let piBinary: String?
     /// 通用 › 允许 iPhone 连接 (RemoteAccess): the daemon's remote listener.
     public let remoteEnabled: Bool
+    /// 通用 › Keep Terminals Running (HoldTerminals): the daemon's terminals on holders that outlive it.
+    public let holdTerminals: Bool
 
     public init(paths: AppPaths, ports: PortSettings, options: DaemonOptions, path: String, baseEnvironment: [String: String],
                 remoteName: String? = nil, opencodeBinary: String? = nil, claudeBinary: String? = nil,
                 codexBinary: String? = nil, piBinary: String? = nil,
-                remoteEnabled: Bool = RemoteAccess.defaultValue) {
+                remoteEnabled: Bool = RemoteAccess.defaultValue, holdTerminals: Bool = HoldTerminals.defaultValue) {
         self.paths = paths
         self.ports = ports
         self.options = options
@@ -38,6 +40,7 @@ public struct RuntimeConfig: Sendable, Equatable {
         self.codexBinary = codexBinary
         self.piBinary = piBinary
         self.remoteEnabled = remoteEnabled
+        self.holdTerminals = holdTerminals
     }
 
     /// The agents' programs this launch hands the daemon, by agent.
@@ -61,7 +64,8 @@ public enum RuntimePlan {
 
     public static func daemonSpec(_ c: RuntimeConfig) -> LaunchSpec {
         var env = ChildEnvironment.daemon(base: c.baseEnvironment, paths: c.paths, ports: c.ports, options: c.options, path: c.path,
-                                          remote: c.remoteEnabled, remoteName: c.remoteName, opencodeBinary: c.opencodeBinary,
+                                          remote: c.remoteEnabled, remoteName: c.remoteName, holdTerminals: c.holdTerminals,
+                                          opencodeBinary: c.opencodeBinary,
                                           claudeBinary: c.claudeBinary, codexBinary: c.codexBinary, piBinary: c.piBinary)
         let key = vaultKey()
         if key != nil { env["AGENTSWITCH_VAULT_STDIN"] = "1" }

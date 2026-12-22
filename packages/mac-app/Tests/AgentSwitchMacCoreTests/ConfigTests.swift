@@ -139,6 +139,32 @@ final class ChildEnvironmentTests: XCTestCase {
         XCTAssertEqual(RuntimePlan.daemonPorts(on).map(\.port), [4711, 4713])
     }
 
+    /// Keep Terminals Running (docs/terminal-v0.md §10): off by default, the daemon then not told to hold; on, it is.
+    func testKeepTerminalsRunningStartsTheDaemonHoldingItsTerminals() {
+        XCTAssertFalse(HoldTerminals.load { _ in nil })
+        XCTAssertTrue(HoldTerminals.load { ["holdTerminals": true][$0] })
+        let off = RuntimeConfig(paths: paths, ports: .defaults, options: .standard, path: "/usr/bin", baseEnvironment: [:])
+        XCTAssertNil(RuntimePlan.daemonSpec(off).environment["AGENTSWITCH_HOLD_TERMINALS"])
+        let on = RuntimeConfig(paths: paths, ports: .defaults, options: .standard, path: "/usr/bin", baseEnvironment: [:], holdTerminals: true)
+        XCTAssertEqual(RuntimePlan.daemonSpec(on).environment["AGENTSWITCH_HOLD_TERMINALS"], "1")
+        XCTAssertNotEqual(on, off, "a change is a new config, applied at the next start")
+        // Turned off while the service holds: its terminals are ended before it stops; nothing else asks for that.
+        XCTAssertTrue(HoldTerminals.endsHeldAtStop(applied: true, chosen: false))
+        XCTAssertFalse(HoldTerminals.endsHeldAtStop(applied: true, chosen: true))
+        XCTAssertFalse(HoldTerminals.endsHeldAtStop(applied: false, chosen: false))
+        XCTAssertFalse(HoldTerminals.endsHeldAtStop(applied: false, chosen: true))
+        XCTAssertNil(HoldTerminals.pendingNote(applied: true, chosen: true, running: true))
+        XCTAssertNil(HoldTerminals.pendingNote(applied: false, chosen: true, running: false), "nothing runs: it applies at the start")
+        XCTAssertNotNil(HoldTerminals.pendingNote(applied: false, chosen: true, running: true))
+        XCTAssertNotNil(HoldTerminals.pendingNote(applied: true, chosen: false, running: true))
+        for text in [HoldTerminals.quitText(holding: true), HoldTerminals.pendingNote(applied: false, chosen: true, running: true)!,
+                     HoldTerminals.pendingNote(applied: true, chosen: false, running: true)!] {
+            XCTAssertFalse(text.contains("。"), text)
+        }
+        XCTAssertTrue(HoldTerminals.quitText(holding: true).contains("接回"))
+        XCTAssertTrue(HoldTerminals.quitText(holding: false).contains("终端和任务将中断"))
+    }
+
     func testDaemonPreflightSkipsTheRemotePortWhenRemoteIsOff() async throws {
         let root = TestSupport.tempDir("preflight")
         let runtime = root.appendingPathComponent("runtime")

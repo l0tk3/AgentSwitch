@@ -133,6 +133,10 @@ describe("the routes (docs/terminal-v0.md §11)", () => {
       expect((await post({ pids: ["x"] })).status).toBe(400);
       expect(await (await post({ terminal: "c701ed9e" })).json()).toEqual({ ended: [] });
       expect(await (await post({})).json()).toEqual({ ended: [] });
+      // The held terminals' end (the Mac's Quit, docs/terminal-v0.md §10): this machine only; none held here.
+      const endHeld = (env?: object) => d.app.request("/terminals/held/end", { method: "POST" }, env);
+      expect((await endHeld(markRemote({}, { deviceId: "phone-1" }))).status).toBe(403);
+      expect(await (await endHeld()).json()).toEqual({ ended: 0 });
     } finally { d.close(); }
     const off = buildDaemon(cfg(), { terminalLauncher: fakeLauncher });
     try {

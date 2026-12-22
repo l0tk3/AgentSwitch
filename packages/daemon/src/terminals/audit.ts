@@ -6,7 +6,7 @@ import { dirname } from "node:path";
 
 export type AuditEntry = {
   readonly terminal: string;
-  readonly action: "create" | "resume" | "rename" | "input" | "attach" | "keys" | "write" | "model" | "effort" | "mode" | "daybreak" | "permission" | "kill" | "delete" | "session-delete" | "leftovers" | "continue-as" | "restart";
+  readonly action: "create" | "resume" | "rename" | "input" | "attach" | "keys" | "write" | "model" | "effort" | "mode" | "daybreak" | "permission" | "kill" | "delete" | "session-delete" | "leftovers" | "continue-as" | "restart" | "end-held";
   /** "local" (this Mac: web page, Mac app) or the paired device's id. */
   readonly via: string;
   readonly detail?: Record<string, unknown>;

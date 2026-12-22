@@ -31,6 +31,16 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Passwords) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "holdterminals" {
+                    // Settings › General › Terminals: Keep Terminals Running off, on and applied, just turned on, just turned off.
+                    for (name, applied, chosen) in [("off", false, false), ("on", true, true), ("turned-on", false, true), ("turned-off", true, false)] {
+                        model.previewHold(applied: applied, chosen: chosen)
+                        try await renderSettings(.general, model: model, appearance: NSAppearance(named: .aqua), height: 1400,
+                                                 to: directory.appendingPathComponent("settings-general-hold-\(name).png"))
+                    }
+                    FileHandle.standardError.write(Data("design preview (Keep Terminals Running) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "lights" {
                     // One settings window gone through every page, as a person does: where the window's lights and
                     // its content's top are on each (user #401: 红绿灯的位置不一致). The same on all, or it fails.

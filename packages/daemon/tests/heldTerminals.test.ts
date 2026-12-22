@@ -164,6 +164,24 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(existsSync(join(dir, info.id, "meta.json"))).toBe(false);
   });
 
+  // The Mac's Quit once Keep Terminals Running is off but this daemon holds terminals (POST /terminals/held/end): each
+  // program ends and is waited for, so the daemon's own stop after it has nothing left to let go of.
+  it("ending the held terminals waits for their programs, and the stop after it leaves nothing held", async () => {
+    const a = host();
+    const one = await a.spawn({ harness: "claude-code", cwd: tmpdir() });
+    const two = await a.spawn({ harness: "claude-code", cwd: tmpdir() });
+    const sockets = [one, two].map((t) => (JSON.parse(readFileSync(join(dir, t.id, "meta.json"), "utf8")) as { hold: { socket: string } }).hold.socket);
+    expect(await a.endHeldAndWait()).toBe(2);
+    expect(alive(one.pid!) || alive(two.pid!)).toBe(false);
+    expect(a.list().map((t) => t.status)).toEqual(["exited", "exited"]);
+    a.closeAll();
+    for (const socket of sockets) await until(() => !existsSync(socket));
+    expect(existsSync(join(dir, one.id, "meta.json")) || existsSync(join(dir, two.id, "meta.json"))).toBe(false);
+    const b = host();
+    expect(await b.restore()).toBe(0);
+    expect(await b.endHeldAndWait()).toBe(0);
+  });
+
   it("a program that cannot start is refused at once, with the reason", async () => {
     const a = host(() => ({ file: "/nonexistent/agent", args: [], env: { PATH: "/usr/bin:/bin" }, hooks: false }));
     await expect(a.spawn({ harness: "pi", cwd: tmpdir() })).rejects.toThrow(/cannot start \/nonexistent\/agent/);

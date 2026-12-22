@@ -271,6 +271,15 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(p.cardClocks, [])
     }
 
+    func testEndingTheHeldTerminalsAsksTheServiceAndWaitsForItsAnswer() async throws {
+        let stub = StubTransport { _ in (200, #"{"ended":2}"#) }
+        let client = DaemonClient(port: 4811, transport: stub)
+        let ended = try await client.endHeldTerminals()
+        XCTAssertEqual(ended, 2)
+        XCTAssertEqual(stub.requests.map { "\($0.httpMethod ?? "") \($0.url?.path() ?? "")" }, ["POST /terminals/held/end"])
+        XCTAssertGreaterThanOrEqual(stub.requests.first?.timeoutInterval ?? 0, 15, "each program has the kill grace and more")
+    }
+
     func testAnswersGoToTheRightRoutes() async throws {
         let stub = StubTransport { _ in (200, #"{"ok":true}"#) }
         let client = DaemonClient(port: 4811, transport: stub)

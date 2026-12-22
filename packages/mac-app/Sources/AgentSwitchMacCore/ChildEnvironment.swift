@@ -30,7 +30,7 @@ public enum ChildEnvironment {
     /// `SECRET_GATE_BIN` and `SECRET_GATE_HOME`: the bundled secret-gate program runs the daemon's model traffic
     /// gateway, and the daemon reads the old gate's home once to move what it held.
     public static func daemon(base: [String: String], paths: AppPaths, ports: PortSettings, options: DaemonOptions,
-                              path: String, remote: Bool = true, remoteName: String? = nil,
+                              path: String, remote: Bool = true, remoteName: String? = nil, holdTerminals: Bool = false,
                               opencodeBinary: String? = nil, claudeBinary: String? = nil,
                               codexBinary: String? = nil, piBinary: String? = nil) -> [String: String] {
         var env = base
@@ -42,6 +42,8 @@ public enum ChildEnvironment {
             env["AGENTSWITCH_REMOTE_PORT"] = String(ports.remote)
             if let remoteName, !remoteName.isEmpty { env["AGENTSWITCH_REMOTE_NAME"] = remoteName }
         }
+        // Keep Terminals Running (HoldTerminals): each terminal on a holder that outlives the service. Unset when off.
+        if holdTerminals { env[HoldTerminals.environmentKey] = "1" }
         env["AGENTSWITCH_OPENCODE_PORT"] = String(ports.opencode)
         env["AGENTSWITCH_EXECUTORS"] = options.executors
         if let router = options.router { env["AGENTSWITCH_ROUTER"] = router }

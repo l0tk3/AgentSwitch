@@ -2796,6 +2796,14 @@ export class TerminalHost {
     for (const [id, s] of [...this.sessions]) if (s.hold && s.status !== "exited") this.kill(id);
   }
 
+  /** `endHeld`, waited for: resolves with how many there were once each program has exited (or after the kill grace
+   *  and a moment more). The Mac's Quit with Keep Terminals Running turned off since this daemon started holding. */
+  async endHeldAndWait(): Promise<number> {
+    const ids = [...this.sessions].filter(([, s]) => s.hold && s.proc && s.status !== "exited").map(([id]) => id);
+    await Promise.all(ids.map((id) => this.stopped(id)));
+    return ids.length;
+  }
+
   /** Output from the program, cut only between escape sequences (safeCut); a held tail goes out with the next piece,
    *  or after a moment when none comes. */
   private receive(s: Session, data: string): void {

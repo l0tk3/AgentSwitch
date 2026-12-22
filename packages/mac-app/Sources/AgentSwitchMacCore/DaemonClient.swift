@@ -181,6 +181,15 @@ public struct DaemonClient: Sendable {
                            body: try JSONEncoder().encode(["decision": allow ? "allow" : "deny"]))
     }
 
+    /// The held terminals' programs ended, answered once they have (docs/terminal-v0.md §10): Quit with Keep Terminals
+    /// Running turned off after the service started holding them. How many there were.
+    @discardableResult
+    public func endHeldTerminals() async throws -> Int {
+        struct Ended: Decodable { let ended: Int }
+        // Each program is given the service's kill grace and a moment more, all at once.
+        return try JSONDecoder().decode(Ended.self, from: try await call("POST", "/terminals/held/end", timeout: 15)).ended
+    }
+
     static func segment(_ id: String) -> String {
         id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_.~"))) ?? id
     }

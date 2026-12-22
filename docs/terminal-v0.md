@@ -524,6 +524,14 @@ AgentSwitch 启动的会话，hook 通过**会话自己的配置**注入（命�
 - `BOUNDARY.md` 补“熬过重启的终端”一节，并改了会话令牌、转发口口令、API key 三条。
 - 仍待做：`install.sh` 切换 `current` 之后才等 Dispatch 的任务，其间被持有的终端用新运行时的 hook 程序对着旧 daemon（版本不符的窗口；等完再切更好）；`MemoryMax`；Mac 的 ⌘Q 两项选择。
 
+**Mac 上的开关（2026-12-22，用户 #4054）。** 不等 ⌘Q 的两项选择，先做成设置：通用 › Terminals › `Keep Terminals Running`，默认关。
+
+- 开着：App 启动服务时带 `AGENTSWITCH_HOLD_TERMINALS=1`（`ChildEnvironment.daemon`、`HoldTerminals`），终端交给持有进程（macOS 上 `setsid` 脱离，不在 App 和服务的进程组里）。重启服务、换新版、退出 App 时服务收到 SIGINT，`closeAll` 只放手；下一个服务起来接回，pid 不变。退出确认框改说“终端里的 agent 继续运行，下次打开时接回”。
+- 改开关不重启服务，下次启动才生效：现在就重启去打开它，会把正开着的终端一起结束。开关下面写着还没生效时会怎样。
+- 服务带着 hold 起来之后又关掉开关：退出 App 和换版前，App 先调 `POST /terminals/held/end`（只给本机，`TerminalHost.endHeldAndWait`，等每个程序结束）再停服务，和没开 hold 时一样结束；重启服务时，以及没来得及结束的，由下一个不 hold 的服务启动时结束（`endLeftHeld`）。
+- `Leftovers.swift` 只收 pid 文件里记的服务和网关本身，碰不到持有进程。hook、取 key、浏览器桥的命令写的是 App 包里的路径，换版后同一路径是新版本，换包的那几秒里 hook 不通，`PreToolUse` 按“服务不在”拒绝。
+- 验证：真的 `serve`（临时 HOME、假 agent、不调模型）开 hold，SIGINT 后再起：同一 id、同一 pid、屏幕还在、输入可达；开关关掉后的退出调了结束接口，程序和持有进程都没了；开着退出程序留着，下次不 hold 的服务启动时结束它。没在装好的 App 里走过真的换版。
+
 ## 11. 遗留进程：终端结束后它起的东西
 
 终端的程序结束时（自己退出、被结束、被删除），服务只向它的进程组发 `SIGHUP`、3 秒后 `SIGKILL`。agent 用 `nohup … &`、`setsid`、后台任务起的进程不在那个进程组里，就留了下来，过继给 launchd，照旧占 CPU 和内存；应用或服务重启时同理（2026-11-04，用户：有的时候 session 死了但是工具还在跑会形成一些僵尸进程一直占用 cpu 和内存）。严格说它们是孤儿进程，不是僵尸进程。

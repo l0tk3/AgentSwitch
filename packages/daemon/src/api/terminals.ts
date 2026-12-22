@@ -387,6 +387,14 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (ended.length) audit.record({ terminal: body.data.terminal ?? "*", action: "leftovers", via: via(c), detail: { pids: ended.map((p) => p.pid) } });
     return c.json({ ended: ended.map((p) => p.pid) });
   });
+  // The held terminals' programs ended, waited for (docs/terminal-v0.md §10): the Mac's Quit when Keep Terminals
+  // Running was turned off after this daemon started holding them. From this machine only, as quitting is.
+  app.post("/terminals/held/end", async (c) => {
+    if (remoteCaller(c.env)) return c.json({ error: "held terminals are ended on the machine itself" }, 403);
+    const ended = await host.endHeldAndWait();
+    if (ended) audit.record({ terminal: "*", action: "end-held", via: via(c), detail: { ended } });
+    return c.json({ ended });
+  });
 
   /** Waits for a just-started terminal's explicit readiness (`isRecoverReady`: main SessionStart/AcpSession, its
    *  input box, a choice or set-up screen): "failed" once it exits or is removed, "timeout" after `waitMs`. */

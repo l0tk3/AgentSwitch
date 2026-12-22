@@ -19,6 +19,11 @@ final class AppModel {
     private(set) var ports: PortSettings
     /// 通用 › 允许 iPhone 连接 (RemoteAccess): the daemon's remote listener and the Bonjour advertisement.
     private(set) var remoteEnabled: Bool
+    /// 通用 › Keep Terminals Running (HoldTerminals): chosen; it applies when the service next starts.
+    private(set) var holdTerminals: Bool
+    /// Whether the running service was started holding its terminals (`AGENTSWITCH_HOLD_TERMINALS=1`): what a restart,
+    /// an update or a quit does to them now.
+    private(set) var holdApplied = false
     let baseEnvironment: [String: String]
 
     // MARK: runtime state
@@ -26,6 +31,9 @@ final class AppModel {
     private(set) var daemonState = SupervisorState.initial
     private(set) var daemonReady = false
     #if DEBUG
+    /// A preview (`-designPreviewOnly holdterminals`): Keep Terminals Running as chosen and as the service runs it, kept
+    /// in memory only.
+    func previewHold(applied: Bool, chosen: Bool) { holdApplied = applied; holdTerminals = chosen }
     /// A probe: a service this app does not supervise is up (the probe's `-localPort`).
     func probeServiceUp() { daemonReady = true }
     #endif
@@ -135,6 +143,7 @@ final class AppModel {
         let options = DaemonOptions.load { defaults.string(forKey: $0) }
         let ports = PortSettings.load { defaults.object(forKey: $0) == nil ? nil : defaults.integer(forKey: $0) }
         let remoteEnabled = RemoteAccess.load { defaults.object(forKey: $0) == nil ? nil : defaults.bool(forKey: $0) }
+        let holdTerminals = HoldTerminals.load { defaults.object(forKey: $0) == nil ? nil : defaults.bool(forKey: $0) }
         // The Finder name, what the daemon itself would pick (`scutil --get ComputerName`).
         let name = (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? Host.current().localizedName ?? "Mac"
         let base = ChildEnvironment.base(from: env, userHome: home)
@@ -143,11 +152,13 @@ final class AppModel {
         self.options = options
         self.ports = ports
         self.remoteEnabled = remoteEnabled
+        self.holdTerminals = holdTerminals
         computerName = name
         baseEnvironment = base
         agentUse = defaults.dictionary(forKey: AgentSelection.defaultsKey) as? [String: String] ?? [:]
         config = Locked(RuntimeConfig(paths: paths, ports: ports, options: options, path: LoginShellPath.merge(shellPath: nil, home: home.path),
-                                      baseEnvironment: base, remoteName: name, remoteEnabled: remoteEnabled))
+                                      baseEnvironment: base, remoteName: name, remoteEnabled: remoteEnabled,
+                                      holdTerminals: holdTerminals))
         let box = config
         daemon = ProcessSupervisor(name: "daemon", preflight: { await RuntimePreflight.daemon(box.get()) },
                                    observer: { [weak self] s in Task { @MainActor in self?.daemonChanged(s) } })
@@ -209,6 +220,12 @@ final class AppModel {
         pollTask?.cancel()
         agentWatch?.cancel()
         bonjour.update(nil)
+        // Turned off since the service started holding: its terminals end with it, as they would have without holding
+        // (a stopping service only lets go of held ones). Before an update or a restart too: the next service, not
+        // holding, would end them at its start anyway.
+        if HoldTerminals.endsHeldAtStop(applied: holdApplied, chosen: holdTerminals), daemonReady {
+            do { try await client.endHeldTerminals() } catch { LogFiles.appendLine(paths.daemonLog, "app: ending the held terminals: \(error.localizedDescription)") }
+        }
         await daemon.stop()
     }
 
@@ -260,12 +277,25 @@ final class AppModel {
         let chosen = AgentSelection.binaries(AgentInventory.scan(layout: agentLayout, path: path), saved: agentUse)
         return RuntimeConfig(paths: paths, ports: ports, options: options, path: path, baseEnvironment: baseEnvironment,
                              remoteName: computerName, opencodeBinary: chosen[.opencode], claudeBinary: chosen[.claude],
-                             codexBinary: chosen[.codex], piBinary: chosen[.pi], remoteEnabled: remoteEnabled)
+                             codexBinary: chosen[.codex], piBinary: chosen[.pi], remoteEnabled: remoteEnabled,
+                             holdTerminals: holdTerminals)
+    }
+
+    /// Keep Terminals Running: persisted and put in the config, the service left running. It applies at its next
+    /// start: restarting now to turn it on would end the terminals open now, the very ones it is meant to keep.
+    func setHoldTerminals(_ on: Bool) {
+        guard on != holdTerminals else { return }
+        UserDefaults.standard.set(on, forKey: HoldTerminals.key)
+        holdTerminals = on
+        config.set(makeConfig(ports: ports, path: config.get().path))
     }
 
     private func daemonChanged(_ s: SupervisorState) {
         // A new process: it was started with the programs the config named just now.
-        if let pid = s.pid, pid != daemonState.pid { agentsApplied = config.get().agentBinaries }
+        if let pid = s.pid, pid != daemonState.pid {
+            agentsApplied = config.get().agentBinaries
+            holdApplied = config.get().holdTerminals
+        }
         if !s.isRunning {
             daemonReady = false
             remote = nil

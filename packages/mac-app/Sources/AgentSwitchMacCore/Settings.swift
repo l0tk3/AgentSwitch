@@ -86,3 +86,33 @@ public enum RemoteAccess {
         lookup(key) ?? defaultValue
     }
 }
+
+/// 通用 › Terminals › Keep Terminals Running: the daemon is started with `AGENTSWITCH_HOLD_TERMINALS=1`, so each
+/// terminal's program runs on a holder of its own (pty-hold, docs/terminal-v0.md §10) and outlives a restart of the
+/// service, an update of the app and a quit; the next daemon takes them up again. Off by default; a change applies the
+/// next time the service starts (turning it on now would end the terminals open now).
+public enum HoldTerminals {
+    public static let key = "holdTerminals"
+    public static let defaultValue = false
+    public static let environmentKey = "AGENTSWITCH_HOLD_TERMINALS"
+
+    public static func load(_ lookup: (String) -> Bool?) -> Bool {
+        lookup(key) ?? defaultValue
+    }
+
+    /// The service holds its terminals but the switch is off now: they are ended before it stops, not left behind.
+    public static func endsHeldAtStop(applied: Bool, chosen: Bool) -> Bool { applied && !chosen }
+
+    /// Under the switch while what was chosen is not what the service runs with.
+    public static func pendingNote(applied: Bool, chosen: Bool, running: Bool) -> String? {
+        guard running, applied != chosen else { return nil }
+        return chosen ? "服务下次启动后生效，现在开着的终端仍会随下一次重启、更新或退出结束"
+                      : "已关闭，现在开着的终端会在下一次重启服务、更新或退出 App 时结束"
+    }
+
+    /// What the quit alert says the quit does to the terminals.
+    public static func quitText(holding: Bool) -> String {
+        holding ? "退出后服务停止，手机无法连接；终端里的 agent 继续运行，下次打开 AgentSwitch 时接回；只关闭窗口时，请点窗口左上角的关闭按钮"
+                : "退出后服务停止：正在运行的终端和任务将中断，手机也无法连接。只关闭窗口时，请点窗口左上角的关闭按钮。"
+    }
+}
