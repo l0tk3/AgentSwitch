@@ -227,7 +227,10 @@ fun ProfileDetailView(agent: String, id: String) {
 
     PixelBoxEffect(confirmDelete, { confirmDelete = false }) {
         PixelBox(head = "删除「${profile?.name ?: ""}」？", tone = PixelBox.Tone.Red,
-            actions = listOf(PixelBox.Action("Delete", PixelBox.Action.Role.Destructive) { run { api -> show(api.deleteProfile(agent, id)); nav.pop() } }))
+            actions = listOf(PixelBox.Action("Delete", PixelBox.Action.Role.Destructive) {
+                val leave = nav.leaveLater()
+                run { api -> show(api.deleteProfile(agent, id)); leave() }
+            }))
     }
 
     ProxyPage(profile?.name ?: "Profile", back = "Profiles", trailing = { if (busy) BrailleSpinner() }) {
@@ -347,10 +350,11 @@ fun NewProfileView(agent: String, kinds: List<String>) {
         if (busy) BrailleSpinner() else Text("Create", Modifier.padding(end = 8.dp).then(if (ready) Modifier.clickableNoRipple {
             val typed = name.trim(); val k = key.trim(); val base = baseUrl.trim(); val m = modelName.trim()
             val chosen = if (agent == "codex") copyOptions.filter { it in copies } else null
+            val leave = nav.leaveLater()
             run { api ->
                 val sealed = if (byKey) api.vaultSeal(k) else null
                 api.createProfile(agent, typed, sealed, base.ifEmpty { null }, m.ifEmpty { null }, chosen)
-                nav.pop()
+                leave()
             }
         } else Modifier), color = if (ready) Theme.signal else Theme.inkDim, style = plain(16))
     }) {
@@ -412,7 +416,8 @@ fun CodexIsolateView(id: String, name: String) {
     }
     fun go(endTerminals: Boolean) {
         val chosen = (options ?: emptyList()).filter { it in carry }
-        run { api -> api.isolateCodexProfile(id, chosen, endTerminals); nav.pop() }
+        val leave = nav.leaveLater()
+        run { api -> api.isolateCodexProfile(id, chosen, endTerminals); leave() }
     }
     ProxyPage("Make Independent · $name", back = "Profile", trailing = {
         if (busy) BrailleSpinner() else Text("Make Independent", Modifier.padding(end = 8.dp).then(if (options != null) Modifier.clickableNoRipple { go(false) } else Modifier),

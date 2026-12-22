@@ -26,6 +26,23 @@ class NavTest {
     }
 
     @Test
+    fun aPageDoneAfterItWasLeftTakesNoOtherAway() {
+        val nav = Nav()
+        nav.push("passwords") {}
+        nav.push("form") {}
+        val leave = nav.leaveLater()
+        nav.pop()
+        leave()
+        assertEquals(listOf("passwords"), nav.shown())
+        // Opened again meanwhile: the new one is not the one that asked.
+        nav.push("form") {}
+        leave()
+        assertEquals(listOf("passwords", "form"), nav.shown())
+        nav.leaveLater()()
+        assertEquals(listOf("passwords"), nav.shown())
+    }
+
+    @Test
     fun backToAPageTakesWhatIsOverIt() {
         val nav = Nav()
         nav.push("room:r") {}

@@ -246,7 +246,7 @@ internal fun SearchField(query: String, onChange: (String) -> Unit) {
 internal fun ClashTextScreen(clash: ClashModel, template: ClashTemplate?) {
     val model = LocalAppModel.current
     val demo = LocalDemo.current
-    val back = rememberBack()
+    val nav = com.agentswitch.android.LocalNav.current
     var text by remember { mutableStateOf("") }
     var initial by remember { mutableStateOf("") }
     var custom by remember { mutableStateOf(false) }
@@ -292,10 +292,11 @@ internal fun ClashTextScreen(clash: ClashModel, template: ClashTemplate?) {
 
     fun keep(edited: String?) {
         saving = true
+        val leave = nav.leaveLater()
         model.scope.launch {
             problem = clash.keep(template, edited)
             saving = false
-            if (problem == null) back()
+            if (problem == null) leave()
         }
     }
 

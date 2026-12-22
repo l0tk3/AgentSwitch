@@ -58,8 +58,18 @@ class Nav {
     fun shows(key: String): Boolean = stack.any { it.key == key && it.visible.targetState }
 
     /** Takes the page with this key away and the sheets right over it (they are its own); another page over it stays. */
-    fun close(key: String) {
-        val at = stack.indexOfLast { it.key == key && it.visible.targetState }
+    fun close(key: String) = close(stack.indexOfLast { it.key == key && it.visible.targetState })
+
+    /**
+     * Takes the page that is on top now away later, when what it asked for is done: that page, or none when it was left
+     * meanwhile — never the one that is on top by then.
+     */
+    fun leaveLater(): () -> Unit {
+        val page = top
+        return { close(stack.indexOfFirst { it === page && it.visible.targetState }) }
+    }
+
+    private fun close(at: Int) {
         if (at < 0) return
         stack[at].visible.targetState = false
         for (i in at + 1 until stack.size) if (stack[i].sheet) stack[i].visible.targetState = false else break

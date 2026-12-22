@@ -367,7 +367,8 @@ fun PasswordDetailView(id: String) {
         PixelBox(head = "删除「${entry?.name ?: ""}」？", tone = PixelBox.Tone.Red, message = "删除后无法恢复",
             actions = listOf(PixelBox.Action("Delete", PixelBox.Action.Role.Destructive) {
                 if (demo && model.api == null) { PasswordBook.drop(mac, id); nav.pop(); return@Action }
-                model.api.call(model, { busy = it }, { error = it }) { api -> api.deletePassword(id); PasswordBook.drop(mac, id); nav.pop() }
+                val leave = nav.leaveLater()
+                model.api.call(model, { busy = it }, { error = it }) { api -> api.deletePassword(id); PasswordBook.drop(mac, id); leave() }
             }))
     }
 
@@ -459,10 +460,11 @@ fun PasswordFormView(id: String?) {
     fun save() {
         if (!ready) return
         if (demo && model.api == null) { nav.pop(); return }
+        val leave = nav.leaveLater()
         model.api.call(model, { busy = it }, { error = it }) { api ->
             val saved = if (entry == null) api.addPassword(draft.created()) else api.changePassword(entry.id, draft.changes(entry, shown))
             PasswordBook.put(mac, saved)
-            nav.pop()
+            leave()
         }
     }
 
