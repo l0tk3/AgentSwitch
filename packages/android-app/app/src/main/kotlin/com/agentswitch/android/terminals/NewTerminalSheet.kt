@@ -219,15 +219,15 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
             return
         }
         val api = model.api ?: return
+        // As it was when Start was tapped: what is changed before the request goes is not of this one (review #4584).
+        val request = NewTerminalRequest(
+            harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null },
+            effort = effortId.ifEmpty { null }, mode = modeKept.value, profile = chosenProfile, trust = trusted,
+        )
         scope.launch {
             starting = true
             try {
-                val terminal = api.createTerminal(
-                    NewTerminalRequest(
-                        harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null },
-                        effort = effortId.ifEmpty { null }, mode = modeKept.value, profile = chosenProfile, trust = trusted,
-                    ),
-                )
+                val terminal = api.createTerminal(request)
                 // Started on the Mac it was asked of; another one shown meanwhile lists no terminal of it.
                 if (!model.isCurrent(api)) return@launch
                 back()
