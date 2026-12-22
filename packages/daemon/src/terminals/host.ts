@@ -2024,7 +2024,7 @@ export class TerminalHost {
     // Nor does Grok (it has no hook for a change of model): the same. Grok keeps the choice as what its later sessions
     // start on, as Claude Code does; so its `/effort`.
     // (Antigravity's status line says which model it is on afterwards: `AgyStatus`. It keeps the choice as its default too.)
-    if ((s.harness === "pi" || s.harness === "grok") ) this.onModel(s, model);
+    if (s.harness === "pi" || s.harness === "grok") this.onModel(s, model);
   }
 
   /** How long after one of Antigravity's commands is typed its Enter follows: while a command with something after it
@@ -2125,7 +2125,10 @@ export class TerminalHost {
     if (s.status === "exited") throw new TerminalError("exited", `terminal ${s.id} has ended`);
     if (s.status !== "idle" || s.pending.size) throw new TerminalError("busy", "the agent is at work or waits for an answer");
     let now: { model: string; variant: string | null };
-    try { now = await s.companion!.setModel!({ ...want, session: s.agentSessionId }); } catch (err) { throw new TerminalError("invalid", (err as Error).message); }
+    const session = s.agentSessionId;
+    try { now = await s.companion!.setModel!({ ...want, session }); } catch (err) { throw new TerminalError("invalid", (err as Error).message); }
+    // The terminal went to another session meanwhile: this is the one before's (review #4600).
+    if (session && s.agentSessionId !== session) return;
     s.effort = now.variant;
     this.onModel(s, now.model);
     this.persist(s);
@@ -2675,6 +2678,8 @@ export class TerminalHost {
       s.recordFile = null;
       // What its screen said to commands belongs with the record it was said beside, not a new one (`/clear`).
       if (s.agentSessionId) {
+        // Codex's hooks name the new one's model, never its level: the one before's is not it (review #4600).
+        if (s.harness === "codex") s.effort = null;
         this.stopRelay(s, true);
         this.stopAutoRetry(s, true);
         if (s.notices.length) { s.notices = []; s.emit({ type: "notices", notices: [] }); }

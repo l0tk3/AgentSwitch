@@ -801,6 +801,29 @@ describe("terminal host", () => {
     }
   });
 
+  it("a model chosen for one Codex session is not written on the next; the level it was started at stays with its first (review #4600)", async () => {
+    let answer = () => {};
+    const companion = { reportsStatus: false, attach: () => undefined, stop: () => undefined, setModel: () => new Promise<{ model: string; variant: string | null }>((ok) => { answer = () => ok({ model: "chosen", variant: "low" }); }) };
+    const launch = fakeLauncher(() => "http://127.0.0.1:9", true);
+    const host = new TerminalHost({ launcher: (req) => { const plan = launch(req); return { ...plan, companion: { ...companion, start: async () => plan } }; } });
+    closers.push(() => host.closeAll());
+    const { id } = await host.spawn({ harness: "codex", cwd: tmpdir(), model: "first", effort: "high" });
+    const token = (host as unknown as { sessions: Map<string, { hookToken: string }> }).sessions.get(id)!.hookToken;
+    const on = (session: string, model: string) => host.hook(id, token, { event: "SessionStart", payload: { session_id: session, model, source: "resume" } });
+    const now = () => { const { agentSessionId, modelNow, effort } = host.get(id)!; return [agentSessionId, modelNow, effort]; };
+    await on("A", "first");
+    expect(now()).toEqual(["A", "first", "high"]);
+    const asked = host.askModel(id, "chosen");
+    await on("B", "other");
+    answer();
+    await asked;
+    expect(now()).toEqual(["B", "other", null]);
+    const again = host.askModel(id, "chosen");
+    answer();
+    await again;
+    expect(now()).toEqual(["B", "chosen", "low"]);
+  });
+
   it("keeps the model before Claude Code fell back on its own, through a run of fallbacks, until one is chosen; goes on with it and how it asks now (user #2273)", async () => {
     const fell: string[] = [];
     const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true), fellBack: (id) => fell.push(id) });
