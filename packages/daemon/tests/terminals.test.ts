@@ -1943,6 +1943,45 @@ describe("terminals over HTTP", () => {
     return events;
   }
 
+  it("in bypass, a command that deletes nothing is allowed for the user once they switch it on, and only then (user #4673)", async () => {
+    const { home, cwd, base, token, call } = await start();
+    // (The settings of whoever runs this test may have Claude Code ask on purpose: a home of its own.)
+    const was = process.env.HOME;
+    process.env.HOME = home;
+    closers.push(() => { if (was === undefined) delete process.env.HOME; else process.env.HOME = was; });
+    const id = (await call("POST", "/terminals", { harness: "claude-code", cwd })).json.terminal.id as string;
+    const events = follow(base, token, id);
+    const printed = () => events.filter((e) => e.event === "snapshot" || e.event === "output").map((e) => e.data.data).join("");
+    const cards = async () => (await call("GET", `/terminals/${id}`)).json.terminal.permissions as { id: string; summary: string }[];
+    let n = 0;
+    const run = async (command: string, mode = "bypassPermissions") => { n += 1; expect((await call("POST", `/terminals/${id}/write`, { data: `run ${n} ${mode} ${command}\r` })).status).toBeLessThan(300); return n; };
+    const answered = (k: number, how: string) => until(() => printed().includes(`run ${k}: ${how}`));
+    const carded = async (command: string, mode?: string) => {
+      const k = await run(command, mode);
+      await untilAsked(async () => (await cards()).length === 1);
+      expect((await cards())[0]!.summary).toBe(`Bash: ${command}`);
+      await call("POST", `/terminals/${id}/permissions/${(await cards())[0]!.id}`, { decision: "deny" });
+      await answered(k, "deny");
+    };
+    await until(() => events.length > 0);
+    // Off as it comes.
+    expect((await call("GET", "/settings/terminals")).json).toEqual({ bypassAllow: false });
+    await carded("ls");
+    expect((await call("PUT", "/settings/terminals", { bypassAllow: "yes" })).status).toBe(400);
+    expect(await call("PUT", "/settings/terminals", { bypassAllow: true })).toMatchObject({ status: 200, json: { bypassAllow: true } });
+    // On: answered with no card, and written down without the command.
+    await answered(await run("ls -la"), "allow");
+    expect(events.filter((e) => e.event === "permission")).toHaveLength(1);
+    const lines = readFileSync(join(home, "terminals", "audit.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.via === "service");
+    expect(lines.map(({ ts: _ts, ...l }) => l)).toEqual([{ terminal: id, action: "permission", via: "service", detail: { decision: "allow", tool: "Bash", bypass: true } }]);
+    // A deletion, and any other mode, are the user's as before.
+    await carded("rm -rf build");
+    await carded("ls", "default");
+    // Off again: at once.
+    await call("PUT", "/settings/terminals", { bypassAllow: false });
+    await carded("ls");
+  });
+
   it("Retry of a failure that is not there types nothing and says why (review #4301)", async () => {
     const { cwd, base, token, call } = await start();
     const id = (await call("POST", "/terminals", { harness: "claude-code", cwd })).json.terminal.id as string;

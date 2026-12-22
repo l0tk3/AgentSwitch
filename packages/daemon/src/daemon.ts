@@ -89,6 +89,7 @@ import type { SessionHarness } from "./sessions/types.js";
 import { KeptPictures } from "./sessions/pictures.js";
 import { openCodeDeleter, type OpenCodeDelete } from "./sessions/opencode.js";
 import { TerminalAudit } from "./terminals/audit.js";
+import { allowInBypass, TerminalSettings } from "./terminals/bypassAsk.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { CLAUDE_BG_ID, TerminalHost, type KeptTerminal, type Launcher, type TerminalHarness } from "./terminals/host.js";
@@ -481,6 +482,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     roomsOf: (t) => rooms.roomsOf(t).map((x) => x.room.id), changed: () => modelGate.changed() }) : null;
   const roomPolicy = new RoomPolicy(cfg.home);
   const roomSettings = new RoomSettings(cfg.home);
+  const terminalSettings = new TerminalSettings(cfg.home);
+  const terminalAudit = new TerminalAudit(join(cfg.home, "terminals", "audit.jsonl"));
   const roomFilesDir = filesRoot(cfg.home);
   mkdirSync(roomFilesDir, { recursive: true, mode: 0o700 });
   rooms.sweep();
@@ -507,6 +510,11 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   const terminalHost = cfg.terminals || overrides.terminalLauncher
     ? new TerminalHost({
       holdForDraft: () => roomSettings.get().holdForDraft,
+      allowAsked: (id, payload, cwd) => {
+        if (!terminalSettings.get().bypassAllow || !allowInBypass(payload, cwd)) return false;
+        terminalAudit.record({ terminal: id, action: "permission", via: "service", detail: { decision: "allow", tool: "Bash", bypass: true } });
+        return true;
+      },
       // A profile's placeholders are its account's (vault/words.ts saltKey; user #421).
       ...(modelGate ? { modelGate: {
         open: ({ harness, ...scope }) => { const agent = PROFILE_AGENTS.find((x) => x === harness); return modelGate.open({ ...scope, profile: saltKey(harness ?? "", scope.profile, agent ? profiles.accountOf(agent, scope.profile || DEFAULT_PROFILE) : null) }); },
@@ -643,7 +651,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   const terminals = terminalHost ? {
     host: terminalHost,
     ...(leftovers ? { leftovers } : {}),
-    audit: new TerminalAudit(join(cfg.home, "terminals", "audit.jsonl")),
+    audit: terminalAudit,
     agents: overrides.terminalLauncher ? [...TERMINAL_HARNESSES] : TERMINAL_HARNESSES.filter((h) => agentBinaries[h]),
     // Claude Code and Codex say themselves whether they are signed in, in a profile's folder (terminals/signIn.ts).
     signedIn: (harness: TerminalHarness, home: string, isolated?: boolean) => (harness === "claude-code" && agentBinaries["claude-code"] ? claudeSignedIn(agentBinaries["claude-code"], home, isolated)
@@ -718,7 +726,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     }, 60_000).unref();
   }
   const terminalsTaken = { done: !terminals };
-  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
+  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
   const api = createApp(apiDeps);
   // What is pushed: this node's own card and notifications, as a paired phone's GET /live has them.
   const pusher = new Pusher({

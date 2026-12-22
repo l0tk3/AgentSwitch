@@ -35,6 +35,20 @@ export function mountSettings(app: Hono, deps: ApiDeps): void {
     });
   }
 
+  // The terminals' own settings (terminals/bypassAsk.ts). Read from anywhere; changed on the Mac or from another node,
+  // not from a phone: what an agent runs unasked is decided on the Mac, as bypass itself is.
+  if (deps.terminalSettings) {
+    const settings = deps.terminalSettings;
+    app.get("/settings/terminals", (c) => c.json(settings.get()));
+    app.put("/settings/terminals", async (c) => {
+      const caller = remoteCaller(c.env);
+      if (caller && !fromNode(caller)) return c.json({ error: "this is set on the Mac" }, 403);
+      const body = await parseBody(c, z.object({ bypassAllow: z.boolean() }).strict());
+      if (!body.ok) return c.json({ error: body.error }, 400);
+      return c.json(settings.set(body.data));
+    });
+  }
+
   // `pendingApprovals`: the old Dispatch's count, always 0 since it was removed (2026-11-25), for the apps that read it.
   app.get("/healthz", (c) => c.json({ ok: true, version: deps.version, pendingApprovals: 0 }));
 

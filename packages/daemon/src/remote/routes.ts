@@ -243,6 +243,9 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/settings/acp"],
   ["PUT", "/settings/acp"],
   ["POST", "/settings/acp/install"],
+  // What is answered for the user in a bypass terminal: read by a phone, set from another node (docs/terminal-v0.md).
+  ["GET", "/settings/terminals"],
+  ["PUT", "/settings/terminals"],
   ["GET", "/storage"],
   ["POST", "/storage/clear"],
   ["GET", "/update"],

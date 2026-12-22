@@ -423,6 +423,9 @@ export type TerminalHostOptions = {
   /** Whether text not sent in an agent's input holds back what a room types in (rooms/settings.ts `holdForDraft`, user
    *  #4150). Absent: it does. */
   readonly holdForDraft?: () => boolean;
+  /** Whether what Claude Code asks in terminal `id` (its PermissionRequest hook's `payload`) is answered with allow at
+   *  once, no card shown (terminals/bypassAsk.ts, user #4673). Absent: never. */
+  readonly allowAsked?: (id: string, payload: Record<string, unknown>, cwd: string) => boolean;
   /** The program a new terminal of `harness` starts now (the service's own lookup): a terminal that started another
    *  build of it is `outdated`. Absent: never said. */
   readonly currentProgram?: (harness: TerminalHarness) => string | undefined;
@@ -1547,7 +1550,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -2650,6 +2653,7 @@ export class TerminalHost {
       case "PermissionRequest": {
         const tool = String(p.tool_name ?? "tool");
         const input = p.tool_input ?? null;
+        if (s.harness === "claude-code" && !s.acp && this.opts.allowAsked?.(s.id, p, s.cwd)) return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } };
         // The call it is for: the latest begun with this tool and this input that no request is tied to yet.
         const tied = new Set([...s.pending.values()].map((x) => x.call));
         const wanted = JSON.stringify(input);
