@@ -590,6 +590,9 @@ const AGY_ERROR_LOOK_MS = 1_000;
 const CODEX_ERROR_LOOK_MS = 200;
 /** How long after auto-retry submits `继续` to wait for the retried turn to start before releasing the `say` guard. */
 const AUTO_RETRY_START_MS = 5_000;
+/** How far behind the looks at OpenCode's server its stream of events may be, for a beginning heard late to be taken
+ *  for the turn they saw end. */
+const HEARD_LATE_MS = 5_000;
 /** The OSC Codex writes how its turn stands with (`state=working:app=codex`, TerminalHost.codexState). */
 const CODEX_STATE_OSC = 7501;
 /** Codex's server is asked how its Daybreak switch stands this long after its screen named it, and after the
@@ -1353,6 +1356,10 @@ class Session {
   /** The turn its agent's server last said began (`CompanionLink.began`), until it says that one ended: its sequence,
    *  or `unseen` while no look has seen it at work. */
   run: number | "unseen" | null = null;
+  /** The last turn it said the beginning of. */
+  heardTurnSeq = -1;
+  /** A turn the looks saw end before its beginning was heard: the next beginning is that one's, if it comes soon. */
+  owed: { readonly turn: number; readonly until: number } | null = null;
   /** Monotonic count of real user typing/input events (ignoring focus/mouse noise). */
   userInputSeq = 0;
   meter: TerminalMeter | null = null;
@@ -1685,6 +1692,7 @@ export class TerminalHost {
     s.companion?.attach({
       status: (status) => {
         if (status === "waiting") { s.mainPromptWait = true; this.mainWaitingStarted(s); return; }
+        if (status === "idle" && s.mainStatus === "working" && s.heardTurnSeq !== s.turnSeq) s.owed = { turn: s.turnSeq, until: this.o.now() + HEARD_LATE_MS };
         if (status === "idle") this.turnEnded(s, true, null);
         this.setMainStatus(s, status);
       },
@@ -1694,10 +1702,14 @@ export class TerminalHost {
       writing: (w) => this.writes(s, w),
       began: (session) => {
         if (s.agentSessionId && session !== s.agentSessionId) return;
+        // The stream is behind the looks: this is the turn they saw end, not the next (review #4515).
+        const owed = s.owed;
+        s.owed = null;
+        if (owed && this.o.now() < owed.until) { s.run = owed.turn; return; }
         if (s.mainStatus !== "working") { s.run = "unseen"; return; }
         // The one before ended by its server's word, and no look has seen it rest since: this is the next.
         if (s.overTurnSeq === s.turnSeq) s.turnSeq += 1;
-        s.run = s.turnSeq;
+        s.run = s.heardTurnSeq = s.turnSeq;
       },
       ended: (session) => { if ((!s.agentSessionId || session === s.agentSessionId) && this.runEnds(s)) this.over(s); },
       failed: (said, session) => {
@@ -3514,6 +3526,7 @@ export class TerminalHost {
     if (!s.agyHolding && !s.agyPendingFailed && !s.agyPendingMail) return;
     const pendingFailed = s.agyPendingFailed;
     const pendingMail = s.agyPendingMail;
+    if (s.agyHolding && s.mainStatus === "idle") this.over(s);
     s.agyHolding = false;
     s.agyPendingFailed = false;
     s.agyPendingMail = false;
@@ -4084,6 +4097,8 @@ export class TerminalHost {
           s.agyPendingOk = false;
           s.agyPendingFailed = false;
           s.agyPendingMail = false;
+          // Held since its end, given nothing meanwhile, and no retry of it comes now (review #4515).
+          if (s.agyHolding) this.over(s);
           s.agyHolding = false;
           if (e && e.at > Math.max(s.createdAt, s.agyErrorAt)) {
             s.agyErrorAt = e.at;
@@ -4099,7 +4114,7 @@ export class TerminalHost {
           s.agyHolding = false;
         }
         s.turnSeq += 1;
-        if (s.run === "unseen") s.run = s.turnSeq;
+        if (s.run === "unseen") s.run = s.heardTurnSeq = s.turnSeq;
         if (s.retryTicket?.phase === "awaiting-start") {
           if (s.retryTicket.startTimer) { clearTimeout(s.retryTicket.startTimer); s.retryTicket.startTimer = null; }
           s.retryTicket.phase = "running";

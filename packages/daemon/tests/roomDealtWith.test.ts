@@ -17,7 +17,7 @@ afterEach(async () => { for (const c of closers.splice(0)) await c(); });
 const launcher: Launcher = () => ({ file: "/bin/sh", args: ["-c", "stty -echo; printf '❯ \r\n> '; exec /bin/sleep 60"], env: { PATH: "/usr/bin:/bin" }, hooks: true });
 
 /** A room with one member at rest that was given message #1, and has begun its turn. */
-async function given(o: { kit: boolean; oc?: boolean; codex?: boolean; agy?: boolean; early?: Promise<void> }) {
+async function given(o: { kit: boolean; oc?: boolean; codex?: boolean; agy?: boolean; behind?: boolean; early?: Promise<void> }) {
   const links = new Map<string, CompanionLink>();
   const startFake: Launcher = req => {
     const plan = launcher(req);
@@ -63,7 +63,7 @@ async function given(o: { kit: boolean; oc?: boolean; codex?: boolean; agy?: boo
   if (o.early) await expect.poll(receipt, { timeout: 4000 }).toBeNull();
   else await expect.poll(receipt, { timeout: 4000 }).toBe("delivered");
   if (o.early) { /* over already */ }
-  else if (o.oc) links.get(a)!.status("working");
+  else if (o.oc) { if (!o.behind) links.get(a)!.began!("sess-a"); links.get(a)!.status("working"); }
   else if (o.agy) await hook(a, "AgyStatus", { at: 1, agent_state: "working" });
   else await hook(a, "UserPromptSubmit", { prompt: "[Room r · #1]" });
   /** Its session goes on in another terminal: what message #1 is there. */
@@ -234,7 +234,6 @@ for (const heard of ["at once", "after the next is given", "when the next runs"]
   it(`OpenCode's word that a turn ended counts for that turn alone: ${heard} (review #4509)`, async () => {
     const { a, receipt, another, links, host } = await given({ kit: false, oc: true });
     const link = links.get(a)!;
-    link.began!("sess-a");
     if (heard === "at once") {
       link.ended!("sess-a");   // no look has seen it rest yet
       expect(await receipt()).toBeNull();
@@ -250,5 +249,33 @@ for (const heard of ["at once", "after the next is given", "when the next runs"]
     link.began!("sess-a");
     link.ended!("sess-a");
     expect(await receipt(2)).toBeNull();
+  }, 20_000);
+}
+
+it("OpenCode's events behind the looks: a turn they saw end is not taken for the next when it is heard to begin (review #4515)", async () => {
+  const { a, receipt, another, links } = await given({ kit: false, oc: true, behind: true });
+  const link = links.get(a)!;
+  link.status("idle");
+  expect(await receipt()).toBeNull();
+  await another();
+  await expect.poll(() => receipt(2), { timeout: 4000 }).toBe("delivered");
+  link.began!("sess-a");
+  link.ended!("sess-a");
+  expect(await receipt(2)).toBe("delivered");
+  link.began!("sess-a");
+  link.ended!("sess-a");
+  expect(await receipt(2)).toBeNull();
+}, 20_000);
+
+// Its end is held for a late error; what comes first settles it (review #4515).
+for (const first of ["the next turn", "a key of the user's"]) {
+  it(`Antigravity's turn that ended well is over when ${first} comes before the look for a late error`, async () => {
+    const { a, hook, receipt, host } = await given({ kit: false, agy: true });
+    (host as any).opts.agyError = () => null;
+    await hook(a, "AgyStatus", { at: 2, agent_state: "idle" });
+    expect(await receipt()).toBe("delivered");
+    if (first === "the next turn") await hook(a, "AgyStatus", { at: 3, agent_state: "working" });
+    else host.write(a, "x");
+    expect(await receipt()).toBeNull();
   }, 20_000);
 }
