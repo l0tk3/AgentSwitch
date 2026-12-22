@@ -246,15 +246,20 @@ case "$SIGN" in
     # SIGN_KEYCHAIN: the keychain the identity is in, when it is not in the user's search list (CI's own, made for
     # the build with HOME elsewhere).
     kc=(); [ -n "${SIGN_KEYCHAIN:-}" ] && kc=(--keychain "$SIGN_KEYCHAIN")
+    # SIGN_HOME: the home codesign looks for the identity from. CI builds with a HOME of its own, where the identity
+    # it imported is not valid and codesign says "no identity found" (2026-12-22, twice): it signs from the real one.
+    sign_home="${SIGN_HOME:-$HOME}"
+    HOME="$sign_home" security find-identity -v -p codesigning ${SIGN_KEYCHAIN:+"$SIGN_KEYCHAIN"} | grep -qF "\"$SIGN\"" \
+      || die "no valid identity \"$SIGN\" for codesign (from HOME=$sign_home${SIGN_KEYCHAIN:+, keychain $SIGN_KEYCHAIN})"
     while IFS= read -r -d '' f; do
       file -b "$f" | grep -q 'Mach-O' || continue
       if file -b "$f" | grep -q 'executable'; then
-        codesign --force --timestamp --options runtime --entitlements "$HERE/signing/runtime.entitlements" ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$f"
+        HOME="$sign_home" codesign --force --timestamp --options runtime --entitlements "$HERE/signing/runtime.entitlements" ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$f"
       else
-        codesign --force --timestamp --options runtime ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$f"
+        HOME="$sign_home" codesign --force --timestamp --options runtime ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$f"
       fi
     done < <(find "$APP/Contents/Resources" -type f \( -perm -u+x -o -name '*.dylib' -o -name '*.so' -o -name '*.node' \) -print0)
-    codesign --force --timestamp --options runtime --entitlements "$HERE/signing/app.entitlements" ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$APP"
+    HOME="$sign_home" codesign --force --timestamp --options runtime --entitlements "$HERE/signing/app.entitlements" ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$APP"
     ;;
   *) codesign --force --deep --timestamp=none --sign "$SIGN" "$APP" ;;
 esac

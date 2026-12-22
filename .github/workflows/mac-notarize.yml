@@ -61,16 +61,14 @@ jobs:
           echo "SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: build-app.sh (Developer ID, hardened runtime)
-        # The home of its own has its own keychain search list (the second try, 2026-12-22: "no identity found" with
-        # --keychain): the signing keychain is put on it as well.
+        # The home of its own does not see the imported identity as valid (2026-12-22, twice "no identity found", even
+        # with the keychain on its search list): codesign runs from the real home, SIGN_HOME.
         run: |
           set -euo pipefail
+          export SIGN_HOME="$HOME"
+          export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
-          security list-keychains -d user -s "$SIGN_KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          security find-identity -v -p codesigning | grep -c 'Developer ID Application' || true
           scripts/build-app.sh
-        env:
-          HOME: ${{ runner.temp }}/home
       - name: notarize.sh
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
