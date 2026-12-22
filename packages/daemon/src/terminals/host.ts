@@ -2718,10 +2718,9 @@ export class TerminalHost {
     if (s.acp) {
       take();
       s.retrySending = true;
-      const begun = s.turnSeq;
       const why = await this.askAcpRetry(s).finally(() => { s.retrySending = false; });
-      // A turn it said it began while its answer was waited for: that is the answer.
-      if (why === RETRY_UNKNOWN) return s.turnSeq !== begun ? null : { code: "unknown", why };
+      // Only its answer to this very asking says it was taken: a turn begun meanwhile may be the user's own (review #4338).
+      if (why === RETRY_UNKNOWN) return { code: "unknown", why };
       return why ? { code: "blocked", why } : null;
     }
     const why = !SAY_HARNESSES.has(s.harness) ? SAY_BLOCK_REASONS.unsupported

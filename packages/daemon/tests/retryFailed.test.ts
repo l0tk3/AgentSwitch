@@ -92,7 +92,7 @@ it("two presses at once: one is given", async () => {
   expect(said).toBe(1);
 });
 
-it("an ACP driver from before the question never answers: not known, nothing typed as a message; a turn begun meanwhile is the answer", async () => {
+it("an ACP driver from before the question never answers: not known, nothing typed as a message; a turn begun meanwhile may be the user's own (review #4338)", async () => {
   const { retry, writes, s } = await failedOn("");
   s.acp = true;
   expect(await retry()).toMatchObject({ code: "unknown" });
@@ -101,7 +101,7 @@ it("an ACP driver from before the question never answers: not known, nothing typ
   s.retried = null;
   const again = retry();
   s.turnSeq += 1;
-  expect(await again).toBeNull();
+  expect(await again).toMatchObject({ code: "unknown" });
 }, 15_000);
 
 it("a failure is of the session and the turn it happened in: not another session's, not after a turn stopped since (review #4318)", async () => {
