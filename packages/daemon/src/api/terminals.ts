@@ -5,7 +5,7 @@
 import type { Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { execFile } from "node:child_process";
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -133,6 +133,8 @@ const Input = z.object({
 });
 /** Retry of a failed turn: the session and the failure the screen showed. */
 const RetryFailed = z.object({ session: SessionId.nullable(), failedAt: z.number() }).strict();
+/** Whether something is there, a link as itself; what cannot be told is taken to be. */
+const lexists = (path: string): boolean => { try { lstatSync(path); return true; } catch (err) { return (err as NodeJS.ErrnoException).code !== "ENOENT"; } };
 /** Between the pastes of one reply: the agent takes each (Claude Code reads an image's path) before the next. */
 const PASTE_GAP_MS = 150;
 /** A paired node typing into a terminal is one line in the audit this often, not one a keystroke. */
@@ -246,8 +248,15 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   const via = (c: Context): string => remoteCaller(c.env)?.deviceId ?? "local";
   const attachDir = (id: string): string => join(t.attachDir ?? join(tmpdir(), "agentswitch-attach"), id);
   const claims = deps.home ? new AttachmentClaims(deps.home) : null;
-  /** The uploads moved into terminal `id`'s folder, said to be this service's first. */
-  const attachTo = (id: string, uploads: string[]): ReturnType<typeof deps.uploads.moveToDir> => { claims?.claim(id); return deps.uploads.moveToDir(uploads, attachDir(id)); };
+  /** The uploads moved into terminal `id`'s folder. A folder made for them is said to be this service's first; one
+   *  already there and not known to be is used and stays nobody's (review #4339): what else is in it is not known. */
+  const attachTo = (id: string, uploads: string[]): ReturnType<typeof deps.uploads.moveToDir> => {
+    const dir = attachDir(id);
+    const made = claims !== null && !lexists(dir);
+    if (made) claims.claim(id);
+    try { return deps.uploads.moveToDir(uploads, dir); }
+    catch (err) { if (made && !lexists(dir)) claims.release(id); throw err; }
+  };
   const failed = (c: Context, err: unknown) => {
     if (err instanceof TerminalError) return c.json({ error: err.message }, STATUS[err.code]);
     throw err;
@@ -1449,7 +1458,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       // (docs/simple-view-v0.md §4). Claude Code keeps the picture in its own record. A picture that could not be
       // kept: the folder stays, for the sweep at the next start or Settings › Storage to try again (review #1129).
       const sessions = deps.sessions;
-      if (info.harness !== "codex" || attachmentsMayGo(attachDir(id), sessions ? (folder) => sessions.keepPicturesIn(folder) : undefined)) rmSync(attachDir(id), { recursive: true, force: true });
+      if (claims?.owns(id) && (info.harness !== "codex" || attachmentsMayGo(attachDir(id), sessions ? (folder) => sessions.keepPicturesIn(folder) : undefined))) rmSync(attachDir(id), { recursive: true, force: true });
       const removed = own ? deleteTranscript(info.harness, own) : [];
       audit.record({ terminal: id, action: "delete", via: via(c), detail: { transcript: removed.length } });
       return c.json({ ok: true, transcriptFiles: removed.length });

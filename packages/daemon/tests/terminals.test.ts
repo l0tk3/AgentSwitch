@@ -2313,6 +2313,29 @@ describe("terminals over HTTP", () => {
     expect(existsSync(join(tmpdir(), "agentswitch-attach", id))).toBe(false);
   });
 
+  it("a folder already there by the terminal's id and not known to be this service's is used, and never deleted (review #4339)", async () => {
+    const { home, cwd, base, token, call } = await start();
+    const id = (await call("POST", "/terminals", { harness: "claude-code", cwd })).json.terminal.id as string;
+    const dir = join(tmpdir(), "agentswitch-attach", id), old = join(dir, "old.txt"), mark = join(home, "attachments", id);
+    const bad = () => call("POST", `/terminals/${id}/attach`, { uploads: ["nope-nope-nop"] });
+    // Nothing made for an upload that is not there: nothing claimed either.
+    expect((await bad()).status).toBe(400);
+    expect(existsSync(mark)).toBe(false);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(old, "before");
+    try {
+      expect((await bad()).status).toBe(400);
+      const form = new FormData();
+      form.append("file", new Blob(["new"]), "new.txt");
+      const staged = await (await fetch(`${base}/uploads`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: form })).json() as { files: { id: string }[] };
+      expect((await call("POST", `/terminals/${id}/attach`, { uploads: [staged.files[0]!.id] })).status).toBe(200);
+      expect(existsSync(join(dir, "new.txt"))).toBe(true);
+      expect(existsSync(mark)).toBe(false);
+      expect((await call("DELETE", `/terminals/${id}`)).status).toBe(200);
+      expect(existsSync(old)).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   // 2026-10-11, user: 远程其他mac里codex的简略模式图片加载不出来. Codex's record names a picture sent to it by its place in the
   // terminal's folder, which goes with the terminal (docs/simple-view-v0.md §4).
   it("a Codex terminal's attached pictures are kept by the service when the terminal and its folder go", async () => {

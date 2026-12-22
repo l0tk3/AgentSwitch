@@ -79,6 +79,10 @@ export class AttachmentClaims {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     writeFileSync(join(this.dir, id), "", { mode: 0o600 });
   }
+  /** Taken back: no folder was made after all. */
+  release(id: string): void {
+    if (TERMINAL_ID.test(id)) rmSync(join(this.dir, id), { force: true });
+  }
   owns(id: string): boolean {
     if (!TERMINAL_ID.test(id)) return false;
     try { return lstatSync(join(this.dir, id)).isFile(); } catch { return false; }
