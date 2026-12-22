@@ -43,9 +43,9 @@ const none = (args: Args, bad: RegExp): boolean => args.every((w) => (settled(w)
 const READS = new Set("ls cat head tail wc echo pwd cd true false test [ sleep uptime uname whoami id basename dirname realpath readlink stat du df grep egrep fgrep cut tr nl paste comm cmp diff shasum md5 md5sum sha256sum cksum ps pgrep sw_vers which wait seq rev fold exit break continue mkdir touch jq printf".split(" "));
 
 const GIT = new Set("status log show diff ls-files ls-tree rev-parse grep blame describe cat-file rev-list merge-base shortlog for-each-ref add commit".split(" "));
-const RUNS = new Set("test build check lint typecheck".split(" "));
 
-/** The others, each with what it may be given. */
+/** The others, each with what it may be given. (Not `npm test`, `make`: what they run is a command of the project's own,
+ *  written where it is not seen here, and may delete; review #4685.) */
 const ONLY: Readonly<Record<string, (args: Args) => boolean>> = {
   sort: (a) => none(a, /^-\w*o|^--(?:o|c)/),
   uniq: (a) => none(a, /^$/) && a.filter((w) => !w.text.startsWith("-")).length <= 1,
@@ -70,7 +70,6 @@ const ONLY: Readonly<Record<string, (args: Args) => boolean>> = {
   },
   gh: (a) => !!a[0] && !!a[1] && settled(a[0]) && settled(a[1]) && ["run", "pr", "issue", "release"].includes(a[0].text) && ["view", "list", "status", "checks", "diff"].includes(a[1].text),
   npx: (a) => !!a[0] && settled(a[0]) && ["tsc", "vitest", "eslint"].includes(a[0].text),
-  npm: (a) => !!a[0] && settled(a[0]) && (a[0].text === "test" || (a[0].text === "run" && !!a[1] && settled(a[1]) && RUNS.has(a[1].text))),
   swift: (a) => !!a[0] && settled(a[0]) && ["build", "test"].includes(a[0].text),
   cargo: (a) => !!a[0] && settled(a[0]) && ["build", "test", "check", "clippy"].includes(a[0].text),
   go: (a) => !!a[0] && settled(a[0]) && ["build", "test", "vet"].includes(a[0].text) && none(a, /^--?(?:exec|toolexec|vettool)/),
