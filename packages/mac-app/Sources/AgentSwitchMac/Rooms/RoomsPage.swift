@@ -337,6 +337,12 @@ private struct RoomsColumns: View {
         .sheet(isPresented: Binding(get: { model.filesBack != nil }, set: { if !$0 { model.filesBack = nil } })) {
             if let back = model.filesBack { FilesBackSheet(handle: back.handle, files: back.files, put: { model.putFilesBack(back.handle, force: $0) }, cancel: { model.filesBack = nil }) }
         }
+        .confirmationDialog(RoomClear.question(model.clearing?.name ?? ""), isPresented: Binding(get: { model.clearing != nil }, set: { if !$0 { model.clearing = nil } }), presenting: model.clearing) { room in
+            Button("Clear Messages", role: .destructive) { model.clearMessages(of: room.id) }
+            if room.id == model.selected { Button("Export First…") { model.clearing = nil; model.exportRoom() } }
+        } message: { _ in
+            Text(RoomClear.says)
+        }
         .confirmationDialog("解散“\(model.room?.room.name ?? "")”？", isPresented: $model.deleting) {
             Button("Dissolve", role: .destructive) { model.delete() }
         } message: {
@@ -1132,9 +1138,11 @@ private struct RoomView: View {
                 Button("Edit Channel…") { model.open(.edit) }
                 Button(room.room.paused ? "Resume Channel" : "Pause Channel") { model.setPaused(!room.room.paused) }
                 if room.room.endsAt != nil { Button("Cancel Auto-Dissolve") { model.keepRoom() } }
+                Divider()
+                // All that was said, the room kept (user #4555).
+                Button("Clear Messages…", role: .destructive) { model.clearing = (room.room.id, room.room.name) }
                 // 解散 (user #230); not the 调度台, which goes with the dispatch turned off.
                 if room.room.desk != true {
-                    Divider()
                     Button("Dissolve Channel…", role: .destructive) { model.deleting = true }
                 }
             } label: {
@@ -1281,6 +1289,8 @@ private struct RoomView: View {
                 }
             }
             .onAppear { if let seq = model.jump { model.jump = nil; ask.goTo = (seq, (ask.goTo?.n ?? 0) + 1) } }
+            // Emptied (Clear Messages): what is said next is at the end, whatever was scrolled back to before.
+            .onDisappear { if model.rows.isEmpty { atEnd = true; unseen = false } }
             .onChange(of: model.outgoing?.row.message.at) { if model.outgoing != nil { ask.toEndAnimated = true; ask.toEnd += 1 } }
             .onChange(of: model.rows.last?.id) {
                 // Followed while the reader is at the end (the table does), or when it is the user's own; else left.

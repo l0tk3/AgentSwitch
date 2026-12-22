@@ -605,8 +605,10 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
     public let working: Int
     /// Pinned by the user (user #371): listed first, the latest pinned first; the service sorts them.
     public let pinned: Bool
+    /// Its messages up to this number were cleared (`Room.Head.clearedSeq`).
+    public let clearedSeq: Int?
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, members, last, unread, forYou, rounds, terminals, attention, desk, byDesk, working, pinnedAt }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, members, last, unread, forYou, rounds, terminals, attention, desk, byDesk, working, pinnedAt, clearedSeq }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -624,6 +626,7 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
         desk = (try? c.decodeIfPresent(Bool.self, forKey: .desk)) ?? false
         byDesk = (try? c.decodeIfPresent(Bool.self, forKey: .byDesk)) ?? false
         working = (try? c.decodeIfPresent(Int.self, forKey: .working)) ?? 0
+        clearedSeq = try? c.decodeIfPresent(Int.self, forKey: .clearedSeq)
         pinned = (try? c.decodeIfPresent(Double.self, forKey: .pinnedAt)) != nil
     }
 
@@ -1005,6 +1008,8 @@ public struct Room: Decodable, Equatable, Sendable {
         public let desk: Bool?
         /// When it is dissolved by itself, in milliseconds (its lifetime, set by the dispatch; user #252); nil: never.
         public let endsAt: Int64?
+        /// Its messages up to this number were cleared (Clear Messages, user #4555); nil: never.
+        public let clearedSeq: Int?
     }
 
     /// How long a room has left before it is dissolved by itself, as its bar says it (`23 分钟后解散`, `5 小时后解散`,

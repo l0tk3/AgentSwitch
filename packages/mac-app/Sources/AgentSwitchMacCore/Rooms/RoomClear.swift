@@ -1,0 +1,49 @@
+import Foundation
+
+/// Clear Messages (user #4555): `POST /rooms/:id/clear` takes away all that was said in a room, its topics too; the
+/// members, tasks, notes and files stay, and the numbers go on from where they were. Which messages are gone is the
+/// service's to say (`clearedSeq`: up to that number), never told from numbers grown smaller: the room may have been
+/// cleared from another device, and more said in it since.
+public enum RoomClear {
+    public static let tooOld = "没有清空：这个群所在那台 Mac 的服务版本较旧，请先更新"
+    public static let unsure = "没有收到确认，消息可能已经清空，请看一眼群里还有没有"
+
+    public static func question(_ name: String) -> String { "清空“\(name)”的消息？" }
+    public static let says = "群里的消息和话题都会删掉，找不回来；还没送到成员手里的消息也不再送。成员、任务、笔记和共享文件都留着。成员看过的内容，它们自己的会话里还记得。\n\n想留一份，先点 Export First… 导出。"
+
+    /// Why it was not done. A service without the route answers 404, one reached through another node "not found".
+    public static func why(_ error: Error) -> String {
+        switch error as? DaemonError {
+        case .notSupported, .http(status: 404, message: "not found"): tooOld
+        case .unreachable, .http(status: 500..., _), nil: unsure
+        case .some(let other): "没有清空：\(other.errorDescription ?? String(describing: other))"
+        }
+    }
+
+    /// Whether message `n` was taken away by a clearing up to `cleared`; nil: never cleared.
+    public static func gone(_ n: Int?, _ cleared: Int?) -> Bool {
+        guard let n, let cleared else { return false }
+        return n <= cleared
+    }
+}
+
+/// How far each room was cleared, as the service last said: what is held of a room is let go once for each clearing.
+public struct RoomClearings: Sendable {
+    private var known: [String: Int] = [:]
+    public init() {}
+
+    /// True when `cleared` is further than was known of `room`. An older answer come late takes nothing back.
+    public mutating func take(_ cleared: Int?, room: String) -> Bool {
+        guard let cleared, cleared > known[room] ?? -1 else { return false }
+        known[room] = cleared
+        return true
+    }
+
+    public func upTo(_ room: String?) -> Int? { room.flatMap { known[$0] } }
+}
+
+public extension DaemonClient {
+    func clearRoom(_ id: String) async throws {
+        _ = try await call("POST", "/rooms/\(DaemonClient.segment(id))/clear", timeout: 30)
+    }
+}

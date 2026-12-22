@@ -696,14 +696,17 @@ struct RoomMessageText: View {
 struct RoomNumbers: Equatable {
     let last: Int
     let gone: Set<Int>
+    /// Those up to here were cleared (Clear Messages).
+    let cleared: Int?
 
     /// `also`: the open topic's, which the room's talk leaves out (review #1616: one deleted there is no link either).
     init(_ room: Room, also more: [RoomMessage] = []) {
         last = room.room.lastSeq
+        cleared = room.room.clearedSeq
         gone = Set((room.messages + more).lazy.filter(\.deleted).map(\.seq))
     }
 
-    func has(_ n: Int) -> Bool { n <= last && !gone.contains(n) }
+    func has(_ n: Int) -> Bool { n <= last && !gone.contains(n) && !RoomClear.gone(n, cleared) }
 
     static let scheme = "agentswitch-message"
     static func url(_ n: Int) -> URL? { URL(string: "\(scheme):\(n)") }

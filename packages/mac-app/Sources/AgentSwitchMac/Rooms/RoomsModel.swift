@@ -453,6 +453,8 @@ final class RoomsModel {
             if let from = searchFrom { answer = answer.filter { $0.from == from } }
             if let since { answer = answer.filter { Double($0.at) >= since.timeIntervalSince1970 * 1000 } }
             if let until { answer = answer.filter { Double($0.at) <= until.timeIntervalSince1970 * 1000 } }
+            let gone = clearings.upTo(id)
+            answer = answer.filter { !RoomClear.gone($0.seq, gone) }
             if asked == (query.trimmingCharacters(in: .whitespacesAndNewlines), searchFrom, searchSpan, searchReplies) { found = answer }
         } catch { problem = Self.say(error) }
     }
@@ -517,7 +519,7 @@ final class RoomsModel {
             do {
                 let found = try await ask.roomMessage(n, in: id)
                 guard still() else { return }
-                guard let m = found, !m.deleted else { problem = gone; return }
+                guard let m = found, !m.deleted, !RoomClear.gone(n, clearings.upTo(id)) else { problem = gone; return }
                 if let at = m.topic {
                     // Lit once the topic's load has it, not deleted, and is still the one open (`loadTopic`).
                     if openTopic == at {
@@ -740,6 +742,12 @@ final class RoomsModel {
             dissolvingFolder = said
         }
     }
+    /// The room whose messages are asked about (`Clear Messages…`): the one it was asked of, whichever is on screen when
+    /// it is answered.
+    var clearing: (id: String, name: String)?
+    /// How far each room of this node was cleared, here or on another device.
+    @ObservationIgnored private var clearings = RoomClearings()
+
     /// A room being carried to another node, or brought here (user #328), and what came of it: said in a band over
     /// the timeline until the user closes it. `busy`: still on its way.
     private(set) var carrying: (text: String, busy: Bool)?
@@ -782,6 +790,9 @@ final class RoomsModel {
         sheet = nil
         // A Markdown file shown is the node left's (review #1799).
         markdownShown = nil
+        clearing = nil
+        clearings = RoomClearings()
+        viewing = nil
     }
 
     func show(demo list: [RoomSummary], room: Room) {
@@ -815,6 +826,7 @@ final class RoomsModel {
             if let answer {
                 listVersion = answer.version
                 if answer.value != rooms { rooms = answer.value }
+                for room in answer.value { cleared(room.clearedSeq, in: room.id) }
             }
             await loadFollowed()
             guard asks.current(ask, for: "") else { return }
@@ -851,6 +863,9 @@ final class RoomsModel {
             // "Nothing new" answers too: an earlier ask's answer is no newer than what it says is current.
             guard asks.take(ask, for: id) else { return }
             if let answer {
+                // One read before a clearing the list has told of since: the messages gone are not shown again.
+                if let upTo = clearings.upTo(id), (answer.value.room.clearedSeq ?? -1) < upTo { return }
+                cleared(answer.value.room.clearedSeq, in: id)
                 kept[id] = (answer.value, answer.version)
                 guard id == selected else { return }
                 roomVersion = answer.version
@@ -885,6 +900,36 @@ final class RoomsModel {
             // A room deleted elsewhere: the list says so next time.
             self.error = Self.say(error)
         }
+    }
+
+    /// The room's messages up to `seq` were cleared, by whichever device: what is held of them here goes, once. What is
+    /// being written to the room stays, but for what it answered; a reply in a topic goes with its topic.
+    private func cleared(_ seq: Int?, in id: String) {
+        guard clearings.take(seq, room: id), let seq else { return }
+        let gone = { (n: Int?) in RoomClear.gone(n, seq) }
+        if let had = kept[id], (had.room.room.clearedSeq ?? -1) < seq { kept[id] = nil }
+        if gone(drafts[id]?.replyTo) { drafts[id]?.replyTo = nil }
+        followed.removeAll { $0.room == id && gone($0.n) }
+        followedVersion = nil
+        attention.removeAll { $0.room == id && gone($0.seq) }
+        openedMessages = openedMessages.filter { key in
+            guard key.hasPrefix(id + "#") else { return true }
+            return !gone(Int(key.dropFirst(id.count + 1)))
+        }
+        guard id == selected else { return }
+        if let room, (room.room.clearedSeq ?? -1) < seq {
+            // Emptied at once; the room's next answer has what was said since, and is asked for whole.
+            self.room = room.with(messages: room.messages.filter { !gone($0.seq) })
+            rows = RoomRow.rows(self.room!, task: taskFilter, byLatestReply: byLatestReply)
+            roomVersion = nil
+        }
+        if gone(replyTo) { replyTo = nil }
+        if gone(openTopic) || gone(topicRoot) { openTopic = nil }
+        if gone(deletingMessage?.seq) { deletingMessage = nil }
+        if gone(jump) { jump = nil }
+        // A search is over with what it found, one still on its way too (`runSearch` leaves out what is gone).
+        if gone(opened) || gone(searchReplies) { closeSearch() } else { found.removeAll { gone($0.seq) } }
+        viewing = nil
     }
 
     private static func say(_ error: Error) -> String { (error as? LocalizedError)?.errorDescription ?? String(describing: error) }
@@ -1737,6 +1782,20 @@ final class RoomsModel {
         act { client in
             try await client.deleteRoom(id)
             await MainActor.run { self.selected = nil }
+        }
+    }
+
+    /// `Clear Messages…` answered: the room it was asked of, on the node it is on.
+    func clearMessages(of id: String) {
+        clearing = nil
+        guard !demo else { return }
+        let api = client(), node = nodeId, round = resets
+        Task {
+            var said: String?
+            do { try await api.clearRoom(id) } catch { said = RoomClear.why(error) }
+            guard resets == round, nodeId == node else { return }
+            problem = said
+            await load()
         }
     }
 
