@@ -64,3 +64,52 @@ describe("a Claude Code turn stopped with Esc", () => {
     await until(() => status() === "idle", 2000);
   }, 20_000);
 });
+
+/** Review #4237, #4238. */
+describe("a title at rest belongs to the turn that showed it", () => {
+  it("does not use the previous completed turn's idle title for a new prompt", async () => {
+    const { title, hook, status } = await atWork();
+    await title("◐ first");
+    await title("✳ first");
+    await hook("Stop", {last_assistant_message:"answer"});
+    expect(status()).toBe("idle");
+    await hook("UserPromptSubmit", {prompt:"another task"});
+    expect(status()).toBe("working");
+    await sleep(440);
+    expect(status()).toBe("working");
+  });
+  it("does not use the cancelled turn's title for a tool in the next turn", async () => {
+    const { title, hook, status } = await atWork();
+    await title("◑ first"); await title("✳ first");
+    await until(() => status() === "idle", 2000);
+    await hook("UserPromptSubmit", {prompt:"second"});
+    await hook("PreToolUse", {tool_name:"Read", tool_input:{file_path:"demo.txt"}, tool_use_id:"t1"});
+    expect(status()).toBe("working");
+    await sleep(440);
+    expect(status()).toBe("working");
+  });
+  it("does not carry the spinner over to a new turn that has only a static title", async () => {
+    const { title, hook, status } = await atWork();
+    await title("◑ first"); await hook("Stop");
+    await hook("UserPromptSubmit", {prompt:"second"});
+    await title("✳ static title");
+    await sleep(440);
+    expect(status()).toBe("working");
+  });
+  it("does not let a pending rest timer swallow the next prompt arriving before it fires", async () => {
+    const { title, hook, status } = await atWork();
+    await title("◐ first");
+    await title("✳ first");
+    await hook("UserPromptSubmit", {prompt:"next"});
+    await sleep(440);
+    expect(status()).toBe("working");
+  });
+  it("keeps a new spinner that arrived before the prompt hook", async () => {
+    const { title, hook, status } = await atWork();
+    await hook("Stop");
+    await title("◐ second");
+    await hook("UserPromptSubmit", {prompt:"next"});
+    await title("✳ second");
+    await until(() => status() === "idle", 2000);
+  });
+});

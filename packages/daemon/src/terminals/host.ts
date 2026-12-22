@@ -1275,7 +1275,8 @@ class Session {
   statusSince: number;
   /** Since when its screen has looked at rest while its state says it works (`restingOnScreen`); null: not so. */
   quietSince: number | null = null;
-  /** Claude Code's title: whether it has been seen to say its work (one that stands still says nothing), and says rest now. */
+  /** Claude Code's title in the turn at work: whether it has been seen to say its work (one that stands still says
+   *  nothing), and says rest now. Forgotten with the turn (`titleForgets`). */
   titleSpins = false;
   titleRests = false;
   titleRestTimer: NodeJS.Timeout | null = null;
@@ -1793,6 +1794,8 @@ export class TerminalHost {
     }
     if (s.harness === "claude-code") {
       if (CLAUDE_SPINS.test(raw)) { s.titleSpins = true; s.titleRests = false; }
+      // A turn over by its hook: the last of its title says nothing of the next one.
+      else if (s.mainStatus !== "working") this.titleForgets(s);
       else s.titleRests = CLAUDE_RESTS.test(raw);
       this.titleRestLooks(s);
     }
@@ -1820,6 +1823,12 @@ export class TerminalHost {
       this.workDone(s); this.setMainStatus(s, "idle");
     }, this.o.titleRestMs);
     s.titleRestTimer.unref();
+  }
+
+  /** What its title said belongs to the turn before (review #4237, #4238): a turn is stopped by its own title alone. */
+  private titleForgets(s: Session): void {
+    s.titleSpins = false; s.titleRests = false;
+    if (s.titleRestTimer) { clearTimeout(s.titleRestTimer); s.titleRestTimer = null; }
   }
 
   /** Bytes typed into the terminal, as they are. */
@@ -2256,6 +2265,8 @@ export class TerminalHost {
         if (agentId) return null;
         // Main turn start settles only main's own pending requests and calls; any waiting background sub-agent keeps
         // its card/prompt until answered or stopped (review #2882).
+        // Entered right after an Esc: the title at rest is the stopped turn's. (One at work already is this turn's.)
+        if (s.titleRests) this.titleForgets(s);
         this.settleMain(s); this.clearMainCalls(s); this.progressed(s, null); this.setMainStatus(s, "working");
         const prompt = typeof p.prompt === "string" ? p.prompt : "";
         // Claim our own one-shot auto-retry submission so `opts.prompted` keeps the room turn attribution and
@@ -3892,6 +3903,7 @@ export class TerminalHost {
     if (s.mainStatus === "exited") return;
     const prev = s.mainStatus;
     s.mainStatus = next;
+    if (prev === "working" && next !== "working") this.titleForgets(s);
     if (next === "exited") {
       s.mainPromptWait = false;
       s.agyRatingWait = false;
