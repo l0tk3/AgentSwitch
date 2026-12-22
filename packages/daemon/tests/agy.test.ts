@@ -287,6 +287,14 @@ describe("an Antigravity terminal", () => {
     expect(agyInputEmpty([row("  done"), row("──────"), row(">"), row("──────")])).toBe(true);
     expect(agyInputEmpty([row("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", 2)])).toBe(true);
     expect(agyInputEmpty([row("> half a thought")])).toBe(false);
+    // Its permission mode's words in a grey that is not dim, the cursor over their first letter (user #4120, 1.5.31).
+    expect(agyInputEmpty([row("────"), row("> Accept-edits mode: file edits auto-approved (shift+tab to cycle)"), row("────")])).toBe(true);
+    expect(agyInputEmpty([row("> Accept-edits mode: file edits auto-approved (shift+tab to cycle)", 3)])).toBe(true);
+    expect(agyInputEmpty([row("> Plan mode: read-only (shift+tab to cycle)")])).toBe(true);
+    // Words typed are a draft all the same, one letter too, and typed words that merely mention the mode.
+    expect(agyInputEmpty([row("> x")])).toBe(false);
+    expect(agyInputEmpty([row("> switch to Accept-edits mode please")])).toBe(false);
+    expect(agyInputEmpty([row("> ab Accept-edits mode: file edits auto-approved (shift+tab to cycle)", 5)])).toBe(false);
     expect(agyInputEmpty([row("Requesting permission for:"), row("   rm x")])).toBe(false);
   });
 });

@@ -173,6 +173,12 @@ export function agyRatingOnScreen(lines: readonly string[], statusLine?: string)
   return false;
 }
 
+/** What Antigravity shows in its empty input for the permission mode it is in — `Accept-edits mode: file edits
+ *  auto-approved (shift+tab to cycle)`, `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)` — in grey
+ *  that is not always the terminal's dim, and with the cursor over its first letter (1.5.31; user #4120: a seat held
+ *  back as 输入框里有字 with nothing typed). */
+const AGY_MODE_HINT = /^[A-Z][A-Za-z-]* mode: .+\(shift\+tab to cycle\)$/u;
+
 /** Whether Antigravity's input line (`>`) is on screen and empty, has non-dim text typed in it, or is not visible. */
 export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): InputState {
   // When the bottom rating prompt replaces the input box, do not scan up into prior `> user message` history as draft.
@@ -181,8 +187,14 @@ export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): 
     const row = rows[i]!;
     const m = /^\s*>(?:\s|$)/u.exec(row.text);
     if (!m) continue;
-    for (let x = m[0].length; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x]) return "draft";
-    return "empty";
+    const rest = row.text.slice(m[0].length);
+    if (AGY_MODE_HINT.test(rest.trim())) return "empty";
+    const lit: number[] = [];
+    for (let x = m[0].length; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x]) lit.push(x);
+    // The cursor over the first letter of its dim words (drawn reversed, not dim): nothing typed.
+    const first = row.text.slice(m[0].length).search(/\S/u) + m[0].length;
+    if (lit.length === 1 && lit[0] === first && row.dim.slice(first + 1).some(Boolean)) return "empty";
+    return lit.length ? "draft" : "empty";
   }
   return "missing";
 }
