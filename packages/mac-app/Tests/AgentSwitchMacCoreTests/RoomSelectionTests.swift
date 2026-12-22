@@ -5,10 +5,10 @@ import XCTest
 final class RoomSelectionTests: XCTestCase {
     /// alpha said #2, to you and beta; #3 is yours, to alpha and beta, still on its way to beta; gamma read #2 itself;
     /// gone has left.
-    private func room(_ more: String = "", deleted: Int? = nil) throws -> Room {
+    private func room(_ more: String = "", deleted: Int? = nil, readFirst: Bool = false) throws -> Room {
         func seat(_ h: String, _ rest: String = #""left":null"#) -> String { #"{"handle":"\#(h)","kind":"session","terminal":"t-\#(h)","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle",\#(rest)}"# }
         func said(_ n: Int, _ from: String, _ to: String) -> String { #"{"seq":\#(n),"from":"\#(from)","to":[\#(to)],"text":"x","at":1\#(deleted == n ? #","deleted":{"at":2,"by":"you"}"# : "")}"# }
-        let json = #"{"room":{"id":"r","name":"n","topic":"","paused":false,"lastSeq":4,"readSeq":4\#(more)},"seats":[\#([seat("alpha"), seat("beta"), seat("gamma"), seat("gone", #""left":5"#)].joined(separator: ","))],"messages":[\#([said(1, "you", ""), said(2, "alpha", #""you","beta","gone""#), said(3, "you", #""alpha","beta""#), said(4, "gone", #""you""#)].joined(separator: ","))],"receipts":{"3":{"alpha":"delivered","beta":"queued"}},"reads":{"2":["gamma"]}}"#
+        let json = #"{"room":{"id":"r","name":"n","topic":"","paused":false,"lastSeq":4,"readSeq":4\#(more)},"seats":[\#([seat("alpha"), seat("beta"), seat("gamma"), seat("gone", #""left":5"#)].joined(separator: ","))],"messages":[\#([said(1, "you", ""), said(2, "alpha", #""you","beta","gone""#), said(3, "you", #""alpha","beta""#), said(4, "gone", #""you""#)].joined(separator: ","))],"receipts":{"3":{"alpha":"delivered","beta":"queued"}},"reads":{"\#(readFirst ? 1 : 2)":["gamma"]}}"#
         return try JSONDecoder().decode(Room.self, from: Data(json.utf8))
     }
 
@@ -53,9 +53,13 @@ final class RoomSelectionTests: XCTestCase {
 
     func testTheWaysThereAre() throws {
         let r = try room()
-        XCTAssertEqual(chosen([1], in: r).ways, [.delete])
-        XCTAssertEqual(chosen([1, 3], in: r).ways, [.delete, .tell, .rewind])
-        XCTAssertEqual(chosen([4], in: r).ways, [.delete, .rewind])
+        XCTAssertEqual(chosen([1], in: r).ways(in: r), [.delete])
+        XCTAssertEqual(chosen([1, 3], in: r).ways(in: r), [.delete, .tell, .rewind])
+        XCTAssertEqual(chosen([4], in: r).ways(in: r), [.delete, .rewind])
+        // Yours to nobody, which gamma read by itself.
+        let read = try room(readFirst: true)
+        XCTAssertEqual(chosen([1], in: read).ways(in: read), [.delete, .rewind])
+        XCTAssertEqual(chosen([1], in: read).goingBack(in: read), ["gamma"])
     }
 
     func testSentAsTheServiceTakesThem() async throws {

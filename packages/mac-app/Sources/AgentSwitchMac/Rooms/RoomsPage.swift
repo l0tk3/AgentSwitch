@@ -326,11 +326,11 @@ private struct RoomsColumns: View {
             if message.to.contains(where: { $0 != Room.you }) {
                 Button("Delete and Tell Members") { model.delete(message: message.seq, tell: true) }
             }
-            if message.from != Room.you || message.to.contains(where: { $0 != Room.you }) {
+            if let room = model.room, RoomSelection(message).ways(in: room).contains(.rewind) {
                 Button("Recall and Rewind Members") { model.recall(message: message.seq) }
             }
         } message: { message in
-            Text(message.to.contains(where: { $0 != Room.you }) || message.from != Room.you
+            Text(model.room.map { RoomSelection(message).ways(in: $0).count > 1 } ?? false
                  ? "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到。「Delete and Tell Members」会发一句让已收到的成员忽略它。「Recall and Rewind Members」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动；Claude Code、Codex、pi 会在新终端里接着跑，OpenCode 原地退回），其余的成员发一句让它们忽略。"
                  : "文字和附件链接会删掉，原位置留「这条消息已删除」。")
         }
@@ -1495,7 +1495,7 @@ struct RoomSelectionBar: View {
     private var count: some View { Text("\(selection.count) Selected").font(.system(size: 13, weight: .medium)).foregroundStyle(Look.ink).monospacedDigit().fixedSize() }
 
     @ViewBuilder private var ways: some View {
-        ForEach(selection.ways, id: \.self) { way in
+        ForEach(selection.ways(in: room), id: \.self) { way in
             Button { model.deletingSelected = way } label: { BracketLabel(word: Self.word(way) + "…").fixedSize() }
                 .buttonStyle(BracketButtonStyle(role: .destructive)).disabled(selection.count == 0)
         }

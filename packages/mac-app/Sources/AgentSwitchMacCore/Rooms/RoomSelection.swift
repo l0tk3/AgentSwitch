@@ -31,11 +31,12 @@ public struct RoomSelection: Equatable, Sendable {
         return count > 0
     }
 
-    /// The ways there are: nobody but the user had them, there is none to tell or take back.
-    public var ways: [Way] {
+    /// The ways there are: nobody but the user had them, there is none to tell or take back. A member that read one not
+    /// addressed to it goes back too, as the service has it (review #4613).
+    public func ways(in room: Room) -> [Way] {
         let to = messages.values.contains { $0.to.contains { $0 != Room.you } }
         let others = messages.values.contains { $0.from != Room.you }
-        return [.delete] + (to ? [.tell] : []) + (to || others ? [.rewind] : [])
+        return [.delete] + (to ? [.tell] : []) + (to || others || !goingBack(in: room).isEmpty ? [.rewind] : [])
     }
 
     /// Who had any of them by being named: told to leave them aside.
@@ -68,7 +69,7 @@ public struct RoomSelection: Equatable, Sendable {
             return gone + (who.isEmpty ? "" : "\n\n会发一句，让已收到的成员忽略它们：\(names(who))")
         case .rewind:
             let who = goingBack(in: room)
-            return gone + (who.isEmpty ? "\n\n没有成员需要退回。" : "\n\n会退回的成员：\(names(who))\n每个成员退到它最早碰到其中一条之前，那之后的对话都会收回，没选中的消息会重新送给它；它改过的文件不动。退不了的会收到一句，让它忽略。可能要几十秒。")
+            return gone + (who.isEmpty ? "\n\n没有成员需要退回。" : "\n\n会退回的成员：\(names(who))\n每个成员退到它最早碰到其中一条之前，那之后的对话都会收回，没选中的消息会重新送给它；它改过的文件不动。有退不了的会告诉你是谁、为什么。可能要几十秒。")
         }
     }
 

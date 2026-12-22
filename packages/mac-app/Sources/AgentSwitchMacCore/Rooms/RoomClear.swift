@@ -52,7 +52,10 @@ public struct RoomClearings: Sendable {
 }
 
 public extension DaemonClient {
-    func clearRoom(_ id: String) async throws {
-        _ = try await call("POST", "/rooms/\(DaemonClient.segment(id))/clear", timeout: 30)
+    /// Up to where it is cleared now; nil: there was nothing to clear.
+    @discardableResult
+    func clearRoom(_ id: String) async throws -> RoomCleared? {
+        struct Answer: Decodable { let cleared: RoomCleared? }
+        return try decode(Answer.self, try await call("POST", "/rooms/\(DaemonClient.segment(id))/clear", timeout: 30)).cleared
     }
 }

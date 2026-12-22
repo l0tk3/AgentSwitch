@@ -1461,7 +1461,7 @@ final class RoomsModel {
         act { _ = try await $0.putRewindFiles(seat: handle, in: id, force: force) }
     }
 
-    private struct NotRewound: LocalizedError { let text: String; var errorDescription: String? { "这些成员没能退回，已发消息让它们忽略：\(text)" } }
+    private struct NotRewound: LocalizedError { let text: String; var errorDescription: String? { "这些成员没能退回：\(text)" } }
 
     private struct Missed: LocalizedError { let text: String; var errorDescription: String? { "没戳到 \(text)" } }
 
@@ -1857,9 +1857,11 @@ final class RoomsModel {
         guard !demo else { return }
         let api = client(), node = nodeId, round = resets
         Task {
-            var said: String?
-            do { try await api.clearRoom(id) } catch { said = RoomClear.why(error) }
+            var said: String?, upTo: Int?
+            do { upTo = try await api.clearRoom(id)?.seq } catch { said = RoomClear.why(error) }
             guard resets == round, nodeId == node else { return }
+            // Emptied by the answer itself: the room read again may not come.
+            cleared(upTo, in: id)
             problem = said
             await load()
         }

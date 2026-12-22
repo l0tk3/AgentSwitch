@@ -13,8 +13,11 @@ final class RoomClearTests: XCTestCase {
     }
 
     func testAsksTheRoomsOwnRoute() async throws {
-        let (api, t) = client(200, #"{"ok":true}"#)
-        try await api.clearRoom("r 1")
+        let (api, t) = client(200, #"{"ok":true,"cleared":{"at":1766406000000,"seq":40}}"#)
+        let upTo = try await api.clearRoom("r 1")
+        XCTAssertEqual(upTo, RoomCleared(at: 1_766_406_000_000, seq: 40))
+        let nothing = try await client(200, #"{"ok":true}"#).0.clearRoom("r1")
+        XCTAssertNil(nothing)
         XCTAssertEqual(t.requests.map(\.httpMethod), ["POST"])
         XCTAssertEqual(t.requests.first?.url?.absoluteString, "http://127.0.0.1:4711/rooms/r%201/clear")
     }
