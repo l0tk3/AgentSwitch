@@ -469,12 +469,8 @@ final class RoomsModel {
     /// the topic's (user #4196: the room's page does not hold what was said in it).
     func view(picture path: String, inTopic: Bool = false) {
         guard let room else { return }
-        var all: [RoomPictureSet.Item] = []
-        for message in inTopic ? topicThread : room.messages where !message.deleted {
-            for file in message.files where RoomPictures.isPicture(file) && !all.contains(where: { $0.path == file }) {
-                all.append(.init(path: file, from: message.from, at: message.date, seq: message.seq))
-            }
-        }
+        var all = RoomTextFiles.pictures(shownBy: inTopic ? topicThread : room.messages, in: room)
+            .map { RoomPictureSet.Item(path: $0.path, from: $0.message.from, at: $0.message.date, seq: $0.message.seq) }
         if !all.contains(where: { $0.path == path }) { all.append(.init(path: path, from: "", at: Date(), seq: 0)) }
         viewing = RoomPictureSet(items: all, index: all.firstIndex { $0.path == path } ?? 0)
     }

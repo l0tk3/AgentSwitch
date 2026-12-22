@@ -37,6 +37,21 @@ public enum RoomTextFiles {
         return out
     }
 
+    /// The files `message` shows under it: those it came with, then those its words name from where its writer works.
+    public static func shown(by message: RoomMessage, in room: Room) -> [String] {
+        guard !message.deleted else { return [] }
+        return message.files + paths(in: message.text, cwd: room.seat(message.from)?.card?.cwd).filter { !message.files.contains($0) }
+    }
+
+    /// The pictures `messages` show, in the order they stand, each once with the message that showed it first: what
+    /// the viewer pages through (review #4212: one named in the words was left out, or came last with nobody's name).
+    public static func pictures(shownBy messages: [RoomMessage], in room: Room) -> [(path: String, message: RoomMessage)] {
+        var seen: Set<String> = []
+        return messages.flatMap { message in
+            shown(by: message, in: room).filter { isPicture($0) && seen.insert($0).inserted }.map { ($0, message) }
+        }
+    }
+
     public static func isPicture(_ path: String) -> Bool { pictureKinds.contains((path as NSString).pathExtension.lowercased()) }
 
     /// `raw` as a whole path: as it is, or under `cwd`; nil for an address, `~`, or what does not look like a path.

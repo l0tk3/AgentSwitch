@@ -505,11 +505,7 @@ struct RoomMessageRow: View {
     /// node's the path is that node's: a name only.
     /// With the files it came with, those its words name (a picture by its path, a Markdown link's file), read from
     /// where its writer works (§9.3, user #934; RoomTextFiles).
-    private var shownFiles: [String] {
-        guard !message.deleted else { return [] }
-        let named = RoomTextFiles.paths(in: message.text, cwd: room.seat(message.from)?.card?.cwd).filter { !message.files.contains($0) }
-        return message.files + named
-    }
+    private var shownFiles: [String] { RoomTextFiles.shown(by: message, in: room) }
 
     private var files: some View {
         VStack(alignment: .leading, spacing: 6) {
