@@ -148,7 +148,7 @@ class RoomClearTest {
         mac.reply = """{"ok":true,"rewound":[{"handle":"web","ok":true},{"handle":"api","ok":false,"error":"没有记录"}]}"""
         val hold = CompletableDeferred<Unit>(); mac.hold = hold
         model.select(4); model.toggle(2)
-        model.begin(deeds, api, RoomDeedKind.Recall, model.picked.map { it.seq })
+        model.yes(deeds, api, RoomDeedKind.Recall, 2, 4)
         kotlinx.coroutines.yield()
         assertTrue(deeds.running("r"))
         assertFalse(deeds.start(api, "r", RoomDeedKind.Recall, listOf(2, 4)))
@@ -177,7 +177,7 @@ class RoomClearTest {
         val deeds = RoomDeeds({ this }) { _, _ -> }
         val model = RoomPageModel("r"); model.refresh(api)
         model.select(3)
-        model.begin(deeds, api, RoomDeedKind.Recall, listOf(3, 4))
+        model.yes(deeds, api, RoomDeedKind.Recall, 3, 4)
         while (deeds.running("r")) kotlinx.coroutines.delay(1)
         assertEquals(1, mac.writes.size)
         assertTrue("没有收到确认" in deeds.of("r")!!.says!!)
@@ -193,11 +193,11 @@ class RoomClearTest {
         val deeds = RoomDeeds({ this }) { _, _ -> }
         var session = 0
         val model = RoomPageModel("r", session = { session }); model.refresh(api)
-        model.begin(deeds, api, RoomDeedKind.Delete, listOf(3))
+        model.yes(deeds, api, RoomDeedKind.Delete, 3)
         while (deeds.running("r")) kotlinx.coroutines.delay(1)
         assertEquals(listOf("DELETE /rooms/r/messages/3"), mac.writes)
         session = 1
-        model.begin(deeds, api, RoomDeedKind.Clear)
+        model.yes(deeds, api, RoomDeedKind.Clear)
         assertEquals(1, mac.writes.size)
         // One under way as the Mac changes says nothing of the next one's room.
         val hold = CompletableDeferred<Unit>(); mac.hold = hold
@@ -311,6 +311,55 @@ class RoomClearTest {
         }
     }
 
+    /** Asked, and yes. */
+    private fun RoomPageModel.yes(deeds: RoomDeeds, api: AgentSwitchAPI, kind: RoomDeedKind, vararg seqs: Int) {
+        if (kind == RoomDeedKind.Clear) askClear() else ask(seqs.map { message(it)!! }, kind)
+        begin(deeds, api, asking!!, kind)
+    }
+
+    /** Review #4633: the box is still drawn as the list tells of a clearing, or the choice is another by the tap. */
+    @Test
+    fun aYesToWhatIsNoLongerSoSendsNothing() = runBlocking {
+        val mac = Mac(); val api = api(mac)
+        val store = RoomsStore(this) { api }
+        val model = RoomPageModel("r", clearedElsewhere = { store.clearedUpTo("r") })
+        model.refresh(api)
+        // Other messages chosen since.
+        model.select(2); model.toggle(3); model.ask(model.picked, RoomDeedKind.Recall)
+        val chosen = model.asking!!
+        model.toggle(3)
+        model.begin(store.deeds, api, chosen, RoomDeedKind.Recall)
+        // Cleared since, and the page not told yet: neither a clearing nor a deletion goes.
+        model.select(null); model.askClear()
+        val clear = model.asking!!
+        model.ask(listOf(model.message(2)!!))
+        val delete = model.asking!!
+        store.cleared("r", 5); mac.seqs = 6..7
+        model.begin(store.deeds, api, clear, RoomDeedKind.Clear)
+        model.begin(store.deeds, api, delete, RoomDeedKind.Delete)
+        kotlinx.coroutines.yield()
+        assertNull(model.asking); assertFalse(store.deeds.running("r"))
+        assertEquals(emptyList(), mac.writes)
+        // Asked again, of what is there now: it goes.
+        model.yes(store.deeds, api, RoomDeedKind.Clear)
+        while (store.deeds.running("r")) kotlinx.coroutines.delay(1)
+        assertEquals(1, mac.writes.size)
+    }
+
+    /** Review #4633: a picture asked for before is of before, in that room only; and a notification is of its own Mac. */
+    @Test
+    fun picturesAndNotificationsGoWithTheirOwnRoomOnly() {
+        val eras = PictureEras()
+        val r = eras.of("r"); val other = eras.of("other")
+        eras.cleared("r")
+        assertTrue(eras.of("r") != r); assertEquals(other, eras.of("other"))
+        eras.anotherMac()
+        assertTrue(eras.of("other") != other)
+        fun goes(mac: String?, room: String?, seq: Int) = com.agentswitch.android.platform.Notifier.quotes(mac, room, seq, "B", "r", 5)
+        assertTrue(goes("B", "r", 5))
+        assertFalse(goes("A", "r", 5)); assertFalse(goes("B", "r", 6)); assertFalse(goes("B", "other", 5)); assertFalse(goes(null, null, 1))
+    }
+
     /** Review #4632: the app started again, and a room says it was cleared before the list is read. */
     @Test
     fun aClearingKnownBeforeTheListReachesTheWidget() = runBlocking {
@@ -369,7 +418,7 @@ class RoomClearTest {
             assertTrue("m5" in onDisk())
             assertFalse("\"topics\"" in onDisk(), "the followed topics are not kept")
             mac.reply = """{"ok":true,"cleared":{"at":9,"seq":5}}"""
-            model.begin(store.deeds, api, RoomDeedKind.Clear)
+            model.yes(store.deeds, api, RoomDeedKind.Clear)
             while (store.deeds.running("r")) kotlinx.coroutines.delay(1)
             // At the answer itself: the disk, the widget and what is shown elsewhere.
             assertFalse("m5" in onDisk())

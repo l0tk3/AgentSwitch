@@ -140,6 +140,19 @@ import com.agentswitch.android.files.rememberDownloads
 // (`/files/thumbnail`, `/files/preview`, `/files/content`), which the Mac may refuse this phone.
 
 /**
+ * Counted up when another Mac is chosen and when a room is cleared: what was asked for before does not come among the
+ * pictures of after (review #4518, #4633). Both counts only grow, so the same sum means neither happened.
+ */
+internal class PictureEras {
+    private var macs = 0
+    private val clearings = HashMap<String, Int>()
+
+    @Synchronized fun of(room: String): Int = macs + (clearings[room] ?: 0)
+    @Synchronized fun cleared(room: String) { clearings[room] = (clearings[room] ?: 0) + 1 }
+    @Synchronized fun anotherMac() { macs += 1 }
+}
+
+/**
  * The timeline's pictures as they are drawn, small (the long side at most [side]), by room and by where the file is on
  * the Mac: read once, kept while there is room, so going up and down the timeline asks the Mac for nothing again.
  */
@@ -152,21 +165,25 @@ object RoomPictures {
 
     fun get(room: String, path: String): Bitmap? = held.get("$room\n$path")
 
-    /** Which Mac's they are, counted: what was asked of one before does not come among those of the next (review #4518). */
-    var era = 0
-        private set
+    private val eras = PictureEras()
 
-    /** [asked]: the [era] in which the Mac was asked for it. */
-    fun keep(room: String, path: String, bitmap: Bitmap, asked: Int) { if (asked == era) held.put("$room\n$path", bitmap) }
+    /** Taken as a picture is asked for: [keep] takes it only while it is still so. */
+    fun era(room: String): Int = eras.of(room)
+
+    /** [asked]: the room's [era] in which the Mac was asked for it. */
+    fun keep(room: String, path: String, bitmap: Bitmap, asked: Int) { if (asked == era(room)) held.put("$room\n$path", bitmap) }
 
     /** This phone's caches are cleared (Settings › Storage): read again as they show. */
     fun forget() = held.evictAll()
 
     /** A room's messages were cleared (user #4555): its pictures go with them; one said since is read again. */
-    fun forget(room: String) { for (key in held.snapshot().keys) if (key.startsWith("$room\n")) held.remove(key) }
+    fun forget(room: String) {
+        eras.cleared(room)
+        for (key in held.snapshot().keys) if (key.startsWith("$room\n")) held.remove(key)
+    }
 
     /** Another Mac is chosen: a room of the same number there may have another picture at the same place. */
-    fun anotherMac() { era += 1; forget() }
+    fun anotherMac() { eras.anotherMac(); forget() }
 }
 
 /**
@@ -176,7 +193,7 @@ object RoomPictures {
  */
 suspend fun RoomPageModel.picture(app: AppModel, path: String): Bitmap? {
     if (past) return null
-    val era = RoomPictures.era
+    val era = RoomPictures.era(id)
     RoomPictures.get(id, path)?.let { return it }
     try {
         val data = demoBytes[path] ?: pictureBytes(app.api, app.fileSource, path) ?: return null

@@ -164,7 +164,6 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     val focus = remember { FocusRequester() }
     var menu by remember { mutableStateOf<PixelBox?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
-    var confirmClear by remember { mutableStateOf(false) }
     var moreBounds by remember { mutableStateOf(Rect.Zero) }
     // `x 后解散` said again each minute (dispatch-rooms/phones.md §2), only while the room has an end.
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -199,8 +198,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         app.rooms.refresh(app.api)
     }
     // Cleared: a menu open on a message that is gone goes with it.
-    // The box that asks to clear, too: it was asked of what was there then.
-    LaunchedEffect(model.clearedUpTo) { if (model.clearedUpTo != null) { menu = null; confirmClear = false } }
+    LaunchedEffect(model.clearedUpTo) { if (model.clearedUpTo != null) menu = null }
     // Told by the answer to the clearing itself, or by the list: at once, not at the page's next read.
     val clearedHere = app.rooms.clearedUpTo(id)
     LaunchedEffect(clearedHere) { if (!model.past) model.cleared(clearedHere) }
@@ -360,7 +358,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
                 // Dissolving by itself (dispatch-rooms/phones.md §2): the user may stop it; setting it is the dispatch's.
                 if (d.room.endsAt != null) PixelBox.Action("Cancel Auto-Dissolve") { act { it.cancelDissolve(id) } } else null,
                 // All that was said, the room kept (user #4555); not while messages of it are being deleted or recalled.
-                if (app.rooms.deeds.running(id)) null else PixelBox.Action("Clear Messages…", PixelBox.Action.Role.Destructive, icon = "trash") { confirmClear = true },
+                if (app.rooms.deeds.running(id)) null else PixelBox.Action("Clear Messages…", PixelBox.Action.Role.Destructive, icon = "trash") { model.askClear() },
                 // 解散 (user #230); not the 调度台, which goes with the dispatch turned off on the Mac.
                 if (d.room.desk) null else PixelBox.Action("Dissolve Room…", PixelBox.Action.Role.Destructive, icon = "trash") { confirmDelete = true },
             ),
@@ -478,25 +476,18 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             actions = listOf(PixelBox.Action("Dissolve", PixelBox.Action.Role.Destructive) { scope.launch { model.delete(app.api) } }),
         )
     }
-    // Clear Messages (user #4555): all that was said, the room kept; asked first, with the way to keep a copy.
-    PixelBoxEffect(confirmClear, { confirmClear = false }) {
-        PixelBox(
-            head = "Clear Messages", tone = PixelBox.Tone.Red,
-            message = RoomClear.question(detail?.room?.name ?: "") + "\n\n" + RoomClear.says,
-            actions = listOfNotNull(
-                PixelBox.Action("Clear Messages", PixelBox.Action.Role.Destructive) { model.begin(app.rooms.deeds, app.api, RoomDeedKind.Clear) },
-                if (carrying?.busy != true) PixelBox.Action("Export First…") { export() } else null,
-            ),
-        )
-    }
     // 删除消息 (user #278): asks first; to members, it may also tell those who had it to leave it aside. Several chosen
     // (user #4561): what was pressed under them, asked with how many and who goes back.
-    val asking = model.asking
-    PixelBoxEffect(asking != null, { model.asking = null }) {
-        val going = asking!!.messages
-        val seqs = going.map { it.seq }
-        fun action(kind: RoomDeedKind) = PixelBox.Action(kind.word, PixelBox.Action.Role.Destructive) { model.begin(app.rooms.deeds, app.api, kind, seqs) }
+    PixelBoxEffect(model.asking, { model.asking = null }) { asking ->
+        val going = asking.messages
+        fun action(kind: RoomDeedKind) = PixelBox.Action(kind.word, PixelBox.Action.Role.Destructive) { model.begin(app.rooms.deeds, app.api, asking, kind) }
         val kind = asking.kind
+        // Clear Messages (user #4555): all that was said, the room kept; asked first, with the way to keep a copy.
+        if (kind == RoomDeedKind.Clear) return@PixelBoxEffect PixelBox(
+            head = kind.word, tone = PixelBox.Tone.Red,
+            message = RoomClear.question(detail?.room?.name ?: "") + "\n\n" + RoomClear.says,
+            actions = listOfNotNull(action(kind), if (carrying?.busy != true) PixelBox.Action("Export First…") { export() } else null),
+        )
         if (kind != null) return@PixelBoxEffect PixelBox(
             head = kind.word, tone = PixelBox.Tone.Red, cancel = "取消",
             message = RoomPicks.asks(kind, going.size, asking.back), actions = listOf(action(kind)),

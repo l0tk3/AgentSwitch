@@ -110,7 +110,7 @@ class RoomsStore(
     /** One message to the Mac: its pictures put into the room's shared folder first (each once), then the words. */
     private suspend fun deliver(o: RoomOutgoing): RoomSaid {
         val api = api() ?: throw APIError.Unreachable
-        val era = RoomPictures.era
+        val era = RoomPictures.era(o.room)
         val files = outgoingFiles[o.cid].orEmpty()
         val put = outgoingPut.getOrPut(o.cid) { HashMap() }
         val paths = files.map { file ->
@@ -978,15 +978,28 @@ class RoomPageModel(
         if (missed.isNotEmpty() && !past) error = missed.joinToString("\n")
     }
 
-    /** What the user is asked about before it is done to these messages, as they were when it was asked. */
-    class Asking(val messages: List<RoomMessage>, val kind: RoomDeedKind?, /** The members a recall takes back. */ val back: List<String>)
+    /**
+     * What the user is asked about before it is done to these messages (none: Clear Messages), as they were when it was
+     * asked, and how far the room was cleared ([upTo]) and what was chosen ([picks]) then: a yes is to that only.
+     */
+    class Asking(
+        val messages: List<RoomMessage>, val kind: RoomDeedKind?, /** The members a recall takes back. */ val back: List<String>,
+        val upTo: Int?, val picks: Set<Int>?,
+    )
 
     /** One message's `删除消息…` (its kind chosen in the box), or what was pressed under several chosen; null: nothing. */
     var asking: Asking? by mutableStateOf(null)
 
     fun ask(messages: List<RoomMessage>, kind: RoomDeedKind? = null) {
-        val going = messages.filter(RoomPicks::can).ifEmpty { return }
-        asking = Asking(going, kind, detail?.let { RoomPicks.takenBack(it, going) }.orEmpty())
+        cleared(clearedElsewhere())
+        val going = messages.filter { RoomPicks.can(it) && !RoomClear.gone(it.seq, clearedUpTo) }.ifEmpty { return }
+        asking = Asking(going, kind, detail?.let { RoomPicks.takenBack(it, going) }.orEmpty(), clearedUpTo, picks)
+    }
+
+    /** `Clear Messages…`: the box that asks. */
+    fun askClear() {
+        cleared(clearedElsewhere())
+        asking = Asking(emptyList(), RoomDeedKind.Clear, emptyList(), clearedUpTo, picks)
     }
 
     /** The messages chosen after `Select` (user #4561), by number; null: none are being chosen. */
@@ -1009,11 +1022,17 @@ class RoomPageModel(
         return true
     }
 
-    /** Done to the room's messages, asked of the Mac once ([RoomDeeds]); nothing once another Mac was chosen. */
-    fun begin(deeds: RoomDeeds, api: AgentSwitchAPI?, kind: RoomDeedKind, seqs: List<Int> = emptyList()) {
+    /**
+     * The yes to [asked]: done to the room's messages, asked of the Mac once ([RoomDeeds]). Nothing once another Mac was
+     * chosen, nor when the room was cleared or something else chosen since the box came up, by the latest known at the
+     * tap and not only what the page has drawn (review #4633): a clearing would take what was said since.
+     */
+    fun begin(deeds: RoomDeeds, api: AgentSwitchAPI?, asked: Asking, kind: RoomDeedKind) {
         asking = null
         if (api == null || elsewhere()) return
-        deeds.start(api, id, kind, seqs)
+        cleared(clearedElsewhere())
+        if (asked.upTo != clearedUpTo || asked.picks != picks) return
+        deeds.start(api, id, kind, asked.messages.map { it.seq })
     }
 
     private var deedSeen = 0L
@@ -1059,7 +1078,8 @@ class RoomPageModel(
         if (gone(jumpTo)) jumpTo = null
         if (gone(lit)) lit = null
         if (gone(following)) following = null
-        if (asking?.messages?.any { gone(it.seq) } == true) asking = null
+        // Asked of what was there before: a yes would be to something else now.
+        asking = null
         picks = picks?.filterNot { gone(it) }?.toSet()?.ifEmpty { null }
         // The next read is whole: it is what is kept for the next time the room is opened (ResponseCache).
         reads.again()
