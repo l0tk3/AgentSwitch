@@ -70,6 +70,8 @@ final class RoomsModel {
             files = []
             card = nil
             selection = nil
+            clearing = nil
+            deletingMessage = nil
             taskFilter = nil
             draftTask = nil
             drawer = false
@@ -750,11 +752,11 @@ final class RoomsModel {
             dissolvingFolder = said
         }
     }
-    /// The room whose messages are asked about (`Clear Messages…`): the one it was asked of, whichever is on screen when
-    /// it is answered. Sent, if at all, to the node it was asked on.
-    struct Clearing { let at: RoomAt; let name: String; let api: DaemonClient }
+    /// The room whose messages are asked about (`Clear Messages…`). Sent, if at all, to the node it was asked on, while
+    /// that room is shown and cleared no further than it was (`upTo`): cleared elsewhere meanwhile, what is there now was said since (review #4639).
+    struct Clearing { let at: RoomAt; let name: String; let upTo: Int?; let api: DaemonClient }
     var clearing: Clearing?
-    func askClear(_ room: Room.Head) { clearing = Clearing(at: at(room.id), name: room.name, api: client()) }
+    func askClear(_ room: Room.Head) { clearing = Clearing(at: at(room.id), name: room.name, upTo: clearings.upTo(room.id), api: client()) }
 
     private func at(_ id: String) -> RoomAt { RoomAt(node: nodeId, round: resets, room: id) }
     /// The node is the one it was then, not left since. Whether the room is on screen is asked apart.
@@ -930,6 +932,7 @@ final class RoomsModel {
         if let had = kept[id], (had.room.room.clearedSeq ?? -1) < seq { kept[id] = nil }
         if gone(drafts[id]?.replyTo) { drafts[id]?.replyTo = nil }
         rooms = clearings.left(rooms)
+        if clearing?.at.room == id { clearing = nil }
         followed.removeAll { $0.room == id && gone($0.n) }
         followedVersion = nil
         attention.removeAll { $0.room == id && gone($0.seq) }
@@ -1432,7 +1435,8 @@ final class RoomsModel {
         once(asked.at, by: asked.api, goingBack: true) { try await $0.recallMessage(asked.message.seq, in: asked.at.room) } done: { answer in
             switch answer {
             case .success(let missed): return Self.notBack(missed)
-            case .failure(DaemonError.unreachable): return RoomSelection.unsureBack
+            // No word of how it went, from the service or from the node between (502): it may be going on still.
+            case .failure(DaemonError.unreachable), .failure(DaemonError.http(status: 500..., _)): return RoomSelection.unsureBack
             case .failure(let error): return Self.say(error)
             }
         }
@@ -1924,6 +1928,7 @@ final class RoomsModel {
     /// `Clear Messages…` answered: the room it was asked of, on the node it is on.
     func clearMessages(_ asked: Clearing) {
         clearing = nil
+        guard selected == asked.at.room, clearings.upTo(asked.at.room) == asked.upTo else { return }
         once(asked.at, by: asked.api) { try await $0.clearRoom(asked.at.room) } done: { [self] answer in
             switch answer {
             // Emptied by the answer itself: the room read again may not come.

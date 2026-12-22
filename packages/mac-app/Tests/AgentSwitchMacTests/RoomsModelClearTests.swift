@@ -319,4 +319,54 @@ final class RoomsModelClearTests: XCTestCase {
         try await until("sent") { !m.sending }
         XCTAssertEqual(m.draft, "")
     }
+
+    // the auditor's (review #4639)
+
+    func testAClearingAskedBeforeAnotherDevicesIsNotSentOverWhatWasSaidSince() async throws {
+        let service = Service()
+        let m = try model(service)
+        m.askClear(m.room!.room)
+        let confirm = try XCTUnwrap(m.clearing)
+        let newer = #"{"room":{"id":"r","name":"room","topic":"","paused":false,"lastSeq":3,"readSeq":3,"cleared":{"at":2,"seq":2}},"messages":[{"seq":3,"from":"you","to":[],"text":"new","at":3}],"seats":[]}"#
+        await service.answer("GET /rooms/r", newer)
+        await m.loadRoom()
+        XCTAssertEqual(m.room?.messages.map(\.seq), [3])
+        XCTAssertNil(m.clearing)
+        m.clearMessages(confirm)
+        try await settle()
+        let writes = await service.asked.filter { $0 == Self.clear }
+        XCTAssertTrue(writes.isEmpty, "old confirmation sent \(writes)")
+    }
+
+    func testAClearingAskedOfAnotherRoomIsNotSent() async throws {
+        let service = Service()
+        let m = try model(service)
+        m.askClear(m.room!.room)
+        let confirm = try XCTUnwrap(m.clearing)
+        m.selected = "other"
+        m.clearMessages(confirm)
+        try await settle()
+        let writes = await service.asked.filter { $0 == Self.clear }
+        XCTAssertTrue(writes.isEmpty, "old room confirmation sent \(writes)")
+    }
+
+    func testARecallWithNoWordFromTheNodeBetweenIsSaidToBeUnsure() async throws {
+        let service = Service()
+        let m = try model(service)
+        await service.answer("DELETE /rooms/r/messages/1", 502, #"{"error":"peer cannot be reached: upstream timeout"}"#)
+        m.askDelete(m.room!.messages[0])
+        m.recall(try XCTUnwrap(m.deletingMessage))
+        try await until("done") { !m.isRecalling }
+        XCTAssertEqual(m.problem, RoomSelection.unsureBack)
+    }
+
+    func testARefusalNamingAnotherMessageKeepsTheQuote() async throws {
+        let service = Service()
+        let m = try model(service)
+        await service.answer(Self.say, 409, #"{"error":"你回复的 #12 已随群消息一起清空。"}"#)
+        m.send()
+        try await until("not sending") { !m.sending }
+        XCTAssertEqual(m.replyTo, 1)
+        XCTAssertEqual(m.draft, "draft")
+    }
 }
