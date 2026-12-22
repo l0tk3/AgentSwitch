@@ -123,6 +123,8 @@ export type StorageTerminalRules = {
   isId(name: string): boolean;
   hold(id: string): "held" | "free" | "unknown";
   attachmentsMayGo(folder: string): boolean;
+  /** Whether the attachments under that id are this service's: the folder they are in is every service's of the user. */
+  ownsAttachments(id: string): boolean;
 };
 
 export type StorageDeps = {
@@ -162,18 +164,18 @@ export function storagePlaces(d: StorageDeps): StoragePlace[] {
    *  where that cannot be told is not taken for an orphan (review #1165). */
   const hold = (id: string) => d.terminalRules.hold(id);
   /** A terminal's things under `dir` no terminal here has: those that may go, and how many may not be told. */
-  const orphansIn = (dir: string | null): { going: string[]; unsure: number } => {
+  const orphansIn = (dir: string | null, ours: (id: string) => boolean = () => true): { going: string[]; unsure: number } => {
     const live = d.terminalIds();
     let unsure = 0;
     const going = entries(dir, (name) => {
-      if (!d.terminalRules.isId(name) || live.has(name)) return false;
+      if (!d.terminalRules.isId(name) || live.has(name) || !ours(name)) return false;
       const h = hold(name);
       if (h === "unknown") unsure += 1;
       return h === "free";
     });
     return { going, unsure };
   };
-  const attachments = () => orphansIn(realFolder(dirname(d.attachRoot), basename(d.attachRoot)));
+  const attachments = () => orphansIn(realFolder(dirname(d.attachRoot), basename(d.attachRoot)), (id) => d.terminalRules.ownsAttachments(id));
   const terminalFiles = () => orphansIn(terminalsDir());
   const unsureLeft = (n: number): string => `${n} 个终端读不出是否还要接回，先没删`;
   const staleUploads = (): string[] => {

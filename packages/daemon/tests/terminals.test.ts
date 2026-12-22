@@ -2290,7 +2290,7 @@ describe("terminals over HTTP", () => {
   });
 
   it("attaches a file: staged, moved out of the project, its path pasted into the prompt without sending; gone with the terminal", async () => {
-    const { base, token, call } = await start();
+    const { home, base, token, call } = await start();
     const created = await call("POST", "/terminals", { harness: "claude-code", cwd: tmpdir() });
     const id = created.json.terminal.id as string;
     const events = follow(base, token, id);
@@ -2305,6 +2305,7 @@ describe("terminals over HTTP", () => {
     const file = attached.json.files[0] as { name: string; path: string };
     expect(file.name).toBe("my-shot.png");
     expect(file.path).toBe(join(tmpdir(), "agentswitch-attach", id, "my-shot.png"));
+    expect(existsSync(join(home, "attachments", id))).toBe(true);   // this service's own to delete (#4319)
     expect(existsSync(file.path)).toBe(true);
     await until(() => screen().includes("my-shot.png"));
     expect(screen()).not.toContain("got: ");   // pasted, not sent

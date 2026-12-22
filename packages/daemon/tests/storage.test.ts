@@ -11,7 +11,7 @@ import type { ApiDeps } from "../src/api/shared.js";
 import { mountStorage } from "../src/api/storage.js";
 import { ReleaseUpdater } from "../src/files/releaseUpdate.js";
 import { sizeOf, STALE_UPLOAD_MS, storagePlaces, StorageRefusal, type StorageDeps, type StorageKey } from "../src/files/storage.js";
-import { storageTerminalRules } from "../src/terminals/stateFiles.js";
+import { AttachmentClaims, storageTerminalRules } from "../src/terminals/stateFiles.js";
 import { RoomStore } from "../src/rooms/store.js";
 import { KeptPictures } from "../src/sessions/pictures.js";
 
@@ -40,6 +40,8 @@ function setUp(o: Partial<StorageDeps> & { readonly noKeeper?: boolean } = {}) {
   // What was sent to terminals: a live one, an ended one, a held one (to be taken up again), something that is not a
   // terminal's, a link out.
   file(join(attachRoot, "aaaaaaaa", "a.png"), 10);
+  file(join(attachRoot, "ffffffff", "another-service.png"), 15);
+  for (const id of ["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee"]) new AttachmentClaims(home).claim(id);
   file(join(attachRoot, "bbbbbbbb", "b.png"), 20);
   file(join(attachRoot, "eeeeeeee", "e.png"), 25);
   file(join(attachRoot, "not-an-id", "c.png"), 30);
@@ -90,7 +92,7 @@ describe("what may go", () => {
     expect(measured.items).toBe(2);
     expect(measured.bytes).toBeLessThan(500);
     expect(place("attachments").clear().items).toBe(2);
-    expect(readdirSync(attachRoot).sort()).toEqual(["aaaaaaaa", "eeeeeeee", "not-an-id"]);
+    expect(readdirSync(attachRoot).sort()).toEqual(["aaaaaaaa", "eeeeeeee", "ffffffff", "not-an-id"]);
     expect(existsSync(join(outside, "keep.bin"))).toBe(true);
     expect(kept.map((k) => k.split("/").pop()).sort()).toEqual(["bbbbbbbb", "cccccccc"]);
   });

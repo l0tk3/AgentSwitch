@@ -43,7 +43,7 @@ import { parseBody, type ApiDeps } from "./shared.js";
 import { whereNow } from "../sessions/moved.js";
 import type { SessionMonitor } from "../sessions/monitor.js";
 import { fileRev, type RecordItem } from "../sessions/record.js";
-import { attachmentsMayGo } from "../terminals/stateFiles.js";
+import { AttachmentClaims, attachmentsMayGo } from "../terminals/stateFiles.js";
 
 export type Terminals = {
   readonly host: TerminalHost;
@@ -245,6 +245,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   const { host, audit, agents } = t;
   const via = (c: Context): string => remoteCaller(c.env)?.deviceId ?? "local";
   const attachDir = (id: string): string => join(t.attachDir ?? join(tmpdir(), "agentswitch-attach"), id);
+  const claims = deps.home ? new AttachmentClaims(deps.home) : null;
+  /** The uploads moved into terminal `id`'s folder, said to be this service's first. */
+  const attachTo = (id: string, uploads: string[]): ReturnType<typeof deps.uploads.moveToDir> => { claims?.claim(id); return deps.uploads.moveToDir(uploads, attachDir(id)); };
   const failed = (c: Context, err: unknown) => {
     if (err instanceof TerminalError) return c.json({ error: err.message }, STATUS[err.code]);
     throw err;
@@ -1222,7 +1225,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const staged = used.filter((t) => byToken.get(t)!.upload !== undefined);
     let moved: { name: string; path: string; size: number }[] = [];
     if (staged.length) {
-      try { moved = deps.uploads.moveToDir(staged.map((t) => byToken.get(t)!.upload!), attachDir(id)); }
+      try { moved = attachTo(id, staged.map((t) => byToken.get(t)!.upload!)); }
       catch (err) { return c.json({ error: (err as Error).message }, 400); }
     }
     const sized = (p: string): number => { try { const st = statSync(p); return st.isFile() ? st.size : 0; } catch { return 0; } };
@@ -1291,7 +1294,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (!info) return c.json({ error: "not found" }, 404);
     if (info.status === "exited") return c.json({ error: `terminal ${id} has ended` }, 409);
     let files;
-    try { files = deps.uploads.moveToDir(body.data.uploads, attachDir(id)); }
+    try { files = attachTo(id, body.data.uploads); }
     catch (err) { return c.json({ error: (err as Error).message }, 400); }
     try {
       host.write(id, replyBytes(`${files.map((f) => f.path).join(" ")} `, host.bracketedPaste(id), false));

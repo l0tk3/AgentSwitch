@@ -100,7 +100,7 @@ import { elsewhereCheck, type ElsewhereCheck } from "./terminals/elsewhere.js";
 import { DEFAULT_STYLE } from "./terminals/style.js";
 import { endLeftHeld, TERMINAL_HARNESSES } from "./terminals/host.js";
 import { Leftovers } from "./terminals/leftovers.js";
-import { forgetTerminalFiles, heldTerminal, sweepAttachments, sweepTerminalFiles } from "./terminals/stateFiles.js";
+import { forgetTerminalFiles, heldTerminal, AttachmentClaims, sweepAttachments, sweepTerminalFiles } from "./terminals/stateFiles.js";
 import { BRIDGE_SCRIPT, bridgeCommand, terminalOwner, type AgentEngine } from "./browser/agents.js";
 import type { BrowserDriver } from "./browser/driver.js";
 import { gateFill } from "./browser/fill.js";
@@ -849,10 +849,13 @@ export async function serve(cfg: DaemonConfig): Promise<{ daemon: Daemon; close:
         const swept = sweepTerminalFiles(join(cfg.home, "terminals"), live);
         if (swept) console.error(`terminals: removed ${swept} folders of terminals that ended`);
         const sessions = daemon.sessions;
-        sweepAttachments(join(tmpdir(), "agentswitch-attach"), live, {
+        const claims = new AttachmentClaims(cfg.home), attached = join(tmpdir(), "agentswitch-attach");
+        sweepAttachments(attached, live, {
+          owns: (id) => claims.owns(id),
           held: (id) => heldTerminal(join(cfg.home, "terminals"), id),
           ...(sessions ? { keep: (folder: string) => sessions.keepPicturesIn(folder) } : {}),
         });
+        claims.prune(attached, live);
       }
     });
     console.error(`agentswitchd ${VERSION} listening on http://127.0.0.1:${info.port}  home=${cfg.home}`);
