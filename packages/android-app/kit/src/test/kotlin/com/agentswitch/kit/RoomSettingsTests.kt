@@ -56,5 +56,14 @@ class RoomSettingsTests {
         assertEquals("Messages wait while an agent's input box has text you haven't sent.", RoomSettings.holdSays(true))
         assertEquals("Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them.", RoomSettings.holdSays(false))
         assertEquals(listOf("After Stop", "On Fallback"), RoomSettings.SafeguardRewind.entries.map { it.word })
+        // In English, as Settings is (user #4061, lead #4169).
+        assertEquals(
+            "When a safeguard stops a member's Claude Code, it goes back to before the room message it was answering, and that message isn't sent to it again. (Default)",
+            RoomSettings.SafeguardRewind.Stop.says,
+        )
+        assertEquals(
+            "As soon as a safeguard makes a member's Claude Code switch models, it stops, goes back to before that message, and continues on the earlier model. If it can't switch, it goes back after the stop.",
+            RoomSettings.SafeguardRewind.Fallback.says,
+        )
     }
 }

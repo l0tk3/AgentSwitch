@@ -26,10 +26,10 @@ data class RoomSettings(val safeguardRewind: SafeguardRewind = SafeguardRewind.S
         /** Its word, as the iPhone's and the Mac's pages say it. */
         val word: String get() = when (this) { Stop -> "After Stop"; Fallback -> "On Fallback" }
 
-        /** What it does, as the Mac's room page says it. */
+        /** What it does, in English as Settings is (user #4061, lead #4169). */
         val says: String get() = when (this) {
-            Stop -> "群成员的 Claude Code 被 safeguard 拦下这一轮之后，退回到它在回的那条群消息之前，那条消息不再送给它（默认）"
-            Fallback -> "群成员的 Claude Code 一因 safeguard 自动换模型，就停下并退回到它在回的那条群消息之前，用换之前的模型接着做；换不了模型的照旧在拦下之后退回"
+            Stop -> "When a safeguard stops a member's Claude Code, it goes back to before the room message it was answering, and that message isn't sent to it again. (Default)"
+            Fallback -> "As soon as a safeguard makes a member's Claude Code switch models, it stops, goes back to before that message, and continues on the earlier model. If it can't switch, it goes back after the stop."
         }
 
         companion object {
