@@ -2,12 +2,15 @@
  *  #4572, #4673: 「命令里没有删除的自动允许，有删除的还是问」).
  *
  *  In `bypassPermissions` it asks about a command whose `rm` may reach a critical path, and about one with no `rm` at
- *  all that "the shell may read differently than it was parsed". Its hook says neither which nor why, so the command's
- *  own words are read here. They are not parsed: whatever reads as deleting, or hides what runs, anywhere in the text
- *  (a string, a comment, a search for the word too) is left to the user, as it was before. Taking a harmless command
- *  for a deletion costs a click; the other way about costs files.
+ *  all that "the shell may read differently than it was parsed" (zsh's `${(f)x}`, say). Its hook says neither which nor
+ *  why, so the command is read here, and there are three answers to it:
  *
- *  A script or a program that is run by its name is not looked into: Claude Code does not ask about those either.
+ *  - it says something that deletes, anywhere (a string or a search for the word too): the user's to answer;
+ *  - it is read whole (shellRead.ts), and all it runs is on the list below, used as the list says: allowed;
+ *  - anything else — not read, a program not on the list, an option not known when it is read: the user's to answer.
+ *
+ *  Not a guard against someone out to deceive it: bypass mode is none either. A build or a test does what the project
+ *  has it do, and `>` writes over a file, as both do in bypass mode without being asked about.
  *
  *  Two more things ask in bypass because the user set them so: an `ask` rule and
  *  `blockReadsOutsideWorkingDirectories`. With either in a settings file, nothing is answered here. (Not seen: a
@@ -15,6 +18,7 @@
 
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { readShell, type Read, type Word } from "./shellRead.js";
 
 /** Longer than this is not read through. */
 const MAX = 20_000;
@@ -23,60 +27,107 @@ const MAX = 20_000;
 const word = (w: string): RegExp => new RegExp(`(?<![A-Za-z])(?:${w})(?![A-Za-z])`, "i");
 
 const DELETES: readonly RegExp[] = [
-  word("rm|rmdir|rmtree|rmSync|rmdirSync|rimraf|srm|del|erase|rd|shred|dd|mkfs|newfs|fdisk|parted|wipefs|diskutil|hdiutil|gc|expire"),
-  // Whatever it is a part of: unlinkSync, removeItem, --delete, -delete, DELETE FROM, moveToTrash, cleanup, git clean.
-  /delet|remov|unlink|trash|truncat|purge|prune|wipe|destroy|clean|uninstall|flush(?:all|db)|(?<![a-z])drop/i,
-  // Git: work not committed, or what others have, is gone as surely.
-  /\bgit\b[^\n;|&]*\b(?:reset|restore|checkout|stash|switch|filter-branch|filter-repo|update-ref)\b/i,
-  /\bgit\b[^\n;|&]*\bbranch\b[^\n;|&]*\s-\w*d/i,
-  /\bgit\b[^\n;|&]*\b(?:push|tag)\b[^\n;|&]*(?:\s-\w*[fd]|\s--(?:force|mirror)|\s\+|\s:\S)/i,
-  /\b(?:down|compose)\b[^\n;|&]*\s(?:-v\b|--volumes)/i,
-  /\bcrontab\b[^\n;|&]*\s-r\b/,
-  /\b(?:rsync|robocopy)\b[^\n;|&]*(?:--del|\/mir)/i,
-  // A file emptied: `> f`, `: > f`, `true > f`, or written over from /dev/null; and one moved there.
-  /(?:^|[;&|\n({])\s*(?::|true)?\s*>(?![>&(])/,
-  /(?:cat|cp|mv|install|ln|tee)\b[^\n;|&]*\/dev\/null\s*(?:>|\S)/i, /\bmv\b[^\n;|&]*\/dev\/null/,
+  word("rm|rmdir|rmtree|rmSync|rmdirSync|rimraf|srm|del|erase|shred|mkfs|wipefs|diskutil"),
+  /delet|remov|unlink|trash|truncat|purge|prune|wipe|destroy|uninstall|(?<![a-z])(?:drop|clean)/i,
+  // A file emptied: `> f`, `: > f`, `true > f`, or written over from /dev/null.
+  /(?:^|[;&|\n({])\s*(?::|true|echo\s+-n|printf\s+(?:""|''))?\s*\d?>(?![>&(])/, /\bcat\b[^\n;|&]*\/dev\/null\s*>/,
 ];
 
-const HIDES: readonly RegExp[] = [
-  word("eval|xxd|uudecode|unxz|openssl"), /\bbase64\b[^\n;|&]*\s(?:-[a-z]*d|--d)/i, /fromCharCode|b64decode|atob|fromhex|\bexec\s*\(/i,
-  // Letters written as numbers: $'\x72', printf '\162'.
-  /\\(?:x[0-9a-f]|u[0-9a-f]|[0-7]{2,3})/i,
-  // What is run comes from elsewhere: `curl … | sh`, `sh <(…)`, `. <(…)`, `sh -c "$X"`.
-  /\|&?\s*(?:\S*\/)?(?:sudo\s+|env\s+|command\s+|exec\s+)*(?:\S*\/)?(?:ba|z|da|k|c|tc|fi)?sh\b/i,
-  /\|&?\s*(?:\S*\/)?(?:python[\d.]*|node|perl|ruby|php|osascript)\s*(?:-\s*)?(?:$|[\n;|&)])/i,
-  /(?:^|[\s;&|(])(?:\S*\/)?(?:(?:ba|z|da|k)?sh|source|\.)\s+[^\n;|&]*<\(/, /<<<\s*["']?\$/,
-  /\b(?:ba|z|da|k)?sh\b[^\n;|&]*\s-\w*c\s+["']?\s*[$`]/,
-  // An expansion that takes letters out or puts them in: ${x:0:1}, ${x//a/b}, ${!x}, ${(P)x}.
-  /\$\{(?:!|\(|[^}]*(?::\s*-?\d|\/|@[A-Za-z]))/,
-  /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00a0\u2000-\u200f\u2028-\u202f\u2060\u3000\ufeff]/,
-];
+type Args = readonly Word[];
+/** An argument that can not turn out to be an option: it says so itself. */
+const settled = (w: Word): boolean => !w.text.includes("\0") && !(w.glob && /^[-*?[{]/.test(w.text));
+const operand = (w: Word): boolean => /^[^-\0*?[{]/.test(w.text);
+const none = (args: Args, bad: RegExp): boolean => args.every((w) => (settled(w) || operand(w)) && !bad.test(w.text));
 
-/** What goes before the name of what is run and is not it. */
-const BEFORE = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "sudo", "env", "command", "exec", "nohup", "time", "xargs", "builtin", "noglob", "nice", "setsid", "caffeinate"]);
+/** Programs that only read or say something, whatever they are given. */
+const READS = new Set("ls cat head tail wc echo pwd cd true false test [ sleep uptime uname whoami id basename dirname realpath readlink stat du df grep egrep fgrep cut tr nl paste comm cmp diff shasum md5 md5sum sha256sum cksum ps pgrep sw_vers which wait seq rev fold exit break continue mkdir touch jq printf".split(" "));
 
-/** Whether the name of something that is run is not in the text itself: `$X -rf`, `r$@m`, `"$(…)"`, `/bin/r?`. A
- *  folder in a variable is (`$DIR/tool`). Each place a command can begin is looked at, in strings too. */
-function namesHidden(command: string): boolean {
-  for (const part of command.split(/[;&|\n()`]|\$\(|(?<!\$)\{/)) {
-    const words = part.trim().split(/\s+/).filter(Boolean);
+const GIT = new Set("status log show diff ls-files ls-tree rev-parse grep blame describe cat-file rev-list merge-base shortlog for-each-ref add commit".split(" "));
+const RUNS = new Set("test build check lint typecheck".split(" "));
+
+/** The others, each with what it may be given. */
+const ONLY: Readonly<Record<string, (args: Args) => boolean>> = {
+  sort: (a) => none(a, /^-\w*o|^--(?:o|c)/),
+  uniq: (a) => none(a, /^$/) && a.filter((w) => !w.text.startsWith("-")).length <= 1,
+  date: (a) => a.every((w) => settled(w) && /^(?:\+|-u$)/.test(w.text)),
+  find: (a) => none(a, /^-(?:exec|ok|fprint|fls|delete)/),
+  rg: (a) => none(a, /^--(?:pre|hostname-bin|search-zip)|^-\w*z/),
+  // `sed -n 1,20p f`, `sed 's/a/b/g'`: nothing written in place, no `w`, no `e`.
+  sed: (a) => {
+    const [opts, rest] = [a.filter((w) => w.text.startsWith("-")), a.filter((w) => !w.text.startsWith("-"))];
+    const script = rest[0];
+    return a.every((w) => settled(w) || operand(w)) && opts.every((w) => /^-[nEr]+$/.test(w.text)) && script !== undefined && settled(script)
+      && /^(?:(?:\d+|\$)(?:,(?:\d+|\$))?[pdq]?;?\s*)+$|^s([/|#,])(?:(?!\1)[^\\\n]|\\.)*\1(?:(?!\1)[^\\\n]|\\.)*\1[gpI\d]*$/.test(script.text);
+  },
+  git: (a) => {
     let i = 0;
-    while (i < words.length && (BEFORE.has(words[i]!) || /^[A-Za-z_]\w*\+?=/.test(words[i]!) || (i > 0 && words[i]!.startsWith("-")))) i += 1;
-    const name = (words[i] ?? "").replace(/["']/g, "");
-    const last = name.slice(name.lastIndexOf("/") + 1);
-    if (/[$*?[]/.test(last) && !/^\[{1,2}$/.test(last)) return true;
-  }
-  return false;
+    for (;;) {
+      if (a[i]?.text === "-C" && a[i + 1] && operand(a[i + 1]!)) i += 2; else if (a[i]?.text === "--no-pager") i += 1; else break;
+    }
+    const sub = a[i];
+    if (sub?.text === "ls-remote") return none(a.slice(i + 1), /^--(?:u|e)|::/);
+    return !!sub && settled(sub) && GIT.has(sub.text) && none(a.slice(i + 1), sub.text === "grep" ? /^--(?:o|ext|textconv)|^-\w*O/ : /^--(?:o(?!neline)|ext|textconv)/);
+  },
+  gh: (a) => !!a[0] && !!a[1] && settled(a[0]) && settled(a[1]) && ["run", "pr", "issue", "release"].includes(a[0].text) && ["view", "list", "status", "checks", "diff"].includes(a[1].text),
+  npx: (a) => !!a[0] && settled(a[0]) && ["tsc", "vitest", "eslint"].includes(a[0].text),
+  npm: (a) => !!a[0] && settled(a[0]) && (a[0].text === "test" || (a[0].text === "run" && !!a[1] && settled(a[1]) && RUNS.has(a[1].text))),
+  swift: (a) => !!a[0] && settled(a[0]) && ["build", "test"].includes(a[0].text),
+  cargo: (a) => !!a[0] && settled(a[0]) && ["build", "test", "check", "clippy"].includes(a[0].text),
+  go: (a) => !!a[0] && settled(a[0]) && ["build", "test", "vet"].includes(a[0].text) && none(a, /^--?(?:exec|toolexec|vettool)/),
+};
+
+/** Variables set for one program that do not say what it runs. */
+const SETS = /^(?:HOME|TMPDIR|LANG|LC_\w+|TZ|CI|NO_COLOR|FORCE_COLOR|COLUMNS|LINES|TERM|NODE_ENV)$/;
+/** Names whose value may (PATH, zsh's `path`, IFS, GIT_…, NODE_OPTIONS …): not set here, in any way. */
+const MEANS = /path|home|pager|editor|visual|opt|command|cmd|preload|env|^ifs$|shell|(?:^|_|sh)rc$|startup|^git|^dyld|^ld|^node|^python|^perl|^ruby|^java|^npm|config|prompt|^ps\d|browser|^less|alias|function|widget|hook|module/i;
+
+const runs = (words: Args): boolean => {
+  const [first, ...args] = words;
+  if (!first || (first.text !== "[" && (first.glob || !settled(first)))) return false;
+  const name = first.text.replace(/^\/(?:usr\/)?bin\//, "");
+  // In front of another program: that one counts.
+  if (name === "command" || name === "nohup") return !!args[0] && !args[0].text.startsWith("-") && runs(args);
+  if (name === "timeout") return !!args[0] && settled(args[0]) && /^\d+[smh]?$/.test(args[0].text) && runs(args.slice(1));
+  // (macOS has no `timeout`: this is how it is said there.)
+  if (name === "perl") return args.length > 2 && args[0]!.text === "-e" && /^alarm \d+; exec @ARGV;?$/.test(args[1]!.text) && runs(args.slice(2));
+  if (READS.has(name)) return !(name === "printf" && args[0] && !(settled(args[0]) && !args[0].text.startsWith("-")));
+  return Object.hasOwn(ONLY, name) && ONLY[name]!(args);
+};
+
+/** The words with what this same command gives a variable put in its place, where that is one plain value throughout
+ *  (`S=/tmp/x`, `for n in 1 2`): the value itself, so that an option in one is seen. */
+function resolved(read: Read): Read | null {
+  const given = new Map<string, Word[]>();
+  for (const { name, values } of [...read.commands.flatMap((c) => c.assigns), ...read.loops]) given.set(name, [...(given.get(name) ?? []), ...values]);
+  const plain = new Set([...given].filter(([, values]) => values.length > 0 && values.every((v) => v.fixed && !v.glob && !v.names.length && /^[\w./~:@%+=,][\w./~:@%+=,-]*$/.test(v.text))).map(([name]) => name));
+  // One that starts with such a value starts with a letter, not with a dash.
+  const put = (w: Word): Word => {
+    if (!w.names.length) return w;
+    let k = 0;
+    const all = w.fixed && w.names.every((n) => plain.has(n));
+    // (Of several values, not which: no option is made of one.)
+    if (all && /^-/.test(w.text) && w.names.some((n) => given.get(n)!.length > 1)) return w;
+    return all ? { ...w, text: w.text.replace(/\0/g, () => (given.get(w.names[k++]!)!.length === 1 ? given.get(w.names[k - 1]!)![0]!.text : "x")) } : w;
+  };
+  return { loops: read.loops, commands: read.commands.map((c) => ({ assigns: c.assigns, words: c.words.map(put) })) };
 }
 
-/** Whether nothing in a shell command reads as deleting, nor hides what it runs. */
-export function deletesNothing(command: string): boolean {
-  if (!command.trim() || command.length > MAX) return false;
-  // As the shell joins it: a line continued, and quotes or backslashes inside a word (`r\m`, `r''m`).
+export type Reading = "deletes" | "harmless" | "unsure";
+
+/** What a shell command is, as far as reading it tells. */
+export function readCommand(command: string): Reading {
+  if (!command.trim() || command.length > MAX) return "unsure";
+  // As the shell joins it, too: a line continued, and quotes or backslashes inside a word (`r\m`, `r''m`).
   const joined = command.replace(/\\\r?\n/g, "").replace(/["'\\]/g, "");
-  for (const text of [command, joined]) if (DELETES.some((r) => r.test(text))) return false;
-  if (HIDES.some((r) => r.test(command))) return false;
-  return !namesHidden(command.replace(/\\\r?\n/g, ""));
+  for (const text of [command, joined]) if (DELETES.some((r) => r.test(text))) return "deletes";
+  const seen = readShell(command), read = seen && resolved(seen);
+  if (!read) return "unsure";
+  for (const { name } of read.loops) if (MEANS.test(name)) return "unsure";
+  for (const { assigns, words } of read.commands) {
+    if (!assigns.every(({ name }) => (words.length ? SETS.test(name) : !MEANS.test(name)))) return "unsure";
+    if (words.length && !runs(words)) return "unsure";
+  }
+  return "harmless";
 }
 
 /** Where a company's settings are put on this system. */
@@ -137,7 +188,7 @@ export function allowInBypass(payload: Record<string, unknown>, cwd: string, con
   if (!configDir || !isAbsolute(configDir) || !isAbsolute(cwd)) return false;
   const input = payload.tool_input;
   const command = isObject(input) ? input.command : null;
-  if (typeof command !== "string" || !deletesNothing(command)) return false;
+  if (typeof command !== "string" || readCommand(command) !== "harmless") return false;
   return !asksOnPurpose([cwd, ...(typeof payload.cwd === "string" && isAbsolute(payload.cwd) ? [payload.cwd] : [])], [configDir], managedDir);
 }
 
