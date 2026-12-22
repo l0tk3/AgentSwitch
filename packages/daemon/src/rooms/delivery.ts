@@ -173,7 +173,7 @@ export class RoomDelivery {
     try {
       const text = this.given(terminal, waiting, false);
       this.typedIn.set(terminal, firstLine(text));
-      const done = await this.o.poke(terminal, text);
+      const done = await this.o.poke(terminal, text).catch((err: unknown) => { this.typedIn.delete(terminal); throw err; });
       if (!done.given) { this.typedIn.delete(terminal); return done; }
       this.counted(terminal, waiting, text);
       for (const w of waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
@@ -305,7 +305,7 @@ export class RoomDelivery {
       if (!given) { this.typedIn.delete(terminal); return; }
       this.counted(terminal, waiting, text);
       for (const w of waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
-    }, () => undefined).finally(() => this.pushing.delete(terminal));
+    }, () => { this.typedIn.delete(terminal); }).finally(() => this.pushing.delete(terminal));
   }
 
   /** What waits for a terminal becomes delivered, and is the text it gets; null: nothing. */

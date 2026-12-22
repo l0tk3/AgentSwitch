@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { isProgramNote, isProgramTurn, pastProgramWords } from "../util/programWords.js";
+import { isProgramNote, isProgramTagged, isProgramTurn, pastAllWrapping } from "../util/programWords.js";
 import { appendLine, readLines, writeLines } from "../util/lines.js";
 
 type Json = Record<string, unknown>;
@@ -29,7 +29,7 @@ const envelopes = (room: string): RegExp => new RegExp(`\\[Room ${escape(room)} 
  *  anywhere further on, in a message's words or under what the user typed, is not (review #2294, #2300). */
 const HEADER = /^\[Room (.+?) · #(\d+)\]\nFrom: @/;
 export function delivered(text: string): { readonly room: string; readonly seq: number } | null {
-  const m = HEADER.exec(pastProgramWords(text).replace(/^(?:<task-notification>\s*)+/, ""));
+  const m = HEADER.exec(pastAllWrapping(text));
   return m ? { room: m[1]!, seq: Number(m[2]) } : null;
 }
 
@@ -256,7 +256,7 @@ export function cutBeforeRefused(lines: readonly string[], room: string, refused
     // What Claude Code says itself (its retry after a safeguard's stop, "continuing once with that noted"; a
     // notification, a reminder it opens with) is not a prompt the user typed; one that only names a room's message, or
     // has such a tag in its words, is (review #2312).
-    if (e.type === "user" && e.isMeta !== true && !isProgramTurn(text)) return fromRead();
+    if (e.type === "user" && e.isMeta !== true && !isProgramTagged(text)) return fromRead();
   }
   return fromRead();
 }

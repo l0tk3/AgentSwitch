@@ -12,6 +12,19 @@ export function pastProgramWords(text: string): string {
   return text.replace(BEFORE, "");
 }
 
+/** The same, and the tag a background task's end comes in, in whatever order they stand: before a room's message. */
+const BEFORE_ROOM = new RegExp(String.raw`^\s*(?:${INTERRUPTED}|${PASTED}|<task-notification>\s*)*`);
+export function pastAllWrapping(text: string): string {
+  return text.replace(BEFORE_ROOM, "");
+}
+
+/** Opens with a tag only the program writes, an Esc's word before it at most. For what is done unasked (a member taken
+ *  back by itself): words a person can type, `Stop hook …`, are theirs here (review #4282). */
+const TAGGED = new RegExp(String.raw`^\s*(?:${INTERRUPTED})*<(?:task-notification|system-reminder)>`);
+export function isProgramTagged(text: string): boolean {
+  return TAGGED.test(text);
+}
+
 /** Opens as a turn the program starts by itself: a background task's end, a reminder, another session's message, a stop
  *  hook's words. */
 const OWN_TURN = /^(?:<task-notification|<system-reminder|\[SYSTEM NOTIFICATION|<cross-session-message|Stop hook)/;
