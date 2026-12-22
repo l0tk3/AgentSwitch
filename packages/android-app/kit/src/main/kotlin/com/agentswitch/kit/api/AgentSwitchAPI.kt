@@ -9,6 +9,7 @@ import java.util.UUID
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 
@@ -74,12 +75,13 @@ class AgentSwitchAPI(
                 in 200..299 -> return
                 401 -> throw APIError.Unauthorized
                 else -> {
-                    val message = try {
-                        KitJson.decodeFromString(ErrorReply.serializer(), String(data, Charsets.UTF_8)).error
+                    val said = try {
+                        KitJson.decodeFromString(ErrorReply.serializer(), String(data, Charsets.UTF_8))
                     } catch (e: Exception) {
-                        ""
+                        null
                     }
-                    throw APIError.Http(status = response.statusCode, message = message)
+                    val code = (said?.code as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    throw APIError.Http(status = response.statusCode, message = said?.error.orEmpty(), code = code)
                 }
             }
         }

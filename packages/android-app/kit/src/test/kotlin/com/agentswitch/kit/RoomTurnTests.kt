@@ -2,6 +2,9 @@ package com.agentswitch.kit
 
 import com.agentswitch.kit.api.APIEndpoint
 import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.retryFailedTurn
+import com.agentswitch.kit.api.HTTPResponse
+import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.EndpointKind
 import com.agentswitch.kit.api.FixedEndpoint
 import com.agentswitch.kit.api.RecordItem
@@ -50,23 +53,37 @@ class RoomTurnTests {
     }
 
     @Test
-    fun retryGoesOnlyOnTheFailureItWasPressedOn() {
-        fun terminal(status: TerminalStatus, session: String? = "s1", id: String = "t1") =
-            TerminalInfo(id = id, harness = "codex", cwd = "/w", name = "a", status = status, createdAt = 0, lastOutputAt = 0, agentSessionId = session)
-        val failed = seat(""","failed":{"at":7,"line":"529"}""")
-        val pressed = RoomTurn.Failure("t1", "s1", 7)
-        assertTrue(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Idle)))
-        assertFalse(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Working)), "at work again")
-        assertFalse(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Waiting)), "waits for the user")
-        assertFalse(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Idle, session = "s2")), "another session")
-        assertFalse(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Idle, id = "t2")), "another terminal")
-        assertFalse(RoomTurn.mayRetry(pressed, seat(""","failed":{"at":9,"line":"529"}"""), terminal(TerminalStatus.Idle)), "a later failure")
-        assertFalse(RoomTurn.mayRetry(pressed, seat(""), terminal(TerminalStatus.Idle)), "no longer failed")
-        assertFalse(RoomTurn.mayRetry(pressed, seat(""","left":5,"failed":{"at":7,"line":"529"}"""), terminal(TerminalStatus.Idle)), "gone from the room")
-        assertFalse(RoomTurn.mayRetry(pressed, null, terminal(TerminalStatus.Idle)))
-        // Not known well enough to be the same (review #1216): no time on the failure, no session in the terminal.
-        assertFalse(RoomTurn.mayRetry(RoomTurn.Failure("t1", "s1", null), seat(""","failed":{"line":"529"}"""), terminal(TerminalStatus.Idle)))
-        assertFalse(RoomTurn.mayRetry(RoomTurn.Failure("t1", null, 7), failed, terminal(TerminalStatus.Idle, session = null)))
+    fun aFailureSaysItsSession() {
+        assertEquals(RoomSeat.Failed.Session("s1"), seat(""","failed":{"at":7,"line":"529","session":"s1"}""").failed?.session)
+        assertEquals(RoomSeat.Failed.Session(null), seat(""","failed":{"at":7,"line":"529","session":null}""").failed?.session, "said: none yet")
+        val old = assertNotNull(seat(""","failed":{"at":7,"line":"529"}""").failed)
+        assertNull(old.session, "an older service does not say")
+        assertEquals(7L to "529", old.at to old.line)
+    }
+
+    @Test
+    fun retryGoesByItsOwnRouteAndSaysWhatCameOfIt() = runTest {
+        suspend fun retried(status: Int, body: String, session: String? = "s1", fail: APIError? = null): Pair<RoomTurn.Retried, List<String>> {
+            val sent = mutableListOf<String>()
+            val transport = FakeTransport({ req, _ ->
+                sent += "${req.method} ${java.net.URI(req.url).path} ${String(req.body!!)}"
+                fail?.let { throw it }
+                body.toByteArray() to HTTPResponse(status, mapOf("Content-Type" to "application/json"))
+            })
+            return api(transport).retryFailedTurn(RoomTurn.Failure("t1", session, 7)) to sent
+        }
+        assertEquals(RoomTurn.Retried.Sent to listOf("""POST /terminals/t1/retry {"session":"s1","failedAt":7}"""), retried(200, """{"ok":true}"""))
+        assertEquals(listOf("""POST /terminals/t1/retry {"session":null,"failedAt":7}"""), retried(200, """{"ok":true}""", session = null).second)
+        assertEquals("没有重试：输入框里有字", (retried(409, """{"error":"输入框里有字","code":"blocked"}""").first as RoomTurn.Retried.Refused).why)
+        assertEquals(RoomTurn.gone, (retried(404, """{"error":"not found","code":"gone"}""").first as RoomTurn.Retried.Refused).why)
+        // An older service: said so, and nothing typed in its place.
+        val old = retried(404, """{"error":"not found"}""")
+        assertEquals(RoomTurn.tooOld, (old.first as RoomTurn.Retried.Refused).why)
+        assertEquals(1, old.second.size)
+        assertEquals(RoomTurn.Retried.Unsure, retried(504, """{"error":"x","code":"unknown"}""").first)
+        assertEquals(RoomTurn.Retried.Unsure, retried(502, "").first)
+        assertEquals(RoomTurn.Retried.Unsure to 1, retried(0, "", fail = APIError.Transport("lost")).let { it.first to it.second.size }, "never sent again by itself")
+        assertTrue(retried(0, "", fail = APIError.Transport("refused", unsent = true)).first is RoomTurn.Retried.Refused)
     }
 
     /** One question, then 45 steps, served a page at a time as the Mac does (`limit`, `before`). */
@@ -120,7 +137,7 @@ class RoomTurnTests {
         var ledger = assertNotNull(RetryLedger().begin(a))
         assertNull(ledger.begin(a), "on its way")
         ledger = ledger.end(a, RetryLedger.State.Unsure, at = 10)
-        assertNull(ledger.begin(a), "may have gone: a card opened again does not send it twice")
+        assertNotNull(ledger.begin(a), "ended: the service itself takes the same failure once")
         assertNotNull(ledger.begin(key("mac-a", "t1", 9)), "a later failure")
         assertNotNull(ledger.begin(key("mac-b", "t1", 7)), "another Mac's")
         assertNotNull(assertNotNull(ledger.begin(b)).end(b, null).begin(b), "nothing went: free again")

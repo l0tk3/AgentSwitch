@@ -143,7 +143,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     val nav = LocalNav.current
     val classic = LocalLook.current.isClassic
     // A sample screen's room (no Mac) opens with what the demo holds for it.
-    val model = remember(id) { RoomPageModel(id, app.rooms.demoDetails[id], app.rooms.demoFiles[id], app.rooms.demoBytes, app.rooms.outbox) }
+    val model = remember(id) { RoomPageModel(id, app.rooms.demoDetails[id], app.rooms.demoFiles[id], app.rooms.demoBytes, app.rooms.outbox, app.session) }
     // Seen while its lifecycle is started (in front, not locked): only then is the room marked read (review #3028).
     val pageLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     androidx.compose.runtime.SideEffect { model.seen = { pageLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) } }

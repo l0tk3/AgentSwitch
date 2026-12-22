@@ -31,6 +31,7 @@ class SeatTurnTest {
         var failedAt: Long? = 7
         var lost = false
         var inputLost = false
+        var refusal: Pair<Int, String>? = null
 
         /** Holds the answer of the next path that ends so. */
         val gates = HashMap<String, CompletableDeferred<Unit>>()
@@ -42,12 +43,14 @@ class SeatTurnTest {
             asked += path
             if (lost) throw APIError.Transport("lost")
             val body = when {
-                path.endsWith("/input") -> { inputs += String(assertNotNull(request.body)); if (inputLost) throw APIError.Transport("lost"); """{"ok":true}""" }
+                path.endsWith("/input") -> error("never typed blindly")
+                path.endsWith("/retry") -> { inputs += String(assertNotNull(request.body)); if (inputLost) throw APIError.Transport("lost"); """{"ok":true}""" }
                 path.endsWith("/record") -> """{"session":{"harness":"codex","id":"$session","cwd":"/w","title":"t","lastText":"","updatedAt":1,"active":true},"items":[{"id":"1","type":"user","ts":1,"text":"go $session"}],"more":false,"cursor":0,"rev":"r"}"""
                 path.startsWith("/terminals/") -> """{"terminal":{"id":"t1","harness":"codex","cwd":"/w","name":"x","status":"$status","createdAt":1,"lastOutputAt":2,"agentSessionId":"$session"}}"""
-                else -> """{"room":{"id":"r","name":"dev","lastSeq":0,"readSeq":0},"seats":[{"handle":"a","terminal":"t1","state":"idle"${failedAt?.let { ""","failed":{"at":$it,"line":"529"}""" } ?: ""}}],"messages":[]}"""
+                else -> """{"room":{"id":"r","name":"dev","lastSeq":0,"readSeq":0},"seats":[{"handle":"a","terminal":"t1","state":"idle"${failedAt?.let { ""","failed":{"at":$it,"line":"529","session":"s1"}""" } ?: ""}}],"messages":[]}"""
             }
             gates.entries.firstOrNull { path.endsWith(it.key) }?.value?.await()
+            refusal?.takeIf { path.endsWith("/retry") }?.let { (status, words) -> return words.toByteArray() to HTTPResponse(status, mapOf("Content-Type" to "application/json")) }
             return body.toByteArray() to HTTPResponse(200, mapOf("Content-Type" to "application/json"))
         }
         override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T = error("not used")
@@ -57,96 +60,97 @@ class SeatTurnTest {
         var session = 1
         val rooms = RoomsStore()
         var refreshed = 0
-        fun card() = SeatTurn("r", "a", "t1", "mac-a", { mac.api }, { session }, scope, rooms) { refreshed += 1 }
+        /** As the room was opened: a card opened later from its page is still of that Mac. */
+        var opened = 1
+        fun card() = SeatTurn("r", "a", "t1", "mac-a", { mac.api }, { session }, scope, rooms, opened) { refreshed += 1 }
         fun switch(to: Mac) { mac = to; session += 1 }
+        fun reopen() { opened = session }
     }
 
-    private val seat = RoomSeat(handle = "a", terminal = "t1", stateName = "idle", failed = RoomSeat.Failed(at = 7, line = "529"))
+    private val seat = RoomSeat(handle = "a", terminal = "t1", stateName = "idle", failed = RoomSeat.Failed(at = 7, line = "529", session = RoomSeat.Failed.Session("s1")))
     private fun run(body: suspend CoroutineScope.(Mac, Phone) -> Unit) = runBlocking { withTimeout(5_000) { val mac = Mac(); body(mac, Phone(mac, this)) } }
     private suspend fun settle() = repeat(50) { yield() }
 
     @Test
-    fun retrySendsContinueOnce() = run { mac, phone ->
+    fun retryIsAskedOnceWhileItIsOnItsWay() = run { mac, phone ->
         val card = phone.card()
-        assertFalse(card.canRetry(seat), "its terminal not read yet")
-        card.look()
-        assertTrue(card.canRetry(seat))
+        val gate = CompletableDeferred<Unit>()
+        mac.gates["/retry"] = gate
         card.retry(seat)
         card.retry(seat)
         settle()
-        assertEquals(1, mac.inputs.size)
-        assertTrue("\"continue\"" in mac.inputs.single())
-        assertEquals("已发送 continue。", card.retrySays(seat))
+        assertFalse(card.canRetry(seat))
+        phone.card().retry(seat) // a card opened again
+        settle()
+        assertEquals(listOf("""{"session":"s1","failedAt":7}"""), mac.inputs)
+        gate.complete(Unit)
+        settle()
+        assertEquals("已重试。", card.retrySays(seat))
         assertEquals(1, phone.refreshed)
-        // From a card opened again: not on the same failure.
-        val again = phone.card().also { it.look() }
-        assertFalse(again.canRetry(seat))
-        again.retry(seat)
-        settle()
-        assertEquals(1, mac.inputs.size)
+        assertTrue(card.canRetry(seat), "the service takes the same failure once; pressed again, it decides")
     }
 
     @Test
-    fun nothingGoesWhereTheFailureIsOver() = run { mac, phone ->
+    fun whatTheServiceRefusesIsSaid() = run { mac, phone ->
         val card = phone.card()
-        card.look()
-        mac.failedAt = null
+        mac.refusal = 409 to """{"error":"输入框里有字","code":"blocked"}"""
         card.retry(seat)
         settle()
-        assertEquals("它已经不在这次出错的状态了，没有发送。", card.retrySays(seat))
-        mac.failedAt = 7
-        mac.status = "working"
-        card.retry(seat)
-        settle()
-        assertEquals(0, mac.inputs.size)
-        // Not read: said, and free to be pressed again.
-        mac.lost = true
-        card.retry(seat)
-        settle()
-        assertTrue(card.retrySays(seat).orEmpty().startsWith("没重试"))
+        assertEquals("没有重试：输入框里有字", card.retrySays(seat))
         assertTrue(card.canRetry(seat))
-    }
-
-    @Test
-    fun aSendWithNoAnswerIsNotPressedOnAgain() = run { mac, phone ->
-        val card = phone.card()
-        card.look()
-        mac.inputLost = true
+        // A service of before the route: nothing is typed in its place, and one that names no session is not even asked.
+        mac.refusal = 404 to """{"error":"not found"}"""
         card.retry(seat)
         settle()
-        assertEquals("未能确认 continue 是否已发送，请先打开终端查看。", card.retrySays(seat))
+        assertEquals(com.agentswitch.kit.api.RoomTurn.tooOld, card.retrySays(seat))
         val sent = mac.inputs.size
-        phone.card().also { it.look() }.retry(seat)
+        val old = seat.copy(failed = RoomSeat.Failed(at = 7, line = "529"))
+        card.retry(old)
         settle()
+        assertEquals(com.agentswitch.kit.api.RoomTurn.tooOld, card.retrySays(old))
         assertEquals(sent, mac.inputs.size)
     }
 
     @Test
-    fun onAnotherMacNothingIsSentNorKept() = run { mac, phone ->
-        for (held in listOf("/rooms/r", "/terminals/t1")) {
-            phone.switch(mac)
-            val card = phone.card()
-            card.look()
-            val gate = CompletableDeferred<Unit>()
-            mac.gates[held] = gate
-            card.retry(seat)
+    fun aSendWithNoAnswerSaysItMayHaveGone() = run { mac, phone ->
+        val card = phone.card()
+        mac.inputLost = true
+        card.retry(seat)
+        settle()
+        assertEquals("可能已经重试，请先打开终端查看。", card.retrySays(seat))
+        assertEquals("可能已经重试，请先打开终端查看。", phone.card().retrySays(seat), "on a card opened again too")
+        assertEquals(1, mac.inputs.size, "not sent again by itself")
+        mac.inputLost = false
+        mac.refusal = 504 to """{"error":"x","code":"unknown"}"""
+        card.retry(seat)
+        settle()
+        assertEquals("可能已经重试，请先打开终端查看。", card.retrySays(seat))
+    }
+
+    @Test
+    fun onAnotherMacNothingIsAskedNorSent() = run { mac, phone ->
+        val card = phone.card()
+        card.look()
+        val gate = CompletableDeferred<Unit>()
+        mac.gates["/retry"] = gate
+        card.retry(seat)
+        settle()
+        val other = Mac()
+        phone.switch(other)
+        gate.complete(Unit)
+        settle()
+        // The card there, and one opened since from the old room's page (review #4310).
+        for (c in listOf(card, phone.card())) {
+            assertFalse(c.canRetry(seat))
+            c.look()
+            c.retry(seat)
             settle()
-            val other = Mac()
-            phone.switch(other)
-            gate.complete(Unit)
-            settle()
-            assertEquals(0, mac.inputs.size, held)
-            assertEquals(emptyList(), other.asked, held)
-            assertFalse(card.canRetry(seat))
-            card.look()
-            card.retry(seat)
-            settle()
-            assertEquals(emptyList(), other.asked, held)
-            mac.gates.clear()
-            // Nothing went: back on the first one it may be pressed.
-            phone.switch(mac)
-            assertTrue(phone.card().also { it.look() }.canRetry(seat), held)
         }
+        assertEquals(emptyList(), other.asked)
+        assertEquals(0, phone.refreshed)
+        // The room opened on the Mac there now: it is that one's.
+        phone.reopen()
+        assertTrue(phone.card().canRetry(seat))
     }
 
     @Test

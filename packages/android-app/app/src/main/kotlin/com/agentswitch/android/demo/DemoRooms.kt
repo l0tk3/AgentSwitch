@@ -117,7 +117,7 @@ object DemoRooms {
     /** [detail] with that member's last turn failed (`roomturnfailed`). */
     val failedDetail: RoomDetail
         get() = detail.copy(seats = detail.seats.map {
-            if (it.handle == "daemon") it.copy(stateName = "idle", failed = RoomSeat.Failed(at = ago(1), line = "API Error: 529 overloaded_error")) else it
+            if (it.handle == "daemon") it.copy(stateName = "idle", failed = RoomSeat.Failed(at = ago(1), line = "API Error: 529 overloaded_error", session = RoomSeat.Failed.Session("demo"))) else it
         })
 
     private val tasks = listOf(

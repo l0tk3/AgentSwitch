@@ -315,7 +315,7 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
   - 模拟器走过（临时服务、编的文件）：两种外观、320dp 加 200% 字号、613 KB 渲染后滚动、1.5 MB 只显示源文本。没在真机上试
 - **Settings › Storage**（2026-12-22，lead #4183，同 iPhone 的 `StorageScreen.swift`；`settings/StorageScreen.kt`、`StorageHolder.kt`，kit `StorageRoutes.kt`、`PhoneStorage.kt`）：各群共享文件夹占用（点进去按图片 / 30 天前 / 逐个选了删）、Mac 缓存和无主文件（逐项或整组清）、本机缓存。都先问再清，清完写释放多少、哪些没清掉和原因；只发给这些数字所属的那台 Mac，换 Mac 就丢掉。离开页面清理照常进行。请求发出后没等到回答，写「可能已经做完」并重读，不说没清。本机：正在下载、打开着的文件不清；交给别的 App 的文件留 10 分钟（安卓不会告诉我们对方何时读完）；等待上传的不动。旧 Mac 写一行请更新
 - **成员名片 This Turn**（2026-12-22，lead #4183，同 iPhone 的 `RoomTurn.swift`；`rooms/SeatTurn.kt`，kit `RoomTurn.kt`）：名片上写最后被问了什么、最后一步或回答、现在在做什么（压缩、等重试也写），每 2 秒重读；等你确认权限或回答的单独一行。点开是它的终端页，盖在名片上，返回回到名片
-  - 一轮出错结束时有 `Retry`：发之前重读群和终端，还是按下时的那次失败、同一个会话、正闲着才发 `continue`；换了 Mac 不发。同一次失败只发一次，没收到回音的写明未能确认，关掉名片再开也不重发；群里读到这次失败过去了才清掉
+  - 一轮出错结束时有 `Retry`：走服务的 `POST /terminals/:id/retry`，带界面看到的会话和失败时间，由服务在写之前当场核对，不再自己往 `/input` 写（审计 #4301、#4309，lead #4311）。409 显示服务说的原因；504、5xx、断线写「可能已经重试，请先打开终端查看」，不自动再发；404 带 `gone` 是终端没了，不带就提示更新 Mac。路上只发一次，有结果后可以再按，同一次失败由服务挡重复。名片认打开群时的那台 Mac，换了 Mac 之后旧群页上新开的名片也不读不发（审计 #4310）
   - 盖在上面的页按系统返回，原来会被下面那页接走（名片悄悄退回成员列表）；页内的返回现在只在自己是最上面一页时才管（`PageBackHandler`），Files 和看板同样改了
   - 模拟器走过（临时服务、假 agent、编的记录）：批准权限、出错后 Retry、agent 卡住、服务没回音；两种外观，320dp 加 200% 字号。没在真机上试，换 Mac 只有单元测试
 - **演示屏幕**：同 iPhone 的 `-uiDemo YES -uiDemoScreen <名字>`，这里是 `adb shell am start -n com.agentswitch.android/.MainActivity --ez uiDemo true --es uiDemoScreen <名字>`（只在调试版），名字相同；`--es appearance classic` 看经典外观；`--es uiDemoScreen design` 是全部公共零件一页。

@@ -1,5 +1,9 @@
 package com.agentswitch.kit.api
 
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
 // A member's turn, read on its card (#1045, as the Mac's thinking sheet, user #350): what it was last asked and all it
 // did after; and Retry on a turn that failed. The iPhone's `RoomTurn`, `TurnRead` and `RetryLedger` (RoomPresence.swift).
 
@@ -17,24 +21,47 @@ object RoomTurn {
     const val pages = 5
     const val pageSize = 40
 
-    /** What Retry types into its terminal: it goes on from where it stopped (the Mac's). */
-    const val retry = "continue"
+    /** The failure Retry was pressed on, as the room said it then. */
+    data class Failure(val terminal: String, val session: String?, val at: Long)
 
-    /** The failure Retry was pressed on, as it was seen then. */
-    data class Failure(val terminal: String, val session: String?, val at: Long?)
+    /** What became of a Retry. */
+    sealed interface Retried {
+        data object Sent : Retried
 
-    /**
-     * Retry still meets what it was pressed on (review #1204): the seat, read again, still in that terminal and still
-     * failed of the same failure; the terminal, read again, the same, at rest, in the same session. A failure without
-     * its time, or a terminal without its session, is not known well enough to be the same (review #1216).
-     */
-    fun mayRetry(failure: Failure, seat: RoomSeat?, terminal: TerminalInfo): Boolean {
-        val at = failure.at ?: return false
-        val session = failure.session ?: return false
-        if (seat == null || !seat.here || seat.terminal != failure.terminal || seat.failed?.at != at) return false
-        return terminal.id == failure.terminal && terminal.status == TerminalStatus.Idle && terminal.agentSessionId == session
+        /** Nothing went, and why. */
+        data class Refused(val why: String) : Retried
+
+        /** It may have gone: no answer, or one lost further on, or the agent did not confirm it (504). */
+        data object Unsure : Retried
+    }
+
+    const val tooOld = "Mac 上的服务版本较旧，不能从这里重试，请先更新 Mac。"
+    const val gone = "它的终端已经不在了。"
+}
+
+/**
+ * Its failed turn goes on (docs/terminal-v0.md 失败后点 Retry): the service looks, right before it types, that it is
+ * still that failure in that session, at rest, its input box empty, and takes the same failure once. Never `/input` in
+ * its place: that types whatever is there now (review #4309).
+ */
+suspend fun AgentSwitchAPI.retryFailedTurn(failure: RoomTurn.Failure): RoomTurn.Retried {
+    val body = JsonObject(mapOf("session" to JsonPrimitive(failure.session), "failedAt" to JsonPrimitive(failure.at)))
+    return try {
+        send("POST", listOf("terminals", failure.terminal, "retry"), body, JsonObject.serializer(), OKReply.serializer(), timeout = retryTimeout)
+        RoomTurn.Retried.Sent
+    } catch (e: APIError) {
+        when {
+            // A route it does not know and a terminal that is no more are both 404; the second has a code (lead #4335).
+            e is APIError.Http && e.status == 404 -> RoomTurn.Retried.Refused(if (e.code == "gone") RoomTurn.gone else RoomTurn.tooOld)
+            e is APIError.Http && e.status >= 500 -> RoomTurn.Retried.Unsure
+            e is APIError.Decoding || e is APIError.Transport && !e.unsent -> RoomTurn.Retried.Unsure
+            else -> RoomTurn.Retried.Refused("没有重试：${e.message}")
+        }
     }
 }
+
+/** OpenCode is given it through its own service, which may take a moment; longer than an ordinary request, as its time is the Mac's work. */
+private val retryTimeout = 20.seconds
 
 /**
  * A member's last turn as read from its session's record: which session it is of — what is shown is never another's
@@ -75,8 +102,8 @@ suspend fun AgentSwitchAPI.lastTurn(
 
 /**
  * The Retries pressed, kept beyond one card (review #1238): for each failure — on its Mac, in its terminal and session,
- * at its time — whether `continue` is on its way, went, or may have gone. A failure pressed on is not pressed again,
- * from this card or one opened again; a later failure is another, free. Each change gives the next ledger.
+ * at its time — whether `continue` is on its way, went, or may have gone. While one is on its way the same failure is
+ * not pressed again, from this card or one opened again; a later failure is another, free. Each change gives the next ledger.
  */
 class RetryLedger private constructor(private val states: Map<Key, Entry>) {
     constructor() : this(emptyMap())
@@ -98,8 +125,11 @@ class RetryLedger private constructor(private val states: Map<Key, Entry>) {
 
     fun state(key: Key): State? = states[key]?.state
 
-    /** Pressed: on its way now; null when this failure was pressed on before. */
-    fun begin(key: Key): RetryLedger? = if (key in states) null else RetryLedger(states + (key to Entry(State.Sending)))
+    /**
+     * Pressed: on its way now; null while one on this failure is. One that ended may be pressed again: the service takes
+     * the same failure once, and again only when nothing came of it (lead #4311).
+     */
+    fun begin(key: Key): RetryLedger? = if (states[key]?.state == State.Sending) null else RetryLedger(states + (key to Entry(State.Sending)))
 
     /** What became of it: sent or unsure kept, from [at]; null — nothing went — frees it. */
     fun end(key: Key, state: State?, at: Long = System.nanoTime()): RetryLedger =
@@ -118,7 +148,7 @@ class RetryLedger private constructor(private val states: Map<Key, Entry>) {
             val failed = seat.failed ?: return@filterNot true
             val pressed = key.failure.at
             // The same failure, or one from before it: not over.
-            !(failed.at != null && pressed != null && failed.at <= pressed)
+            !(failed.at != null && failed.at <= pressed)
         }
         return if (left.size == states.size) this else RetryLedger(left)
     }

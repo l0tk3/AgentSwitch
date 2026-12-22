@@ -46,8 +46,7 @@ import com.agentswitch.kit.api.TerminalPermission
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.TurnRead
 import com.agentswitch.kit.api.lastTurn
-import com.agentswitch.kit.api.room
-import com.agentswitch.kit.api.sendTerminalInput
+import com.agentswitch.kit.api.retryFailedTurn
 import com.agentswitch.kit.api.terminal
 import com.agentswitch.kit.feed.RecordDisplay
 import kotlinx.coroutines.CancellationException
@@ -61,15 +60,16 @@ import kotlinx.coroutines.launch
 // terminal's own page opens over the card (user #1522, #1525). The iPhone's `RoomTurn.swift`.
 
 /**
- * What the card reads of [terminal]'s turn, and Retry. All of it stays with the Mac the card came up on ([session]: the
- * app's count of Mac changes): on another, nothing more is read, kept or sent (review #1204). [scope] is the app's: a
+ * What the card reads of [terminal]'s turn, and Retry. All of it stays with the Mac the room was opened on ([on], by
+ * [session], the app's count of Mac changes): on another, nothing more is read, kept or sent (review #1204), by a card
+ * opened since from the old room's page neither (review #4310). [scope] is the app's: a
  * Retry under way does not end with the card.
  */
 @Stable
 class SeatTurn(
     private val room: String, val handle: String, val terminal: String, private val mac: String?,
     private val api: () -> AgentSwitchAPI?, private val session: () -> Int, private val scope: CoroutineScope,
-    private val rooms: RoomsStore, private val refresh: suspend (AgentSwitchAPI) -> Unit,
+    private val rooms: RoomsStore, private val on: Int, private val refresh: suspend (AgentSwitchAPI) -> Unit,
 ) {
     /** Its last turn as read, with the session it is of. */
     private var read by mutableStateOf<TurnRead?>(null)
@@ -87,8 +87,7 @@ class SeatTurn(
     /** What became of the last Retry pressed here, when nothing went. */
     private var said by mutableStateOf<String?>(null)
 
-    private val on = session()
-    private fun live() = session() == on
+    fun live() = session() == on
 
     /** The connection to the Mac the card came up on; null once that is not the one. */
     private fun own(): AgentSwitchAPI? = if (live()) api() else null
@@ -103,24 +102,20 @@ class SeatTurn(
         read = TurnRead(info.harness, info.agentSessionId ?: "", RoomTurn.last(items), cut = false)
     }
 
-    /**
-     * The failure shown, as Retry would be pressed on it: its Mac, terminal, session and time; null: not known well
-     * enough to press on.
-     */
+    /** The failure shown, as Retry would be pressed on it: its Mac, terminal, session and time; null: none, or no time to tell it by. */
     fun failure(seat: RoomSeat): RetryLedger.Key? {
         val at = seat.failed?.at ?: return null
-        val session = info?.agentSessionId ?: return null
         if (seat.terminal != terminal) return null
-        return RetryLedger.Key(mac, RoomTurn.Failure(terminal, session, at))
+        return RetryLedger.Key(mac, RoomTurn.Failure(terminal, seat.failed?.session?.id, at))
     }
 
-    /** Retry may be pressed: the Mac is still the one, and it was not pressed on this failure before, here or on a card opened earlier. */
-    fun canRetry(seat: RoomSeat): Boolean = own() != null && failure(seat)?.let { rooms.retries.state(it) == null } == true
+    /** Retry may be pressed: the Mac is still the one, and none is on its way on this failure, from here or a card opened earlier. */
+    fun canRetry(seat: RoomSeat): Boolean = own() != null && failure(seat)?.let { rooms.retries.state(it) != RetryLedger.State.Sending } == true
 
     /** What became of a Retry on this failure (review #1238). */
     fun retrySays(seat: RoomSeat): String? = when (failure(seat)?.let { rooms.retries.state(it) }) {
-        RetryLedger.State.Unsure -> "未能确认 continue 是否已发送，请先打开终端查看。"
-        RetryLedger.State.Sent -> "已发送 continue。"
+        RetryLedger.State.Unsure -> "可能已经重试，请先打开终端查看。"
+        RetryLedger.State.Sent -> "已重试。"
         RetryLedger.State.Sending, null -> said
     }
 
@@ -157,45 +152,27 @@ class SeatTurn(
         }
     }
 
-    /**
-     * `continue` typed into its terminal — only if, read again just before, it is still the failure Retry was pressed
-     * on: the same terminal and session, at rest, the room still saying that failure; and the Mac still the one
-     * (review #1204). Otherwise nothing goes and the card shows what is there now.
-     */
+    /** The failed turn goes on, by the service's own route: it looks that all is as shown right before it types. Never sent again by itself. */
     fun retry(seat: RoomSeat) {
         val api = own() ?: return
         val key = failure(seat) ?: return
+        // A service that does not name the failure's session has no such route either.
+        if (seat.failed?.session == null) { said = RoomTurn.tooOld; return }
         rooms.retries = rooms.retries.begin(key) ?: return
         said = null
         scope.launch {
-            // Past this, `continue` may have reached it even if no answer came back.
-            var sending = false
-            var came: RetryLedger.State? = null
+            // Broken off, it may have gone.
+            var came: RetryLedger.State? = RetryLedger.State.Unsure
             try {
-                // The room and the terminal as the Mac says them now — this reading's own, not the page's copy, which
-                // another reading may have left behind (review #1216).
-                val fresh = api.room(room, etag = null)?.first ?: throw IllegalStateException("群没有读到")
-                if (!live()) return@launch
-                val now = api.terminal(terminal)
-                if (!live()) return@launch
-                info = now
-                if (!RoomTurn.mayRetry(key.failure, fresh.seat(handle), now)) {
-                    said = "它已经不在这次出错的状态了，没有发送。"
-                    return@launch
+                when (val went = api.retryFailedTurn(key.failure)) {
+                    RoomTurn.Retried.Sent -> came = RetryLedger.State.Sent
+                    RoomTurn.Retried.Unsure -> Unit
+                    is RoomTurn.Retried.Refused -> { came = null; if (live()) said = went.why }
                 }
-                sending = true
-                api.sendTerminalInput(terminal, text = RoomTurn.retry, sealed = false)
-                came = RetryLedger.State.Sent
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (live() && !sending) said = "没重试：读不到它现在的状态（${e.message ?: e.javaClass.simpleName}）。"
             } finally {
-                // A send with no answer may still have gone: kept as such, so this failure is not pressed on again; its
-                // terminal is where to look (review #1230, #1238). Nothing went: free again.
-                rooms.retries = rooms.retries.end(key, came ?: if (sending) RetryLedger.State.Unsure else null)
+                rooms.retries = rooms.retries.end(key, came)
             }
-            if (came != null && live()) refresh(api)
+            if (live()) refresh(api)
         }
     }
 
@@ -211,8 +188,8 @@ fun SeatTurnSection(model: RoomPageModel, seat: RoomSeat, terminal: String) {
     val nav = LocalNav.current
     val demo = LocalDemo.current
     val screen = LocalDemoScreen.current
-    val turn = remember(model, seat.handle, terminal, app.session) {
-        SeatTurn(model.id, seat.handle, terminal, app.profile?.fingerprint, { app.api }, { app.session }, app.scope, app.rooms, { model.refresh(it) })
+    val turn = remember(model, seat.handle, terminal) {
+        SeatTurn(model.id, seat.handle, terminal, app.profile?.fingerprint, { app.api }, { app.session }, app.scope, app.rooms, model.opened, { model.refresh(it) })
             .also { t -> if (demo) DemoRooms.turn(seat.handle, screen)?.let { (info, items) -> t.demo(info, items) } }
     }
     if (!demo) WhileStarted(turn) { while (true) { turn.look(); delay(SeatTurn.pollIntervalMs) } }
@@ -220,8 +197,8 @@ fun SeatTurnSection(model: RoomPageModel, seat: RoomSeat, terminal: String) {
 
     // Its terminal's page, the simple view the Terminals tab opens, over the card: every step is there, and a
     // permission or a question is answered there (user #1522, #1525).
-    val page = turn.info ?: app.terminals.terminals.firstOrNull { it.id == terminal }
-    val open: (() -> Unit)? = page?.let { t -> { nav.push("terminal/${t.id}") { TerminalPage(t, from = "Back") } } }
+    val page = turn.info ?: if (turn.live()) app.terminals.terminals.firstOrNull { it.id == terminal } else null
+    val open: (() -> Unit)? = page?.let { t -> { if (turn.live()) nav.push("terminal/${t.id}") { TerminalPage(t, from = "Back") } } }
 
     FormSection("This Turn") {
         var first = true

@@ -6,11 +6,15 @@ import com.agentswitch.kit.feed.InlineParser
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 // Chat Room as the Mac gives it (docs/chatroom-v0.md; the service's `api/rooms.ts`): the rooms, a room with its seats
@@ -160,9 +164,30 @@ data class RoomSeat(
     /** It waits to try its service again: whatever the Mac says of it, given and not null ([retrying]). */
     @SerialName("retrying") val retryingSaid: JsonElement? = null,
 ) {
-    /** How its last turn failed: when, in milliseconds (which failure it is), and the error's line. */
-    @Serializable
-    data class Failed(val at: Long? = null, val line: String? = null)
+    /**
+     * How its last turn failed: when, in milliseconds (which failure it is), the error's line, and the session it failed
+     * in; no [session]: the service is of before Retry's own route, and does not say.
+     */
+    @Serializable(with = FailedSerializer::class)
+    data class Failed(val at: Long? = null, val line: String? = null, val session: Session? = null) {
+        /** [id] null: said, and the agent had none yet. */
+        data class Session(val id: String?)
+    }
+
+    internal object FailedSerializer : KSerializer<Failed> {
+        override val descriptor = JsonObject.serializer().descriptor
+        override fun deserialize(decoder: Decoder): Failed {
+            val o = decoder.jsonObject("failed")
+            val session = o["session"]
+            return Failed(o.lenientLong("at"), o.lenientString("line"),
+                if (session == null) null else if (session is JsonNull) Failed.Session(null) else o.lenientString("session")?.let { Failed.Session(it) })
+        }
+        override fun serialize(encoder: Encoder, value: Failed) = encoder.encodeObject(buildMap {
+            value.at?.let { put("at", JsonPrimitive(it)) }
+            value.line?.let { put("line", JsonPrimitive(it)) }
+            value.session?.let { put("session", JsonPrimitive(it.id)) }
+        })
+    }
 
     /** It waits to try its service again (the iPhone's `retrying`). */
     val retrying: Boolean get() = retryingSaid != null && retryingSaid !is JsonNull

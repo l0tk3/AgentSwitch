@@ -473,6 +473,8 @@ class RoomPageModel(
     val id: String, detail: RoomDetail? = null, files: RoomFiles? = null, val demoBytes: Map<String, ByteArray> = emptyMap(),
     /** What the user sent here and the Mac has not said back yet (RoomsStore.outbox): a read that holds one says it. */
     val outbox: RoomOutbox? = null,
+    /** The app's count of Mac changes as the room was opened: its members' terminals are of that Mac (review #4310). */
+    val opened: Int = 0,
 ) : RoomWriting {
     private var read: RoomDetail? by mutableStateOf(detail)
     var detail: RoomDetail?
