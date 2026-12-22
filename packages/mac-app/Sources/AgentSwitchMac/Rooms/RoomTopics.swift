@@ -276,7 +276,7 @@ struct RoomTopicPanel: View {
                     VStack(alignment: .leading, spacing: 0) {
                         let rows = RoomRow.rows(thread, task: nil)
                         if let first = rows.first {
-                            RoomMessageRow(row: first, room: thread, actions: RoomRowActions(card: { if $0 != Room.you { model.card = $0 } }, lit: model.topicLit == first.id, threadRoot: n))
+                            RoomMessageRow(row: first, room: thread, actions: RoomRowActions(card: { if $0 != Room.you { model.card = $0 } }, lit: model.topicLit == first.id, threadRoot: n).withFiles(of: model, inTopic: true))
                                 .id(first.id)
                         }
                         HStack(spacing: 8) {
@@ -287,7 +287,7 @@ struct RoomTopicPanel: View {
                         ForEach(rows.dropFirst()) { row in
                             // An answer said in the room, or a reply sent there as well: marked 群里.
                             let m = row.message
-                            RoomMessageRow(row: row, room: thread, actions: RoomRowActions(card: { if $0 != Room.you { model.card = $0 } }, lit: model.topicLit == row.id, threadRoot: n, inRoom: m.topic == nil || m.alsoRoom))
+                            RoomMessageRow(row: row, room: thread, actions: RoomRowActions(card: { if $0 != Room.you { model.card = $0 } }, lit: model.topicLit == row.id, threadRoot: n, inRoom: m.topic == nil || m.alsoRoom).withFiles(of: model, inTopic: true))
                                 .id(row.id)
                         }
                         Color.clear.frame(height: 1).id("topicEnd")

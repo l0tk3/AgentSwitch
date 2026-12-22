@@ -465,11 +465,12 @@ final class RoomsModel {
     /// were sent, and the one on screen.
     var viewing: RoomPictureSet?
 
-    /// A picture clicked: the viewer, on it, with every picture of the loaded room to page through.
-    func view(picture path: String) {
+    /// A picture clicked: the viewer, on it, with every picture of the loaded room to page through — in the topic's panel,
+    /// the topic's (user #4196: the room's page does not hold what was said in it).
+    func view(picture path: String, inTopic: Bool = false) {
         guard let room else { return }
         var all: [RoomPictureSet.Item] = []
-        for message in room.messages where !message.deleted {
+        for message in inTopic ? topicThread : room.messages where !message.deleted {
             for file in message.files where RoomPictures.isPicture(file) && !all.contains(where: { $0.path == file }) {
                 all.append(.init(path: file, from: message.from, at: message.date, seq: message.seq))
             }

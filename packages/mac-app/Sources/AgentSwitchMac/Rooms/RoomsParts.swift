@@ -226,6 +226,19 @@ struct RoomRowActions {
     /// Said in a topic and sent to the room as well: the topic's title.
     var fromTopic: String?
     var openTopic: ((Int) -> Void)?
+
+    /// With what shows and opens the files a message comes with: the same in the talk, the search and a topic's panel
+    /// (user #4196: the panel had only their names).
+    @MainActor func withFiles(of model: RoomsModel, inTopic: Bool = false) -> RoomRowActions {
+        var a = self
+        let here = model.onThisMac
+        a.preview = { RoomPictures.isPicture($0) ? model.view(picture: $0, inTopic: inTopic) : here ? model.preview(file: $0) : model.fetch(file: $0, as: .preview) }
+        a.reveal = here ? { model.reveal($0) } : nil
+        a.open = here ? nil : { RoomPictures.isPicture($0) ? model.view(picture: $0, inTopic: inTopic) : model.fetch(file: $0, as: .open) }
+        a.saveAs = here ? nil : { model.fetch(file: $0, as: .saveAs) }
+        a.picture = here ? nil : { model.picture($0) }
+        return a
+    }
 }
 
 /// One message (§10): the speaker's face, name and the time on the first of a run; the quoted one above a reply; the
@@ -515,7 +528,7 @@ struct RoomMessageRow: View {
                         if let image = actions.picture != nil ? actions.picture?(path) : RoomPictures.thumb(path) {
                             // At the picture's own shape, so the round corners are the picture's: in a box 320 wide a
                             // narrow picture had them on its left only, the right ones out on the empty part (user #497).
-                            let fit = min(320 / max(image.size.width, 1), 200 / max(image.size.height, 1), 1)
+                            let fit = min((actions.threadRoot == nil ? 320 : 280) / max(image.size.width, 1), 200 / max(image.size.height, 1), 1)
                             Image(nsImage: image).resizable().interpolation(.medium)
                                 .frame(width: max(image.size.width * fit, 24), height: max(image.size.height * fit, 24))
                                 .clipShape(RoundedRectangle(cornerRadius: look.isClassic ? 8 : 0))
@@ -532,7 +545,7 @@ struct RoomMessageRow: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .frame(width: 300, alignment: .leading)
+                            .frame(maxWidth: actions.threadRoot == nil ? 300 : 280, alignment: .leading)
                             .grounded(Look.raised, radius: look.isClassic ? 8 : 0)
                             .framed(Look.line, radius: look.isClassic ? 8 : 0)
                             .lifted()
