@@ -262,7 +262,8 @@ export async function startHeld(h: Holding, place: HoldPlace, spec: HeldSpec, un
     });
     child.stderr!.on("data", (d: Buffer) => { err = (err + d.toString("utf8")).slice(-2000); });
     child.on("error", (e) => { clearTimeout(timer); reject(new HoldError(`the holder did not start: ${e.message}`)); });
-    child.on("exit", (code) => { if (!out.includes("\n")) { clearTimeout(timer); reject(new HoldError(`the holder did not start (${code}): ${err.trim()}`)); } });
+    // (`close`, not `exit`: what it said last may be read only after its exit is known, and the reason would be lost.)
+    child.on("close", (code) => { if (!out.includes("\n")) { clearTimeout(timer); reject(new HoldError(`the holder did not start (${code}): ${err.trim()}`)); } });
     child.stdin!.on("error", () => undefined);
     child.stdin!.end(specBytes(place.token, spec));
   });

@@ -246,6 +246,16 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(a.list()).toEqual([]);
   });
 
+  // CI of 1.5.30 (2026-12-22): the exit was known before the reason was read, and a plain terminal was started instead.
+  it("the holder's reason is heard when its exit is known first", async () => {
+    // It ends at once; what it said comes from a child of its own a moment later, down the same pipe.
+    const slow = join(dir, "slow-holder");
+    writeFileSync(slow, "#!/bin/sh\ncat > /dev/null\n(sleep 0.3; echo 'error cannot start /nonexistent/agent: No such file or directory') &\nexit 1\n", { mode: 0o755 });
+    const a = host(() => ({ file: "/nonexistent/agent", args: [], env: { PATH: "/usr/bin:/bin" }, hooks: false }), { holding: { ...holding, binary: slow } });
+    await expect(a.spawn({ harness: "pi", cwd: tmpdir() })).rejects.toThrow(/cannot start \/nonexistent\/agent/);
+    expect(a.list()).toEqual([]);
+  });
+
   // Review of §10 (2026-10-31): a terminal nobody takes up again is not left running on its own — unseen, its hooks
   // unanswered, nobody to end it.
   it("a terminal the next daemon cannot take up is ended, not left running", async () => {
