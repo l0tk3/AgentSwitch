@@ -59,7 +59,7 @@ describe("the shell is read as bash and zsh read it (review #4689)", () => {
 
   it.each([
     // The value comes from before, after, or only perhaps: not known.
-    "find $X", "find $X; X=/a", "X=/a | ls; find $X", "false && X=/a; find $X", "if false; then X=/a; fi; find $X", "(X=/a); find $X", "X=/a & find $X", "ls && X=/a & find $X", "echo $(X=/a; ls); find $X", "for X in /a; do ls; done; find $X", "X=/a ls; find $X", "X+=/a; find $X", "while false; do X=/a; done; find $X", "if ls; then X=/a; else find $X; fi", "ls || X=/a && find $X", "X=/a || find $X", "if ls || X=/a; then find $X; fi",
+    "find $X", "find $X; X=/a", "X=/a | ls; find $X", "ls | X=/a && find $X", "ls | X=/a || find $X", "ls | cat && X=/a && find $X", "false && X=/a; find $X", "if false; then X=/a; fi; find $X", "(X=/a); find $X", "X=/a & find $X", "ls && X=/a & find $X", "echo $(X=/a; ls); find $X", "for X in /a; do ls; done; find $X", "X=/a ls; find $X", "X+=/a; find $X", "while false; do X=/a; done; find $X", "if ls; then X=/a; else find $X; fi", "ls || X=/a && find $X", "X=/a || find $X", "if ls || X=/a; then find $X; fi",
     // One of its values is none that is plain.
     "X=/a; while ls; do find $X; X=-exec; done", "X='/a b'; find $X", "X=/a; X=$(ls); find $X",
     // Bash makes two words of it; nothing says it is zsh.

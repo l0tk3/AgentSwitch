@@ -52,7 +52,8 @@ class Reader {
     // `filled`: a command stands here; `pending`: one has to come (after `&&`, `|`, `then` …); `same`: on this very line.
     let filled = false, pending = false, same = false, any = false;
     // What was known where this line of `&&`, `||` and `|` began, and whether what comes in it may not happen.
-    // `either`: after `||`, where a command may have been passed over and the next one not.
+    // `either`: after `||`, where a command may have been passed over and the next one not; and after `|`, whose last
+    // side is a shell of its own in bash and not in zsh (review #4698).
     let from = this.known, maybe = false, either = false;
     const over = () => {
       if (cmd.assigns.length && !cmd.words.length) this.known = { ...this.known, set: new Set([...this.known.set, ...cmd.assigns.filter((a) => a.plain).map((a) => a.name)]) };
@@ -85,7 +86,7 @@ class Reader {
         }
         if (c === "|") {
           // Each side of it is a shell of its own.
-          this.i += 1; over(); this.known = from; maybe = true; pending = true; continue;
+          this.i += 1; over(); this.known = from; maybe = either = true; pending = true; continue;
         }
         if (c === "&" && cmd.assigns.length && !cmd.words.length) this.no();   // an error in zsh
         this.i += 1; ended(c === "&"); continue;
