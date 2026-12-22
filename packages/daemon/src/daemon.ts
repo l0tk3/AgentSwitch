@@ -506,6 +506,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   let seatRewind: SeatRewind | null = null;
   const terminalHost = cfg.terminals || overrides.terminalLauncher
     ? new TerminalHost({
+      holdForDraft: () => roomSettings.get().holdForDraft,
       // A profile's placeholders are its account's (vault/words.ts saltKey; user #421).
       ...(modelGate ? { modelGate: {
         open: ({ harness, ...scope }) => { const agent = PROFILE_AGENTS.find((x) => x === harness); return modelGate.open({ ...scope, profile: saltKey(harness ?? "", scope.profile, agent ? profiles.accountOf(agent, scope.profile || DEFAULT_PROFILE) : null) }); },

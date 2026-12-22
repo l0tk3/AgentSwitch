@@ -1,0 +1,76 @@
+// Whether unsent text in a member's input holds a room's message is a setting (user #4150): on as before; off, the
+// message is typed in after that text. Everything else on the screen that holds one still does.
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { TerminalHost, type Launcher } from "../src/terminals/host.js";
+
+const launcher: Launcher = (req) => ({ file: process.execPath, args: [join(import.meta.dirname, "fixtures", "fakeTerminalAgent.mjs")], env: { ...(process.env as Record<string, string>), AGENTSWITCH_TERMINAL_ID: req.id }, hooks: true });
+let host: TerminalHost;
+afterEach(() => host.closeAll());
+const opts = { stepMs: 5, waitMs: 20 };
+
+async function on(screen: string, hold: () => boolean, working = false, agent: "codex" | "claude-code" = "claude-code") {
+  host = new TerminalHost({ launcher, holdForDraft: hold });
+  const { id } = await host.spawn({ harness: agent, cwd: tmpdir() });
+  await expect.poll(() => host.get(id)?.title).toBe("fake agent");
+  const s = (host as any).sessions.get(id);
+  if (working) await host.hook(id, s.hookToken, { event: "UserPromptSubmit", payload: {} });
+  const draw = (t: string) => new Promise<void>((r) => s.term.write("\x1b[2J\x1b[H" + t, r));
+  await draw(screen);
+  const writes: string[] = [];
+  s.proc.write = (t: string) => writes.push(t);
+  return { id, s, writes, draw };
+}
+
+it.each(["❯ draft", "› draft", "» draft"])("off: a message is typed in after the text there, and nothing says it cannot be: %s", async (screen) => {
+  const { id, writes } = await on(screen, () => false);
+  expect(host.sayBlocked(id)).toBeNull();
+  expect(await host.say(id, "room-text")).toBe(true);
+  expect(await host.poke(id, "poke-text", opts)).toEqual({ given: true });
+  expect(writes).toEqual(["room-text\r", "poke-text\r"]);
+});
+
+it("is asked at each look: turned off and on while the terminal runs", async () => {
+  let hold = true;
+  const { id, writes } = await on("❯ draft", () => hold);
+  expect(host.sayBlocked(id)).toBe("输入框里有字");
+  hold = false;
+  expect(host.sayBlocked(id)).toBeNull();
+  hold = true;
+  expect(await host.say(id, "room-text")).toBe(false);
+  expect(writes).toEqual([]);
+});
+
+it("off: text that comes after a poke's Esc does not hold it back either", async () => {
+  const { id, s, writes, draw } = await on("❯ ", () => false, true);
+  const run = host.poke(id, "poke-text", { stepMs: 20, waitMs: 400 });
+  await draw("❯ newly typed");
+  await host.hook(id, s.hookToken, { event: "Stop", payload: {} });
+  expect(await run).toEqual({ given: true });
+  expect(writes).toEqual(["\x1b", "poke-text\r"]);
+});
+
+it.each(["❯ /clear", "│ › /new", "› /compact now"])("off: a command there still holds it back, it would be run: %s", async (screen) => {
+  const { id, writes } = await on(screen, () => false);
+  expect(host.sayBlocked(id)).toBe("输入框里有命令");
+  expect(await host.say(id, "room-text")).toBe(false);
+  expect(await host.poke(id, "poke-text", opts)).toEqual({ given: false, why: "它的输入框里有没发出的命令" });
+  expect(writes).toEqual([]);
+});
+
+it.each([["no input", "屏幕上没看到输入框"], ["› 示例\r\n! ls", "屏幕上没看到输入框"], ["Paste code here if prompted\r\n❯ abc", "正在做首次设置"]])("off: what else is on the screen still holds it back: %j", async (screen, why) => {
+  const { id, writes } = await on(screen, () => false, false, screen.startsWith("Paste") ? "claude-code" : "codex");
+  expect(host.sayBlocked(id)).toBe(why);
+  expect(await host.say(id, "room-text")).toBe(false);
+  expect((await host.poke(id, "poke-text", opts)).given).toBe(false);
+  expect(writes).toEqual([]);
+});
+
+it("off: a question asked of the user still holds it back", async () => {
+  const { id, s, writes } = await on("❯ draft", () => false);
+  s.status = s.mainStatus = "waiting";
+  expect(await host.say(id, "room-text")).toBe(false);
+  expect((await host.poke(id, "poke-text", opts)).given).toBe(false);
+  expect(writes).toEqual([]);
+});

@@ -399,6 +399,9 @@ export type TerminalHostOptions = {
   /** The user typed a prompt into the terminal itself (not a room's delivery): a word to give the session with it,
    *  or null (docs/chatroom-v0.md: a member the user talks to directly is reminded to tell its room). */
   readonly prompted?: (id: string, prompt: string) => string | null;
+  /** Whether text not sent in an agent's input holds back what a room types in (rooms/settings.ts `holdForDraft`, user
+   *  #4150). Absent: it does. */
+  readonly holdForDraft?: () => boolean;
   /** The program a new terminal of `harness` starts now (the service's own lookup): a terminal that started another
    *  build of it is `outdated`. Absent: never said. */
   readonly currentProgram?: (harness: TerminalHarness) => string | undefined;
@@ -797,6 +800,7 @@ export const SAY_BLOCK_REASONS = {
   setup: "正在做首次设置",
   choices: "屏幕上有选项列表",
   draft: "输入框里有字",
+  draftCommand: "输入框里有命令",
   noInput: "屏幕上没看到输入框",
 } as const;
 
@@ -806,6 +810,7 @@ const TYPING_ONLY_SAY_BLOCKS: ReadonlySet<string> = new Set([
   SAY_BLOCK_REASONS.setup,
   SAY_BLOCK_REASONS.choices,
   SAY_BLOCK_REASONS.draft,
+  SAY_BLOCK_REASONS.draftCommand,
   SAY_BLOCK_REASONS.noInput,
 ]);
 
@@ -838,6 +843,12 @@ function typedFrom(row: ScreenRow, from: number, boxed: boolean): boolean {
     if (c.trim() && !row.dim[x] && !(boxed && /[│|]/u.test(c))) return true;
   }
   return false;
+}
+
+/** What is typed in an input on the screen begins with `/`: a command of the agent's, run when it is entered. Any row
+ *  that begins with an input's mark is looked at: an old message above that begins so only holds a message back. */
+export function commandTyped(rows: readonly ScreenRow[]): boolean {
+  return rows.some((r) => /^\s*[│|┃]?\s*[❯›»>]\s*\//u.test(r.text));
 }
 
 export function inputState(rows: readonly ScreenRow[]): InputState {
@@ -1464,7 +1475,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -2562,7 +2573,8 @@ export class TerminalHost {
       if (setupOnScreen(this.screenAll(s), s.harness)) return SAY_BLOCK_REASONS.setup;
       // What is typed in its input holds a message back again (user #3972, after #3903 took it out): the message would be
       // entered with the user's unsent words. No input on its screen too — Codex's `!` shell would run it as a command.
-      return input === "draft" ? SAY_BLOCK_REASONS.draft : SAY_BLOCK_REASONS.noInput;
+      if (input === "missing") return SAY_BLOCK_REASONS.noInput;
+      return this.draftHolds(s);
     }
     return null;
   }
@@ -2595,8 +2607,8 @@ export class TerminalHost {
     const s = this.sessions.get(id);
     if (!s || s.harness !== "claude-code" || s.acp || s.status !== "working") { if (s) s.quietSince = null; return false; }
     const now = this.o.now();
-    const quiet = now - s.statusSince >= RESTING_MS && !this.stillWaiting(s) && !this.choicesNow(s) && this.inputClear(s)
-      && !workingOnScreen(this.screenTail(s.id, s.rows));
+    const quiet = now - s.statusSince >= RESTING_MS && !this.stillWaiting(s) && !this.choicesNow(s)
+      && (this.inputClear(s) || (this.inputStatus(s) === "draft" && this.draftHolds(s) === null)) && !workingOnScreen(this.screenTail(s.id, s.rows));
     if (!quiet) { s.quietSince = null; return false; }
     s.quietSince ??= now;
     if (now - s.quietSince < RESTING_MS) return false;
@@ -2619,6 +2631,14 @@ export class TerminalHost {
     return s.harness === "agy" ? agyInputState(rows, s.agyModel) : inputState(rows);
   }
 
+  /** Why the text in its input holds back what a room types in; null: it does not (the setting is off, user #4150) and
+   *  the message goes after it. A command there (`/clear`) holds it back all the same: entered with the message it would
+   *  be run. */
+  private draftHolds(s: Session): string | null {
+    if (this.opts.holdForDraft?.() ?? true) return SAY_BLOCK_REASONS.draft;
+    return commandTyped(screenRows(s.term, s.rows)) ? SAY_BLOCK_REASONS.draftCommand : null;
+  }
+
   private inputClear(s: Session): boolean {
     return this.inputStatus(s) === "empty";
   }
@@ -2633,6 +2653,12 @@ export class TerminalHost {
     // Its commands being learned: the `/` in its input, and the list it opened, are the service's, not something the
     // user left there. The learning stops and takes the `/` out; its input is looked at once it is drawn again
     // (review #2640).
+    const learned = !!s.learning;
+    // What is in its input is looked at only while it holds the text back; what the learning left there always does.
+    const draftWhy = (): string | null => {
+      const held = learned ? SAY_BLOCK_REASONS.draft : this.draftHolds(s);
+      return held === null ? null : held === SAY_BLOCK_REASONS.draftCommand ? "它的输入框里有没发出的命令" : "它的输入框里有没发出的字";
+    };
     if (s.learning && !s.learnCut) {
       this.learnCut(s);
       const until = this.o.now() + 1000;
@@ -2644,7 +2670,8 @@ export class TerminalHost {
     // Not over what the user has typed in its input (user #3972, after #3903 took it out), not where there is no input
     // to type in, nor on a first-run screen — looked at before the Esc too, which such a screen would take (review #3916).
     const input = this.inputStatus(s);
-    if (input === "draft") return { given: false, why: "它的输入框里有没发出的字" };
+    const typed = input === "draft" ? draftWhy() : null;
+    if (typed) return { given: false, why: typed };
     if (input === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
     if (setupOnScreen(this.screenAll(s), s.harness)) return { given: false, why: "它正在做首次设置" };
     if (s.status !== "idle") {
@@ -2663,7 +2690,8 @@ export class TerminalHost {
     // And what is in its input then: typed by the user meanwhile, or put back by the agent (review #3975).
     const after = this.inputStatus(s);
     if (after === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
-    if (after === "draft") return { given: false, why: "它的输入框里有没发出的字" };
+    const typedAfter = after === "draft" ? draftWhy() : null;
+    if (typedAfter) return { given: false, why: typedAfter };
     if (setupOnScreen(this.screenAll(s), s.harness)) return { given: false, why: "它正在做首次设置" };
     this.write(id, replyBytes(text, this.bracketedPaste(id), true));
     return { given: true };

@@ -333,14 +333,17 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     return c.json({ off: deps.roomPolicy.set(c.req.param("agent"), c.req.param("profile"), body.data.off) });
   });
 
-  // The rooms' own settings (rooms/settings.ts): when a member Claude's safeguard flagged is taken back (user #2286).
+  // The rooms' own settings (rooms/settings.ts): when a member Claude's safeguard flagged is taken back (user #2286),
+  // whether unsent text in a member's input holds a message (user #4150). A change names only what it changes.
   // Before `/rooms/:id`: "settings" is not a room.
   app.get("/rooms/settings", (c) => (deps.roomSettings ? c.json(deps.roomSettings.get()) : c.json({ error: "not available" }, 503)));
   app.put("/rooms/settings", async (c) => {
     if (!deps.roomSettings) return c.json({ error: "not available" }, 503);
-    const body = await parseBody(c, z.object({ safeguardRewind: z.enum(SAFEGUARD_REWIND) }).strict());
+    const body = await parseBody(c, z.object({ safeguardRewind: z.enum(SAFEGUARD_REWIND).optional(), holdForDraft: z.boolean().optional() }).strict()
+      .refine((b) => b.safeguardRewind !== undefined || b.holdForDraft !== undefined, "nothing to change"));
     if (!body.ok) return c.json({ error: body.error }, 400);
-    return c.json(deps.roomSettings.set(body.data));
+    return c.json(deps.roomSettings.set({ ...(body.data.safeguardRewind === undefined ? {} : { safeguardRewind: body.data.safeguardRewind }),
+      ...(body.data.holdForDraft === undefined ? {} : { holdForDraft: body.data.holdForDraft }) }));
   });
 
   app.post("/rooms", async (c) => {

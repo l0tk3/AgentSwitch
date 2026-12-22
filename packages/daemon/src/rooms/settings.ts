@@ -3,16 +3,18 @@
  *  - `safeguardRewind` (user #2286): when a member Claude's safeguard flagged goes back to before the room's message it
  *    was answering (api/roomRewind.ts). `stop`: once the safeguard has stopped its reply (as before); `fallback`: as
  *    soon as Claude Code falls back to another model on the flag, and still when the safeguard stops one it could not
- *    fall back from. */
+ *    fall back from.
+ *  - `holdForDraft` (user #4150): a message waits while the member's input box has text not sent (as before). Off: it is
+ *    typed in after that text, and both are sent as one. */
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const SAFEGUARD_REWIND = ["stop", "fallback"] as const;
 export type SafeguardRewind = (typeof SAFEGUARD_REWIND)[number];
-export type RoomSettingsView = { readonly safeguardRewind: SafeguardRewind };
+export type RoomSettingsView = { readonly safeguardRewind: SafeguardRewind; readonly holdForDraft: boolean };
 
-const DEFAULTS: RoomSettingsView = { safeguardRewind: "stop" };
+const DEFAULTS: RoomSettingsView = { safeguardRewind: "stop", holdForDraft: true };
 
 export class RoomSettings {
   private readonly file: string;
@@ -29,7 +31,7 @@ export class RoomSettings {
       if (read && typeof read === "object" && !Array.isArray(read)) raw = read as Record<string, unknown>;
     } catch { /* none set yet */ }
     const rewind = SAFEGUARD_REWIND.find((v) => v === raw.safeguardRewind) ?? DEFAULTS.safeguardRewind;
-    return (this.held = { safeguardRewind: rewind });
+    return (this.held = { safeguardRewind: rewind, holdForDraft: typeof raw.holdForDraft === "boolean" ? raw.holdForDraft : DEFAULTS.holdForDraft });
   }
 
   set(change: Partial<RoomSettingsView>): RoomSettingsView {
