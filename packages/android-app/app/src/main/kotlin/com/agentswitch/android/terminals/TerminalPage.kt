@@ -123,6 +123,8 @@ import com.agentswitch.android.design.HairRule
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.PixelBox
 import com.agentswitch.android.design.PixelBoxEffect
+import com.agentswitch.kit.api.RestartWords
+import com.agentswitch.kit.api.successor
 import com.agentswitch.android.design.PixelIconView
 import com.agentswitch.android.design.PixelSprite
 import com.agentswitch.android.design.PlainField
@@ -166,6 +168,7 @@ import com.agentswitch.kit.live.ShadedSprite
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -212,17 +215,8 @@ fun TerminalPage(terminal: TerminalInfo) {
     DisposableEffect(darkPage, systemDark) {
         val window = (view.context as? android.app.Activity)?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-        val before = controller?.isAppearanceLightStatusBars to controller?.isAppearanceLightNavigationBars
-        if (darkPage && controller != null) {
-            controller.isAppearanceLightStatusBars = false
-            controller.isAppearanceLightNavigationBars = false
-        }
-        onDispose {
-            if (darkPage && controller != null) {
-                before.first?.let { controller.isAppearanceLightStatusBars = it }
-                before.second?.let { controller.isAppearanceLightNavigationBars = it }
-            }
-        }
+        if (darkPage && controller != null) DarkBars.hold(controller)
+        onDispose { if (darkPage && controller != null) DarkBars.release(controller) }
     }
     AgentSwitchTheme(look, dark = if (viewMode == TerminalViewMode.Simple) systemDark else true) {
         PageContent(terminal, page, record, viewMode) { mode ->
@@ -284,6 +278,8 @@ private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: S
 
     val listed = model.terminals.terminals.firstOrNull { it.id == page.id } ?: opened
     val workdir = listed.workdir
+    val restarts = remember(id) { TerminalRestarts(model) }
+    val restartMark = if (page.status == TerminalStatus.Exited) null else RestartWords.mark(listed, page.id in model.terminals.restarting)
     val recordSession = page.recordSession ?: listed.agentSessionId
     val prompting = page.status == TerminalStatus.Waiting && page.permissions.isEmpty()
     val canDeleteRecord = page.ownsRecord && page.harness == "claude-code"
@@ -330,12 +326,35 @@ private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: S
     }
     LaunchedEffect(page.recordRev) { if (simple && page.recordRev != null) record.refresh(model.api) }
     LaunchedEffect(page.status) { if (simple) record.refresh(model.api) }
+    // Restarted on its agent's new version (lead #4183): the new terminal takes this page's place, while the page is
+    // still here (left, it is not brought back).
+    val navKey = "terminal/${page.id}"
+    val inList = model.terminals.terminals.firstOrNull { it.id == page.id }
+    // As last listed: gone from the list, `listed` is as it was opened.
+    var lastListed by remember(id) { mutableStateOf(opened) }
+    LaunchedEffect(inList) { if (inList != null) lastListed = inList }
+    fun goOn(next: String) {
+        if (!nav.shows(navKey)) return
+        nav.close(navKey)
+        model.openTerminal(next)
+    }
+    val restartedAs = model.terminals.restarted[page.id]
+    LaunchedEffect(restartedAs) { restartedAs?.let { goOn(it) } }
     LaunchedEffect(page.removed) {
         if (page.removed) {
+            val was = lastListed
             // The reply kept for it went with the model's `end` (review #3284).
             TerminalViewMode.forget(settings, page.id)
             model.terminals.remove(page.id)
-            nav.pop()
+            // Restarting: where it goes on comes with the Mac's answer (`restartedAs`).
+            snapshotFlow { page.id in model.terminals.restarting }.first { !it }
+            model.terminals.restarted[page.id]?.let { goOn(it) }
+            // The Mac restarted it once it rested, or it was asked for elsewhere.
+            if (nav.shows(navKey) && (was.restartPending || was.outdated)) {
+                model.refreshTerminals()
+                model.terminals.terminals.successor(was)?.let { goOn(it.id) }
+            }
+            nav.close(navKey)
         }
     }
     // The reply box is for this phone: the size is its own.
@@ -655,13 +674,19 @@ private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: S
             rows += PixelBox.Action("Larger Text") { page.screen.setFontSize(page.screen.fontSize + 1); settings.putFloat("terminal.fontSize", page.screen.fontSize) }
             rows += PixelBox.Action("Smaller Text") { page.screen.setFontSize(page.screen.fontSize - 1); settings.putFloat("terminal.fontSize", page.screen.fontSize) }
         }
+        // On an older build of its agent, as its row in the list (lead #4183).
+        if (page.id !in model.terminals.restarting && page.status != TerminalStatus.Exited) {
+            if (listed.restartPending) rows += PixelBox.Action("Cancel Restart") { restarts.cancel(page.id) }
+            else if (listed.outdated) rows += PixelBox.Action(RestartWords.one) { restarts.ask(listOf(page.id), RestartWords.one) }
+        }
         // Its folder, where the agent works now (docs/files-v0.md §12.4.1): in the Files tab.
         rows += PixelBox.Action("Show in Files") { model.showInFiles(workdir); nav.pop() }
         rows += PixelBox.Action("Rename") { renaming = true }
         rows += PixelBox.Action("Close", PixelBox.Action.Role.Destructive) {
             if (page.status == TerminalStatus.Exited && !canDeleteRecord) close() else confirmClose = true
         }
-        menu = PageMenu(null, anchor, PixelBox.menuWidth, rows)
+        // `Restart on New Version` whole (the usual menu cuts it).
+        menu = PageMenu(null, anchor, if (rows.any { it.label == RestartWords.one }) 240.dp else PixelBox.menuWidth, rows)
     }
 
     fun openPlusMenu(anchor: Rect) {
@@ -678,9 +703,20 @@ private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: S
         menu = PageMenu(null, anchor, PixelBox.menuWidth, rows)
     }
 
+    // A restart that went through a moment after the page opened: the page goes on in the other terminal.
+    LaunchedEffect(demoScreen) {
+        if (demoScreen == "terminalpagefollow" && page.id == "a1b2c3d4") {
+            model.terminals.restarting = setOf(page.id)
+            delay(6_000)
+            model.terminals.restarted = mapOf(page.id to "e5f6a7b8")
+            model.terminals.restarting = emptySet()
+        }
+    }
+
     // MARK: boxes
 
     PixelBoxEffect(menu, { menu = null }) { PixelBox(head = it.head, cancel = null, actions = it.actions, anchor = it.anchor, width = it.width) }
+    RestartBoxes(restarts, model.session)
     PixelBoxEffect(confirmClose, { confirmClose = false }) {
         val actions = ArrayList<PixelBox.Action>()
         if (canDeleteRecord) actions += PixelBox.Action("Delete Record", PixelBox.Action.Role.Destructive) { close(deleteRecord = true) }
@@ -752,7 +788,7 @@ private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: S
     Column(Modifier.fillMaxSize().background(bodyGround).imePadding()) {
         PageBar(
             ground = bodyGround, title = TerminalTree.lastComponent(workdir), git = model.terminals.git[workdir]?.said, status = status,
-            statusWord = if (page.permissions.isEmpty()) page.status.label else "Waiting", simple = simple,
+            statusWord = if (page.permissions.isEmpty()) page.status.label else "Waiting", mark = restartMark, simple = simple,
             onBack = { nav.pop() }, onToggle = { show(if (simple) TerminalViewMode.Terminal else TerminalViewMode.Simple) }, onMore = { openMoreMenu(it) },
         )
         // The connection, under the title as on the lists (user #2488): once it has not been well for a second.
@@ -812,7 +848,7 @@ private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: S
  */
 @Composable
 private fun PageBar(
-    ground: Color, title: String, git: String?, status: TerminalStatus, statusWord: String, simple: Boolean,
+    ground: Color, title: String, git: String?, status: TerminalStatus, statusWord: String, mark: String?, simple: Boolean,
     onBack: () -> Unit, onToggle: () -> Unit, onMore: (Rect) -> Unit,
 ) {
     val classic = LocalLook.current.isClassic
@@ -833,6 +869,7 @@ private fun PageBar(
                         Row(Modifier.padding(top = 1.dp).asksWholeWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             PageStatusMark(status)
                             Text(lookWord(statusWord), color = Theme.secondaryInk, style = mono(11), maxLines = 1)
+                            if (mark != null) Text("· $mark", color = Theme.waiting, style = mono(11), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -1548,5 +1585,32 @@ private fun FileGlyph(folder: Boolean, color: Color) {
             }
             drawPath(p, color, style = Stroke(w, join = StrokeJoin.Round))
         }
+    }
+}
+
+/**
+ * The phone's bars read light while any dark terminal page is there. Two are for a moment as a restarted terminal's
+ * page gives way to the new one's (lead #4183): only the last to go puts the bars back as they were before the first.
+ */
+private object DarkBars {
+    private var pages = 0
+    private var status = false
+    private var navigation = false
+
+    fun hold(controller: androidx.core.view.WindowInsetsControllerCompat) {
+        if (pages == 0) {
+            status = controller.isAppearanceLightStatusBars
+            navigation = controller.isAppearanceLightNavigationBars
+        }
+        pages += 1
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+    }
+
+    fun release(controller: androidx.core.view.WindowInsetsControllerCompat) {
+        pages -= 1
+        if (pages > 0) return
+        controller.isAppearanceLightStatusBars = status
+        controller.isAppearanceLightNavigationBars = navigation
     }
 }

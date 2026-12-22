@@ -1,5 +1,9 @@
 package com.agentswitch.kit
 
+import com.agentswitch.kit.api.RestartWords
+import com.agentswitch.kit.api.successor
+import com.agentswitch.kit.api.TerminalStatus
+import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.*
 import com.agentswitch.kit.support.KitJson
 import kotlinx.coroutines.test.runTest
@@ -119,6 +123,21 @@ class TerminalRestartTests {
         assertEquals(listOf("t1"), plan.ids)
         assertEquals(emptyList(), plan.skipped)
         assertEquals("Now: A.", RestartWords.question(plan)!!.lines()[0])
+    }
+
+    @Test
+    fun aRestartedTerminalsSessionIsFoundInTheOneThatTookIt() {
+        fun t(id: String, session: String?, status: TerminalStatus = TerminalStatus.Idle, harness: String = "codex", outdated: Boolean = false, pending: Boolean = false) =
+            TerminalInfo(id = id, harness = harness, cwd = "/w", name = id, status = status, createdAt = 0, lastOutputAt = 0, agentSessionId = session, outdated = outdated, restartPending = pending)
+        val old = t("old", "s1", outdated = true)
+        assertEquals("new", listOf(old, t("ended", "s1", TerminalStatus.Exited), t("other", "s1", harness = "pi"), t("else", "s2"), t("new", "s1")).successor(old)?.id)
+        assertNull(listOf(old).successor(old))
+        assertNull(listOf(t("new", null)).successor(t("old", null)))
+        // Its mark, the same in the row and in the page's title.
+        assertEquals("Old Version", RestartWords.mark(old, restarting = false))
+        assertEquals("Restarting", RestartWords.mark(old, restarting = true))
+        assertEquals("Restarts when idle", RestartWords.mark(t("a", "s", outdated = true, pending = true), restarting = false))
+        assertNull(RestartWords.mark(t("a", "s"), restarting = false))
     }
 
     @Test

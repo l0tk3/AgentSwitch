@@ -159,7 +159,8 @@ object DemoData {
         val five = listOf("low", "medium", "high", "xhigh", "max")
         // `terminalsoutdated`, `terminalrestart`, `terminalrestartmenu`: an agent updated while its terminals ran
         // (docs/terminal-v0.md「agent 更新后重启到新版本」) — two on the older build, one of them to restart once it rests.
-        val outdated = screen == "terminalsoutdated" || screen == "terminalrestart" || screen == "terminalrestartmenu"
+        val outdated = screen == "terminalsoutdated" || screen == "terminalrestart" || screen == "terminalrestartmenu" ||
+            screen == "terminalrestarting" || screen == "terminalpagerestart" || screen == "terminalpagefollow"
         val first = TerminalInfo(
             id = "a1b2c3d4", harness = if (daybreak) "codex" else "claude-code", cwd = repo,
             model = if (clash) "gpt-6.1-sol" else if (daybreak) "gpt-6-sol" else "claude-opus-5-5", mode = if (daybreak) "manual" else "auto", name = "iPhone 终端标签页",

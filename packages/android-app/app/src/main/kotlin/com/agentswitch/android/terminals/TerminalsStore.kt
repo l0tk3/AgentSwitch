@@ -50,6 +50,12 @@ class TerminalsStore {
     var keptAt: Long? by mutableStateOf(null)
         private set
 
+    /** The terminals restarting on their agent's new version now (`TerminalRestarts`), by id. */
+    var restarting: Set<String> by mutableStateOf(emptySet())
+
+    /** Those restarted, and the terminal each went on in: a page still open on one goes on to the other. */
+    var restarted: Map<String, String> by mutableStateOf(emptyMap())
+
     /** Bumped by `reset` (another Mac): a read that started before it is dropped. */
     private var generation = 0
 
@@ -124,6 +130,8 @@ class TerminalsStore {
         git = emptyMap()
         style = null
         error = null
+        restarting = emptySet()
+        restarted = emptyMap()
     }
 
     /** A terminal just started or resumed: listed at once, before the next read. */

@@ -86,6 +86,15 @@ object RestartWords {
     const val pending = "Restarts when idle"
     const val cancel = "Cancel"
     const val outdated = "Old Version"
+    const val restarting = "Restarting"
+
+    /** A terminal's restart mark, in its row and its page's title; null when it runs the version installed now. */
+    fun mark(t: TerminalInfo, restarting: Boolean): String? = when {
+        restarting -> this.restarting
+        t.restartPending -> pending
+        t.outdated -> outdated
+        else -> null
+    }
 
     /** The list's line over its terminals: how many run an older build. */
     fun summary(count: Int): String = if (count == 1) "1 terminal runs an older version" else "$count terminals run an older version"
@@ -124,6 +133,15 @@ object RestartWords {
         val name = i.name.ifEmpty { i.id }
         i.reason?.takeIf { it.isNotBlank() }?.let { "$name ($it)" } ?: name
     }
+}
+
+/**
+ * The terminal that took `old`'s session when the Mac restarted it (once it rested, or asked elsewhere): the same
+ * agent's, running, with the same session (lead #4183; the iPhone's `followRestart`).
+ */
+fun List<TerminalInfo>.successor(old: TerminalInfo): TerminalInfo? {
+    val session = old.agentSessionId ?: return null
+    return firstOrNull { it.id != old.id && it.isRunning && it.harness == old.harness && it.agentSessionId == session }
 }
 
 /**

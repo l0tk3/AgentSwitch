@@ -90,7 +90,6 @@ import com.agentswitch.android.design.stepIn
 import com.agentswitch.android.design.wipeOut
 import com.agentswitch.android.onboarding.MacTabSubtitle
 import com.agentswitch.kit.api.RestartAsked
-import com.agentswitch.kit.api.RestartFlow
 import com.agentswitch.kit.api.RestartPlan
 import com.agentswitch.kit.api.RestartWords
 import com.agentswitch.kit.api.ProfileChoice
@@ -102,7 +101,6 @@ import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.TerminalSubagent
 import com.agentswitch.kit.api.GitSummary
-import com.agentswitch.kit.api.cancelRestart
 import com.agentswitch.kit.api.deleteSession
 import com.agentswitch.kit.api.toRestart
 import com.agentswitch.kit.api.deleteSessions
@@ -154,7 +152,6 @@ private class Reveal(val key: String, val at: Long = System.currentTimeMillis())
 
 /** What a restart box says and nothing more (why nothing restarted, which failed). */
 @Stable
-private class RestartSaid(val head: String, val message: String, val session: Int)
 
 private class Elsewhere(val session: SessionSummary, val app: String, val mode: String?, val folder: String?)
 
@@ -240,13 +237,8 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
     /** The profile named for a session being continued (`Resume As`), by the session's id. */
     private val resumeAs = HashMap<String, String?>()
 
-    /**
-     * Restarting on the agent's new version (docs/terminal-v0.md「agent 更新后重启到新版本」, lead #4085): the
-     * question, what came of it, and whether the Mac is being asked now (one at a time).
-     */
-    var restartAsk by mutableStateOf<RestartAsked?>(null)
-    var restartSaid by mutableStateOf<RestartSaid?>(null)
-    var restartAsking by mutableStateOf(false)
+    /** Restarting on the agent's new version (lead #4085), shared with a terminal's page. */
+    val restarts = TerminalRestarts(model)
 
     /** Why continuing or deleting a session failed: a box over whatever page is open. */
     var failure by mutableStateOf<String?>(null)
@@ -421,8 +413,9 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
     /** A terminal's menu: its folder on the Files tab; on an older build, its restart (or calling off the one it waits for). */
     fun terminalMenu(t: TerminalInfo, anchor: Rect): RowMenu {
         val items = ArrayList<PixelBox.Action>()
-        if (t.isRunning && t.restartPending) items.add(PixelBox.Action("Cancel Restart") { cancelRestart(t) })
-        else if (t.isRunning && t.outdated) items.add(PixelBox.Action(RestartWords.one) { askRestart(listOf(t.id), RestartWords.one) })
+        if (t.id in model.terminals.restarting) Unit // Under way: neither asked again nor called off.
+        else if (t.isRunning && t.restartPending) items.add(PixelBox.Action("Cancel Restart") { restarts.cancel(t.id) })
+        else if (t.isRunning && t.outdated) items.add(PixelBox.Action(RestartWords.one) { restarts.ask(listOf(t.id), RestartWords.one) })
         items.add(PixelBox.Action("Show in Files") { model.showInFiles(t.workdir) })
         // Its session going on under another profile (the iPhone's `Continue As`), where the agent has more than the
         // Mac's own: the profiles in a menu of their own, as the iPhone's submenu — their names whole, however many.
@@ -500,73 +493,6 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
                 gone = gone - ids
                 val e = outcome.exceptionOrNull()
                 failure = e?.message ?: e?.javaClass?.simpleName
-            }
-        }
-    }
-
-    /**
-     * The Mac is asked what restarting `ids` would do; the question follows — about those terminals only, whatever
-     * else the Mac would take (review #4112) — or why there is nothing to restart.
-     */
-    fun askRestart(ids: List<String>, head: String) {
-        val api = model.api ?: return
-        if (restartAsking) return
-        // Asked of this Mac, kept with it: after a switch to another, what comes back is dropped (review #4116).
-        val session = model.session
-        restartAsking = true
-        scope.launch {
-            try {
-                val asked = RestartFlow.ask(api, session, ids, head)
-                if (model.session != session) return@launch
-                when (asked) {
-                    is RestartFlow.Asked.Question -> restartAsk = asked.asked
-                    is RestartFlow.Asked.Nothing -> restartSaid = RestartSaid("Not Restarted", asked.words, session)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (model.session == session) failure = e.message ?: e.javaClass.simpleName
-            } finally {
-                restartAsking = false
-            }
-        }
-    }
-
-    /**
-     * Confirmed: those at rest restart now, one after the other; the busy ones once they rest. Failures are said. Only
-     * on the Mac it was asked of: on another now, nothing is sent (review #4116).
-     */
-    fun restart(asked: RestartAsked) {
-        if (!asked.isOn(model.api, model.session)) return
-        restartAsking = true
-        scope.launch {
-            try {
-                val results = RestartFlow.confirm(asked, model.api, model.session) ?: return@launch
-                if (model.session != asked.session) return@launch
-                RestartWords.failed(results)?.let { restartSaid = RestartSaid("Not Restarted", it, asked.session) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (model.session == asked.session) failure = e.message ?: e.javaClass.simpleName
-            } finally {
-                restartAsking = false
-                model.refreshTerminals()
-            }
-        }
-    }
-
-    /** A restart waiting for its terminal's rest, called off (too late once it is under way: the Mac says so). */
-    fun cancelRestart(t: TerminalInfo) {
-        val api = model.api ?: return
-        scope.launch {
-            try {
-                api.cancelRestart(t.id)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                failure = e.message ?: e.javaClass.simpleName
-            } finally {
-                model.refreshTerminals()
             }
         }
     }
@@ -776,7 +702,7 @@ fun TerminalsTab() {
                     skipped = listOf(RestartPlan.Item("x", "Pi 草稿", "acp", "Driven over ACP")),
                     confirm = "Each one is ended and goes on with the same conversation on the version installed now; busy ones are restarted once they rest",
                 )
-                RestartWords.question(plan)?.let { state.restartAsk = RestartAsked(plan, RestartWords.all, it, model.api, model.session) }
+                RestartWords.question(plan)?.let { state.restarts.ask = RestartAsked(plan, RestartWords.all, it, model.api, model.session) }
             }
             // A long plan and a long failure on a small screen with large text (review #4112): the box scrolls, its
             // buttons stay.
@@ -787,12 +713,13 @@ fun TerminalsTab() {
                     skipped = (19..24).map { item(it, "This agent cannot continue a session") },
                     confirm = "Each one is ended and goes on with the same conversation on the version installed now; busy ones are restarted once they rest",
                 )
-                RestartWords.question(plan)?.let { state.restartAsk = RestartAsked(plan, RestartWords.all, it, model.api, model.session) }
+                RestartWords.question(plan)?.let { state.restarts.ask = RestartAsked(plan, RestartWords.all, it, model.api, model.session) }
             }
             "terminalrestartfailed" -> RestartWords.failed((1..14).map {
                 com.agentswitch.kit.api.RestartResult("t$it", "很长很长的终端名字第 $it 个：登录接口联调和回归测试", ok = false, code = "failed",
                     error = "The new terminal did not start: claude exited with code 1 before it was ready")
-            })?.let { state.restartSaid = RestartSaid("Not Restarted", it, model.session) }
+            })?.let { state.restarts.said = RestartSaid("Not Restarted", it, model.session) }
+            "terminalrestarting" -> store.restarting = list.filter { it.outdated && !it.restartPending }.map { it.id }.toSet()
             "terminalrestartmenu" -> list.firstOrNull { it.outdated && !it.restartPending }?.let {
                 state.menu = state.terminalMenu(it, Rect(16 * density, 150 * density, 376 * density, 186 * density))
             }
@@ -832,8 +759,6 @@ fun TerminalsTab() {
     // Only over the Mac they are about (review #4116): after a switch they are let go.
     val session = model.session
     LaunchedEffect(session) {
-        state.restartAsk?.let { if (it.session != session) state.restartAsk = null }
-        state.restartSaid?.let { if (it.session != session) state.restartSaid = null }
         state.contextTransfer?.let { if (it.mac != session) state.contextTransfer = null }
         state.continueAs?.let { if (it.mac != session) state.continueAs = null }
     }
@@ -851,15 +776,7 @@ fun TerminalsTab() {
             actions = listOf(PixelBox.Action("Continue", PixelBox.Action.Role.Primary) { state.scope.launch { state.resume(t.session, profile = t.profile) } }),
         )
     }
-    PixelBoxEffect(state.restartAsk?.takeIf { it.session == session }, onDismiss = { state.restartAsk = null }) { ask ->
-        PixelBox(
-            head = ask.head, tone = PixelBox.Tone.Amber, message = ask.question,
-            actions = listOf(PixelBox.Action("Restart", PixelBox.Action.Role.Primary) { state.restart(ask) }),
-        )
-    }
-    PixelBoxEffect(state.restartSaid?.takeIf { it.session == session }, onDismiss = { state.restartSaid = null }) { said ->
-        PixelBox(head = said.head, tone = PixelBox.Tone.Amber, message = said.message, cancel = null, actions = listOf(PixelBox.Action("OK", PixelBox.Action.Role.Primary) {}))
-    }
+    RestartBoxes(state.restarts, session)
     PixelBoxEffect(state.leftSaid, onDismiss = { state.leftSaid = null }) { message ->
         PixelBox(head = "Not Deleted", tone = PixelBox.Tone.Amber, message = message, cancel = null, actions = listOf(PixelBox.Action("OK", PixelBox.Action.Role.Primary) {}))
     }
@@ -1131,13 +1048,13 @@ private fun TerminalRowView(t: TerminalInfo, last: Boolean, depth: Int, title: A
         }
         // On an older build of its agent (lead #4085), on a line of its own under the name, so that the name keeps its
         // room: the word that restarts it; one waiting for its rest says so, and `Cancel` calls that off.
-        if (t.isRunning && (t.restartPending || t.outdated)) {
+        if (t.isRunning && (t.restartPending || t.outdated || t.id in state.model.terminals.restarting)) {
             RestartLine(t, state, Modifier.padding(start = with(LocalDensity.current) { nameAt.toDp() }))
         }
     }
 }
 
-/** Under a terminal's name: `Old Version` and the word that restarts it, or `Restarts when idle` and `Cancel`. */
+/** Under a terminal's name: `Old Version` and the word that restarts it, or `Restarts when idle` and `Cancel`; `Restarting` while it does. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RestartLine(t: TerminalInfo, state: TerminalsTabState, modifier: Modifier) {
@@ -1146,12 +1063,14 @@ private fun RestartLine(t: TerminalInfo, state: TerminalsTabState, modifier: Mod
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        if (t.restartPending) {
+        if (t.id in state.model.terminals.restarting) {
+            RestartPill(RestartWords.restarting, waiting = true)
+        } else if (t.restartPending) {
             RestartPill(RestartWords.pending, waiting = true)
-            RestartWord(buttonWord(RestartWords.cancel), "Cancel Restart", enabled = true) { state.cancelRestart(t) }
+            RestartWord(buttonWord(RestartWords.cancel), "Cancel Restart", enabled = true) { state.restarts.cancel(t.id) }
         } else {
             RestartPill(RestartWords.outdated)
-            RestartWord(buttonWord(RestartWords.one), RestartWords.one, enabled = !state.restartAsking) { state.askRestart(listOf(t.id), RestartWords.one) }
+            RestartWord(buttonWord(RestartWords.one), RestartWords.one, enabled = state.restarts.free) { state.restarts.ask(listOf(t.id), RestartWords.one) }
         }
     }
 }
@@ -1194,9 +1113,9 @@ private fun OutdatedLine(older: List<TerminalInfo>, state: TerminalsTabState) {
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         Text(RestartWords.summary(count), Modifier.weight(1f), color = Theme.secondaryInk, style = plain(12))
-        RestartWord(buttonWord(RestartWords.allWord(count)), RestartWords.allWord(count), enabled = !state.restartAsking) {
+        RestartWord(buttonWord(RestartWords.allWord(count)), RestartWords.allWord(count), enabled = state.restarts.free) {
             // These, as counted: not one already waiting for its rest (review #4112).
-            state.askRestart(older.map { it.id }, RestartWords.allWord(count))
+            state.restarts.ask(older.map { it.id }, RestartWords.allWord(count))
         }
     }
 }

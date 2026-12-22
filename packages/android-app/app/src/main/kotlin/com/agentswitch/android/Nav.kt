@@ -46,6 +46,17 @@ class Nav {
         for (i in at until stack.size) stack[i].visible.targetState = false
     }
 
+    /** The page with this key is there and not on its way out. */
+    fun shows(key: String): Boolean = stack.any { it.key == key && it.visible.targetState }
+
+    /** Takes the page with this key away and the sheets right over it (they are its own); another page over it stays. */
+    fun close(key: String) {
+        val at = stack.indexOfLast { it.key == key && it.visible.targetState }
+        if (at < 0) return
+        stack[at].visible.targetState = false
+        for (i in at + 1 until stack.size) if (stack[i].sheet) stack[i].visible.targetState = false else break
+    }
+
     /** Back to the tabs. */
     fun popToRoot() {
         for (entry in stack) entry.visible.targetState = false

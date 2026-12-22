@@ -175,6 +175,6 @@ object Demo {
     )
     private val terminalPageScreens = setOf(
         "terminal", "terminalsealed", "terminalslash", "terminalclose", "terminalkeyboard", "terminalquestion", "terminallink", "terminalpath",
-        "filessheet", "filesreply", "linkedpage",
+        "filessheet", "filesreply", "linkedpage", "terminalpagerestart", "terminalpagefollow",
     )
 }
