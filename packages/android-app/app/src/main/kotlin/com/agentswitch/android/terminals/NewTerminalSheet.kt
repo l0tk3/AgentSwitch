@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -82,6 +83,7 @@ import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.rememberBack
+import com.agentswitch.kit.api.NewSessionTrust
 import com.agentswitch.kit.api.NewTerminalRequest
 import com.agentswitch.kit.api.TerminalDaybreak
 import com.agentswitch.kit.api.TerminalInfo
@@ -160,6 +162,13 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     var effortId by remember { mutableStateOf("") }
     var starting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val trust = remember { FolderTrust() }
+    val trustBox = trust.box(agent, folder)
+    LaunchedEffect(agent, folder.trim(), model.api) {
+        // A moment after typing stops.
+        delay(250)
+        model.api?.let { trust.ask(it, agent, folder) }
+    }
     var confirmBypass by remember { mutableStateOf(false) }
     var modelMenu by remember { mutableStateOf<Rect?>(null) }
     var olderMenu by remember { mutableStateOf<Rect?>(null) }
@@ -204,8 +213,12 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
 
     fun start() {
         if (model.session != opened) return
+        // As the fields are at this tap, not as they were last drawn.
+        val box = trust.box(agentKept.value, folderKept.value)
+        if (NewSessionTrust.blocks(box, trust.ticked)) return
+        val trusted = NewSessionTrust.request(box, trust.ticked)
         forRoom?.let { take ->
-            take(NewTerminalRequest(harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null }, effort = effortId.ifEmpty { null }, mode = "bypass", profile = chosenProfile))
+            take(NewTerminalRequest(harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null }, effort = effortId.ifEmpty { null }, mode = "bypass", profile = chosenProfile, trust = trusted))
             back()
             return
         }
@@ -216,7 +229,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
                 val terminal = api.createTerminal(
                     NewTerminalRequest(
                         harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null },
-                        effort = effortId.ifEmpty { null }, mode = mode, profile = chosenProfile,
+                        effort = effortId.ifEmpty { null }, mode = mode, profile = chosenProfile, trust = trusted,
                     ),
                 )
                 // Started on the Mac it was asked of; another one shown meanwhile lists no terminal of it.
@@ -311,6 +324,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
             Column(verticalArrangement = Arrangement.spacedBy(Theme.Space.s)) {
                 SectionLabel("Folder")
                 FolderPrompt(folder, { folderKept.set(it) }, code(14), classic)
+                if (trustBox != NewSessionTrust.Box.Hidden) TrustLine(trustBox, trust.ticked) { trust.ticked = it }
                 for (f in store.recentFolders.map { PathDisplay.short(it) }) {
                     Text(
                         f, Modifier.fillMaxWidth().clickable { folderKept.set(f) },
@@ -348,9 +362,27 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
                 }
             }
             error?.let { Text(it, color = Theme.failed, style = plain(13)) }
-            val canStart = !starting && agent in installed && folder.trim().isNotEmpty() && model.api != null
+            val canStart = !starting && agent in installed && folder.trim().isNotEmpty() && model.api != null && !NewSessionTrust.blocks(trustBox, trust.ticked)
             if (starting) StartingButton() else SquareButton(if (forRoom != null) "Add" else "Start", onClick = ::start, prominent = true, enabled = canStart)
         }
+    }
+}
+
+/** `Trust This Folder` under the folder: greyed where there is nothing to choose, why beside it ([NewSessionTrust]). */
+@Composable
+private fun TrustLine(box: NewSessionTrust.Box, ticked: Boolean, set: (Boolean) -> Unit) {
+    val classic = LocalLook.current.isClassic
+    val on = NewSessionTrust.shownTicked(box, ticked)
+    val mine = NewSessionTrust.mayToggle(box, ticked)
+    Column(
+        Modifier.fillMaxWidth().toggleable(value = on, enabled = mine, role = Role.Checkbox) { set(!ticked) }.padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Row(Modifier.alpha(if (mine) 1f else 0.5f), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            com.agentswitch.android.settings.ChoiceMark(on, box = true)
+            Text(NewSessionTrust.title, color = Theme.ink, style = if (classic) plain(15) else mono(13))
+        }
+        NewSessionTrust.note(box)?.let { Text(it, color = Theme.secondaryInk, style = plain(13)) }
     }
 }
 

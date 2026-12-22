@@ -600,6 +600,8 @@ data class NewTerminalRequest(
      * (docs/profiles-v0.md §3.3).
      */
     val profile: String? = null,
+    /** False: the folder is not trusted by being opened, the agent asks ([NewSessionTrust]); null: it is. */
+    val trust: Boolean? = null,
 )
 
 /** `POST /terminals/resume`: go on with a session (the same record), or `fork` a new one with its history. */
