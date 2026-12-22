@@ -176,7 +176,7 @@ struct NewTerminalSheet: View {
                         }
                     }
                     if let error { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
-                    Button { Task { await start() } } label: {
+                    Button(action: start) {
                         if starting && look.isClassic {
                             HStack(spacing: 6) { Text("Starting"); BrailleSpinner(color: Theme.onFill) }
                         } else if starting {
@@ -270,20 +270,22 @@ struct NewTerminalSheet: View {
 
     private var asked: FolderTrust.Asked { .init(agent: agent, folder: folder) }
 
-    private func start() async {
-        // As the fields are at this tap, not as they were last drawn.
-        guard let call, !trust.blocks(asked) else { return }
-        starting = true
-        defer { starting = false }
+    private func start() {
+        // As the fields are at this tap, not as they were last drawn, nor as they are once the task runs (review #4584).
+        guard let call, !starting, !trust.blocks(asked) else { return }
         let request = NewTerminalRequest(harness: agent, cwd: folder.trimmingCharacters(in: .whitespaces), model: modelId.isEmpty ? nil : modelId,
                                          effort: effortId.isEmpty ? nil : effortId, mode: mode, profile: chosenProfile, trust: trust.request(asked))
-        switch await call.ask({ try await $0.createTerminal(request) }) {
-        case .success(let terminal)?:
-            dismiss()
-            started(terminal)
-        case .failure(let error)?: self.error = error.localizedDescription
-        // Another Mac chosen: not asked, or its terminal is not opened on that one.
-        case nil: dismiss()
+        starting = true
+        Task {
+            defer { starting = false }
+            switch await call.ask({ try await $0.createTerminal(request) }) {
+            case .success(let terminal)?:
+                dismiss()
+                started(terminal)
+            case .failure(let error)?: self.error = error.localizedDescription
+            // Another Mac chosen: not asked, or its terminal is not opened on that one.
+            case nil: dismiss()
+            }
         }
     }
 }

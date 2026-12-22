@@ -24,7 +24,8 @@ public final class MacTurn {
 public struct MacCall: Hashable {
     public let api: AgentSwitchAPI
     private let turn: MacTurn
-    private let ticket: Int
+    /// The turn that Mac had.
+    public let ticket: Int
 
     public init(_ api: AgentSwitchAPI, turn: MacTurn) {
         self.api = api

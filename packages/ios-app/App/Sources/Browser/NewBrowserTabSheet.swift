@@ -9,6 +9,8 @@ struct NewBrowserTabSheet: View {
     let opened: (BrowserTabInfo) -> Void
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    /// The Mac and the browser it was opened over: opened there or nowhere (review #4569).
+    @State private var call: MacCall?
     @State private var address = ""
     @State private var opening = false
     @State private var error: String?
@@ -30,7 +32,7 @@ struct NewBrowserTabSheet: View {
                                 .keyboardType(.URL)
                                 .submitLabel(.go)
                                 .focused($typing)
-                                .onSubmit { Task { await open(BrowserAddress.target(for: address), typed: address) } }
+                                .onSubmit { open(BrowserAddress.target(for: address), typed: address) }
                             if opening { BrailleSpinner(color: .secondary) }
                         }
                         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -45,7 +47,7 @@ struct NewBrowserTabSheet: View {
                             SectionLabel("Recent").padding(.bottom, 4)
                             ForEach(store.recent, id: \.self) { typed in
                                 choice { Text(typed).mono(13).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.middle) } action: {
-                                    Task { await open(BrowserAddress.target(for: typed), typed: typed) }
+                                    open(BrowserAddress.target(for: typed), typed: typed)
                                 }
                             }
                         }
@@ -64,7 +66,7 @@ struct NewBrowserTabSheet: View {
                                         .mono(11).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                 }
                             } action: {
-                                Task { await open(.port(server.port), typed: nil) }
+                                open(.port(server.port), typed: nil)
                             }
                         }
                     }
@@ -77,12 +79,13 @@ struct NewBrowserTabSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Open") { Task { await open(BrowserAddress.target(for: address), typed: address) } }
+                    Button("Open") { open(BrowserAddress.target(for: address), typed: address) }
                         .disabled(BrowserAddress.target(for: address) == nil || opening)
                 }
             }
             .task { await store.refreshServers(model.browserAPI) }
             .onAppear {
+                call = call ?? model.browserCall
                 #if DEBUG
                 if UserDefaults.standard.bool(forKey: "uiDemo") { return }
                 #endif
@@ -107,18 +110,20 @@ struct NewBrowserTabSheet: View {
     }
 
     /// Opens it on the Mac; a refusal or a missing file stays here with the Mac's reason.
-    private func open(_ target: BrowserTarget?, typed: String?) async {
-        guard let target, let call = model.browserCall, !opening else { return }
+    private func open(_ target: BrowserTarget?, typed: String?) {
+        guard let target, let call, !opening else { return }
         opening = true
-        defer { opening = false }
-        switch await call.ask({ try await $0.openBrowserTab(target) }) {
-        case .success(let tab)?:
-            if let typed { model.browser.remember(typed) }
-            dismiss()
-            opened(tab)
-        case .failure(let error)?: self.error = error.localizedDescription
-        // Another Mac chosen meanwhile: the sheet has closed with it.
-        case nil: break
+        Task {
+            defer { opening = false }
+            switch await call.ask({ try await $0.openBrowserTab(target) }) {
+            case .success(let tab)?:
+                if let typed { model.browser.remember(typed) }
+                dismiss()
+                opened(tab)
+            case .failure(let error)?: self.error = error.localizedDescription
+            // Another Mac chosen meanwhile: the sheet has closed with it.
+            case nil: break
+            }
         }
     }
 }

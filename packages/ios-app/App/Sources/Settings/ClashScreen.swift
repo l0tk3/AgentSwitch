@@ -9,7 +9,14 @@ import UniformTypeIdentifiers
 final class ClashModel {
     var view: ClashView?
     var loaded = false
-    var error: String?
+    /// What went wrong, by what was asked, the latest last: each is let go by its own next success only — a slow test's
+    /// answer does not take away that a save failed meanwhile (review #4570).
+    private var said: [(of: Asked, words: String)] = []
+    enum Asked: Hashable { case read, save, test(ClashService), testAll, check }
+    var error: String? {
+        get { said.last?.words }
+        set { if newValue == nil { said = [] } }
+    }
     /// A call that fetches from the subscription service is under way.
     var fetching = false
     var delays: [ClashService: [String: Int?]] = [:]
@@ -38,8 +45,8 @@ final class ClashModel {
         }
         await line.run { [self] in
             switch await call.ask({ try await $0.clash() }) {
-            case .success(let now)?: view = now; error = nil
-            case .failure(let error)?: if view == nil { say(error, of: call) }
+            case .success(let now)?: view = now; done(.read)
+            case .failure(let error)?: if view == nil { say(error, of: call, asking: .read) }
             case nil: return
             }
             loaded = true
@@ -64,8 +71,8 @@ final class ClashModel {
 
     private func take(_ answer: Result<ClashView, any Error>?, from call: MacCall) {
         switch answer {
-        case .success(let now)?: view = now; error = nil
-        case .failure(let error)?: say(error, of: call)
+        case .success(let now)?: view = now; done(.read); done(.save)
+        case .failure(let error)?: say(error, of: call, asking: .save)
         case nil: break
         }
     }
@@ -99,8 +106,8 @@ final class ClashModel {
             switch await call.ask({ try await $0.clashDelays(service, all: all) }) {
             case .success(let tried)?:
                 delays[service] = (delays[service] ?? [:]).merging(tried) { _, new in new }
-                error = nil
-            case .failure(let error)?: say(error, of: call)
+                done(.test(service))
+            case .failure(let error)?: say(error, of: call, asking: .test(service))
             case nil: break
             }
             testing.remove(service)
@@ -112,8 +119,8 @@ final class ClashModel {
         testingAll = true
         Task {
             switch await call.ask({ try await $0.clashDelays() }) {
-            case .success(let tried)?: allDelays = tried; error = nil
-            case .failure(let error)?: say(error, of: call)
+            case .success(let tried)?: allDelays = tried; done(.testAll)
+            case .failure(let error)?: say(error, of: call, asking: .testAll)
             case nil: break
             }
             testingAll = false
@@ -125,8 +132,8 @@ final class ClashModel {
         checking = true
         Task {
             switch await call.ask({ try await $0.checkClash() }) {
-            case .success(let rows)?: checked = rows; error = nil
-            case .failure(let error)?: say(error, of: call)
+            case .success(let rows)?: checked = rows; done(.check)
+            case .failure(let error)?: say(error, of: call, asking: .check)
             case nil: break
             }
             checking = false
@@ -149,9 +156,12 @@ final class ClashModel {
         }
     }
 
-    private func say(_ error: Error, of call: MacCall) {
+    private func done(_ asked: Asked) { said.removeAll { $0.of == asked } }
+
+    private func say(_ error: Error, of call: MacCall, asking asked: Asked) {
         failed(error, call)
-        self.error = error.localizedDescription
+        done(asked)
+        said.append((asked, error.localizedDescription))
     }
 }
 
@@ -513,6 +523,8 @@ private struct ClashNodesScreen: View {
     }
 
     var body: some View {
+        // The rows as drawn, for what is done to them too: by the time it is, the list may be another (review #4570).
+        let chosen = chosen
         LookForm {
             if !chosen.isEmpty {
                 Section {

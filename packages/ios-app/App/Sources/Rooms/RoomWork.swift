@@ -243,6 +243,8 @@ private struct RoomBoardRow<Actions: View>: View {
 /// whole with the system's Quick Look, as a file a message came with is opened; `Show in Files` shows the folder it
 /// is in on the Files page.
 struct RoomFilesSheet: View {
+    /// The Mac the room is on.
+    let mac: String?
     let room: String
     /// Where the folder is, as the room said it; what the listing says comes in its place.
     let folder: String
@@ -321,16 +323,17 @@ struct RoomFilesSheet: View {
         guard file.size <= RoomFiles.maxFileBytes else { error = "文件超过 25 MB，手机上不预览。"; return }
         if MarkdownFile.isMarkdown(file.path) {
             // Shown rendered (user #1764).
-            markdown = RoomMarkdownOpen(ref: RoomFileRef(room: room, path: RoomFiles.whole(file.path, in: folder), folder: folder), folder: folder)
+            markdown = RoomMarkdownOpen(ref: RoomFileRef(mac: mac, room: room, path: RoomFiles.whole(file.path, in: folder), folder: folder), folder: folder)
             return
         }
         opening = file.path
         Task {
             defer { opening = nil }
-            let ref = RoomFileRef(room: room, path: RoomFiles.whole(file.path, in: folder), folder: folder)
+            let ref = RoomFileRef(mac: mac, room: room, path: RoomFiles.whole(file.path, in: folder), folder: folder)
             do {
                 preview = try await RoomFileStore.shared.file(ref, api: app.api, files: app.fileSource)
                 error = nil
+            } catch is CancellationError {
             } catch {
                 self.error = RoomFileStore.sentence(error, mac: app.profile?.name ?? "Mac")
             }
@@ -358,8 +361,13 @@ struct RoomFilesSheet: View {
         #if DEBUG
         if DemoRooms.isDemo { files = DemoRooms.files; return }
         #endif
-        guard let api = app.api else { error = "未连接 Mac。"; return }
-        do { files = try await api.roomFiles(room); error = nil } catch { self.error = error.localizedDescription }
+        guard mac == YourName.mac else { return }
+        guard let call = app.macCall else { error = "未连接 Mac。"; return }
+        switch await call.ask({ try await $0.roomFiles(room) }) {
+        case .success(let got)?: files = got; error = nil
+        case .failure(let error)?: self.error = error.localizedDescription
+        case nil: break
+        }
     }
 }
 

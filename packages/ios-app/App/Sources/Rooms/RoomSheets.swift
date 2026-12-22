@@ -391,6 +391,8 @@ struct RoomSessionsSheet: View {
     @State private var query = ""
     @State private var working = false
     @State private var error: String?
+    /// The Mac it was opened on: its sessions, folders and room; seated and started there or nowhere (review #4575).
+    @State private var call: MacCall?
     /// Sessions to start and seat with it (user #504, as the Mac's sheet): where, which agent, under which profile.
     @State private var fresh: [NewSession] = []
 
@@ -459,7 +461,7 @@ struct RoomSessionsSheet: View {
                         .tint(look.isClassic ? Theme.signal : Theme.ink)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { Task { await go() } } label: {
+                    Button(action: go) {
                         let n = picked.count + starting.count
                         let word = creating ? "Create" : n > 1 ? "Add \(n)" : "Add"
                         if look.isClassic { Text(word).fontWeight(.semibold) } else { Text(word).mono(15, weight: .medium) }
@@ -470,6 +472,7 @@ struct RoomSessionsSheet: View {
             }
         }
         .presentationDetents(creating ? [.large] : [.medium, .large])
+        .onAppear { call = call ?? app.macCall }
         .task { await app.refreshTerminals() }
         // Its sessions, folders and room are of the Mac it was opened on.
         .onChange(of: app.rooms.turn.ticket) { dismiss() }
@@ -498,7 +501,7 @@ struct RoomSessionsSheet: View {
                         Button { fresh.removeAll { $0.id == one.id } } label: { LookGlyph(glyph: "×", symbol: "minus.circle.fill", size: 16) }
                             .buttonStyle(.plain).foregroundStyle(Theme.failed).accessibilityLabel("Remove")
                     }
-                    TrustLine(trust: $one.trust, asked: one.asked, call: app.macCall)
+                    TrustLine(trust: $one.trust, asked: one.asked, call: call)
                     HStack(spacing: 14) {
                         Menu {
                             ForEach(agents, id: \.id) { a in Button(a.name) { one.agent = a.id; one.profile = nil } }
@@ -548,18 +551,18 @@ struct RoomSessionsSheet: View {
 
     /// The new sessions started and seated in `room`; what went wrong with any of them, in words. `asked`: as they were
     /// at the tap; another Mac chosen meanwhile, no more is started (review #1136).
-    private func start(_ asked: [(id: UUID, request: NewTerminalRequest)], in room: String, api: AgentSwitchAPI, ticket: Int) async -> [String] {
+    private func start(_ asked: [(id: UUID, request: NewTerminalRequest)], in room: String, on call: MacCall) async -> [String] {
         var problems: [String] = []
         for one in asked {
-            guard app.rooms.turn.isNow(ticket) else { break }
+            guard call.isNow else { break }
             do {
-                let made = try await api.createTerminal(one.request)
-                guard app.rooms.turn.isNow(ticket) else { break }
-                _ = try await api.seat(made.id, in: room)
+                let made = try await call.api.createTerminal(one.request)
+                guard call.isNow else { break }
+                _ = try await call.api.seat(made.id, in: room)
                 fresh.removeAll { $0.id == one.id }
             } catch { problems.append("\(one.request.cwd)：\(error.localizedDescription)") }
         }
-        if !problems.isEmpty, app.rooms.turn.isNow(ticket) { await app.refreshTerminals() }
+        if !problems.isEmpty, call.isNow { await app.refreshTerminals() }
         return problems
     }
 
@@ -601,44 +604,52 @@ struct RoomSessionsSheet: View {
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
-    private func go() async {
+    /// Everything as it is at the tap: what is on the page, and the Mac it is of.
+    private func go() {
         guard ready else { return }
-        guard let api = app.api else { error = "未连接 Mac。"; return }
-        // The Mac it was asked of: another chosen meanwhile, nothing of this one is opened nor said (review #1037 §5).
-        let ticket = app.rooms.turn.ticket
+        guard let call else { error = "未连接 Mac。"; return }
         let profiles = app.terminals.profiles
         let asked = starting.map { (id: $0.id, request: $0.request(profiles: profiles)) }
+        let seats = terminals.map(\.id).filter(picked.contains)
+        let name = name.trimmingCharacters(in: .whitespaces), topic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         working = true
-        defer { working = false }
-        do {
+        Task {
+            defer { working = false }
             switch purpose {
-            case .create:
-                let made = try await api.createRoom(name: name.trimmingCharacters(in: .whitespaces), topic: topic.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                    terminals: terminals.map(\.id).filter(picked.contains))
-                let problems = made.problems + (await start(asked, in: made.room.id, api: api, ticket: ticket))
-                guard app.rooms.turn.isNow(ticket) else { dismiss(); return }
-                await app.rooms.refresh(api, ticket: ticket)
-                // Another Mac chosen while the list was read: nothing of this one is opened (review #1136).
-                guard app.rooms.turn.isNow(ticket) else { dismiss(); return }
-                // The room is made; a session that could not be seated is said on the Rooms page, not lost.
-                if !problems.isEmpty { app.banner = problems.joined(separator: "\n") }
-                dismiss()
-                done(made.room.id)
-            case .add(let room, _):
-                var problems: [String] = []
-                for id in terminals.map(\.id) where picked.contains(id) {
-                    guard app.rooms.turn.isNow(ticket) else { break }
-                    do { try await api.seat(id, in: room); picked.remove(id) } catch { problems.append(error.localizedDescription) }
-                }
-                problems += await start(asked, in: room, api: api, ticket: ticket)
-                guard app.rooms.turn.isNow(ticket) else { dismiss(); return }
-                done(room)
-                if problems.isEmpty { dismiss() } else { error = problems.joined(separator: "\n") }
+            case .create: await create(name, topic: topic, seats: seats, asked, on: call)
+            case .add(let room, _): await add(seats, asked, to: room, on: call)
             }
-        } catch {
-            guard app.rooms.turn.isNow(ticket) else { dismiss(); return }
-            self.error = error.localizedDescription
         }
+    }
+
+    private func create(_ name: String, topic: String, seats: [String], _ asked: [(id: UUID, request: NewTerminalRequest)], on call: MacCall) async {
+        switch await call.ask({ try await $0.createRoom(name: name, topic: topic, terminals: seats) }) {
+        case .success(let made)?:
+            let problems = made.problems + (await start(asked, in: made.room.id, on: call))
+            guard call.isNow else { dismiss(); return }
+            await app.rooms.refresh(call.api, ticket: call.ticket)
+            // Another Mac chosen while the list was read: nothing of this one is opened (review #1136).
+            guard call.isNow else { dismiss(); return }
+            // The room is made; a session that could not be seated is said on the Rooms page, not lost.
+            if !problems.isEmpty { app.banner = problems.joined(separator: "\n") }
+            dismiss()
+            done(made.room.id)
+        case .failure(let error)?: self.error = error.localizedDescription
+        // Another Mac chosen: nothing of this one is opened nor said (review #1037 §5).
+        case nil: dismiss()
+        }
+    }
+
+    private func add(_ seats: [String], _ asked: [(id: UUID, request: NewTerminalRequest)], to room: String, on call: MacCall) async {
+        var problems: [String] = []
+        for id in seats {
+            guard call.isNow else { break }
+            do { try await call.api.seat(id, in: room); picked.remove(id) } catch { problems.append(error.localizedDescription) }
+        }
+        problems += await start(asked, in: room, on: call)
+        guard call.isNow else { dismiss(); return }
+        done(room)
+        if problems.isEmpty { dismiss() } else { error = problems.joined(separator: "\n") }
     }
 }
 

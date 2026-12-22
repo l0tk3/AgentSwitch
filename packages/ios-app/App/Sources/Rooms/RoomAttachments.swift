@@ -18,10 +18,12 @@ struct RoomFileRef: Hashable {
     let path: String
     /// Under the shared folder; nil for a file elsewhere on the Mac.
     let under: String?
-    /// The Mac it is on: the same room and path on another is another file (Android's #4518).
-    let mac = YourName.mac
+    /// The Mac it is on, as the page it is on has it: the same room and path on another is another file (Android's
+    /// #4518), and only that one is asked for it (review #4569).
+    let mac: String?
 
-    init(room: String, path: String, folder: String) {
+    init(mac: String?, room: String, path: String, folder: String) {
+        self.mac = mac
         self.room = room
         self.path = path
         under = RoomFiles.relative(path, in: folder)
@@ -31,6 +33,8 @@ struct RoomFileRef: Hashable {
     static func key(_ mac: String?, _ room: String, _ path: String) -> String { "\(mac ?? "")|\(room)|\(path)" }
     var name: String { RoomMessage.fileName(path) }
     var isPicture: Bool { RoomMessage.isPicture(path) }
+    /// Its Mac is the one shown, whose API is at hand.
+    var isHere: Bool { mac == YourName.mac }
 }
 
 /// What has been read of the rooms' files: the pictures small (a file a message came with is not asked for again as
@@ -67,6 +71,7 @@ final class RoomFileStore {
     func picture(_ ref: RoomFileRef, api: AgentSwitchAPI?, files: (any MacFileSource)?) async -> (image: UIImage?, failed: Bool) {
         if let image = held(ref) { return (image, false) }
         if missing.contains(ref.key) { return (nil, true) }
+        guard ref.isHere else { return (nil, false) }
         switch await small(ref, api: api, files: files) {
         case .bytes(let data):
             if ref.under != nil { sizes[ref.key] = Int64(data.count) }
@@ -95,7 +100,7 @@ final class RoomFileStore {
             // Elsewhere: through the room first — a file a message came with, or one under a member's folder, which the
             // room gives whatever this phone may read of the Mac's other files (§9.3, user #934) — then the Files routes.
             if let api, let data = try? await api.roomFile(ref.room, path: ref.path) { return .bytes(data) }
-            guard let files else { return .unreachable }
+            guard let files, ref.isHere else { return .unreachable }
             return .bytes(try await files.fileThumbnail(ref.path))
         } catch APIError.http {
             return .refused
@@ -108,6 +113,7 @@ final class RoomFileStore {
     func size(_ ref: RoomFileRef, api: AgentSwitchAPI?, files: (any MacFileSource)?) async -> Int64? {
         if let known = sizes[ref.key] { return known }
         if unsized.contains(ref.key) { return nil }
+        guard ref.isHere else { return nil }
         if ref.under != nil {
             // One list tells of every file of the folder; asked again only for a file that came after it.
             let folderKey = RoomFileRef.key(ref.mac, ref.room, "")
@@ -137,17 +143,20 @@ final class RoomFileStore {
         }
     }
 
-    /// The file whole, in the app's caches (emptied at each start), for the system's viewer.
+    /// The file whole, in the app's caches (emptied at each start), for the system's viewer. Given up, said of nobody,
+    /// once another Mac is shown: `api` and `files` are that one's.
     func file(_ ref: RoomFileRef, api: AgentSwitchAPI?, files: (any MacFileSource)?) async throws -> URL {
+        guard ref.isHere else { throw CancellationError() }
         let url = try FilePreviewPage.cacheURL(ref.key)
         // Held until the viewer closes (`forget`); let go here when it never opens.
         do {
             let got = try await fetch(ref, to: url, api: api, files: files)
+            guard ref.isHere else { throw CancellationError() }
             try FilePreviewPage.stillThere(got)
             return got
         } catch {
             FilePreviewPage.letGo(url)
-            throw error
+            throw ref.isHere ? error : CancellationError()
         }
     }
 
@@ -169,6 +178,7 @@ final class RoomFileStore {
             try data.write(to: url, options: [.atomic, .completeFileProtection])
             return url
         }
+        guard ref.isHere else { throw CancellationError() }
         guard let files else { throw APIError.transport("未连接 Mac。") }
         try await files.downloadFile(ref.path, to: url) { _ in }
         return url
@@ -224,6 +234,7 @@ struct RoomMessageFiles: View {
     /// A file by where it is on the Mac: the folder it is in, on the Files page.
     let showInFiles: (String) -> Void
     @Environment(AppModel.self) private var app
+    @Environment(\.roomMac) private var mac
     /// A picture tapped, by its path: opened in the room's viewer, to page through the others (user #813); nil, in
     /// the system's.
     var viewPicture: ((String) -> Void)? = nil
@@ -238,7 +249,7 @@ struct RoomMessageFiles: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(paths, id: \.self) { path in
-                let ref = RoomFileRef(room: room, path: path, folder: folder)
+                let ref = RoomFileRef(mac: mac, room: room, path: path, folder: folder)
                 RoomFileTile(ref: ref, zoomID: RoomPictureSet.zoomID(seq: seq, path: path), opening: opening == path, open: { drawn in open(ref, drawn: drawn) })
                     .contextMenu {
                         Button("Show in Files", systemImage: "folder") { showInFiles(path) }
@@ -266,6 +277,7 @@ struct RoomMessageFiles: View {
             defer { opening = nil }
             do {
                 preview = try await RoomFileStore.shared.file(ref, api: app.api, files: app.fileSource)
+            } catch is CancellationError {
             } catch {
                 // Elsewhere on the Mac, the Files page says what there is to say of it.
                 if ref.under == nil { showInFiles(ref.path) } else { problem = RoomFileStore.sentence(error, mac: app.profile?.name ?? "Mac") }

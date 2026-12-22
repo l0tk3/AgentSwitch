@@ -9,6 +9,8 @@ import UIKit
 /// again only once it is back at its size.
 struct RoomPictureViewer: View {
     let set: RoomPictureSet
+    /// The Mac the room is on.
+    let mac: String?
     let room: String
     /// The room's shared folder on the Mac.
     let folder: String
@@ -23,8 +25,9 @@ struct RoomPictureViewer: View {
     /// The bar at the top, hidden by a tap on the picture.
     @State private var bare = false
 
-    init(set: RoomPictureSet, room: String, folder: String, zoom: Namespace.ID? = nil) {
+    init(set: RoomPictureSet, mac: String?, room: String, folder: String, zoom: Namespace.ID? = nil) {
         self.set = set
+        self.mac = mac
         self.room = room
         self.folder = folder
         self.zoom = zoom
@@ -39,7 +42,7 @@ struct RoomPictureViewer: View {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 0) {
                     ForEach(set.items.indices, id: \.self) { i in
-                        RoomPicturePage(ref: RoomFileRef(room: room, path: set.items[i].path, folder: folder),
+                        RoomPicturePage(ref: RoomFileRef(mac: mac, room: room, path: set.items[i].path, folder: folder),
                                         zoomed: { on in if on { zoomed = i } else if zoomed == i { zoomed = nil } },
                                         tapped: { withAnimation(.easeOut(duration: 0.15)) { bare.toggle() } })
                             .containerRelativeFrame(.horizontal)
@@ -140,6 +143,8 @@ struct RoomPictureViewer: View {
 /// Where a room's pictures are drawn small, for the viewer to open out of and close into (user #978).
 extension EnvironmentValues {
     @Entry var roomPictureZoom: Namespace.ID? = nil
+    /// The Mac the room on the page is on, whichever is shown by now.
+    @Entry var roomMac: String? = nil
 }
 
 extension View {

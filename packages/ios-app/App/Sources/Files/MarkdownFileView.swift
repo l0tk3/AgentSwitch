@@ -98,7 +98,7 @@ struct RoomMarkdownSheet: View {
     }
 
     private func page(_ ref: RoomFileRef) -> some View {
-        RoomMarkdownPage(ref: ref) { path in stack.append(RoomFileRef(room: ref.room, path: path, folder: folder)) }
+        RoomMarkdownPage(ref: ref) { path in stack.append(RoomFileRef(mac: ref.mac, room: ref.room, path: path, folder: folder)) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button { dismiss() } label: { if look.isClassic { Text("Done") } else { Text("Done").mono(15) } }
@@ -153,6 +153,7 @@ private struct RoomMarkdownPage: View {
             size = Int64(data.count)
             text = String(decoding: data, as: UTF8.self)
             problem = nil
+        } catch is CancellationError {
         } catch {
             guard !Task.isCancelled else { return }
             text = nil; size = 0

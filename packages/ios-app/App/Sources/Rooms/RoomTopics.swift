@@ -481,6 +481,7 @@ struct RoomTopicPage: View {
         // What was said above the box goes with the page; the words and files stay in the box (lead #3215).
         .onDisappear { model.sendError = nil }
         .environment(\.roomPictureZoom, pictureZoom)
+        .environment(\.roomMac, room.mac)
         // `#1572` in what is said, a link to it (lead #1582): here when it is this topic's, else the room's page.
         .environment(\.roomRefs, detail.map { d in
             RoomRefs.Known(last: max(d.room.lastSeq, model.thread.last?.seq ?? 0),
@@ -502,7 +503,7 @@ struct RoomTopicPage: View {
             }
         })
         .fullScreenCover(item: $viewing) { set in
-            if let detail { RoomPictureViewer(set: set, room: detail.room.id, folder: detail.folder, zoom: pictureZoom).followsLook() }
+            if let detail { RoomPictureViewer(set: set, mac: room.mac, room: detail.room.id, folder: detail.folder, zoom: pictureZoom).followsLook() }
         }
         .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: room, handle: RoomSeat.you).followsLook() }
         .sheet(item: $members) { asked in

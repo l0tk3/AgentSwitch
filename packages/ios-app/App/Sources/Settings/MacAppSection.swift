@@ -82,6 +82,7 @@ struct MacAppSection: View {
         while model.macInstalls[mac].map({ !$0.unconfirmed }) == true {
             try? await Task.sleep(for: .seconds(3))
             if Task.isCancelled { return }
+            guard model.profile?.fingerprint == mac else { return }
             let now = try? await model.api?.appUpdate()
             if Task.isCancelled { return }
             take(now, from: mac)

@@ -241,7 +241,7 @@ struct RoomPage: View {
             .followsLook()
         }
         .sheet(isPresented: $files, onDismiss: { if let path = fileToShow { fileToShow = nil; showFile(path) } }) {
-            RoomFilesSheet(room: model.id, folder: detail?.folder ?? "") { fileToShow = $0 }.followsLook()
+            RoomFilesSheet(mac: model.mac, room: model.id, folder: detail?.folder ?? "") { fileToShow = $0 }.followsLook()
         }
         .sheet(isPresented: $searching) {
             RoomSearchPage(model: model, initial: Self.sampleScreen == "roomsearch" ? "接口" : "") { m in
@@ -329,8 +329,9 @@ struct RoomPage: View {
         .navigationDestination(isPresented: $topicList) { topicListPage }
         .onChange(of: topicList) { _, on in if on { putKeyboardAway() } }
         .environment(\.roomPictureZoom, pictureZoom)
+        .environment(\.roomMac, model.mac)
         .fullScreenCover(item: $viewing) { set in
-            if let detail = model.detail { RoomPictureViewer(set: set, room: detail.room.id, folder: detail.folder, zoom: pictureZoom).followsLook() }
+            if let detail = model.detail { RoomPictureViewer(set: set, mac: model.mac, room: detail.room.id, folder: detail.folder, zoom: pictureZoom).followsLook() }
         }
     }
 

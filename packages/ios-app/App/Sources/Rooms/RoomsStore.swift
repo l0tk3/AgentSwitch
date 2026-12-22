@@ -171,17 +171,17 @@ final class RoomsStore {
     }
 
     /// A reply to a followed topic from its card on the Topics page (user #833): to the topic only, not the room as
-    /// well; the list read again after it.
-    func reply(to topic: RoomFollowedTopic, _ text: String, api: AgentSwitchAPI?) async throws {
-        guard let api else {
+    /// well; the list read again after it. Given up once the Mac the card is of is not the one now.
+    func reply(to topic: RoomFollowedTopic, _ text: String, call: MacCall?) async throws {
+        guard let call else {
             #if DEBUG
             if DemoRooms.isDemo { return }
             #endif
             throw APIError.transport("未连接 Mac。")
         }
-        let asked = turn.ticket
-        try await api.say(text, in: topic.room, topic: topic.n)
-        await refreshTopics(api, asked: asked)
+        guard let got = await call.ask({ _ = try await $0.say(text, in: topic.room, topic: topic.n) }) else { throw CancellationError() }
+        try got.get()
+        await refreshTopics(call.api, asked: call.ticket)
     }
 
     func reset() {

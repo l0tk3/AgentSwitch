@@ -167,8 +167,10 @@ struct RoomTopicsPage: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 60).padding(.horizontal, 20)
                 } else {
+                    // The Mac these are of, as they are drawn: a reply goes there or nowhere (review #4575).
+                    let call = app.macCall
                     ForEach(shown) { topic in
-                        RoomTopicCard(topic: topic) { open(.room(topic.room, .init(topic: topic.n))) }
+                        RoomTopicCard(topic: topic, call: call) { open(.room(topic.room, .init(topic: topic.n))) }
                     }
                 }
             }
@@ -191,6 +193,7 @@ struct RoomTopicsPage: View {
 /// One followed topic on the page: its room, its status, its title, its last replies, a box to answer in.
 private struct RoomTopicCard: View {
     let topic: RoomFollowedTopic
+    let call: MacCall?
     let open: () -> Void
     @Environment(AppModel.self) private var app
     @Environment(\.interfaceLook) private var look
@@ -302,14 +305,13 @@ private struct RoomTopicCard: View {
         guard !said.isEmpty, !sending else { return }
         sending = true
         problem = nil
-        // The Mac in use as Send was tapped, whichever is by the time this runs.
-        let api = app.api
         Task {
             defer { sending = false }
             do {
-                try await app.rooms.reply(to: topic, said, api: api)
+                try await app.rooms.reply(to: topic, said, call: call)
                 if text.trimmingCharacters(in: .whitespacesAndNewlines) == said { text = "" }
                 writing = false
+            } catch is CancellationError {
             } catch {
                 problem = error.localizedDescription
             }

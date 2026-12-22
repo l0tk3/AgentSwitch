@@ -20,7 +20,7 @@ struct BrowserTab: View {
     @State private var path = NavigationPath()
     @State private var creating = false
     @State private var menuFor: RowMenu?
-    @State private var closing: BrowserTabInfo?
+    @State private var closing: Closing?
     @State private var opening: Int?
     /// Why closing or opening failed: a box over whatever is open.
     @State private var failure: String?
@@ -41,17 +41,20 @@ struct BrowserTab: View {
                     if store.list != nil && store.tabs.isEmpty {
                         Text("还没有打开的标签。").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 24)
                     }
+                    // The Mac and the browser these are of, as they are drawn: what is done to a row goes there or
+                    // nowhere (review #4569).
+                    let call = model.browserCall
                     ForEach(store.list?.groups ?? []) { group in
                         groupLabel(group.owner)
                         ForEach(group.tabs) { tab in
                             TabRow(tab: tab, open: { path.append(BrowserRoute.tab(tab)) },
-                                   menu: { anchor in menuFor = RowMenu(tab: tab, anchor: anchor) })
+                                   menu: { anchor in menuFor = RowMenu(tab: tab, call: call, anchor: anchor) })
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button("Close Tab", systemImage: "xmark", role: .destructive) { askToClose(tab) }
+                                    Button("Close Tab", systemImage: "xmark", role: .destructive) { askToClose(tab, on: call) }
                                 }
                         }
                     }
-                    if !store.servers.isEmpty { servers(store) }
+                    if !store.servers.isEmpty { servers(store, on: call) }
                 }
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -116,13 +119,14 @@ struct BrowserTab: View {
             }
             .pixelBox(item: $menuFor) { m in
                 PixelBox(cancel: nil, actions: [.init(label: "Copy URL") { UIPasteboard.general.string = m.tab.url },
-                                                .init(label: "Close Tab", role: .destructive) { askToClose(m.tab) }],
+                                                .init(label: "Close Tab", role: .destructive) { askToClose(m.tab, on: m.call) }],
                          anchor: m.anchor)
             }
-            .pixelBox(item: $closing) { tab in
-                PixelBox(head: "Close Tab", tone: .red,
+            .pixelBox(item: $closing) { asked in
+                let tab = asked.tab
+                return                 PixelBox(head: "Close Tab", tone: .red,
                          message: "关闭「\(tab.displayTitle)」？\(tab.owner.label) 正在使用此标签，关闭后它对此标签的操作将失败。",
-                         actions: [.init(label: "Close", role: .primary) { Task { await close(tab) } }])
+                         actions: [.init(label: "Close", role: .primary) { close(tab, on: asked.call) }])
             }
         }
         .pixelBox(item: $failure) { message in
@@ -178,44 +182,47 @@ struct BrowserTab: View {
 
     /// The servers listening on the Mac: a tap opens one.
     @ViewBuilder
-    private func servers(_ store: BrowserStore) -> some View {
+    private func servers(_ store: BrowserStore, on call: MacCall?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HairRule().padding(.top, Theme.Space.l)
             groupWords("Local Servers on \(model.profile?.name ?? "Mac")")
                 .padding(.top, Theme.Space.m).padding(.bottom, 4)
         }
         ForEach(store.servers) { server in
-            Button { Task { await openServer(server) } } label: { ServerRow(server: server, opening: opening == server.port) }
+            Button { openServer(server, on: call) } label: { ServerRow(server: server, opening: opening == server.port) }
                 .buttonStyle(.plain)
                 .disabled(opening != nil)
         }
     }
 
-    private func askToClose(_ tab: BrowserTabInfo) {
-        if tab.owner.isAgent { closing = tab } else { Task { await close(tab) } }
+    private func askToClose(_ tab: BrowserTabInfo, on call: MacCall?) {
+        if tab.owner.isAgent { closing = Closing(tab: tab, call: call) } else { close(tab, on: call) }
     }
 
-    private func close(_ tab: BrowserTabInfo) async {
-        guard let call = model.browserCall else { return }
-        switch await call.ask({ try await $0.closeBrowserTab(tab.id) }) {
-        case .success?: model.browser.remove(tab.id)
-        case .failure(let error)?: failure = error.localizedDescription
-        case nil: break
+    private func close(_ tab: BrowserTabInfo, on call: MacCall?) {
+        guard let call else { return }
+        Task {
+            switch await call.ask({ try await $0.closeBrowserTab(tab.id) }) {
+            case .success?: model.browser.remove(tab.id)
+            case .failure(let error)?: failure = error.localizedDescription
+            case nil: break
+            }
         }
     }
 
-    private func openServer(_ server: BrowserLocalServer) async {
-        guard let call = model.browserCall else { return }
+    private func openServer(_ server: BrowserLocalServer, on call: MacCall?) {
+        guard let call, call.isNow, opening == nil else { return }
         opening = server.port
-        let got = await call.ask { try await $0.openBrowserTab(.port(server.port)) }
-        // Nil: another Mac is in use, and what it opens is its own.
-        guard let got else { return }
-        opening = nil
-        switch got {
-        case .success(let tab):
-            model.browser.add(tab)
-            path.append(BrowserRoute.tab(tab))
-        case .failure(let error): failure = error.localizedDescription
+        Task {
+            // Nil: another Mac is in use, and what it opens is its own.
+            guard let got = await call.ask({ try await $0.openBrowserTab(.port(server.port)) }) else { return }
+            opening = nil
+            switch got {
+            case .success(let tab):
+                model.browser.add(tab)
+                path.append(BrowserRoute.tab(tab))
+            case .failure(let error): failure = error.localizedDescription
+            }
         }
     }
 
@@ -230,7 +237,14 @@ struct BrowserTab: View {
 
     private struct RowMenu: Equatable {
         let tab: BrowserTabInfo
+        let call: MacCall?
         let anchor: CGRect
+    }
+
+    /// Asked whether to close it.
+    private struct Closing: Equatable {
+        let tab: BrowserTabInfo
+        let call: MacCall?
     }
 }
 

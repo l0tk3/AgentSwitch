@@ -469,14 +469,17 @@ struct TerminalPage: View {
             return home + p.dropFirst()
         }
         guard let first = paths.first else { return }
+        // Asked of this page's Mac, whichever is shown once the task runs.
+        let source = model.fileSource, turn = model.rooms.turn, ticket = turn.ticket
         Task {
             var at = MacBrowse(start: first)
             for path in paths {
-                guard let d = try? await model.fileSource?.fileDetails(path) else { continue }
+                guard turn.isNow(ticket) else { return }
+                guard let d = try? await source?.fileDetails(path) else { continue }
                 at = d.isFolder ? MacBrowse(start: path) : MacBrowse(start: MacPath.parent(path) ?? "/", file: path)
                 break
             }
-            browsing = at
+            if turn.isNow(ticket) { browsing = at }
         }
     }
 

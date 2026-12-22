@@ -131,8 +131,9 @@ struct RecordPictures: View {
     private func open(_ n: Int) {
         guard opening == nil else { return }
         opening = n
+        let api = model.api
         Task {
-            preview = await RecordPictureStore.shared.file(model.api, source, item: item, step: step, n: n)
+            preview = await RecordPictureStore.shared.file(api, source, item: item, step: step, n: n)
             opening = nil
         }
     }
