@@ -22,6 +22,7 @@ final class TrustedFoldersTests: XCTestCase {
         let open = TrustCheck(trusted: true, allowed: true, listed: false)
         XCTAssertEqual(box(open), .open)
         XCTAssertEqual(box(agent: "codex", TrustCheck(trusted: true, allowed: true, listed: true)), .listed)
+        XCTAssertEqual(box(agent: "pi", open), .open, "pi asks too since 1.10")
         XCTAssertEqual(box(folder: "~", TrustCheck(trusted: false, allowed: false, listed: false)), .refused)
         XCTAssertEqual(NewSessionTrust.note(.refused), "This folder can't be trusted as a whole.")
         // Another node's folder, an agent that never asks, no folder: no box.

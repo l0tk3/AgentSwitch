@@ -156,6 +156,7 @@ public enum TrustChoice: Int, CaseIterable, Sendable {
     }
 
     /// The agents that ask about a folder themselves; the others are started without the question.
-    /// (Antigravity asks too, and its own list is written for it: 2026-11-26.)
-    public static func asks(_ harness: String) -> Bool { harness == "claude-code" || harness == "codex" || harness == "grok" || harness == "agy" }
+    /// (Antigravity asks too, and its own list is written for it: 2026-11-26. pi asks since 1.10, about a folder with
+    /// settings of its own, and the service's extension answers it: lead #4254.)
+    public static func asks(_ harness: String) -> Bool { ["claude-code", "codex", "grok", "agy", "pi"].contains(harness) }
 }
