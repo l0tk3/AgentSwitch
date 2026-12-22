@@ -298,6 +298,7 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
   - `Files`：每台 Mac 一个浏览器（`FilesSession`），换 Mac 就换一个新的，旧目录、勾选和没答完的问题不留下。
   - `New Terminal` 的文件夹按 Mac 记（`TerminalFolders`，键是 `terminal.folder.<证书指纹>`，和安卓一样）：没记过的只用它自己最近用过的预填。以前共用的那一个，更新后第一次打开时归当时那台。移除 Mac 时一起删掉。
   - 群里的图片和文件大小按 Mac 分开记，同群号同路径不会串。
+- **Clash 页的改动排队**（2026-12-22，审计 #4384，lead #4523；`OneAtATime`）：读和写一个一个来，轮到时才按最新的设置改。原来连改两项会同时发出两份整份设置，后存的把前一项抹掉。删除和拖动记的是哪一行的内容，不是第几行，排队期间列表变了也不会改错行。
 
 ## 5b. Android 应用（2026-11-11）
 

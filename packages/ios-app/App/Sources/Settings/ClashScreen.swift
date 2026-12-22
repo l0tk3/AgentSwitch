@@ -22,6 +22,8 @@ final class ClashModel {
     /// The Mac the page was opened on: all it asks goes there, and what an earlier one answers late is let go (lead #4402).
     @ObservationIgnored var call: MacCall?
     @ObservationIgnored var failed: (Error, MacCall) -> Void = { _, _ in }
+    /// Reads and changes alike go one at a time: a change sends the settings whole, from what the one before it left.
+    @ObservationIgnored private let line = OneAtATime()
 
     func load() async {
         guard let call else {
@@ -34,18 +36,20 @@ final class ClashModel {
             #endif
             return
         }
-        switch await call.ask({ try await $0.clash() }) {
-        case .success(let now)?: view = now; error = nil
-        case .failure(let error)?: if view == nil { say(error, of: call) }
-        case nil: return
+        await line.run { [self] in
+            switch await call.ask({ try await $0.clash() }) {
+            case .success(let now)?: view = now; error = nil
+            case .failure(let error)?: if view == nil { say(error, of: call) }
+            case nil: return
+            }
+            loaded = true
         }
-        loaded = true
     }
 
     /// One call to the Mac; what it has afterwards is shown.
     func run(_ work: @escaping (AgentSwitchAPI) async throws -> ClashView) {
         guard let call else { return }
-        Task { take(await call.ask(work), from: call) }
+        Task { await line.run { [self] in take(await call.ask(work), from: call) } }
     }
 
     /// The same for a call that fetches from the subscription service: said to be under way meanwhile.
@@ -53,7 +57,7 @@ final class ClashModel {
         guard let call, !fetching else { return }
         fetching = true
         Task {
-            take(await call.ask(work), from: call)
+            await line.run { [self] in take(await call.ask(work), from: call) }
             fetching = false
         }
     }
@@ -66,16 +70,24 @@ final class ClashModel {
         }
     }
 
-    /// The settings with one thing changed, kept by the Mac at once.
-    func change(_ edit: (inout ClashSettings) -> Void) {
-        guard let now = view?.settings else { return }
-        var next = now
-        edit(&next)
-        guard next != now else { return }
-        #if DEBUG
-        if call == nil { view = DemoData.clash(with: next) }
-        #endif
-        run { try await $0.saveClash(next) }
+    /// The settings with one thing changed, kept by the Mac at once: changed as they are when its turn comes.
+    func change(_ edit: @escaping (inout ClashSettings) -> Void) {
+        guard let call else {
+            #if DEBUG
+            if var next = view?.settings { edit(&next); view = DemoData.clash(with: next) }
+            #endif
+            return
+        }
+        Task {
+            await line.run { [self] in
+                guard let now = view?.settings else { return }
+                var next = now
+                edit(&next)
+                guard next != now else { return }
+                let asked = next
+                take(await call.ask { try await $0.saveClash(asked) }, from: call)
+            }
+        }
     }
 
     func select(_ service: ClashService, node: String?) { run { try await $0.selectClash(service, node: node) } }
@@ -124,13 +136,16 @@ final class ClashModel {
     /// What was edited is kept — a rule template's own rules, or the DNS template's own text (`template` nil);
     /// `text` nil: the built-in one again. What the Mac says is wrong with it is the answer.
     func keep(_ template: ClashTemplate?, text: String?) async -> String? {
-        guard let call, var next = view?.settings else { return "还没有读到设置" }
-        if let template { next.templates[template].rules = text.map(ClashText.lines) } else { next.dns.text = text }
-        let asked = next
-        switch await call.ask({ try await $0.saveClash(asked) }) {
-        case .success(let now)?: view = now; return nil
-        case .failure(let error)?: failed(error, call); return error.localizedDescription
-        case nil: return "已经换了一台 Mac"
+        guard let call else { return "还没有读到设置" }
+        return await line.run { [self] in
+            guard var next = view?.settings else { return "还没有读到设置" }
+            if let template { next.templates[template].rules = text.map(ClashText.lines) } else { next.dns.text = text }
+            let asked = next
+            switch await call.ask({ try await $0.saveClash(asked) }) {
+            case .success(let now)?: view = now; return nil
+            case .failure(let error)?: failed(error, call); return error.localizedDescription
+            case nil: return "已经换了一台 Mac"
+            }
         }
     }
 
@@ -350,7 +365,10 @@ struct ClashScreen: View {
     private func direct(_ view: ClashView) -> some View {
         Section {
             ForEach(view.settings.direct, id: \.self) { Text($0).code(14) }
-                .onDelete { offsets in clash.change { $0.direct.remove(atOffsets: offsets) } }
+                .onDelete { offsets in
+                    let gone = offsets.map { view.settings.direct[$0] }
+                    clash.change { $0.direct.removeAll(where: gone.contains) }
+                }
             HStack {
                 TextField("Address", text: $newDirect, prompt: Text("host or IP"))
                     .code(14).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
@@ -427,7 +445,10 @@ private struct ClashServiceSection: View {
                     clash.select(service, node: node)
                 }
             }
-            .onDelete { offsets in clash.change { $0[service].nodes.remove(atOffsets: offsets) } }
+            .onDelete { offsets in
+                let gone = offsets.map { nodes[$0] }
+                clash.change { $0[service].nodes.removeAll(where: gone.contains) }
+            }
             NavigationLink { ClashNodesScreen(clash: clash, service: service) } label: {
                 LabeledContent("Nodes") { Text(nodes.isEmpty ? "None" : "\(nodes.count)").mono(13) }
             }
@@ -503,8 +524,14 @@ private struct ClashNodesScreen: View {
                             Text(ClashText.delay(delays[node])).mono(12).foregroundStyle(.secondary)
                         }
                     }
-                    .onMove { from, to in clash.change { $0[service].nodes.move(fromOffsets: from, toOffset: to) } }
-                    .onDelete { offsets in clash.change { $0[service].nodes.remove(atOffsets: offsets) } }
+                    .onMove { from, to in
+                        let moved = RowsMoved(from, to: to, in: chosen)
+                        clash.change { moved.apply(to: &$0[service].nodes) }
+                    }
+                    .onDelete { offsets in
+                        let gone = offsets.map { chosen[$0] }
+                        clash.change { $0[service].nodes.removeAll(where: gone.contains) }
+                    }
                 } header: {
                     SectionLabel("Chosen")
                 } footer: {
@@ -516,7 +543,7 @@ private struct ClashNodesScreen: View {
                     let on = chosen.contains(node)
                     Button {
                         clash.change { settings in
-                            if on { settings[service].nodes.removeAll { $0 == node } } else { settings[service].nodes.append(node) }
+                            if on { settings[service].nodes.removeAll { $0 == node } } else if !settings[service].nodes.contains(node) { settings[service].nodes.append(node) }
                         }
                     } label: {
                         HStack(spacing: Theme.Space.s) {
