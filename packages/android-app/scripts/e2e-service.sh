@@ -19,10 +19,12 @@ LOCAL=${LOCAL:-4911} REMOTE=${REMOTE:-4913} GATE=${GATE:-8190} OPENCODE=${OPENCO
 # macOS ends TMPDIR in a slash; a home folder with `//` in its path is one the service refuses to list (bad-path).
 TMP="${TMPDIR:-/tmp}"
 WORK="$(mktemp -d "${TMP%/}/agentswitch-android-e2e.XXXXXX")"
-mkdir -p "$WORK/as-home" "$WORK/sg-home" "$WORK/logs" "$WORK/bin" "$WORK/home/project"
+mkdir -p "$WORK/as-home" "$WORK/sg-home" "$WORK/logs" "$WORK/bin" "$WORK/home/project" "$WORK/tmp"
 # A home of its own: the service reads the agents' sessions and writes into the agents' own settings under HOME (Codex's
 # trusted hooks, for one), and serves HOME's files to a paired phone — none of that is yours here.
-BASE_ENV=(HOME="$WORK/home" USER="$USER" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-en_US.UTF-8}")
+# A temporary folder of its own too: at its start the service deletes the attachments ($TMPDIR/agentswitch-attach) of every
+# terminal it does not know, and in yours those are your real terminals'.
+BASE_ENV=(HOME="$WORK/home" USER="$USER" TMPDIR="$WORK/tmp" LANG="${LANG:-en_US.UTF-8}")
 # SECRET_GATE_PUBLIC: an empty dir, so the CLI never finds an installed gate service's socket and works on the
 # throw-away home.
 GATE_ENV=("${BASE_ENV[@]}" PATH="$RUNTIME/python/bin:/usr/bin:/bin" SECRET_GATE_HOME="$WORK/sg-home" SECRET_GATE_PUBLIC="$WORK/no-gate-service")
