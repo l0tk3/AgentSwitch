@@ -155,7 +155,6 @@ fun SettingsTab() {
                 ActionRow("Remove This Mac", first = true, color = Theme.failed) { confirmForget = true }
             }
         }
-        model.banner?.let { FormSection { FormRow(first = true, onClick = { model.banner = null }) { Text(it, color = Theme.failed, style = plain(14)) } } }
     }
 }
 

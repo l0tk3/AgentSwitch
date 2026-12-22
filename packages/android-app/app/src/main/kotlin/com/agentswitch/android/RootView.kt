@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import com.agentswitch.android.browser.LinkedPage
 import com.agentswitch.android.browser.rememberOpenLink
+import com.agentswitch.android.components.BannerStrip
 import com.agentswitch.android.components.LocalOpenLink
 import com.agentswitch.android.design.AgentSwitchTheme
 import com.agentswitch.android.design.PixelBoxHost
@@ -71,6 +72,8 @@ fun RootView(model: AppModel, settings: AppSettings) {
                         Pages(nav)
                         // A tapped link's page, over where the link was (LinkOpener).
                         model.linkedPage?.let { tab -> key(tab.id) { LinkedPage(tab) } }
+                        // What the app says in passing, over all of them; the pairing page shows it itself.
+                        if (model.isPaired) model.banner?.let { BannerStrip(it) { model.banner = null } }
                     }
                 }
             }
