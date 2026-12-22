@@ -90,33 +90,57 @@ public struct TrustCheck: Codable, Equatable, Sendable {
 
 /// The `Trust This Folder` box under a new session's folder (user #4186, lead #4188): ticked unless the user took
 /// the tick off; greyed where there is nothing to choose. The folder opened is trusted by the service unless the
-/// request says `trust: false`.
+/// request says `trust: false` — which a service from before it ignores, trusting the folder all the same: only one
+/// that says `listed: false` lets the tick be taken off (review #4200).
 public enum NewSessionTrust {
     public enum Box: Equatable, Sendable {
         /// Not shown: another node's folder, an agent that does not ask, or no folder.
         case hidden
-        /// The user's to tick; also while the service has not said yet, so an untick is never lost to a slow answer.
+        /// Asked of the service, not answered yet.
+        case checking
+        /// The user's to tick.
         case open
-        /// Ticked and greyed: on the list already.
+        /// Ticked and greyed: trusted by the user's word already.
         case listed
-        /// Unticked and greyed, with why.
-        case refused(String)
+        /// Unticked and greyed: not to be trusted as a whole.
+        case refused
+        /// The service cannot leave the folder untrusted, or did not answer.
+        case unsure
     }
 
-    public static let refusedText = "The home folder can't be trusted as a whole."
-
-    public static func box(remote: Bool, agent: String, folder: String, check: TrustCheck?) -> Box {
+    public static func box(remote: Bool, agent: String, folder: String, answered: Bool, check: TrustCheck?) -> Box {
         guard !remote, TrustChoice.asks(agent), !folder.isEmpty else { return .hidden }
-        guard let check else { return .open }
-        if !check.allowed { return .refused(refusedText) }
-        if check.listed == true { return .listed }
-        return .open
+        guard answered else { return .checking }
+        guard let check else { return .unsure }
+        if !check.allowed { return .refused }
+        return switch check.listed { case true?: .listed; case false?: .open; case nil: .unsure }
     }
+
+    /// What is said beside the box.
+    public static func note(_ box: Box) -> String? {
+        switch box {
+        case .refused: "The home folder can't be trusted as a whole."
+        case .unsure: "Update the service on this Mac to change this."
+        case .hidden, .checking, .open, .listed: nil
+        }
+    }
+
+    public static func shownTicked(_ box: Box, ticked: Bool) -> Bool {
+        switch box {
+        case .listed: true
+        case .refused: false
+        case .hidden, .checking, .open, .unsure: ticked
+        }
+    }
+
+    /// Taken off for an earlier folder, and not known to hold for this one: nothing is started, or it would be trusted.
+    public static func blocks(_ box: Box, ticked: Bool) -> Bool { !ticked && (box == .checking || box == .unsure) }
+
+    /// The tick is taken off only where that holds; put back, always.
+    public static func mayToggle(_ box: Box, ticked: Bool) -> Bool { box == .open || blocks(box, ticked: ticked) }
 
     /// What the start request carries: `false` only where the box could be unticked and was; nil otherwise.
-    public static func request(_ box: Box, ticked: Bool) -> Bool? {
-        box == .open && !ticked ? false : nil
-    }
+    public static func request(_ box: Box, ticked: Bool) -> Bool? { box == .open && !ticked ? false : nil }
 }
 
 /// What a new session's folder is asked about before the agent starts (user #463), in the order shown.

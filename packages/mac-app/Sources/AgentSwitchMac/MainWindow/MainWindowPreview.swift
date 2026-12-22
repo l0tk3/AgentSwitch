@@ -194,6 +194,7 @@ enum MainWindowPreview {
         defer { RoomsDemo.opens = nil; RoomsDemo.folder = nil; RoomsDemo.trust = nil }
         RoomsDemo.opens = .add
         for (tail, folder, check) in [("open", "~/Desktop/demo", TrustCheck(trusted: true, allowed: true, listed: false)),
+                                      ("old-service", "~/Desktop/demo", TrustCheck(trusted: true, allowed: true)),
                                       ("listed", "~/Desktop/demo", TrustCheck(trusted: true, allowed: true, listed: true)),
                                       ("home", "~", TrustCheck(trusted: false, allowed: false, listed: false))] {
             RoomsDemo.folder = folder

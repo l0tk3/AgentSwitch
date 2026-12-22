@@ -1913,8 +1913,9 @@ private struct RoomSheet: View {
 
     private var ready: Bool {
         switch kind {
-        case .new, .edit: !name.trimmingCharacters(in: .whitespaces).isEmpty
-        case .add: !picked.isEmpty || !starting.isEmpty
+        case .edit: !name.trimmingCharacters(in: .whitespaces).isEmpty
+        case .new: !name.trimmingCharacters(in: .whitespaces).isEmpty && !trustBlocks
+        case .add: (!picked.isEmpty || !starting.isEmpty) && !trustBlocks
         case .notes, .tasks, .files, .models, .avatar, .words, .thinking: false
         }
     }
@@ -1984,8 +1985,10 @@ private struct RoomSheet: View {
 
     /// The box for the agent and the folder in the fields.
     private var trustBox: NewSessionTrust.Box {
-        NewSessionTrust.box(remote: model.client().isRemote, agent: agent, folder: typedFolder, check: trustCheckedFor == trustKey ? trustCheck : nil)
+        NewSessionTrust.box(remote: model.client().isRemote, agent: agent, folder: typedFolder, answered: trustCheckedFor == trustKey, check: trustCheck)
     }
+
+    private var trustBlocks: Bool { NewSessionTrust.blocks(trustBox, ticked: trustTicked) }
 
     /// What the service says of the folder typed, a moment after typing stops; this Mac's folders only.
     private func checkTrust() async {
@@ -2099,7 +2102,7 @@ private struct RoomSheet: View {
                     trustTicked = true
                 } label: { BracketLabel(word: "Add Another") }
                 .buttonStyle(BracketButtonStyle(size: 12))
-                .disabled(folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(typedFolder.isEmpty || trustBlocks)
             }
         }
         // A folder dragged onto the sheet is the folder (a file: the one it is in); this Mac's only.
@@ -2117,17 +2120,18 @@ private struct RoomSheet: View {
     @ViewBuilder private var trustLine: some View {
         let box = trustBox
         if box != .hidden {
-            let on = box == .listed || (box == .open && trustTicked)
+            let on = NewSessionTrust.shownTicked(box, ticked: trustTicked)
+            let mine = NewSessionTrust.mayToggle(box, ticked: trustTicked)
             Button { trustTicked.toggle() } label: {
                 HStack(spacing: 8) {
-                    LookChoice(on: on, multi: true, size: 12.5).foregroundStyle(on && box == .open ? Color.signal : Look.ink2)
-                    Text("Trust This Folder").font(.system(size: 12.5)).foregroundStyle(box == .open ? Look.ink2 : Look.faint)
-                    if case .refused(let why) = box { Text(why).font(.system(size: 12)).foregroundStyle(Look.faint).lineLimit(1) }
+                    LookChoice(on: on, multi: true, size: 12.5).foregroundStyle(on && mine ? Color.signal : Look.ink2)
+                    Text("Trust This Folder").font(.system(size: 12.5)).foregroundStyle(mine ? Look.ink2 : Look.faint)
+                    if let why = NewSessionTrust.note(box) { Text(why).font(.system(size: 12)).foregroundStyle(Look.faint).lineLimit(1) }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(box != .open)
+            .disabled(!mine)
             .help(box == .listed ? "You trusted this folder before." : box == .open ? "Unticked, the agent asks about the folder itself when it starts." : "")
         }
     }
