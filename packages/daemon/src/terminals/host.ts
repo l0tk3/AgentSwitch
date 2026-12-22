@@ -322,6 +322,9 @@ export type CompanionLink = {
   /** Its turn ended on an error, where the companion hears it (OpenCode's `session.execution.failed`): what went wrong
    *  (`Error: …`). The turn ends as a failed one. */
   failed?(said: string, session?: string): void;
+  /** Its turn in `session` ended well, where the companion hears it (`session.execution.succeeded`): one over between
+   *  two looks was never seen at work. */
+  ended?(session: string): void;
 };
 
 /** pi's built-in tools under the names and fields the protected-path floor reads (Claude Code's); anything else, an
@@ -1684,7 +1687,10 @@ export class TerminalHost {
       session: (id) => { if (id && id !== s.agentSessionId) this.reported(s, id); },
       subagents: (list) => this.subagentsAre(s, list),
       writing: (w) => this.writes(s, w),
-      failed: (said, session) => { this.settleAll(s); this.noSubagents(s); this.turnEnded(s, false, said, true, false, session); this.setMainStatus(s, "idle"); this.handleFailure(s, said, false); },
+      // At rest by the looks: a turn none of them saw run, over by itself — not the end of the one before said again
+      // (review #4502).
+      ended: (session) => { if (s.mainStatus === "idle" && session === s.agentSessionId) { s.overTurnSeq = -1; this.over(s); } },
+      failed: (said, session) => { if (s.mainStatus === "idle" && session === s.agentSessionId) s.overTurnSeq = -1; this.settleAll(s); this.noSubagents(s); this.turnEnded(s, false, said, true, false, session); this.setMainStatus(s, "idle"); this.handleFailure(s, said, false); },
     });
   }
 
@@ -2550,6 +2556,7 @@ export class TerminalHost {
           const wantHold = wasBusy && hasAgyErr && this.o.autoRetry && (s.retryBudget === "ready" || s.retryTicket !== null);
           const handled = this.agyFailed(s, true, isErr && wasBusy, deferReset, wantHold);
           if (isErr && wasBusy && !handled) this.settleRetryTicket(s, "failed", true);
+          if (deferReset && !s.agyHolding && s.retryTicket === null) this.over(s);   // no retry can come
           // It leaves no program waiting: what a room has for it is typed in now that it rests (`say`), unless waiting
           // to auto-retry or holding for a late agy error step.
           if (wasBusy && !this.retryBusy(s) && !s.agyHolding && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
@@ -3237,7 +3244,7 @@ export class TerminalHost {
       s.agyPendingMail = false;
       s.agyHolding = false;
       if (wasHolding && s.retryTicket?.phase !== "pending") this.stripRetrying(s);
-      if (pendingOk && s.retryTicket?.phase !== "pending") this.settleRetryTicket(s, "succeeded");
+      if (pendingOk && s.retryTicket?.phase !== "pending") { this.settleRetryTicket(s, "succeeded"); if (s.mainStatus === "idle") this.over(s); }
       if (pendingFailed) this.settleRetryTicket(s, "failed", s.mainStatus === "idle");
       if (pendingMail && s.retryTicket?.phase !== "pending" && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
       return true;
@@ -3267,7 +3274,8 @@ export class TerminalHost {
     const text = typeof said === "string" ? said.replace(/\s+/g, " ").trim() : "";
     s.lastTurn = { at: this.o.now(), ok, line: text.slice(0, 400), byRoom: this.opts.turnByRoom?.(s.id) ?? false, session, turn: s.turnSeq };
     if (ok && !deferReset) this.settleRetryTicket(s, "succeeded");
-    if (ok) this.over(s);
+    // (Deferred: Antigravity's, whose error may come a moment after, and a retry with it.)
+    if (ok && !deferReset) this.over(s);
   }
 
   /** The main turn is over (`opts.turnOver`): told once of each turn. What is put in front of the agent after that is

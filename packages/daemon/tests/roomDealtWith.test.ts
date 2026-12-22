@@ -14,10 +14,10 @@ const closers: (() => unknown)[] = [];
 afterEach(async () => { for (const c of closers.splice(0)) await c(); });
 
 // No echo: what is typed in would stand in its input as the user's unsent words.
-const launcher: Launcher = () => ({ file: "/bin/sh", args: ["-c", "stty -echo; printf '❯ '; exec /bin/sleep 60"], env: { PATH: "/usr/bin:/bin" }, hooks: true });
+const launcher: Launcher = () => ({ file: "/bin/sh", args: ["-c", "stty -echo; printf '❯ \r\n> '; exec /bin/sleep 60"], env: { PATH: "/usr/bin:/bin" }, hooks: true });
 
 /** A room with one member at rest that was given message #1, and has begun its turn. */
-async function given(o: { kit: boolean; oc?: boolean; codex?: boolean; early?: Promise<void> }) {
+async function given(o: { kit: boolean; oc?: boolean; codex?: boolean; agy?: boolean; early?: Promise<void> }) {
   const links = new Map<string, CompanionLink>();
   const startFake: Launcher = req => {
     const plan = launcher(req);
@@ -48,7 +48,7 @@ async function given(o: { kit: boolean; oc?: boolean; codex?: boolean; early?: P
     return got;
   };
   const start = async () => {
-    const { id } = await host.spawn({ harness: o.oc ? "opencode" : o.codex ? "codex" : "claude-code", cwd: tmpdir() });
+    const { id } = await host.spawn({ harness: o.oc ? "opencode" : o.codex ? "codex" : o.agy ? "agy" : "claude-code", cwd: tmpdir() });
     await expect.poll(() => host.screenTail(id, 20).join("\n")).toContain("❯");
     if (!o.oc) await hook(id, "SessionStart", { source: "startup" });
     return id;
@@ -63,7 +63,9 @@ async function given(o: { kit: boolean; oc?: boolean; codex?: boolean; early?: P
   if (o.early) await expect.poll(receipt, { timeout: 4000 }).toBeNull();
   else await expect.poll(receipt, { timeout: 4000 }).toBe("delivered");
   if (o.early) { /* over already */ }
-  else if (o.oc) links.get(a)!.status("working"); else await hook(a, "UserPromptSubmit", { prompt: "[Room r · #1]" });
+  else if (o.oc) links.get(a)!.status("working");
+  else if (o.agy) await hook(a, "AgyStatus", { at: 1, agent_state: "working" });
+  else await hook(a, "UserPromptSubmit", { prompt: "[Room r · #1]" });
   /** Its session goes on in another terminal: what message #1 is there. */
   const goesOn = async () => {
     const b = await start();
@@ -191,4 +193,37 @@ it("another session's failure on OpenCode's server is not the end of this one's 
   const { a, receipt, links } = await given({ kit: false, oc: true });
   links.get(a)!.failed!("400 invalid request", "sess-other");
   expect(await receipt()).toBe("delivered");
+}, 20_000);
+
+// Over between two looks at its server, which never saw it run (review #4502).
+for (const how of ["failed", "ended well"]) {
+  it(`OpenCode's quick turn that ${how} is over by its server's own word`, async () => {
+    const { a, receipt, goesOn, another, links, typed } = await given({ kit: false, oc: true });
+    links.get(a)!.status("idle");
+    await another();
+    await expect.poll(() => receipt(2), { timeout: 4000 }).toBe("delivered");
+    if (how === "failed") links.get(a)!.failed!("400 bad request", "sess-a"); else links.get(a)!.ended!("sess-a");
+    expect(await receipt(2)).toBeNull();
+    await goesOn();
+    await new Promise((r) => setTimeout(r, 2300));
+    expect(typed).toEqual(["#1", "#2"]);
+  }, 20_000);
+}
+
+// Its error is found beside its word that it rests, and a retry is to come: not dealt with yet (review #4502).
+for (const state of ["idle", "error"]) {
+  it(`Antigravity's failed turn that is to be retried, said as ${state}`, async () => {
+    const { a, hook, receipt, host } = await given({ kit: false, agy: true });
+    (host as any).opts.agyError = () => ({ at: Date.now() + 10, text: "Error: 500 Internal error encountered" });
+    await hook(a, "AgyStatus", { at: 2, agent_state: state });
+    expect(host.lastTurn(a)?.retrying).toBe(true);
+    expect(await receipt()).toBe("delivered");
+  }, 20_000);
+}
+
+it("Antigravity's turn that ended well, once no error was found after it", async () => {
+  const { a, hook, receipt, host } = await given({ kit: false, agy: true });
+  (host as any).opts.agyError = () => null;
+  await hook(a, "AgyStatus", { at: 2, agent_state: "idle" });
+  await expect.poll(receipt, { timeout: 6000 }).toBeNull();
 }, 20_000);
