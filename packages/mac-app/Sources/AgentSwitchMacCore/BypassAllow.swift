@@ -2,17 +2,19 @@ import Foundation
 import Observation
 
 /// `GET|PUT /settings/terminals` → `{bypassAllow}` (docs/terminal-v0.md, user #4572, #4673): what Claude Code still asks
-/// about in Bypass is allowed for the user when the command shows no deletion. A node's own, off until switched on.
+/// about in Bypass is allowed for the user when the command is read whole, all it runs is known, and it shows no
+/// deletion. A node's own, off until switched on.
 public struct TerminalSettings: Codable, Equatable, Sendable {
     public var bypassAllow: Bool
     public init(bypassAllow: Bool) { self.bypassAllow = bypassAllow }
 }
 
 public enum BypassAllow {
-    /// What is found, not what is so: only the command's words are looked at (review #4685, #4687).
+    /// What is found, not what is so: a build it allows may delete (review #4687).
     public static let title = "Auto-Allow Commands With No Detected Deletion"
-    /// Said whether it is on or off: the user reads it before switching it on.
-    public static let says = "Claude Code still asks about some commands in Bypass. When this is on, AgentSwitch allows those where it finds no sign of deletion. It only looks at the command's text, so it can miss one. Overwritten files and what scripts do aren't checked."
+    /// As the service has it (docs/terminal-v0.md, `bypassAsk.ts`; lead #4690). Said whether it is on or off: the user
+    /// reads it before switching it on.
+    public static let says = "Claude Code still asks about some commands in Bypass. When this is on, AgentSwitch allows the ones it can read in full, if they only run programs it knows and show no deletion. Everything else still asks. Files can still be overwritten, and builds and tests do whatever the project has them do."
     public static let unread = "Couldn't read this setting: "
     /// Refused by the service.
     public static let unset = "Couldn't change this setting: "
