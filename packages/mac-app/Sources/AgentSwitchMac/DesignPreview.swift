@@ -431,6 +431,11 @@ enum DesignPreview {
         ])
         defer { AcpSection.demo = nil }
         try await renderSheet(Form { AcpSection() }.formStyle(.grouped).frame(width: 640, height: 420), model: model, appearance: appearance, to: file("settings-agents-acp"))
+        BypassAllowSection.demo = true
+        defer { BypassAllowSection.demo = nil }
+        let bypass = BypassAllowHolder()
+        bypass.demo(true)
+        try await renderSheet(Form { BypassAllowSection(holder: bypass) }.formStyle(.grouped).frame(width: 640, height: 200), model: model, appearance: appearance, to: file("settings-agents-bypass"))
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents"))
         model.loadDemoAgents(fresh: true)
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents-fresh"))

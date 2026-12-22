@@ -34,6 +34,8 @@ struct AgentsView: View {
     var profilesOnly = false
     @Environment(AppModel.self) private var model
     @Environment(\.profileNodeID) private var profileNodeID
+    @Environment(\.onScreen) private var onScreen
+    @State private var bypass = BypassAllowHolder()
     private var profileClient: DaemonClient { model.client(on: profileNodeID) }
     @State private var confirmRestart = false
     @State private var loadError: String?
@@ -136,6 +138,7 @@ struct AgentsView: View {
             }
             // Whether each one's new sessions run over ACP (acp-build/brief.md, user #145), on the node shown.
             AcpSection()
+            BypassAllowSection(holder: bypass)
             }
 
             if !profilesOnly {
@@ -188,6 +191,12 @@ struct AgentsView: View {
         }
         .environment(\.agentsAct, AgentsAct(local: !onNode, run: act))
         .task { await followNode() }
+        // Read again whenever the window is seen again: it may have been changed from another node.
+        .task(id: onScreen) {
+            guard !profilesOnly else { return }
+            if let demo = BypassAllowSection.demo { bypass.demo(demo); return }
+            if onScreen { await bypass.load(profileClient) }
+        }
         .task {
             model.refreshAgents()
             if !profilesOnly, !onNode { model.checkAgentUpdates() }
