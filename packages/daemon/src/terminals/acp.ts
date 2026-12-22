@@ -165,6 +165,8 @@ export type AcpPlanContext = {
   readonly binaries: Partial<Record<TerminalHarness, string>>;
   /** The terminal's own folder (launch.ts `<stateDir>/<id>`), for a file of its own. */
   readonly dir?: string;
+  /** Workspace paths to mark trusted in Antigravity's per-terminal ACP settings copy (review #4288). */
+  readonly agyTrust?: readonly string[];
 };
 
 /** OpenCode's configuration `file` (launch.ts) with its commands, edits and fetches asking — `*` first, what the file
@@ -224,13 +226,15 @@ function agySettingsDeny(args: readonly string[]): readonly string[] {
 }
 
 /** Merges the user's `<geminiDir>/antigravity-cli/settings.json` (read-only) with AgentSwitch's protected-path
- *  `permissions.deny` rules (appended after the user's own `deny`, preserving `allow`/`ask`/other keys) into a
- *  per-terminal `settings.json` (0600) under `<terminalDir>/agy-acp/`, and returns the `--cli_dir_name` relative path
- *  from `<geminiDir>/antigravity-cli`. Fails closed if the user's file exists but cannot be read or is malformed
- *  (lead #4262). */
-export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: readonly string[]): string {
+ *  `permissions.deny` rules (appended after the user's own `deny`, preserving `allow`/`ask`/other keys) and optional
+ *  `trustKeys` (`trustedWorkspaces`) into a per-terminal `settings.json` (0600) under `<terminalDir>/agy-acp/`, and
+ *  returns the `--cli_dir_name` relative path from the canonical `<geminiDir>/antigravity-cli` to the canonical
+ *  `<terminalDir>/agy-acp`. Fails closed if the user's file exists (including a dangling symlink) but cannot be read
+ *  or is malformed (lead #4262, review #4288). */
+export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: readonly string[], trustKeys: readonly string[] = []): string {
   if (!geminiDir) throw new Error("无法确定 agy 的数据目录，为保护敏感路径已拒绝启动 ACP");
-  const appDataDir = join(geminiDir, "antigravity-cli");
+  const canonGemini = canonicalPath(geminiDir);
+  const appDataDir = join(canonGemini, "antigravity-cli");
   const origFile = join(appDataDir, "settings.json");
   let base: Record<string, unknown> = {};
   let origExists = false;
@@ -279,9 +283,17 @@ export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: reado
   for (const rule of deny) {
     if (!seen.has(rule)) { seen.add(rule); mergedDeny.push(rule); }
   }
+  const merged: Record<string, unknown> = { ...base, ...(mergedDeny.length || base.permissions !== undefined ? { permissions: { ...userPerms, ...(mergedDeny.length ? { deny: mergedDeny } : {}) } } : {}) };
+  if (trustKeys.length) {
+    const had = base.trustedWorkspaces;
+    if (had === undefined || Array.isArray(had)) {
+      const list: unknown[] = [...(had ?? [])];
+      for (const k of trustKeys) if (!list.includes(k)) list.push(k);
+      merged.trustedWorkspaces = list;
+    }
+  }
   const cliDir = join(terminalDir, "agy-acp");
   mkdirSync(cliDir, { recursive: true, mode: 0o700 });
-  const merged = { ...base, permissions: { ...userPerms, deny: mergedDeny } };
   writeFileSync(join(cliDir, "settings.json"), `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
   const rel = relative(canonicalPath(appDataDir), canonicalPath(cliDir));
   if (!rel) throw new Error("agy ACP 终端配置目录不能与原配置目录相同");
@@ -313,17 +325,24 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       // Its own folder where the terminal names one (`--gemini_dir`, AgentSwitch's AGENTSWITCH_AGY_HOME): the same store.
       let geminiDirArg: string | null = null;
       for (const a of plan.args) {
-        if (a.startsWith("--gemini_dir=")) { cmd.push(a); geminiDirArg = a.slice("--gemini_dir=".length); }
+        if (a.startsWith("--gemini_dir=")) geminiDirArg = a.slice("--gemini_dir=".length);
       }
-      // Protected paths over ACP (user #4189, lead #4262): `agy acp` has no `--settings`, never calls client fs/terminal
-      // RPCs, and skips `session/request_permission` for in-cwd reads and in bypass mode. Pointing `--cli_dir_name` at a
-      // per-terminal folder under `ctx.dir` merges user `settings.json` (read-only) with our `permissions.deny` (0600,
-      // removed when the terminal ends) while keeping auth, conversations, brain, and MCP in `<geminiDir>`.
+      // Protected paths & per-terminal trust over ACP (user #4189, lead #4262, review #4288): `agy acp` has no
+      // `--settings`, never calls client fs/terminal RPCs, and skips `session/request_permission` for in-cwd reads and
+      // in bypass mode. Pointing `--cli_dir_name` at a per-terminal folder under `ctx.dir` merges user `settings.json`
+      // (read-only) with our `permissions.deny` and `trustedWorkspaces` (0600, removed when the terminal ends) while
+      // keeping auth, conversations, brain, and MCP in `<geminiDir>`. Canonicalizing `--gemini_dir` guarantees Go's
+      // lexical `filepath.Join(geminiDir, "antigravity-cli", cliDirName)` matches even across symlinks of different depth.
       const deny = agySettingsDeny(plan.args);
-      if (deny.length) {
+      const trustKeys = ctx.agyTrust ?? [];
+      if (deny.length || trustKeys.length) {
         if (!ctx.dir) throw new Error("agy ACP 需要终端专属目录来写入受保护路径规则");
-        const geminiDir = geminiDirArg || agyGeminiDir(env);
-        cmd.push(`--cli_dir_name=${agyAcpCliDir(geminiDir, ctx.dir, deny)}`);
+        const rawGemini = geminiDirArg || agyGeminiDir(env);
+        const canonGemini = canonicalPath(rawGemini);
+        if (geminiDirArg || canonGemini !== resolve(rawGemini)) cmd.push(`--gemini_dir=${canonGemini}`);
+        cmd.push(`--cli_dir_name=${agyAcpCliDir(canonGemini, ctx.dir, deny, trustKeys)}`);
+      } else if (geminiDirArg) {
+        cmd.push(`--gemini_dir=${resolve(geminiDirArg)}`);
       }
       // Its modes over ACP are default / accept-edits / plan (1.5.18): its own `auto` is refused there ("needs the OS
       // terminal sandbox"), so auto is accept-edits — edits without asking, a command still asks; bypass is no mode

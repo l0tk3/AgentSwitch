@@ -162,6 +162,15 @@ function repositoryRoot(dir: string): string | null {
 
 export type TrustOutcome = "written" | "already" | "skipped";
 
+/** The workspace paths to mark trusted for Antigravity CLI in `cwd` under `trusted`, or empty when `cwd` is not
+ *  trusted (used by `acp.ts` to populate `trustedWorkspaces` in the per-terminal settings copy without touching the
+ *  user's original `settings.json`, review #4288). */
+export function agyTrustKeys(cwd: string, trusted: readonly string[] | TrustList): string[] {
+  const list: TrustList = "folders" in trusted ? trusted : { folders: trusted, only: [] };
+  const root = trustedRootOf(cwd, list.folders) ?? (trustedAlone(cwd, list.only) || (list.opened && isAbsolute(cwd) && trustRefusal(cwd) === null) ? cwd : null);
+  return root ? [...new Set([safeReal(cwd), resolve(cwd)])] : [];
+}
+
 /** Before an agent starts in `cwd` with `env` (its config folder variables set): marks it trusted where the folder
  *  is on the list. Never throws. */
 export function pretrust(harness: TerminalHarness, cwd: string, env: Readonly<Record<string, string | undefined>>, trusted: readonly string[] | TrustList, log: (line: string) => void = (l) => console.error(l)): TrustOutcome | null {

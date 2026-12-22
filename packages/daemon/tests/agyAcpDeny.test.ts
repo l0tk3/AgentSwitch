@@ -8,17 +8,17 @@
  *    conversations stay in the original `<geminiDir>` and `/model` / `set_mode` do not mutate `settings.json`. */
 
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { acpPlan, agyAcpCliDir } from "../src/terminals/acp.js";
 import type { AcpSpec } from "../src/terminals/acpDriver.js";
 import { agyDenyRules, agySettings } from "../src/terminals/agy.js";
 import type { LaunchRequest } from "../src/terminals/host.js";
-import { ACP_DRIVER } from "../src/terminals/launch.js";
+import { ACP_DRIVER, agentLauncher } from "../src/terminals/launch.js";
 import { forgetTerminalFiles } from "../src/terminals/stateFiles.js";
 
 const INSTALLED_AGY = join(homedir(), ".local", "bin", "agy");
@@ -139,12 +139,95 @@ describe("agyAcpCliDir & acpPlan protected-path merging (#4262)", () => {
       { ...ctx, dir: termDir },
     );
     const spec = JSON.parse(plan.env.AGENTSWITCH_ACP_SPEC!) as AcpSpec;
-    expect(spec.command).toContain(`--gemini_dir=${geminiDir}`);
+    expect(spec.command).toContain(`--gemini_dir=${realpathSync(root)}/自定义 配置/.gemini`);
     const flag = spec.command.find((a) => a.startsWith("--cli_dir_name="))!;
     expect(flag).toBeTruthy();
     const rel = flag.slice("--cli_dir_name=".length);
     expect(realpathSync(resolve(join(geminiDir, "antigravity-cli"), rel))).toBe(realpathSync(join(termDir, "agy-acp")));
     expect(spec.command).toContain("--dangerously-skip-permissions");
+  });
+
+  it("through agentLauncher: keeps original settings.json read-only on trust, handles dangling symlinks, relative AGY_HOME, and symlinked geminiDir of different depth (review #4288)", () => {
+    const setup = (opts: { relativeHome?: boolean; symlinkGemini?: boolean } = {}) => {
+      const root = realpathSync(makeTmp("as-agy-launch-acp-"));
+      const cwd = join(root, "work", "sub");
+      const stateDir = join(root, "terminals");
+      const realG = opts.symlinkGemini ? join(root, "deep", "nested", "配置 1") : join(root, "配置 1");
+      const g = opts.symlinkGemini ? join(root, "link-g") : realG;
+      const app = join(realG, "antigravity-cli");
+      const orig = join(app, "settings.json");
+      const copy = join(stateDir, "abcdef01", "agy-acp", "settings.json");
+      for (const d of [cwd, app]) mkdirSync(d, { recursive: true });
+      if (opts.symlinkGemini) symlinkSync(realG, g);
+      const launch = agentLauncher({
+        binaries: { agy: "/bin/agy" },
+        hookUrl: () => "http://127.0.0.1:1",
+        stateDir,
+        env: { PATH: "/usr/bin", HOME: root, AGENTSWITCH_AGY_HOME: opts.relativeHome ? relative(process.cwd(), g) : g },
+        trustedFolders: () => ({ folders: [], only: [], opened: true }),
+        protected: { roots: [join(root, "secret")], exempt: [] },
+        acp: () => ["/bin/agy", "acp"],
+      });
+      return { orig, copy, realG, cwd, run: (trust = true) => launch({ harness: "agy", cwd, mode: "manual", hookToken: "tok", id: "abcdef01", ...(trust ? {} : { trust: false as const }) }) };
+    };
+
+    // 1. Original stays read-only even when cwd is trusted; trust goes into per-terminal copy only.
+    {
+      const { orig, copy, cwd, run } = setup();
+      const original = JSON.stringify({ theme: "dark", permissions: { ask: ["command(ls)"] } });
+      writeFileSync(orig, original);
+      run(true);
+      expect(JSON.parse(readFileSync(copy, "utf8")).trustedWorkspaces).toContain(cwd);
+      expect(readFileSync(orig, "utf8")).toBe(original);
+    }
+    // 2. Does not create original settings.json just to trust a folder.
+    {
+      const { orig, run } = setup();
+      run(true);
+      expect(existsSync(orig)).toBe(false);
+    }
+    // 3. Refused launch (malformed permissions) never mutates original settings.json.
+    {
+      const { orig, run } = setup();
+      const original = JSON.stringify({ permissions: { deny: 123 } });
+      writeFileSync(orig, original);
+      expect(() => run(true)).toThrow();
+      expect(readFileSync(orig, "utf8")).toBe(original);
+    }
+    // 4. Dangling symlink at original settings.json fails closed without repairing it.
+    {
+      const { orig, run } = setup();
+      symlinkSync(`${orig}.missing`, orig);
+      expect(() => run(true)).toThrow();
+      expect(existsSync(orig)).toBe(false);
+    }
+    // 5. Relative AGENTSWITCH_AGY_HOME resolves to the exact same absolute path in both daemon and driver.
+    {
+      const { cwd, realG, copy, run } = setup({ relativeHome: true });
+      const plan = run(false);
+      const command = (JSON.parse(plan.env.AGENTSWITCH_ACP_SPEC!) as AcpSpec).command;
+      const flag = (prefix: string) => command.find((a) => a.startsWith(prefix))!.slice(prefix.length);
+      const home = resolve(cwd, flag("--gemini_dir="));
+      expect(home).toBe(realG);
+      expect(resolve(home, "antigravity-cli", flag("--cli_dir_name="), "settings.json")).toBe(copy);
+    }
+    // 6. Symlinked geminiDir of different depth canonicalizes --gemini_dir so lexical filepath.Join lands on copy.
+    {
+      const { cwd, realG, copy, run } = setup({ symlinkGemini: true });
+      const plan = run(false);
+      const command = (JSON.parse(plan.env.AGENTSWITCH_ACP_SPEC!) as AcpSpec).command;
+      const flag = (prefix: string) => command.find((a) => a.startsWith(prefix))!.slice(prefix.length);
+      const home = resolve(cwd, flag("--gemini_dir="));
+      expect(home).toBe(realG);
+      expect(resolve(home, "antigravity-cli", flag("--cli_dir_name="), "settings.json")).toBe(copy);
+    }
+    // 7. Untrusted folder (trust: false) stays out of both settings files.
+    {
+      const { orig, copy, run } = setup();
+      run(false);
+      expect(existsSync(orig)).toBe(false);
+      expect(JSON.parse(readFileSync(copy, "utf8")).trustedWorkspaces).toBeUndefined();
+    }
   });
 
   it("fails closed when user settings.json is unreadable, invalid JSON, or has malformed permissions", () => {

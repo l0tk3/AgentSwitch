@@ -16,9 +16,9 @@ import { homedir } from "node:os";
 import { codexLayerArgs, codexNamesOwnProfile, codexTakesLayer } from "./codexLayer.js";
 import { CODEX_DAYBREAK_FEATURE } from "../harness/codexFeatures.js";
 import { OpenCodeCompanion } from "./opencodeTerminal.js";
-import { pretrust, trustsFolder, type TrustList } from "./trustedFolders.js";
+import { agyTrustKeys, pretrust, trustsFolder, type TrustList } from "./trustedFolders.js";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { which } from "../util/which.js";
 import { fileURLToPath } from "node:url";
 import { CODEX_FILE_STORE } from "./signIn.js";
@@ -348,7 +348,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
   const heldServer = (dir: string, id: string) => (opts.holding ? { held: { holding: opts.holding, socket: join(dir, "serve.sock"), unit: `agentswitch-term-${id}-serve` } } : {});
   // The browser session made for the plan being made (a launch is synchronous).
   let minted: BridgeCommand["minted"] | null = null;
-  const plans = (req: LaunchRequest): LaunchPlan => {
+  const plans = (req: LaunchRequest, overAcp: boolean): LaunchPlan => {
     const file = opts.binaries[req.harness];
     if (!file) throw new Error(`${req.harness} is not installed on this Mac`);
     const dir = join(opts.stateDir, req.id);
@@ -608,7 +608,9 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         if (req.gate) env.AGY_CA_CERT = req.gate.ca;
         // No look for a new version of its own at start (user #460): it starts an updater with every launch.
         env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-        if (opts.trustedFolders) pretrust("agy", req.cwd, env, trustFor(req, opts.trustedFolders()));
+        // Over ACP, never mutate the user's original settings.json: trust is merged into the per-terminal copy in
+        // `acpPlan` after validating the original read-only (review #4288).
+        if (!overAcp && opts.trustedFolders) pretrust("agy", req.cwd, env, trustFor(req, opts.trustedFolders()));
         // The Chat Room's tools: an entry of ours in its own MCP configuration (agy.ts), looked for now. Its servers
         // get its own environment, the terminal's three variables with it.
         opts.agyMcp?.();
@@ -619,8 +621,9 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // Google's own.
         const args = ["--settings", JSON.stringify({ ...agySettings(req.mode, `${hookCommand} agy`, agyDenyRules(opts.protected, env.HOME ?? "")), ...(req.api ? { modelProvider: "gemini" } : {}) })];
         if (req.api?.baseUrl) env.GOOGLE_GEMINI_BASE_URL = req.api.baseUrl;
-        // A home other than `~/.gemini` (AgentSwitch's own variable: tests, probes): the program's own flag for it.
-        if (env[AGY_HOME_VAR]?.trim()) args.unshift(`--gemini_dir=${env[AGY_HOME_VAR]!.trim()}`);
+        // A home other than `~/.gemini` (AgentSwitch's own variable: tests, probes): the program's own flag for it,
+        // resolved to an absolute path so child processes in `req.cwd` read the same directory as the daemon (#4288).
+        if (env[AGY_HOME_VAR]?.trim()) args.unshift(`--gemini_dir=${resolve(env[AGY_HOME_VAR]!.trim())}`);
         // The level is part of the model's id; without a model, `--effort` (harness/efforts.ts). Neither is saved.
         const named = effortArgs("agy", req.effort, req.model ?? req.api?.model);
         if (named.model) args.push("--model", named.model);
@@ -640,13 +643,14 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
   };
   return (req: LaunchRequest): LaunchPlan => {
     minted = null;
-    const own = plans(req);
-    const made = minted ? { ...own, browser: minted } : own;
     // Over ACP where the agent's switch is on (docs/acp-v0.md): the same environment, AgentSwitch's driver as the
     // program. A fork, a sign-in, and `claude attach` are the agent's own screen's: ACP has none of them (review #3682).
     const acp = req.fork || req.signIn || req.attachedBg ? null : opts.acp?.(req.harness) ?? null;
+    const own = plans(req, acp !== null);
+    const made = minted ? { ...own, browser: minted } : own;
     if (!acp) return made;
-    return acpPlan(req, made, acp, { node, driver: opts.acpDriver ?? ACP_DRIVER, hookScript: script, roomKitScript: opts.roomKitScript ?? ROOM_KIT_SCRIPT, binaries: opts.binaries, dir: join(opts.stateDir, req.id) });
+    const agyTrust = req.harness === "agy" && opts.trustedFolders ? agyTrustKeys(req.cwd, trustFor(req, opts.trustedFolders())) : undefined;
+    return acpPlan(req, made, acp, { node, driver: opts.acpDriver ?? ACP_DRIVER, hookScript: script, roomKitScript: opts.roomKitScript ?? ROOM_KIT_SCRIPT, binaries: opts.binaries, dir: join(opts.stateDir, req.id), ...(agyTrust?.length ? { agyTrust } : {}) });
   };
 }
 
