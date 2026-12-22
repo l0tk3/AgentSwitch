@@ -95,7 +95,7 @@ internal fun ClashServiceSection(clash: ClashModel, view: ClashView, service: Cl
         }
         nodes.forEachIndexed { i, node ->
             val isFirst = first && i == 0
-            SwipeRow({ clash.setNodes(service, nodes.filterIndexed { j, _ -> j != i }) }) {
+            SwipeRow({ clash.removeNode(service, node) }) {
                 ServiceRow(
                     node, ClashText.delay(delays, node), chosen = if (live) state?.now == node else null,
                     gone = state?.missing?.contains(node) ?: false, first = isFirst,
@@ -172,13 +172,13 @@ internal fun ClashNodesScreen(clash: ClashModel, service: ClashService) {
                             if (view?.state(service)?.missing?.contains(node) == true) Text("Gone", color = Theme.waiting, style = mono(12))
                             Text(ClashText.delay(delays, node), color = Theme.secondaryInk, style = mono(12), maxLines = 1)
                             if (editing) {
-                                EditGlyph("↑", "上移", enabled = i > 0) { clash.setNodes(service, chosen.toMutableList().apply { add(i - 1, removeAt(i)) }) }
-                                EditGlyph("↓", "下移", enabled = i < chosen.size - 1) { clash.setNodes(service, chosen.toMutableList().apply { add(i + 1, removeAt(i)) }) }
-                                EditGlyph("×", "移除", enabled = true) { clash.setNodes(service, chosen.filterIndexed { j, _ -> j != i }) }
+                                EditGlyph("↑", "上移", enabled = i > 0) { clash.moveNode(service, node, -1) }
+                                EditGlyph("↓", "下移", enabled = i < chosen.size - 1) { clash.moveNode(service, node, 1) }
+                                EditGlyph("×", "移除", enabled = true) { clash.removeNode(service, node) }
                             }
                         }
                     }
-                    if (editing) row() else SwipeRow({ clash.setNodes(service, chosen.filterIndexed { j, _ -> j != i }) }) { row() }
+                    if (editing) row() else SwipeRow({ clash.removeNode(service, node) }) { row() }
                 }
             }
         }
@@ -186,7 +186,7 @@ internal fun ClashNodesScreen(clash: ClashModel, service: ClashService) {
             all.forEachIndexed { i, node ->
                 val on = node in chosen
                 val delay = ClashText.delay(delays, node)
-                FormRow(first = i == 0, onClick = { clash.setNodes(service, if (on) chosen.filter { it != node } else chosen + node) }) {
+                FormRow(first = i == 0, onClick = { if (on) clash.removeNode(service, node) else clash.addNode(service, node) }) {
                     ChoiceMark(on, box = true)
                     Text(node, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(delay, color = if (delay == "Timeout") Theme.waiting else Theme.secondaryInk, style = mono(12), maxLines = 1)

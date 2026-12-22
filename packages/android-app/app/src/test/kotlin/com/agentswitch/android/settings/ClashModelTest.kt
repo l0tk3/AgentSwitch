@@ -2,6 +2,9 @@ package com.agentswitch.android.settings
 
 import com.agentswitch.kit.api.APIEndpoint
 import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.ClashService
+import com.agentswitch.kit.api.ClashSettings
+import com.agentswitch.kit.api.ClashTemplate
 import com.agentswitch.kit.api.ClashView
 import com.agentswitch.kit.api.EndpointKind
 import com.agentswitch.kit.api.FixedEndpoint
@@ -9,12 +12,14 @@ import com.agentswitch.kit.api.HTTPRequest
 import com.agentswitch.kit.api.HTTPResponse
 import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.api.setClashNode
+import com.agentswitch.kit.api.updateClashSubscription
 import com.agentswitch.kit.support.KitJson
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -70,15 +75,89 @@ class ClashModelTest {
     }
 
     @Test
-    fun twoChangesAnsweredTheOtherWayRoundShowTheLater() = run { mac, clash ->
-        clash.run { it.setClashNode("a", off = true) }
+    fun aChangeIsSentWhenTheOneBeforeItIsAnswered() = run { mac, clash ->
+        clash.fetch { it.updateClashSubscription("ab") }
         until { mac.asked.size == 2 }
         clash.run { it.setClashNode("b", off = true) }
+        settle()
+        assertEquals(2, mac.asked.size)
+        mac.asked[1].complete("updated")
         until { mac.asked.size == 3 }
+        assertEquals("updated", clash.view?.version)
         mac.asked[2].complete("both")
-        until { clash.view?.version == "both" }
-        mac.asked[1].complete("only a")
         until { !clash.busy }
         assertEquals("both", clash.view?.version)
+    }
+
+    /** A Mac that keeps what it is sent; the first change waits for [hold], and those in [refused] (by number) fail. */
+    private class Keeping(private val refused: Set<Int> = emptySet()) : HTTPTransport {
+        var settings = ClashDemo.view().settings
+        val hold = CompletableDeferred<Unit>()
+        var changes = 0
+        val api = AgentSwitchAPI(endpoints = FixedEndpoint(APIEndpoint(host = "192.0.2.1", port = 4713, kind = EndpointKind.Lan)), transport = this, token = "fake")
+        override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+            val path = java.net.URI(request.url).path
+            if (path != "/clash") {
+                val mine = ++changes
+                if (mine == 1) hold.await()
+                if (mine in refused) return """{"error":"refused $mine"}""".toByteArray() to HTTPResponse(400, emptyMap())
+                if (path == "/clash/settings") settings = KitJson.decodeFromString(ClashSettings.serializer(), String(request.body!!))
+            }
+            return KitJson.encodeToString(ClashView.serializer(), ClashDemo.view().copy(settings = settings)).toByteArray() to HTTPResponse(200, emptyMap())
+        }
+        override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T = error("not used")
+    }
+
+    private suspend fun settle() { repeat(20) { yield() } }
+
+    private fun keeping(mac: Keeping, block: suspend CoroutineScope.(ClashModel) -> Unit) = runBlocking {
+        withTimeout(5000) {
+            val clash = ClashModel(this, mac.api, {})
+            clash.load()
+            block(clash)
+        }
+    }
+
+    @Test
+    fun changesAskedInARowAreAllKept() {
+        val mac = Keeping()
+        val before = mac.settings
+        keeping(mac) { clash ->
+            clash.change { it.copy(direct = it.direct + "example.test") }
+            clash.change { it.copy(dns = it.dns.copy(on = !before.dns.on)) }
+            clash.addNode(ClashService.Claude, "one")
+            clash.addNode(ClashService.Claude, "two")
+            clash.moveNode(ClashService.Claude, "two", -1)
+            val kept = async { clash.keep(ClashTemplate.Block, "DOMAIN-SUFFIX,ads.test") }
+            settle()
+            assertEquals(1, mac.changes)
+            mac.hold.complete(Unit)
+            assertEquals(null, kept.await())
+            until { !clash.busy }
+            assertEquals(before.direct + "example.test", mac.settings.direct)
+            assertEquals(!before.dns.on, mac.settings.dns.on)
+            assertEquals(before[ClashService.Claude].nodes + listOf("two", "one"), mac.settings[ClashService.Claude].nodes)
+            assertEquals(listOf("DOMAIN-SUFFIX,ads.test"), mac.settings.templates[ClashTemplate.Block].rules)
+            assertEquals(mac.settings, clash.view?.settings)
+        }
+    }
+
+    @Test
+    fun aFailureIsNotClearedByAChangeAskedBeforeItWasSaid() {
+        val mac = Keeping(refused = setOf(2))
+        keeping(mac) { clash ->
+            clash.fetch { it.updateClashSubscription("ab") }
+            clash.run { it.setClashNode("a", off = true) }
+            clash.run { it.setClashNode("b", off = true) }
+            settle()
+            mac.hold.complete(Unit)
+            until { !clash.busy }
+            assertEquals("refused 2", clash.error)
+            // One asked for after it was said clears it.
+            clash.run { it.setClashNode("a", off = true) }
+            settle()
+            until { !clash.busy }
+            assertEquals(null, clash.error)
+        }
     }
 }

@@ -22,6 +22,8 @@ import com.agentswitch.kit.support.KitJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
 
 /** The sample Clash data (`DemoData`'s JSON) decoded into the kit's types. */
@@ -79,25 +81,38 @@ class ClashModel(
     /** Something of the page's own is under way: a poll leaves it alone. */
     val busy: Boolean get() = fetching || testing.isNotEmpty() || testingAll || checking || writing > 0
 
-    /** The changes sent, how many are on their way, and the latest whose answer is shown. */
+    /** The changes asked for, how many of them are not answered yet, and the one being sent. */
     private var sent = 0
     private var writing = 0
-    private var shown = 0
+    private val turn = Mutex()
+
+    /** How many failures were said: what goes well clears only those from before it was asked for. */
+    private var said = 0
+
+    private fun wentWell(since: Int) { if (said == since) error = null }
 
     /**
-     * What a change left on the Mac is shown, unless a later change's answer already is: two asked one after the other
-     * (nodes switched off in a row) may be answered in the other order.
+     * One change after another, in the order they were asked for: the next is sent when the one before it is answered,
+     * so what the Mac answered last is what it has. [work] makes its request when its turn comes, from the [view] of
+     * then; null: there was nothing to change.
      */
-    private suspend fun write(work: suspend () -> ClashView) {
-        val mine = ++sent
+    private suspend fun write(work: suspend () -> ClashView?) {
+        val heard = said
+        sent += 1
         writing += 1
         try {
-            val now = work()
-            if (mine > shown) { shown = mine; view = now }
-            error = null
+            turn.withLock { work()?.let { view = it } }
+            wentWell(heard)
         } finally {
             writing -= 1
         }
+    }
+
+    /** The settings as they are when the turn comes, with one thing changed. */
+    private suspend fun save(api: AgentSwitchAPI, edit: (ClashSettings) -> ClashSettings) = write {
+        val now = view?.settings
+        val next = now?.let(edit)
+        if (next == null || next == now) null else api.saveClash(next)
     }
 
     suspend fun load() {
@@ -115,11 +130,12 @@ class ClashModel(
         // A change on its way, or sent while this was read: what it leaves is shown, not what was there before it.
         val before = sent
         val still = writing == 0
+        val heard = said
         try {
             val now = api.clash()
             if (view == null || (still && sent == before)) {
                 view = now
-                error = null
+                wentWell(heard)
             }
         } catch (e: CancellationException) {
             throw e
@@ -165,17 +181,32 @@ class ClashModel(
         }
     }
 
-    /** The settings with one thing changed, kept by the Mac at once. */
+    /**
+     * One thing of the settings changed, kept by the Mac at once. [edit] is given the settings as they are when its
+     * turn comes, which may be later than the press: it says what to change in them, not what they were on the screen.
+     */
     fun change(edit: (ClashSettings) -> ClashSettings) {
-        val now = view?.settings ?: return
-        val next = edit(now)
-        if (next == now) return
-        if (api == null && demo) view = ClashDemo.view(next)
-        run { it.saveClash(next) }
+        val api = api
+        if (api == null) {
+            if (demo) view?.settings?.let { view = ClashDemo.view(edit(it)) }
+            return
+        }
+        launchSaying { save(api, edit) }
     }
 
-    /** A service's chosen nodes replaced. */
-    fun setNodes(service: ClashService, nodes: List<String>) = change { it.with(service, ClashServiceNodes(nodes)) }
+    /** A service's chosen nodes changed, from those chosen when the turn comes (see [change]). */
+    fun editNodes(service: ClashService, edit: (List<String>) -> List<String>) =
+        change { it.with(service, ClashServiceNodes(edit(it[service].nodes))) }
+
+    fun addNode(service: ClashService, node: String) = editNodes(service) { if (node in it) it else it + node }
+
+    fun removeNode(service: ClashService, node: String) = editNodes(service) { nodes -> nodes.filter { it != node } }
+
+    /** One place up (-1) or down (1) among the chosen. */
+    fun moveNode(service: ClashService, node: String, by: Int) = editNodes(service) { nodes ->
+        val to = nodes.indexOf(node) + by
+        if (node !in nodes || to !in nodes.indices) nodes else (nodes - node).toMutableList().apply { add(to, node) }
+    }
 
     fun select(service: ClashService, node: String?) = run { it.selectClash(service, node) }
 
@@ -183,11 +214,12 @@ class ClashModel(
         val api = api ?: return
         if (service in testing) return
         testing = testing + service
+        val heard = said
         scope.launch {
             try {
                 val tried = api.clashDelays(service, all)
                 delays = delays + (service to ((delays[service] ?: emptyMap()) + tried))
-                error = null
+                wentWell(heard)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -202,10 +234,11 @@ class ClashModel(
         val api = api ?: return
         if (testingAll) return
         testingAll = true
+        val heard = said
         scope.launch {
             try {
                 allDelays = api.clashDelays()
-                error = null
+                wentWell(heard)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -220,10 +253,11 @@ class ClashModel(
         val api = api ?: return
         if (checking) return
         checking = true
+        val heard = said
         scope.launch {
             try {
                 checked = api.checkClash()
-                error = null
+                wentWell(heard)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -240,15 +274,15 @@ class ClashModel(
      */
     suspend fun keep(template: ClashTemplate?, text: String?): String? {
         val api = api
-        val settings = view?.settings
-        if (api == null || settings == null) return "还没有读到设置"
-        val next = if (template != null) {
-            settings.copy(templates = settings.templates.with(template, settings.templates[template].copy(rules = text?.let(ClashText::lines))))
-        } else {
-            settings.copy(dns = settings.dns.copy(text = text))
-        }
+        if (api == null || view == null) return "还没有读到设置"
         return try {
-            write { api.saveClash(next) }
+            save(api) { settings ->
+                if (template != null) {
+                    settings.copy(templates = settings.templates.with(template, settings.templates[template].copy(rules = text?.let(ClashText::lines))))
+                } else {
+                    settings.copy(dns = settings.dns.copy(text = text))
+                }
+            }
             null
         } catch (e: CancellationException) {
             throw e
@@ -260,6 +294,7 @@ class ClashModel(
 
     private fun say(e: Exception) {
         failed(e)
+        said += 1
         error = e.message ?: e.javaClass.simpleName
     }
 }

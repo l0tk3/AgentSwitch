@@ -76,7 +76,8 @@ fun ClashScreen() {
     val demo = LocalDemo.current
     val screen = LocalDemoScreen.current
     val api = model.api
-    val clash = remember(api) { ClashModel(model.scope, api, { model.handle(it) }, demo) }
+    // What an earlier Mac still answers (a lost pairing, say) is not said of the one that is connected now.
+    val clash = remember(api) { ClashModel(model.scope, api, { if (model.api === api) model.handle(it) }, demo) }
     var confirmRemove by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     val openaiAnchor = remember { BringIntoViewRequester() }
@@ -281,7 +282,7 @@ private fun DirectSection(clash: ClashModel, view: ClashView, anchor: BringIntoV
     }
     FormSection("Go Direct") {
         view.settings.direct.forEachIndexed { i, address ->
-            SwipeRow({ clash.change { it.copy(direct = it.direct.filterIndexed { j, _ -> j != i }) } }) {
+            SwipeRow({ clash.change { it.copy(direct = it.direct - address) } }) {
                 FormRow(first = i == 0) { Text(address, color = Theme.ink, style = code(14), maxLines = 1) }
             }
         }
