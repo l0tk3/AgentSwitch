@@ -32,6 +32,7 @@ import com.agentswitch.kit.api.deleteRoom
 import com.agentswitch.kit.api.markRoomRead
 import com.agentswitch.kit.api.pokeRoom
 import com.agentswitch.kit.api.RoomClear
+import com.agentswitch.kit.api.clearedUpTo
 import com.agentswitch.kit.api.RoomDeedKind
 import com.agentswitch.kit.api.RoomPicks
 import com.agentswitch.kit.api.putRoomFile
@@ -146,10 +147,20 @@ class RoomsStore(
     /** Told what the user should know of what went without their asking. */
     var notice: (String) -> Unit = {}
 
+    /** Told of each clearing, for what is shown of a room outside this store (notifications, pictures). */
+    var onCleared: (room: String, upTo: Int) -> Unit = { _, _ -> }
+
     /** [room]'s messages up to [upTo] were cleared (user #4555): what the lists and the line out hold of them goes, once. */
     fun cleared(room: String, upTo: Int?) {
         if (upTo == null || upTo <= (clearings[room] ?: -1)) return
         clearings[room] = upTo
+        // From the disk first: the app may be gone before the Mac is read again.
+        api()?.cache?.cleared(room, upTo)
+        list?.let { had ->
+            val left = had.clearedUpTo(room, upTo)
+            if (left != had) { list = left; etag = null; onList?.invoke(left) }
+        }
+        onCleared(room, upTo)
         followed = followed.filterNot(::gone)
         followedRead = false
         attention = attention?.let(::current)
@@ -662,6 +673,7 @@ class RoomPageModel(
         val asked = timeline
         return try {
             val page = api.roomMessages(id, before = first, limit = 200, main = true).messages
+            if (past) return false
             // The page started over meanwhile (review #2759): what was above its old first is not above its first now.
             if (asked != timeline) return false
             keep(page)
@@ -669,7 +681,7 @@ class RoomPageModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (asked == timeline) error = e.message ?: e.javaClass.simpleName
+            if (asked == timeline && !past) error = e.message ?: e.javaClass.simpleName
             false
         } finally {
             loadingOlder = false
@@ -710,7 +722,8 @@ class RoomPageModel(
         } catch (e: Exception) {
             return if (jump == jumps) failed else Went.Late
         }
-        if (jump != jumps) return Went.Late
+        if (jump != jumps || past) return Went.Late
+        cleared(clearedElsewhere())
         if (RoomClear.gone(seq, clearedUpTo)) return cleared
         if (found == null) return Went.Said("没有 #$seq 这条消息")
         if (found.deleted) return Went.Said("#$seq 已删除")
@@ -729,7 +742,8 @@ class RoomPageModel(
             } catch (e: Exception) {
                 return if (jump == jumps) failed else Went.Late
             }
-            if (jump != jumps) return Went.Late
+            if (jump != jumps || past) return Went.Late
+            cleared(clearedElsewhere())
             if (RoomClear.gone(seq, clearedUpTo)) return cleared
             // The page started over meanwhile (review #2759): read on from where it is now.
             if (asked != timeline) continue
@@ -816,15 +830,20 @@ class RoomPageModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: APIError.Http) {
+                if (past) return
                 // A later read's answer taken already (review #2755, #2760): this one's failure is not the page's.
                 if (!reads.failed(ask)) return
                 if (e.status == 404) gone = true else error = e.message
                 return
             } catch (e: Exception) {
-                if (!reads.failed(ask)) return
+                if (past || !reads.failed(ask)) return
                 error = e.message ?: e.javaClass.simpleName
                 return
             }
+            // Another Mac was chosen while it was asked: what is said of clearings and sent messages by now is that one's
+            // (review #4613). And a clearing the list told of meanwhile stands over this answer.
+            if (past) return
+            cleared(clearedElsewhere())
             when (val take = reads.took(ask, fresh, detail)) {
                 // Late: nothing, not even the error cleared nor the room marked read.
                 RoomReads.Take.Late -> return
@@ -864,12 +883,14 @@ class RoomPageModel(
     suspend fun loadFiles(api: AgentSwitchAPI?) {
         if (api == null || past) return
         try {
-            files = api.roomFiles(id)
+            val listed = api.roomFiles(id)
+            if (past) return
+            files = listed
             filesError = null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            filesError = e.message ?: e.javaClass.simpleName
+            if (!past) filesError = e.message ?: e.javaClass.simpleName
         }
     }
 
@@ -937,6 +958,7 @@ class RoomPageModel(
         poking = seq
         val missed = ArrayList<String>()
         for (handle in waiting) {
+            if (past) break
             try {
                 api.pokeRoom(id, handle).filter { !it.given }.forEach { missed += "没戳到 @${it.handle}：${it.why ?: "没有给到"}" }
             } catch (e: CancellationException) {
@@ -948,7 +970,7 @@ class RoomPageModel(
         reads.forget()
         refresh(api)
         poking = null
-        if (missed.isNotEmpty()) error = missed.joinToString("\n")
+        if (missed.isNotEmpty() && !past) error = missed.joinToString("\n")
     }
 
     /** What the user is asked about before it is done to these messages, as they were when it was asked. */

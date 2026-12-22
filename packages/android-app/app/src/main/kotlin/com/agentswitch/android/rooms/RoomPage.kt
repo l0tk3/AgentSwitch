@@ -502,14 +502,14 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             message = RoomPicks.asks(kind, going.size, asking.back), actions = listOf(action(kind)),
         )
         val m = going.first()
-        val toMembers = RoomPicks.offers(RoomDeedKind.Tell, going)
+        val toMembers = RoomPicks.offers(RoomDeedKind.Tell, going, asking.back)
         PixelBox(
             head = "删除 #${m.seq}", tone = PixelBox.Tone.Red, cancel = "取消",
             message = "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到；已经收到的成员看过了，删不掉它记得的内容" +
                 (if (toMembers) "——选「删除并告诉成员」会发一句让它们忽略这条。" else "。") +
-                (if (m.recallable) "「撤回并退回成员」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动），退不回的成员会收到一句让它忽略。" + RoomPicks.goBack(asking.back).orEmpty() else ""),
+                (if (RoomPicks.offers(RoomDeedKind.Recall, going, asking.back)) "「撤回并退回成员」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动），退不回的，看过这条的会收到一句让它忽略。" + RoomPicks.goBack(asking.back).orEmpty() else ""),
             // 撤回 (user #288; on the phone #888): the members taken back to before it, where they can be.
-            actions = listOf(RoomDeedKind.Delete, RoomDeedKind.Tell, RoomDeedKind.Recall).filter { RoomPicks.offers(it, going) }.map(::action),
+            actions = listOf(RoomDeedKind.Delete, RoomDeedKind.Tell, RoomDeedKind.Recall).filter { RoomPicks.offers(it, going, asking.back) }.map(::action),
         )
     }
 }
@@ -521,6 +521,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
 @Composable
 private fun PickBar(model: RoomPageModel, deed: RoomDeed?) {
     val picked = model.picked
+    val back = model.detail?.let { RoomPicks.takenBack(it, picked) }.orEmpty()
     val running = deed?.takeIf { it.running }
     Column(Modifier.fillMaxWidth().background(Theme.base)) {
         HairRule()
@@ -536,7 +537,7 @@ private fun PickBar(model: RoomPageModel, deed: RoomDeed?) {
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (kind in listOf(RoomDeedKind.Delete, RoomDeedKind.Tell, RoomDeedKind.Recall)) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (running?.kind == kind) BrailleSpinner(color = Theme.secondaryInk)
-                    SquareButton(kind.word, { model.ask(picked, kind) }, destructive = true, expand = false, enabled = running == null && RoomPicks.offers(kind, picked))
+                    SquareButton(kind.word, { model.ask(picked, kind) }, destructive = true, expand = false, enabled = running == null && RoomPicks.offers(kind, picked, back))
                 }
             }
         }

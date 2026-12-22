@@ -87,9 +87,10 @@ class Notifier(context: Context) {
 
     /**
      * One thing in a room that newly waits on the user (等你处理): `等你处理：@ios 等你确认权限`. Tapping it opens the room
-     * there — `agentswitch://room/<id>?topic=&seq=&card=` (`topic`: a stuck one's, user #837).
+     * there — `agentswitch://room/<id>?topic=&seq=&card=` (`topic`: a stuck one's, user #837). [said]: its words are
+     * message [seq]'s, and go with it ([clearRoom]).
      */
-    fun postRoom(room: String, identity: String, title: String, body: String, topic: Int?, seq: Int?, card: String?) {
+    fun postRoom(room: String, identity: String, title: String, body: String, topic: Int?, seq: Int?, card: String?, said: Boolean = false) {
         val manager = manager ?: return
         if (!allowed) { prepare(); return }
         val link = Uri.Builder().scheme("agentswitch").authority("room").appendPath(room).apply {
@@ -109,6 +110,7 @@ class Notifier(context: Context) {
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_STATUS)
             .setGroup("room:$room")
+            .addExtras(android.os.Bundle().apply { if (said && seq != null) { putString(ROOM, room); putInt(SEQ, seq) } })
             .build()
         manager.notify("room:$identity", 0, notification)
     }
@@ -118,7 +120,18 @@ class Notifier(context: Context) {
         manager?.cancel("terminal:$terminal", 0)
     }
 
+    /** [room]'s messages up to [upTo] were cleared (user #4555): what quotes one of them is taken from the shade. */
+    fun clearRoom(room: String, upTo: Int) {
+        val manager = manager ?: return
+        for (shown in try { manager.activeNotifications } catch (_: Exception) { return }) {
+            val extras = shown.notification.extras
+            if (extras.getString(ROOM) == room && extras.getInt(SEQ, Int.MAX_VALUE) <= upTo) manager.cancel(shown.tag, shown.id)
+        }
+    }
+
     companion object {
+        private const val ROOM = "agentswitch.room"
+        private const val SEQ = "agentswitch.seq"
         const val CHANNEL = "terminals"
         const val ROOMS_CHANNEL = "rooms"
     }

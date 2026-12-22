@@ -66,6 +66,46 @@ class RoomClearTests {
     }
 
     @Test
+    fun oneReadUnaskedMayBeRecalled() {
+        val m = listOf(RoomMessage(1, "you"), RoomMessage(2, "you"))
+        val d = RoomDetail(RoomInfo("r"), listOf(RoomSeat("web")), m, reads = mapOf("1" to listOf("web")))
+        val back = RoomPicks.takenBack(d, m)
+        assertEquals(listOf("web"), back)
+        assertTrue(RoomPicks.offers(RoomDeedKind.Recall, m, back))
+        assertFalse(RoomPicks.offers(RoomDeedKind.Recall, m, emptyList()))
+        // Who could not be is named with why, and no more is said of them (one that sent it is not told).
+        assertEquals("这些成员没能退回：@web：没有记录", RoomRecalled(missed = listOf(RoomRecallMiss("web", "没有记录"))).says)
+    }
+
+    @Test
+    fun theDiskTakesNothingFromBeforeAClearing() {
+        val tmp = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            fun cache(mac: String = "a") = com.agentswitch.kit.storage.ResponseCache.forMac(tmp, mac)
+            fun list(more: String) = """{"rooms":[{"id":"r","name":"dev","later":7$more},{"id":"s","last":{"seq":3,"text":"other"}}]}""".toByteArray()
+            val old = ""","unread":2,"last":{"seq":5,"text":"secret"}"""
+            val room = """{"room":{"id":"r"},"messages":[{"seq":5,"text":"secret"}]}""".toByteArray()
+            for (mac in listOf("a", "b")) { cache(mac).save(list(old), listOf("rooms")); cache(mac).save(room, listOf("rooms", "r")) }
+            cache().cleared("r", 5)
+            fun kept(mac: String = "a") = String(cache(mac).load(listOf("rooms"))!!.first)
+            // Twice: what was there, and the same come late, after a restart (another instance).
+            repeat(2) {
+                assertNull(cache().load(listOf("rooms", "r")))
+                assertFalse("secret" in kept()); assertFalse("unread" in kept())
+                assertTrue("other" in kept() && "later" in kept(), "the rest as the Mac sent it")
+                cache().save(list(old), listOf("rooms")); cache().save(room, listOf("rooms", "r"))
+            }
+            // Never back to a lower one; what is said since is kept; another Mac's room of the same number is its own.
+            cache().cleared("r", 2); cache().save(room, listOf("rooms", "r"))
+            assertNull(cache().load(listOf("rooms", "r")))
+            cache().save("""{"room":{"id":"r","cleared":{"at":1,"seq":5}},"messages":[{"seq":6,"text":"new"}]}""".toByteArray(), listOf("rooms", "r"))
+            cache().save(list(""","cleared":{"at":1,"seq":5},"last":{"seq":6,"text":"new"}"""), listOf("rooms"))
+            assertTrue("new" in String(cache().load(listOf("rooms", "r"))!!.first) && "new" in kept())
+            assertTrue("secret" in kept("b") && cache("b").load(listOf("rooms", "r")) != null)
+        } finally { tmp.deleteRecursively() }
+    }
+
+    @Test
     fun aClearedNumberIsNoLink() {
         val known = RoomRefs.Known(50, cleared = 40)
         assertFalse(known.has(40))

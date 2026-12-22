@@ -162,6 +162,9 @@ object RoomPictures {
     /** This phone's caches are cleared (Settings › Storage): read again as they show. */
     fun forget() = held.evictAll()
 
+    /** A room's messages were cleared (user #4555): its pictures go with them; one said since is read again. */
+    fun forget(room: String) { for (key in held.snapshot().keys) if (key.startsWith("$room\n")) held.remove(key) }
+
     /** Another Mac is chosen: a room of the same number there may have another picture at the same place. */
     fun anotherMac() { era += 1; forget() }
 }

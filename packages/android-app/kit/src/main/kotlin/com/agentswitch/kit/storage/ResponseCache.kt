@@ -2,13 +2,17 @@ package com.agentswitch.kit.storage
 
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.HTTPResponse
+import com.agentswitch.kit.api.RoomClear
 import com.agentswitch.kit.api.URLQueryItem
+import com.agentswitch.kit.support.KitJson
 import java.io.File
 import java.security.MessageDigest
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 
 /**
  * The last answers to the reads a page opens with (docs/app-v0.md §5, 慢网络; user #804): the terminals, the
@@ -19,6 +23,11 @@ import kotlinx.coroutines.isActive
  */
 class ResponseCache(val folder: File) {
     companion object {
+        /** One for all: a Mac's folder may have more than one of these over it (its API made anew). */
+        private val lock = Any()
+        private const val FLOORS = "cleared.json"
+        private val floorsOf = MapSerializer(String.serializer(), Int.serializer())
+
         /** The Mac's own folder under [caches] (the app's cache directory). */
         fun forMac(caches: File, fingerprint: String): ResponseCache =
             ResponseCache(File(File(caches, "responses"), fingerprint.take(16).lowercase()))
@@ -43,11 +52,53 @@ class ResponseCache(val folder: File) {
         return File(folder, digest.take(32) + ".json")
     }
 
+    /**
+     * What is kept goes in by here. An answer from before a clearing ([cleared]) that comes after it does not put back
+     * what is gone: the rooms' list without that room's last words, the room itself not at all.
+     */
+    fun save(data: ByteArray, path: List<String>) = synchronized(lock) { current(data, path)?.let { write(it, file(path)) } ?: Unit }
+
+    private fun current(data: ByteArray, path: List<String>): ByteArray? {
+        if (path.firstOrNull() != "rooms") return data
+        val floors = floors().ifEmpty { return data }
+        return try {
+            when (path.size) {
+                1 -> RoomClear.inList(data, floors)
+                2 -> floors[path[1]].let { if (it == null || RoomClear.upTo(data) >= it) data else null }
+                else -> data
+            }
+        } catch (_: Exception) { null }
+    }
+
+    /**
+     * [room]'s messages up to [upTo] were cleared (user #4555): what is kept from before goes from the disk, and is not
+     * written again by an answer that comes late. Kept with this Mac's copies, over a restart; never back to a lower one.
+     */
+    fun cleared(room: String, upTo: Int) = synchronized(lock) {
+        val floors = floors()
+        if ((floors[room] ?: -1) >= upTo) return@synchronized
+        write(KitJson.encodeToString(floorsOf, floors + (room to upTo)).toByteArray(), File(folder, FLOORS))
+        for (path in listOf(listOf("rooms", room), listOf("rooms"))) {
+            val target = file(path)
+            if (!target.exists()) continue
+            val at = target.lastModified()
+            val left = try { current(target.readBytes(), path) } catch (_: Exception) { null }
+            if (left == null) { target.delete(); continue }
+            write(left, target)
+            // As old as it was: the page says from when it is.
+            target.setLastModified(at)
+        }
+    }
+
+    /** How far each room of this Mac was cleared, as last known. */
+    private fun floors(): Map<String, Int> = try {
+        File(folder, FLOORS).takeIf { it.exists() }?.let { KitJson.decodeFromString(floorsOf, it.readText()) }.orEmpty()
+    } catch (_: Exception) { emptyMap() }
+
     /** Written whole (a temporary file renamed over the old one). */
-    fun save(data: ByteArray, path: List<String>) {
+    private fun write(data: ByteArray, target: File) {
         try {
             folder.mkdirs()
-            val target = file(path)
             val temp = File.createTempFile(".${target.name}", ".tmp", folder)
             temp.writeBytes(data)
             if (!temp.renameTo(target)) temp.delete()
@@ -57,7 +108,7 @@ class ResponseCache(val folder: File) {
     /** The bytes kept for [path] and when they came (ms since 1970). */
     fun load(path: List<String>): Pair<ByteArray, Long>? = try {
         val f = file(path)
-        if (f.exists()) f.readBytes() to f.lastModified() else null
+        if (f.exists()) synchronized(lock) { current(f.readBytes(), path) }?.let { it to f.lastModified() } else null
     } catch (_: Exception) { null }
 
     /** A Mac removed or paired again: nothing of it stays. */

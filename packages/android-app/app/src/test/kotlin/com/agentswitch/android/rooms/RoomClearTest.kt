@@ -37,14 +37,17 @@ class RoomClearTest {
         var lost = false
         var attention = """{"items":[]}"""
 
+        var offline = false
+
         override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+            if (offline) throw APIError.Transport("offline", unsent = true)
             val uri = java.net.URI(request.url)
             val query = uri.rawQuery.orEmpty()
             asked += request.method + " " + uri.path + (request.body?.let { " " + String(it) } ?: "")
             val c = cleared?.let { ""","cleared":{"at":9,"seq":$it}""" } ?: ""
             val body = when {
                 request.method != "GET" -> reply
-                uri.path == "/rooms" -> """{"rooms":[{"id":"r","name":"dev"$c}]}"""
+                uri.path == "/rooms" -> """{"rooms":[{"id":"r","name":"dev","unread":2,"last":{"seq":${seqs.last},"from":"web","text":"m${seqs.last}"}$c}]}"""
                 uri.path == "/rooms/topics" -> """{"topics":[{"room":"r","n":2},{"room":"r","n":12}]}"""
                 uri.path == "/rooms/attention" -> attention
                 else -> {
@@ -155,7 +158,7 @@ class RoomClearTest {
         assertEquals(listOf("""POST /rooms/r/messages/delete {"seqs":[2,4],"rewind":true}"""), mac.writes)
         val deed = deeds.of("r")!!
         assertTrue(deed.done)
-        assertEquals("已退回：@web\n这些成员没能退回，已发消息让它们忽略：@api：没有记录", deed.says)
+        assertEquals("已退回：@web\n这些成员没能退回：@api：没有记录", deed.says)
         // The Mac's own next answer says they are deleted; here the page's own mark, before it.
         mac.seqs = 6..6
         model.ended(deed, api)
@@ -251,6 +254,76 @@ class RoomClearTest {
         while (said().isEmpty()) kotlinx.coroutines.delay(1)
         assertFalse("replyTo" in said().single())
         store.reset()
+    }
+
+    /** Review #4613: A's answer comes once B is shown. */
+    @Test
+    fun aClearingOnTheMacBeforeTouchesNothingOfThisOne() = runBlocking {
+        val a = Mac().apply { cleared = 100; seqs = 101..102 }
+        val old = api(a)
+        var current = old
+        var session = 0
+        val store = RoomsStore(this) { current }
+        val model = RoomPageModel("r", outbox = store.outbox, session = { session }, clearedElsewhere = { store.clearedUpTo("r") }, tellCleared = { store.cleared("r", it) })
+        val topic = RoomTopicModel(model, 101)
+        for (read in listOf<suspend () -> Unit>({ model.refresh(old) }, { topic.load(old, force = true) })) {
+            session = 0; current = old
+            val hold = CompletableDeferred<Unit>(); a.hold = hold
+            val going = launch { read() }
+            kotlinx.coroutines.yield()
+            session = 1; current = api(Mac()); store.reset()
+            store.outbox.demo(listOf(RoomOutgoing("a".repeat(32), "r", "B", topic = 2)))
+            hold.complete(Unit); going.join()
+            assertEquals(listOf("B"), store.outbox.items.value.map { it.text })
+            assertNull(store.clearedUpTo("r"))
+        }
+        assertNull(model.detail); assertNull(topic.messages)
+    }
+
+    @Test
+    fun aClearingTheListTellsOfWhileTheRoomIsReadStands() = runBlocking {
+        val mac = Mac(); val api = api(mac)
+        var known: Int? = null
+        val model = RoomPageModel("r", clearedElsewhere = { known })
+        val hold = CompletableDeferred<Unit>(); mac.hold = hold
+        val read = launch { model.refresh(api) }
+        kotlinx.coroutines.yield()
+        known = 5
+        hold.complete(Unit); read.join()
+        assertEquals(emptyList(), model.allMessages)
+    }
+
+    /** Review #4615: cleared, then no network, then the app started again. */
+    @Test
+    fun whatWasClearedIsNotOnTheDiskAnyMore() = runBlocking {
+        val tmp = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val mac = Mac()
+            fun client() = api(mac).apply { cache = com.agentswitch.kit.storage.ResponseCache.forMac(tmp, "deviceA") }
+            val api = client()
+            val store = RoomsStore(this) { api }
+            var widget: com.agentswitch.kit.api.RoomList? = null; store.onList = { widget = it }
+            var told: Pair<String, Int>? = null; store.onCleared = { r, n -> told = r to n }
+            store.refresh(api)
+            val model = RoomPageModel("r", clearedElsewhere = { store.clearedUpTo("r") }); model.refresh(api)
+            assertEquals(5, model.allMessages.size)
+            fun onDisk() = tmp.walk().filter { it.isFile }.joinToString("\n") { it.readText() }
+            assertTrue("m5" in onDisk())
+            mac.reply = """{"ok":true,"cleared":{"at":9,"seq":5}}"""
+            model.begin(store.deeds, api, RoomDeedKind.Clear)
+            while (store.deeds.running("r")) kotlinx.coroutines.delay(1)
+            // At the answer itself: the disk, the widget and what is shown elsewhere.
+            assertFalse("m5" in onDisk())
+            assertNull(store.list!!.rooms.single().last); assertNull(widget!!.rooms.single().last)
+            assertEquals("r" to 5, told)
+            mac.offline = true
+            val reopened = client()
+            val next = RoomsStore(this) { reopened }
+            next.refresh(reopened)
+            assertEquals("dev", next.list!!.rooms.single().name)
+            val page = RoomPageModel("r", clearedElsewhere = { next.clearedUpTo("r") }); page.refresh(reopened)
+            assertEquals(emptyList(), page.allMessages)
+        } finally { tmp.deleteRecursively() }
     }
 
     @Test

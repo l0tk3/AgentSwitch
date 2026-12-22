@@ -194,7 +194,7 @@ class AppModel(
         val asked = session
         val fresh = rooms.refreshAttention(api)
         if (asked != session || looking) return
-        for (item in fresh) notifier?.postRoom(item.room, item.identity, item.roomName.ifEmpty { "Rooms" }, item.notice, item.topic, item.seq, item.card)
+        for (item in fresh) notifier?.postRoom(item.room, item.identity, item.roomName.ifEmpty { "Rooms" }, item.notice, item.topic, item.seq, item.card, said = item.kind == "question")
     }
 
     /**
@@ -216,7 +216,7 @@ class AppModel(
             .filterNot { com.agentswitch.kit.api.RoomClear.gone(it.last?.seq, rooms.clearedUpTo(it.id)) }
         for (room in told) {
             val last = room.last ?: continue
-            notifier?.postRoom(room.id, "said:${room.id}", room.name.ifEmpty { "Rooms" }, last.notice(), topic = null, seq = last.seq, card = null)
+            notifier?.postRoom(room.id, "said:${room.id}", room.name.ifEmpty { "Rooms" }, last.notice(), topic = null, seq = last.seq, card = null, said = true)
         }
         for (end in turnEnds.receive(feed)) {
             if (looking) continue
@@ -257,7 +257,10 @@ class AppModel(
     var demoFiles: com.agentswitch.kit.api.MacFileSource? = null
     val fileSource: com.agentswitch.kit.api.MacFileSource? get() = api?.asMacFileSource() ?: demoFiles
 
-    init { rooms.notice = { banner = it } }
+    init {
+        rooms.notice = { banner = it }
+        rooms.onCleared = { room, upTo -> notifier?.clearRoom(room, upTo); com.agentswitch.android.rooms.RoomPictures.forget(room) }
+    }
     init { onReset { stoppedUploads(files.reset()); browser.reset(); rooms.reset(); com.agentswitch.android.rooms.RoomPictures.anotherMac(); roomImport.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null; openTerminalRequest = null; openFilesRequest = null; filesShown = false } }
 
     /** Files that were on their way to the Mac before are not sent to the next one, and it is said (lead #4523). */

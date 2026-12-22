@@ -1,6 +1,15 @@
 package com.agentswitch.kit.api
 
+import com.agentswitch.kit.support.KitJson
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /** A room's last clearing, as the service writes it: when, and up to which message. */
 @Serializable
@@ -19,7 +28,38 @@ object RoomClear {
 
     /** Whether message `n` was taken away by a clearing up to `cleared`; null: never cleared. */
     fun gone(n: Int?, cleared: Int?): Boolean = n != null && cleared != null && n <= cleared
+
+    @Serializable private class Head(val room: Of = Of()) { @Serializable class Of(val cleared: RoomCleared? = null) }
+
+    /** How far a room's own answer (`GET /rooms/:id`), as the Mac sent it, says it was cleared; -1: never. */
+    internal fun upTo(room: ByteArray): Int = KitJson.decodeFromString(Head.serializer(), String(room, Charsets.UTF_8)).room.cleared?.seq ?: -1
+
+    /** `GET /rooms` as the Mac sent it, without the last words and counts of a room read before it was cleared ([floors]). */
+    internal fun inList(list: ByteArray, floors: Map<String, Int>): ByteArray {
+        val whole = KitJson.parseToJsonElement(String(list, Charsets.UTF_8)).jsonObject
+        var changed = false
+        val rooms = whole["rooms"]?.jsonArray?.map { element ->
+            val room = element.jsonObject
+            val floor = floors[room["id"]?.jsonPrimitive?.contentOrNull] ?: return@map element
+            val known = (room["cleared"] as? JsonObject)?.get("seq")?.jsonPrimitive?.intOrNull ?: -1
+            if (known >= floor) return@map element
+            changed = true
+            val last = (room["last"] as? JsonObject)?.get("seq")?.jsonPrimitive?.intOrNull
+            JsonObject(
+                (if (last != null && last > floor) room.toMap() else room - "last" - "unread" - "forYou") +
+                    ("cleared" to JsonObject(mapOf("at" to JsonPrimitive(0), "seq" to JsonPrimitive(floor)))),
+            )
+        }
+        return if (!changed || rooms == null) list else JsonObject(whole + ("rooms" to JsonArray(rooms))).toString().toByteArray()
+    }
 }
+
+/** The list once [room]'s messages up to [upTo] were cleared: its last words and counts gone, until it is read again. */
+fun RoomList.clearedUpTo(room: String, upTo: Int): RoomList = copy(rooms = rooms.map { r ->
+    if (r.id != room || (r.cleared?.seq ?: -1) >= upTo) r
+    else if (r.last != null && r.last.seq > upTo) r.copy(cleared = RoomCleared(0, upTo))
+    else r.copy(cleared = RoomCleared(0, upTo), last = null, unread = 0, forYou = false)
+})
 
 /** What the user does to a room's messages at once, each asked for once until it is answered. */
 enum class RoomDeedKind {
@@ -64,13 +104,13 @@ enum class RoomDeedKind {
     }
 }
 
-/** What a 撤回 came to: the members taken back, and those that could not be (told to leave the messages aside). */
+/** What a 撤回 came to: the members taken back, and those that could not be (one that had only sent it is not told so). */
 data class RoomRecalled(val back: List<String> = emptyList(), val missed: List<RoomRecallMiss> = emptyList()) {
     /** In a line or two; null: nobody had to go back. */
     val says: String?
         get() = listOfNotNull(
             if (back.isEmpty()) null else "已退回：" + back.joinToString("、") { "@$it" },
-            if (missed.isEmpty()) null else "这些成员没能退回，已发消息让它们忽略：" + missed.joinToString("；") { "@${it.handle}：${it.why}" },
+            if (missed.isEmpty()) null else "这些成员没能退回：" + missed.joinToString("；") { "@${it.handle}：${it.why}" },
         ).ifEmpty { null }?.joinToString("\n")
 }
 
@@ -82,11 +122,12 @@ object RoomPicks {
     /** One that can be chosen: not deleted. */
     fun can(m: RoomMessage): Boolean = !m.deleted
 
-    fun offers(kind: RoomDeedKind, messages: List<RoomMessage>): Boolean = when (kind) {
+    /** [back]: who a recall of them takes back ([takenBack]): one nobody was named in may have been read all the same. */
+    fun offers(kind: RoomDeedKind, messages: List<RoomMessage>, back: List<String>): Boolean = when (kind) {
         RoomDeedKind.Clear -> false
         RoomDeedKind.Delete -> messages.isNotEmpty()
         RoomDeedKind.Tell -> messages.any { m -> m.to.any { it != RoomSeat.you } }
-        RoomDeedKind.Recall -> messages.any { it.recallable }
+        RoomDeedKind.Recall -> back.isNotEmpty() || messages.any { it.recallable }
     }
 
     /**
@@ -118,7 +159,7 @@ object RoomPicks {
             RoomDeedKind.Tell -> "删除选中的 $count 条？$gone；已经收到的成员会收到一句，让它忽略这些消息。"
             RoomDeedKind.Recall -> "撤回选中的 $count 条？先全部删掉，" +
                 (if (who.isEmpty()) "没有成员需要退回。"
-                else "再让 ${names(who)} 一个一个退回：每个只退一次，退到它最早碰到其中一条之前，之后没选中的消息会重新送给它。只退对话，它改过的文件不动；退不回的会收到一句让它忽略。可能要几十秒。")
+                else "再让 ${names(who)} 一个一个退回：每个只退一次，退到它最早碰到其中一条之前，之后没选中的消息会重新送给它。只退对话，它改过的文件不动；退不回的，看过这些消息的会收到一句让它忽略。可能要几十秒。")
         }
     }
 }

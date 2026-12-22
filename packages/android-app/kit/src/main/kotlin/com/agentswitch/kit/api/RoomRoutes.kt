@@ -35,7 +35,7 @@ class RoomsUnsupported : Exception("这台 Mac 上的 AgentSwitch 还没有 Chat
     val said: RoomRecalled get() = RoomRecalled(rewound.filter { it.ok == true }.map { it.handle }, rewound.filter { it.ok != true }.map { RoomRecallMiss(it.handle, it.error ?: "没退回") })
 }
 
-/** A member a recall could not take back, and why (it was told to leave the message aside instead). */
+/** A member a recall could not take back, and why. */
 data class RoomRecallMiss(val handle: String, val why: String)
 @Serializable private class SummaryReply(val room: RoomSummary)
 @Serializable private class ReadReply(val readSeq: Int = 0)
