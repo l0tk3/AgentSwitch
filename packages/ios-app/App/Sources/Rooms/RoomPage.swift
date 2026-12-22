@@ -64,10 +64,9 @@ struct RoomPage: View {
     @State private var seenForMe: Set<Int> = []
     /// The pictures drawn small, for the viewer to open out of (user #978).
     @Namespace private var pictureZoom
-    /// How many of the timeline's last rows are drawn: `firstRows` at first, `moreRows` more each time the top comes near.
-    @State private var drawnRows = RoomPage.firstRows
-    static let firstRows = 40
-    static let moreRows = 30
+    /// Which of the timeline's rows are drawn: the last ones at first, more each time the top comes near; around a
+    /// message jumped to, more each time either end comes near (user #4245).
+    @State private var drawn = RoomDrawn()
     /// The batches drawn as the top came near, each once the row it was drawn above was put back in place: the top
     /// still near then, the next batch is drawn (lead #3112: a fling stopped at the top drew one batch more and no
     /// more, the top's being near unchanged; it stood at 100 of 200).
@@ -80,8 +79,9 @@ struct RoomPage: View {
     @State private var aboveFailed = false
     /// The page is on screen and at its end: from now on the top coming near is the user scrolling up.
     @State private var settled = false
-    /// How far above the top of what is drawn the rows before it are drawn.
+    /// How far from the top of what is drawn the rows before it are drawn, and from its bottom those after it.
     private static let nearTop: CGFloat = 300
+    private static let nearBottom: CGFloat = 600
     @State private var unseen = false
     @State private var visibleHeight: CGFloat = 0
     /// A message marked for a moment, once brought into view.
@@ -685,8 +685,11 @@ struct RoomPage: View {
         let threads = RoomThread.of(messages, topics: topics, readSeq: model.seenAtOpen ?? detail.room.readSeq)
         let all = RoomRow.rows(messages + waiting.map(\.standIn), apart: Set(topics.keys).union(threads.keys))
         // The last rows only (user #617: 点开群聊要等 1 到 2 秒): laying out the 200 the Mac sends held the push up.
-        let rows = Array(all.suffix(drawnRows))
-        let hidden = all.count - rows.count
+        let range = drawn.range(in: all)
+        let rows = Array(all[range])
+        let hidden = range.lowerBound
+        // After a jump: those after the last one drawn, the newest not on the page.
+        let below = all.count - range.upperBound
         OpenClock.mark("timeline built, \(rows.count) of \(all.count) rows")
         let handles = RoomText.handles(of: detail.seats)
         // The room's beginning is on the page: its first message, or none yet.
@@ -700,7 +703,7 @@ struct RoomPage: View {
                 // Not lazy (2026-11-24, user: 白屏bug): a lazy stack guesses the heights of rows it has not drawn,
                 // and a jump to its end as the keyboard came up landed past what was drawn — an empty screen
                 // until it was dragged. What is drawn is laid out whole, the end where it is; but only the last
-                // `firstRows` at first, more as the top comes near.
+                // ones at first, more as the top comes near, or a message jumped to and those around it (`RoomDrawn`).
                 VStack(alignment: .leading, spacing: 0) {
                     if hidden > 0 || readsAbove {
                         // Scrolled near the top of what is drawn: the rows above it (all drawn: the page above read
@@ -727,10 +730,10 @@ struct RoomPage: View {
                                 marks.near = near.y != nil
                                 guard let y = near.y else { if aboveFailed { aboveFailed = false }; return }
                                 guard settled, marks.drawsNow, let first = rows.first?.id else { return }
-                                guard hidden > 0 else { return readAbove(drawn: rows.count, first: first) }
+                                guard hidden > 0 else { return readAbove(count: rows.count, first: first) }
                                 guard !marks.held else { marks.waits = true; return }
                                 keepPlace(first, y, foot: false)
-                                drawnRows += Self.moreRows
+                                drawn.above()
                             }
                     } else if atStart {
                         RoomOpening(detail: detail)
@@ -777,7 +780,19 @@ struct RoomPage: View {
                         }
                     }
                     // Those answering now (#1045, the Mac's #543).
-                    RoomTypingRows(seats: detail.typing) { openCard($0) }
+                    if below == 0 {
+                        RoomTypingRows(seats: detail.typing) { openCard($0) }
+                    } else {
+                        // The bottom of what is drawn come near: those after it. Under what is read, which stays.
+                        Color.clear.frame(height: 1)
+                            .onGeometryChange(for: TopNear.self) { [batches, settled, reach = visibleHeight + Self.nearBottom] g in
+                                let y = g.frame(in: .named("roomTimeline")).minY
+                                return TopNear(y: y < reach ? y : nil, batches: batches, settled: settled)
+                            } action: { near in
+                                guard near.y != nil, settled, marks.drawsNow else { return }
+                                drawn.below(in: all)
+                            }
+                    }
                     Color.clear.frame(height: 8).id("end").reportsListEnd(in: "roomTimeline")
                         .onAppear {
                             OpenClock.mark("timeline laid out")
@@ -798,27 +813,33 @@ struct RoomPage: View {
             .onPreferenceChange(ListEndY.self) { endY in
                 // Where the end is on the way to a row put back, not where the user is (review #3418).
                 guard marks.keep == nil else { return }
-                let now = visibleHeight == 0 || endY <= visibleHeight + 40
-                if now != atEnd { withAnimation(.easeOut(duration: 0.15)) { atEnd = now } }
+                // The end of what is drawn is not the timeline's while there is more below it.
+                let now = below == 0 && (visibleHeight == 0 || endY <= visibleHeight + 40)
+                if now != atEnd {
+                    withAnimation(.easeOut(duration: 0.15)) { atEnd = now }
+                    if now, drawn != RoomDrawn() { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { restAtEnd(proxy) } }
+                }
                 if now { unseen = false }
             }
-            .defaultScrollAnchor(.bottom)
+            .modifier(TimelineAnchor(newest: below == 0))
             .scrollDismissesKeyboard(.interactively)
             // A message at the end — the user's own waiting row too: in view.
             .onChange(of: all.last?.id) {
-                if atEnd || all.last?.message.from == RoomSeat.you { marks.keep = nil; withAnimation(nil) { proxy.scrollTo("end", anchor: .bottom) } } else { unseen = true }
-                land(rows)
+                if below > 0, all.last?.message.from == RoomSeat.you { toNewest(proxy) }
+                else if atEnd || all.last?.message.from == RoomSeat.you { marks.keep = nil; withAnimation(nil) { proxy.scrollTo("end", anchor: .bottom) } } else { unseen = true }
+                land(all)
             }
             // The Mac's answer after the room had it, or with another's message after it (review #1078): by its seq.
-            .onChange(of: model.sent) { land(rows) }
+            .onChange(of: model.sent) { land(all) }
             .onChange(of: model.focus) { _, seq in
                 guard let seq else { return }
                 marks.keep = nil
                 marks.quietUntil = .now + 0.8
                 // Landed near the top, it is drawn above once the jump is in: nothing else moves then (review #3489).
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { batches += 1 }
-                // Drawn down from it, if it is above what is.
-                if let i = all.firstIndex(where: { $0.id == seq }) { drawnRows = max(drawnRows, all.count - i + 5) }
+                // With those around it, if it is not drawn or too near an edge of what is.
+                drawn.bring(seq, in: all)
+                if drawn.last != nil { atEnd = false }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                     withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(seq, anchor: .center) }
                     flash = seq
@@ -838,11 +859,28 @@ struct RoomPage: View {
             .overlay(alignment: .top) { if model.readingAbove || aboveFailed { ReadingAbove(failed: aboveFailed).padding(.top, 8) } }
             .overlay(alignment: .bottomTrailing) {
                 if !atEnd && !rows.isEmpty {
-                    LatestButton(unseen: unseen) { unseen = false; marks.keep = nil; withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } }
+                    LatestButton(unseen: unseen) {
+                        unseen = false
+                        if drawn == RoomDrawn() { marks.keep = nil; withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } } else { toNewest(proxy) }
+                    }
                         .padding(.trailing, Theme.Space.l)
                 }
             }
         }
+    }
+
+    /// Back at the newest from a message jumped to, or from far up: only the last ones drawn again, as the page opened.
+    private func toNewest(_ proxy: ScrollViewProxy) {
+        marks.keep = nil
+        drawn.newest()
+        // Once they are laid out.
+        DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) }
+    }
+
+    /// Scrolled down to the end and resting there: what was drawn on the way is let go of.
+    private func restAtEnd(_ proxy: ScrollViewProxy) {
+        guard atEnd, drawn != RoomDrawn(), !marks.held, marks.drawsNow else { return }
+        toNewest(proxy)
     }
 
     /// To the end, no jump landing.
@@ -858,9 +896,9 @@ struct RoomPage: View {
     /// time: asked again as the top moves, it is let be. Failed: said, and not read again until the top has gone and
     /// come near again (asked as the top moves, it was read again and again). Failed with the top gone already (review
     /// #3540): not said, so that the top come near again reads at once (said, it was read only the second time).
-    private func readAbove(drawn: Int, first: Int) {
+    private func readAbove(count: Int, first: Int) {
         guard !model.readingAbove, !aboveFailed else { return }
-        if drawnRows != drawn { drawnRows = drawn }
+        if drawn.rows != count { drawn.rows = count }
         Task {
             switch await model.readAbove(api: app.api) {
             case .read:
@@ -1468,7 +1506,21 @@ private struct RoomWriter: View {
     }
 }
 
-/// The top of what is drawn, as the sentinel above it sees it: where it is on screen (the scroll view's space) while
+/// The timeline opens at its end and stays there as rows come. With more below what is drawn it stays where it is read:
+/// kept at the bottom, reaching it would draw the next ones, and the next, down to the newest.
+private struct TimelineAnchor: ViewModifier {
+    let newest: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.defaultScrollAnchor(.bottom).defaultScrollAnchor(newest ? .bottom : .top, for: .sizeChanges)
+        } else {
+            content.defaultScrollAnchor(.bottom)
+        }
+    }
+}
+
+/// The top of what is drawn, or its bottom, as the sentinel there sees it: where it is on screen (the scroll view's space) while
 /// it is near, nothing while it is not; and the batches put back and whether the page had settled, when it was drawn,
 /// so that either changing is a change.
 private struct TopNear: Equatable {
