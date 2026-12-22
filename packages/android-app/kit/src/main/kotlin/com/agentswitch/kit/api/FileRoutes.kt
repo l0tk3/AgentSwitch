@@ -2,7 +2,13 @@ package com.agentswitch.kit.api
 
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.timeout
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
@@ -51,10 +57,10 @@ internal suspend fun AgentSwitchAPI.download(segments: List<String>, query: List
         transport.stream(req) { response, body ->
             if (response.statusCode !in 200..299) {
                 val data = java.io.ByteArrayOutputStream()
-                body.transformWhile<ByteArray, Unit> { chunk ->
+                moving(body.transformWhile<ByteArray, Unit> { chunk ->
                     data.write(chunk)
                     data.size() <= 4096
-                }.collect {}
+                }) {}
                 AgentSwitchAPI.check(data.toByteArray(), response)
                 return@stream
             }
@@ -79,7 +85,7 @@ internal suspend fun AgentSwitchAPI.download(segments: List<String>, query: List
                     if (total > 0) progress(minOf(1.0, got / total))
                 }
                 progress(0.0)
-                body.collect { chunk ->
+                moving(body) { chunk ->
                     waiting.write(chunk)
                     if (waiting.size() >= downloadWrite) write()
                 }
@@ -95,6 +101,19 @@ internal suspend fun AgentSwitchAPI.download(segments: List<String>, query: List
         runCatching { to.delete() }
         throw error
     }
+}
+
+/**
+ * [body]'s chunks to [take], as long as they come: the request's timeout is on its head alone, and a Mac that stops in the
+ * middle without closing would be waited for without end (review #4442). However slow, one still coming goes on.
+ */
+@OptIn(FlowPreview::class)
+private suspend fun <T> moving(body: Flow<T>, take: suspend (T) -> Unit) = try {
+    body.timeout(AgentSwitchAPI.uploadTimeout).collect { take(it) }
+} catch (e: TimeoutCancellationException) {
+    // The caller's own end is that, not this.
+    currentCoroutineContext().ensureActive()
+    throw APIError.Transport("timeout")
 }
 
 /** What a file over [limit] bytes is refused with, coming or going. */

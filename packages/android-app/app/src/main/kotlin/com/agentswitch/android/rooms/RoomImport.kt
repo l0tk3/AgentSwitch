@@ -111,7 +111,7 @@ private fun unsure(e: Exception): Boolean =
 
 /** A room carried to another node (user #330) by way of a file in [dir]: [export]ed into it, then [import]ed there. */
 suspend fun carryRoom(dir: File, title: String, node: String, export: suspend (File) -> Unit, import: suspend (File) -> RoomImported): RoomImport.Done {
-    val file = withContext(Dispatchers.IO) { RoomArchiveFile.new(dir) }
+    val file = RoomArchiveFile.handed { RoomArchiveFile.new(dir) }
     var sending = false
     return try {
         export(file)
