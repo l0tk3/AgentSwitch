@@ -28,7 +28,7 @@ struct TerminalsTab: View {
     @AppStorage("terminals.folded") private var foldedRaw = ""
     /// Folders showing all their sessions (this visit).
     @State private var showingAll: Set<String> = []
-    @State private var deletingSession: SessionSummary?
+    @State private var deletingSession: SessionBatch?
     /// Sessions are being picked to delete together (docs/terminal-v0.md §5 批量删除): a tap on a session's row takes it
     /// in or out. `picked`: their rows' ids; `deletingMany`: the ones the question is about.
     @State private var selecting = false
@@ -140,7 +140,7 @@ struct TerminalsTab: View {
             ToolbarItem(placement: .primaryAction) {
                 if selecting {
                     let chosen = pickedSessions(folders)
-                    Button { deletingMany = SessionBatch(sessions: chosen) } label: {
+                    Button { deletingMany = SessionBatch(sessions: chosen, call: model.macCall) } label: {
                         Text(chosen.isEmpty ? "Delete" : "Delete \(chosen.count)").font(look.isClassic ? .body : .system(size: 15, weight: .medium, design: .monospaced))
                     }
                     .tint(Theme.failed)
@@ -181,12 +181,12 @@ struct TerminalsTab: View {
                 case "terminalmenuprofile":
                     if let one = folders.flatMap(\.allSessions).first(where: { $0.harness == "claude-code" }) { menuFor = SessionMenu(session: one, call: model.macCall, anchor: CGRect(x: 16, y: 210, width: 360, height: 36)) }
                 case "terminalsearch": query = "终端"
-                case "terminaldelete": deletingSession = first
+                case "terminaldelete": deletingSession = SessionBatch(sessions: [first], call: model.macCall)
                 // Sessions being picked, two of them in.
                 case "terminalselect":
                     selecting = true
                     picked = Set(folders.flatMap(\.allSessions).prefix(3).dropFirst().map(\.recordID))
-                case "terminaldeletemany": deletingMany = SessionBatch(sessions: Array(folders.flatMap(\.allSessions).prefix(5)))
+                case "terminaldeletemany": deletingMany = SessionBatch(sessions: Array(folders.flatMap(\.allSessions).prefix(5)), call: model.macCall)
                 default: break
                 }
             }
@@ -252,7 +252,7 @@ struct TerminalsTab: View {
                 if !m.session.cwd.isEmpty { items.append(.init(label: "Show in Files") { model.showInFiles(m.session.cwd) }) }
                 if TerminalsTab.deletable.contains(m.session.harness) {
                     items.append(.init(label: "Select") { selecting = true; picked = [m.session.recordID] })
-                    items.append(.init(label: "Delete", role: .destructive) { deletingSession = m.session })
+                    items.append(.init(label: "Delete", role: .destructive) { deletingSession = SessionBatch(sessions: [m.session], call: m.call) })
                 }
                 return PixelBox(cancel: nil, actions: items, anchor: m.anchor)
             }
@@ -275,13 +275,13 @@ struct TerminalsTab: View {
     /// Before records are deleted.
     private func recordQuestions(_ content: some View) -> some View {
         content
-            .pixelBox(item: $deletingSession) { s in
-                PixelBox(head: "Delete Record", tone: .red, message: "删除会话记录「\(s.displayTitle)」？Mac 上这段会话的记录将被删除，无法恢复，也无法再继续。",
-                         actions: [.init(label: "Delete", role: .primary) { Task { await deleteSession(s) } }])
+            .pixelBox(item: $deletingSession) { one in
+                PixelBox(head: "Delete Record", tone: .red, message: "删除会话记录「\(one.sessions.first?.displayTitle ?? "")」？Mac 上这段会话的记录将被删除，无法恢复，也无法再继续。",
+                         actions: [.init(label: "Delete", role: .primary) { Task { if let s = one.sessions.first { await deleteSession(s, on: one.call) } } }])
             }
             .pixelBox(item: $deletingMany) { batch in
                 PixelBox(head: "Delete Records", tone: .red, message: SessionDeleteWords.question(titles: batch.sessions.map(\.displayTitle)),
-                         actions: [.init(label: "Delete", role: .primary) { Task { await deleteSessions(batch.sessions) } }])
+                         actions: [.init(label: "Delete", role: .primary) { Task { await deleteSessions(batch.sessions, on: batch.call) } }])
             }
     }
 
@@ -379,7 +379,7 @@ struct TerminalsTab: View {
             .contextMenu {
                 let own = f.sessions.filter { !gone.contains($0.id) && TerminalsTab.deletable.contains($0.harness) }
                 if !f.cwd.isEmpty { Button("Show in Files", systemImage: "folder") { model.showInFiles(f.cwd) } }
-                if own.count > 1 { Button(SessionDeleteWords.all(own.count), systemImage: "trash", role: .destructive) { deletingMany = SessionBatch(sessions: own) } }
+                if own.count > 1 { Button(SessionDeleteWords.all(own.count), systemImage: "trash", role: .destructive) { deletingMany = SessionBatch(sessions: own, call: call) } }
             }
             .accessibilityHint(isFolded ? "展开" : "收起")
             .modifier(stepIn(at, within: above))
@@ -422,7 +422,7 @@ struct TerminalsTab: View {
                                open: { path.append(TerminalRoute.session(s)) },
                                resume: { resume(s, on: model.macCall) },
                                menu: { anchor in menuFor = SessionMenu(session: s, call: model.macCall, anchor: anchor) },
-                               delete: { deletingSession = s },
+                               delete: { deletingSession = SessionBatch(sessions: [s], call: model.macCall) },
                                picking: selecting ? picked.contains(s.recordID) : nil, pick: { picked.formSymmetricDifference([s.recordID]) })
                         .modifier(WipeOut(on: wiping.contains(s.id)))
                         // Those "more" brings are drawn from the first of them.
@@ -587,7 +587,7 @@ struct TerminalsTab: View {
                                    open: { path.append(TerminalRoute.session(s)) },
                                    resume: { resume(s, on: model.macCall) },
                                    menu: { anchor in menuFor = SessionMenu(session: s, call: model.macCall, anchor: anchor) },
-                                   delete: { deletingSession = s })
+                                   delete: { deletingSession = SessionBatch(sessions: [s], call: model.macCall) })
                         if let words = row.said { hitLine(words, last: last) { path.append(TerminalRoute.session(s)) } }
                     }
                 }
@@ -630,8 +630,9 @@ struct TerminalsTab: View {
     static let deletable: Set<String> = ["claude-code", "codex", "opencode", "pi", "grok", "agy"]
 
     /// The row is wiped out while the Mac deletes the record; it comes back if that fails.
-    private func deleteSession(_ s: SessionSummary) async {
-        guard let call = model.macCall else { return }
+    /// `call`: the Mac it was listed on as it was asked about — another chosen since, nothing is sent (review #4278).
+    private func deleteSession(_ s: SessionSummary, on call: MacCall?) async {
+        guard let call, call.isNow else { return }
         wiping.insert(s.id)
         async let deleted: Void = call.api.deleteSession(harness: s.harness, id: s.sessionId)
         try? await Task.sleep(for: .milliseconds(210))
@@ -658,8 +659,8 @@ struct TerminalsTab: View {
 
     /// Several at once: their rows are wiped out while the Mac deletes the records; one it left (in use) comes back, and
     /// the tab says how many.
-    private func deleteSessions(_ list: [SessionSummary]) async {
-        guard let call = model.macCall, !list.isEmpty else { return }
+    private func deleteSessions(_ list: [SessionSummary], on call: MacCall?) async {
+        guard let call, call.isNow, !list.isEmpty else { return }
         let ids = Set(list.map(\.id))
         endSelecting()
         wiping.formUnion(ids)
@@ -806,10 +807,11 @@ private struct ContinueTarget: Equatable {
     }
 }
 
-/// The sessions one question is about.
+/// The sessions one question is about, and the Mac they were listed on.
 private struct SessionBatch: Identifiable, Equatable {
     let id = UUID()
     let sessions: [SessionSummary]
+    let call: MacCall?
 }
 
 private struct SessionMenu: Equatable {

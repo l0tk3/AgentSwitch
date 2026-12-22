@@ -69,6 +69,8 @@ final class TerminalsStore {
         guard let api else { return }
         let asked = generation
         if let fresh = try? await api.sessions(limit: Self.everySession), asked == generation { sessions = fresh }
+        // Another Mac meanwhile: its profiles are its own reading's (review #4278).
+        guard asked == generation else { return }
         await refreshProfiles(api)
     }
 

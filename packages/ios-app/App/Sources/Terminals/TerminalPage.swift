@@ -54,6 +54,8 @@ struct TerminalPage: View {
     /// Its wait to restart on the new build: gone after it, it was restarted (the Mac did it as it rested) and the page
     /// follows the new terminal.
     @State private var restartWait = RestartWait()
+    /// The Mac the page was opened on: a restart, giving it up and following it are that one's (review #4280).
+    @State private var call: MacCall?
 
     /// The terminal as it was opened: where its agent worked until the list says otherwise.
     private let opened: TerminalInfo
@@ -83,7 +85,7 @@ struct TerminalPage: View {
 
     private var simple: Bool { viewMode == .simple }
     /// The terminal in the list of the Mac in use; nil once it is not there (closed, or another Mac chosen).
-    private var now: TerminalInfo? { model.terminals.terminals.first { $0.id == page.id } }
+    private var now: TerminalInfo? { call?.isNow == false ? nil : model.terminals.terminals.first { $0.id == page.id } }
     /// The terminal as the list has it now (its folder, its session once the agent has said which).
     private var listed: TerminalInfo { now ?? opened }
     /// The session whose record the page shows: as the record's stream last said, else as the list says.
@@ -189,7 +191,7 @@ struct TerminalPage: View {
                 if now?.restartPending == true {
                     Button("Cancel Restart", systemImage: "xmark") { Task { await cancelRestart() } }
                 } else if now?.outdated == true && page.status != .exited {
-                    Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [page.id], call: model.macCall) }
+                    Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [page.id], call: call) }
                 }
                 Button("Rename", systemImage: "pencil") { newName = page.name; renaming = true }
                 Button("Close", systemImage: "xmark", role: .destructive) { if page.status == .exited && !canDeleteRecord { Task { await close() } } else { confirmClose = true } }
@@ -240,7 +242,7 @@ struct TerminalPage: View {
 
     /// The terminal that took this one's session when the Mac restarted it once it rested.
     private func followRestart() async {
-        guard let call = model.macCall else { return }
+        guard let call, call.isNow else { return }
         let wait = restartWait
         await model.refreshTerminals()
         guard call.isNow, let next = wait.next(in: model.terminals.terminals) else { return }
@@ -248,11 +250,12 @@ struct TerminalPage: View {
     }
 
     private func cancelRestart() async {
-        guard let answer = await model.macCall?.ask({ [id = page.id] in try await $0.cancelRestart(id) }) else { return }
+        guard let answer = await call?.ask({ [id = page.id] in try await $0.cancelRestart(id) }) else { return }
         switch answer {
         case .success: restartWait.givenUp()
         case .failure(let error): say(error.localizedDescription)
         }
+        // The one now still: checked as it answered.
         await model.refreshTerminals()
     }
 
@@ -317,6 +320,7 @@ struct TerminalPage: View {
                                .init(label: "Sealed", role: .primary) { Task { await send(text, sealed: true) } }])
         }
         .onAppear {
+            if call == nil { call = model.macCall }
             // Opened under the lock (a notification tapped): no stream and no size taken until it is seen.
             page.start(model.api, style: model.terminals.style, seen: !LockCover.shared.locked)
             #if DEBUG
@@ -403,7 +407,7 @@ struct TerminalPage: View {
         .onChange(of: page.removed) {
             guard page.removed else { return }
             TerminalViewMode.forget(page.id)
-            model.terminals.remove(page.id)
+            if call?.isNow != false { model.terminals.remove(page.id) }
             dismiss()
             if restartWait.ended() { Task { await followRestart() } }
         }
@@ -1111,7 +1115,7 @@ struct TerminalPage: View {
 
     private func close(deleteRecord: Bool = false) async {
         if await page.close(deleteRecord: deleteRecord) {
-            model.terminals.remove(page.id)
+            if call?.isNow != false { model.terminals.remove(page.id) }
             dismiss()
         }
     }

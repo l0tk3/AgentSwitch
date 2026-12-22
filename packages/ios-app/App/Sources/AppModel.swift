@@ -701,12 +701,15 @@ final class AppModel {
     func refreshTerminals(sessions: Bool = false) async {
         guard let api else { return }
         let asked = session
+        // After each: another Mac chosen meanwhile, the rest is not read from this one into its lists (review #4278).
         await terminals.refreshList(api)
+        guard asked == session else { return }
         if sessions {
             await terminals.refreshSessions(api)
+            guard asked == session else { return }
             await terminals.refreshGit(api)
+            guard asked == session else { return }
         }
-        guard asked == session else { return }
         let fresh = terminalCues.newlyWaiting(terminals.terminals)
         if !fresh.isEmpty {
             feedback.play(.needsYou, speaking: speaker.isSpeaking)

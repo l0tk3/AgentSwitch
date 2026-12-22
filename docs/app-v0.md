@@ -246,6 +246,7 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
   - 模拟器（iPhone 17，两种外观，两个临时服务）：旧服务上没有开关；新服务上关、开、再关，说明跟着换，服务里读到的是最后一次的值。没在真机上试
 - **终端页的操作只发给最初那台 Mac**（2026-12-22，审计 #4185、#4205，lead #4187）：Resume、Resume As、Continue As、换文件夹、fork、删除、重启和取消重启，从点下去起就绑定那台 Mac 的 API 和当时的轮次（Kit `MacCall`、`ResumeOperation`）。每次发送前和回包后都核对，中途换了 Mac 就不再发送，晚到的结果和错误都丢掉；目标 Profile 跟着这次操作走，不再按会话 id 另存
   - 换 Mac 时收起终端列表上的所有确认框、菜单、提示、已打开的终端页和选择（`TerminalsTab.settle`）；`Restarting` 标记一起清掉，旧 Mac 的收尾不动新 Mac 的标记
+  - 审计 #4278、#4280：点了确认、还没开始发就换 Mac 的空档也堵上。删除从弹出确认框起、终端页从打开起就带着那台 Mac，取消重启和跟到新终端都用它；刷新列表、会话、配置和 git 每读完一样先核对，旧 Mac 晚到的不写进新 Mac 的列表。审计附的 7 例都过
   - Resume As 和 Continue As 的确认框改成英文，和安卓同一套说法
   - 验证：两个临时服务、编的终端，暂停 A、换到 B、再放开 A。旧版会在 B 上弹出 A 的重启确认框和 Continue As 的错误，改后都没有；回到 A 照常能用。只在 iPhone 17 模拟器的经典外观上点过，没在真机上试
 - **Restart on New Version（iPhone）**（2026-12-22，用户 #4059，lead #4085，接口见 docs/terminal-v0.md「agent 更新后重启到新版本」）：agent 更新后还跑着旧程序的终端，在手机上重启到新版，接着原会话
