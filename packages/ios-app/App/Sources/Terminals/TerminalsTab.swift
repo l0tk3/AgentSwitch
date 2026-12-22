@@ -46,11 +46,11 @@ struct TerminalsTab: View {
     @State private var wiping: Set<String> = []
     @State private var gone: Set<String> = []
     /// A session last run in bypass, asked about before it goes on.
-    @State private var bypassResume: SessionSummary?
-    /// The profile named for a session being continued (`Resume As`), by the session's id.
-    @State private var resumeAs: [String: String] = [:]
-    @State private var contextTransfer: (session: SessionSummary, profile: String)?
-    @State private var continueTarget: (terminal: TerminalInfo, profile: ProfileChoice)?
+    @State private var bypassResume: Resuming?
+    @State private var contextTransfer: ContextTransfer?
+    @State private var continueTarget: ContinueTarget?
+    /// The Mac's turn (`MacTurn`) what is open here belongs to.
+    @State private var settled: Int?
     /// Restart on New Version, asked for one terminal or all on an older build (user #4059).
     @State private var restartAsk: RestartAsk?
     /// Why continuing or deleting a session failed: a box over whatever page is open.
@@ -72,157 +72,175 @@ struct TerminalsTab: View {
     var body: some View {
         let store = model.terminals
         let folders = store.folders
-        NavigationStack(path: $path) {
-            ScrollView {
-                // Not a lazy stack: a top folder is one item holding all the rows under it (a home folder, everything),
-                // and with the list scrolled into such an item a line above it going away — a failed read's line, the
-                // connection's — left the lazy stack drawing nothing at all until the list was emptied (2026-10-17,
-                // user: 有的时候手机终端会白屏; TerminalsListProbe). Laziness bought nothing there: the item is built whole.
-                VStack(alignment: .leading, spacing: 0) {
-                    if model.showsConnectionLine {
-                        ConnectionBanner(kept: store.keptAt).padding(.bottom, Theme.Space.m)
-                    }
-                    if let error = store.error {
-                        Text(error).font(.footnote).foregroundStyle(Theme.failed).padding(.bottom, Theme.Space.m)
-                    }
-                    if store.list != nil && folders.isEmpty && query.isEmpty {
-                        Text("尚无终端。点 New 在 Mac 上启动 agent。").font(.footnote).foregroundStyle(.secondary).padding(.top, 40)
-                    }
-                    if !store.outdated.isEmpty && query.isEmpty { restartAllLine(store.outdated.count) }
-                    if store.list != nil && !(folders.isEmpty && query.isEmpty) { searchLine }
-                    if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                        ForEach(folders) { f in folderView(f, depth: 0, at: 0, above: []) }
-                    } else {
-                        searchResults(TerminalSearch.run(folders, query: query, said: saidFor == query ? said : [:]))
-                    }
+        NavigationStack(path: $path) { recordQuestions(resumeQuestions(page(store, folders))) }
+        .modifier(RestartFlow(ask: $restartAsk))
+        .pixelBox(item: $leftSaid) { message in
+            PixelBox(head: "Not Deleted", tone: .amber, message: message, cancel: nil, actions: [.init(label: "OK", role: .primary) {}])
+        }
+        .pixelBox(item: $failure) { message in
+            PixelBox(head: "Error", tone: .red, message: message, cancel: nil, actions: [.init(label: "OK", role: .primary) {}])
+        }
+    }
+
+    /// The list with its bar and what it reads while it shows. Its questions are apart (`resumeQuestions`,
+    /// `recordQuestions`): as one expression the compiler checked them too slowly (lead #1604).
+    private func page(_ store: TerminalsStore, _ folders: [TerminalTree.Folder]) -> some View {
+        ScrollView {
+            // Not a lazy stack: a top folder is one item holding all the rows under it (a home folder, everything),
+            // and with the list scrolled into such an item a line above it going away — a failed read's line, the
+            // connection's — left the lazy stack drawing nothing at all until the list was emptied (2026-10-17,
+            // user: 有的时候手机终端会白屏; TerminalsListProbe). Laziness bought nothing there: the item is built whole.
+            VStack(alignment: .leading, spacing: 0) {
+                if model.showsConnectionLine {
+                    ConnectionBanner(kept: store.keptAt).padding(.bottom, Theme.Space.m)
                 }
-                // The page's width whatever is in it: a vertical scroll view is as wide as what it holds.
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Theme.Space.l)
-                .padding(.vertical, Theme.Space.m)
+                if let error = store.error {
+                    Text(error).font(.footnote).foregroundStyle(Theme.failed).padding(.bottom, Theme.Space.m)
+                }
+                if store.list != nil && folders.isEmpty && query.isEmpty {
+                    Text("尚无终端。点 New 在 Mac 上启动 agent。").font(.footnote).foregroundStyle(.secondary).padding(.top, 40)
+                }
+                if !store.outdated.isEmpty && query.isEmpty { restartAllLine(store.outdated.count) }
+                if store.list != nil && !(folders.isEmpty && query.isEmpty) { searchLine }
+                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    ForEach(folders) { f in folderView(f, depth: 0, at: 0, above: []) }
+                } else {
+                    searchResults(TerminalSearch.run(folders, query: query, said: saidFor == query ? said : [:]))
+                }
             }
-            .background { ZStack { Theme.base; Scanlines() }.ignoresSafeArea() }
-            .safeAreaInset(edge: .top, spacing: 0) { HairRule() }
-            .navigationTitle("Terminals")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                // Which Mac's terminals these are, to switch by when more than one is paired (docs/mesh-v0.md §5.1).
-                ToolbarItem(placement: .principal) { MacTabTitle(title: "Terminals") }
-                // `Select` where there are sessions to pick from; while picking, `Done` leaves it.
-                if selecting || folders.contains(where: { !$0.allSessions.isEmpty }) {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button { if selecting { endSelecting() } else { selecting = true } } label: {
-                            Text(selecting ? "Done" : "Select").font(look.isClassic ? .body : .system(size: 15, weight: .medium, design: .monospaced))
-                        }
+            // The page's width whatever is in it: a vertical scroll view is as wide as what it holds.
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.vertical, Theme.Space.m)
+        }
+        .background { ZStack { Theme.base; Scanlines() }.ignoresSafeArea() }
+        .safeAreaInset(edge: .top, spacing: 0) { HairRule() }
+        .navigationTitle("Terminals")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            // Which Mac's terminals these are, to switch by when more than one is paired (docs/mesh-v0.md §5.1).
+            ToolbarItem(placement: .principal) { MacTabTitle(title: "Terminals") }
+            // `Select` where there are sessions to pick from; while picking, `Done` leaves it.
+            if selecting || folders.contains(where: { !$0.allSessions.isEmpty }) {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { if selecting { endSelecting() } else { selecting = true } } label: {
+                        Text(selecting ? "Done" : "Select").font(look.isClassic ? .body : .system(size: 15, weight: .medium, design: .monospaced))
                     }
                 }
-                // The Mac's files, up from the foot (docs/chatroom-v0.md §10, 2026-11-22: Files left the tab bar).
-                if !selecting {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button { model.filesShown = true } label: {
-                            if look.isClassic { Image(systemName: "folder") } else { PixelIconView(icon: .folder, tier: .bar, color: Theme.ink) }
-                        }
-                        .accessibilityLabel("Files")
-                    }
-                }
+            }
+            // The Mac's files, up from the foot (docs/chatroom-v0.md §10, 2026-11-22: Files left the tab bar).
+            if !selecting {
                 ToolbarItem(placement: .primaryAction) {
-                    if selecting {
-                        let chosen = pickedSessions(folders)
-                        Button { deletingMany = SessionBatch(sessions: chosen) } label: {
-                            Text(chosen.isEmpty ? "Delete" : "Delete \(chosen.count)").font(look.isClassic ? .body : .system(size: 15, weight: .medium, design: .monospaced))
-                        }
-                        .tint(Theme.failed)
-                        .disabled(chosen.isEmpty)
-                    } else {
-                        Button { creating = true } label: {
-                            if look.isClassic { Image(systemName: "plus") } else { Text("New").mono(15, weight: .medium) }
-                        }
-                        .accessibilityLabel("New")
-                        .disabled(store.list == nil)
+                    Button { model.filesShown = true } label: {
+                        if look.isClassic { Image(systemName: "folder") } else { PixelIconView(icon: .folder, tier: .bar, color: Theme.ink) }
                     }
+                    .accessibilityLabel("Files")
                 }
             }
-            .navigationDestination(for: TerminalRoute.self) { route in
-                switch route {
-                case .terminal(let t): TerminalPage(terminal: t)
-                case .session(let s): SessionTranscriptView(session: s, resuming: opening == s.id, resume: { Task { await resume(s) } })
+            ToolbarItem(placement: .primaryAction) {
+                if selecting {
+                    let chosen = pickedSessions(folders)
+                    Button { deletingMany = SessionBatch(sessions: chosen) } label: {
+                        Text(chosen.isEmpty ? "Delete" : "Delete \(chosen.count)").font(look.isClassic ? .body : .system(size: 15, weight: .medium, design: .monospaced))
+                    }
+                    .tint(Theme.failed)
+                    .disabled(chosen.isEmpty)
+                } else {
+                    Button { creating = true } label: {
+                        if look.isClassic { Image(systemName: "plus") } else { Text("New").mono(15, weight: .medium) }
+                    }
+                    .accessibilityLabel("New")
+                    .disabled(store.list == nil)
                 }
             }
-            .refreshable { await model.refreshTerminals(sessions: true) }
-            .confirmationDialog("以 \(continueTarget?.profile.name ?? "") 继续？", isPresented: Binding(get: { continueTarget != nil }, set: { if !$0 { continueTarget = nil } })) {
+        }
+        .navigationDestination(for: TerminalRoute.self) { route in
+            switch route {
+            case .terminal(let t): TerminalPage(terminal: t)
+            case .session(let s): SessionTranscriptView(session: s, resuming: opening == s.id, resume: { resume(s, on: model.macCall) })
+            }
+        }
+        .refreshable { await model.refreshTerminals(sessions: true) }
+        // The words said in sessions, once typing pauses; an answer to an older query is not kept.
+        .task(id: query) {
+            let q = query.trimmingCharacters(in: .whitespaces)
+            guard !q.isEmpty, let api = model.api else { said = [:]; saidFor = ""; return }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let hits = try? await api.searchSessions(q), !Task.isCancelled else { return }
+            said = Dictionary(hits.map { ("\($0.harness):\($0.id)", $0.excerpt) }, uniquingKeysWith: { a, _ in a })
+            saidFor = query
+        }
+        .onAppear {
+            openRequested()
+            #if DEBUG
+            // The session menu and the delete box, as a long press and its delete would open them.
+            if let first = folders.flatMap(\.allSessions).first {
+                switch UserDefaults.standard.string(forKey: "uiDemoScreen") {
+                case "terminalmenu": menuFor = SessionMenu(session: first, call: model.macCall, anchor: CGRect(x: 16, y: 210, width: 360, height: 36))
+                // A Claude Code session where the agent has more than the Mac's own sign-in: `Resume As`.
+                case "terminalmenuprofile":
+                    if let one = folders.flatMap(\.allSessions).first(where: { $0.harness == "claude-code" }) { menuFor = SessionMenu(session: one, call: model.macCall, anchor: CGRect(x: 16, y: 210, width: 360, height: 36)) }
+                case "terminalsearch": query = "终端"
+                case "terminaldelete": deletingSession = first
+                // Sessions being picked, two of them in.
+                case "terminalselect":
+                    selecting = true
+                    picked = Set(folders.flatMap(\.allSessions).prefix(3).dropFirst().map(\.recordID))
+                case "terminaldeletemany": deletingMany = SessionBatch(sessions: Array(folders.flatMap(\.allSessions).prefix(5)))
+                default: break
+                }
+            }
+            #endif
+        }
+        .onChange(of: model.openTerminalRequest) { openRequested() }
+        // A cold start from the Live Activity: the request is there before the list.
+        .onChange(of: store.list == nil) { openRequested() }
+        // The list itself is followed from every tab (MainTabs); the folders' git and the sessions while this tab
+        // is on screen — the sessions, all of them now (docs/terminal-v0.md §4), every fifth time: they change
+        // slowly, and the whole list is the larger read (pull to refresh reads them at once).
+        .task(id: model.connection.endpoint) {
+            var round = 0
+            while !Task.isCancelled {
+                if round % Self.sessionsEvery == 0 { await store.refreshSessions(model.api) }
+                await store.refreshGit(model.api)
+                round += 1
+                try? await Task.sleep(for: Self.pollInterval)
+            }
+        }
+        .sheet(isPresented: $creating) {
+            NewTerminalSheet { terminal in
+                store.add(terminal)
+                unfold(terminal.cwd)
+                path.append(TerminalRoute.terminal(terminal))
+            }
+        }
+    }
+
+    /// What going on with a session or a terminal asks on the way.
+    private func resumeQuestions(_ content: some View) -> some View {
+        content
+            .confirmationDialog("Continue As \(continueTarget?.profile ?? "")?", isPresented: Binding(get: { continueTarget != nil }, set: { if !$0 { continueTarget = nil } }), titleVisibility: .visible) {
                 if let target = continueTarget {
-                    Button("Continue") { Task { await continueAs(target.terminal, profile: target.profile) } }
+                    Button("Continue") { Task { await continueAs(target) } }
                 }
             } message: {
-                Text("会传递旧上下文，包括消息、代码、路径和工具输出。会话记录移到目标 Profile 并换新的会话 ID，工作文件不动。当前进程将结束，正在执行的操作会中断。原会话若为 Bypass，将以 Auto 恢复。")
+                Text(Self.contextGoesAlong + " This terminal ends, and what it is doing now is cut off. A Bypass session goes on in Auto.")
             }
-            .confirmationDialog("传递旧上下文？", isPresented: Binding(get: { contextTransfer != nil }, set: { if !$0 { contextTransfer = nil } })) {
+            .confirmationDialog("Resume As \(contextTransfer?.profile ?? "")?", isPresented: Binding(get: { contextTransfer != nil }, set: { if !$0 { contextTransfer = nil } }), titleVisibility: .visible) {
                 if let target = contextTransfer {
-                    Button("Continue") { Task { await resume(target.session, as: target.profile, confirmed: true) } }
+                    Button("Continue") { askMode(target.resuming) }
                 }
             } message: {
-                Text("会传递旧上下文，包括消息、代码、路径和工具输出。会话记录移到目标 Profile 并换新的会话 ID，工作文件不动。")
+                Text(Self.contextGoesAlong)
             }
-            // The words said in sessions, once typing pauses; an answer to an older query is not kept.
-            .task(id: query) {
-                let q = query.trimmingCharacters(in: .whitespaces)
-                guard !q.isEmpty, let api = model.api else { said = [:]; saidFor = ""; return }
-                try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled, let hits = try? await api.searchSessions(q), !Task.isCancelled else { return }
-                said = Dictionary(hits.map { ("\($0.harness):\($0.id)", $0.excerpt) }, uniquingKeysWith: { a, _ in a })
-                saidFor = query
-            }
-            .onAppear {
-                openRequested()
-                #if DEBUG
-                // The session menu and the delete box, as a long press and its delete would open them.
-                if let first = folders.flatMap(\.allSessions).first {
-                    switch UserDefaults.standard.string(forKey: "uiDemoScreen") {
-                    case "terminalmenu": menuFor = SessionMenu(session: first, anchor: CGRect(x: 16, y: 210, width: 360, height: 36))
-                    // A Claude Code session where the agent has more than the Mac's own sign-in: `Resume As`.
-                    case "terminalmenuprofile":
-                        if let one = folders.flatMap(\.allSessions).first(where: { $0.harness == "claude-code" }) { menuFor = SessionMenu(session: one, anchor: CGRect(x: 16, y: 210, width: 360, height: 36)) }
-                    case "terminalsearch": query = "终端"
-                    case "terminaldelete": deletingSession = first
-                    // Sessions being picked, two of them in.
-                    case "terminalselect":
-                        selecting = true
-                        picked = Set(folders.flatMap(\.allSessions).prefix(3).dropFirst().map(\.recordID))
-                    case "terminaldeletemany": deletingMany = SessionBatch(sessions: Array(folders.flatMap(\.allSessions).prefix(5)))
-                    default: break
-                    }
-                }
-                #endif
-            }
-            .onChange(of: model.openTerminalRequest) { openRequested() }
-            // A cold start from the Live Activity: the request is there before the list.
-            .onChange(of: store.list == nil) { openRequested() }
-            // The list itself is followed from every tab (MainTabs); the folders' git and the sessions while this tab
-            // is on screen — the sessions, all of them now (docs/terminal-v0.md §4), every fifth time: they change
-            // slowly, and the whole list is the larger read (pull to refresh reads them at once).
-            .task(id: model.connection.endpoint) {
-                var round = 0
-                while !Task.isCancelled {
-                    if round % Self.sessionsEvery == 0 { await store.refreshSessions(model.api) }
-                    await store.refreshGit(model.api)
-                    round += 1
-                    try? await Task.sleep(for: Self.pollInterval)
-                }
-            }
-            .sheet(isPresented: $creating) {
-                NewTerminalSheet { terminal in
-                    store.add(terminal)
-                    unfold(terminal.cwd)
-                    path.append(TerminalRoute.terminal(terminal))
-                }
-            }
+            .onChange(of: model.rooms.turn.ticket) { settle() }
             .sheet(item: $movedFolder) { m in
-                MovedFolderSheet(gone: m) { folder in Task { await resume(m.session, fork: m.fork, mode: m.mode, in: folder, after: m) } }
+                MovedFolderSheet(gone: m) { folder in Task { await goOn(Resuming(session: m.session, going: m.going.inFolder(folder)), after: m) } }
             }
             .pixelBox(item: $menuFor) { m in
                 var items: [PixelBox.Action] = []
                 if TerminalsTab.resumable.contains(m.session.harness) {
-                    items.append(.init(label: "Resume") { Task { await resume(m.session) } })
+                    items.append(.init(label: "Resume") { resume(m.session, on: m.call) })
                     // Under another profile than the one it last ran under (docs/profiles-v0.md §3.3), where the agent has more than the Mac's own.
                     // One row, then the profiles in a menu of their own: a row a profile made this menu as long as the
                     // profiles were many (2026-11-22, user: 配置太多了不爆炸了吗).
@@ -240,13 +258,23 @@ struct TerminalsTab: View {
             }
             .pixelBox(item: $resumeAsFor) { m in
                 let profiles = (model.terminals.profiles[m.session.harness]?.profiles ?? []).filter { $0.id != (m.session.profile ?? "default") }
-                return PixelBox(head: "Resume As", cancel: nil, actions: profiles.map { p in .init(label: p.name) { Task { await resume(m.session, as: p.id) } } }, anchor: m.anchor, width: 260)
+                return PixelBox(head: "Resume As", cancel: nil, actions: profiles.map { p in .init(label: p.name) { resume(m.session, as: p.id, on: m.call) } }, anchor: m.anchor, width: 260)
             }
-            .pixelBox(item: $bypassResume) { s in
-                PixelBox(head: "Bypass", tone: .amber, message: "「\(s.displayTitle)」上次以 Bypass 运行。\(NewTerminalSheet.bypassNote)",
-                         actions: [.init(label: "Auto") { Task { await resume(s, mode: "auto") } },
-                                   .init(label: "Bypass", role: .primary) { Task { await resume(s, mode: "bypass") } }])
+            .pixelBox(item: $bypassResume) { r in
+                PixelBox(head: "Bypass", tone: .amber, message: "「\(r.session.displayTitle)」上次以 Bypass 运行。\(NewTerminalSheet.bypassNote)",
+                         actions: [.init(label: "Auto") { Task { await goOn(Resuming(session: r.session, going: r.going.inMode("auto"))) } },
+                                   .init(label: "Bypass", role: .primary) { Task { await goOn(r) } }])
             }
+            .pixelBox(item: $elsewhere) { e in
+                PixelBox(head: "In Use", tone: .amber,
+                         message: "「\(e.resuming.session.displayTitle)」正在 \(e.app) 中运行。同一会话同时只能由一个程序写入。请先在 \(e.app) 中退出，或创建分支：新会话包含全部历史，原会话保持不变。",
+                         actions: [.init(label: "Fork", role: .primary) { Task { await goOn(Resuming(session: e.resuming.session, going: e.resuming.going.forked())) } }])
+            }
+    }
+
+    /// Before records are deleted.
+    private func recordQuestions(_ content: some View) -> some View {
+        content
             .pixelBox(item: $deletingSession) { s in
                 PixelBox(head: "Delete Record", tone: .red, message: "删除会话记录「\(s.displayTitle)」？Mac 上这段会话的记录将被删除，无法恢复，也无法再继续。",
                          actions: [.init(label: "Delete", role: .primary) { Task { await deleteSession(s) } }])
@@ -255,19 +283,6 @@ struct TerminalsTab: View {
                 PixelBox(head: "Delete Records", tone: .red, message: SessionDeleteWords.question(titles: batch.sessions.map(\.displayTitle)),
                          actions: [.init(label: "Delete", role: .primary) { Task { await deleteSessions(batch.sessions) } }])
             }
-            .pixelBox(item: $elsewhere) { e in
-                PixelBox(head: "In Use", tone: .amber,
-                         message: "「\(e.session.displayTitle)」正在 \(e.app) 中运行。同一会话同时只能由一个程序写入。请先在 \(e.app) 中退出，或创建分支：新会话包含全部历史，原会话保持不变。",
-                         actions: [.init(label: "Fork", role: .primary) { Task { await resume(e.session, fork: true, mode: e.mode, in: e.folder) } }])
-            }
-        }
-        .modifier(RestartFlow(ask: $restartAsk))
-        .pixelBox(item: $leftSaid) { message in
-            PixelBox(head: "Not Deleted", tone: .amber, message: message, cancel: nil, actions: [.init(label: "OK", role: .primary) {}])
-        }
-        .pixelBox(item: $failure) { message in
-            PixelBox(head: "Error", tone: .red, message: message, cancel: nil, actions: [.init(label: "OK", role: .primary) {}])
-        }
     }
 
     private var folded: Set<String> { Set(foldedRaw.split(separator: "\n").map(String.init)) }
@@ -335,6 +350,8 @@ struct TerminalsTab: View {
         let (sessions, more, foot) = listed(f)
         let rows = isFolded ? 0 : ownRows(f)
         let within = [Within(key: f.cwd, at: at)] + above
+        // As drawn: what is tapped in these rows is asked of the Mac they are on (lead #4187).
+        let call = model.macCall
         let line = "\(String(repeating: "  ", count: depth))\(isFolded ? "▸" : "▾") \(TerminalTree.slashed(f.name))"
         return AnyView(VStack(alignment: .leading, spacing: 0) {
             Button { toggleFold(f.cwd) } label: {
@@ -374,15 +391,15 @@ struct TerminalsTab: View {
                         .contextMenu {
                             Button("Show in Files", systemImage: "folder") { model.showInFiles(t.workdir) }
                             if t.restartPending {
-                                Button("Cancel Restart", systemImage: "xmark") { Task { await cancelRestart(t) } }
+                                Button("Cancel Restart", systemImage: "xmark") { Task { await cancelRestart(t, on: call) } }
                             } else if t.isRunning && t.outdated {
-                                Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [t.id]) }
+                                Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [t.id], call: call) }
                             }
                             if ["claude-code", "codex"].contains(t.harness), t.agentSessionId != nil,
                                let choices = model.terminals.profiles[t.harness], choices.several {
                                 Menu("Continue As") {
                                     ForEach(choices.profiles.filter { $0.id != (t.profile?.id ?? "default") }) { p in
-                                        Button(p.name) { continueTarget = (t, p) }
+                                        Button(p.name) { continueTarget = ContinueTarget(t, as: p, on: call) }
                                     }
                                 }
                             }
@@ -403,8 +420,8 @@ struct TerminalsTab: View {
                     let index = f.terminals.count + i
                     SessionRow(session: s, last: index == rows - 1, depth: depth, opening: opening,
                                open: { path.append(TerminalRoute.session(s)) },
-                               resume: { Task { await resume(s) } },
-                               menu: { anchor in menuFor = SessionMenu(session: s, anchor: anchor) },
+                               resume: { resume(s, on: model.macCall) },
+                               menu: { anchor in menuFor = SessionMenu(session: s, call: model.macCall, anchor: anchor) },
                                delete: { deletingSession = s },
                                picking: selecting ? picked.contains(s.recordID) : nil, pick: { picked.formSymmetricDifference([s.recordID]) })
                         .modifier(WipeOut(on: wiping.contains(s.id)))
@@ -476,9 +493,11 @@ struct TerminalsTab: View {
     /// Over the list while some run an older build of their agent: how many, and all of them restarted on the new one.
     /// Side by side where both fit on a line, else one over the other (large text).
     private func restartAllLine(_ count: Int) -> some View {
+        // As drawn: the ones counted, and the Mac they are on.
+        let ids = model.terminals.outdated.map(\.id), call = model.macCall
         let words = Text(count == 1 ? "1 terminal runs an older version" : "\(count) terminals run an older version")
             .font(.footnote).foregroundStyle(.secondary)
-        let button = Button("Restart All on New Version") { restartAsk = RestartAsk(ids: model.terminals.outdated.map(\.id), all: true) }
+        let button = Button("Restart All on New Version") { restartAsk = RestartAsk(ids: ids, call: call, all: true) }
             .font(look.isClassic ? .footnote.weight(.semibold) : .system(size: 12, weight: .semibold, design: .monospaced))
             .tint(Theme.signal)
             .disabled(!model.terminals.restarting.isEmpty)
@@ -491,9 +510,9 @@ struct TerminalsTab: View {
     }
 
     /// A wait to restart once it rests, given up.
-    private func cancelRestart(_ t: TerminalInfo) async {
-        guard let api = model.api else { return }
-        do { try await api.cancelRestart(t.id) } catch { failure = error.localizedDescription }
+    private func cancelRestart(_ t: TerminalInfo, on call: MacCall?) async {
+        guard let answer = await call?.ask({ try await $0.cancelRestart(t.id) }) else { return }
+        if case .failure(let error) = answer { failure = error.localizedDescription }
         await model.refreshTerminals()
     }
 
@@ -566,8 +585,8 @@ struct TerminalsTab: View {
                     case .session(let s):
                         SessionRow(session: s, last: last, depth: 0, opening: opening, title: row.titleHit ? marked(s.displayTitle) : nil,
                                    open: { path.append(TerminalRoute.session(s)) },
-                                   resume: { Task { await resume(s) } },
-                                   menu: { anchor in menuFor = SessionMenu(session: s, anchor: anchor) },
+                                   resume: { resume(s, on: model.macCall) },
+                                   menu: { anchor in menuFor = SessionMenu(session: s, call: model.macCall, anchor: anchor) },
                                    delete: { deletingSession = s })
                         if let words = row.said { hitLine(words, last: last) { path.append(TerminalRoute.session(s)) } }
                     }
@@ -612,16 +631,16 @@ struct TerminalsTab: View {
 
     /// The row is wiped out while the Mac deletes the record; it comes back if that fails.
     private func deleteSession(_ s: SessionSummary) async {
-        guard let api = model.api else { return }
+        guard let call = model.macCall else { return }
         wiping.insert(s.id)
-        async let deleted: Void = api.deleteSession(harness: s.harness, id: s.sessionId)
+        async let deleted: Void = call.api.deleteSession(harness: s.harness, id: s.sessionId)
         try? await Task.sleep(for: .milliseconds(210))
-        gone.insert(s.id)
-        wiping.remove(s.id)
+        if call.isNow { gone.insert(s.id); wiping.remove(s.id) }
         do {
             try await deleted
-            await model.refreshTerminals(sessions: true)
+            if call.isNow { await model.refreshTerminals(sessions: true) }
         } catch {
+            guard call.isNow else { return }
             gone.remove(s.id)
             failure = error.localizedDescription
         }
@@ -640,20 +659,22 @@ struct TerminalsTab: View {
     /// Several at once: their rows are wiped out while the Mac deletes the records; one it left (in use) comes back, and
     /// the tab says how many.
     private func deleteSessions(_ list: [SessionSummary]) async {
-        guard let api = model.api, !list.isEmpty else { return }
+        guard let call = model.macCall, !list.isEmpty else { return }
         let ids = Set(list.map(\.id))
         endSelecting()
         wiping.formUnion(ids)
-        async let removed = api.deleteSessions(list)
+        async let removed = call.api.deleteSessions(list)
         try? await Task.sleep(for: .milliseconds(210))
-        gone.formUnion(ids)
-        wiping.subtract(ids)
+        if call.isNow { gone.formUnion(ids); wiping.subtract(ids) }
         do {
             let removal = try await removed
+            guard call.isNow else { return }
             gone.subtract(removal.kept)
             await model.refreshTerminals(sessions: true)
+            guard call.isNow else { return }
             leftSaid = SessionDeleteWords.left(removal)
         } catch {
+            guard call.isNow else { return }
             gone.subtract(ids)
             failure = error.localizedDescription
         }
@@ -664,6 +685,7 @@ struct TerminalsTab: View {
 
     /// `new`, or a terminal (from the Live Activity) in place of the page open now; one closed since is not found.
     private func openRequested() {
+        settle()
         guard let id = model.openTerminalRequest else { return }
         if id == "new" { model.openTerminalRequest = nil; creating = true; return }
         guard let list = model.terminals.list else { return }
@@ -671,65 +693,116 @@ struct TerminalsTab: View {
         if let t = list.terminals.first(where: { $0.id == id }) { path = NavigationPath([TerminalRoute.terminal(t)]) }
     }
 
+    /// What going on under another profile takes along (lead #4187: the same words on both phones).
+    private static let contextGoesAlong = "The old context goes along: messages, code, paths and tool output. The session may get a new ID. Your work files are not touched."
+
     private struct Elsewhere: Equatable {
-        let session: SessionSummary
+        let resuming: Resuming
         let app: String
-        let mode: String?
-        /// The folder picked for it, its own being gone.
-        let folder: String?
+    }
+
+    /// A running terminal goes on under another profile: asked first, then as `goOn`, the old one let go.
+    private func continueAs(_ target: ContinueTarget) async {
+        guard opening == nil, target.going.call.isNow else { return }
+        opening = target.terminal.agentSessionId
+        guard let answer = await target.going.run() else { return }
+        opening = nil
+        switch answer {
+        case .success(.started(let next)), .success(.existing(let next)):
+            model.terminals.remove(target.terminal.id)
+            model.terminals.add(next)
+            path.append(TerminalRoute.terminal(next))
+        case .success(.elsewhere): failure = "会话正在其他程序中运行，请先退出。"
+        case .success(.folderGone): failure = "会话文件夹已不存在，请从历史会话选择目录后恢复。"
+        case .failure(let error): failure = error.localizedDescription
+        }
     }
 
     /// Continue a session in place (one record, one writer): the terminal that has it already, a new one, or — open in
     /// another program — the choice to fork. It goes on in the mode it last had; bypass is asked about first. Its folder
-    /// gone, a folder is picked and it goes on `in` that one (`after` the box it was picked in).
-    private func continueAs(_ terminal: TerminalInfo, profile: ProfileChoice) async {
-        guard let api = model.api, let session = terminal.agentSessionId, opening == nil else { return }
-        opening = session
-        defer { opening = nil }
-        do {
-            let request = ResumeTerminalRequest(harness: terminal.harness, cwd: terminal.cwd, agentSessionId: session,
-                title: terminal.name, mode: terminal.mode == "bypass" ? "auto" : terminal.mode, profile: profile.id, switchFrom: terminal.id, allowContextTransfer: true)
-            switch try await api.resumeTerminal(request) {
-            case .started(let next), .existing(let next):
-                model.terminals.remove(terminal.id)
-                model.terminals.add(next)
-                path.append(TerminalRoute.terminal(next))
-            case .elsewhere: failure = "会话正在其他程序中运行，请先退出。"
-            case .folderGone: failure = "会话文件夹已不存在，请从历史会话选择目录后恢复。"
-            }
-        } catch { failure = error.localizedDescription }
+    /// gone, a folder is picked and it goes on in that one. Under another profile (`Resume As`) it is asked first.
+    /// `call`: the Mac whose list it was tapped in; the whole of it stays with that one (lead #4187).
+    private func resume(_ s: SessionSummary, as profile: String? = nil, on call: MacCall?) {
+        guard let call, call.isNow else { return }
+        let going = Resuming(session: s, going: ResumeOperation(call: call, request: ResumeTerminalRequest(
+            harness: s.harness, cwd: s.cwd, agentSessionId: s.sessionId, title: s.title.isEmpty ? nil : s.title, mode: s.mode,
+            profile: profile, allowContextTransfer: profile != nil ? true : nil)))
+        if let profile { contextTransfer = ContextTransfer(resuming: going, profile: profileName(profile, of: s.harness)) } else { askMode(going) }
     }
 
-    private func resume(_ s: SessionSummary, as profile: String? = nil, fork: Bool = false, mode chosen: String? = nil, in folder: String? = nil, after picking: MovedFolder? = nil, confirmed: Bool = false) async {
-        guard let api = model.api else { return }
-        // `Resume As`: the profile named is kept through the questions that may come in between (its mode, a fork,
-        // another folder), each of which comes back here; asked afresh, what was named before is let go.
-        if chosen == nil, !fork, folder == nil {
-            if let profile, !confirmed { contextTransfer = (s, profile); return }
-            resumeAs[s.id] = profile
+    /// A session last run in bypass is asked about before it goes on.
+    private func askMode(_ r: Resuming) {
+        if r.session.mode == "bypass" { bypassResume = r } else { Task { await goOn(r) } }
+    }
+
+    /// `picking`: the box its folder was picked in, for one that is missing too.
+    private func goOn(_ r: Resuming, after picking: MovedFolder? = nil) async {
+        guard r.going.call.isNow else { return }
+        opening = r.session.id
+        // Another Mac now: nothing was sent, or its answer is let go; what is being opened is the new one's to say.
+        guard let answer = await r.going.run() else { return }
+        opening = nil
+        switch answer {
+        case .success(.started(let t)), .success(.existing(let t)):
+            model.terminals.add(t)
+            unfold(t.cwd)
+            path.append(TerminalRoute.terminal(t))
+        case .success(.elsewhere(let app, _)):
+            elsewhere = Elsewhere(resuming: r, app: app ?? "其他程序")
+        case .success(.folderGone(let cwd, let alike, let near)):
+            if let picking { movedFolder = picking.picked(r.going.request.cwd) }
+            else { movedFolder = MovedFolder(session: r.session, cwd: cwd, alike: alike, near: near, going: r.going) }
+        case .failure(let error): failure = error.localizedDescription
         }
-        let named = resumeAs[s.id]
-        if s.mode == "bypass" && chosen == nil { bypassResume = s; return }
-        opening = s.id
-        defer { opening = nil }
-        let mode = chosen ?? s.mode
-        let request = ResumeTerminalRequest(harness: s.harness, cwd: s.cwd, agentSessionId: s.sessionId,
-                                            title: s.title.isEmpty ? nil : s.title, mode: mode, fork: fork ? true : nil, profile: named, allowContextTransfer: named != nil ? true : nil)
-        do {
-            switch try await api.resumeTerminal(folder.map(request.continuing) ?? request) {
-            case .started(let t), .existing(let t):
-                model.terminals.add(t)
-                unfold(t.cwd)
-                path.append(TerminalRoute.terminal(t))
-            case .elsewhere(let app, _):
-                elsewhere = Elsewhere(session: s, app: app ?? "其他程序", mode: mode, folder: folder)
-            case .folderGone(let cwd, let alike, let near):
-                if let picking, let folder { movedFolder = picking.picked(folder) }
-                else { movedFolder = MovedFolder(session: s, cwd: cwd, alike: alike, near: near, fork: fork, mode: mode) }
-            }
-        } catch {
-            failure = error.localizedDescription
-        }
+    }
+
+    private func profileName(_ id: String, of harness: String) -> String {
+        model.terminals.profiles[harness]?.profiles.first { $0.id == id }?.name ?? id
+    }
+
+    /// Another Mac chosen: what was open or asked here was the one before's (lead #4187) — its questions, its pages, the
+    /// sessions picked, the rows being deleted.
+    /// Done once a change, and before a terminal asked for on the new Mac is opened (a notification may switch the Mac and
+    /// ask for one at once: its page is not let go with the others).
+    private func settle() {
+        let turn = model.rooms.turn.ticket
+        guard settled != turn else { return }
+        settled = turn
+        contextTransfer = nil; continueTarget = nil; bypassResume = nil; elsewhere = nil; movedFolder = nil
+        menuFor = nil; resumeAsFor = nil; deletingSession = nil; deletingMany = nil
+        restartAsk = nil; failure = nil; leftSaid = nil
+        opening = nil
+        wiping = []; gone = []
+        endSelecting()
+        path = NavigationPath()
+    }
+}
+
+/// A session being continued: whose, and how it goes on so far.
+private struct Resuming: Equatable {
+    let session: SessionSummary
+    let going: ResumeOperation
+}
+
+/// `Resume As` another profile, by its name, asked first: its old context goes along.
+private struct ContextTransfer: Equatable {
+    let resuming: Resuming
+    let profile: String
+}
+
+/// `Continue As`: a running terminal to go on under another profile, asked first.
+private struct ContinueTarget: Equatable {
+    let terminal: TerminalInfo
+    let profile: String
+    let going: ResumeOperation
+
+    /// Nil for a terminal without a session yet.
+    @MainActor init?(_ t: TerminalInfo, as profile: ProfileChoice, on call: MacCall?) {
+        guard let call, let session = t.agentSessionId else { return nil }
+        terminal = t
+        self.profile = profile.name
+        going = ResumeOperation(call: call, request: ResumeTerminalRequest(harness: t.harness, cwd: t.cwd, agentSessionId: session, title: t.name,
+            mode: t.mode == "bypass" ? "auto" : t.mode, profile: profile.id, switchFrom: t.id, allowContextTransfer: true))
     }
 }
 
@@ -741,6 +814,8 @@ private struct SessionBatch: Identifiable, Equatable {
 
 private struct SessionMenu: Equatable {
     let session: SessionSummary
+    /// The Mac whose list it was opened in.
+    let call: MacCall?
     let anchor: CGRect
 }
 
@@ -957,6 +1032,8 @@ struct TerminalStatusMark: View {
 struct RestartAsk: Equatable {
     let id = UUID()
     let ids: [String]
+    /// The Mac they were listed on.
+    let call: MacCall?
     var all = false
 }
 
@@ -974,6 +1051,7 @@ struct RestartFlow: ViewModifier {
     struct Planned: Equatable {
         let id = UUID()
         let plan: RestartPlan
+        let call: MacCall
         let all: Bool
     }
 
@@ -985,9 +1063,11 @@ struct RestartFlow: ViewModifier {
                 ask = nil
                 Task { await askMac(asked) }
             }
+            // Another Mac chosen: the question and what was said were the one before's (lead #4187).
+            .onChange(of: model.rooms.turn.ticket) { plan = nil; said = nil }
             .pixelBox(item: $plan) { p in
                 PixelBox(head: p.all ? "Restart All on New Version" : "Restart on New Version", tone: .amber, message: RestartWords.question(p.plan),
-                         actions: [.init(label: "Restart", role: .primary) { Task { await restart(p.plan) } }])
+                         actions: [.init(label: "Restart", role: .primary) { Task { await restart(p.plan, on: p.call) } }])
             }
             .pixelBox(item: $said) { message in
                 PixelBox(head: "Restart on New Version", tone: .amber, message: message, cancel: nil, actions: [.init(label: "OK", role: .primary) {}])
@@ -995,31 +1075,34 @@ struct RestartFlow: ViewModifier {
     }
 
     private func askMac(_ asked: RestartAsk) async {
-        guard let api = model.api else { return }
-        do {
-            // Only what was asked about: the Mac may list more (one queued since), and those are not sent again.
-            let answer = try await api.restartPlan(asked.ids).within(asked.ids)
-            if answer.ids.isEmpty { said = RestartWords.nothing(answer); return }
-            plan = Planned(plan: answer, all: asked.all)
-        } catch { said = error.localizedDescription }
+        // Only what was asked about: the Mac may list more (one queued since), and those are not sent again.
+        guard let call = asked.call, let answer = await call.ask({ try await $0.restartPlan(asked.ids).within(asked.ids) }) else { return }
+        switch answer {
+        case .success(let plan) where plan.ids.isEmpty: said = RestartWords.nothing(plan)
+        case .success(let plan): self.plan = Planned(plan: plan, call: call, all: asked.all)
+        case .failure(let error): said = error.localizedDescription
+        }
     }
 
-    private func restart(_ plan: RestartPlan) async {
-        guard let api = model.api else { return }
+    /// On the Mac that was asked: with another chosen meanwhile nothing is sent, and what comes back late is let go.
+    private func restart(_ plan: RestartPlan, on call: MacCall) async {
+        guard call.isNow else { return }
         let store = model.terminals
         let now = Set(plan.restarts.map(\.id))
         store.restarting.formUnion(now)
-        defer { store.restarting.subtract(now) }
-        do {
-            let results = try await api.restartTerminals(plan.ids)
-            var moved: [(String, String)] = []
+        // Another Mac's marks are not this one's to take off: its list was cleared of these as it was chosen (review #4214).
+        defer { if call.isNow { store.restarting.subtract(now) } }
+        guard let answer = await call.ask({ try await $0.restartTerminals(plan.ids) }) else { return }
+        var moved: [(String, String)] = []
+        if case .success(let results) = answer {
             for r in results { if case .restarted(let next) = r.outcome { store.remove(r.id); moved.append((r.id, next)) } }
-            await model.refreshTerminals()
-            for (old, next) in moved { restarted(old, next) }
-            if let failed = RestartWords.failed(results) { said = failed }
-        } catch {
-            await model.refreshTerminals()
-            said = error.localizedDescription
+        }
+        await model.refreshTerminals()
+        guard call.isNow else { return }
+        for (old, next) in moved { restarted(old, next) }
+        switch answer {
+        case .success(let results): if let failed = RestartWords.failed(results) { said = failed }
+        case .failure(let error): said = error.localizedDescription
         }
     }
 }

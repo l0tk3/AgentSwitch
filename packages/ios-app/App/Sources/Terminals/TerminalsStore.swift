@@ -96,6 +96,7 @@ final class TerminalsStore {
         git = [:]
         style = nil
         error = nil
+        restarting = []
     }
 
     /// A terminal just started or resumed: listed at once, before the next read.

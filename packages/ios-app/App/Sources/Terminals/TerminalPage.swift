@@ -51,9 +51,9 @@ struct TerminalPage: View {
     @State private var lastTurnChanges = false
     /// Restart on New Version asked from the menu (user #4059).
     @State private var restartAsk: RestartAsk?
-    /// It waited to restart on the new build when last listed: gone, it was restarted (the Mac did it as it rested) and
-    /// the page follows the new terminal.
-    @State private var restartWaited = false
+    /// Its wait to restart on the new build: gone after it, it was restarted (the Mac did it as it rested) and the page
+    /// follows the new terminal.
+    @State private var restartWait = RestartWait()
 
     /// The terminal as it was opened: where its agent worked until the list says otherwise.
     private let opened: TerminalInfo
@@ -82,8 +82,10 @@ struct TerminalPage: View {
     }
 
     private var simple: Bool { viewMode == .simple }
+    /// The terminal in the list of the Mac in use; nil once it is not there (closed, or another Mac chosen).
+    private var now: TerminalInfo? { model.terminals.terminals.first { $0.id == page.id } }
     /// The terminal as the list has it now (its folder, its session once the agent has said which).
-    private var listed: TerminalInfo { model.terminals.terminals.first { $0.id == page.id } ?? opened }
+    private var listed: TerminalInfo { now ?? opened }
     /// The session whose record the page shows: as the record's stream last said, else as the list says.
     private var recordSession: String? { page.recordSession ?? listed.agentSessionId }
     /// The program waits on something it drew itself: the keys come out on their own.
@@ -184,10 +186,10 @@ struct TerminalPage: View {
                 Button("Show in Files", systemImage: "folder") { browsing = MacBrowse(start: workdir) }
                 Divider()
                 // On an older build of its agent: the same session on the new one (user #4059); waiting to, given up.
-                if listed.restartPending {
+                if now?.restartPending == true {
                     Button("Cancel Restart", systemImage: "xmark") { Task { await cancelRestart() } }
-                } else if listed.outdated && page.status != .exited {
-                    Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [page.id]) }
+                } else if now?.outdated == true && page.status != .exited {
+                    Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [page.id], call: model.macCall) }
                 }
                 Button("Rename", systemImage: "pencil") { newName = page.name; renaming = true }
                 Button("Close", systemImage: "xmark", role: .destructive) { if page.status == .exited && !canDeleteRecord { Task { await close() } } else { confirmClose = true } }
@@ -232,23 +234,25 @@ struct TerminalPage: View {
     /// Restart on New Version, as its row in the list says it.
     private var restartMark: String? {
         if model.terminals.restarting.contains(page.id) { return "Restarting" }
-        if listed.restartPending { return "Restarts when idle" }
-        return listed.outdated ? "Old Version" : nil
+        if now?.restartPending == true { return "Restarts when idle" }
+        return now?.outdated == true ? "Old Version" : nil
     }
 
     /// The terminal that took this one's session when the Mac restarted it once it rested.
     private func followRestart() async {
-        let old = page.id, harness = listed.harness, session = listed.agentSessionId
-        guard let session else { return }
+        guard let call = model.macCall else { return }
+        let wait = restartWait
         await model.refreshTerminals()
-        if let next = model.terminals.terminals.first(where: { $0.id != old && $0.isRunning && $0.harness == harness && $0.agentSessionId == session }) {
-            model.openTerminal(next.id)
-        }
+        guard call.isNow, let next = wait.next(in: model.terminals.terminals) else { return }
+        model.openTerminal(next.id)
     }
 
     private func cancelRestart() async {
-        guard let api = model.api else { return }
-        do { try await api.cancelRestart(page.id) } catch { say(error.localizedDescription) }
+        guard let answer = await model.macCall?.ask({ [id = page.id] in try await $0.cancelRestart(id) }) else { return }
+        switch answer {
+        case .success: restartWait.givenUp()
+        case .failure(let error): say(error.localizedDescription)
+        }
         await model.refreshTerminals()
     }
 
@@ -401,10 +405,10 @@ struct TerminalPage: View {
             TerminalViewMode.forget(page.id)
             model.terminals.remove(page.id)
             dismiss()
-            if restartWaited { Task { await followRestart() } }
+            if restartWait.ended() { Task { await followRestart() } }
         }
-        // Whether it waits to restart, as long as the list holds it (gone from it, `listed` is as it was opened).
-        .onChange(of: model.terminals.terminals.first { $0.id == page.id }?.restartPending) { _, now in if let now { restartWaited = now } }
+        // From the page's opening: it may have been waiting already. Its session may change while it waits.
+        .onChange(of: now.map { [String($0.restartPending), $0.agentSessionId ?? ""] }, initial: true) { restartWait.saw(now) }
         .onChange(of: fontSize) { page.screen.setFontSize(CGFloat(fontSize)) }
         // Files handed over from the Files tab while a reply was on its way: taken once it went.
         .onChange(of: page.sending) { if !page.sending { takeHandoff() } }

@@ -215,6 +215,39 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(confirmed["confirmed"] as? Bool, true)
     }
 
+    /// The page of a terminal that waits to restart follows its session (review #4205 ②): opened when it waited
+    /// already, and through the Mac's taking the mark off before the new terminal starts; not once given up.
+    func testAPageFollowsTheRestartItWaitedFor() throws {
+        func terminal(_ id: String, session: String = "s1", status: String = "idle", waits: Bool = false) throws -> TerminalInfo {
+            try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"\#(id)","harness":"claude-code","agentSessionId":"\#(session)","status":"\#(status)","restartPending":\#(waits)}"#.utf8))
+        }
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let waiting = try terminal("t1", waits: true), unmarked = try terminal("t1"), next = try terminal("t9")
+
+        var never = RestartWait()
+        never.saw(unmarked, at: start)
+        XCTAssertFalse(never.ended(at: start), "one that never waited just ended")
+
+        var wait = RestartWait()
+        wait.saw(waiting, at: start)
+        wait.saw(nil, at: start + 1)
+        XCTAssertTrue(wait.ended(at: start + 1000), "waiting as the page opened, then gone")
+        XCTAssertEqual(wait.next(in: [try terminal("t8", session: "s2"), try terminal("t7", status: "exited"), waiting, next])?.id, "t9")
+        XCTAssertNil(wait.next(in: [waiting]))
+
+        wait.saw(unmarked, at: start + 10)
+        wait.saw(unmarked, at: start + 60)
+        XCTAssertTrue(wait.ended(at: start + 70), "the mark is off while the new one starts")
+        XCTAssertFalse(wait.ended(at: start + 10 + RestartWait.grace), "given up elsewhere, long ago")
+        wait.saw(waiting, at: start + 400)
+        XCTAssertTrue(wait.ended(at: start + 2000), "queued again")
+
+        wait.givenUp()
+        wait.saw(unmarked, at: start + 2001)
+        XCTAssertFalse(wait.ended(at: start + 2002), "given up on this page")
+        XCTAssertNil(wait.next(in: [next]))
+    }
+
     func testKeysAndInputGoByNameAndThroughTheSealer() async throws {
         let transport = FakeTransport { req, _ in
             let reply = req.url?.path.hasSuffix("/input") == true ? #"{"ok":true,"sealed":1}"# : #"{"ok":true}"#

@@ -653,6 +653,11 @@ public struct ResumeTerminalRequest: Encodable, Sendable, Equatable {
     /// The same, going on in `folder` (the session's own folder is gone).
     public let switchFrom: String?
 
+    /// The same in another mode, or as a fork.
+    func changed(mode: String? = nil, fork: Bool? = nil) -> ResumeTerminalRequest {
+        ResumeTerminalRequest(harness: harness, cwd: cwd, agentSessionId: agentSessionId, title: title, mode: mode ?? self.mode, fork: fork ?? self.fork, cols: cols, rows: rows, profile: profile, switchFrom: switchFrom, allowContextTransfer: allowContextTransfer)
+    }
+
     public func continuing(in folder: String) -> ResumeTerminalRequest {
         ResumeTerminalRequest(harness: harness, cwd: folder, agentSessionId: agentSessionId, title: title, mode: mode, fork: fork, cols: cols, rows: rows, profile: profile, switchFrom: switchFrom, allowContextTransfer: allowContextTransfer)
     }
@@ -745,6 +750,44 @@ public struct RestartResult: Decodable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey { case id, name, ok, terminal, pending, error }
+}
+
+/// What an open terminal page remembers of a restart it waits for, so that it goes on in the new terminal once the Mac
+/// has done it (review #4205). The Mac takes the mark off before it starts the new terminal, so a list read then says
+/// "not waiting" of a terminal about to be gone: that alone forgets nothing for `grace`. Given up here, it is forgotten
+/// at once; given up elsewhere, once `grace` has passed.
+public struct RestartWait: Sendable, Equatable {
+    /// As long as the Mac may take over ending the old one and starting the new.
+    public static let grace: TimeInterval = 300
+
+    private var waited: TerminalInfo?
+    private var unmarked: Date?
+
+    public init() {}
+
+    /// The terminal as the list has it now; nil (no longer in it) changes nothing.
+    public mutating func saw(_ terminal: TerminalInfo?, at now: Date = Date()) {
+        guard let terminal else { return }
+        if terminal.restartPending {
+            waited = terminal
+            unmarked = nil
+        } else if waited != nil, unmarked == nil {
+            unmarked = now
+        }
+    }
+
+    public mutating func givenUp() { self = RestartWait() }
+
+    /// Whether the terminal, gone now, went because it was restarted.
+    public func ended(at now: Date = Date()) -> Bool {
+        waited != nil && unmarked.map { now.timeIntervalSince($0) < Self.grace } ?? true
+    }
+
+    /// The terminal that took its session, in a list read since.
+    public func next(in terminals: [TerminalInfo]) -> TerminalInfo? {
+        guard let waited, let session = waited.agentSessionId else { return nil }
+        return terminals.first { $0.id != waited.id && $0.isRunning && $0.harness == waited.harness && $0.agentSessionId == session }
+    }
 }
 
 /// The named keys `POST /terminals/:id/keys` takes (daemon terminals/keys.ts).

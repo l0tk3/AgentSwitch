@@ -78,14 +78,14 @@ struct MovedFolder: Identifiable {
     /// Folders of the same name the Mac knows; the nearest folder above `cwd` still there.
     let alike: [String]
     let near: String?
-    let fork: Bool
-    let mode: String?
+    /// What it goes on with once a folder is picked: the Mac, the profile, the mode, a fork (lead #4187).
+    let going: ResumeOperation
     /// A folder picked before that is missing too.
     var missing: String? = nil
     var id: String { session.id }
 
     /// The same, after `folder` was picked and is missing too.
     func picked(_ folder: String) -> MovedFolder {
-        MovedFolder(session: session, cwd: cwd, alike: alike, near: near, fork: fork, mode: mode, missing: folder)
+        MovedFolder(session: session, cwd: cwd, alike: alike, near: near, going: going, missing: folder)
     }
 }

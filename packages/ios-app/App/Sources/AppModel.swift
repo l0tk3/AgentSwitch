@@ -194,6 +194,8 @@ final class AppModel {
     }
 
     var isPaired: Bool { !macs.isEmpty }
+    /// The Mac in use, for an action to go through from its first step to its last (`MacCall`, lead #4187).
+    var macCall: MacCall? { api.map { MacCall($0, turn: rooms.turn) } }
 
     // MARK: - pairing
 
