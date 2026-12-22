@@ -732,15 +732,23 @@ public struct RoomSettings: Decodable, Equatable, Sendable {
     public enum SafeguardRewind: String, Decodable, Equatable, Sendable, CaseIterable { case stop, fallback }
 
     public var safeguardRewind: SafeguardRewind
+    /// Whether a room's message waits while the member's input box has text the user has not sent (user #4150, lead
+    /// #4153; the service's default on). nil: a service from before it, and no switch is shown. Off lets only that one
+    /// wait go: a permission asked, a list of choices, a first set-up, an input box not seen still hold it.
+    public var holdForDraft: Bool?
 
-    public init(safeguardRewind: SafeguardRewind = .stop) { self.safeguardRewind = safeguardRewind }
+    public init(safeguardRewind: SafeguardRewind = .stop, holdForDraft: Bool? = nil) {
+        self.safeguardRewind = safeguardRewind
+        self.holdForDraft = holdForDraft
+    }
 
-    private enum CodingKeys: String, CodingKey { case safeguardRewind }
+    private enum CodingKeys: String, CodingKey { case safeguardRewind, holdForDraft }
 
     /// A word this app does not know is the service's default.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         safeguardRewind = (try? c.decodeIfPresent(SafeguardRewind.self, forKey: .safeguardRewind)) ?? .stop
+        holdForDraft = try? c.decodeIfPresent(Bool.self, forKey: .holdForDraft)
     }
 }
 
@@ -1604,6 +1612,12 @@ public extension DaemonClient {
     /// When a member the safeguard flagged goes back; the settings as they are now.
     func setRoomSettings(safeguardRewind: RoomSettings.SafeguardRewind) async throws -> RoomSettings {
         try decode(RoomSettings.self, try await call("PUT", "/rooms/settings", body: try JSONSerialization.data(withJSONObject: ["safeguardRewind": safeguardRewind.rawValue]), timeout: 10))
+    }
+
+    /// Wait for Unsent Text, that field alone (lead #4153: nothing else written back over another's change just made);
+    /// the settings as they are now.
+    func setRoomSettings(holdForDraft: Bool) async throws -> RoomSettings {
+        try decode(RoomSettings.self, try await call("PUT", "/rooms/settings", body: try JSONSerialization.data(withJSONObject: ["holdForDraft": holdForDraft]), timeout: 10))
     }
 
     /// The models turned off, under one profile of an agent, for sessions a session starts.

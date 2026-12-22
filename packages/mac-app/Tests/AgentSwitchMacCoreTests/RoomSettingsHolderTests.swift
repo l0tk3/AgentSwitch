@@ -61,6 +61,41 @@ final class RoomSettingsHolderTests: XCTestCase {
         XCTAssertEqual(holder.picked, .fallback)
     }
 
+    /// Wait for Unsent Text (lead #4153): shown at once, one change at a time with Rewind too, refused kept as it was;
+    /// a service from before it (no field) offers nothing to set.
+    func testWaitForUnsentTextSetsOnlyWhatItCanOneAtATime() async {
+        let holder = RoomSettingsHolder(), write = Held()
+        await holder.load("") { RoomSettings(safeguardRewind: .stop, holdForDraft: true) }
+        XCTAssertEqual(holder.holdForDraft, true)
+        holder.setHoldForDraft(false, on: "", write: write.call)
+        XCTAssertEqual(holder.holdForDraft, false, "shown at once")
+        XCTAssertTrue(holder.saving)
+        XCTAssertEqual(holder.picked, .stop, "Rewind as it was")
+        await until(write.open == 1)
+        holder.set(.fallback, on: "", write: write.call)
+        holder.setHoldForDraft(true, on: "", write: write.call)
+        await Task.yield()
+        XCTAssertEqual(write.calls, 1, "nothing else while one is on its way")
+        write.answer(.success(RoomSettings(safeguardRewind: .stop, holdForDraft: false)))
+        await until(!holder.saving)
+        XCTAssertEqual(holder.holdForDraft, false)
+        // Refused: what the service has is shown again.
+        holder.setHoldForDraft(true, on: "", write: write.call)
+        await until(write.open == 1)
+        write.answer(.failure(DaemonError.http(status: 500, message: "no")))
+        await until(!holder.saving)
+        XCTAssertEqual(holder.holdForDraft, false)
+        XCTAssertNotNil(holder.problem)
+        // A service from before it.
+        let old = RoomSettingsHolder()
+        await old.load("") { RoomSettings(safeguardRewind: .stop) }
+        XCTAssertNil(old.holdForDraft)
+        old.setHoldForDraft(false, on: "", write: write.call)
+        await Task.yield()
+        XCTAssertEqual(write.calls, 2, "nothing to set")
+        XCTAssertFalse(old.saving)
+    }
+
     func testAChangeRefusedSaysWhyAndKeepsWhatWasThere() async {
         let holder = RoomSettingsHolder(), write = Held()
         await holder.load("") { RoomSettings(safeguardRewind: .stop) }
@@ -163,6 +198,12 @@ final class RoomSettingsHolderTests: XCTestCase {
         holder.set(.fallback, on: "") { XCTFail("asked"); return RoomSettings() }
         XCTAssertEqual(holder.settings, fallback)
         XCTAssertFalse(holder.saving)
+    }
+
+    func testWaitForUnsentTextSaysWhatLeadGave() {
+        XCTAssertEqual(HoldForDraft.title, "Wait for Unsent Text")
+        XCTAssertEqual(HoldForDraft.says(true), "Messages wait while an agent's input box has text you haven't sent.")
+        XCTAssertEqual(HoldForDraft.says(false), "Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them.")
     }
 
     func testTheWordsHaveNoFullStop() {

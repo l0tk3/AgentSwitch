@@ -138,6 +138,7 @@ struct RoomSettingsView: View {
                 SectionLabel("Topics")
             }
             safeguard
+            draftHold
         }
         .settingsForm()
         .task { await model.nodes.refresh(model) }
@@ -208,6 +209,26 @@ struct RoomSettingsView: View {
             }
         } header: {
             SectionLabel("Safeguard Rewind")
+        }
+    }
+
+    /// Wait for Unsent Text (user #4150, lead #4153): the node picked above's, one for all its rooms. A service from
+    /// before it has no switch to show; a change on its way (this one or Rewind) holds it until answered.
+    @ViewBuilder private var draftHold: some View {
+        let holder = model.roomSettings
+        if holder.shown == node, let on = holder.holdForDraft {
+            Section {
+                Toggle(HoldForDraft.title, isOn: Binding(get: { on }, set: { want in
+                    // The node's client as it is clicked (review #2303).
+                    let client = model.client(on: node.isEmpty ? nil : node)
+                    holder.setHoldForDraft(want, on: node) { try await client.setRoomSettings(holdForDraft: want) }
+                }))
+                .disabled(holder.saving)
+                Text(HoldForDraft.says(on))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } header: {
+                SectionLabel("Delivery")
+            }
         }
     }
 }

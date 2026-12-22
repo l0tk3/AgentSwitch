@@ -26,6 +26,20 @@ final class RoomSettingsTests: XCTestCase {
         XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url!.path)" }, ["GET /nodes/mini/rooms/settings", "PUT /nodes/mini/rooms/settings"])
     }
 
+    /// Wait for Unsent Text (lead #4153): read when the service has it, nil from one before it; set alone.
+    func testWaitForUnsentTextIsReadAndSetAlone() async throws {
+        XCTAssertEqual(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"safeguardRewind":"stop","holdForDraft":false}"#.utf8)).holdForDraft, false)
+        XCTAssertEqual(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"holdForDraft":true}"#.utf8)).holdForDraft, true)
+        XCTAssertNil(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"safeguardRewind":"stop"}"#.utf8)).holdForDraft)
+        XCTAssertNil(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"holdForDraft":"yes"}"#.utf8)).holdForDraft)
+        let transport = StubTransport { _ in (200, #"{"safeguardRewind":"fallback","holdForDraft":false}"#) }
+        let set = try await DaemonClient(port: 4711, transport: transport).setRoomSettings(holdForDraft: false)
+        XCTAssertEqual(set, RoomSettings(safeguardRewind: .fallback, holdForDraft: false))
+        let put = try JSONSerialization.jsonObject(with: transport.requests[0].httpBody!) as! NSDictionary
+        XCTAssertEqual(put, ["holdForDraft": false], "only the field changed: nothing else written back")
+        XCTAssertEqual(transport.requests[0].httpMethod, "PUT")
+    }
+
     func testAWordNotKnownIsTheDefault() throws {
         XCTAssertEqual(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"safeguardRewind":"later"}"#.utf8)).safeguardRewind, .stop)
         XCTAssertEqual(try JSONDecoder().decode(RoomSettings.self, from: Data("{}".utf8)).safeguardRewind, .stop)

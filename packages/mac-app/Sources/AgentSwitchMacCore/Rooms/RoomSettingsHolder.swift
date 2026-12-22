@@ -19,6 +19,22 @@ public extension RoomSettings.SafeguardRewind {
     }
 }
 
+/// Wait for Unsent Text: its words (lead #4153), the switch's and the line under it as it is.
+public enum HoldForDraft {
+    public static let title = "Wait for Unsent Text"
+
+    public static func says(_ on: Bool) -> String {
+        on ? "Messages wait while an agent's input box has text you haven't sent."
+           : "Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them."
+    }
+}
+
+/// A change to one of a node's rooms' settings.
+public enum RoomSettingChange: Equatable, Sendable {
+    case rewind(RoomSettings.SafeguardRewind)
+    case holdForDraft(Bool)
+}
+
 /// The rooms' settings of a node ("" this Mac) as Settings › Channels shows and sets them (lead #2493: where the phone
 /// has them, Settings › Rooms), kept by the app past the page that shows them: a page made anew still knows a change on
 /// its way (as the phone's, review #2331). What comes back is taken only while its node is the one shown and nothing
@@ -33,7 +49,7 @@ public final class RoomSettingsHolder {
     /// What went wrong reading or setting them; gone once either works.
     public private(set) var problem: String?
     /// Each node's change on its way, and the way it goes.
-    private var changing: [String: (to: RoomSettings.SafeguardRewind, task: Task<Void, Never>)] = [:]
+    private var changing: [String: (to: RoomSettingChange, task: Task<Void, Never>)] = [:]
     /// The node shown.
     public private(set) var shown: String?
     /// Each node's asking, counted up as it is read or set: an answer to one before is not taken.
@@ -44,11 +60,19 @@ public final class RoomSettingsHolder {
     public init() {}
 
     /// The way being set on the node shown, till it answers — one asked before it was left and come back to included.
-    public var setting: RoomSettings.SafeguardRewind? { shown.flatMap { changing[$0]?.to } }
+    public var setting: RoomSettings.SafeguardRewind? {
+        if case .rewind(let to)? = shown.flatMap({ changing[$0]?.to }) { return to }
+        return nil
+    }
     /// The choice shown: the one on its way, else the one read.
     public var picked: RoomSettings.SafeguardRewind? { setting ?? settings?.safeguardRewind }
-    /// A change on its way on the node shown: the choices wait for its answer.
-    public var saving: Bool { setting != nil }
+    /// Wait for Unsent Text as shown: the one on its way, else the one read; nil from a service from before it.
+    public var holdForDraft: Bool? {
+        if case .holdForDraft(let to)? = shown.flatMap({ changing[$0]?.to }) { return to }
+        return settings?.holdForDraft
+    }
+    /// A change on its way on the node shown: every choice waits for its answer, one change at a time.
+    public var saving: Bool { shown.flatMap { changing[$0] } != nil }
 
     /// What is shown is node `node`'s: nothing of another's.
     public func show(_ node: String) {
@@ -87,6 +111,17 @@ public final class RoomSettingsHolder {
     public func set(_ rewind: RoomSettings.SafeguardRewind, on node: String, write: @escaping @MainActor () async throws -> RoomSettings) {
         guard shown == node, changing[node] == nil, let now = settings, now.safeguardRewind != rewind else { return }
         if demoing { settings?.safeguardRewind = rewind; return }
+        change(.rewind(rewind), on: node, write: write)
+    }
+
+    /// Wait for Unsent Text set on node `node` with `write`: the node shown, a service that has it, nothing on its way.
+    public func setHoldForDraft(_ on: Bool, on node: String, write: @escaping @MainActor () async throws -> RoomSettings) {
+        guard shown == node, changing[node] == nil, let now = settings?.holdForDraft, now != on else { return }
+        if demoing { settings?.holdForDraft = on; return }
+        change(.holdForDraft(on), on: node, write: write)
+    }
+
+    private func change(_ to: RoomSettingChange, on node: String, write: @escaping @MainActor () async throws -> RoomSettings) {
         problem = nil
         let mine = next(node)
         let task = Task { [weak self] in
@@ -103,7 +138,7 @@ public final class RoomSettingsHolder {
                 self.problem = Self.say(error)
             }
         }
-        changing[node] = (rewind, task)
+        changing[node] = (to, task)
     }
 
     /// The design preview's, with no service.

@@ -294,7 +294,7 @@ enum DesignPreview {
                 }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "channelsettings" {
                     // The rooms' settings made up, nothing asked of a service (Safeguard Rewind, lead #2493).
-                    model.roomSettings.demo(RoomSettings())
+                    model.roomSettings.demo(RoomSettings(holdForDraft: true))
                     // Each typing style for the picture only: in the arguments' domain, not written to the defaults.
                     let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
                     for style in RoomTypingStyle.allCases {
@@ -306,7 +306,7 @@ enum DesignPreview {
                     // With paired nodes, the node's own picked: the other way.
                     model.demoBackend?.set(nodes: true)
                     model.nodes.loadDemo(DemoData.nodeList)
-                    model.roomSettings.demo(RoomSettings(safeguardRewind: .fallback))
+                    model.roomSettings.demo(RoomSettings(safeguardRewind: .fallback, holdForDraft: false))
                     for (tail, look) in [("", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
                         try await renderSheet(RoomSettingsView().frame(width: 640, height: 900), model: model, appearance: NSAppearance(named: look), to: directory.appendingPathComponent("channel-settings-nodes\(tail).png"))
                     }
