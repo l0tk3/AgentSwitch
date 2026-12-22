@@ -2,6 +2,7 @@ package com.agentswitch.android.rooms
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateMapOf
+import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RoomCleared
 import com.agentswitch.kit.api.RoomDeedKind
@@ -45,17 +46,22 @@ class RoomDeeds(private val scope: () -> CoroutineScope, private val cleared: (r
     fun of(room: String): RoomDeed? = states[room]
     fun running(room: String): Boolean = states[room]?.running == true
 
-    /** False, with nothing sent, while another is under way in the room. */
-    fun start(api: AgentSwitchAPI, room: String, kind: RoomDeedKind, seqs: List<Int> = emptyList()): Boolean {
+    /**
+     * False, with nothing sent, while another is under way in the room. [after]: how far the room was cleared when the
+     * user was asked, for a clearing.
+     */
+    fun start(api: AgentSwitchAPI, room: String, kind: RoomDeedKind, seqs: List<Int> = emptyList(), after: Int = 0): Boolean {
         if (running(room) || (kind != RoomDeedKind.Clear && seqs.isEmpty())) return false
         val deed = RoomDeed(++count, kind, seqs)
         states[room] = deed
         jobs[room] = scope().launch {
             val end = try {
-                deed.copy(running = false, done = true, says = ask(api, room, deed))
+                deed.copy(running = false, done = true, says = ask(api, room, deed, after))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Not cleared again: it was, elsewhere, since the user was asked. What went then goes here too.
+                (e as? APIError.Http)?.cleared?.let { if (states[room]?.n == deed.n) cleared(room, it) }
                 deed.copy(running = false, says = kind.why(e))
             }
             // Another Mac's by now: not of this one's room of the same number.
@@ -64,11 +70,11 @@ class RoomDeeds(private val scope: () -> CoroutineScope, private val cleared: (r
         return true
     }
 
-    private suspend fun ask(api: AgentSwitchAPI, room: String, deed: RoomDeed): String? {
+    private suspend fun ask(api: AgentSwitchAPI, room: String, deed: RoomDeed, after: Int): String? {
         // One alone goes the way it always did, which an older service has too.
         val one = deed.seqs.singleOrNull()
         when (deed.kind) {
-            RoomDeedKind.Clear -> api.clearRoom(room)?.let { if (states[room]?.n == deed.n) cleared(room, it) }
+            RoomDeedKind.Clear -> api.clearRoom(room, after)?.let { if (states[room]?.n == deed.n) cleared(room, it) }
             RoomDeedKind.Delete, RoomDeedKind.Tell -> {
                 val tell = deed.kind == RoomDeedKind.Tell
                 if (one != null) api.deleteRoomMessage(room, one, tell) else api.deleteRoomMessages(room, deed.seqs, tell)

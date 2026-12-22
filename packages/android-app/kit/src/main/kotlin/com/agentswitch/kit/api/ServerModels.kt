@@ -76,4 +76,4 @@ class EmptyBody
 data class OKReply(val ok: Boolean? = null)
 
 @Serializable
-data class ErrorReply(val error: String, val code: kotlinx.serialization.json.JsonElement? = null)
+data class ErrorReply(val error: String, val code: kotlinx.serialization.json.JsonElement? = null, val cleared: kotlinx.serialization.json.JsonElement? = null)

@@ -346,6 +346,31 @@ class RoomClearTest {
         assertEquals(1, mac.writes.size)
     }
 
+    /** Lead #4640: cleared elsewhere while the yes was on its way: the service refuses, and what went goes here too. */
+    @Test
+    fun aClearingRefusedForAnotherSinceIsTakenNotSentAgain() = runBlocking {
+        val mac = Mac(); val api = api(mac)
+        val store = RoomsStore(this) { api }
+        val model = RoomPageModel("r", clearedElsewhere = { store.clearedUpTo("r") })
+        model.refresh(api); store.refresh(api)
+        mac.status = 409; mac.reply = """{"error":"这个群刚刚已经清空过，没有再清","cleared":{"at":9,"seq":5}}"""
+        model.yes(store.deeds, api, RoomDeedKind.Clear)
+        while (store.deeds.running("r")) kotlinx.coroutines.delay(1)
+        assertEquals(listOf("""POST /rooms/r/clear {"after":0}"""), mac.writes)
+        assertEquals(5, store.clearedUpTo("r")); assertNull(store.list?.rooms?.single()?.last)
+        assertEquals("这个群刚刚已经清空过，没有再清", store.deeds.of("r")!!.says)
+        mac.cleared = 5; mac.seqs = 6..7
+        model.ended(store.deeds.of("r")!!, api)
+        assertEquals(listOf(6, 7), model.allMessages.map { it.seq })
+        assertEquals(1, mac.writes.size)
+        // Asked again: with how far it is now. A refusal of another kind says nothing of a clearing.
+        mac.reply = """{"error":"正在退回，等它完成再试"}"""
+        model.yes(store.deeds, api, RoomDeedKind.Clear)
+        while (store.deeds.running("r")) kotlinx.coroutines.delay(1)
+        assertEquals("""POST /rooms/r/clear {"after":5}""", mac.writes.last())
+        assertEquals(5, store.clearedUpTo("r")); assertTrue("正在退回" in store.deeds.of("r")!!.says!!)
+    }
+
     /** Review #4633: a picture asked for before is of before, in that room only; and a notification is of its own Mac. */
     @Test
     fun picturesAndNotificationsGoWithTheirOwnRoomOnly() {

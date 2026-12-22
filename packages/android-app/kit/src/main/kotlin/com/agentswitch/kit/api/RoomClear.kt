@@ -97,6 +97,8 @@ enum class RoomDeedKind {
      * left the phone is not said to have failed: the Mac may have done it, or be doing it.
      */
     fun why(error: Exception): String = when {
+        // Cleared already, by another: what the service says of it is all there is to say.
+        error is APIError.Http && error.cleared != null -> error.message.orEmpty()
         error is APIError.Http && error.status == 404 && (error.detail.isBlank() || error.detail.equals("not found", ignoreCase = true)) ->
             "$undone：这个群所在那台 Mac 的服务版本较旧，请先更新"
         error is APIError.Http && (error.status < 500 || error.status == 503) -> "$undone：${error.message}"
@@ -168,13 +170,18 @@ object RoomPicks {
     }
 }
 
-/** All that was said in the room taken away; what the service says of the clearing (null: nothing had been said). */
-suspend fun AgentSwitchAPI.clearRoom(room: String): RoomCleared? =
-    perform("POST", listOf("rooms", room, "clear"), emptyList(), null, ClearReply.serializer(), timeout = kotlin.time.Duration.parse("60s")).cleared
+/**
+ * All that was said in the room taken away; what the service says of the clearing (null: nothing had been said). [after]:
+ * how far it was cleared when the user was asked, 0 for never. Cleared elsewhere since, even while this is on its way,
+ * nothing goes: a 409 with how far it is now (lead #4640). A service from before that does not look at it.
+ */
+suspend fun AgentSwitchAPI.clearRoom(room: String, after: Int): RoomCleared? =
+    perform("POST", listOf("rooms", room, "clear"), emptyList(), com.agentswitch.kit.support.KitJson.encodeToString(ClearBody.serializer(), ClearBody(after)).toByteArray(), ClearReply.serializer(), timeout = kotlin.time.Duration.parse("60s")).cleared
 
 /** Several messages deleted at once, all or none (user #4561); `tell`: those who had them are told to leave them aside. */
 suspend fun AgentSwitchAPI.deleteRoomMessages(room: String, seqs: List<Int>, tell: Boolean = false): RoomMessageDeleted =
     post(listOf("rooms", room, "messages", "delete"), DeleteManyBody(seqs, tell = if (tell) true else null), DeleteManyBody.serializer(), RoomMessageDeleted.serializer())
 
+@Serializable private class ClearBody(val after: Int)
 @Serializable private class ClearReply(val cleared: RoomCleared? = null)
 @Serializable internal class DeleteManyBody(val seqs: List<Int>, val tell: Boolean? = null, val rewind: Boolean? = null)

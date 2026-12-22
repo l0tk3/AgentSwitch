@@ -81,7 +81,8 @@ class AgentSwitchAPI(
                         null
                     }
                     val code = (said?.code as? JsonPrimitive)?.takeIf { it.isString }?.content
-                    throw APIError.Http(status = response.statusCode, message = said?.error.orEmpty(), code = code)
+                    val cleared = said?.cleared?.let { try { KitJson.decodeFromJsonElement(RoomCleared.serializer(), it) } catch (_: Exception) { null } }
+                    throw APIError.Http(status = response.statusCode, message = said?.error.orEmpty(), code = code, cleared = cleared)
                 }
             }
         }

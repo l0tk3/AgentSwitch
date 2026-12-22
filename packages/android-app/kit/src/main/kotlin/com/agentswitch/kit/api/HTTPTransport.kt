@@ -64,9 +64,10 @@ sealed class APIError(message: String) : Exception(message) {
     /**
      * The server's own text is [detail]; [message] is what the user reads (Swift's `errorDescription`). Not a data
      * class because both would be called `message`; equality is by `status` and `detail`.
-     * [code]: which refusal it is, where the service names it.
+     * [code]: which refusal it is, where the service names it. [cleared]: a clearing refused because the room was cleared
+     * since the user was asked, how far.
      */
-    class Http(val status: Int, message: String, val code: String? = null) : APIError(if (message.isEmpty()) "请求失败（HTTP $status）" else message) {
+    class Http(val status: Int, message: String, val code: String? = null, val cleared: RoomCleared? = null) : APIError(if (message.isEmpty()) "请求失败（HTTP $status）" else message) {
         val detail: String = message
         override fun equals(other: Any?): Boolean = other is Http && other.status == status && other.detail == detail
         override fun hashCode(): Int = 31 * status + detail.hashCode()

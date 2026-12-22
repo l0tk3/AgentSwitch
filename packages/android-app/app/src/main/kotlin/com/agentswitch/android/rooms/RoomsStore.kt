@@ -1032,7 +1032,7 @@ class RoomPageModel(
         if (api == null || elsewhere()) return
         cleared(clearedElsewhere())
         if (asked.upTo != clearedUpTo || asked.picks != picks) return
-        deeds.start(api, id, kind, asked.messages.map { it.seq })
+        deeds.start(api, id, kind, asked.messages.map { it.seq }, after = asked.upTo ?: 0)
     }
 
     private var deedSeen = 0L
