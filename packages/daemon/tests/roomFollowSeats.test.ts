@@ -66,3 +66,35 @@ it("a seat with no session known still follows by its name when it is the only o
   follow(store, [run("app", "app-id"), run("other", "site-id")]);
   expect(bound("site")).toBe("other");
 });
+
+// The new terminal's session is what counts, not where it was once resumed from (review #4489 ①).
+for (const gone of [false, true]) {
+  it(`a terminal resumed from one member's session and now in another's${gone ? ", who left," : ""} is the other's`, () => {
+    const { store, note, bound } = pair();
+    note("site", "site-id"); note("app", "app-id");
+    const room = store.list()[0]!.id;
+    if (gone) store.unseat(room, store.get(room).seats.find((s) => s.terminal === "app")!.handle);
+    follow(store, [run("a", "app-id", { resumedFrom: "site-id" }), run("s", "site-id")]);
+    expect(bound("site")).toBe("s");
+    if (!gone) expect(bound("app")).toBe("a");
+    const alone = pair();
+    alone.note("site", "site-id"); alone.note("app", "app-id");
+    const r = alone.store.list()[0]!.id;
+    if (gone) alone.store.unseat(r, alone.store.get(r).seats.find((s) => s.terminal === "app")!.handle);
+    follow(alone.store, [run("a", "app-id", { resumedFrom: "site-id" })]);
+    expect(alone.bound("site")).toBe("site");
+  });
+}
+it("a member's terminal just gone to another session: a fork of that one is not taken by a name (review #4489 ②)", () => {
+  const { store, note, bound } = pair();
+  note("app", "app-id");
+  follow(store, [run("app", "later-id"), run("fork", "fork-id", { resumedFrom: "later-id", forked: true })]);
+  expect([bound("site"), bound("app")]).toEqual(["site", "app"]);
+});
+it("the terminal of a member who left, its session not said yet, is not taken by a name (review #4489 ③)", () => {
+  const { store, bound } = pair();
+  const room = store.list()[0]!.id;
+  store.unseat(room, store.get(room).seats.find((s) => s.terminal === "app")!.handle);
+  follow(store, [run("app", null)]);
+  expect(bound("site")).toBe("site");
+});
