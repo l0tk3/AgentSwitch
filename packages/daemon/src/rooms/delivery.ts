@@ -375,6 +375,8 @@ export class RoomDelivery {
       const room = this.o.store.get(given.room);
       const seat = room.seats.find((s) => s.handle === given.seat && s.left === undefined);
       if (!seat || seat.muted) return null;
+      // The user cleared the messages while it was at work: what it answers is gone, the answer is not (user #4555).
+      const gone = m.seq <= (room.cleared?.seq ?? 0);
       const chars = [...text];
       let body = text;
       const files: string[] = [];
@@ -384,7 +386,7 @@ export class RoomDelivery {
         files.push(file);
         body = `${chars.slice(0, RELAY_HEAD).join("").trimEnd()}…`;
       }
-      return this.o.store.post(room.id, { from: given.seat, text: body, to: [m.from], replyTo: m.seq, ...(m.topic === undefined ? {} : { topic: m.topic }), ...(files.length ? { files } : {}), relayed: true });
+      return this.o.store.post(room.id, { from: given.seat, text: body, to: [m.from], ...(gone ? {} : { replyTo: m.seq, ...(m.topic === undefined ? {} : { topic: m.topic }) }), ...(files.length ? { files } : {}), relayed: true });
     } catch {
       return null;
     }

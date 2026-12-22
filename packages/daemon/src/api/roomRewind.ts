@@ -49,11 +49,35 @@ export type RewindDeps = {
   readonly retryMs?: number;
 };
 
+export type Recalled = { readonly reached: string[]; readonly withdrawn: string[]; readonly rewound: Rewound[]; readonly told?: number };
+
+/** What a member that has deleted messages in its conversation is told. */
+export const recalledLine = (seqs: readonly number[]): string => `〔撤回〕${[...seqs].sort((a, b) => a - b).map((n) => `#${n}`).join("、")} 已被删除，请忽略${seqs.length > 1 ? "它们" : "它"}说的内容。`;
+
 export type Rewound = { readonly handle: string; readonly ok: true; readonly terminal: string; readonly again: readonly number[] } | { readonly handle: string; readonly ok: false; readonly error: string };
 
-/** `read`: it read the message itself with room_read, not named in it (user #390). `fellBack`: not refused yet, but
- *  Claude Code fell back to another model on a flag in the turn going on (user #2286). */
-type How = { readonly kind: "handed" | "sent" | "read"; readonly seq: number } | { readonly kind: "refused"; readonly fellBack?: true };
+/** How a member came by a message: it was handed it, sent it, or read it itself with room_read, not named in it (user
+ *  #390). */
+type Point = { readonly kind: "handed" | "sent" | "read"; readonly seq: number };
+/** `recall`: to before the earliest of `points` as its own record has them — not by their numbers: what waited for a
+ *  member may reach it after what was said later (user #4561). `fellBack`: not refused yet, but Claude Code fell back
+ *  to another model on a flag in the turn going on (user #2286). */
+type How = { readonly kind: "recall"; readonly points: readonly Point[] } | { readonly kind: "refused"; readonly fellBack?: true };
+
+/** The earliest cut the points give, by the line it begins at, and the messages the record does not have. */
+function earliest<C extends Cut>(points: readonly Point[], cutOf: (p: Point) => C | null): { readonly cut: C | null; readonly seq: number; readonly missed: readonly number[] } {
+  let cut: C | null = null, seq = 0;
+  const missed: number[] = [];
+  for (const p of points) {
+    const c = cutOf(p);
+    if (!c) missed.push(p.seq);
+    else if (!cut || c.line < cut.line) { cut = c; seq = p.seq; }
+  }
+  return { cut, seq, missed };
+}
+
+/** Rooms whose messages are being recalled: one recall at a time (it goes member by member), and no clearing meanwhile. */
+const RECALLING = new Set<string>();
 
 const BUSY = new Set<string>();
 
@@ -81,7 +105,7 @@ export class SeatRewind {
   /** Takes one seat back. `skip`: messages not given to it again. Claude Code and Codex: the record cut as a new
    *  session, gone on with in a new terminal; pi: a branch of its own session (its /tree), gone on with in a new
    *  terminal; OpenCode: its own server reverts the session in place (user #296). */
-  async rewind(roomId: string, handle: string, how: How, why: "recall" | "safeguard", skip: readonly number[] = []): Promise<Rewound & { readonly cut?: Cut }> {
+  async rewind(roomId: string, handle: string, how: How, why: "recall" | "safeguard", skip: readonly number[] = []): Promise<Rewound & { readonly cut?: Cut; readonly missed?: readonly number[] }> {
     const key = `${roomId}:${handle}`;
     if (BUSY.has(key)) return { handle, ok: false, error: "正在退回" };
     BUSY.add(key);
@@ -91,22 +115,30 @@ export class SeatRewind {
       if (!seat || seat.kind !== "session" || seat.left !== undefined) return { handle, ok: false, error: "不在房间里" };
       const agent = this.d.host()?.get(seat.terminal ?? "")?.harness ?? seat.was?.agent ?? "";
       if (how.kind === "refused" && agent !== "claude-code") return { handle, ok: false, error: "只有 Claude Code 有 safeguard 退回" };
-      const finish = (cut: Cut, terminal: string, record: string, line = cut.line): Rewound & { readonly cut: Cut } => {
-        const left = new Set([...skip, ...(how.kind === "refused" ? cut.first : [how.seq])]);
+      const points = how.kind === "recall" ? how.points : [];
+      // The message it goes back to before, and those its record does not have.
+      let to = 0, missed: readonly number[] = [];
+      const pick = <C extends Cut>(cutOf: (p: Point) => C | null): C | null => { const e = earliest(points, cutOf); to = e.seq; missed = e.missed; return e.cut; };
+      const finish = (cut: Cut, terminal: string, record: string, line = cut.line): Rewound & { readonly cut: Cut; readonly missed: readonly number[] } => {
+        const left = new Set([...skip, ...(how.kind === "refused" ? cut.first : points.map((p) => p.seq))]);
         const again = cut.handed.filter((s) => !left.has(s));
-        this.d.rooms.rewind(roomId, handle, cut.at, again, { at: Date.now(), why, seq: how.kind === "refused" ? cut.first[0] ?? 0 : how.seq, record, line, marked: why === "safeguard", agent }, [...left]);
+        this.d.rooms.rewind(roomId, handle, cut.at, again, { at: Date.now(), why, seq: how.kind === "refused" ? cut.first[0] ?? 0 : to, record, line, marked: why === "safeguard", agent }, [...left]);
         this.d.changed?.(roomId);
-        return { handle, ok: true, terminal, again, cut };
+        return { handle, ok: true, terminal, again, cut, missed };
       };
       const missing = how.kind === "refused" ? "它被拒的回复不是在回群里的消息" : "它的对话记录里没有这条消息";
-      if (how.kind === "read" && agent !== "claude-code") return { handle, ok: false, error: "只有 Claude Code 能退回到它自己读群之前" };
+      if (points.length && points.every((p) => p.kind === "read") && agent !== "claude-code") return { handle, ok: false, error: "只有 Claude Code 能退回到它自己读群之前" };
 
       if (agent === "opencode") {
         if (how.kind === "refused" || !seat.terminal) return { handle, ok: false, error: missing };
-        const mark = how.kind === "handed" ? envelope(room.name, how.seq) : `#${how.seq} sent in "${room.name}"`;
-        const raw = JSON.stringify(mark).slice(1, -1);
         const text = (m: Record<string, unknown>) => (typeof m.text === "string" ? m.text : "");
-        const done = await this.d.host()?.revertTo(seat.terminal, (ms) => ms.findIndex((m) => how.kind === "handed" ? m.type === "user" && text(m).includes(mark) : m.type === "assistant" && JSON.stringify(m).includes(raw)));
+        const at = (ms: readonly Record<string, unknown>[], p: Point): number => {
+          if (p.kind === "read") return -1;
+          const mark = p.kind === "handed" ? envelope(room.name, p.seq) : `#${p.seq} sent in "${room.name}"`;
+          const raw = JSON.stringify(mark).slice(1, -1);
+          return ms.findIndex((m) => p.kind === "handed" ? m.type === "user" && text(m).includes(mark) : m.type === "assistant" && JSON.stringify(m).includes(raw));
+        };
+        const done = await this.d.host()?.revertTo(seat.terminal, (ms) => pick((p) => { const line = at(ms, p); return line < 0 ? null : { line, handed: [], at: null, first: [] }; })?.line ?? -1);
         if (done === undefined) return { handle, ok: false, error: "它的终端已经结束（OpenCode 要在它运行时才能退回）" };
         if (!done) return { handle, ok: false, error: missing };
         const texts = done.removed.filter((m) => m.type === "user").map(text);
@@ -141,23 +173,23 @@ export class SeatRewind {
 
       if (agent === "pi") {
         // It writes its session as it goes: stopped first, then read, so the branch hangs where it is now.
-        const before = readRecord(path);
-        if (!(how.kind === "handed" ? piCutBeforeHanded(before, room.name, how.seq) : piCutBeforeSent(before, room.name, (how as { seq: number }).seq))) return { handle, ok: false, error: missing };
+        const piCut = (lines: readonly string[]) => pick((p) => p.kind === "handed" ? piCutBeforeHanded(lines, room.name, p.seq) : p.kind === "sent" ? piCutBeforeSent(lines, room.name, p.seq) : null);
+        if (!piCut(readRecord(path))) return { handle, ok: false, error: missing };
         await stop();
-        const lines = readRecord(path);
-        const cut = how.kind === "handed" ? piCutBeforeHanded(lines, room.name, how.seq) : piCutBeforeSent(lines, room.name, (how as { seq: number }).seq);
+        const cut = piCut(readRecord(path));
         if (!cut) return { handle, ok: false, error: missing };
         appendPiBranch(path, cut);
         return finish(cut, await goOn(session.id), path);
       }
 
       const lines = readRecord(path);
-      const cut = agent === "codex"
-        ? (how.kind === "handed" ? codexCutBeforeHanded(lines, room.name, how.seq) : how.kind === "sent" ? codexCutBeforeSent(lines, room.name, how.seq) : null)
-        // Handed, or read by itself before it came (a message it was named in it may read first).
-        : how.kind === "handed" ? cutBeforeHanded(lines, room.name, how.seq) ?? cutBeforeRead(lines, room.name, how.seq, room.id)
-        : how.kind === "read" ? cutBeforeRead(lines, room.name, how.seq, room.id)
-        : how.kind === "sent" ? cutBeforeSent(lines, room.name, how.seq)
+      const cut = how.kind === "recall"
+        ? pick((p) => agent === "codex"
+          ? (p.kind === "handed" ? codexCutBeforeHanded(lines, room.name, p.seq) : p.kind === "sent" ? codexCutBeforeSent(lines, room.name, p.seq) : null)
+          // Handed, or read by itself before it came (a message it was named in it may read first).
+          : p.kind === "handed" ? cutBeforeHanded(lines, room.name, p.seq) ?? cutBeforeRead(lines, room.name, p.seq, room.id)
+          : p.kind === "read" ? cutBeforeRead(lines, room.name, p.seq, room.id)
+          : cutBeforeSent(lines, room.name, p.seq))
         : (() => { const r = how.kind === "refused" && how.fellBack ? { line: lines.length } : refusedLast(lines); return r ? cutBeforeRefused(lines, room.name, r.line, room.id) : null; })();
       if (!cut) return { handle, ok: false, error: missing };
       if (cut.line === 0) return { handle, ok: false, error: "退回去对话就空了" };
@@ -177,26 +209,50 @@ export class SeatRewind {
     } finally { BUSY.delete(key); }
   }
 
+  /** Whether messages of the room are being recalled, or a member of it is being taken back, now. */
+  busy(roomId: string): boolean { return RECALLING.has(roomId) || [...BUSY].some((k) => k.startsWith(`${roomId}:`)); }
+
   /** 撤回 (user #288): the message is deleted, its sender goes back to before it sent it, each member it reached to
    *  before it was handed it. One that can not be taken back (another agent, it read it only with room_read) is told
    *  in a line to leave it aside. */
-  async recall(roomId: string, seq: number): Promise<{ readonly reached: string[]; readonly withdrawn: string[]; readonly rewound: Rewound[]; readonly told?: number }> {
-    const message = this.d.rooms.messages(roomId, { after: seq - 1, limit: 1 })[0];
-    if (!message || message.seq !== seq) throw new RoomError(404, `没有 #${seq} 这条消息`);
-    // Who read it without being named in it (room_read; user #390): taken back too, to before it read it.
-    const readBy = this.d.rooms.get(roomId).reads[String(seq)] ?? [];
-    const done = this.d.rooms.deleteMessage(roomId, seq);
-    const rewound: Rewound[] = [];
-    const room = this.d.rooms.get(roomId);
-    const isSession = (h: string) => room.seats.some((s) => s.handle === h && s.kind === "session" && s.left === undefined);
-    if (message.from !== YOU && isSession(message.from)) rewound.push(strip(await this.rewind(roomId, message.from, { kind: "sent", seq }, "recall")));
-    for (const h of done.reached) if (h !== message.from && isSession(h)) rewound.push(strip(await this.rewind(roomId, h, { kind: "handed", seq }, "recall")));
-    for (const h of readBy) if (h !== message.from && !done.reached.includes(h) && isSession(h)) rewound.push(strip(await this.rewind(roomId, h, { kind: "read", seq }, "recall")));
-    const tell = rewound.filter((r) => !r.ok && r.handle !== message.from).map((r) => r.handle);
-    let told: number | undefined;
-    if (tell.length) told = this.d.rooms.post(roomId, { from: YOU, text: `〔撤回〕#${seq} 已被删除，请忽略它说的内容。`, to: tell, expects: "none" }).seq;
-    this.d.changed?.(roomId);
-    return { ...done, rewound, ...(told === undefined ? {} : { told }) };
+  recall(roomId: string, seq: number): Promise<Recalled> { return this.recallAll(roomId, [seq]); }
+
+  /** Several at once (user #4561). All are deleted before anyone goes back, so that none of them is given again to a
+   *  member taken back; then each member goes back once, to before the first of them it came by, one after another; one
+   *  that can not is told, and the others go on. */
+  async recallAll(roomId: string, seqs: readonly number[]): Promise<Recalled> {
+    if (this.busy(roomId)) throw new RoomError(409, "正在退回，等它完成再试");
+    RECALLING.add(roomId);
+    try {
+      const wanted = [...new Set(seqs)].sort((a, b) => a - b);
+      const messages = this.d.rooms.messagesAt(roomId, wanted);
+      // Who read each without being named in it (room_read; user #390): taken back too, to before it read it.
+      const { reads } = this.d.rooms.get(roomId);
+      const done = this.d.rooms.deleteMessages(roomId, wanted);
+      this.d.changed?.(roomId);
+      const room = this.d.rooms.get(roomId);
+      const isSession = (h: string) => room.seats.some((s) => s.handle === h && s.kind === "session" && s.left === undefined);
+      const points = new Map<string, Point[]>();
+      const add = (h: string, p: Point) => { if (isSession(h)) points.set(h, [...(points.get(h) ?? []), p]); };
+      // One deleted before is not recalled again: whom it was for is still on it, what they made of it is long said.
+      const fresh = messages.filter((m) => !m.deleted);
+      for (const m of fresh) if (m.from !== YOU) add(m.from, { kind: "sent", seq: m.seq });
+      for (const m of fresh) for (const h of done.each[m.seq]?.reached ?? []) if (h !== m.from) add(h, { kind: "handed", seq: m.seq });
+      for (const m of fresh) for (const h of reads[String(m.seq)] ?? []) if (h !== m.from && !done.each[m.seq]?.reached.includes(h)) add(h, { kind: "read", seq: m.seq });
+      const rewound: Rewound[] = [];
+      const tell = new Set<string>(), about = new Set<number>();
+      for (const [h, of] of points) {
+        const r = await this.rewind(roomId, h, { kind: "recall", points: of }, "recall", wanted);
+        rewound.push(strip(r));
+        // What it did not come by in a place it went back to before; its own words it need not be told of.
+        const left = of.filter((p) => p.kind !== "sent" && (!r.ok || r.missed?.includes(p.seq)));
+        if (left.length) { tell.add(h); for (const p of left) about.add(p.seq); }
+      }
+      let told: number | undefined;
+      if (tell.size) told = this.d.rooms.post(roomId, { from: YOU, text: recalledLine([...about]), to: [...tell], expects: "none" }).seq;
+      this.d.changed?.(roomId);
+      return { reached: done.reached, withdrawn: done.withdrawn, rewound, ...(told === undefined ? {} : { told }) };
+    } finally { RECALLING.delete(roomId); }
   }
 
   /** A turn of `terminal`'s ended: if Claude's safeguard refused its last reply, and that reply answered a room's
@@ -469,7 +525,7 @@ export class SeatRewind {
   }
 }
 
-const strip = (r: Rewound & { readonly cut?: Cut }): Rewound => { const { cut: _c, ...rest } = r as Rewound & { cut?: Cut }; return rest as Rewound; };
+const strip = (r: Rewound & { readonly cut?: Cut; readonly missed?: readonly number[] }): Rewound => { const { cut: _c, missed: _m, ...rest } = r as Rewound & { cut?: Cut; missed?: readonly number[] }; return rest as Rewound; };
 
 /** How long after the record going on was made the one taken back from may still have been written (its terminal
  *  closing writes a last line). */

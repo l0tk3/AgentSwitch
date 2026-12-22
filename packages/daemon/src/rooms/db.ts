@@ -130,6 +130,7 @@ export class RoomDb {
       rounds: p("SELECT COUNT(*) AS n FROM messages WHERE room = ? AND seq > ? AND to_others = 1"),
       search: p("SELECT m.seq AS seq, m.body AS body FROM messages_words w JOIN messages m ON m.room = w.room AND m.seq = w.seq WHERE messages_words MATCH ? AND w.room = ? ORDER BY m.seq DESC LIMIT ?"),
       like: p("SELECT seq, body FROM messages WHERE room = ? AND words LIKE ? ESCAPE '\\' ORDER BY seq DESC LIMIT ?"),
+      sentByYou: p("SELECT seq, at, json_extract(body, '$.cid') AS cid FROM messages WHERE room = ? AND sender = 'you' AND json_extract(body, '$.cid') IS NOT NULL ORDER BY seq DESC LIMIT ?"),
       count: p("SELECT COUNT(*) AS n FROM messages WHERE room = ?"),
       dropSecrets: p("DELETE FROM secrets WHERE room = ?"),
       avatar: p("SELECT value FROM avatars WHERE key = ?"),
@@ -153,6 +154,11 @@ export class RoomDb {
   rooms(): string[] { return (this.q.rooms!.all() as { state: string }[]).map((r) => r.state); }
   putRoom(id: string, state: string): void { this.q.putRoom!.run(id, state); }
   dropRoom(id: string): void { this.tx(() => { this.q.dropRoom!.run(id); this.q.dropMessages!.run(id); this.q.dropWords!.run(id); this.q.dropSecrets!.run(id); }); }
+
+  /** All that was said in a room, and its search entries; the room stays. */
+  clearMessages(room: string): void { this.tx(() => { this.q.dropMessages!.run(room); this.q.dropWords!.run(room); }); }
+  /** The user's last `n` messages that have the app's own number, oldest first. */
+  sentByYou(room: string, n: number): { cid: string; seq: number; at: number }[] { return (this.q.sentByYou!.all(room, n) as { cid: string; seq: number; at: number }[]).map(({ cid, seq, at }) => ({ cid, seq, at })).reverse(); }
 
   add(room: string, m: { readonly seq: number; readonly at: number; readonly from: string; readonly task?: number; readonly to: readonly string[]; readonly text: string; readonly topic?: number }, body: string): void {
     this.q.add!.run(room, m.seq, m.at, m.from, m.task ?? null, m.to.includes("you") ? 1 : 0, m.to.some((h) => h !== "you") ? 1 : 0, body, m.text, m.topic ?? null);

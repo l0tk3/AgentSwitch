@@ -1,0 +1,188 @@
+/** A room's messages cleared (user #4555), and several deleted or recalled together (user #4561). */
+
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { describe, expect, it } from "vitest";
+import { SeatRewind } from "../src/api/roomRewind.js";
+import { mountRooms } from "../src/api/rooms.js";
+import type { ApiDeps } from "../src/api/shared.js";
+import { RoomDelivery } from "../src/rooms/delivery.js";
+import type { SeatLive } from "../src/rooms/state.js";
+import { RoomStore } from "../src/rooms/store.js";
+import type { TerminalHost, TerminalInfo } from "../src/terminals/host.js";
+
+const S = "old-session";
+const at = (m: number) => new Date(2026, 10, 25, 10, m).toISOString();
+const was = { agent: "claude-code", name: "api", cwd: "/w", model: null, profile: null };
+const env = (n: number) => `[Room login · #${n}]\nFrom: @you (the user)\n\nhello ${n}`;
+const started = [
+  { type: "user", uuid: "u0", sessionId: S, timestamp: at(0), message: { role: "user", content: "start" } },
+  { type: "assistant", uuid: "a0", sessionId: S, timestamp: at(0), message: { id: "m0", role: "assistant", content: [{ type: "text", text: "ok" }] } },
+];
+/** Handed #n, and what it did then. */
+const handed = (n: number, m: number) => [
+  { type: "user", uuid: `u${n}`, sessionId: S, timestamp: at(m), message: { role: "user", content: `<task-notification>\n${env(n)}` } },
+  { type: "assistant", uuid: `a${n}`, sessionId: S, timestamp: at(m), message: { id: `m${n}`, role: "assistant", content: [{ type: "text", text: `did ${n}` }] } },
+];
+
+function made() {
+  let now = new Date(2026, 10, 25, 10, 0).getTime();
+  const home = mkdtempSync(join(tmpdir(), "as-room-clear-"));
+  const store = new RoomStore(home, () => (now += 1000));
+  const room = store.create({ name: "login" });
+  const api = store.seat(room.id, { terminal: "t1", was }).handle;
+  const ui = store.seat(room.id, { terminal: "t2", was: { ...was, name: "ui" } }).handle;
+  const dir = mkdtempSync(join(tmpdir(), "as-room-clear-rec-"));
+  const paths = new Map([["t1", join(dir, "s1.jsonl")], ["t2", join(dir, "s2.jsonl")]]);
+  store.note(room.id, api, { id: "s1", cwd: "/w" });
+  store.note(room.id, ui, { id: "s2", cwd: "/w" });
+  const write = (terminal: string, lines: readonly object[]) => writeFileSync(paths.get(terminal)!, `${[...started, ...lines].map((l) => JSON.stringify(l)).join("\n")}\n`);
+  write("t1", []); write("t2", []);
+  const infos = new Map([["t1", "s1"], ["t2", "s2"]].map(([t, s]) => [t, { id: t, harness: "claude-code", status: "idle", agentSessionId: s, cwd: "/w" } as unknown as TerminalInfo]));
+  const host = { get: (id: string) => infos.get(id) ?? null, recordFileOf: (id: string) => paths.get(id) ?? null, list: () => [] } as unknown as TerminalHost;
+  let n = 0, gate: Promise<void> | null = null;
+  const resumed: string[] = [];
+  const callLocal = async (method: string, p: string) => {
+    if (method === "POST" && p === "/terminals/resume") { if (gate) await gate; const id = `new${++n}`; resumed.push(id); return { status: 201, body: { terminal: { id } } }; }
+    if (method === "GET") return { status: 200, body: { terminals: [] } };
+    return { status: 200, body: { ok: true } };
+  };
+  const rewind = new SeatRewind({ rooms: store, host: () => host, callLocal, locate: () => null, noteProfile: () => {}, sessionOf: (i) => ({ id: i.agentSessionId!, cwd: i.cwd }), wasOf: () => was });
+  const app = new Hono();
+  mountRooms(app, { rooms: store, seatRewind: rewind, terminals: { host: { get: () => null, list: () => [] } } } as unknown as ApiDeps);
+  const call = async (method: string, path: string, body?: unknown, key?: string) => {
+    const res = await app.request(path, { method, headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...(key ? { "idempotency-key": key } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: res.status, body: await res.json() as any };
+  };
+  /** Said to them, and dealt with. */
+  const say = (text: string, to: string[], done = true) => { const { seq } = store.post(room.id, { from: "you", text, to }); if (done) for (const h of to) store.setReceipt(room.id, seq, h, null); return seq; };
+  return { home, store, room, api, ui, call, say, write, rewind, resumed, hold: () => { let go = () => {}; gate = new Promise((r) => { go = () => { gate = null; r(); }; }); return go; } };
+}
+
+describe("clearing a room's messages (user #4555)", () => {
+  it("messages, topics, search and the log go, what is on its way too; members, notes and files stay, and the numbers go on", async () => {
+    const { home, store, room, api, call, say } = made();
+    say("密码是 hunter2", [api]);
+    const root = say("a topic", [api], false);
+    store.post(room.id, { from: api, text: "in it", topic: root });
+    store.setNotes(room.id, "you", "agreed");
+    writeFileSync(join(store.folder(room.id), "plan.md"), "the plan");
+    const res = await call("POST", `/rooms/${room.id}/clear`);
+    expect(res).toMatchObject({ status: 200, body: { ok: true, cleared: { seq: 3 } } });
+    const now = store.get(room.id);
+    expect(store.messages(room.id)).toEqual([]);
+    expect(store.search(room.id, "hunter2", 10)).toEqual([]);
+    expect(now).toMatchObject({ receipts: {}, topics: {}, reads: {}, lastSeq: 3, readSeq: 3, notes: { text: "agreed" } });
+    expect(now.seats).toHaveLength(3);
+    expect(store.unread(room.id)).toMatchObject({ count: 0 });
+    expect(readFileSync(join(store.recordDir(room.id), "log.md"), "utf8")).not.toContain("hunter2");
+    expect(readFileSync(join(store.folder(room.id), "plan.md"), "utf8")).toBe("the plan");
+    expect(say("after", [api], false)).toBe(4);
+    expect((await call("GET", `/rooms/${room.id}`)).body).toMatchObject({ room: { cleared: { seq: 3 } }, messages: [{ seq: 4 }] });
+    expect((await call("GET", "/rooms")).body.rooms.find((r: { id: string }) => r.id === room.id)).toMatchObject({ cleared: { seq: 3 } });
+    // Kept over a restart.
+    expect(new RoomStore(home).get(room.id)).toMatchObject({ cleared: { seq: 3 }, lastSeq: 4 });
+  });
+
+  it("another room's messages are not touched", () => {
+    const { store, room, api, say } = made();
+    const other = store.create({ name: "other" });
+    store.post(other.id, { from: "you", text: "stay here" });
+    say("x", [api]);
+    store.clearMessages(room.id);
+    expect(store.messages(other.id)).toHaveLength(1);
+    expect(store.search(other.id, "stay here", 10)).toHaveLength(1);
+  });
+
+  it("work not done has a topic anew; what is done stays on the list, and the service starting again says none of it once more", () => {
+    const { home, store, room, api } = made();
+    const [open, done] = ["Form", "Page"].map((title) => store.addTask(room.id, "you", { title }));
+    store.setTask(room.id, api, open!.n, { state: "doing" });
+    store.setTask(room.id, "you", done!.n, { state: "done", note: "ok" });
+    store.clearMessages(room.id);
+    const check = (s: RoomStore) => {
+      const now = s.get(room.id);
+      expect(s.messages(room.id).map((m) => m.text)).toEqual(["Form"]);
+      expect(now.tasks.map((t) => [t.title, t.state, t.topic])).toEqual([["Form", "doing", now.lastSeq], ["Page", "done", undefined]]);
+      expect(s.unread(room.id).count).toBe(0);
+    };
+    check(store);
+    const again = new RoomStore(home);
+    expect(again.giveTopics()).toBe(0);
+    check(again);
+  });
+
+  it("the user's message sent again late by the phone is not said anew", async () => {
+    const { store, room, call } = made();
+    const sent = await call("POST", `/rooms/${room.id}/messages`, { text: "deploy" }, "phone-key-0001");
+    expect(sent.status).toBe(201);
+    store.clearMessages(room.id);
+    const again = await call("POST", `/rooms/${room.id}/messages`, { text: "deploy" }, "phone-key-0001");
+    expect(again).toMatchObject({ status: 200, body: { repeated: true, message: { seq: sent.body.message.seq, text: "", deleted: { by: "you" } } } });
+    expect(store.messages(room.id)).toEqual([]);
+  });
+
+  it("a member at work as they go: its answer is still said, in the room; a topic that went is said to be gone", () => {
+    const { store, room, api, say } = made();
+    const seat = (): SeatLive => ({ state: "idle", card: { ...was, mode: "default", node: null } });
+    const delivery = new RoomDelivery({ store, seat });
+    const root = say("a topic", []);
+    store.post(room.id, { from: "you", text: "how far?", to: [api], topic: root });
+    expect(delivery.atTurnEnd("t1")).toContain("how far?");
+    store.clearMessages(room.id);
+    const said = delivery.turnSaid("t1", "all done")!;
+    expect(said).toMatchObject({ from: api, to: ["you"], text: "all done" });
+    expect(said.topic ?? said.replyTo).toBeUndefined();
+    expect(() => store.post(room.id, { from: api, text: "more", topic: root })).toThrow(/cleared/);
+  });
+});
+
+describe("several messages at once (user #4561)", () => {
+  it("deleted: all of them or none, withdrawn where on their way, told in one line about those that had arrived", async () => {
+    const { store, room, api, ui, call, say } = made();
+    const a = say("one", [api]), b = say("two", [ui], false), c = say("three", []);
+    expect((await call("POST", `/rooms/${room.id}/messages/delete`, { seqs: [a, 99] })).status).toBe(404);
+    expect(store.messages(room.id).some((m) => m.deleted)).toBe(false);
+    const res = await call("POST", `/rooms/${room.id}/messages/delete`, { seqs: [c, a, b, a], tell: true });
+    expect(res.body).toMatchObject({ ok: true, reached: [api], withdrawn: [ui], told: 4 });
+    expect(store.messages(room.id).filter((m) => m.deleted).map((m) => m.seq)).toEqual([a, b, c]);
+    expect(store.last(room.id)).toMatchObject({ to: [api], text: `〔撤回〕#${a} 已被删除，请忽略它说的内容。` });
+  });
+
+  it("recalled: a member goes back once, to before the first it came by in its own record, and none of them is given it again", async () => {
+    const { store, room, api, say, write, rewind, resumed } = made();
+    const [one, two, three, four] = ["1", "2", "3", "4"].map((t) => say(t, [api])) as [number, number, number, number];
+    // #3 reached it before #2, which had waited.
+    write("t1", [...handed(one, 1), ...handed(three, 2), ...handed(two, 3), ...handed(four, 4)]);
+    const done = await rewind.recallAll(room.id, [two, three]);
+    expect(done.rewound).toEqual([{ handle: api, ok: true, terminal: "new1", again: [four] }]);
+    expect(resumed).toHaveLength(1);
+    const now = store.get(room.id);
+    expect(now.seats.find((s) => s.handle === api)!.rewound).toMatchObject({ seq: three, line: 4 });
+    expect(now.receipts).toEqual({ [four]: { [api]: "sent" } });
+    expect(done.told).toBeUndefined();
+  });
+
+  it("one whose record has only some of them goes back to those and is told of the rest; one that can not go back keeps nobody", async () => {
+    const { store, room, api, ui, say, write, rewind } = made();
+    const a = say("a", [api, ui]), b = say("b", [api]);
+    write("t1", handed(b, 2));
+    const done = await rewind.recallAll(room.id, [a, b]);
+    expect(done.rewound).toEqual([{ handle: api, ok: true, terminal: "new1", again: [] }, { handle: ui, ok: false, error: expect.any(String) }]);
+    expect(store.messages(room.id).find((m) => m.seq === done.told)).toMatchObject({ to: [api, ui], text: `〔撤回〕#${a} 已被删除，请忽略它说的内容。` });
+  });
+
+  it("while members go back, no other recall, deletion of several, or clearing", async () => {
+    const { room, api, call, say, write, rewind, hold } = made();
+    const a = say("a", [api]), b = say("b", [api]);
+    write("t1", [...handed(a, 1), ...handed(b, 2)]);
+    const go = hold();
+    const first = rewind.recallAll(room.id, [a]);
+    for (const [path, body] of [["messages/delete", { seqs: [b], rewind: true }], ["messages/delete", { seqs: [b] }], ["clear", undefined]] as const) expect((await call("POST", `/rooms/${room.id}/${path}`, body)).status).toBe(409);
+    go();
+    expect((await first).rewound).toMatchObject([{ ok: true }]);
+    expect((await call("POST", `/rooms/${room.id}/clear`)).status).toBe(200);
+  });
+});

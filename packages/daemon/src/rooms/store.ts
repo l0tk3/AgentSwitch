@@ -254,6 +254,12 @@ export type SeatStats = { readonly wakes: number; readonly chars: number; readon
   /** It was told, once, that it may choose its avatar and its name (user #417). */
   readonly tips?: number };
 
+/** `sent`: the app's own numbers of the user's last messages that went, so that one of them sent again late is still the
+ *  one said before, not said anew (lead #2490). */
+export type Cleared = { readonly at: number; readonly seq: number; readonly sent?: readonly { readonly cid: string; readonly seq: number; readonly at: number }[] };
+/** How many of those are kept. */
+export const CLEARED_SENT = 100;
+
 export type Room = {
   readonly id: string;
   readonly name: string;
@@ -307,6 +313,8 @@ export type Room = {
   readonly readsFrom: number;
   /** Names seats went by before they were renamed, each with the name it is now: an `@old` still finds its seat. */
   readonly renames: Readonly<Record<string, string>>;
+  /** The user cleared the messages (user #4555): when, and up to which number. The numbers go on from there. */
+  readonly cleared?: Cleared;
   /** The topics' states (closed, followers, read), by the number of the message each hangs from. */
   readonly topics: Readonly<Record<string, TopicState>>;
   /** What has not arrived: message number → handle → where it is. */
@@ -542,7 +550,10 @@ export class RoomStore {
     this.get(id);
     const row = this.db.byCid(id, cid);
     const m = row ? parsed([row])[0] : undefined;
-    return m && m.from === YOU ? m : null;
+    if (m) return m.from === YOU ? m : null;
+    const { cleared } = this.get(id);
+    const was = cleared?.sent?.find((x) => x.cid === cid);
+    return was ? { seq: was.seq, from: YOU, to: [], text: "", at: was.at, deleted: { by: YOU, at: cleared!.at }, cid } : null;
   }
 
   /** The `limit` before message `seq`, oldest first: the page above what is shown. */
@@ -956,7 +967,7 @@ export class RoomStore {
     let changed = false;
     for (const seq of seqs) {
       const had = reads[String(seq)] ?? [];
-      if (had.includes(handle)) continue;
+      if (had.includes(handle) || seq <= (room.cleared?.seq ?? 0)) continue;
       reads[String(seq)] = [...had, handle];
       changed = true;
     }
@@ -1152,12 +1163,19 @@ export class RoomStore {
    *  first message, said by whoever added it (the user when that one has left) and waking nobody; a done one's closed
    *  with what it came to. Once, at the start. */
   giveTopics(): number {
+    return this.list().reduce((n, room) => n + this.topicsFor(room.id), 0);
+  }
+
+  private topicsFor(id: string): number {
     let given = 0;
-    for (const room of this.list()) {
-      for (const task of room.tasks.filter((t) => t.topic === undefined)) {
-        const by = room.seats.find((s) => s.handle === task.by && s.left === undefined && !s.muted) ? task.by : YOU;
+    {
+      const room = this.get(id);
+      // Done before the user cleared the messages: its topic went with them, and is not to come back.
+      for (const task of room.tasks.filter((t) => t.topic === undefined && !(t.state === "done" && t.updatedAt <= (room.cleared?.at ?? -1)))) {
+        const text = `${task.title}${task.detail ? `\n\n${task.detail}` : ""}`;
+        const by = [...text].length <= MAX_SESSION_TEXT && room.seats.find((s) => s.handle === task.by && s.left === undefined && !s.muted) ? task.by : YOU;
         try {
-          const root = this.post(room.id, { from: by, text: `${task.title}${task.detail ? `\n\n${task.detail}` : ""}`, expects: "none", task: task.n, quiet: true });
+          const root = this.post(room.id, { from: by, text, expects: "none", task: task.n, quiet: true });
           const now = this.get(room.id);
           this.save({ ...now, tasks: now.tasks.map((t) => (t.n === task.n ? { ...t, topic: root.seq } : t)) });
           if (task.state === "done") this.closeTopic(room.id, root.seq, by, task.note ?? "完成");
@@ -1414,6 +1432,7 @@ export class RoomStore {
     let topic: number | undefined;
     if (o.topic !== undefined) {
       const at = Number.isInteger(o.topic) && o.topic >= 1 && o.topic <= room.lastSeq ? this.messages(id, { after: o.topic - 1, limit: 1 })[0] : undefined;
+      if (o.topic <= (room.cleared?.seq ?? 0)) throw new RoomError(400, `The user cleared the room's messages, topic #${o.topic} with them: post in the room, without a topic.`);
       if (!at || at.seq !== o.topic) throw new RoomError(400, `There is no #${o.topic} to make a topic of.`);
       // A reply's topic is its conversation's, from the first message of its chain (user #1493) — unless it is a topic
       // of its own, with a status beside its first's (review #1782: the reply's status said in the first's topic
@@ -1596,21 +1615,68 @@ export class RoomStore {
    *  for stay, so what answers or quotes it still points somewhere (「这条消息已删除」). Where it was still on its way
    *  it is withdrawn. Says who had it already (it can not be taken back from them) and from whom it was withdrawn. */
   deleteMessage(id: string, seq: number, by: string = YOU): { readonly reached: string[]; readonly withdrawn: string[] } {
-    const room = this.get(id);
-    const message = this.messages(id, { after: seq - 1, limit: 1 })[0];
-    if (!message || message.seq !== seq) throw new RoomError(404, `没有 #${seq} 这条消息`);
-    if (message.deleted) return { reached: [], withdrawn: [] };
-    const of = room.receipts[seq] ?? {};
-    const withdrawn = Object.entries(of).filter(([, r]) => r === "sent" || r === "queued").map(([h]) => h);
-    const reached = message.to.filter((h) => h !== YOU && !withdrawn.includes(h));
-    const gone: Message = { seq, from: message.from, to: message.to, ...(message.replyTo === undefined ? {} : { replyTo: message.replyTo }), ...(message.thread === undefined ? {} : { thread: message.thread }), text: "", at: message.at, ...(message.task === undefined ? {} : { task: message.task }), ...(message.topic === undefined ? {} : { topic: message.topic, ...(message.alsoRoom ? { alsoRoom: true as const } : {}) }), deleted: { at: this.now(), by },
-      // Its number stays (lead #2490): sent again late, it is the one deleted, not said again.
-      ...(message.cid === undefined ? {} : { cid: message.cid }) };
-    this.db.add(id, gone, JSON.stringify(gone));
-    const { [seq]: _was, ...receipts } = room.receipts;
-    this.rewriteLog(this.save({ ...room, receipts }));
+    const { reached, withdrawn } = this.deleteMessages(id, [seq], by);
     return { reached, withdrawn };
   }
+
+  /** These messages of the room; all of them, or it is said which is not there. */
+  messagesAt(id: string, seqs: readonly number[]): Message[] {
+    this.get(id);
+    return seqs.map((seq) => {
+      const m = this.messages(id, { after: seq - 1, limit: 1 })[0];
+      if (!m || m.seq !== seq) throw new RoomError(404, `没有 #${seq} 这条消息`);
+      return m;
+    });
+  }
+
+  /** Several deleted together, all or none (user #4561). `each`: the same by message, but for those deleted before. */
+  deleteMessages(id: string, seqs: readonly number[], by: string = YOU): { readonly reached: string[]; readonly withdrawn: string[]; readonly each: Readonly<Record<number, { readonly reached: string[]; readonly withdrawn: string[] }>> } {
+    const room = this.get(id);
+    const each: Record<number, { reached: string[]; withdrawn: string[] }> = {};
+    const receipts = { ...room.receipts };
+    const deleted: Message[] = [];
+    for (const message of this.messagesAt(id, [...new Set(seqs)])) {
+      if (message.deleted) continue;
+      const { seq } = message;
+      const withdrawn = Object.entries(room.receipts[seq] ?? {}).filter(([, r]) => r === "sent" || r === "queued").map(([h]) => h);
+      each[seq] = { withdrawn, reached: message.to.filter((h) => h !== YOU && !withdrawn.includes(h)) };
+      delete receipts[seq];
+      const gone: Message = { seq, from: message.from, to: message.to, ...(message.replyTo === undefined ? {} : { replyTo: message.replyTo }), ...(message.thread === undefined ? {} : { thread: message.thread }), text: "", at: message.at, ...(message.task === undefined ? {} : { task: message.task }), ...(message.topic === undefined ? {} : { topic: message.topic, ...(message.alsoRoom ? { alsoRoom: true as const } : {}) }), deleted: { at: this.now(), by },
+        // Its number stays (lead #2490): sent again late, it is the one deleted, not said again.
+        ...(message.cid === undefined ? {} : { cid: message.cid }) };
+      deleted.push(gone);
+    }
+    const all = (of: "reached" | "withdrawn"): string[] => [...new Set(Object.values(each).flatMap((e) => e[of]))];
+    if (deleted.length) {
+      const next = this.merged({ ...room, receipts });
+      this.db.tx(() => { for (const m of deleted) this.db.add(id, m, JSON.stringify(m)); this.db.putRoom(id, JSON.stringify(next)); });
+      this.all().set(id, next);
+      this.rewriteLog(next);
+    }
+    return { reached: all("reached"), withdrawn: all("withdrawn"), each };
+  }
+
+  /** Everything said in the room goes (user #4555): its messages, topics and search entries, and what was still on its
+   *  way. Its members, notes, tasks and files stay, and the numbers go on: a member that remembers #12 is never shown
+   *  another #12. A task that is not done is given a topic anew, to go on in; a done one stays on the list without. */
+  clearMessages(id: string): Room {
+    const room = this.get(id);
+    if (!room.lastSeq || room.cleared?.seq === room.lastSeq) return room;
+    const sent = [...(room.cleared?.sent ?? []), ...this.db.sentByYou(id, CLEARED_SENT)].slice(-CLEARED_SENT);
+    const next: Room = {
+      ...room, cleared: { at: this.now(), seq: room.lastSeq, ...(sent.length ? { sent } : {}) },
+      readSeq: room.lastSeq, roundsFrom: room.lastSeq, readsFrom: room.lastSeq, reads: {}, receipts: {}, topics: {},
+      tasks: room.tasks.map(({ topic: _topic, ...t }) => t),
+    };
+    // Together: a room left with receipts of messages that are gone, or the other way about, is neither.
+    this.db.tx(() => { this.db.clearMessages(id); this.db.putRoom(id, JSON.stringify(next)); });
+    this.all().set(id, next);
+    this.rewriteLog(next);
+    this.topicsFor(id);
+    return this.markSeen(id);
+  }
+
+  private markSeen(id: string): Room { const room = this.get(id); return room.readSeq === room.lastSeq ? room : this.save({ ...room, readSeq: room.lastSeq, roundsFrom: room.lastSeq }); }
 
   /** A seat's conversation was taken back (rooms/rewind.ts): what it said since `since` is marked 「已退回」, what it
    *  was handed in the stretch taken back (`again`) is on its way to it once more, and the seat remembers how. */
@@ -1885,6 +1951,9 @@ export function roomFrom(v: unknown): Room | null {
     const kept = Object.fromEntries(Object.entries(of as Record<string, unknown>).filter(([, r]) => str(r) && RECEIPTS.has(r))) as Record<string, Receipt>;
     if (Object.keys(kept).length) receipts[seq] = kept;
   }
+  const c = o.cleared as Record<string, unknown> | null | undefined;
+  const sent = (c && Array.isArray(c.sent) ? c.sent : []).flatMap((v) => { const x = v as Record<string, unknown> | null; return x && str(x.cid) && num(x.seq) && num(x.at) ? [{ cid: x.cid, seq: x.seq, at: x.at }] : []; });
+  const cleared: Cleared | undefined = c && num(c.at) && num(c.seq) ? { at: c.at, seq: c.seq, ...(sent.length ? { sent } : {}) } : undefined;
   const stage = (Array.isArray(o.stage) ? o.stage : []).flatMap((v): StageItem[] => {
     const s = v as Record<string, unknown> | null;
     if (!s || typeof s !== "object" || !str(s.id) || (s.kind !== "tab" && s.kind !== "terminal" && s.kind !== "file") || !str(s.by) || !num(s.at)) return [];
@@ -1898,7 +1967,7 @@ export function roomFrom(v: unknown): Room | null {
     roundsLimit: num(o.roundsLimit) ? o.roundsLimit : ROUNDS_LIMIT, roundsFrom: num(o.roundsFrom) ? o.roundsFrom : 0, receipts,
     notes: n && str(n.text) && num(n.at) ? { text: n.text, at: n.at, by: str(n.by) ? n.by : YOU } : null,
     tasks, lastTask: Math.max(num(o.lastTask) ? o.lastTask : 0, ...tasks.map((t) => t.n)), claims, stats, taskStats: statsFrom(o.taskStats), readsFrom: num(o.readsFrom) ? o.readsFrom : (num(o.lastSeq) ? o.lastSeq : 0), reads: Object.fromEntries(Object.entries((o.reads ?? {}) as Record<string, unknown>).filter(([seq, v]) => /^\d+$/.test(seq) && Array.isArray(v)).map(([seq, v]) => [seq, (v as unknown[]).filter(str)])), renames: Object.fromEntries(Object.entries((o.renames ?? {}) as Record<string, unknown>).filter((e): e is [string, string] => str(e[1]))),
-    topics: topicsFrom(o.topics),
+    topics: topicsFrom(o.topics), ...(cleared ? { cleared } : {}),
   };
 }
 

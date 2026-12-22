@@ -34,6 +34,7 @@ import { closeSeat, dissolveRoom, owesHandoff } from "../rooms/kit.js";
 import { parseBody, versionedJson, type ApiDeps } from "./shared.js";
 import { hostname } from "node:os";
 import { exportRoom, importRoom } from "../rooms/carry.js";
+import { recalledLine } from "./roomRewind.js";
 import { stageItemFor, type StageSources } from "../rooms/stage.js";
 import { terminalBrowserTabs } from "./browser.js";
 import { MAX_ZIP } from "../rooms/zip.js";
@@ -179,6 +180,8 @@ const CID = /^[A-Za-z0-9_-]{8,64}$/;
 /** A topic closed (`closed`: what it came to; null: open again), followed or not, read this far (user #568). */
 const TopicMark = z.object({ closed: z.string().max(1000).nullable().optional(), follow: z.boolean().optional(), seen: z.number().int().nonnegative().optional() }).strict();
 const WriteNotes = z.object({ text: z.string().max(100_000) }).strict();
+/** Several messages deleted at once (user #4561): as one is, by `tell` or `rewind`. */
+const DeleteMany = z.object({ seqs: z.array(z.number().int().positive()).min(1).max(200), tell: z.boolean().optional(), rewind: z.boolean().optional() }).strict();
 const Read = z.object({ seq: z.number().int().nonnegative() }).strict();
 const TakeSeat = z.object({ terminal: z.string().min(1).max(100) }).strict();
 const StagePut = z.object({ kind: z.enum(["tab", "terminal", "file"]), handle: z.string().min(1).max(100).optional(), tab: z.string().max(500).optional(), path: z.string().max(4096).optional() }).strict();
@@ -245,12 +248,14 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     return items;
   };
 
+  /** Up to which message the user cleared the room, for the screens and what they keep: all up to it is gone. */
+  const clearedOf = (room: Room) => (room.cleared ? { cleared: { at: room.cleared.at, seq: room.cleared.seq } } : {});
   const summary = (room: Room) => {
     const last = rooms.last(room.id);
     const unread = rooms.unread(room.id);
     const seats = room.seats.filter((s) => s.left === undefined);
     return {
-      id: room.id, name: room.name, topic: room.topic, paused: room.paused, createdAt: room.createdAt,
+      ...clearedOf(room), id: room.id, name: room.name, topic: room.topic, paused: room.paused, createdAt: room.createdAt,
       ...(room.desk ? { desk: true } : {}),
       ...(room.byDesk ? { byDesk: true } : {}),
       ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }),
@@ -277,7 +282,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   };
 
   const whole = (room: Room, messages: readonly Message[]) => ({
-    room: { id: room.id, name: room.name, topic: room.topic, paused: room.paused, ...(room.desk ? { desk: true } : {}), ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }), createdAt: room.createdAt, createdBy: room.createdBy, lastSeq: room.lastSeq, readSeq: room.readSeq, rounds: roundsOf(room), roundsLimit: room.roundsLimit },
+    room: { id: room.id, name: room.name, topic: room.topic, paused: room.paused, ...(room.desk ? { desk: true } : {}), ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }), createdAt: room.createdAt, createdBy: room.createdBy, lastSeq: room.lastSeq, readSeq: room.readSeq, ...clearedOf(room), rounds: roundsOf(room), roundsLimit: room.roundsLimit },
     seats: seatsOf(room), messages, topics: rooms.topicsOf(room.id), threads: rooms.threadsOf(room.id), receipts: room.receipts, stage: room.stage ?? [], notes: room.notes, folder: rooms.folder(room.id), tasks: room.tasks, taskStats: room.taskStats, claims: rooms.claims(room.id), reads: room.reads,
   });
 
@@ -540,6 +545,17 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const room = rooms.update(c.req.param("id"), { ...(o.name === undefined ? {} : { name: o.name }), ...(o.topic === undefined ? {} : { topic: o.topic }), ...(o.paused === undefined ? {} : { paused: o.paused }), ...(o.roundsLimit === undefined ? {} : { roundsLimit: o.roundsLimit }), ...(o.endsAt === undefined ? {} : { endsAt: o.endsAt }), ...(o.pinned === undefined ? {} : { pinned: o.pinned }) });
       deps.roomsChanged?.(room.id);
       return c.json({ room: summary(room) });
+    } catch (err) { return refused(c, err); }
+  });
+
+  // Everything said goes, the room stays (user #4555). The user's alone: no tool of a member's does it.
+  app.post("/rooms/:id/clear", (c) => {
+    try {
+      const id = c.req.param("id");
+      if (deps.seatRewind?.busy(id)) throw new RoomError(409, "正在退回，等它完成再试");
+      const { cleared } = rooms.clearMessages(id);
+      deps.roomsChanged?.(id);
+      return c.json({ ok: true, ...(cleared ? { cleared: { at: cleared.at, seq: cleared.seq } } : {}) });
     } catch (err) { return refused(c, err); }
   });
 
@@ -833,6 +849,24 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       }
       deps.roomsChanged?.(id);
       return c.json({ ok: true, ...done, ...(told === undefined ? {} : { told }) });
+    } catch (err) { return refused(c, err); }
+  });
+
+  app.post("/rooms/:id/messages/delete", async (c) => {
+    const body = await parseBody(c, DeleteMany);
+    if (!body.ok) return c.json({ error: body.error }, 400);
+    try {
+      const id = c.req.param("id"), { seqs, tell, rewind } = body.data;
+      if (rewind) {
+        if (!deps.seatRewind) throw new RoomError(503, "这个服务不能退回会话。");
+        return c.json({ ok: true, ...await deps.seatRewind.recallAll(id, seqs) });
+      }
+      if (deps.seatRewind?.busy(id)) throw new RoomError(409, "正在退回，等它完成再试");
+      const { reached, withdrawn, each } = rooms.deleteMessages(id, seqs);
+      const about = Object.entries(each).filter(([, e]) => e.reached.length).map(([seq]) => Number(seq));
+      const told = tell && reached.length ? rooms.post(id, { from: YOU, text: recalledLine(about), to: reached, expects: "none" }).seq : undefined;
+      deps.roomsChanged?.(id);
+      return c.json({ ok: true, reached, withdrawn, ...(told === undefined ? {} : { told }) });
     } catch (err) { return refused(c, err); }
   });
 
