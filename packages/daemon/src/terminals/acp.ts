@@ -228,13 +228,12 @@ function agySettingsDeny(args: readonly string[]): readonly string[] {
 /** Merges the user's `<geminiDir>/antigravity-cli/settings.json` (read-only) with AgentSwitch's protected-path
  *  `permissions.deny` rules (appended after the user's own `deny`, preserving `allow`/`ask`/other keys) and optional
  *  `trustKeys` (`trustedWorkspaces`) into a per-terminal `settings.json` (0600) under `<terminalDir>/agy-acp/`, and
- *  returns the `--cli_dir_name` relative path from the canonical `<geminiDir>/antigravity-cli` to the canonical
- *  `<terminalDir>/agy-acp`. Fails closed if the user's file exists (including a dangling symlink) but cannot be read
- *  or is malformed (lead #4262, review #4288). */
+ *  returns the `--cli_dir_name` relative path from `resolve(geminiDir)/antigravity-cli` (kept lexical to match Go's
+ *  `filepath.Join`, review #4291) to the canonical `<terminalDir>/agy-acp`. Fails closed if the user's file exists
+ *  (including a dangling symlink) but cannot be read or is malformed (lead #4262, review #4288). */
 export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: readonly string[], trustKeys: readonly string[] = []): string {
   if (!geminiDir) throw new Error("无法确定 agy 的数据目录，为保护敏感路径已拒绝启动 ACP");
-  const canonGemini = canonicalPath(geminiDir);
-  const appDataDir = join(canonGemini, "antigravity-cli");
+  const appDataDir = join(resolve(geminiDir), "antigravity-cli");
   const origFile = join(appDataDir, "settings.json");
   let base: Record<string, unknown> = {};
   let origExists = false;
@@ -295,7 +294,9 @@ export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: reado
   const cliDir = join(terminalDir, "agy-acp");
   mkdirSync(cliDir, { recursive: true, mode: 0o700 });
   writeFileSync(join(cliDir, "settings.json"), `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
-  const rel = relative(canonicalPath(appDataDir), canonicalPath(cliDir));
+  // Keep the starting `appDataDir` lexical (`resolve`, not `realpathSync`) because Go's `filepath.Join` cleans
+  // `--gemini_dir` + "antigravity-cli" + `--cli_dir_name` lexically before touching the filesystem (review #4291).
+  const rel = relative(appDataDir, canonicalPath(cliDir));
   if (!rel) throw new Error("agy ACP 终端配置目录不能与原配置目录相同");
   return rel;
 }
@@ -335,14 +336,12 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       // lexical `filepath.Join(geminiDir, "antigravity-cli", cliDirName)` matches even across symlinks of different depth.
       const deny = agySettingsDeny(plan.args);
       const trustKeys = ctx.agyTrust ?? [];
+      const absGeminiArg = geminiDirArg ? resolve(geminiDirArg) : null;
+      if (absGeminiArg) cmd.push(`--gemini_dir=${absGeminiArg}`);
       if (deny.length || trustKeys.length) {
         if (!ctx.dir) throw new Error("agy ACP 需要终端专属目录来写入受保护路径规则");
-        const rawGemini = geminiDirArg || agyGeminiDir(env);
-        const canonGemini = canonicalPath(rawGemini);
-        if (geminiDirArg || canonGemini !== resolve(rawGemini)) cmd.push(`--gemini_dir=${canonGemini}`);
-        cmd.push(`--cli_dir_name=${agyAcpCliDir(canonGemini, ctx.dir, deny, trustKeys)}`);
-      } else if (geminiDirArg) {
-        cmd.push(`--gemini_dir=${resolve(geminiDirArg)}`);
+        const geminiDir = absGeminiArg ?? resolve(agyGeminiDir(env));
+        cmd.push(`--cli_dir_name=${agyAcpCliDir(geminiDir, ctx.dir, deny, trustKeys)}`);
       }
       // Its modes over ACP are default / accept-edits / plan (1.5.18): its own `auto` is refused there ("needs the OS
       // terminal sandbox"), so auto is accept-edits — edits without asking, a command still asks; bypass is no mode

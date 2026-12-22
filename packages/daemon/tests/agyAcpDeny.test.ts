@@ -139,7 +139,7 @@ describe("agyAcpCliDir & acpPlan protected-path merging (#4262)", () => {
       { ...ctx, dir: termDir },
     );
     const spec = JSON.parse(plan.env.AGENTSWITCH_ACP_SPEC!) as AcpSpec;
-    expect(spec.command).toContain(`--gemini_dir=${realpathSync(root)}/自定义 配置/.gemini`);
+    expect(spec.command).toContain(`--gemini_dir=${resolve(geminiDir)}`);
     const flag = spec.command.find((a) => a.startsWith("--cli_dir_name="))!;
     expect(flag).toBeTruthy();
     const rel = flag.slice("--cli_dir_name=".length);
@@ -211,14 +211,13 @@ describe("agyAcpCliDir & acpPlan protected-path merging (#4262)", () => {
       expect(home).toBe(realG);
       expect(resolve(home, "antigravity-cli", flag("--cli_dir_name="), "settings.json")).toBe(copy);
     }
-    // 6. Symlinked geminiDir of different depth canonicalizes --gemini_dir so lexical filepath.Join lands on copy.
+    // 6. Symlinked geminiDir of different depth: lexical filepath.Join(geminiDir, "antigravity-cli", rel) lands on copy.
     {
-      const { cwd, realG, copy, run } = setup({ symlinkGemini: true });
+      const { cwd, copy, run } = setup({ symlinkGemini: true });
       const plan = run(false);
       const command = (JSON.parse(plan.env.AGENTSWITCH_ACP_SPEC!) as AcpSpec).command;
       const flag = (prefix: string) => command.find((a) => a.startsWith(prefix))!.slice(prefix.length);
       const home = resolve(cwd, flag("--gemini_dir="));
-      expect(home).toBe(realG);
       expect(resolve(home, "antigravity-cli", flag("--cli_dir_name="), "settings.json")).toBe(copy);
     }
     // 7. Untrusted folder (trust: false) stays out of both settings files.
