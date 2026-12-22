@@ -11,7 +11,12 @@ final class FilesStore {
     /// Where the tab was last, by the Mac's fingerprint.
     private var last: [String: String]
     /// A folder to show on the Files tab; the tab takes it.
-    var openRequest: String?
+    var openRequest: OpenRequest?
+    /// The folder, and the ticket of the Mac it is on.
+    struct OpenRequest: Equatable {
+        let path: String
+        let ticket: Int
+    }
     /// Files picked on the Files tab for a terminal: its page takes them as it opens.
     var handoff: Handoff?
     /// The Mac's home folder, as its last answer said (`~` in the terminals' folders).

@@ -43,7 +43,7 @@ struct RoomPage: View {
     @State private var files = false
     @State private var searching = false
     /// A file of the shared folder's sheet asked for on the Files page (`Show in Files`): shown there once the sheet is gone.
-    @State private var fileToShow: String?
+    @State private var fileToShow: (path: String, ticket: Int)?
     /// The reader is at the timeline's end; `unseen`: a message came while they were not.
     @State private var atEnd = true
     /// The topic open on its page, by the message it hangs from (the Mac's #568).
@@ -240,8 +240,8 @@ struct RoomPage: View {
             }
             .followsLook()
         }
-        .sheet(isPresented: $files, onDismiss: { if let path = fileToShow { fileToShow = nil; showFile(path) } }) {
-            RoomFilesSheet(mac: model.mac, room: model.id, folder: detail?.folder ?? "") { fileToShow = $0 }.followsLook()
+        .sheet(isPresented: $files, onDismiss: { if let (path, ticket) = fileToShow { fileToShow = nil; showFile(path, ticket) } }) {
+            RoomFilesSheet(mac: model.mac, room: model.id, folder: detail?.folder ?? "") { fileToShow = ($0, app.rooms.turn.ticket) }.followsLook()
         }
         .sheet(isPresented: $searching) {
             RoomSearchPage(model: model, initial: Self.sampleScreen == "roomsearch" ? "接口" : "") { m in
@@ -1070,7 +1070,10 @@ struct RoomPage: View {
 
     /// A file by where it is on the Mac — one a message came with from outside the shared folder, or any `Show in
     /// Files`: the folder it is in, on the Files page.
-    private func showFile(_ path: String) { app.showInFiles(MacPath.parent(path) ?? path) }
+    /// `ticket`: the Mac's as it was asked for (review #4620); nil: now.
+    private func showFile(_ path: String, _ ticket: Int? = nil) {
+        if model.isHere { app.showInFiles(MacPath.parent(path) ?? path, ticket: ticket) }
+    }
 
     /// A face or a name tapped, in a message or answering now: the user's own opens the choice of their avatar (user
     /// #495), a member's its card.

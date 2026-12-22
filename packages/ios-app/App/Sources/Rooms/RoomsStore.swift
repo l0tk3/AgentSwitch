@@ -347,6 +347,9 @@ final class RoomPageModel {
     /// numbers, one copied from the other (lead #4402, #4416).
     func here(_ api: AgentSwitchAPI?) -> AgentSwitchAPI? { mac == nil || mac == YourName.mac ? api : nil }
 
+    /// The Mac this room is on is the one in use.
+    var isHere: Bool { mac == nil || mac == YourName.mac }
+
     /// Words, or pictures alone.
     var canSend: Bool { !preparing && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
 

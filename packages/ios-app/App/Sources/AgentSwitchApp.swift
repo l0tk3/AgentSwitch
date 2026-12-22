@@ -54,10 +54,10 @@ struct AgentSwitchApp: App {
             // The Files tab (docs/files-v0.md §5) on the made-up disk (DemoFiles): its pages in FilesTab.demo.
             case "files", "filesopen", "filespreview", "filespreviewlong", "filesimage", "filesselect", "fileschoose", "filessensitive",
                  "filesnew", "filesnameerror", "filestrash", "filestrashbusy", "filesselectbar", "filesshare", "filesupload", "filesclash", "filesmarkdown":
-                model.tab = .terminals; model.filesShown = true; model.files.openRequest = DemoFiles.project
-            case "fileshome", "filesscoped": model.tab = .terminals; model.filesShown = true; model.files.openRequest = DemoFiles.home
+                model.tab = .terminals; model.filesShown = true; model.files.openRequest = .init(path: DemoFiles.project, ticket: model.rooms.turn.ticket)
+            case "fileshome", "filesscoped": model.tab = .terminals; model.filesShown = true; model.files.openRequest = .init(path: DemoFiles.home, ticket: model.rooms.turn.ticket)
             // `Show in Files` for a session whose folder is gone: its nearest level still there (files-v0 §12.4).
-            case "filesgone": model.tab = .terminals; model.filesShown = true; model.files.openRequest = "\(DemoFiles.project)/packages/gone"
+            case "filesgone": model.tab = .terminals; model.filesShown = true; model.files.openRequest = .init(path: "\(DemoFiles.project)/packages/gone", ticket: model.rooms.turn.ticket)
             // `+` › Files on Mac over the terminal; the Mac's files in its reply box.
             case "filessheet": model.tab = .terminals; model.openTerminalRequest = "a1b2c3d4"
             case "filesreply":

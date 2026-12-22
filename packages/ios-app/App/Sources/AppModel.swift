@@ -331,6 +331,8 @@ final class AppModel {
         terminals.reset()
         browser.reset()
         rooms.reset()
+        // A folder of the Mac before's not opened yet is not one of the next.
+        if files.openRequest != nil { files.openRequest = nil; filesShown = false }
         let left = files.uploads.anotherMac()
         if left > 0 { banner = Self.uploadsStopped(left) }
         YourName.show(nil)
@@ -658,9 +660,12 @@ final class AppModel {
     }
 
     /// A folder on the Files page (a terminal row's `Show in Files`): the sheet comes up at it.
-    func showInFiles(_ path: String) {
+    /// `ticket`: the Mac's as it was asked for, where a sheet closes in between (review #4620); nil: now.
+    func showInFiles(_ path: String, ticket: Int? = nil) {
+        let ticket = ticket ?? rooms.turn.ticket
+        guard rooms.turn.isNow(ticket) else { return }
         sheet = nil
-        files.openRequest = path
+        files.openRequest = .init(path: path, ticket: ticket)
         filesShown = true
     }
 

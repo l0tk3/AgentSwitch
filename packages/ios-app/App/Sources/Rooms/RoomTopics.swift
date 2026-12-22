@@ -636,7 +636,7 @@ struct RoomTopicPage: View {
                        reply: nil,
                        mention: { handle in mention(handle) },
                        // As the room's page: a file in its folder, on the Files page (lead #4198).
-                       openFile: { app.showInFiles(MacPath.parent($0) ?? $0) },
+                       openFile: { if room.isHere { app.showInFiles(MacPath.parent($0) ?? $0) } },
                        jump: { _ in },
                        poke: { handles in Task { await room.poke(handles, api: app.api) } },
                        delete: nil,

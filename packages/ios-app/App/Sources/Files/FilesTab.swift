@@ -33,8 +33,10 @@ struct FilesTab: View {
     }
 
     private func start() {
-        if let asked = model.files.openRequest {
-            model.files.openRequest = nil
+        let request = model.files.openRequest
+        if request != nil { model.files.openRequest = nil }
+        if let request, model.rooms.turn.isNow(request.ticket) {
+            let asked = request.path
             session.endSelecting()
             session.root = asked
             session.stack = []

@@ -72,7 +72,10 @@ final class RoomFileStore {
         if let image = held(ref) { return (image, false) }
         if missing.contains(ref.key) { return (nil, true) }
         guard ref.isHere else { return (nil, false) }
-        switch await small(ref, api: api, files: files) {
+        let got = await small(ref, api: api, files: files)
+        // What comes once another Mac is shown is neither kept nor shown (review #4620).
+        guard ref.isHere else { return (nil, false) }
+        switch got {
         case .bytes(let data):
             if ref.under != nil { sizes[ref.key] = Int64(data.count) }
             guard let image = RecordPictureStore.image(data, side: Self.side) else { missing.insert(ref.key); return (nil, true) }
@@ -124,6 +127,7 @@ final class RoomFileStore {
             if api == nil, DemoRooms.isDemo { list = DemoRooms.files }
             #endif
             if list == nil, let api { list = try? await api.roomFiles(ref.room) }
+            guard ref.isHere else { return nil }
             for file in list?.files ?? [] {
                 sizes[RoomFileRef.key(ref.mac, ref.room, RoomFiles.whole(file.path, in: list?.folder ?? ""))] = file.size
                 if let under = ref.under, file.path == under { sizes[ref.key] = file.size }
@@ -133,9 +137,11 @@ final class RoomFileStore {
         guard let files else { return nil }
         do {
             let size = try await files.fileDetails(ref.path).size
+            guard ref.isHere else { return nil }
             sizes[ref.key] = size
             return size
         } catch APIError.http {
+            guard ref.isHere else { return nil }
             unsized.insert(ref.key)
             return nil
         } catch {
@@ -205,6 +211,7 @@ final class RoomFileStore {
             guard let data = try? Data(contentsOf: url) else { return nil }
             return RoomPictureDecode.image(data, side: 3000)
         }.value
+        guard ref.isHere else { throw CancellationError() }
         guard let image else { throw APIError.transport("这张图打不开。") }
         large.setObject(image, forKey: ref.key as NSString)
         return image
