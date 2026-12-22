@@ -357,6 +357,19 @@ final class RoomClearTests: XCTestCase {
         XCTAssertFalse(RoomClear.told(["room": "r", "mac": "x", "seq": 5], room: "r", upTo: 5, mac: "y"), "nor one unreadable")
     }
 
+    /// Review #4669: one on its way is weighed against the latest clearing of its own Mac's room.
+    func testANoticeOnItsWayIsWeighedAgainstTheClearing() {
+        let a = String(repeating: "a", count: 64), b = String(repeating: "b", count: 64), cleared = RoomNoticesCleared()
+        func info(_ seq: Int, _ mac: String, _ room: String = "r") -> [AnyHashable: Any] { ["room": room, "mac": mac, "seq": seq] }
+        XCTAssertFalse(cleared.took(info(3, a)))
+        cleared.note("r", upTo: 5, mac: a); cleared.note("r", upTo: 2, mac: a)
+        XCTAssertTrue(cleared.took(info(5, a.uppercased())))
+        XCTAssertFalse(cleared.took(info(6, a)), "said after it")
+        XCTAssertFalse(cleared.took(info(3, b)), "another Mac's room of the same number")
+        XCTAssertFalse(cleared.took(info(3, a, "s")))
+        XCTAssertFalse(cleared.took(["room": "r", "mac": a, "card": "web"]), "one of no message")
+    }
+
     // MARK: what was still to go
 
     func testOnlyTheRefusalOfThatQuoteLetsGoOfIt() {

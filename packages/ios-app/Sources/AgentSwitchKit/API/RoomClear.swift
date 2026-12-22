@@ -66,6 +66,28 @@ public struct RoomClearedSince: Error, LocalizedError {
     public var errorDescription: String? { message.isEmpty ? "这个群刚刚已经清空过，没有再清" : message }
 }
 
+/// How far each Mac's rooms were cleared, for the notifications: one on its way to the shade is weighed against it as it
+/// arrives (review #4669). Asked from any thread.
+public final class RoomNoticesCleared: @unchecked Sendable {
+    private struct Place: Hashable { let mac: String, room: String }
+    private let lock = NSLock()
+    private var upTo: [Place: Int] = [:]
+
+    public init() {}
+
+    public func note(_ room: String, upTo n: Int, mac: String) {
+        guard let mac = CertificatePin.normalize(mac) else { return }
+        lock.withLock { upTo[Place(mac: mac, room: room)] = max(n, upTo[Place(mac: mac, room: room)] ?? n) }
+    }
+
+    /// What a notification (its `userInfo`) tells of was cleared.
+    public func took(_ info: [AnyHashable: Any]) -> Bool {
+        guard let room = info["room"] as? String, let mac = (info["mac"] as? String).flatMap(CertificatePin.normalize),
+              let n = lock.withLock({ upTo[Place(mac: mac, room: room)] }) else { return false }
+        return RoomClear.told(info, room: room, upTo: n, mac: mac)
+    }
+}
+
 /// How far each room of the Mac in use was cleared, as it last said, by whichever read, answer or device; never taken
 /// back by an older answer. What comes is weighed against this as it is when it comes, not as it was when it was
 /// asked for (lead #4614).

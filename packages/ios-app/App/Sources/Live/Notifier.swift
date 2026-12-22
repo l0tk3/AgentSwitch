@@ -88,7 +88,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
             if let mac { info["mac"] = mac }
             content.userInfo = info
             content.threadIdentifier = "room:\(room)"
-            try? await center.add(UNNotificationRequest(identifier: "room:\(id)", content: content, trigger: nil))
+            // Cleared while the system was asked, or while it takes this one: not left in the shade (review #4669). Its
+            // identifier says its Mac and its message: another Mac's, or a later one, is not taken for it.
+            let request = UNNotificationRequest(identifier: "room:\(mac ?? "")|\(id)", content: content, trigger: nil)
+            guard !cleared.took(info) else { return }
+            try? await center.add(request)
+            if cleared.took(info) { center.removeDeliveredNotifications(withIdentifiers: [request.identifier]) }
         }
     }
 
@@ -97,10 +102,15 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
         center?.removeDeliveredNotifications(withIdentifiers: ["terminal:\(id)"])
     }
 
+    /// How far each Mac's rooms were cleared.
+    let cleared = RoomNoticesCleared()
+
     /// `room`'s messages up to `upTo` were cleared on `mac` (user #4555): what was told of them goes, the app's own and the
     /// pushed alike — not another Mac's room of the same number, nor one that names no Mac.
     func clear(room: String, upTo: Int, mac: String?) {
         guard let center, let mac else { return }
+        // Before the shade is looked at: one on its way is weighed against it.
+        cleared.note(room, upTo: upTo, mac: mac)
         Task {
             let gone = await center.deliveredNotifications().filter { RoomClear.told($0.request.content.userInfo, room: room, upTo: upTo, mac: mac) }
             if !gone.isEmpty { center.removeDeliveredNotifications(withIdentifiers: gone.map(\.request.identifier)) }
@@ -109,6 +119,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         let info = notification.request.content.userInfo
+        if cleared.took(info) { return [] }
         if let onScreen {
             let shown = await MainActor.run { onScreen() }
             if let terminal = info[Self.terminalKey] as? String, terminal == shown.terminal { return [] }
