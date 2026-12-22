@@ -14,7 +14,9 @@ import java.io.InputStream
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * A room exported from a node (`.agentswitch-room.zip`) made a new room on the Mac shown (chatroom-v0 §13.5; the
@@ -133,6 +135,19 @@ object RoomArchiveFile {
             return file
         } catch (e: Throwable) {
             drop(file)
+            throw e
+        }
+    }
+
+    fun dir(caches: File): File = File(caches, "room-imports")
+
+    /** [take] on an IO thread; cancelled as the file is handed back, nobody has it: let go here (review #4412). */
+    suspend fun handed(take: suspend () -> File): File {
+        var file: File? = null
+        try {
+            return withContext(Dispatchers.IO) { take().also { file = it } }
+        } catch (e: Throwable) {
+            file?.let(::drop)
             throw e
         }
     }

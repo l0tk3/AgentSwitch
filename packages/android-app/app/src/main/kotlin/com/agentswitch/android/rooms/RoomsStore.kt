@@ -41,6 +41,7 @@ import com.agentswitch.kit.api.roomMessages
 import com.agentswitch.kit.api.roomFiles
 import com.agentswitch.kit.api.rooms
 import com.agentswitch.kit.api.say
+import com.agentswitch.kit.api.updateRoom
 import com.agentswitch.android.design.become
 import kotlinx.coroutines.CancellationException
 
@@ -176,7 +177,7 @@ class RoomsStore(
 
     /** 等你处理 read again; what newly waits on the user is returned (none on the first read since the app started). */
     suspend fun refreshAttention(api: AgentSwitchAPI?): List<RoomAttentionItem> {
-        if (api == null) return emptyList()
+        if (api == null || past(api)) return emptyList()
         val asked = generation
         return try {
             val items = api.roomAttention()
@@ -200,8 +201,28 @@ class RoomsStore(
     fun attentionDue(now: Long = System.currentTimeMillis()): Boolean =
         !unsupported && (attentionCountSeen != attentionCount || now - attentionAt >= attentionIntervalMs).also { attentionCountSeen = attentionCount }
 
+    /**
+     * [asked] is not the Mac connected any more: what was done on it a while ago (a pin, a room made) may only now ask for
+     * the list, and would put its rooms in the place of the present one's (review #4412).
+     */
+    private fun past(asked: AgentSwitchAPI): Boolean = asked !== api()
+
+    /** Pinned to the top of the list or not, and the list read again; why not. Nothing once another Mac was chosen. */
+    suspend fun pin(api: AgentSwitchAPI, id: String, on: Boolean): String? {
+        if (past(api)) return null
+        try {
+            api.updateRoom(id, pinned = on)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return if (past(api)) null else e.message ?: e.javaClass.simpleName
+        }
+        refresh(api)
+        return null
+    }
+
     suspend fun refresh(api: AgentSwitchAPI?) {
-        if (api == null) return
+        if (api == null || past(api)) return
         val asked = generation
         // The list as it was last time, while this read is on its way (ResponseCache).
         if (list == null) api.cached(listOf("rooms"), RoomList.serializer())?.let { list = it.first; keptAt = it.second }
@@ -255,7 +276,7 @@ class RoomsStore(
 
     /** The followed topics read again (the Topics page reads them while it is on screen). */
     suspend fun refreshFollowed(api: AgentSwitchAPI?) {
-        if (api == null) return
+        if (api == null || past(api)) return
         val asked = generation
         val topics = try { api.followedTopics() } catch (e: CancellationException) { throw e } catch (e: Exception) { return }
         if (asked != generation) return
@@ -482,7 +503,7 @@ class RoomPageModel(
      * Another Mac was chosen since the room was opened: what is asked of it here would go to a room there, one of the
      * same name perhaps (review #4394). Asked where the Mac to send to has just been taken, before anything is sent.
      */
-    private fun elsewhere(): Boolean = (session() != opened).also { if (it) error = "已经换到别的 Mac，没有发出" }
+    internal fun elsewhere(): Boolean = (session() != opened).also { if (it) error = "已经换到别的 Mac，没有发出" }
 
     private var read: RoomDetail? by mutableStateOf(detail)
     var detail: RoomDetail?
@@ -793,7 +814,8 @@ class RoomPageModel(
      * what they are.
      */
     fun send(store: RoomsStore, api: AgentSwitchAPI?) {
-        if (api == null) return
+        // Before the box is emptied: what was written stays in it (review #4413).
+        if (api == null || elsewhere()) return
         val (text, going) = writing.take() ?: return
         store.say(RoomOutgoing(cid = RoomOutgoing.newCid(), room = id, text = text, replyTo = replyTo, attachments = going.size), going)
         replyTo = null

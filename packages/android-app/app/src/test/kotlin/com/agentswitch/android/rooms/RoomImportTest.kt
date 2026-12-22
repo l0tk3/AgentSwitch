@@ -23,7 +23,9 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -149,6 +151,88 @@ class RoomImportTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun anArchiveCancelledAsItIsHandedBackIsLetGo() = run {
+        val dir = java.nio.file.Files.createTempDirectory("imports").toFile()
+        try {
+            val job = launch {
+                RoomArchiveFile.handed { RoomArchiveFile.take(dir, 1) { byteArrayOf(1).inputStream() }.also { this@launch.cancel() } }
+            }
+            job.join()
+            assertTrue(job.isCancelled)
+            assertEquals(0, dir.listFiles().orEmpty().size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** A Mac with one room, [id]; a change of it waits for [gate]. */
+    private class Mac(private val id: String, private val refuses: Boolean = false) : HTTPTransport {
+        val gate = CompletableDeferred<Unit>()
+        val asked = mutableListOf<String>()
+        val api = AgentSwitchAPI(endpoints = FixedEndpoint(APIEndpoint(host = "192.0.2.1", port = 4713, kind = EndpointKind.Lan)), transport = this, token = "fake")
+        override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+            asked += request.method + " " + java.net.URI(request.url).path
+            if (request.method == "PATCH") {
+                gate.await()
+                if (refuses) return """{"error":"no"}""".toByteArray() to HTTPResponse(400)
+            }
+            val body = when {
+                request.method == "PATCH" -> """{"room":{"id":"$id"}}"""
+                request.url.endsWith("/rooms") -> """{"rooms":[{"id":"$id"}]}"""
+                else -> """{"topics":[]}"""
+            }
+            return body.toByteArray() to HTTPResponse(200)
+        }
+        override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T = error("not used")
+    }
+
+    private fun pinnedAsAnotherIsChosen(refuses: Boolean) = run {
+        val a = Mac("A", refuses)
+        val b = Mac("B")
+        var active = a.api
+        val store = RoomsStore(this) { active }
+        var said: String? = null
+        val pin = launch { said = store.pin(a.api, "A", true) }
+        settle()
+        store.reset()
+        active = b.api
+        store.refresh(b.api)
+        a.gate.complete(Unit)
+        pin.join()
+        assertEquals(listOf("B"), store.rooms.map { it.id })
+        assertEquals(listOf("PATCH /rooms/A"), a.asked)
+        assertNull(said)
+        // Pressed as the other was chosen already: not sent.
+        store.pin(a.api, "A", false)
+        assertEquals(1, a.asked.size)
+    }
+
+    @Test
+    fun aPinAnsweredAfterAnotherMacWasChosenLeavesItsList() = pinnedAsAnotherIsChosen(refuses = false)
+
+    @Test
+    fun aPinRefusedAfterAnotherMacWasChosenIsNotSaid() = pinnedAsAnotherIsChosen(refuses = true)
+
+    @Test
+    fun whatIsWrittenInARoomIsNotSaidOnAnotherMac() = run {
+        val b = Mac("B")
+        var session = 1
+        val store = RoomsStore(this) { b.api }
+        val room = RoomPageModel("r", opened = session, session = { session })
+        val topic = RoomTopicModel(room, 7)
+        room.writing.text = "in the room"
+        topic.writing.text = "in the topic"
+        session += 1
+        room.send(store, b.api)
+        topic.send(store, b.api)
+        settle()
+        assertEquals(emptyList(), b.asked)
+        assertEquals("in the room", room.writing.text)
+        assertEquals("in the topic", topic.writing.text)
+        assertNotNull(topic.error)
     }
 
     @Test

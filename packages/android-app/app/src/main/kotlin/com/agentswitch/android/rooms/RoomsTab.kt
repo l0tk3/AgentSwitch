@@ -91,14 +91,11 @@ fun RoomsTab() {
     val scope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     // A channel held down: Pin to Top / Unpin (the Mac's right click, user #371). The service keeps it and orders the list.
-    var held by remember { mutableStateOf<RoomSummary?>(null) }
+    // Of the Mac it was held down on: another one chosen, its menu goes, and nothing of it reaches that one (review #4412).
+    val api = model.api
+    var held by remember(api) { mutableStateOf<RoomSummary?>(null) }
     fun pin(room: RoomSummary, on: Boolean) {
-        val api = model.api ?: return
-        scope.launch {
-            try { api.updateRoom(room.id, pinned = on); store.refresh(api) }
-            catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { model.banner = e.message ?: e.javaClass.simpleName }
-        }
+        if (api != null) scope.launch { store.pin(api, room.id, on)?.let { model.banner = it } }
     }
 
     fun open(id: String, at: RoomOpening? = null) {
@@ -136,7 +133,7 @@ fun RoomsTab() {
             val (name, size) = withContext(Dispatchers.IO) { com.agentswitch.android.terminals.nameAndSize(context, uri) }
             import.start(
                 from = from, name = name ?: "这个文件",
-                read = { withContext(Dispatchers.IO) { RoomArchiveFile.take(java.io.File(context.cacheDir, "room-imports"), size) { context.contentResolver.openInputStream(uri) } } },
+                read = { RoomArchiveFile.handed { RoomArchiveFile.take(RoomArchiveFile.dir(context.cacheDir), size) { context.contentResolver.openInputStream(uri) } } },
                 send = { api.importRoom(it) }, drop = RoomArchiveFile::drop, refresh = { store.refresh(api) },
             )
         }

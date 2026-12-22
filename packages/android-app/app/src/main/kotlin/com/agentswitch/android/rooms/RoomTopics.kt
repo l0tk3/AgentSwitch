@@ -344,6 +344,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
      */
     fun send(store: RoomsStore, api: AgentSwitchAPI?) {
         if (api == null) return
+        if (room.elsewhere()) { error = room.error; return }
         val (text, going) = writing.take() ?: return
         store.say(RoomOutgoing(cid = RoomOutgoing.newCid(), room = room.id, text = text, topic = n, alsoRoom = alsoRoom, attachments = going.size), going)
         alsoRoom = false
