@@ -305,8 +305,8 @@ export function terminalBinaries(targets: Pick<Targets, "harnesses">, opencodeBi
   const claude = first(env.CLAUDE_BIN ? resolveCommand(env.CLAUDE_BIN, "claude", env.PATH) : undefined, resolveCommand(undefined, "claude", env.PATH), join(home, ".local", "bin", "claude"));
   const codex = first(codexBinary(targets, env));
   const opencode = first(resolveCommand(opencodeBinary || undefined, "opencode", env.PATH), join(home, ".opencode", "bin", "opencode"));
-  // pi as chosen in the Mac app's 设置 › Agents (`PI_BIN`, docs/agents-v0.md §3), else where it is found.
-  const pi = first(env.PI_BIN, resolveCommand(undefined, "pi", env.PATH), join(home, ".local", "bin", "pi"));
+  // pi as chosen in the Mac app's 设置 › Agents (`PI_BIN`, docs/agents-v0.md §3), else where it is found, else where its installer puts it.
+  const pi = first(env.PI_BIN, resolveCommand(undefined, "pi", env.PATH), join(home, ".local", "bin", "pi"), join(home, ".pi", "agent", "bin", "pi"));
   if (claude) out["claude-code"] = claude;
   if (codex) out.codex = codex;
   if (opencode) out.opencode = opencode;

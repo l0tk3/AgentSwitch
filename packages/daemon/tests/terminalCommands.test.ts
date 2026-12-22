@@ -35,8 +35,9 @@ describe("built-in commands", () => {
     const expected: Record<string, string[]> = {
       "claude-code": ["code-review", "compact", "context", "init", "model", "resume", "usage"],
       codex: ["compact", "diff", "init", "model", "permissions", "review", "status"],
-      opencode: ["compact", "init", "models", "review", "sessions", "undo"],
+      opencode: ["compact", "highlights", "init", "models", "review", "sessions", "undo", "usage"],
       pi: ["compact", "model", "quit", "settings", "tree"],
+      agy: ["compact", "credentials", "memory", "model", "retry", "usage"],
     };
     for (const [harness, want] of Object.entries(expected)) {
       const list = slashCommands(harness, project, home);
@@ -51,6 +52,10 @@ describe("built-in commands", () => {
         expect(c.description).not.toContain("\n");
       }
     }
+    // OpenCode 2.3.2 removed /share and updated /copy's description.
+    const oc = slashCommands("opencode", project, home);
+    expect(find(oc, "share")).toBeUndefined();
+    expect(find(oc, "copy")?.description).toBe("Copy last assistant message");
     // Claude Code's /doctor text is longer than a line: cut, marked.
     expect(find(slashCommands("claude-code", project, home), "doctor")?.description).toMatch(/…$/);
     for (const harness of ["", "claude", "__proto__", "constructor", "toString"]) expect(slashCommands(harness, project, home)).toEqual([]);

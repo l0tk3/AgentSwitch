@@ -38,7 +38,11 @@ describe("the agents' programs", () => {
     const codex = program(join(root, "chosen"), "codex");
     const opencode = program(join(root, "chosen"), "opencode");
     expect(terminalBinaries(targets, opencode, env({ PI_BIN: pi, CLAUDE_BIN: claude, CODEX_BIN: codex }))).toEqual({ "claude-code": claude, codex, opencode, pi });
-    // Without choices: what is found. pi where its installer links it.
+    // Without choices: what is found. pi in its own managed folder when ~/.local/bin/pi is absent,
+    // and ~/.local/bin/pi takes precedence once present.
+    const managed = program(join(home, ".pi", "agent", "bin"), "pi");
+    expect(terminalBinaries(targets, "", env()).pi).toBe(managed);
+    expect(terminalBinaries(targets, "", env({ PI_BIN: join(root, "nowhere", "pi") })).pi).toBe(managed);
     const linked = program(join(home, ".local", "bin"), "pi");
     expect(terminalBinaries(targets, "", env()).pi).toBe(linked);
     expect(terminalBinaries(targets, "", env({ PI_BIN: join(root, "nowhere", "pi") })).pi).toBe(linked);

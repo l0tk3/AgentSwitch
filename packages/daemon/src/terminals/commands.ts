@@ -142,8 +142,8 @@ const CODEX: Builtin = [
   ["worktree", "start or continue a conversation in a new worktree"],
 ];
 
-/** OpenCode 2.0.18 (~/.opencode/bin/opencode), read 2026-09-29 from the binary: the TUI's `slash` commands (with their
- *  titles; unshare, off by default, left out) and the server's init and review. */
+/** OpenCode 2.3.2 (~/.opencode/bin/opencode), verified 2026-12-22 from the binary: the TUI's `slash` commands (with their
+ *  titles; `share` removed in 2.3.2) and the server's init and review. */
 const OPENCODE: Builtin = [
   ["agents", "Switch agent"],
   ["btw", "Ask a side question"],
@@ -151,7 +151,7 @@ const OPENCODE: Builtin = [
   ["clear", "Clear session"],
   ["compact", "Compact session"],
   ["connect", "Connect an integration"],
-  ["copy", "Copy session transcript"],
+  ["copy", "Copy last assistant message"],
   ["debug", "View debug info"],
   ["diff", "Open diff viewer"],
   ["editor", "Open editor"],
@@ -159,6 +159,7 @@ const OPENCODE: Builtin = [
   ["export", "Export session transcript"],
   ["fork", "Fork session"],
   ["help", "Help"],
+  ["highlights", "Show release highlights"],
   ["init", "guided AGENTS.md setup"],
   ["mcps", "MCP servers"],
   ["models", "Switch model"],
@@ -173,7 +174,6 @@ const OPENCODE: Builtin = [
   ["review", "review changes [commit|branch|pr], defaults to uncommitted"],
   ["sessions", "Switch session"],
   ["settings", "Open settings"],
-  ["share", "Share session"],
   ["skills", "Skills"],
   ["stats", "Usage statistics"],
   ["status", "View status"],
@@ -182,6 +182,7 @@ const OPENCODE: Builtin = [
   ["timeline", "Jump to message"],
   ["undo", "Undo previous message"],
   ["update", "Update OpenCode"],
+  ["usage", "View usage"],
   ["variants", "Switch model variant"],
   ["worktrees", "Manage workspaces"],
 ];
@@ -265,10 +266,9 @@ const GROK: Builtin = [
   ["workflow", "Launch a saved workflow, or manage a running one"],
 ];
 
-/** Antigravity CLI 1.5.17, read 2026-11-26 off the list its own screen shows for `/` (and its documentation for the
- *  few that list scrolled past): the commands an ordinary interactive session has. Aliases (new → clear, quit → exit,
- *  settings → config, branch → fork, undo → rewind, cs → codesearch, quota → usage, …) and its bundled skills are
- *  left out. */
+/** Antigravity CLI 1.5.31, read off the list its own screen shows for `/` and verified against the 1.5.31 binary
+ *  (2026-12-22): the commands an ordinary interactive session has. Aliases (new → clear, quit → exit, settings → config,
+ *  branch → fork, undo → rewind, cs → codesearch, quota → usage, …) and its bundled skills are left out. */
 const AGY: Builtin = [
   ["add-dir", "Add a directory to the workspace"],
   ["agents", "List available custom agents"],
@@ -283,6 +283,7 @@ const AGY: Builtin = [
   ["config", "Open settings panel"],
   ["context", "Visualize current context usage"],
   ["copy", "Copy the last response to the clipboard"],
+  ["credentials", "Manage stored credentials and secrets"],
   ["credits", "Show remaining credits and purchase link"],
   ["diff", "Show what changed in the workspace"],
   ["effort", "Set the reasoning effort"],
@@ -297,6 +298,7 @@ const AGY: Builtin = [
   ["learn", "Reflect on recent successes or corrections to capture reusable skills or rules"],
   ["logout", "Sign out"],
   ["mcp", "Manage MCP servers"],
+  ["memory", "Manage conversation memory"],
   ["model", "Switch models"],
   ["open", "Open a file or view opened/edited files"],
   ["permissions", "Manage tool permissions"],
@@ -307,6 +309,7 @@ const AGY: Builtin = [
   ["remote-control", "Create a remote connection for this session"],
   ["rename", "Rename the current conversation"],
   ["resume", "Resume a previous conversation"],
+  ["retry", "Retry the last turn"],
   ["rewind", "Rewind conversation to a previous message"],
   ["schedule", "Run an instruction on a recurring schedule or as a one-time timer"],
   ["skills", "List available skills"],

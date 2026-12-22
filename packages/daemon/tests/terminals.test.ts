@@ -1190,6 +1190,32 @@ describe("terminal host", () => {
     expect(setupOnScreen(["● The screen says Terms of Service & Data Use and asks you to agree.", "", "Terms of Service & Data Use", "", "> "], "agy")).toBeNull();
     expect(setupOnScreen(["● Codex says: Welcome to Codex, OpenAI's command-line coding agent", "> "], "codex")).toBeNull();
     expect(setupOnScreen(["  Welcome to Codex, OpenAI's command-line", "  coding agent", "", "  Sign in another way", "", "> 1. Use an OpenAI API key", "", "  Press enter to continue"], "codex")).toContain("终端视图");
+    // pi 1.10.0 first-time setup dialog (anonymous usage data sharing opt-in).
+    const piSetup = [
+      "────────────────────────────────────────",
+      " Welcome to pi, the minimal coding agent.",
+      "",
+      " Opt-in to anonymous usage data sharing?",
+      " Opting in stores a tracking identifier in settings.json.",
+      "",
+      " → Share anonymous usage data",
+      "   Don't share",
+      "",
+      " ↑↓ navigate  enter finish  esc skip setup",
+      "────────────────────────────────────────",
+    ];
+    expect(setupOnScreen(piSetup, "pi")).toContain("终端视图");
+    expect(setupOnScreen(piSetup, "pi")).not.toContain("。");
+    expect(setupOnScreen(piSetup, "agy")).toBeNull();
+    // Narrow-screen wrapped heading still matches; a reply quoting only the heading does not.
+    expect(setupOnScreen([
+      " Welcome to pi, the minimal",
+      " coding agent.",
+      " Opt-in to anonymous usage",
+      " data sharing?",
+      " → Share anonymous usage data",
+    ], "pi")).toContain("终端视图");
+    expect(setupOnScreen(["● pi says: Welcome to pi, the minimal coding agent.", "> "], "pi")).toBeNull();
     // What the screens say has no Chinese full stop (user #1793).
     for (const screen of [agy.terms, codex.welcome]) expect(setupOnScreen(screen, screen === agy.terms ? "agy" : "codex")).not.toContain("。");
     expect(setupOnScreen(["Choose the text style that looks best with your terminal"], "claude-code")).not.toContain("。");
