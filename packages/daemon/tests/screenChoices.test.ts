@@ -146,5 +146,21 @@ describe("pi's lists", () => {
     expect(choicesOnScreen([...TRUST.slice(0, -2), "• Done.", RULE, "", RULE, ...FOOTER], 100, "pi")).toBeNull();
     expect(choicesOnScreen([...TRUST, "", " Working on it", " with", " more", " words", RULE, ...FOOTER], 100, "pi")).toBeNull();
     expect(choicesOnScreen(TRUST, 100, "codex")).toBeNull();
+    // An input under the rule: what is typed goes there (review #4258).
+    expect(choicesOnScreen([...TRUST, "response complete", "> draft"], 100, "pi")).toBeNull();
+    expect(choicesOnScreen([...TRUST, "~/work", "> draft"], 100, "pi")).toBeNull();
+  });
+
+  it("are read where a row or the line of keys is broken over two, and with one model left by the search (review #4258)", () => {
+    const rule = "─".repeat(40);
+    const narrow = choicesOnScreen([rule, "", " Trust project folder?", " /Users/test/Desktop/WorkSpace/Projects", " /AgentSwitch", "",
+      "   Trust", "   Trust parent folder", " (/Users/test/Desktop/WorkSpace/Project", " s)", "   Trust (this session only)", " → Do not trust", "   Do not trust (this session only)", "",
+      " ↑↓ navigate  enter select", " escape/ctrl+c cancel", "", rule], 40, "pi")!;
+    expect(narrow.options.map((o) => o.label)).toEqual(["Trust", "Trust parent folder (/Users/test/Desktop/WorkSpace/Projects)", "Trust (this session only)", "Do not trust", "Do not trust (this session only)"]);
+    expect(narrow.selected).toBe(3);
+    const models = (rows: string[]) => choicesOnScreen([rule, "", "Only showing models from configured", "providers. Use /login to add providers.", "", "> ga", "", ...rows, "", "  Model Name: gamma", "",
+      "  Enter to select · Ctrl+S to set as", "default · Escape/Ctrl+C to cancel", rule, "~/project", "demo • high"], 40, "pi")!;
+    expect(models(["→   gamma [demo]"]).options).toEqual([{ label: "gamma [demo]" }]);
+    expect(models(["    alpha [demo]", "→   gamma [demo]"])).toMatchObject({ selected: 1, options: [{ label: "alpha [demo]" }, { label: "gamma [demo]" }] });
   });
 });

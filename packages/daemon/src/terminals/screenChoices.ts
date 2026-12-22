@@ -103,9 +103,9 @@ export function choicesOnScreen(all: readonly string[], cols?: number, harness?:
     return { title: AGY_RATING_TITLE, options: [{ label: AGY_RATING_SKIP_LABEL, key: "0" }], selected: 0 };
   }
   const picker = harness === "agy" ? withoutEffort(aboveStatusLine(all)) : null;
-  const lines = picker ? picker.lines : harness === "pi" ? piList(all) : all;
+  const lines = picker ? picker.lines : all;
   const width = cols ?? Math.max(0, ...lines.map((l) => l.trimEnd().length));
-  const own = harness === "grok" ? radio(lines) ?? keyed(lines, width) : null;
+  const own = harness === "grok" ? radio(lines) ?? keyed(lines, width) : harness === "pi" ? piList(lines, width) : null;
   const hint = harness === "agy" ? AGY_HINT : TAKE_HINT;
   // Antigravity's `/model` narrowed by its search to one model is a list still (review #2607).
   const found = own ?? numbered(lines, hint) ?? plain(lines, hint, picker?.models ? 1 : 2);
@@ -168,34 +168,6 @@ function aboveStatusLine(lines: readonly string[]): readonly string[] {
     if (!lines[i]!.trim()) continue;
     if (AGY_HINT.test(lines[i]!)) return under ? lines.slice(0, i + 1) : lines;
     under += 1;
-  }
-  return lines;
-}
-
-/** pi's selection mark (1.10). */
-const PI_MARK = /^(\s*)→(\s)/u;
-const PI_IN_USE = /^(\s*(?:›\s)?\s*)✓(?=\s)/u;
-const PI_COUNT_ROW = /^\s*\(\d+\/\d+\)\s*$/u;
-const PI_SEARCH = /^>(?:\s|$)/u;
-/** The rows under a list of pi's: the rule that ends it, then its footer. */
-const PI_FOOTER_ROWS = 4;
-
-/** A screen of pi's with its list as the others draw theirs: `›` before the selected row, and nothing under the hint —
- *  pi closes a list with a rule, under which its footer stays. A hint with anything else under it is no open list. */
-function piList(lines: readonly string[]): readonly string[] {
-  let under = 0;
-  for (let i = lines.length - 1; i >= 0 && under <= PI_FOOTER_ROWS; i--) {
-    if (!lines[i]!.trim()) continue;
-    if (!TAKE_HINT.test(lines[i]!)) { under += 1; continue; }
-    const next = lines.slice(i + 1).find((l) => l.trim());
-    if (next !== undefined && !RULE_ROW.test(next)) return lines;
-    const mark = lines.slice(0, i).findLastIndex((l) => PI_MARK.test(l));
-    if (mark < 0) return lines;
-    // Its `/model` says more between the rows and the hint: how many there are, the selected one's name.
-    let end = mark;
-    while (end + 1 < i && lines[end + 1]!.trim() && !PI_COUNT_ROW.test(lines[end + 1]!)) end += 1;
-    // …and marks the model in use, and has a search field over them, which asks nothing.
-    return [...lines.slice(0, end + 1).filter((l, j) => j < mark - MAX_CHOICES || !PI_SEARCH.test(l)).map((l) => l.replace(PI_MARK, "$1›$2").replace(PI_IN_USE, "$1 ")), lines[i]!];
   }
   return lines;
 }
@@ -277,6 +249,52 @@ function keyed(all: readonly string[], width: number): Found | null {
   const said = asked(lines, first, width);
   if (!/[?？]/u.test(said.title)) return null;
   return { first, options: rows.map((r) => ({ label: r.label.trim().slice(0, 200), key: r.key })), selected: 0, asked: said };
+}
+
+/** pi's selected row (1.10): its arrow; the model in use has a tick before its name. */
+const PI_MARK = /^(\s*)→\s/u;
+const PI_IN_USE = /^✓\s+/u;
+/** How many there are, when not all are shown. */
+const PI_COUNT_ROW = /^\s*\(\d+\/\d+\)\s*$/u;
+/** The field over its models that narrows them: it asks nothing. */
+const PI_SEARCH = /^>(?:\s|$)/u;
+/** pi's footer, all that stands under an open list: the folder it is in, then its counts and what extensions say. */
+const PI_FOOTER = /^\s*[~/]/u;
+const PI_FOOTER_ROWS = 4;
+/** The rows its line of keys takes on a narrow screen. */
+const PI_HINT_ROWS = 4;
+
+/** A list of pi's: a question of its own or an extension's, its models. At the end of the screen a rule closes it, with
+ *  nothing but the footer under that; over the rule its keys, on a narrow screen in several rows; over those, after what
+ *  it may say of the selected row, the rows, one with the arrow. A row too long for the screen goes on at the arrow's
+ *  column, left of the others' words (review #4258). */
+function piList(lines: readonly string[], width: number): Found | null {
+  const rule = lines.findLastIndex((l) => RULE_ROW.test(l));
+  if (rule < 0) return null;
+  const under = lines.slice(rule + 1).filter((l) => l.trim());
+  if (under.length > PI_FOOTER_ROWS || (under.length && !PI_FOOTER.test(under[0]!)) || under.some((l) => PI_SEARCH.test(l.trimStart()))) return null;
+  let i = rule - 1;
+  while (i >= 0 && !lines[i]!.trim()) i -= 1;
+  const keys = i;
+  while (i >= 0 && lines[i]!.trim() && !RULE_ROW.test(lines[i]!)) i -= 1;
+  if (keys - i > PI_HINT_ROWS || !TAKE_HINT.test(lines.slice(i + 1, keys + 1).map((l) => l.trim()).join(" "))) return null;
+  const mark = lines.slice(0, i + 1).findLastIndex((l) => PI_MARK.test(l));
+  if (mark < 0 || lines.slice(mark, i + 1).some((l) => RULE_ROW.test(l))) return null;
+  const own = (l: string | undefined): boolean => !!l?.trim() && !RULE_ROW.test(l) && !PI_COUNT_ROW.test(l);
+  let first = mark, last = mark;
+  while (first > 0 && own(lines[first - 1])) first -= 1;
+  while (last < i && own(lines[last + 1])) last += 1;
+  const at = PI_MARK.exec(lines[mark]!)![1]!.length;
+  const rows: { marked: boolean; text: string; full: boolean }[] = [];
+  for (const line of lines.slice(first, last + 1)) {
+    const marked = PI_MARK.test(line), text = line.slice(at).replace(/^→/u, "").trim(), full = line.trimEnd().length >= width - 1;
+    if (marked || line.search(/\S/u) >= at + 2) rows.push({ marked, text: text.replace(PI_IN_USE, ""), full });
+    else if (!rows.length) return null;   // begins in the middle of a row: its top is off the screen
+    else { const row = rows[rows.length - 1]!; row.text += `${row.full ? "" : " "}${text}`; row.full = full; }
+  }
+  if (rows.length > MAX_CHOICES || rows.filter((r) => r.marked).length !== 1) return null;
+  const above = lines.slice(0, first).filter((l, n) => first - n > MAX_GAP || !PI_SEARCH.test(l));
+  return { first, options: rows.map((r) => ({ label: r.text.slice(0, 200) })), selected: rows.findIndex((r) => r.marked), asked: asked([...above, ...lines.slice(first)], above.length, width) };
 }
 
 /** Rows numbered in order (a row between two of them that has no number continues the one above), exactly one with
