@@ -524,7 +524,7 @@ AgentSwitch 启动的会话，hook 通过**会话自己的配置**注入（命�
 - `BOUNDARY.md` 补“熬过重启的终端”一节，并改了会话令牌、转发口口令、API key 三条。
 - 仍待做：`install.sh` 切换 `current` 之后才等 Dispatch 的任务，其间被持有的终端用新运行时的 hook 程序对着旧 daemon（版本不符的窗口；等完再切更好）；`MemoryMax`；Mac 的 ⌘Q 两项选择。
 
-**Mac 上的开关（2026-12-22，用户 #4054）。** 不等 ⌘Q 的两项选择，先做成设置：通用 › Terminals › `Keep Terminals Running`，默认关。
+**Mac 上的开关（2026-12-22，用户 #4054）。** 不等 ⌘Q 的两项选择，先做成设置：通用 › Terminals › `Keep Terminals Running Through Updates`，默认关，开关和提示都用英文（用户 #4061）。
 
 - 开着：App 启动服务时带 `AGENTSWITCH_HOLD_TERMINALS=1`（`ChildEnvironment.daemon`、`HoldTerminals`），终端交给持有进程（macOS 上 `setsid` 脱离，不在 App 和服务的进程组里）。重启服务、换新版、退出 App 时服务收到 SIGINT，`closeAll` 只放手；下一个服务起来接回，pid 不变。退出确认框改说“终端里的 agent 继续运行，下次打开时接回”。
 - 改开关不重启服务，下次启动才生效：现在就重启去打开它，会把正开着的终端一起结束。开关下面写着还没生效时会怎样。

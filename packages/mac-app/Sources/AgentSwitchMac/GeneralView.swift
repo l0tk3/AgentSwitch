@@ -109,8 +109,8 @@ struct GeneralView: View {
                     }
                 }
                 // Kept through a restart, an update and a quit (docs/terminal-v0.md §10, Mac 上的开关).
-                Toggle("Keep Terminals Running", isOn: Binding(get: { model.holdTerminals }, set: { model.setHoldTerminals($0) }))
-                    .help("重启服务、更新或退出 App 时终端里的 agent 不中断，服务再启动时接回，下次启动服务后生效")
+                Toggle("Keep Terminals Running Through Updates", isOn: Binding(get: { model.holdTerminals }, set: { model.setHoldTerminals($0) }))
+                    .help("Agents in terminals keep running when the service restarts, the app updates or quits, and are taken up again when it starts; applies at the service's next start")
                 if let note = HoldTerminals.pendingNote(applied: model.holdApplied, chosen: model.holdTerminals, running: model.daemonState.isRunning) {
                     HStack(spacing: 6) {
                         StatusDot(level: .warning)

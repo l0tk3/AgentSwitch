@@ -157,9 +157,11 @@ final class ChildEnvironmentTests: XCTestCase {
         XCTAssertNil(HoldTerminals.pendingNote(applied: false, chosen: true, running: false), "nothing runs: it applies at the start")
         XCTAssertNotNil(HoldTerminals.pendingNote(applied: false, chosen: true, running: true))
         XCTAssertNotNil(HoldTerminals.pendingNote(applied: true, chosen: false, running: true))
-        for text in [HoldTerminals.quitText(holding: true), HoldTerminals.pendingNote(applied: false, chosen: true, running: true)!,
+        XCTAssertFalse(HoldTerminals.quitText(holding: true).contains("。"))
+        // Settings in English, as the rest of them (user #4061).
+        for text in [HoldTerminals.pendingNote(applied: false, chosen: true, running: true)!,
                      HoldTerminals.pendingNote(applied: true, chosen: false, running: true)!] {
-            XCTAssertFalse(text.contains("。"), text)
+            XCTAssertTrue(text.unicodeScalars.allSatisfy(\.isASCII), text)
         }
         XCTAssertTrue(HoldTerminals.quitText(holding: true).contains("接回"))
         XCTAssertTrue(HoldTerminals.quitText(holding: false).contains("终端和任务将中断"))

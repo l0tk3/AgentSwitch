@@ -106,8 +106,8 @@ public enum HoldTerminals {
     /// Under the switch while what was chosen is not what the service runs with.
     public static func pendingNote(applied: Bool, chosen: Bool, running: Bool) -> String? {
         guard running, applied != chosen else { return nil }
-        return chosen ? "服务下次启动后生效，现在开着的终端仍会随下一次重启、更新或退出结束"
-                      : "已关闭，现在开着的终端会在下一次重启服务、更新或退出 App 时结束"
+        return chosen ? "Applies when the service next starts; terminals open now still end at the next restart, update or quit"
+                      : "Turned off; terminals open now end at the next restart of the service, update or quit"
     }
 
     /// What the quit alert says the quit does to the terminals.
