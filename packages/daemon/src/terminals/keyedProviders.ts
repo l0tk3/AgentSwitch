@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { anthropicRoot, type Wire } from "../core/wire.js";
-import { tomlTables } from "./tomlTables.js";
+import { tomlString, tomlTables } from "./tomlTables.js";
 
 export const KEYED_PROVIDER = "agentswitch";
 /** The variable OpenCode reads the key from. */
@@ -76,8 +76,8 @@ const GROK_API: Record<Wire, string> = { chat: "chat_completions", responses: "r
 /** Said on the header's line of each table of ours: Grok writes the file anew itself and keeps it (seen, 1.0.116). */
 const MARK = "# AgentSwitch";
 const XAI_API = "https://api.x.ai/v1";
-/** A line of a model's table that is ours to write; what else stands in the table is the user's. */
-const MODEL_LINE = /^\s*(?:model|name|base_url|api_backend|auth_provider)\s*=/;
+/** The keys of our tables that are ours to write; what else stands in one is the user's. */
+const HELPER_KEYS = ["command"], MODEL_KEYS = ["model", "name", "base_url", "api_backend", "auth_provider"];
 const conflict = (what: string): Error => new Error(`这个配置目录里的 config.toml ${what}，没有改它，Grok 也没有启动。`);
 const siteOf = (url: string): string | null => { try { return new URL(url).origin; } catch { return null; } };
 
@@ -91,35 +91,43 @@ export function withGrokProvider(text: string, api: KeyedApi, chosen: string | u
   const lines = (id: string) => [`model = ${q(id)}`, `name = ${q(id)}`, `base_url = ${q(base)}`, `api_backend = ${q(GROK_API[wire])}`, `auth_provider = ${q(KEYED_PROVIDER)}`];
   const helper = [`[auth_provider.${KEYED_PROVIDER}] ${MARK}`, `command = ${q(keyCommand(node, script))}`];
   const wanted = modelsOf(api, chosen), kept: string[] = [], own = new Set<string>();
+  let helped = false;
   for (const t of tables) {
-    const [kind, id] = t.path, header = t.text.split("\n", 1)[0]!.trim();
-    if (!t.path.length && t.keys.some((k) => k === "model" || k === "auth_provider")) throw conflict("在开头写了 model 或 auth_provider");
-    if (t.path.length === 1 && (kind === "model" || kind === "auth_provider") && (t.array || t.keys.length)) throw conflict(`有一张自己的 [${kind}]`);
-    const ours = t.path.length === 2 && !t.array && header.endsWith(MARK);
-    if (kind === "auth_provider" && id === KEYED_PROVIDER) {
-      if (!ours) throw conflict(`有一张自己的 [auth_provider.${KEYED_PROVIDER}]`);
-      kept.push(t.text.split("\n").slice(1).filter((l) => !/^command\s*=/.test(l)).join("\n"));
-    } else if (kind === "model" && ours && id !== undefined) {
-      const theirs = t.text.split("\n").slice(1).filter((l) => !MODEL_LINE.test(l));
-      // Something of the user's in it: it stays a table, at the address of now.
-      if (theirs.some((l) => l.trim() && !l.trim().startsWith("#"))) { own.add(id); kept.push([`[model.${q(id)}] ${MARK}`, ...lines(id), ...theirs].join("\n")); }
-      else kept.push(theirs.join("\n"));
-    } else {
-      if (kind === "model" && id !== undefined) {
-        own.add(id);
-        // Theirs, with our key: only to the site the key is for.
-        const said = /^\s*base_url\s*=\s*(?:"([^"]*)"|'([^']*)')/m.exec(t.text), at = said?.[1] ?? said?.[2];
-        if (/^\s*auth_provider\s*=\s*["']agentswitch["']/m.test(t.text) && at !== undefined && siteOf(at) !== siteOf(base)) throw conflict(`的 [model.${q(id)}] 把这个配置的 key 用在别的地址`);
+    const [kind, id] = t.path, nl = t.text.indexOf("\n") + 1, header = (nl ? t.text.slice(0, nl) : t.text).trim();
+    if (!t.path.length && t.entries.some((e) => e.path[0] === "model" || e.path[0] === "auth_provider")) throw conflict("在开头写了 model 或 auth_provider");
+    if (t.path.length === 1 && (kind === "model" || kind === "auth_provider") && (t.array || t.entries.length)) throw conflict(`有一张自己的 [${kind}]`);
+    const isHelper = kind === "auth_provider" && id === KEYED_PROVIDER && t.path.length === 2;
+    if (t.path.length === 2 && !t.array && header.endsWith(MARK) && (isHelper || kind === "model")) {
+      // Ours: without what we write in it, each key with the whole of its value.
+      const names = isHelper ? HELPER_KEYS : MODEL_KEYS;
+      let theirs = "", at = nl || t.text.length;
+      const others = t.entries.filter((e) => !names.includes(e.path[0]!));
+      for (const e of t.entries) {
+        if (!names.includes(e.path[0]!)) continue;
+        if (e.path.length > 1) throw conflict(`的 ${header} 里有读不懂的 ${e.path[0]}`);
+        theirs += t.text.slice(at, e.from); at = e.to;
       }
-      kept.push(t.text);
+      theirs += t.text.slice(at);
+      // Something of the user's in it: it stays a table, at the address of now.
+      if (!others.length) kept.push(theirs);
+      else if (isHelper) { helped = true; kept.push(`${helper.join("\n")}\n${theirs}`); }
+      else { own.add(id!); kept.push(`[model.${q(id)}] ${MARK}\n${lines(id!).join("\n")}\n${theirs}`); }
+      continue;
     }
+    if (isHelper) throw conflict(`有一张自己的 [auth_provider.${KEYED_PROVIDER}]`);
+    if (kind === "model" && id !== undefined) own.add(id);
+    // One of the user's that uses our key: only to the site the key is for. What cannot be read is taken for another's.
+    const said = (name: string) => t.entries.filter((e) => e.path.length === 1 && e.path[0] === name).map((e) => tomlString(e.value));
+    if (said("auth_provider").some((v) => v === null || v === KEYED_PROVIDER) && said("base_url").some((v) => v === null || siteOf(v) !== siteOf(base)))
+      throw conflict(`的 ${header} 把这个配置的 key 用在别的地址`);
+    kept.push(t.text);
   }
   const rest = kept.join("").trimEnd();
-  const added = [helper, ...wanted.filter((id) => !own.has(id)).map((id) => [`[model.${q(id)}] ${MARK}`, ...lines(id)])].map((t) => `${t.join("\n")}\n`).join("\n");
-  const next = `${rest ? `${rest}\n\n` : ""}${added}`;
-  // Looked at once more before it is anybody's file: followed to its end, no table twice.
-  const names = tomlTables(next)?.filter((t) => t.path.length && !t.array).map((t) => q(t.path));
-  if (!names || new Set(names).size !== names.length) throw conflict("和要写的内容对不上");
+  const added = [...(helped ? [] : [helper]), ...wanted.filter((id) => !own.has(id)).map((id) => [`[model.${q(id)}] ${MARK}`, ...lines(id)])].map((t) => `${t.join("\n")}\n`).join("\n");
+  const next = `${rest}${rest && added ? "\n\n" : rest ? "\n" : ""}${added}`;
+  // Looked at once more before it is anybody's file: followed to its end, no table and no key of one twice.
+  const twice = (all: string[]) => new Set(all).size !== all.length, again = tomlTables(next);
+  if (!again || twice(again.filter((t) => !t.array).map((t) => q(t.path))) || again.some((t) => twice(t.entries.map((e) => q(e.path))))) throw conflict("和要写的内容对不上");
   return next;
 }
 

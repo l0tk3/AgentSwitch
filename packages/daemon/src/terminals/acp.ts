@@ -383,6 +383,8 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
         const at = plan.args.indexOf("--settings");
         const file = at >= 0 ? plan.args[at + 1] : undefined;
         const own = file ? claudeAcpSettings(file, Boolean(req.api && !req.isolated)) : null;
+        // Without them the user's own token would go to the key's address (docs/profiles-v0.md §3.6.4): not started.
+        if (!own && req.api && !req.isolated) throw new Error("这个终端的设置写不出来，没有启动。");
         const options: Record<string, unknown> = { ...(own ? { extraArgs: { settings: own } } : {}) };
         // An isolated profile reads only the user's settings, as its terminal does (`--setting-sources user`).
         if (plan.args.includes("--setting-sources")) options.settingSources = ["user"];

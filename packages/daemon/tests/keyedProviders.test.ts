@@ -175,6 +175,58 @@ describe("Grok's config.toml (review #4713)", () => {
   });
 });
 
+describe("whole keys and values, and saves that cross (review #4722)", () => {
+  const api = { name: "Relay", baseUrl: "https://relay.example/v1", model: "m" };
+  const render = (text: string) => withGrokProvider(text, api, undefined, "/n/node", "/h/hook.js");
+
+  it("keeps the user's fields under their own header, a long value whole, and a key once however it is written", () => {
+    const helper = render(render("").replace("command =", "timeout = 30\ncommand ="));
+    expect(helper).toMatch(/\[auth_provider\.agentswitch\] # AgentSwitch\ncommand = .*\ntimeout = 30\n/);
+    expect(helper.match(/\[auth_provider/g)).toHaveLength(1);
+    expect(render(helper)).toBe(helper);
+    const notes = 'notes = """\nname = blue\nmodel = red\n"""\n';
+    const long = render(render("") + notes);
+    expect(long).toContain(notes);
+    expect(render(long)).toBe(long);
+    const quoted = render(`${render("").replace("name =", '"name" =').replace("model = ", "'model' = ")}context_window = 1\n`);
+    expect(quoted.match(/^["']?name["']? =/gm)).toHaveLength(1);
+    expect(quoted).toContain("context_window = 1");
+    expect(() => render(`${render("")}name.first = "x"\n`)).toThrow(/config\.toml/);
+  });
+
+  it("our key goes to no other site by any spelling, and what cannot be read is refused", () => {
+    for (const at of ['"base_url" = "https://other.example/v1"', "'base_url' = 'https://other.example/v1' # x", 'base_url = """https://relay.example/v1"""', 'base_url = "https:\\u002f/other.example/v1"'])
+      expect(() => render(`[model.custom]\n"auth_provider" = 'agentswitch'\n${at}\n`), at).toThrow(/config\.toml/);
+    expect(render('[model.custom]\nauth_provider = "agentswitch"\nbase_url = "https://relay.example/v2" # same\n')).toContain("[model.custom]");
+  });
+
+  it("a save begun before the key was taken away or changed is refused, forced or not, also when nothing was there", async () => {
+    for (const force of [false, true]) for (const had of [false, true]) for (const meanwhile of ["off", "changed"]) {
+      const store = new ProfileStore({ home: tmp(), userHome: tmp() });
+      if (had) store.setApi("pi", "default", { key: KEY, baseUrl: api.baseUrl, model: "old" });
+      let act = () => { if (meanwhile === "off") store.clearDefaultApi("pi"); else store.setApi("pi", "default", { key: `${KEY}2`, baseUrl: api.baseUrl, model: "other" }); };
+      const keys = new ApiKeys({ store, resolve: async () => { act(); act = () => undefined; return { value: "sk-made-up" }; }, probe: async () => ({ models: ["new"] }) });
+      await expect(keys.set("pi", "default", { key: `${KEY}3`, baseUrl: api.baseUrl, model: "new" }, force)).rejects.toMatchObject({ code: "conflict" });
+      expect(store.apiOf("pi", "default")?.key).toBe(meanwhile === "off" ? undefined : `${KEY}2`);
+      await keys.set("pi", "default", { key: `${KEY}3`, baseUrl: api.baseUrl, model: "new" }, force);
+      expect(store.apiOf("pi", "default")?.key).toBe(`${KEY}3`);
+    }
+  });
+});
+
+describe("refused before a key is opened (review #4724)", () => {
+  it("Grok's Default and a profile that signs in with an account: nothing is asked of any address", async () => {
+    const store = new ProfileStore({ home: tmp(), userHome: tmp() });
+    let opened = 0;
+    const keys = new ApiKeys({ store, resolve: async () => { opened++; return { value: "sk-made-up" }; }, probe: async () => ({ models: ["m"] }) });
+    const next = { key: KEY, baseUrl: "https://relay.example/v1", model: "m" };
+    await expect(keys.set("grok", "default", next)).rejects.toThrow(/Default/);
+    await expect(keys.set("codex", store.create("codex", "Work", "subscription").id, next)).rejects.toThrow(/account/);
+    await expect(keys.set("pi", "nobody0000", next)).rejects.toMatchObject({ code: "not_found" });
+    expect(opened).toBe(0);
+  });
+});
+
 describe("the key and what is said of it (reviews #4712–#4714)", () => {
   it("is given to a terminal only while the profile is on the site it was started for", async () => {
     const store = new ProfileStore({ home: tmp(), userHome: tmp() });

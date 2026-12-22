@@ -148,7 +148,13 @@ describe("a terminal's plan over ACP", () => {
     // A key profile's own model where none was named (user #4189): it has none of it from its arguments.
     const keyed = (more: object) => specOf(acpPlan(req({ harness: "agy", api: { name: "k", model: "gemini-own" }, ...more }), { file: "/bin/agy", args: [], env, hooks: true }, ["/bin/agy", "acp"], ctx)).model;
     expect([keyed({}), keyed({ model: "gemini-named" })]).toEqual(["gemini-own", "gemini-named"]);
-    const claude = specOf(acpPlan(req({ harness: "claude-code", api: { name: "k", baseUrl: "https://relay.example" } }), { file: "/bin/claude", args: [], env, hooks: true }, ["/n/node", "/a/claude.js"], ctx));
+    const settings = join(mkdtempSync(join(tmpdir(), "as-acp-key-")), "settings.json");
+    writeFileSync(settings, JSON.stringify({ apiKeyHelper: "k", env: { ANTHROPIC_AUTH_TOKEN: "" } }));
+    const claudeWith = (args: string[]) => specOf(acpPlan(req({ harness: "claude-code", api: { name: "k", baseUrl: "https://relay.example" } }), { file: "/bin/claude", args, env, hooks: true }, ["/n/node", "/a/claude.js"], ctx));
+    const claude = claudeWith(["--settings", settings]);
+    // Without its settings the user's own token would go to that address: no plan (review #4724).
+    expect(() => claudeWith([])).toThrow(/没有启动/);
+    expect(() => claudeWith(["--settings", `${settings}.gone`])).toThrow(/没有启动/);
     expect(claude.env).toEqual({ CLAUDE_CODE_EXECUTABLE: "/bin/claude", ANTHROPIC_BASE_URL: "https://relay.example" });
     expect(claude.command.slice(3, 7)).toEqual(["sh", "/n/node", "/d/hookClient.js", "ANTHROPIC_API_KEY"]);
     // The Mac's own profile: no key asked, no sign-in named.

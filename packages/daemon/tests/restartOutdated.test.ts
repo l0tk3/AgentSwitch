@@ -44,7 +44,7 @@ async function setUp() {
   // A profile's proxy, made up: its check runs `state.during` first.
   const exits = { check: async () => { await state.during(); return { ip: "", place: null, timezone: null }; }, address: async () => ({ server: "http://127.0.0.1:9", username: "u", password: "p" }), drop: async () => {}, directChanged: () => {} };
   mountTerminals(app, { sessions: { find: () => null, locate: () => null }, profiles: w.store, exits, profileBrowsers: { of: () => ({ visible: () => false }) },
-    terminals: { host, recoverWaitMs: 2000, restartLookMs: 40, audit: { record: (x: unknown) => audit.push(x) }, agents: ["claude-code", "codex"], style: () => ({}), elsewhere: async () => null, signedIn: async () => true } } as unknown as ApiDeps);
+    apiKeys: { plain: async () => "a-key" }, terminals: { host, recoverWaitMs: 2000, restartLookMs: 40, audit: { record: (x: unknown) => audit.push(x) }, agents: ["claude-code", "codex"], style: () => ({}), elsewhere: async () => null, signedIn: async () => true } } as unknown as ApiDeps);
   const call = async (path: string, body: unknown) => {
     const res = await app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     return { status: res.status, ...(await res.json()) as any };
@@ -52,7 +52,9 @@ async function setUp() {
   const open = async (session: string, extra: Record<string, unknown> = {}) =>
     { const r = await call("/terminals/resume", { harness: "claude-code", agentSessionId: session, cwd: w.root, ...extra }); if (!r.terminal) throw new Error(JSON.stringify(r)); return r.terminal.id as string; };
   const hook = (id: string, event: string, payload: Record<string, unknown>) => host.hook(id, (host as any).sessions.get(id).hookToken, { event, payload });
-  return { w, state, launches, host, call, open, hook, audit };
+  /** What a terminal is answered that asks for its key. */
+  const keyOf = async (id: string) => (await app.request("/terminals/key", { method: "POST", headers: { "x-agentswitch-terminal": id, authorization: `Bearer ${(host as any).sessions.get(id).hookToken}` } })).status;
+  return { w, state, launches, host, call, open, hook, audit, keyOf };
 }
 
 it("a terminal is outdated once its agent's program is another build than it started; not one that runs another program", async () => {
@@ -198,7 +200,7 @@ it('print of a new process cannot come from cached status of the last one',{time
 });
 
 it("Default given a key, or back on its own sign-in: a terminal gone on with is not started on the other's model (user #4704)", async () => {
-  const { w, state, host, call, open, launches } = await setUp();
+  const { w, state, host, call, open, launches, keyOf } = await setUp();
   const again = async (id: string, build: string) => {
     state.build = build;
     await expect.poll(() => host.get(id)?.status).toBe("idle");
@@ -230,4 +232,11 @@ it("Default given a key, or back on its own sign-in: a terminal gone on with is 
   await again(b2, "2.4.0");
   expect(launches.at(-1)!.api).toBeUndefined();
   expect(launches.at(-1)!.model).toBeUndefined();
+  // On the Mac's own sign-in under a proxy it is a profile too, but one with no key to ask for, also once Default has one.
+  w.store.setProxy("claude-code", "default", { server: "http://127.0.0.1:9" });
+  const own = await open("sess-d");
+  w.store.setApi("claude-code", "default", { key: "asv:1:abcdefghijklmnopqrstuvwx", model: "m1" });
+  expect(host.get(own)?.profile).toMatchObject({ id: "default" });
+  expect(await keyOf(own)).toBe(409);
+  expect(await keyOf(await open("sess-e"))).toBe(200);
 });

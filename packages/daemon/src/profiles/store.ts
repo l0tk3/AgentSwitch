@@ -231,17 +231,42 @@ export class ProfileStore {
   }
 
   /** `id`'s key, address and model from now on. Only a profile that pays by a key has them. */
-  setApi(agent: ProfileAgent, id: string, api: ProfileApi): void {
+  setApi(agent: ProfileAgent, id: string, api: ProfileApi, seen?: number): void {
     const checked = checkedApi(agent, api);
-    if (id === DEFAULT_PROFILE) {
-      if (!DEFAULT_KEY_AGENTS.has(agent)) throw new ProfileError("invalid", "Grok 的 Default 不能用 API key，请新建一个配置。");
-      this.keepDefault(agent);
-    }
-    this.change(agent, id, (p) => { if (p.kind !== "api" && id !== DEFAULT_PROFILE) throw new ProfileError("invalid", "this profile signs in with an account"); return { ...p, kind: "api", api: checked }; });
+    if (seen !== undefined && seen !== this.apiRev(agent, id)) throw new ProfileError("conflict", "这个配置的 key 或地址刚刚被改过，这次没有保存，请重新打开再改。");
+    this.takesKey(agent, id);
+    if (id === DEFAULT_PROFILE) this.keepDefault(agent);
+    this.change(agent, id, (p) => ({ ...p, kind: "api", api: checked }));
+    this.bumpApi(agent, id);
   }
+
+  /** Throws where `id` cannot be given a key: asked before one is opened or sent anywhere (review #4724). */
+  takesKey(agent: ProfileAgent, id: string): void {
+    if (id === DEFAULT_PROFILE) { if (!DEFAULT_KEY_AGENTS.has(agent)) throw new ProfileError("invalid", "Grok 的 Default 不能用 API key，请新建一个配置。"); return; }
+    const kind = this.kindOf(agent, id);
+    if (!kind) throw new ProfileError("not_found", "no such profile");
+    if (kind !== "api") throw new ProfileError("invalid", "this profile signs in with an account");
+  }
+
+  /** The models its address listed, kept with it; the address where the list came from. Not a change of how it pays:
+   *  one being saved meanwhile stands. */
+  noteModels(agent: ProfileAgent, id: string, baseUrl: string | undefined, models: readonly string[], seen: number): void {
+    const kept = this.apiOf(agent, id);
+    if (!kept || seen !== this.apiRev(agent, id)) return;
+    const checked = checkedApi(agent, { ...kept, baseUrl, models });
+    this.change(agent, id, (p) => ({ ...p, api: checked }));
+  }
+
+  /** Counts each change of how `id` pays (its key, address, model; taken away): one begun before another is known by
+   *  it, and is not written over it (review #4722). Of this run of the service, as the requests are. */
+  private readonly apiRevs = new Map<string, number>();
+  apiRev(agent: ProfileAgent, id: string): number { return this.apiRevs.get(`${agent}/${id}`) ?? 0; }
+  private bumpApi(agent: ProfileAgent, id: string): void { this.apiRevs.set(`${agent}/${id}`, this.apiRev(agent, id) + 1); }
 
   /** `Default` back to the Mac's own sign-in: its key, address and model forgotten. */
   clearDefaultApi(agent: ProfileAgent): void {
+    // Also where there is none yet: one being saved is given up with it.
+    this.bumpApi(agent, DEFAULT_PROFILE);
     if (!this.apiOf(agent, DEFAULT_PROFILE)) return;
     this.change(agent, DEFAULT_PROFILE, ({ api: _was, ...p }) => ({ ...p, kind: "subscription" }));
   }
@@ -431,6 +456,7 @@ export class ProfileStore {
     } finally { rmSync(tmp, { force: true }); }
     this.ensureDefault("codex", id);
     this.change("codex", id, (p) => { const { api: _api, ...rest } = p; return { ...rest, kind: "subscription" }; });
+    this.bumpApi("codex", id);
     if (id === DEFAULT_PROFILE) {
       const dir = join(this.dir, "codex", "default");
       mkdirSync(dir, { recursive: true });

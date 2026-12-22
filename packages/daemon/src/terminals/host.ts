@@ -2257,10 +2257,10 @@ export class TerminalHost {
    *  null: it has none. Throws for a terminal or a token that is not there. */
   /** The profile terminal `id` runs under, for its agent asking for the key it pays by (proven by its hook token);
    *  null: the Mac's own. */
-  profileOf(id: string, token: string): { readonly harness: TerminalHarness; readonly profile: string | null; /** Its address when it was started; null: the vendor's own. */ readonly baseUrl: string | null } {
+  profileOf(id: string, token: string): { readonly harness: TerminalHarness; readonly profile: string | null; /** Its address when it was started; null: the vendor's own. */ readonly baseUrl: string | null; /** It was started to pay by a key. */ readonly keyed: boolean } {
     const s = this.sessions.get(id);
     if (!s || !same(token, s.hookToken)) throw new TerminalError("forbidden", "unknown terminal or hook token");
-    return { harness: s.harness, profile: s.profile?.id ?? null, baseUrl: s.apiBaseUrl };
+    return { harness: s.harness, profile: s.profile?.id ?? null, baseUrl: s.apiBaseUrl, keyed: s.profile?.keyed === true };
   }
 
   /** The browser session terminal `id`'s agent was given as it started (its token too), or null. */

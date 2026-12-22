@@ -22,7 +22,10 @@ const CIPHERTEXT = /^(?:asv:1:|enc:v1:)[A-Za-z0-9_=-]{16,}$/;
 /** The part of the profile store this needs. */
 export type ApiKeyStore = {
   apiOf(agent: ProfileAgent, id: string): ProfileApi | null;
-  setApi(agent: ProfileAgent, id: string, api: ProfileApi): void;
+  setApi(agent: ProfileAgent, id: string, api: ProfileApi, seen?: number): void;
+  noteModels(agent: ProfileAgent, id: string, baseUrl: string | undefined, models: readonly string[], seen: number): void;
+  apiRev(agent: ProfileAgent, id: string): number;
+  takesKey(agent: ProfileAgent, id: string): void;
   create(agent: ProfileAgent, name: string, kind: ProfileKind, api?: ProfileApi, isolation?: ClaudeCopies, codexCopies?: readonly CodexCopy[]): Profile;
 };
 
@@ -253,13 +256,14 @@ export class ApiKeys {
    *  only while the address is on the site it was sealed for). The model is checked against the address when it
    *  changes, through the profile's own way out. */
   async set(agent: ProfileAgent, id: string, next: { readonly key: string | null; readonly baseUrl?: string | undefined; readonly model?: string | undefined; /** Absent: the one it has. */ readonly wire?: Wire | undefined }, force = false): Promise<void> {
-    const kept = this.o.store.apiOf(agent, id);
+    this.o.store.takesKey(agent, id);
+    const kept = this.o.store.apiOf(agent, id), seen = this.o.store.apiRev(agent, id);
     const key = next.key ?? kept?.key;
     if (!key) throw new ApiKeyError("这个配置还没有 API key。");
     if (!next.key && apiSite(agent, next.baseUrl) !== apiSite(agent, kept?.baseUrl)) throw new ApiKeyError("地址换到了另一个站点，原来的 API key 是为原站点加密的，请一并填入新的。");
     const wire = next.wire ?? kept?.wire, spoken = wire ? { wire } : {};
     const plain = await this.open(agent, key, next.baseUrl);
-    if (force) { const same = sameUrl(kept?.baseUrl, next.baseUrl) && wire === kept?.wire; this.o.store.setApi(agent, id, { key, baseUrl: next.baseUrl, model: next.model, ...spoken, ...(same && kept?.models ? { models: kept.models } : {}) }); return; }
+    if (force) { const same = sameUrl(kept?.baseUrl, next.baseUrl) && wire === kept?.wire; this.o.store.setApi(agent, id, { key, baseUrl: next.baseUrl, model: next.model, ...spoken, ...(same && kept?.models ? { models: kept.models } : {}) }, seen); return; }
     // The address asked when the model or the address changes, or no list of it is kept yet (a key rotated alone is
     // not): corrected to `/v1` where that is the API, its list kept.
     const sameAddress = sameUrl(kept?.baseUrl, next.baseUrl) && wire === kept?.wire;
@@ -268,7 +272,7 @@ export class ApiKeys {
     const at = ask ? await this.address(agent, next.baseUrl, plain, await this.way(agent, id), wire) : { baseUrl: next.baseUrl, models: undefined };
     if (next.model && (modelChanged || apiSite(agent, next.baseUrl) !== apiSite(agent, kept?.baseUrl))) await this.offered(agent, at.models, next.model);
     const models = at.models ?? (sameAddress ? kept?.models : undefined);
-    this.o.store.setApi(agent, id, { key, baseUrl: at.baseUrl, model: next.model, ...spoken, ...(models ? { models } : {}) });
+    this.o.store.setApi(agent, id, { key, baseUrl: at.baseUrl, model: next.model, ...spoken, ...(models ? { models } : {}) }, seen);
   }
 
   private async way(agent: ProfileAgent, id: string): Promise<ProxyWay | null> {
@@ -280,8 +284,8 @@ export class ApiKeys {
    *  for. Nothing is kept. */
   async models(agent: ProfileAgent, ask: { readonly key?: string | undefined; readonly profile?: string | undefined; readonly baseUrl?: string | undefined; readonly wire?: Wire | undefined }): Promise<ModelProbe> {
     let sealed = ask.key;
-    /** The key the profile has as this is asked: its list is kept only for that one. */
-    const asKept = ask.profile ? this.o.store.apiOf(agent, ask.profile)?.key : undefined;
+    /** How the profile pays as this is asked: the list is kept only while that stands. */
+    const asKept = ask.profile ? this.o.store.apiOf(agent, ask.profile)?.key : undefined, seen = ask.profile ? this.o.store.apiRev(agent, ask.profile) : 0;
     if (!sealed && ask.profile) {
       const kept = this.o.store.apiOf(agent, ask.profile);
       if (!kept) throw new ApiKeyError("这个配置没有 API key。");
@@ -296,7 +300,7 @@ export class ApiKeys {
     // where the list came from there (a profile saved before this check, user #836).
     if (ask.profile && "models" in said && !said.unlisted) {
       const kept = this.o.store.apiOf(agent, ask.profile);
-      if (kept && kept.key === asKept && sealed === asKept && sameUrl(kept.baseUrl, ask.baseUrl) && wire === kept.wire) this.o.store.setApi(agent, ask.profile, { ...kept, baseUrl: said.baseUrl ?? kept.baseUrl, models: said.models });
+      if (kept && sealed === asKept && sameUrl(kept.baseUrl, ask.baseUrl) && wire === kept.wire) this.o.store.noteModels(agent, ask.profile, said.baseUrl ?? kept.baseUrl, said.models, seen);
     }
     // The address answered (its list, or none): the models to choose from are the program's own names where it has them.
     if ("models" in said || "unlisted" in said) { const own = await this.o.own?.(agent).catch(() => null); if (own?.length) return { models: own, ...("unlisted" in said ? { unlisted: true as const } : {}) }; }

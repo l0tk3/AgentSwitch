@@ -294,7 +294,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (!token) return refuse(400, "bad key call");
     try {
       const of = host.profileOf(id, token);
-      if (!of.profile || !deps.apiKeys) return refuse(409, "this terminal's profile pays by no key");
+      // `Default` started on the Mac's own sign-in has no key to ask for, whatever it was given since (review of #4715).
+      if (!of.profile || !deps.apiKeys || (of.profile === DEFAULT_PROFILE && !of.keyed)) return refuse(409, "this terminal's profile pays by no key");
       try { return c.json({ key: await deps.apiKeys.plain(of.harness, of.profile, of.baseUrl ?? undefined) }); }
       catch (err) { return refuse(502, (err as Error).message); }
     } catch (err) { return failed(c, err); }

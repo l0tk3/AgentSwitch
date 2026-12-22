@@ -8,8 +8,9 @@ export type TomlTable = {
   readonly array: boolean;
   /** From the header's line to the next header's. */
   readonly text: string;
-  /** The first part of each key set in it. */
-  readonly keys: readonly string[];
+  /** What is set in it: each key in parts, its value as written, and where in `text` the whole of it stands (all its
+   *  lines, the last one's end with them). */
+  readonly entries: readonly { readonly path: readonly string[]; readonly value: string; readonly from: number; readonly to: number }[];
 };
 
 const BARE = /^[A-Za-z0-9_-]+/;
@@ -67,8 +68,18 @@ function valueEnd(text: string, at: number): number | null {
   return null;
 }
 
+/** The text a value is, when it is a string on one line; null: something else, or not to be read here. */
+export function tomlString(value: string): string | null {
+  if (value.startsWith('"""') || value.startsWith("'''")) return null;
+  const literal = /^'([^'\n]*)'\s*(?:#.*)?$/.exec(value);
+  if (literal) return literal[1]!;
+  const basic = /^("(?:[^"\\\n]|\\.)*")\s*(?:#.*)?$/.exec(value);
+  if (!basic) return null;
+  try { return JSON.parse(basic[1]!.replace(/\\U([0-9a-fA-F]{8})/g, (_a, h: string) => String.fromCodePoint(parseInt(h, 16)))) as string; } catch { return null; }
+}
+
 export function tomlTables(text: string): TomlTable[] | null {
-  const out: { path: string[]; array: boolean; from: number; keys: string[] }[] = [{ path: [], array: false, from: 0, keys: [] }];
+  const out: { path: string[]; array: boolean; from: number; entries: { path: string[]; value: string; from: number; to: number }[] }[] = [{ path: [], array: false, from: 0, entries: [] }];
   let i = 0;
   while (i < text.length) {
     const line = i;
@@ -81,7 +92,7 @@ export function tomlTables(text: string): TomlTable[] | null {
       if (!key || !text.startsWith(close, key.end)) return null;
       const nl = text.indexOf("\n", key.end), rest = text.slice(key.end + close.length, nl < 0 ? undefined : nl);
       if (!/^\s*(#.*)?$/.test(rest)) return null;
-      out.push({ path: key.parts, array, from: line, keys: [] });
+      out.push({ path: key.parts, array, from: line, entries: [] });
       if (nl < 0) break;
       i = nl + 1;
       continue;
@@ -90,8 +101,9 @@ export function tomlTables(text: string): TomlTable[] | null {
     if (!key || text[key.end] !== "=") return null;
     const end = valueEnd(text, key.end + 1);
     if (end === null) return null;
-    out[out.length - 1]!.keys.push(key.parts[0]!);
-    i = end + 1;
+    const table = out[out.length - 1]!;
+    i = Math.min(end + 1, text.length);
+    table.entries.push({ path: key.parts, value: text.slice(key.end + 1, end).trim(), from: line - table.from, to: i - table.from });
   }
-  return out.map((t, n) => ({ path: t.path, array: t.array, keys: t.keys, text: text.slice(t.from, out[n + 1]?.from) }));
+  return out.map((t, n) => ({ path: t.path, array: t.array, entries: t.entries, text: text.slice(t.from, out[n + 1]?.from) }));
 }
