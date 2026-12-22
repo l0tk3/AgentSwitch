@@ -119,13 +119,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         let info = notification.request.content.userInfo
-        if cleared.took(info) { return [] }
         if let onScreen {
             let shown = await MainActor.run { onScreen() }
             if let terminal = info[Self.terminalKey] as? String, terminal == shown.terminal { return [] }
             if let room = info[Self.roomKey] as? String, room == shown.room { return [] }
         }
-        return [.banner, .list, .sound]
+        // Last, after the wait: as things are when it is shown.
+        return cleared.took(info) ? [] : [.banner, .list, .sound]
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
