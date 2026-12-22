@@ -78,9 +78,9 @@ export class RoomDelivery {
   /** Terminals whose agent has a program that waits: they can be woken. */
   private readonly wakes = new Set<string>();
   private readonly pushing = new Set<string>();
-  /** Terminals whose turn on what is being put in front of them now is over already: their agent's server can say so
-   *  before it answers that it took it (OpenCode; review #4476). */
-  private readonly overBefore = new Set<string>();
+  /** What is being put in front of each terminal now, until its agent says it took it. `over`: the turn on it is over
+   *  already; an agent's server can say so first (OpenCode; review #4476). */
+  private readonly onItsWay = new Map<string, { readonly waiting: readonly { room: Room; seat: Seat; message: Message }[]; over: boolean }>();
   /** Terminals that were told once what stays out of the room. */
   private readonly told = new Set<string>();
   /** When a terminal's waiting program was last there. */
@@ -108,7 +108,12 @@ export class RoomDelivery {
    *  dealt with. Left as given, it would be given again to the terminal the session goes on in next (store.rebind;
    *  lead #4450: a restart on a new version sent every member its last message once more). */
   dealtWith(terminal: string): void {
-    if (this.pushing.has(terminal)) this.overBefore.add(terminal);
+    // Settled now, not when the agent says it took it: its seat may be in another terminal by then (review #4493).
+    const batch = this.onItsWay.get(terminal);
+    if (batch && !batch.over) {
+      batch.over = true;
+      for (const w of batch.waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, null);
+    }
     for (const { room, seat } of this.o.store.roomsOf(terminal)) {
       for (const [seq, of] of Object.entries(room.receipts)) if (of[seat.handle] === "delivered") this.o.store.setReceipt(room.id, Number(seq), seat.handle, null);
     }
@@ -310,15 +315,20 @@ export class RoomDelivery {
     const waiting = this.waitingFor(terminal);
     if (!waiting.length) return;
     this.pushing.add(terminal);
-    this.overBefore.delete(terminal);
+    const batch = { waiting, over: false };
+    this.onItsWay.set(terminal, batch);
+    const refused = (): void => {
+      this.typedIn.delete(terminal);
+      // It was another turn that ended meanwhile: this waits as before, for the seat if it is still here.
+      if (batch.over) for (const w of waiting) if (this.o.store.roomsOf(terminal).some((x) => x.room.id === w.room.id && x.seat.handle === w.seat.handle)) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "sent");
+    };
     const text = this.given(terminal, waiting, false);
     this.typedIn.set(terminal, firstLine(text));
     void this.o.push(terminal, text).then((given) => {
-      if (!given) { this.typedIn.delete(terminal); return; }
+      if (!given) { refused(); return; }
       this.counted(terminal, waiting, text);
-      const now = this.overBefore.has(terminal) ? null : "delivered";
-      for (const w of waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, now);
-    }, () => { this.typedIn.delete(terminal); }).finally(() => { this.pushing.delete(terminal); this.overBefore.delete(terminal); });
+      if (!batch.over) for (const w of waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
+    }, refused).finally(() => { this.pushing.delete(terminal); this.onItsWay.delete(terminal); });
   }
 
   /** What waits for a terminal becomes delivered, and is the text it gets; null: nothing. */

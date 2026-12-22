@@ -1343,6 +1343,8 @@ class Session {
   retrySettledTurnSeq = -1;
   /** Turn sequence whose `opts.failed` notification has already been emitted (at most once per turn). */
   retryFailedTurnSeq = -1;
+  /** Turn sequence whose end `opts.turnOver` was told of (at most once per turn). */
+  overTurnSeq = -1;
   /** Monotonic count of real user typing/input events (ignoring focus/mouse noise). */
   userInputSeq = 0;
   meter: TerminalMeter | null = null;
@@ -1843,7 +1845,7 @@ export class TerminalHost {
       if (this.sessions.get(s.id) !== s || !stopped() || this.choicesNow(s) || workingOnScreen(this.screenTail(s.id, s.rows))) return;
       this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
       this.abortAutoRetry(s);
-      this.opts.turnOver?.(s.id);
+      this.over(s);
       this.workDone(s); this.setMainStatus(s, "idle");
     }, this.o.titleRestMs);
     s.titleRestTimer.unref();
@@ -2417,7 +2419,7 @@ export class TerminalHost {
         if (agentId) { this.clearSubagent(s, agentId); return null; }
         this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
         this.abortAutoRetry(s);
-        this.opts.turnOver?.(s.id);
+        this.over(s);
         this.workDone(s); this.setMainStatus(s, "idle");
         return null;
       }
@@ -2437,7 +2439,7 @@ export class TerminalHost {
           }
         } else if (!agentId && kind === "idle_prompt") {
           // Only updates main's own state: preserves any sub-agent wait and never claims main's retry ticket (#2876, #2879).
-          if (s.mainStatus === "working") this.opts.turnOver?.(s.id);
+          if (s.mainStatus === "working") this.over(s);
           this.setMainStatus(s, "idle");
         } else {
           this.syncStatus(s);
@@ -2772,7 +2774,7 @@ export class TerminalHost {
     s.quietSince ??= now;
     if (now - s.quietSince < RESTING_MS) return false;
     s.quietSince = null;
-    this.opts.turnOver?.(s.id);
+    this.over(s);
     this.setMainStatus(s, "idle");
     return true;
   }
@@ -3148,11 +3150,11 @@ export class TerminalHost {
         // before the screen error draws (#2803); stripped if no fresh transient error appears.
         if (s.lastTurn) s.lastTurn = { ...s.lastTurn, retrying: true };
         this.codexErrorLook(s);
-      } else this.opts.turnOver?.(s.id);
+      } else this.over(s);
       return true;
     }
     this.abortAutoRetry(s);
-    this.opts.turnOver?.(s.id);
+    this.over(s);
     this.workDone(s);
     this.setMainStatus(s, "idle");
     return true;
@@ -3175,6 +3177,7 @@ export class TerminalHost {
       const screenErr = raw && raw !== s.codexTurnStartError ? raw : null;
       if (!screenErr) {
         this.stripRetrying(s);
+        this.over(s);
         if (!this.stillWaiting(s)) this.opts.mail?.(s.id, false);
         return;
       }
@@ -3263,8 +3266,19 @@ export class TerminalHost {
     }
     const text = typeof said === "string" ? said.replace(/\s+/g, " ").trim() : "";
     s.lastTurn = { at: this.o.now(), ok, line: text.slice(0, 400), byRoom: this.opts.turnByRoom?.(s.id) ?? false, session, turn: s.turnSeq };
-    // (Deferred: Antigravity's, told of by `mail` once its second look found no error.)
-    if (ok && !deferReset) { this.settleRetryTicket(s, "succeeded"); this.opts.turnOver?.(s.id); }
+    if (ok && !deferReset) this.settleRetryTicket(s, "succeeded");
+    if (ok) this.over(s);
+  }
+
+  /** The main turn is over (`opts.turnOver`): told once of each turn. What is put in front of the agent after that is
+   *  the next one's, though it has not begun: the same end said twice is not its end (review #4492). Nor is the failure
+   *  of another session than the terminal's (OpenCode's server has several). */
+  private over(s: Session): void {
+    const last = s.lastTurn;
+    if (last && !last.ok && last.turn === s.turnSeq && last.session && s.agentSessionId && last.session !== s.agentSessionId) return;
+    if (s.overTurnSeq === s.turnSeq) return;
+    s.overTurnSeq = s.turnSeq;
+    this.opts.turnOver?.(s.id);
   }
 
   /** True while a retry ticket is waiting to send, sending, or awaiting the agent's working hook (`say` / `learnCommands` hold off). */
@@ -3405,7 +3419,7 @@ export class TerminalHost {
     }
     s.retrySettledTurnSeq = settledTurn;
     // The failed turn stands: no retry goes on with what it was given.
-    if (s.mainStatus === "idle") this.opts.turnOver?.(s.id);
+    if (s.mainStatus === "idle") this.over(s);
     if (outcome === "send-failed") {
       s.retryBudget = "ready";
       this.stripRetrying(s);
