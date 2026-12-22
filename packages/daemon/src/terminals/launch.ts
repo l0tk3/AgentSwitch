@@ -458,10 +458,9 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         const kitScript = opts.roomKitScript ?? ROOM_KIT_SCRIPT;
         args.push(...codexRoomArgs(node, kitScript));
         // The rooms' shared folders, writable from the start. Asking or auto: an entry of the permission profile below
-        // (`codexPermissions`). `--add-dir` is for bypass alone: with the asking profile, which is read-only, Codex
-        // 0.171 refuses it ("the effective permissions do not allow additional writable roots") and quits — a terminal
-        // opened to ask closed at once (2026-11-28, user #125).
-        if (opts.roomFiles && req.mode === "bypass") args.push("--add-dir", opts.roomFiles);
+        // (`codexPermissions`). Never `--add-dir`: with the asking profile, which is read-only, Codex 0.171 refuses it
+        // and quits (2026-11-28, user #125); under bypass there is no sandbox to add a folder to, and Codex 0.177 will
+        // not resume a session with it ("Cannot confirm --add-dir in the current workspace before resuming", user #4040).
         // The same server once more in a file of AgentSwitch's own, so Codex's hidden thread that names the session can
         // start (codexLayer.ts): without it no Codex session started here got a name.
         const codexHome = env.CODEX_HOME || (env.HOME ? join(env.HOME, ".codex") : "");
