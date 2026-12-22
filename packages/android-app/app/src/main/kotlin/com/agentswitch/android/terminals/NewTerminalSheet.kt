@@ -211,9 +211,11 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     }
 
     fun start() {
-        if (model.session != opened) return
+        // Tapped twice before it is drawn again: one is started (review #4618).
+        if (starting || model.session != opened) return
         val trusted = (trust.go(agent, folder, agentKept.value, folderKept.value) ?: return).trust
         forRoom?.let { take ->
+            starting = true
             take(NewTerminalRequest(harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null }, effort = effortId.ifEmpty { null }, mode = "bypass", profile = chosenProfile, trust = trusted))
             back()
             return
@@ -224,9 +226,11 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
             harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null },
             effort = effortId.ifEmpty { null }, mode = modeKept.value, profile = chosenProfile, trust = trusted,
         )
+        starting = true
         scope.launch {
-            starting = true
             try {
+                // Another Mac chosen before this ran: nothing is started on the one before.
+                if (model.session != opened || !model.isCurrent(api)) return@launch
                 val terminal = api.createTerminal(request)
                 // Started on the Mac it was asked of; another one shown meanwhile lists no terminal of it.
                 if (!model.isCurrent(api)) return@launch
