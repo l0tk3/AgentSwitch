@@ -2599,9 +2599,9 @@ export class TerminalHost {
     return s ? this.sayBlockReason(s) : SAY_BLOCK_REASONS.exited;
   }
 
-  /** Shared synchronous precondition check for both `say()` and `sayBlocked()`, so reported reasons never drift from
-   *  what `say()` actually refuses. */
-  private sayBlockReason(s: Session, afterCompanion = false): string | null {
+  /** Why nothing may be given to it now, whichever way it goes in: its state alone, its screen not read but for
+   *  Antigravity's rating prompt. `say` and `sayBlocked` both ask here, so what is said never drifts from what is done. */
+  private stateBlockReason(s: Session): string | null {
     if (s.mainStatus === "exited" || s.status === "exited") return SAY_BLOCK_REASONS.exited;
     if (!s.proc) return SAY_BLOCK_REASONS.notReady;
     if (s.harness === "agy" && !s.acp && (s.agyRatingWait || agyRatingOnScreen(this.screenAll(s), s.agyModel))) return SAY_BLOCK_REASONS.agyRating;
@@ -2609,32 +2609,39 @@ export class TerminalHost {
     if (s.mainStatus !== "idle") return SAY_BLOCK_REASONS.working;
     if (this.retryBusy(s)) return SAY_BLOCK_REASONS.autoRetry;
     if (s.agyHolding || s.codexLook !== null) return SAY_BLOCK_REASONS.confirming;
+    return null;
+  }
+
+  /** Why words may not be typed into its screen as it stands: a list, a first-run screen, no input, or what is in the
+   *  input. `say` and `poke` both ask here. `learned`: what is in the input may be what learning its commands left
+   *  there, which holds back whatever the setting says. */
+  private screenBlockReason(s: Session, learned = false): string | null {
+    const setup = !!setupOnScreen(this.screenAll(s), s.harness);
+    if (this.choicesNow(s)) return s.learning ? SAY_BLOCK_REASONS.learning : setup ? SAY_BLOCK_REASONS.setup : SAY_BLOCK_REASONS.choices;
+    // A first-run screen, its input empty or not (`Paste code here if prompted` over an empty `❯`): what is typed
+    // there is chosen or pasted, not said (review #3916).
+    if (setup) return SAY_BLOCK_REASONS.setup;
+    const input = this.inputStatus(s);
+    if (input === "empty") return null;
+    if (s.learning) return SAY_BLOCK_REASONS.learning;
+    // What is typed in its input holds a message back again (user #3972, after #3903 took it out): the message would be
+    // entered with the user's unsent words. No input on its screen too — Codex's `!` shell would run it as a command.
+    if (input === "missing") return SAY_BLOCK_REASONS.noInput;
+    return learned ? SAY_BLOCK_REASONS.draft : this.draftHolds(s);
+  }
+
+  private sayBlockReason(s: Session, afterCompanion = false): string | null {
+    const state = this.stateBlockReason(s);
+    if (state) return state;
     if (!afterCompanion && s.companion?.say) {
-      const state = s.companion.sayState ? s.companion.sayState() : "ready";
-      if (state === "ready") return null;
-      if (state === "sending") return SAY_BLOCK_REASONS.sending;
-      if (state === "failed") return this.sayBlockReason(s, true) !== null ? SAY_BLOCK_REASONS.companionFailed : null;
+      const ready = s.companion.sayState ? s.companion.sayState() : "ready";
+      if (ready === "ready") return null;
+      if (ready === "sending") return SAY_BLOCK_REASONS.sending;
+      if (ready === "failed") return this.sayBlockReason(s, true) !== null ? SAY_BLOCK_REASONS.companionFailed : null;
     }
     if (s.acp) return null;
     if (!SAY_HARNESSES.has(s.harness)) return SAY_BLOCK_REASONS.unsupported;
-    if (this.choicesNow(s)) {
-      if (s.learning) return SAY_BLOCK_REASONS.learning;
-      if (setupOnScreen(this.screenAll(s), s.harness)) return SAY_BLOCK_REASONS.setup;
-      return SAY_BLOCK_REASONS.choices;
-    }
-    // A first-run screen, its input empty or not (`Paste code here if prompted` over an empty `❯`): what is typed
-    // there is chosen or pasted, not said (review #3916).
-    if (setupOnScreen(this.screenAll(s), s.harness)) return SAY_BLOCK_REASONS.setup;
-    const input = this.inputStatus(s);
-    if (input !== "empty") {
-      if (s.learning) return SAY_BLOCK_REASONS.learning;
-      if (setupOnScreen(this.screenAll(s), s.harness)) return SAY_BLOCK_REASONS.setup;
-      // What is typed in its input holds a message back again (user #3972, after #3903 took it out): the message would be
-      // entered with the user's unsent words. No input on its screen too — Codex's `!` shell would run it as a command.
-      if (input === "missing") return SAY_BLOCK_REASONS.noInput;
-      return this.draftHolds(s);
-    }
-    return null;
+    return this.screenBlockReason(s);
   }
 
   /** A text put in front of a resting agent from outside its own screens (a Chat Room message, docs/chatroom-v0.md
@@ -2644,7 +2651,7 @@ export class TerminalHost {
    *  the user's place, and nothing typed in its input (user #3972): never mixed with what the user is typing. False: not given now. */
   async say(id: string, text: string): Promise<boolean> {
     const s = this.sessions.get(id);
-    if (!s || s.mainStatus !== "idle" || s.status === "exited" || !s.proc || this.stillWaiting(s) || this.retryBusy(s) || s.agyHolding || s.codexLook !== null) return false;
+    if (!s || this.stateBlockReason(s)) return false;
     // Given: a list its screen puts up next is its own, not one a command of the person's opened (`byPerson`).
     if (s.companion?.say && await s.companion.say(text).catch(() => false)) { this.ownEnds(s); return true; }
     // Claude Code is woken by the program its turn's end left waiting (hookClient `wait`); typed in only when that
@@ -2675,7 +2682,6 @@ export class TerminalHost {
     return true;
   }
 
-  /** Its input line is there with nothing typed in it (Antigravity marks its own with `>`). */
   /** A control of the service's for the ACP driver, written into its terminal as an OSC of AgentSwitch's own
    *  (acpDriver.ts `CONTROL`): another model, another level. The driver says what the agent is on afterwards. */
   private acpControl(s: Session, control: Record<string, string>): void {
@@ -2683,6 +2689,7 @@ export class TerminalHost {
     s.proc?.write(`\x1b]7502;${JSON.stringify(control).replace(/[\x00-\x1f\x7f]/g, "")}\x07`);
   }
 
+  /** What stands in its input line (Antigravity marks its own with `>`). */
   private inputStatus(s: Session): InputState {
     if (s.acp) return "empty";   // the driver takes a message whenever: one sent during a turn waits for its end
     const rows = screenRows(s.term, s.rows);
@@ -2713,10 +2720,16 @@ export class TerminalHost {
     // user left there. The learning stops and takes the `/` out; its input is looked at once it is drawn again
     // (review #2640).
     const learned = !!s.learning;
-    // What is in its input is looked at only while it holds the text back; what the learning left there always does.
-    const draftWhy = (): string | null => {
-      const held = learned ? SAY_BLOCK_REASONS.draft : this.draftHolds(s);
-      return held === null ? null : held === SAY_BLOCK_REASONS.draftCommand ? "它的输入框里有没发出的命令" : "它的输入框里有没发出的字";
+    // Why it may not be typed in, in the words of 戳一下; a list or a question first, whatever else is on the screen.
+    const held = (): string | null => {
+      if (s.status === "waiting" || this.stillWaiting(s) || this.choicesNow(s)) return "它在等你回答或批准，先处理那个";
+      switch (this.screenBlockReason(s, learned)) {
+        case null: return null;
+        case SAY_BLOCK_REASONS.setup: return "它正在做首次设置";
+        case SAY_BLOCK_REASONS.noInput: return "屏幕上没看到它的输入框";
+        case SAY_BLOCK_REASONS.draftCommand: return "它的输入框里有没发出的命令";
+        default: return "它的输入框里有没发出的字";
+      }
     };
     if (s.learning && !s.learnCut) {
       this.learnCut(s);
@@ -2724,15 +2737,10 @@ export class TerminalHost {
       do await new Promise((r) => setTimeout(r, o.stepMs ?? 100));
       while (this.sessions.get(id) === s && (s.status as string) !== "exited" && !this.inputClear(s) && this.o.now() < until);
     }
-    const asking = (): boolean => s.status === "waiting" || this.stillWaiting(s) || !!this.choicesNow(s);
-    if (asking()) return { given: false, why: "它在等你回答或批准，先处理那个" };
     // Not over what the user has typed in its input (user #3972, after #3903 took it out), not where there is no input
     // to type in, nor on a first-run screen — looked at before the Esc too, which such a screen would take (review #3916).
-    const input = this.inputStatus(s);
-    const typed = input === "draft" ? draftWhy() : null;
-    if (typed) return { given: false, why: typed };
-    if (input === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
-    if (setupOnScreen(this.screenAll(s), s.harness)) return { given: false, why: "它正在做首次设置" };
+    const before = held();
+    if (before) return { given: false, why: before };
     if (s.status !== "idle") {
       this.learnCut(s);
       s.proc!.write("\x1b");
@@ -2743,15 +2751,11 @@ export class TerminalHost {
       await new Promise((r) => setTimeout(r, step));
     }
     if (this.sessions.get(id) !== s || (s.status as string) === "exited") return { given: false, why: "它的终端已经结束" };
-    if (asking()) return { given: false, why: "它在等你回答或批准，先处理那个" };
     // Looked at again after the Esc: interrupted, it may have gone to its shell (`!`) or a first-run screen, where the
-    // words would be run or chosen (review #3907). Then only the Esc was sent.
-    // And what is in its input then: typed by the user meanwhile, or put back by the agent (review #3975).
-    const after = this.inputStatus(s);
-    if (after === "missing") return { given: false, why: "屏幕上没看到它的输入框" };
-    const typedAfter = after === "draft" ? draftWhy() : null;
-    if (typedAfter) return { given: false, why: typedAfter };
-    if (setupOnScreen(this.screenAll(s), s.harness)) return { given: false, why: "它正在做首次设置" };
+    // words would be run or chosen (review #3907); and what is in its input then was typed by the user meanwhile, or
+    // put back by the agent (review #3975). Then only the Esc was sent.
+    const after = held();
+    if (after) return { given: false, why: after };
     this.write(id, replyBytes(text, this.bracketedPaste(id), true));
     return { given: true };
   }
