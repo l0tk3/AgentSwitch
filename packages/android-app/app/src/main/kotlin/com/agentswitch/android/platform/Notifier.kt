@@ -60,8 +60,11 @@ class Notifier(context: Context) {
         ask()
     }
 
-    /** One notification about terminal `id`; a later one about the same terminal takes its place. */
-    fun post(terminal: String, title: String, body: String) {
+    /**
+     * One notification about terminal `id`; a later one about the same terminal takes its place. `ring` false: shown
+     * with no sound and no banner.
+     */
+    fun post(terminal: String, title: String, body: String, ring: Boolean = true) {
         val manager = manager ?: return
         if (!allowed) { prepare(); return }
         val open = Intent(Intent.ACTION_VIEW, Uri.parse("agentswitch://terminal/$terminal"), context, MainActivity::class.java)
@@ -76,6 +79,8 @@ class Notifier(context: Context) {
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_STATUS)
             .setGroup(terminal)
+            // The channel rings; one whose group's summary is to do so, and has none, does not (as NotificationCompat's `setSilent`).
+            .setGroupAlertBehavior(if (ring) Notification.GROUP_ALERT_ALL else Notification.GROUP_ALERT_SUMMARY)
             .build()
         manager.notify("terminal:$terminal", 0, notification)
     }

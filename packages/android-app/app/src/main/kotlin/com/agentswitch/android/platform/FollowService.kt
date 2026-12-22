@@ -48,10 +48,11 @@ import kotlinx.coroutines.launch
 class FollowRule(private val lingerMs: Long = defaultLingerMs) {
     private var waitingSince: Long? = null
 
-    fun follows(state: LiveState?, now: Long): Boolean {
+    /** `ending`: the last of it came to rest and the Mac has not said yet how it went (`TurnEnds.waits`, seconds). */
+    fun follows(state: LiveState?, now: Long, ending: Boolean = false): Boolean {
         if (state == null) {
             waitingSince = null
-            return false
+            return ending
         }
         if (state.running > 0) {
             waitingSince = null
@@ -74,7 +75,7 @@ class Follower(context: Context, private val settings: AppSettings, private val 
     private val rule = FollowRule()
 
     /** What the notification shows: the summary and the Mac's name. */
-    data class Shown(val state: LiveState, val mac: String)
+    data class Shown(val state: LiveState?, val mac: String)
 
     /** What the service shows now; null: nothing is followed, and a running service ends itself. */
     val shown = MutableStateFlow<Shown?>(null)
@@ -107,10 +108,11 @@ class Follower(context: Context, private val settings: AppSettings, private val 
      * the linger runs out by itself. Without leave to notify nothing is followed: there would be nothing to show and
      * nothing to tell.
      */
-    fun sync(state: LiveState?, mac: String) {
+    fun sync(state: LiveState?, mac: String, ending: Boolean = false) {
         last = state to mac
-        val follows = enabled && notifier.allowed && rule.follows(state, System.currentTimeMillis())
-        shown.value = if (follows && state != null) Shown(state, mac) else null
+        // An end still to come only keeps a following going, it starts none.
+        val follows = enabled && notifier.allowed && rule.follows(state, System.currentTimeMillis(), ending = ending && shown.value != null)
+        shown.value = if (follows) Shown(state, mac) else null
         if (shown.value != null && !running) start()
     }
 
@@ -141,7 +143,7 @@ class Follower(context: Context, private val settings: AppSettings, private val 
             .setContentIntent(PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
         // Shown at once: by default Android holds a service's notification back for ten seconds.
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-        if (state == null || lead == null) return builder.setContentTitle("AgentSwitch").build()
+        if (state == null || lead == null) return builder.setContentTitle(if (shown == null) "AgentSwitch" else "Finishing").build()
         builder.setSubText(shown.mac)
         if (single != null) {
             builder.setContentTitle("${single.title} · ${word(single)}").setContentText(single.step)
@@ -177,7 +179,7 @@ class Follower(context: Context, private val settings: AppSettings, private val 
 /**
  * The service behind [Follower]: for as long as it runs the app is not frozen, and while the app is not in front it
  * asks the Mac every [Follower.pollMs] what the terminals are doing and what waits in the rooms — which is what posts
- * the notifications (`AppModel.refreshTerminals`, `AppModel.refreshRoomAttention`, `AppModel.refreshRoomMessages`). It ends itself when [Follower]
+ * the notifications (`AppModel.refreshTerminals`, `AppModel.refreshRoomAttention`, `AppModel.refreshLive`). It ends itself when [Follower]
  * shows nothing.
  *
  * Its kind is `connectedDevice` (a paired Mac, reached over the network): no limit of hours a day, as `dataSync` has.
@@ -221,7 +223,7 @@ class FollowService : Service() {
                     try {
                         model.refreshTerminals()
                         model.refreshRoomAttention()
-                        model.refreshRoomMessages()
+                        model.refreshLive()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {

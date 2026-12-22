@@ -130,6 +130,7 @@ class AppModel(
     val terminals = TerminalsStore()
     private var terminalCues = TerminalCueTracker()
     private var terminalDone = TerminalDoneTracker()
+    private var turnEnds = com.agentswitch.kit.api.TurnEnds()
 
     /** The phone's own notifications; none in a preview or a test. */
     var notifier: Notifier? = null
@@ -192,8 +193,10 @@ class AppModel(
      * A message for the user in a room (iOS LiveFeed's rule, user #782): from each `GET /live`, a room's last message
      * newer than the one seen, for the user — named, answering the user, said in a topic the user follows — and not in
      * the room on screen; what was there at the first read is not news. From every tab and from behind (FollowService).
+     * With it the ends of the user's own turns (`TurnEnds`), `Done` or `Incomplete`: only while the user is not looking
+     * at the app — it shows them itself (user #2065) — locked counts as not.
      */
-    suspend fun refreshRoomMessages() {
+    suspend fun refreshLive() {
         val api = api ?: return
         if (rooms.liveUnsupported) return
         val asked = session
@@ -204,6 +207,11 @@ class AppModel(
         for (room in told) {
             val last = room.last ?: continue
             notifier?.postRoom(room.id, "said:${room.id}", room.name.ifEmpty { "Rooms" }, last.notice(), topic = null, seq = last.seq, card = null)
+        }
+        for (end in turnEnds.receive(feed)) {
+            if (looking) continue
+            val name = terminals.terminals.firstOrNull { it.id == end.id }?.noticeName ?: end.title
+            notifier?.post(end.id, "$name · " + (if (end.ok) "Done" else "Incomplete"), if (end.ok) "这一轮结束了" else "这一轮出错了")
         }
     }
 
@@ -385,6 +393,7 @@ class AppModel(
         me = null
         terminalCues = TerminalCueTracker()
         terminalDone = TerminalDoneTracker()
+        turnEnds = com.agentswitch.kit.api.TurnEnds()
         terminals.reset()
         for (reset in resetters) reset()
         syncLive()
@@ -543,7 +552,13 @@ class AppModel(
         }
         val seen = if (looking) viewedTerminal else null
         for (terminal in fresh) if (terminal.id != seen) notifier?.post(terminal.id, "${terminal.noticeName} · Needs You", terminal.noticeWait)
-        for (terminal in terminalDone.newlyDone(terminals.terminals)) if (terminal.id != seen) notifier?.post(terminal.id, "${terminal.noticeName} · Done", "这一轮结束了。")
+        // A turn's end is told from `/live`'s ends, which say how it went — asked at once, before the following ends
+        // with the last terminal's rest (`syncLive`). Without `/live`, from a working terminal gone idle, with no sound.
+        val done = terminalDone.newlyDone(terminals.terminals)
+        turnEnds.rested(done.map { it.id }, System.currentTimeMillis())
+        if (!rooms.liveUnsupported && turnEnds.waits(System.currentTimeMillis())) refreshLive()
+        if (asked != session) return
+        if (rooms.liveUnsupported && !looking) for (terminal in done) notifier?.post(terminal.id, "${terminal.noticeName} · Done", "这一轮结束了", ring = false)
         // Each asking lets a wait that is over run out (FollowRule).
         syncLive()
     }
@@ -554,7 +569,7 @@ class AppModel(
      * same summary.
      */
     fun syncLive() {
-        follower?.sync(LiveSummary.state(terminals.terminals), profile?.name ?: "Mac")
+        follower?.sync(LiveSummary.state(terminals.terminals), profile?.name ?: "Mac", ending = !rooms.liveUnsupported && turnEnds.waits(System.currentTimeMillis()))
     }
 
     /**

@@ -12,6 +12,8 @@ import kotlinx.serialization.json.JsonNull
 @Serializable
 data class LiveRooms(
     val rooms: List<Room> = emptyList(),
+    /** The terminals' turns that ended in the last minute, the latest first ([TurnEnds]). */
+    val ended: List<End> = emptyList(),
     /** The service's clock when it answered. */
     val now: Long = 0,
 ) {
@@ -28,6 +30,16 @@ data class LiveRooms(
 
     @Serializable
     data class Last(val seq: Int = 0, val from: String = "", val text: String = "", val at: Long = 0, val toYou: Boolean = false)
+
+    /**
+     * A terminal's turn that ended, well or not. One a room's message started is there only when it went wrong
+     * (`byRoom`); one that went wrong and is being tried again is not there until that is settled.
+     */
+    @Serializable
+    data class End(
+        val id: String, val title: String = "", val ok: Boolean = true, val at: Double = 0.0, val byRoom: Boolean = false,
+        val node: JsonElement? = null,
+    )
 
     /** This Mac's own rooms. */
     val ownRooms: List<Room> get() = rooms.filter { it.own }
@@ -66,6 +78,49 @@ class RoomLiveMessages {
     companion object {
         /** A message first seen this long after it was said is not told. */
         const val freshMs: Long = 10_000
+    }
+}
+
+/**
+ * The ends of the user's own turns to be told, picked out of each `GET /live` (iOS `LiveResults`, `LiveEndNotice`; lead
+ * #2052, user #2235): each once; not one a room's message started; what is there at the first read is not news, but for
+ * a terminal seen at work before. Several at once are all told: a notification each, where the island shows one.
+ *
+ * It also knows the terminals seen to come to rest whose end the Mac has not said yet: one that went wrong is kept back
+ * for some seconds while the Mac looks whether to try again. [waits] is true for a little while then, so that the phone
+ * does not stop following just before.
+ */
+class TurnEnds {
+    private val seen = HashMap<String, Double>()
+    private val owed = HashMap<String, Long>()
+    private var started = false
+
+    /** These terminals were at work and rest now (`TerminalDoneTracker`); `now`: the phone's clock. */
+    fun rested(ids: List<String>, now: Long) { for (id in ids) owed[id] = now }
+
+    fun receive(feed: LiveRooms): List<LiveRooms.End> {
+        val told = ArrayList<LiveRooms.End>()
+        for (end in feed.ended.sortedBy { it.at }) {
+            if (end.node != null && end.node !is JsonNull) continue
+            val was = seen[end.id]
+            if (was != null && end.at <= was) continue
+            seen[end.id] = end.at
+            val watched = owed.remove(end.id) != null
+            if ((started || watched) && !end.byRoom) told += end
+        }
+        started = true
+        return told
+    }
+
+    /** An end not said yet may still come. */
+    fun waits(now: Long): Boolean {
+        owed.values.removeAll { now - it !in 0 until waitMs }
+        return owed.isNotEmpty()
+    }
+
+    companion object {
+        /** How long an end is waited for: longer than the Mac takes to settle whether a turn is tried again. */
+        const val waitMs: Long = 30_000
     }
 }
 

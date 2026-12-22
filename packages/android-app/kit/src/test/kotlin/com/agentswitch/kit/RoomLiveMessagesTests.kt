@@ -9,7 +9,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class RoomLiveMessagesTests {
-    private fun feed(now: Long, vararg rooms: LiveRooms.Room) = LiveRooms(rooms.toList(), now)
+    private fun feed(now: Long, vararg rooms: LiveRooms.Room) = LiveRooms(rooms.toList(), now = now)
     private fun room(id: String, seq: Int, toYou: Boolean = true, at: Long = 0, name: String = "登录") =
         LiveRooms.Room(id, name, LiveRooms.Last(seq, "daemon", "好了", at, toYou))
 

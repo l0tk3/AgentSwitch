@@ -107,7 +107,7 @@ fun MainTabs() {
             // 等你处理 kept current, so that what comes once the app is behind is told and what was seen here is not.
             model.refreshRoomAttention()
             // A message for the user in another room, told (user #782).
-            model.refreshRoomMessages()
+            model.refreshLive()
             delay(
                 if (model.rooms.unsupported) RoomsStore.unsupportedIntervalMs
                 else if (model.tab == MainTab.Rooms || model.tab == MainTab.Dispatch) RoomsStore.pollIntervalMs else RoomsStore.backgroundIntervalMs,

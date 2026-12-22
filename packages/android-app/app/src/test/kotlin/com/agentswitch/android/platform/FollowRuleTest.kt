@@ -19,6 +19,14 @@ class FollowRuleTest {
     }
 
     @Test
+    fun anEndNotSaidYetKeepsItFollowed() {
+        val rule = FollowRule()
+        assertTrue(rule.follows(working, now = 0))
+        assertTrue(rule.follows(null, now = 5_000, ending = true))
+        assertFalse(rule.follows(null, now = 10_000, ending = false))
+    }
+
+    @Test
     fun workIsFollowedForAsLongAsItRuns() {
         val rule = FollowRule(lingerMs = 60_000)
         assertTrue(rule.follows(working, now = 0))
