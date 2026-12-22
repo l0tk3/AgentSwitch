@@ -219,9 +219,9 @@ describe("whole keys and values, and saves that cross (review #4722)", () => {
   });
 
   it("a value where a table stands is refused, by the whole name; arrays of tables are each their own", () => {
-    for (const user of ["[auth_provider.agentswitch.command]\nx = 1\n", '[model."m".name]\nx = 1\n', "a.b = 1\n[a.b.c]\n", "a.b = 1\na.b.c = 2\n", "[a]\nb.c = 1\n[a.b]\n", "[a]\n[a]\n", "[[a]]\n[a]\n"])
+    for (const user of ["[auth_provider.agentswitch.command]\nx = 1\n", '[model."m".name]\nx = 1\n', "a.b = 1\n[a.b.c]\n", "a.b = 1\na.b.c = 2\n", "[a]\nb.c = 1\n[a.b]\n", "[a]\n[a]\n", "[[a]]\n[a]\n", "[a.b]\n[[a]]\n", "a.b = 1\n[[a]]\n"])
       expect(() => render(user), user).toThrow(/config\.toml/);
-    for (const user of ["[[a]]\nx = 1\n[a.b]\nx = 1\n[[a]]\nx = 1\n[a.b]\nx = 1", "[a.b]\nx = 1\n[a]\ny = 1", "[[a]]\n[[a.b]]\n[[a.b]]\n[[a]]\n[[a.b]]"])
+    for (const user of ["a.b = 1\n[a.c]\nx = 1", "[[a]]\nx = 1\n[a.b]\nx = 1\n[[a]]\nx = 1\n[a.b]\nx = 1", "[a.b]\nx = 1\n[a]\ny = 1", "[[a]]\n[[a.b]]\n[[a.b]]\n[[a]]\n[[a.b]]"])
       expect(render(`${user}\n`), user).toContain(user);
   });
 

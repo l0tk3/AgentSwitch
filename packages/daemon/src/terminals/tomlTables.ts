@@ -128,7 +128,8 @@ export function tomlClash(tables: readonly TomlTable[]): boolean {
     let at: string[];
     if (t.array) {
       const before = placed(t.path, false);
-      if (heads.has(q(before))) return true;
+      // Named by a header before, itself or on the way to one under it: it is a table, and no array any more.
+      if (heads.has(q(before)) || (!nth.has(q(before)) && inner.has(q(before)))) return true;
       nth.set(q(before), (nth.get(q(before)) ?? -1) + 1);
       at = placed(t.path, true);
     } else {
@@ -146,6 +147,7 @@ export function tomlClash(tables: readonly TomlTable[]): boolean {
     }
   }
   for (const v of values) if (inner.has(v) || dotted.has(v)) return true;
-  for (const d of dotted) if (inner.has(d)) return true;
+  // A header may name what is under such a table (`a.b = 1`, `[a.c]`), not the table.
+  for (const d of dotted) if (heads.has(d) || nth.has(d)) return true;
   return false;
 }
