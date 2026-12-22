@@ -766,7 +766,7 @@ struct RoomPage: View {
                                        fromTopic: m.alsoRoom ? m.topic.map { n in RoomTopicWords.title(model.message(n), n: n, detail: detail) } : nil,
                                        openTopic: { openTopic = $0 },
                                        topicOf: { topicRoot(of: $0, detail: detail) },
-                                       viewPicture: { openRoomPictures(RoomPictureSet.of(model.roomMessages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
+                                       viewPicture: { openRoomPictures(RoomPictureSet.of(messages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
                                        seen: { withAnimation(.easeOut(duration: 0.8)) { _ = seenForMe.insert(m.seq) } },
                                        outgoing: waitingOne, rooms: app.rooms)
                             .opacity(flight?.row.id == row.id ? 0 : 1)
