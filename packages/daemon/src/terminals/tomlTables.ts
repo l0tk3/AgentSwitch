@@ -6,6 +6,8 @@ export type TomlTable = {
   /** The header's name in parts (`[a."b.c"]`: `a`, `b.c`); empty for what stands before the first header. */
   readonly path: readonly string[];
   readonly array: boolean;
+  /** The comment on the header's line, whole (`# …`); empty: none. */
+  readonly comment: string;
   /** From the header's line to the next header's. */
   readonly text: string;
   /** What is set in it: each key in parts, its value as written, and where in `text` the whole of it stands (all its
@@ -68,18 +70,19 @@ function valueEnd(text: string, at: number): number | null {
   return null;
 }
 
-/** The text a value is, when it is a string on one line; null: something else, or not to be read here. */
-export function tomlString(value: string): string | null {
+/** The text a value is, when it is a string on one line, and the comment after it; null: something else, or not to be
+ *  read here. */
+export function tomlString(value: string): { readonly text: string; readonly comment: string } | null {
   if (value.startsWith('"""') || value.startsWith("'''")) return null;
-  const literal = /^'([^'\n]*)'\s*(?:#.*)?$/.exec(value);
-  if (literal) return literal[1]!;
-  const basic = /^("(?:[^"\\\n]|\\.)*")\s*(?:#.*)?$/.exec(value);
+  const literal = /^'([^'\n]*)'\s*(#.*)?$/.exec(value);
+  if (literal) return { text: literal[1]!, comment: literal[2] ?? "" };
+  const basic = /^("(?:[^"\\\n]|\\.)*")\s*(#.*)?$/.exec(value);
   if (!basic) return null;
-  try { return JSON.parse(basic[1]!.replace(/\\U([0-9a-fA-F]{8})/g, (_a, h: string) => String.fromCodePoint(parseInt(h, 16)))) as string; } catch { return null; }
+  try { return { comment: basic[2] ?? "", text: JSON.parse(basic[1]!.replace(/\\U([0-9a-fA-F]{8})/g, (_a, h: string) => String.fromCodePoint(parseInt(h, 16)))) as string }; } catch { return null; }
 }
 
 export function tomlTables(text: string): TomlTable[] | null {
-  const out: { path: string[]; array: boolean; from: number; entries: { path: string[]; value: string; from: number; to: number }[] }[] = [{ path: [], array: false, from: 0, entries: [] }];
+  const out: { path: string[]; array: boolean; comment: string; from: number; entries: { path: string[]; value: string; from: number; to: number }[] }[] = [{ path: [], array: false, comment: "", from: 0, entries: [] }];
   let i = 0;
   while (i < text.length) {
     const line = i;
@@ -92,7 +95,7 @@ export function tomlTables(text: string): TomlTable[] | null {
       if (!key || !text.startsWith(close, key.end)) return null;
       const nl = text.indexOf("\n", key.end), rest = text.slice(key.end + close.length, nl < 0 ? undefined : nl);
       if (!/^\s*(#.*)?$/.test(rest)) return null;
-      out.push({ path: key.parts, array, from: line, entries: [] });
+      out.push({ path: key.parts, array, comment: rest.trim(), from: line, entries: [] });
       if (nl < 0) break;
       i = nl + 1;
       continue;
@@ -105,5 +108,44 @@ export function tomlTables(text: string): TomlTable[] | null {
     i = Math.min(end + 1, text.length);
     table.entries.push({ path: key.parts, value: text.slice(key.end + 1, end).trim(), from: line - table.from, to: i - table.from });
   }
-  return out.map((t, n) => ({ path: t.path, array: t.array, entries: t.entries, text: text.slice(t.from, out[n + 1]?.from) }));
+  return out.map((t, n) => ({ path: t.path, array: t.array, comment: t.comment, entries: t.entries, text: text.slice(t.from, out[n + 1]?.from) }));
+}
+
+/** Whether `tables` say something twice: a table or a key named again, or a value where a table stands (`a.b = 1`
+ *  beside `[a.b]` or `[a.b.c]`), by their whole names. */
+export function tomlClash(tables: readonly TomlTable[]): boolean {
+  const q = (path: readonly string[]) => JSON.stringify(path);
+  /** Tables by header; values; and tables a dotted key makes on its way, which no header may name. */
+  const heads = new Set<string>(), values = new Set<string>(), dotted = new Set<string>(), inner = new Set<string>();
+  // An entry of an array of tables is a place of its own: what is under it is under its number.
+  const nth = new Map<string, number>();
+  const placed = (path: readonly string[], last: boolean): string[] => {
+    const out: string[] = [];
+    path.forEach((part, i) => { out.push(part); const n = nth.get(q(out)); if (n !== undefined && (last || i < path.length - 1)) out.push(`#${n}`); });
+    return out;
+  };
+  for (const t of tables) {
+    let at: string[];
+    if (t.array) {
+      const before = placed(t.path, false);
+      if (heads.has(q(before))) return true;
+      nth.set(q(before), (nth.get(q(before)) ?? -1) + 1);
+      at = placed(t.path, true);
+    } else {
+      if (t.path.length && nth.has(q(placed(t.path, false)))) return true;
+      at = placed(t.path, false);
+      if (t.path.length && heads.has(q(at))) return true;
+      heads.add(q(at));
+    }
+    for (let n = 1; n <= at.length; n++) inner.add(q(at.slice(0, n)));
+    for (const e of t.entries) {
+      const path = [...at, ...e.path];
+      if (values.has(q(path))) return true;
+      values.add(q(path));
+      for (let n = at.length + 1; n < path.length; n++) dotted.add(q(path.slice(0, n)));
+    }
+  }
+  for (const v of values) if (inner.has(v) || dotted.has(v)) return true;
+  for (const d of dotted) if (inner.has(d)) return true;
+  return false;
 }

@@ -313,7 +313,7 @@ iPhone（`App/Sources/Settings/ProfilesScreen.swift`）和安卓（`settings/Pro
 
 - **字段**：和别的 key 配置一样是名字、地址、key、模型，另多一个 `wire`（地址说的是哪种接口）：`chat`（OpenAI Chat Completions，默认）、`responses`、`messages`（Anthropic）。只有这三家有（`WIRE_AGENTS`）；Claude Code、Codex、Antigravity 各只会一种，给了 `wire` 就忽略（HTTP）或拒绝（命令行）。改配置时不带 `wire` 是保持原来的。OpenCode、pi 没有自家地址，必须填；三家都必须有模型。
 - **pi**：扩展（`piExtension.ts`）启动时 `registerProvider`，内容从这个终端的环境变量来，没有 key；key 是 `!命令`，pi 要用时自己跑。会话和设置仍是这台 Mac 自己的。
-- **Grok**：写进这个配置自己 `GROK_HOME` 的 `config.toml`：`[auth_provider.agentswitch]`（取 key 的命令）和每个模型一张 `[model."…"]`。`GROK_CONFIG` 不认这些表（1.0.116 实测），所以只能写文件；每次启动只替换自己的表（表头那行有 `# AgentSwitch`，Grok 重写文件时会留着），用户在里面加的项、注释和别的表都不动；文件读不懂，在同一处写了别的，或用户自己的表把这把 key 用在别的站点，就不改、不启动，并说明原因（`tomlTables.ts`）。
+- **Grok**：写进这个配置自己 `GROK_HOME` 的 `config.toml`：`[auth_provider.agentswitch]`（取 key 的命令）和每个模型一张 `[model."…"]`。`GROK_CONFIG` 不认这些表（1.0.116 实测），所以只能写文件；每次启动只替换自己的表（表头那行有 `# AgentSwitch`，Grok 重写文件时会留着），用户在里面加的项、注释和别的表都不动；文件读不懂，在同一处写了别的，或用户自己的表用了这把 key 而 `base_url` 没写或是别的站点，就不改、不启动，并说明原因（`tomlTables.ts`）。
 - **OpenCode**：写进这个终端自己的 `opencode.json` 的 `providers`。它只能从环境变量拿 key，所以由一个小脚本先问服务要 key 再 `exec` 它：**它跑的命令也读得到 key**，同 Antigravity（§6.4）。
 - 三家都没改用户自己的配置文件。
 - **key 只给启动时的那个站点**：配置换到别的站点后，之前开的终端再来要 key 会被拒，要重开；同一站点换 key 照常。所有 key 配置都这样。模型清单只为配置里现在这把 key 记，试一把还没保存的 key 不会改它。

@@ -130,7 +130,7 @@ describe("Grok's config.toml (review #4713)", () => {
   });
 
   it("keeps what is the user's: comments, a table that only uses our key, a line added to a table of ours", () => {
-    const user = '# top\n[model.custom]\nmodel = "custom"\nauth_provider = "agentswitch"\ncontext_window = 4096\n';
+    const user = '# top\n[model.custom]\nmodel = "custom"\nbase_url = "https://relay.example/v1"\nauth_provider = "agentswitch"\ncontext_window = 4096\n';
     expect(render(user)).toContain(user);
     const mixed = `${render("")}\n# my notes on the UI\n[ui]\ntheme = "dark"\n`;
     expect(render(mixed)).toContain("# my notes on the UI\n[ui]");
@@ -165,6 +165,7 @@ describe("Grok's config.toml (review #4713)", () => {
 
   it("leaves a file it cannot follow, or that says otherwise where ours must stand, as it is, and starts nothing", () => {
     for (const user of ['a = """\nnot closed', "[model", "x = [1,\n", "= 1", 'model.m.model = "x"\n', '[model]\nm = { model = "x" }\n', "[auth_provider.agentswitch]\ncommand = \"mine\"\n",
+      '[model.away]\nauth_provider = "agentswitch"\n',
       '[model.away]\nbase_url = "https://elsewhere.example/v1"\nauth_provider = "agentswitch"\n']) {
       expect(() => render(user), user).toThrow(/config\.toml/);
       const home = tmp();
@@ -192,6 +193,28 @@ describe("whole keys and values, and saves that cross (review #4722)", () => {
     expect(quoted.match(/^["']?name["']? =/gm)).toHaveLength(1);
     expect(quoted).toContain("context_window = 1");
     expect(() => render(`${render("")}name.first = "x"\n`)).toThrow(/config\.toml/);
+  });
+
+  it("tables under ours, comments after our values and a mark only mentioned are the user's (review #4727)", () => {
+    const sub = '\n[model."m".options]\nx = 1\n';
+    const out = render(render("") + sub);
+    expect(out).toContain('[model."m".options]\nx = 1');
+    expect(out).toContain('[model."m"] # AgentSwitch\nmodel = "m"');
+    expect(render(out)).toBe(out);
+    // The model no longer listed: what is under it keeps it.
+    expect(withGrokProvider(out, { ...api, model: "n" }, undefined, "/n", "/h")).toContain('[model."m"] # AgentSwitch\nmodel = "m"');
+    const mine = '[model.mine] # like # AgentSwitch\nmodel = "mine"\n';
+    expect(render(mine)).toContain(mine);
+    const said = render(render("").replace('name = "m"', 'name = "m" # my note'));
+    expect(said).toContain("# my note");
+    expect(render(said)).toBe(said);
+  });
+
+  it("a value where a table stands is refused, by the whole name; arrays of tables are each their own", () => {
+    for (const user of ["[auth_provider.agentswitch.command]\nx = 1\n", '[model."m".name]\nx = 1\n', "a.b = 1\n[a.b.c]\n", "a.b = 1\na.b.c = 2\n", "[a]\nb.c = 1\n[a.b]\n", "[a]\n[a]\n", "[[a]]\n[a]\n"])
+      expect(() => render(user), user).toThrow(/config\.toml/);
+    for (const user of ["[[a]]\nx = 1\n[a.b]\nx = 1\n[[a]]\nx = 1\n[a.b]\nx = 1", "[a.b]\nx = 1\n[a]\ny = 1", "[[a]]\n[[a.b]]\n[[a.b]]\n[[a]]\n[[a.b]]"])
+      expect(render(`${user}\n`), user).toContain(user);
   });
 
   it("our key goes to no other site by any spelling, and what cannot be read is refused", () => {
