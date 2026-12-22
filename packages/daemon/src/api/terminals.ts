@@ -790,6 +790,20 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (answer.ok && said.terminal?.id && said.terminal.id !== x.id) return { id, name: x.name, ok: true, terminal: said.terminal.id };
     return { id, name: x.name, ok: false, code: said.skipped ? "busy" : "failed", error: said.error ?? `HTTP ${answer.status}` };
   };
+  /** A restart refused because its terminal began a turn or asked something again while its profile's exit was
+   *  checked: the old one is kept, and it waits for its next rest — only the same terminal on the same session and
+   *  profile, still fit to be restarted and busy now; one that changed session or failed to start is not queued again
+   *  (review #4078, #4080). */
+  const waitAgain = (before: TerminalInfo, done: RestartResult): RestartResult => {
+    if (done.ok || "pending" in done || !["busy", "working", "waiting"].includes(done.code)) return done;
+    const x = host.get(before.id);
+    if (!x || x.harness !== before.harness || x.agentSessionId !== before.agentSessionId || (x.profile?.id ?? DEFAULT_PROFILE) !== (before.profile?.id ?? DEFAULT_PROFILE) || cannotRestart(x)) return done;
+    const now = busy(x);
+    if (!now) return done;
+    restartWhenIdle.add(x.id);
+    host.markRestart(x.id, true);
+    return { id: x.id, name: x.name, ok: false, pending: true, ...now, error: "Restarted once it rests" };
+  };
   const RESTART_LOOK_MS = t.restartLookMs ?? 2000;
   const lookRestarts = async () => {
     if (restarting || batching || restartWhenIdle.size === 0) return;
@@ -803,14 +817,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
         if (busy(x)) continue;
         restartWhenIdle.delete(id);
         host.markRestart(id, false);
-        const done = await restartOne(id, {}, undefined);
-        // It began a turn or asked something again while its profile's exit was checked: the old one is kept, and it
-        // waits for its next rest again (review #4078).
-        if (!done.ok && ["busy", "working", "waiting"].includes(done.code) && host.get(id)) {
-          restartWhenIdle.add(id);
-          host.markRestart(id, true);
-          continue;
-        }
+        const done = waitAgain(x, await restartOne(id, {}, undefined));
+        if ("pending" in done) continue;
         audit.record({ terminal: done.ok ? done.terminal : id, action: "restart", via: "service", detail: { from: id, ok: done.ok, ...(done.ok ? {} : { error: done.error }), waited: true } });
       }
     } finally { restarting = false; }
@@ -846,7 +854,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
           results.push({ id, name: x.name, ok: false, pending: true, ...later, error: "Restarted once it rests" });
           continue;
         }
-        results.push(await restartOne(id, { ...(body.data.cols ? { cols: body.data.cols } : {}), ...(body.data.rows ? { rows: body.data.rows } : {}) }, c.env));
+        const done = await restartOne(id, { ...(body.data.cols ? { cols: body.data.cols } : {}), ...(body.data.rows ? { rows: body.data.rows } : {}) }, c.env);
+        results.push(x && !body.data.now ? waitAgain(x, done) : done);
       }
       audit.record({ terminal: "*", action: "restart", via: via(c), detail: { restarted: results.filter((r) => r.ok).length, pending: results.filter((r) => "pending" in r).length, failed: results.filter((r) => !r.ok && !("pending" in r)).length } });
       return c.json({ results });
