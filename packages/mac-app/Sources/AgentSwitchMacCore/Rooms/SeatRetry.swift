@@ -5,32 +5,54 @@ import Foundation
 /// refuses is said by name. Never `/input` in its place: that types whatever is there.
 public enum SeatRetry {
     public static let tooOld = "它那台 Mac 的服务版本较旧，请先更新"
-    public static let gone = "它的终端已经不在了"
+    /// A 404 a node reached from here answers in the same words for a terminal that is no more and for a route it does
+    /// not know (review #4325).
+    public static let gone = "它的终端已经不在了，或者那台 Mac 的服务版本较旧：请到终端里看一眼，或先更新"
 
-    /// One after another; nil when every one was taken, else who was not and why.
+    /// One after another, all by the client given; nil when every one was taken, else who was not and why, those it is
+    /// not known of first.
     public static func run(_ seats: [RoomSeat], client: DaemonClient) async -> String? {
-        var refused: [String] = [], unsure: [String] = []
+        var refused: [(why: String, who: [String])] = [], unsure: [String] = []
+        func refuse(_ handle: String, _ why: String) {
+            if let i = refused.firstIndex(where: { $0.why == why }) { refused[i].who.append("@" + handle) } else { refused.append((why, ["@" + handle])) }
+        }
         for seat in seats {
             guard let terminal = seat.terminal, let failed = seat.failed else { continue }
             // A service that does not name the failure's session has no such route either.
-            guard let session = failed.session else { refused.append("@\(seat.handle)：\(tooOld)"); continue }
+            guard let session = failed.session else { refuse(seat.handle, tooOld); continue }
             do { try await client.retryFailedTurn(terminal: terminal, session: session.id, failedAt: failed.at) }
-            // No answer: it may have been given all the same, so it is not said to have been refused.
-            catch DaemonError.unreachable { unsure.append("@\(seat.handle)") }
-            catch { refused.append("@\(seat.handle)：\(why(error))") }
+            catch { if let why = why(error) { refuse(seat.handle, why) } else { unsure.append("@" + seat.handle) } }
         }
-        let said = (refused.isEmpty ? [] : ["没有重试 " + refused.joined(separator: "；")])
-            + (unsure.isEmpty ? [] : ["服务没有回应，\(unsure.joined(separator: " ")) 可能已经重试，请到终端里看一眼"])
+        let said = (unsure.isEmpty ? [] : ["没有收到确认，\(unsure.joined(separator: " ")) 可能已经重试，请先到终端里看一眼"])
+            + (refused.isEmpty ? [] : ["没有重试 " + refused.map { "\($0.who.joined(separator: " "))：\($0.why)" }.joined(separator: "；")])
         return said.isEmpty ? nil : said.joined(separator: "。")
     }
 
-    static func why(_ error: Error) -> String {
+    /// Why it was refused; nil: it is not known whether it was given — no answer, or one lost further on (a node's
+    /// relay answers 502 then, the service 5xx where its agent did not confirm: reviews #4325, #4328).
+    static func why(_ error: Error) -> String? {
         switch error as? DaemonError {
+        case .unreachable, .http(status: 500..., _), nil: nil
         case .notSupported: tooOld
         case .http(status: 404, _): gone
         case .http(status: 409, let message): message
-        default: (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+        case .some(let other): other.errorDescription ?? String(describing: other)
         }
+    }
+}
+
+/// The retries on their way: a failure pressed twice is asked for once, another's is not held up by it, in whichever
+/// room or node it is (review #4325).
+@MainActor
+public final class SeatRetries {
+    private var going: Set<String> = []
+    public init() {}
+
+    public func run(_ seats: [RoomSeat], node: String?, client: DaemonClient) async -> String? {
+        func key(_ seat: RoomSeat) -> String { [node ?? "", seat.terminal ?? "", String(seat.failed?.at ?? 0)].joined(separator: "\u{0}") }
+        let mine = seats.filter { going.insert(key($0)).inserted }
+        defer { for seat in mine { going.remove(key(seat)) } }
+        return await SeatRetry.run(mine, client: client)
     }
 }
 

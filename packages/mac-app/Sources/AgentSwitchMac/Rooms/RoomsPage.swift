@@ -982,7 +982,7 @@ private struct RoomView: View {
     private func problem(_ text: String) -> some View {
         HStack(spacing: 8) {
             StatusMark(level: .error)
-            Text(text).font(.system(size: 12.5)).foregroundStyle(Color.failed).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            RoomProblemText(text: text).id(text)
             Spacer()
             if model.problem != nil {
                 Button { model.dismissProblem() } label: { LookGlyph(glyph: "×", symbol: "xmark", size: 12).foregroundStyle(Look.ink2).frame(width: 22, height: 22).contentShape(Rectangle()) }
@@ -2194,6 +2194,32 @@ private struct RoomSheet: View {
     }
 }
 
+
+/// What went wrong, in two lines; a longer one (many members, each with a reason) opens to be read whole.
+private struct RoomProblemText: View {
+    let text: String
+    @State private var open = false
+    @State private var shown: CGFloat = 0
+    @State private var whole: CGFloat = 0
+
+    private var said: some View {
+        Text(text).font(.system(size: 12.5)).foregroundStyle(Color.failed)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            said.lineLimit(open ? nil : 2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shown = $0 }
+                .background(alignment: .topLeading) {
+                    said.fixedSize(horizontal: false, vertical: true).hidden()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { whole = $0 }
+                }
+            if open || whole > shown + 1 {
+                Button { open.toggle() } label: { Text(open ? "收起" : "展开全文").font(.system(size: 12)).foregroundStyle(Color.signal) }.buttonStyle(.plain)
+            }
+        }
+    }
+}
 
 /// 退代码 (user #290): what putting a member's files back to before its last rewind would do, asked before it is done.
 private struct FilesBackSheet: View {

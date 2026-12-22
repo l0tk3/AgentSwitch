@@ -1717,19 +1717,19 @@ final class RoomsModel {
     /// Members whose turns failed go on (user #350: 网络失败的时候点一下重试), as the button's own view showed them:
     /// the service refuses a failure that is past, and what it would type over (SeatRetry).
     func retry(_ seats: [RoomSeat]) {
-        guard !demo, !retrying, !seats.isEmpty else { return }
+        guard !demo, !seats.isEmpty else { return }
         card = nil
-        retrying = true
+        problem = nil
         let asked = client(), at = selected, node = nodeId
         Task {
-            let said = await SeatRetry.run(seats, client: asked)
-            retrying = false
+            let said = await retries.run(seats, node: node, client: asked)
             guard selected == at, nodeId == node else { return }
-            problem = said
+            // One that went well says nothing over what another was refused for.
+            if let said { problem = said }
             await load()
         }
     }
-    @ObservationIgnored private var retrying = false
+    @ObservationIgnored private let retries = SeatRetries()
 
     func delete() {
         guard let id = selected else { return }

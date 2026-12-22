@@ -31,7 +31,7 @@ final class SeatRetryTests: XCTestCase {
         }
         let failed = #"{"at":5,"line":"x","session":"s"}"#
         let said = await SeatRetry.run([try seat("a", failed: failed), try seat("b", failed: failed), try seat("c", failed: failed)], client: DaemonClient(port: 1, transport: transport))
-        XCTAssertEqual(said, "没有重试 @a：输入框里有字；@b：它的终端已经不在了")
+        XCTAssertEqual(said, "没有重试 @a：输入框里有字；@b：" + SeatRetry.gone)
         XCTAssertEqual(transport.lines, ["POST /terminals/t-a/retry", "POST /terminals/t-b/retry", "POST /terminals/t-c/retry"])
     }
 
@@ -39,8 +39,43 @@ final class SeatRetryTests: XCTestCase {
     func testNoAnswerIsNotCalledRefused() async throws {
         let transport = DispatchFakeTransport { _, _ in throw URLError(.timedOut) }
         let said = await SeatRetry.run([try seat("a", failed: #"{"at":5,"line":"x","session":"s"}"#)], client: DaemonClient(port: 1, transport: transport))
-        XCTAssertEqual(said, "服务没有回应，@a 可能已经重试，请到终端里看一眼")
+        XCTAssertEqual(said, "没有收到确认，@a 可能已经重试，请先到终端里看一眼")
         XCTAssertEqual(transport.lines.count, 1)
+    }
+
+    /// Lost further on — a node's relay, an agent that did not confirm — is as little known (reviews #4325, #4328); it
+    /// is said first, those refused for one reason together, and the next is still tried.
+    func testA5xxMayHaveGone() async throws {
+        let failed = #"{"at":5,"line":"x","session":"s"}"#
+        let transport = DispatchFakeTransport { _, n in
+            [(409, Data(#"{"error":"输入框里有字"}"#.utf8)), (502, Data(#"{"error":"A cannot be reached"}"#.utf8)), (409, Data(#"{"error":"输入框里有字"}"#.utf8)), (504, Data(#"{"error":"?"}"#.utf8))][n]
+        }
+        let said = await SeatRetry.run(try ["a", "b", "c", "d"].map { try seat($0, failed: failed) }, client: DaemonClient(port: 1, transport: transport).onNode("n"))
+        XCTAssertEqual(said, "没有收到确认，@b @d 可能已经重试，请先到终端里看一眼。没有重试 @a @c：输入框里有字")
+        XCTAssertEqual(transport.lines.count, 4)
+    }
+
+    /// While one is on its way: the same failure is not asked for again, another node's and the next failure are.
+    @MainActor func testOnlyTheSameFailureWaits() async throws {
+        let gate = Gate()
+        let transport = DispatchFakeTransport { _, n in
+            if n == 0 { await gate.wait() }
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+        let client = DaemonClient(port: 1, transport: transport), retries = SeatRetries()
+        let a = try seat("a", failed: #"{"at":5,"line":"x","session":"s"}"#), later = try seat("a", failed: #"{"at":6,"line":"x","session":"s"}"#)
+        let first = Task { await retries.run([a], node: "n1", client: client.onNode("n1")) }
+        while transport.lines.isEmpty { await Task.yield() }
+        _ = await retries.run([a], node: "n1", client: client.onNode("n1"))
+        XCTAssertEqual(transport.lines.count, 1)
+        _ = await retries.run([a], node: "n2", client: client.onNode("n2"))
+        _ = await retries.run([a, later], node: "n1", client: client.onNode("n1"))
+        XCTAssertEqual(transport.lines, ["POST /nodes/n1/terminals/t-a/retry", "POST /nodes/n2/terminals/t-a/retry", "POST /nodes/n1/terminals/t-a/retry"])
+        await gate.open()
+        _ = await first.value
+        // Answered: the same one may be pressed again; whether it still stands is the service's to say.
+        _ = await retries.run([a], node: "n1", client: client.onNode("n1"))
+        XCTAssertEqual(transport.lines.count, 4)
     }
 
     /// A service that does not name the session is not asked; one without the route is not typed into by `/input`.
@@ -54,4 +89,11 @@ final class SeatRetryTests: XCTestCase {
         XCTAssertEqual(noRoute, old)
         XCTAssertEqual(transport.lines, ["POST /terminals/t-a/retry"])
     }
+}
+
+private actor Gate {
+    private var opened = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    func wait() async { if !opened { await withCheckedContinuation { waiting.append($0) } } }
+    func open() { opened = true; waiting.forEach { $0.resume() }; waiting = [] }
 }
