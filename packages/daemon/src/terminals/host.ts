@@ -1456,10 +1456,10 @@ export class TerminalHost {
   private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
-  private readonly print: (file: string) => string | null;
+  private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
 
   constructor(private readonly opts: TerminalHostOptions) {
-    this.print = opts.programPrint ?? cachedPrints();
+    this.print = opts.programPrint ? { get: opts.programPrint, fresh: opts.programPrint } : cachedPrints();
     this.o = {
       bufferBytes: opts.bufferBytes ?? DEFAULT_BUFFER_BYTES,
       scrollback: opts.scrollback ?? DEFAULTS.scrollback,
@@ -1546,7 +1546,7 @@ export class TerminalHost {
     }
     let proc: Pty;
     s.program = plan.file;
-    s.programPrint = this.opts.currentProgram?.(req.harness) === plan.file ? this.print(plan.file) : null;
+    s.programPrint = this.opts.currentProgram?.(req.harness) === plan.file ? this.print.fresh(plan.file) : null;
     s.given = { ...(req.profile?.proxy ? { proxy: req.profile.proxy } : {}), ...(s.apiBaseUrl ? { apiBaseUrl: s.apiBaseUrl } : {}), ...(plan.browser ? { browser: plan.browser } : {}) };
     try {
       proc = await this.startProgram(s, plan.file, args, env);
@@ -4054,7 +4054,7 @@ export class TerminalHost {
     if (!s.programPrint || s.status === "exited") return false;
     const now = this.opts.currentProgram?.(s.harness);
     if (!now) return false;
-    const print = this.print(now);
+    const print = this.print.get(now);
     return print !== null && print !== s.programPrint;
   }
 

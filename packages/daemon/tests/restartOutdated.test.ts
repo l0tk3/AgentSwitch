@@ -106,10 +106,65 @@ it("a busy one waits and is restarted once it rests; `now` leaves it alone; a wa
   expect(host.get(b)?.agentSessionId).toBe("sess-b");
 });
 
-it("the build a path stands for is asked again only after a while", () => {
+it("the build a path stands for is asked again only after a while, or at once for a program being started", () => {
   let t = 0, asked = 0;
   const print = cachedPrints(1000, () => t, () => `x${++asked}`);
-  expect([print("/a"), print("/a")]).toEqual(["x1", "x1"]);
+  expect([print.get("/a"), print.get("/a")]).toEqual(["x1", "x1"]);
   t = 1500;
-  expect(print("/a")).toBe("x2");
+  expect(print.get("/a")).toBe("x2");
+  expect(print.fresh("/a")).toBe("x3");
+  expect(print.get("/a")).toBe("x3");
+});
+
+// Review #4071's cases (its file review4066.test.ts).
+it('same API profile keeps its chosen model',async()=>{
+ const {w,state,open,launches,call}=await setUp();
+ const own=w.store.create("claude-code","Key","api",{key:"enc:v1:" + "A".repeat(40)}).id;
+ const id=await open("api-profile",{profile:own,model:"chosen-model",allowContextTransfer:true});
+ expect(launches.at(-1)?.model).toBe("chosen-model");
+ state.build="3";
+ const done=await call("/terminals/restart",{ids:[id],confirmed:true});
+ expect(done.results[0].ok).toBe(true);
+ expect(launches.at(-1)?.model).toBe("chosen-model");
+});
+it('working session cannot be restarted by a plain resume',async()=>{
+ const {w,host,open,hook,call}=await setUp();
+ const id=await open("s-work");
+ await hook(id,"UserPromptSubmit",{session_id:"s-work",prompt:"running"});
+ expect(host.get(id)?.status).toBe("working");
+ const r=await call("/terminals/resume",{harness:"claude-code",agentSessionId:"s-work",switchFrom:id,restart:true,cwd:w.root});
+ expect([400,409]).toContain(r.status);
+ expect(host.get(id)?.status).toBe("working");
+});
+it('a pending restart cancelled while an earlier one starts does not fire',async()=>{
+ const {host,open,hook,call,state,launches}=await setUp();
+ const a=await open("aa"),b=await open("bb");
+ state.build="3";
+ for (const id of [a,b]) await hook(id,"UserPromptSubmit",{session_id:host.get(id)!.agentSessionId,prompt:"go"});
+ await call("/terminals/restart",{ids:[a,b],confirmed:true});
+ const original=host.stopped.bind(host);
+ let entered!:()=>void,release!:()=>void;
+ const gate=new Promise<void>(r=>release=r), start=new Promise<void>(r=>entered=r);
+ host.stopped=async(id)=>{ if (id===a){entered();await gate;} return original(id); };
+ await hook(a,"Stop",{session_id:"aa"});await hook(b,"Stop",{session_id:"bb"});
+ await start;
+ expect((await call("/terminals/"+b+"/restart/cancel",{})).ok).toBe(true);
+ expect(host.get(b)?.restartPending).toBeUndefined();
+ release();
+ await expect.poll(()=>host.get(a)).toBeNull();
+ await new Promise(r=>setTimeout(r,150));
+ expect(launches.filter(x=>x.resume==="bb").length).toBe(1);
+});
+it('print of a new process cannot come from cached status of the last one',{timeout:10000},async()=>{
+ const w=world();
+ const f=join(w.root,"program");
+ writeFileSync(f,"#!/bin/sh\nexec /bin/sleep 25\n",{mode:0o755});
+ const h=new TerminalHost({currentProgram:()=>f,launcher(){return {file:f,args:[],env:{PATH:"/bin"},hooks:false}}});
+ closers.push(()=>h.closeAll());
+ const a=await h.spawn({harness:"claude-code",cwd:w.root});
+ writeFileSync(f,"#!/bin/sh\n# updated\nexec /bin/sleep 25\n");
+ const b=await h.spawn({harness:"claude-code",cwd:w.root});
+ await new Promise(r=>setTimeout(r,3100));
+ expect(h.get(a.id)?.outdated).toBe(true);
+ expect(h.get(b.id)?.outdated).toBeUndefined();
 });

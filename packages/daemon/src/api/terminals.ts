@@ -116,9 +116,7 @@ const ModelId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,199}$/, "not
 const SessionId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/, "not a session id");
 const Effort = z.string().regex(EFFORT, "not a level");
 const NewTerminal = z.object({ harness: z.enum(TERMINAL_HARNESSES), cwd: z.string().min(1).max(4096), profile: z.string().regex(/^[a-z0-9]{6,16}$|^default$/).optional(), model: ModelId.optional(), effort: Effort.optional(), mode: z.enum(PERMISSION_MODES).optional(), cols: Size.cols.optional(), rows: Size.rows.optional() });
-const ResumeTerminal = NewTerminal.extend({ agentSessionId: SessionId, title: z.string().max(300).optional(), fork: z.boolean().optional(), allowContextTransfer: z.boolean().optional(), switchFrom: z.string().min(1).max(80).optional(),
-  /** With `switchFrom`: the same session goes on under the same profile, on the agent's program there is now (user #4059). */
-  restart: z.boolean().optional() });
+const ResumeTerminal = NewTerminal.extend({ agentSessionId: SessionId, title: z.string().max(300).optional(), fork: z.boolean().optional(), allowContextTransfer: z.boolean().optional(), switchFrom: z.string().min(1).max(80).optional() });
 /** `attachments`: a reply's files, each where its placeholder stands in `text` (terminal-v0 §4): one staged with
  *  POST /uploads (`upload`, a phone's, or a picture pasted on the Mac with no file behind it), or one already on this
  *  Mac by where it is (`path`, the Mac app's: a file dragged into its reply box is not copied, its path is typed as a
@@ -437,6 +435,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   /** Terminals a batch Continue As is moving now, by id: the profile they must still be under (review #3711). Their
    *  state is looked at again right before they are stopped, and the old one goes only once the new one is ready. */
   const batchMoving = new Map<string, string>();
+  /** Terminals the service itself is restarting now (`POST /terminals/restart`), by id: only these go on through
+   *  `/terminals/resume` as a restart (review #4071 ②). */
+  const restartAsked = new Set<string>();
 
   const startUnlocked = async (c: Context, resume: boolean) => {
     const body = resume ? await parseBody(c, ResumeTerminal) : await parseBody(c, NewTerminal);
@@ -461,8 +462,10 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const noted = resumed ? deps.profiles?.sessionProfile(resumed.harness, resumed.agentSessionId) ?? null : null;
     const keyed = provider === CODEX_KEY_PROVIDER && !noted ? (deps.profiles?.all().codex.profiles ?? []).filter((p) => p.kind === "api") : [];
     const recorded = resumed ? noted ?? (keyed.length === 1 ? keyed[0]!.id : DEFAULT_PROFILE) : null;
-    // A restart goes on under the profile the terminal ran under, whatever else is noted (user #4059).
-    const restartOf = resumed?.restart && resumed.switchFrom ? host.get(resumed.switchFrom) : undefined;
+    // A restart (asked by the service itself, `restartOne`: never by a request's word) goes on under the profile the
+    // terminal ran under, whatever else is noted (user #4059; review #4071 ②).
+    const isRestart = Boolean(resumed?.switchFrom && restartAsked.has(resumed.switchFrom));
+    const restartOf = isRestart ? host.get(resumed!.switchFrom!) : undefined;
     const wanted = restartOf ? restartOf.profile?.id ?? DEFAULT_PROFILE : body.data.profile ?? recorded ?? deps.profiles?.current(body.data.harness) ?? DEFAULT_PROFILE;
     const profileHome = deps.profiles?.homeOf(body.data.harness, wanted) ?? null;
     const target = deps.profiles?.all()[body.data.harness].profiles.find((p) => p.id === wanted);
@@ -484,9 +487,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     let carried: ReturnType<typeof goesOnWith> | null = null;
     if (resumed?.switchFrom) {
       const previous = host.get(resumed.switchFrom);
-      if (!previous || previous.harness !== resumed.harness || previous.agentSessionId !== agentSessionId || fork || (!resumed.profile && !resumed.restart))
+      if (!previous || previous.harness !== resumed.harness || previous.agentSessionId !== agentSessionId || fork || (!resumed.profile && !isRestart))
         return c.json({ error: "the terminal and session must match, with a target profile and no fork" }, 409);
-      if (!resumed.restart) {
+      if (!isRestart) {
         if (previous.harness !== "claude-code" && previous.harness !== "codex") return c.json({ error: "this agent cannot switch profiles" }, 400);
         if (!deps.profiles?.all()[previous.harness].profiles.some((p) => p.id === resumed.profile)) return c.json({ error: "no such profile" }, 404);
         if ((previous.profile?.id ?? DEFAULT_PROFILE) === resumed.profile) return c.json({ terminal: previous, existing: true });
@@ -495,7 +498,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       const problem = checkTerminalCwd(cwd);
       if (problem) return c.json({ error: problem }, 400);
       // Validate the target's exit before interrupting the old process (a restart's: the profile it runs under).
-      const goesTo = resumed.restart ? previous.profile?.id : resumed.profile;
+      const goesTo = isRestart ? previous.profile?.id : resumed.profile;
       if (goesTo && deps.profiles) {
         const way = await exitFor(deps, previous.harness, goesTo, deps.profiles.nameOf(previous.harness, goesTo) ?? goesTo);
         if ("refused" in way) return c.json({ error: way.refused }, way.status);
@@ -624,7 +627,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     // Its model only between profiles that offer the same (none that pays by a key: that one's are its address's).
     const byKey = (id: string | null | undefined) => deps.profiles?.kindOf(body.data.harness, id ?? DEFAULT_PROFILE) === "api";
     // Continue As: the one the service finds, whatever a screen sent (review #2287); a resume, the one asked for.
-    const model = carried ? (carried.model && !byKey(previousProfile) && !byKey(wanted) ? carried.model : undefined) : body.data.model;
+    // A restart stays under the same profile: its model goes on whatever kind it is (review #4071 ③).
+    const model = carried ? (carried.model && (isRestart || (!byKey(previousProfile) && !byKey(wanted))) ? carried.model : undefined) : body.data.model;
     const mode = carried?.mode ?? body.data.mode;
     const inBatch = Boolean(resumed?.switchFrom && batchMoving.has(resumed.switchFrom));
     try {
@@ -716,7 +720,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     };
     if (!body.data.confirmed) return c.json({ ...plan(), confirm: BATCH_CONFIRM });
     if (!body.data.ids) return c.json({ error: "ids: the terminals the list showed" }, 400);
-    if (batching) return c.json({ error: "上一批还在切换，请稍后重试。" }, 409);
+    if (batching || restarting) return c.json({ error: "上一批还在切换，请稍后重试。" }, 409);
     batching = true;
     try {
       const results: ({ id: string; name: string; ok: true; terminal: string } | { id: string; name: string; ok: false; error: string })[] = [];
@@ -775,12 +779,13 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const why = cannotRestart(x) ?? busy(x);
     if (why) return { id, name: x.name, ok: false, ...why, error: why.reason };
     const own = x.profile?.id ?? DEFAULT_PROFILE;
-    const resume = { harness: x.harness, cwd: x.cwd, agentSessionId: x.agentSessionId!, title: x.name, switchFrom: x.id, restart: true,
+    const resume = { harness: x.harness, cwd: x.cwd, agentSessionId: x.agentSessionId!, title: x.name, switchFrom: x.id,
       ...(size.cols ? { cols: size.cols } : {}), ...(size.rows ? { rows: size.rows } : {}) };
     batchMoving.set(x.id, own);
+    restartAsked.add(x.id);
     let answer: Response;
     try { answer = await app.request("/terminals/resume", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(resume) }, env as never); }
-    finally { batchMoving.delete(x.id); }
+    finally { batchMoving.delete(x.id); restartAsked.delete(x.id); }
     const said = (await answer.json().catch(() => ({}))) as { terminal?: { id?: string }; error?: string; skipped?: boolean };
     if (answer.ok && said.terminal?.id && said.terminal.id !== x.id) return { id, name: x.name, ok: true, terminal: said.terminal.id };
     return { id, name: x.name, ok: false, code: said.skipped ? "busy" : "failed", error: said.error ?? `HTTP ${answer.status}` };
@@ -791,6 +796,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     restarting = true;
     try {
       for (const id of [...restartWhenIdle]) {
+        // Given up meanwhile (while the one before restarted): not done (review #4071 ①).
+        if (!restartWhenIdle.has(id)) continue;
         const x = host.get(id);
         if (!x || cannotRestart(x)) { restartWhenIdle.delete(id); host.markRestart(id, false); continue; }
         if (busy(x)) continue;
@@ -842,6 +849,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   app.post("/terminals/:id/restart/cancel", (c) => {
     const id = c.req.param("id");
     if (!host.get(id)) return c.json({ error: "not found" }, 404);
+    // Already being restarted: past giving up.
+    if (restartAsked.has(id)) return c.json({ error: "Already restarting" }, 409);
     restartWhenIdle.delete(id);
     host.markRestart(id, false);
     return c.json({ ok: true });

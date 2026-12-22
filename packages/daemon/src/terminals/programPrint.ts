@@ -12,14 +12,21 @@ export function programPrint(file: string): string | null {
   } catch { return null; }
 }
 
-/** `programPrint`, asked again for a path at most once every `ttlMs`: the terminals' list is read often. */
-export function cachedPrints(ttlMs = 3000, now: () => number = Date.now, print: (file: string) => string | null = programPrint): (file: string) => string | null {
+/** `programPrint`, asked again for a path at most once every `ttlMs` (`get`: the terminals' list is read often);
+ *  `fresh`: asked now, and kept for the next `get` — a program being started is the one on disk this moment, not one
+ *  seen a moment ago (review #4071 ④). */
+export function cachedPrints(ttlMs = 3000, now: () => number = Date.now, print: (file: string) => string | null = programPrint): { get(file: string): string | null; fresh(file: string): string | null } {
   const seen = new Map<string, { at: number; print: string | null }>();
-  return (file) => {
-    const hit = seen.get(file);
-    if (hit && now() - hit.at < ttlMs) return hit.print;
-    const fresh = print(file);
-    seen.set(file, { at: now(), print: fresh });
-    return fresh;
+  const fresh = (file: string): string | null => {
+    const got = print(file);
+    seen.set(file, { at: now(), print: got });
+    return got;
+  };
+  return {
+    get: (file) => {
+      const hit = seen.get(file);
+      return hit && now() - hit.at < ttlMs ? hit.print : fresh(file);
+    },
+    fresh,
   };
 }
