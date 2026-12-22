@@ -253,7 +253,25 @@ struct GeneralView: View {
 
     private var portProblems: [String] { draft?.problems() ?? ["端口必须是数字"] }
 
-    private func save(_ next: PortSettings) { model.applyPorts(next) }
+    private func save(_ next: PortSettings) {
+        let from = model.ports
+        guard model.holdApplied, next.local != from.local else { return model.applyPorts(next) }
+        Task {
+            let running = try? await model.client.terminals().terminals.filter(\.running).count
+            guard HoldTerminals.portChangeAsks(applied: model.holdApplied, running: running, from: from, to: next) else { return model.applyPorts(next) }
+            let alert = NSAlert()
+            alert.messageText = HoldTerminals.portAlertTitle
+            alert.informativeText = HoldTerminals.portAlertText(running: running, from: from.local, to: next.local)
+            alert.addButton(withTitle: HoldTerminals.portAlertEnd)
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            do { try await model.client.endHeldTerminals() } catch {
+                model.errorMessage = "Could not end the terminals kept running: \((error as? DaemonError)?.reason ?? error.localizedDescription)"
+                return
+            }
+            model.applyPorts(next)
+        }
+    }
 
     private func portField(_ label: String, _ text: Binding<String>, help: String) -> some View {
         TextField(label, text: text).monospacedDigit().help(help)

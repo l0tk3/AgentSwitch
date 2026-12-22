@@ -110,6 +110,21 @@ public enum HoldTerminals {
                       : "Turned off; terminals open now end at the next restart of the service, update or quit"
     }
 
+    /// A new Local port with terminals held (review #4074, lead #4089): they keep calling the old one, so their tool
+    /// calls and the rooms would stop reaching the service; Save & Restart asks first. `running`: the service's running
+    /// terminals, nil when it could not be asked (then asked as if there were some). Same port, or nothing held: no.
+    public static func portChangeAsks(applied: Bool, running: Int?, from: PortSettings, to: PortSettings) -> Bool {
+        applied && from.local != to.local && (running ?? 1) > 0
+    }
+
+    public static let portAlertTitle = "End the Terminals Kept Running?"
+    public static let portAlertEnd = "End Terminals and Restart"
+
+    public static func portAlertText(running: Int?, from: Int, to: Int) -> String {
+        let which = running.map { $0 == 1 ? "The terminal kept running is" : "The \($0) terminals kept running are" } ?? "Terminals kept running are"
+        return "\(which) connected to the service on port \(from). Once it listens on port \(to), their tool calls and Channels would stop reaching it, so they are ended before the service restarts. Their sessions stay in the list and can be continued"
+    }
+
     /// What the quit alert says the quit does to the terminals.
     public static func quitText(holding: Bool) -> String {
         holding ? "退出后服务停止，手机无法连接；终端里的 agent 继续运行，下次打开 AgentSwitch 时接回；只关闭窗口时，请点窗口左上角的关闭按钮"

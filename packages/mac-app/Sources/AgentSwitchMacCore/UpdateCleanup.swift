@@ -1,7 +1,8 @@
 import Foundation
 
-/// What is stopped after a new copy did not start (AppModel.stopCopy): everything still running from the bundle's
-/// `Contents/` — its service, the gate, their helpers — except the terminals held for the next service
+/// What is stopped after a new copy did not start (AppModel.stopCopy): every process whose program is in the bundle's
+/// `Contents/` — its service, the gate, their helpers — by the program's own path, not by anything its arguments
+/// name (review #4092: a shell given a file in the bundle is not the bundle's), except the terminals held for the next service
 /// (docs/terminal-v0.md §10): a pty-hold and every process under it (the agent, its hooks, a companion's server) carry
 /// the same path in their command lines, and the copy put back takes them up again (review #4069).
 public enum UpdateCleanup {
@@ -9,11 +10,14 @@ public enum UpdateCleanup {
         public let pid: Int32
         public let ppid: Int32
         public let command: String
+        /// The program's own file (`proc_pidpath`), resolved; nil when it could not be read: then never stopped.
+        public let executable: String?
 
-        public init(pid: Int32, ppid: Int32, command: String) {
+        public init(pid: Int32, ppid: Int32, command: String, executable: String? = nil) {
             self.pid = pid
             self.ppid = ppid
             self.command = command
+            self.executable = executable
         }
     }
 
@@ -25,9 +29,9 @@ public enum UpdateCleanup {
         return program.hasSuffix(holder) || command.contains(holder + " ")
     }
 
-    /// The pids to stop: running from `bundle`'s Contents, not `own`, not a holder nor under one.
+    /// The pids to stop: their program in `bundle`'s Contents, not `own`, not a holder nor under one.
     public static func victims(_ table: [Process], bundle: String, own: Int32) -> [Int32] {
-        let marker = bundle + "/Contents/"
+        let marker = (Leftovers.realPath(bundle) ?? bundle) + "/Contents/"
         let parent = Dictionary(table.map { ($0.pid, $0.ppid) }, uniquingKeysWith: { first, _ in first })
         let holders = Set(table.filter { isHolder($0.command) }.map(\.pid))
         func held(_ pid: Int32) -> Bool {
@@ -40,10 +44,10 @@ public enum UpdateCleanup {
             }
             return false
         }
-        return table.filter { $0.command.contains(marker) && $0.pid != own && !held($0.pid) }.map(\.pid)
+        return table.filter { ($0.executable?.hasPrefix(marker) ?? false) && $0.pid != own && !held($0.pid) }.map(\.pid)
     }
 
-    /// `ps -axo pid=,ppid=,command=`, read.
+    /// `ps -axwwo pid=,ppid=,command=`, read; the programs' paths are not in it (`table` adds them).
     public static func parse(_ ps: String) -> [Process] {
         ps.split(separator: "\n").compactMap { line in
             let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
@@ -56,13 +60,17 @@ public enum UpdateCleanup {
     public static func table() -> [Process] {
         let ps = Foundation.Process()
         ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-        ps.arguments = ["-axo", "pid=,ppid=,command="]
+        // -ww: whole command lines, a holder's socket path among them.
+        ps.arguments = ["-axwwo", "pid=,ppid=,command="]
         let out = Pipe()
         ps.standardOutput = out
         ps.standardError = FileHandle.nullDevice
         do { try ps.run() } catch { return [] }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         ps.waitUntilExit()
-        return parse(String(decoding: data, as: UTF8.self))
+        return parse(String(decoding: data, as: UTF8.self)).map { p in
+            Process(pid: p.pid, ppid: p.ppid, command: p.command,
+                    executable: Leftovers.executablePath(of: p.pid).map { Leftovers.realPath($0) ?? $0 })
+        }
     }
 }

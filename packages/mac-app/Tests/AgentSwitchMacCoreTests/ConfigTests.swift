@@ -167,6 +167,24 @@ final class ChildEnvironmentTests: XCTestCase {
         XCTAssertTrue(HoldTerminals.quitText(holding: false).contains("终端和任务将中断"))
     }
 
+    /// Lead #4089: a new Local port with terminals held asks first; the same port, or nothing held, does not.
+    func testANewLocalPortWithTerminalsHeldAsksFirst() {
+        let now = PortSettings.defaults, moved = PortSettings.defaults.with(local: 4811)
+        XCTAssertTrue(HoldTerminals.portChangeAsks(applied: true, running: 2, from: now, to: moved))
+        XCTAssertTrue(HoldTerminals.portChangeAsks(applied: true, running: nil, from: now, to: moved), "the service not asked: asked anyway")
+        XCTAssertFalse(HoldTerminals.portChangeAsks(applied: true, running: 0, from: now, to: moved), "nothing running")
+        XCTAssertFalse(HoldTerminals.portChangeAsks(applied: false, running: 2, from: now, to: moved), "not holding: they end with the restart as always")
+        XCTAssertFalse(HoldTerminals.portChangeAsks(applied: true, running: 2, from: now, to: now))
+        let remoteOnly = now.with(remote: 4813)
+        XCTAssertFalse(HoldTerminals.portChangeAsks(applied: true, running: 2, from: now, to: remoteOnly), "only the Local port is what they call")
+        let text = HoldTerminals.portAlertText(running: 2, from: 4711, to: 4811)
+        XCTAssertTrue(text.contains("2 terminals") && text.contains("4711") && text.contains("4811"), text)
+        XCTAssertTrue(HoldTerminals.portAlertText(running: 1, from: 4711, to: 4811).hasPrefix("The terminal kept running is"))
+        for t in [text, HoldTerminals.portAlertTitle, HoldTerminals.portAlertEnd, HoldTerminals.portAlertText(running: nil, from: 1, to: 2)] {
+            XCTAssertTrue(t.unicodeScalars.allSatisfy(\.isASCII), t)
+        }
+    }
+
     func testDaemonPreflightSkipsTheRemotePortWhenRemoteIsOff() async throws {
         let root = TestSupport.tempDir("preflight")
         let runtime = root.appendingPathComponent("runtime")
