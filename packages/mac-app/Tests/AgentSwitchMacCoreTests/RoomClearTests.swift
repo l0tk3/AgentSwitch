@@ -27,6 +27,8 @@ final class RoomClearTests: XCTestCase {
         let gone = await refusal(404, #"{"error":"no such room"}"#), no = await refusal(403, #"{"error":"只有用户能清空"}"#)
         XCTAssertEqual(gone?.contains("no such room"), true)
         XCTAssertEqual(no?.contains("只有用户能清空"), true)
+        let busy = await refusal(409, #"{"error":"正在退回，等它完成再试"}"#)
+        XCTAssertEqual(busy, "没有清空：正在退回，等它完成再试")
     }
 
     func testNoAnswerIsNotSaidToHaveFailed() async {
@@ -59,10 +61,10 @@ final class RoomClearTests: XCTestCase {
         func room(_ more: String) throws -> Room {
             try JSONDecoder().decode(Room.self, from: Data(#"{"room":{"id":"r","name":"n","topic":"","paused":false,"lastSeq":41,"readSeq":40\#(more)},"seats":[],"messages":[]}"#.utf8))
         }
-        XCTAssertEqual(try room(#","clearedSeq":40"#).room.clearedSeq, 40)
+        XCTAssertEqual(try room(#","cleared":{"at":1766406000000,"seq":40}"#).room.clearedSeq, 40)
         XCTAssertNil(try room("").room.clearedSeq)
         func summary(_ more: String) throws -> RoomSummary { try JSONDecoder().decode(RoomSummary.self, from: Data(#"{"id":"r","name":"n"\#(more)}"#.utf8)) }
-        XCTAssertEqual(try summary(#","clearedSeq":40"#).clearedSeq, 40)
+        XCTAssertEqual(try summary(#","cleared":{"at":1766406000000,"seq":40}"#).clearedSeq, 40)
         XCTAssertNil(try summary("").clearedSeq)
     }
 }

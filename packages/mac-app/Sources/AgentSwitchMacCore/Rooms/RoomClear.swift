@@ -2,7 +2,7 @@ import Foundation
 
 /// Clear Messages (user #4555): `POST /rooms/:id/clear` takes away all that was said in a room, its topics too; the
 /// members, tasks, notes and files stay, and the numbers go on from where they were. Which messages are gone is the
-/// service's to say (`clearedSeq`: up to that number), never told from numbers grown smaller: the room may have been
+/// service's to say (`cleared.seq`: up to that number), never told from numbers grown smaller: the room may have been
 /// cleared from another device, and more said in it since.
 public enum RoomClear {
     public static let tooOld = "没有清空：这个群所在那台 Mac 的服务版本较旧，请先更新"
@@ -16,6 +16,7 @@ public enum RoomClear {
         switch error as? DaemonError {
         case .notSupported, .http(status: 404, message: "not found"): tooOld
         case .unreachable, .http(status: 500..., _), nil: unsure
+        case .http(status: 409, let message): "没有清空：\(message)"
         case .some(let other): "没有清空：\(other.errorDescription ?? String(describing: other))"
         }
     }
@@ -25,6 +26,12 @@ public enum RoomClear {
         guard let n, let cleared else { return false }
         return n <= cleared
     }
+}
+
+/// The room's last clearing, as the service writes it: when, and up to which message.
+public struct RoomCleared: Decodable, Equatable, Sendable {
+    public let at: Int64
+    public let seq: Int
 }
 
 /// How far each room was cleared, as the service last said: what is held of a room is let go once for each clearing.
