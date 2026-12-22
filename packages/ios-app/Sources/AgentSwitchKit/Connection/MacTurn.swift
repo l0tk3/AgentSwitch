@@ -19,7 +19,7 @@ public final class MacTurn {
 /// action — the questions in between, each request, what comes back — goes through this one, not through the Mac the
 /// app is on by then: once another is chosen nothing more is sent, and a late answer or error goes nowhere.
 @MainActor
-public struct MacCall: Equatable {
+public struct MacCall: Hashable {
     public let api: AgentSwitchAPI
     private let turn: MacTurn
     private let ticket: Int
@@ -41,6 +41,10 @@ public struct MacCall: Equatable {
     }
 
     public nonisolated static func == (a: MacCall, b: MacCall) -> Bool { a.turn === b.turn && a.ticket == b.ticket }
+    public nonisolated func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(turn))
+        hasher.combine(ticket)
+    }
 }
 
 /// One continuing of a session, from the tap to the terminal it opens: the Mac it was asked on and the request as it

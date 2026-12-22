@@ -6,7 +6,8 @@ import SwiftUI
 /// Where the terminals tab leads by value: one terminal, one of the Mac's other sessions (read only, with resume).
 enum TerminalRoute: Hashable {
     case terminal(TerminalInfo)
-    case session(SessionSummary)
+    /// With the Mac whose list it was opened from: what its page asks is asked of that one.
+    case session(SessionSummary, MacCall?)
 }
 
 /// The terminals tab (docs/terminal-v0.md §1): a directory tree of the Mac's terminals and its earlier sessions, as the
@@ -140,7 +141,9 @@ struct TerminalsTab: View {
             ToolbarItem(placement: .primaryAction) {
                 if selecting {
                     let chosen = pickedSessions(folders)
-                    Button { deletingMany = SessionBatch(sessions: chosen, call: model.macCall) } label: {
+                    // Those picked and the Mac they are on, as drawn (review #4365).
+                    let call = model.macCall
+                    Button { if live(call) { deletingMany = SessionBatch(sessions: chosen, call: call) } } label: {
                         Text(chosen.isEmpty ? "Delete" : "Delete \(chosen.count)").font(look.isClassic ? .body : .system(size: 15, weight: .medium, design: .monospaced))
                     }
                     .tint(Theme.failed)
@@ -157,7 +160,7 @@ struct TerminalsTab: View {
         .navigationDestination(for: TerminalRoute.self) { route in
             switch route {
             case .terminal(let t): TerminalPage(terminal: t)
-            case .session(let s): SessionTranscriptView(session: s, resuming: opening == s.id, resume: { resume(s, on: model.macCall) })
+            case .session(let s, let call): SessionTranscriptView(session: s, resuming: opening == s.id, resume: { resume(s, on: call) })
             }
         }
         .refreshable { await model.refreshTerminals(sessions: true) }
@@ -285,6 +288,15 @@ struct TerminalsTab: View {
             }
     }
 
+    /// What a row, a menu or a button drawn on `call`'s Mac was tapped for may go on: that Mac is still the one. A tap
+    /// that comes after another was chosen opens nothing and asks nothing (review #4365). Nil: none was connected (what
+    /// sends stops there by itself).
+    private func live(_ call: MacCall?) -> Bool { call?.isNow ?? true }
+
+    private func open(_ route: TerminalRoute, on call: MacCall?) {
+        if live(call) { path.append(route) }
+    }
+
     private var folded: Set<String> { Set(foldedRaw.split(separator: "\n").map(String.init)) }
 
     /// A terminal just started or continued shows in the list: its folder and every folder above it open
@@ -379,13 +391,13 @@ struct TerminalsTab: View {
             .contextMenu {
                 let own = f.sessions.filter { !gone.contains($0.id) && TerminalsTab.deletable.contains($0.harness) }
                 if !f.cwd.isEmpty { Button("Show in Files", systemImage: "folder") { model.showInFiles(f.cwd) } }
-                if own.count > 1 { Button(SessionDeleteWords.all(own.count), systemImage: "trash", role: .destructive) { deletingMany = SessionBatch(sessions: own, call: call) } }
+                if own.count > 1 { Button(SessionDeleteWords.all(own.count), systemImage: "trash", role: .destructive) { if live(call) { deletingMany = SessionBatch(sessions: own, call: call) } } }
             }
             .accessibilityHint(isFolded ? "展开" : "收起")
             .modifier(stepIn(at, within: above))
             if !isFolded {
                 ForEach(Array(f.terminals.enumerated()), id: \.element.id) { i, t in
-                    Button { path.append(TerminalRoute.terminal(t)) } label: { terminalRow(t, last: i == rows - 1, depth: depth) }
+                    Button { open(.terminal(t), on: call) } label: { terminalRow(t, last: i == rows - 1, depth: depth) }
                         .buttonStyle(.plain)
                         // Its folder on the Files tab (docs/files-v0.md §5).
                         .contextMenu {
@@ -393,13 +405,13 @@ struct TerminalsTab: View {
                             if t.restartPending {
                                 Button("Cancel Restart", systemImage: "xmark") { Task { await cancelRestart(t, on: call) } }
                             } else if t.isRunning && t.outdated {
-                                Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [t.id], call: call) }
+                                Button("Restart on New Version", systemImage: "arrow.clockwise") { if live(call) { restartAsk = RestartAsk(ids: [t.id], call: call) } }
                             }
                             if ["claude-code", "codex"].contains(t.harness), t.agentSessionId != nil,
                                let choices = model.terminals.profiles[t.harness], choices.several {
                                 Menu("Continue As") {
                                     ForEach(choices.profiles.filter { $0.id != (t.profile?.id ?? "default") }) { p in
-                                        Button(p.name) { continueTarget = ContinueTarget(t, as: p, on: call) }
+                                        Button(p.name) { if live(call) { continueTarget = ContinueTarget(t, as: p, on: call) } }
                                     }
                                 }
                             }
@@ -408,7 +420,7 @@ struct TerminalsTab: View {
                     // Its sub-agents, one level under it; a tap opens the terminal.
                     if t.isRunning {
                         ForEach(Array(t.subagents.enumerated()), id: \.element.id) { k, agent in
-                            Button { path.append(TerminalRoute.terminal(t)) } label: {
+                            Button { open(.terminal(t), on: call) } label: {
                                 SubagentRow(agent: agent, underLast: i == rows - 1, last: k == t.subagents.count - 1, depth: depth)
                             }
                             .buttonStyle(.plain)
@@ -419,10 +431,10 @@ struct TerminalsTab: View {
                 ForEach(Array(sessions.enumerated()), id: \.element.recordID) { i, s in
                     let index = f.terminals.count + i
                     SessionRow(session: s, last: index == rows - 1, depth: depth, opening: opening,
-                               open: { path.append(TerminalRoute.session(s)) },
-                               resume: { resume(s, on: model.macCall) },
-                               menu: { anchor in menuFor = SessionMenu(session: s, call: model.macCall, anchor: anchor) },
-                               delete: { deletingSession = SessionBatch(sessions: [s], call: model.macCall) },
+                               open: { open(.session(s, call), on: call) },
+                               resume: { resume(s, on: call) },
+                               menu: { anchor in if live(call) { menuFor = SessionMenu(session: s, call: call, anchor: anchor) } },
+                               delete: { if live(call) { deletingSession = SessionBatch(sessions: [s], call: call) } },
                                picking: selecting ? picked.contains(s.recordID) : nil, pick: { picked.formSymmetricDifference([s.recordID]) })
                         .modifier(WipeOut(on: wiping.contains(s.id)))
                         // Those "more" brings are drawn from the first of them.
@@ -497,7 +509,7 @@ struct TerminalsTab: View {
         let ids = model.terminals.outdated.map(\.id), call = model.macCall
         let words = Text(count == 1 ? "1 terminal runs an older version" : "\(count) terminals run an older version")
             .font(.footnote).foregroundStyle(.secondary)
-        let button = Button("Restart All on New Version") { restartAsk = RestartAsk(ids: ids, call: call, all: true) }
+        let button = Button("Restart All on New Version") { if live(call) { restartAsk = RestartAsk(ids: ids, call: call, all: true) } }
             .font(look.isClassic ? .footnote.weight(.semibold) : .system(size: 12, weight: .semibold, design: .monospaced))
             .tint(Theme.signal)
             .disabled(!model.terminals.restarting.isEmpty)
@@ -560,6 +572,8 @@ struct TerminalsTab: View {
             Text("没有找到与“\(query.trimmingCharacters(in: .whitespaces))”相关的文件夹或会话。")
                 .font(.footnote).foregroundStyle(.secondary).padding(.vertical, 18)
         } else {
+            // As drawn, like the folders' rows (review #4365).
+            let call = model.macCall
             Text(result.summary).mono(11).foregroundStyle(.tertiary).padding(.top, 8)
             ForEach(result.folders) { folder in
                 HStack(spacing: 6) {
@@ -577,18 +591,18 @@ struct TerminalsTab: View {
                     let last = i == folder.rows.count - 1
                     switch row.item {
                     case .terminal(let t):
-                        Button { path.append(TerminalRoute.terminal(t)) } label: {
+                        Button { open(.terminal(t), on: call) } label: {
                             terminalRow(t, last: last, depth: 0, title: row.titleHit ? marked(t.name) : nil)
                         }
                         .buttonStyle(.plain)
-                        if let words = row.said { hitLine(words, last: last) { path.append(TerminalRoute.terminal(t)) } }
+                        if let words = row.said { hitLine(words, last: last) { open(.terminal(t), on: call) } }
                     case .session(let s):
                         SessionRow(session: s, last: last, depth: 0, opening: opening, title: row.titleHit ? marked(s.displayTitle) : nil,
-                                   open: { path.append(TerminalRoute.session(s)) },
-                                   resume: { resume(s, on: model.macCall) },
-                                   menu: { anchor in menuFor = SessionMenu(session: s, call: model.macCall, anchor: anchor) },
-                                   delete: { deletingSession = SessionBatch(sessions: [s], call: model.macCall) })
-                        if let words = row.said { hitLine(words, last: last) { path.append(TerminalRoute.session(s)) } }
+                                   open: { open(.session(s, call), on: call) },
+                                   resume: { resume(s, on: call) },
+                                   menu: { anchor in if live(call) { menuFor = SessionMenu(session: s, call: call, anchor: anchor) } },
+                                   delete: { if live(call) { deletingSession = SessionBatch(sessions: [s], call: call) } })
+                        if let words = row.said { hitLine(words, last: last) { open(.session(s, call), on: call) } }
                     }
                 }
             }
