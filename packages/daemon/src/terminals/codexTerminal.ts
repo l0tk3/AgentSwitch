@@ -235,11 +235,16 @@ export class CodexCompanion implements Companion {
    *  begun, so it is tried again) and is sent the pieces of its answer. The TUI made another thread (`/new`, a resume):
    *  that one is followed instead. */
   attach(link: CompanionLink): void {
-    if (!link.writing) return;
-    const feed = new WritingFeed((w) => link.writing!(w));
+    if (!link.writing && !link.model) return;
+    const feed = new WritingFeed((w) => link.writing?.(w));
     const written = new WritingText();
     this.onNote = (method, params) => {
       if (params.threadId !== undefined && params.threadId !== this.followed) return;
+      if (method === "thread/settings/updated") {
+        const now = (params.threadSettings ?? {}) as Json;
+        if (typeof now.model === "string") link.model?.(now.model, typeof now.effort === "string" ? now.effort : null);
+        return;
+      }
       const piece = typeof params.delta === "string" ? params.delta : "";
       if (method === "item/agentMessage/delta" && piece) feed.set(written.add(String(params.itemId ?? ""), piece));
       else if (method === "item/reasoning/summaryTextDelta" && piece) feed.set(written.add(`reasoning:${String(params.itemId ?? "")}`, piece, true));

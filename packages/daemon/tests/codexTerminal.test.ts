@@ -250,6 +250,21 @@ describe("Codex terminal companion", () => {
     expect(got).toEqual([{ text: "先看看", thinking: true }, null, { text: "终端怎样画字" }, null]);
   });
 
+  it("says the model and level chosen in the TUI as they change, its own thread's only (user #4576)", async () => {
+    const { c } = await companion(["th-helper", "th1"], { model: "gpt-6.1-sol" }, {
+      resumed: (notify) => {
+        notify("thread/settings/updated", { threadId: "th-helper", threadSettings: { model: "gpt-6-luna", effort: "low" } });
+        notify("thread/settings/updated", { threadId: "th1", threadSettings: { model: "gpt-6-astra", effort: "high" } });
+        notify("thread/settings/updated", { threadId: "th1", threadSettings: { model: "gpt-6-sol" } });
+      },
+    });
+    await c.start();
+    const got: unknown[] = [];
+    c.attach({ status: () => undefined, ask: async () => null, model: (model, effort) => got.push([model, effort]) });
+    for (const end = Date.now() + 3000; got.length < 2 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+    expect(got).toEqual([["gpt-6-astra", "high"], ["gpt-6-sol", null]]);
+  });
+
   it("a server that does not start leaves the TUI to run on its own", async () => {
     const c = new CodexCompanion({ binary: "/bin/codex", cwd: tmpdir(), env: {}, args: ["-m", "x"], dir: tmpdir(), serve: async () => { throw new Error("no such binary"); }, log: () => undefined });
     expect(await c.start()).toBeNull();

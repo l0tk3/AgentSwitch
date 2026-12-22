@@ -784,6 +784,23 @@ describe("terminal host", () => {
     expect(host.lastTurn(info.id)).toMatchObject({ ok: true, byRoom: false });
   });
 
+  it("knows the model Codex is on from its hooks, started with none or another: a seat goes on with it (user #4576)", async () => {
+    const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true) });
+    closers.push(() => host.closeAll());
+    for (const model of [undefined, "gpt-6.1-sol"]) {
+      const info = await host.spawn({ harness: "codex", cwd: tmpdir(), ...(model ? { model } : {}) });
+      const token = (host as unknown as { sessions: Map<string, { hookToken: string }> }).sessions.get(info.id)!.hookToken;
+      const hook = (event: string, payload: Record<string, unknown> = {}) => host.hook(info.id, token, { event, payload });
+      await hook("SessionStart", { session_id: "th1", model: "gpt-6.1-sol", source: "startup" });
+      expect(goesOnWith(host.get(info.id)!).model).toBe("gpt-6.1-sol");
+      await hook("UserPromptSubmit", { session_id: "th1", model: "gpt-6-astra", prompt: "go on" });
+      // A sub-agent's is not the conversation's; a call within the turn says the turn's, not what was chosen since.
+      await hook("UserPromptSubmit", { session_id: "th1", model: "gpt-6-luna", agent_id: "a1", prompt: "look" });
+      await hook("PreToolUse", { session_id: "th1", model: "gpt-6-luna", tool_name: "Bash", tool_input: { command: "ls" } });
+      expect([host.get(info.id)!.modelNow, goesOnWith(host.get(info.id)!).model]).toEqual(["gpt-6-astra", "gpt-6-astra"]);
+    }
+  });
+
   it("keeps the model before Claude Code fell back on its own, through a run of fallbacks, until one is chosen; goes on with it and how it asks now (user #2273)", async () => {
     const fell: string[] = [];
     const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true), fellBack: (id) => fell.push(id) });

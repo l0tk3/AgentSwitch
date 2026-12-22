@@ -319,6 +319,9 @@ export type CompanionLink = {
   subagents?(list: readonly { readonly id: string; readonly type: string; readonly name: string }[]): void;
   /** What it is writing now, where the companion hears it (Codex's server, OpenCode's): null once it is not. */
   writing?(writing: Writing | null): void;
+  /** The model and the level the program is on, where the companion hears them change (Codex's server: `/model` typed
+   *  in the terminal). */
+  model?(model: string, effort: string | null): void;
   /** Its turn ended on an error, where the companion hears it (OpenCode's `session.execution.failed`): what went wrong
    *  (`Error: …`). The turn ends as a failed one. */
   failed?(said: string, session?: string): void;
@@ -1700,6 +1703,7 @@ export class TerminalHost {
       session: (id) => { if (id && id !== s.agentSessionId) this.reported(s, id); },
       subagents: (list) => this.subagentsAre(s, list),
       writing: (w) => this.writes(s, w),
+      model: (model, effort) => { this.onModel(s, model); s.effort = effort; },
       began: (session) => {
         if (s.agentSessionId && session !== s.agentSessionId) return;
         // The stream is behind the looks: this is the turn they saw end, not the next (review #4515).
@@ -2148,6 +2152,13 @@ export class TerminalHost {
     s.emit({ type: "suggestion", text });
   }
 
+  /** The model the conversation is on, as its program says it. */
+  private onModel(s: Session, model: string): void {
+    if (!model || model.length > 200 || model === s.modelNow) return;
+    s.modelNow = model;
+    s.emit({ type: "model", model });
+  }
+
   private modeIs(s: Session, mode: string): void {
     if (mode === s.modeNow) return;
     s.modeNow = mode;
@@ -2273,6 +2284,10 @@ export class TerminalHost {
     // How it asks now: Claude Code says it with every call — the conversation's own, not a sub-agent's (Explore runs in
     // plan mode; review #2287).
     if (!agentId && typeof p.permission_mode === "string" && /^[A-Za-z]{2,40}$/.test(p.permission_mode)) this.modeIs(s, p.permission_mode);
+    // Codex names its model in every call and has no event for a change of it: as it starts, and with each prompt (within
+    // a turn it is the turn's, not one chosen since). Not known, its seat was resumed on Codex's default, or on the
+    // model it had been started with (user #4576).
+    if (s.harness === "codex" && !agentId && typeof p.model === "string" && (call.event === "SessionStart" || call.event === "UserPromptSubmit")) this.onModel(s, p.model.trim());
     // Where it works now (the window's title says it): Claude Code and Codex send it with every call.
     if (typeof p.cwd === "string" && p.cwd.startsWith("/") && p.cwd.length < 4096) s.agentCwd = p.cwd;
     // A change of model is not the agent going on: it says nothing of what waits on its screen.
