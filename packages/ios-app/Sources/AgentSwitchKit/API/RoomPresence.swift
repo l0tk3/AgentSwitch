@@ -252,6 +252,9 @@ public struct RetryLedger: Sendable, Equatable {
         case sent
         /// The send got no answer: it may have gone.
         case unsure
+        /// Nothing went, and why: kept with the failure it was said of, so an answer that comes late is never read
+        /// under a later failure (review #4401).
+        case refused(String)
     }
 
     public struct Key: Sendable, Hashable {
@@ -280,7 +283,7 @@ public struct RetryLedger: Sendable, Equatable {
         return true
     }
 
-    /// What became of it: `.sent` or `.unsure` kept, from `at`; nil — nothing went — frees it.
+    /// What became of it: kept, from `at`; nil — it was not asked — frees it.
     public mutating func end(_ key: Key, _ state: State?, at: ContinuousClock.Instant = .now) {
         states[key] = state.map { Entry(state: $0, endedAt: at) }
     }

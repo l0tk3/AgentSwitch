@@ -19,8 +19,6 @@ struct SeatTurnSection: View {
     @State private var problem: String?
     /// The last reading again failed: what is shown is from before (review #1205).
     @State private var stale: String?
-    /// What became of the last Retry pressed here, when nothing went.
-    @State private var said: String?
 
     /// The failure shown, as the room says it and Retry gives it back; nil: it does not say when.
     private var failureKey: RetryLedger.Key? {
@@ -35,8 +33,8 @@ struct SeatTurnSection: View {
         switch pressed {
         case .unsure: "可能已经重试，请先打开终端查看。"
         case .sent: "已重试。"
-        case .sending: nil
-        case nil: said
+        case .refused(let why): why
+        case .sending, nil: nil
         }
     }
 
@@ -98,7 +96,6 @@ struct SeatTurnSection: View {
         }
         // Bound to the Mac the room was opened on: another chosen ends the reading, it does not move to that one.
         .task(id: seat.terminal) { await follow() }
-        .onChange(of: seat.failedAt) { said = nil }
     }
 
     /// Asked of the service, which looks right before it types that it is still this failure (`retryFailedTurn`), once
@@ -106,21 +103,17 @@ struct SeatTurnSection: View {
     /// may have gone, and is not sent again by itself (lead #4335).
     private func retry() {
         guard let api, let ticket, let key = failureKey else { return }
-        // A service that does not name the failure's session has no such route either.
-        guard seat.failedSession != nil else { said = RoomTurn.tooOld; return }
         guard app.rooms.retries.begin(key) else { return }
-        said = nil
+        // A service that does not name the failure's session has no such route either.
+        guard seat.failedSession != nil else { app.rooms.retries.end(key, .refused(RoomTurn.tooOld)); return }
         Task {
             guard live(ticket) else { app.rooms.retries.end(key, nil); return }
-            let became = await api.retryFailedTurn(key.failure)
-            switch became {
+            switch await api.retryFailedTurn(key.failure) {
             case .sent: app.rooms.retries.end(key, .sent)
             case .unsure: app.rooms.retries.end(key, .unsure)
-            case .refused: app.rooms.retries.end(key, nil)
+            case .refused(let why): app.rooms.retries.end(key, .refused(why))
             }
             guard live(ticket) else { return }
-            // Not under a later failure, which it was not pressed on.
-            if case .refused(let why) = became, failureKey == key { said = why }
             await model.refresh(api)
         }
     }

@@ -247,6 +247,20 @@ final class RoomPresenceTests: XCTestCase {
                 "items": Array(items[start..<before]), "more": start > 0, "cursor": start, "rev": "r"]
     }
 
+    /// Two failures refused, the earlier one's answer last: each keeps its own reason (review #4401).
+    func testARefusalStaysWithTheFailureItWasSaidOf() {
+        var ledger = RetryLedger()
+        func key(_ at: Int64) -> RetryLedger.Key { .init(mac: "mac-a", failure: RoomTurn.Failure(terminal: "t1", session: "s1", at: at)) }
+        XCTAssertTrue(ledger.begin(key(7)))
+        XCTAssertTrue(ledger.begin(key(9)))
+        ledger.end(key(9), .refused("later"))
+        ledger.end(key(7), .refused("earlier"))
+        XCTAssertEqual(ledger.state(key(9)), .refused("later"))
+        XCTAssertEqual(ledger.state(key(7)), .refused("earlier"))
+        XCTAssertTrue(ledger.begin(key(9)), "nothing went: free to press again")
+        XCTAssertEqual(ledger.state(key(9)), .sending)
+    }
+
     func testARetryOnItsWayIsNotPressedAgainOnTheSameFailure() throws {
         var ledger = RetryLedger()
         let a = RetryLedger.Key(mac: "mac-a", failure: RoomTurn.Failure(terminal: "t1", session: "s1", at: 7))
