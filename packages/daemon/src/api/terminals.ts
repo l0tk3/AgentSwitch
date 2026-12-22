@@ -785,6 +785,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     x.status === "working" ? { code: "working", reason: "Working" } : x.status === "waiting" ? { code: "waiting", reason: "Waiting for you" } : null;
   /** Terminals to restart once they rest, by id; looked at every `RESTART_LOOK_MS`. */
   const restartWhenIdle = new Set<string>();
+  /** Terminals whose restart was given up (`…/restart/cancel`) while a batch was under way: the batch leaves them as
+   *  they are when it comes to them (review #4116 ①). Emptied when the batch ends. */
+  const givenUp = new Set<string>();
   let restarting = false;
   type RestartResult = { id: string; name: string; ok: true; terminal: string } | { id: string; name: string; ok: false; code: string; error: string } | { id: string; name: string; ok: false; pending: true; code: string; error: string };
   const restartOne = async (id: string, size: { cols?: number; rows?: number }, env: unknown): Promise<RestartResult> => {
@@ -835,7 +838,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
         if ("pending" in done) continue;
         audit.record({ terminal: done.ok ? done.terminal : id, action: "restart", via: "service", detail: { from: id, ok: done.ok, ...(done.ok ? {} : { error: done.error }), waited: true } });
       }
-    } finally { restarting = false; }
+    } finally { restarting = false; givenUp.clear(); }
   };
   const restartTimer = setInterval(() => { void lookRestarts(); }, RESTART_LOOK_MS);
   restartTimer.unref();
@@ -861,6 +864,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       const results: RestartResult[] = [];
       for (const id of new Set(body.data.ids)) {
         const x = host.get(id);
+        if (givenUp.has(id)) { results.push({ id, name: x?.name ?? id, ok: false, code: "cancelled", error: "Cancelled" }); continue; }
         const later = x && !cannotRestart(x) ? busy(x) : null;
         if (x && later && !body.data.now) {
           restartWhenIdle.add(id);
@@ -873,7 +877,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       }
       audit.record({ terminal: "*", action: "restart", via: via(c), detail: { restarted: results.filter((r) => r.ok).length, pending: results.filter((r) => "pending" in r).length, failed: results.filter((r) => !r.ok && !("pending" in r)).length } });
       return c.json({ results });
-    } finally { restarting = false; }
+    } finally { restarting = false; givenUp.clear(); }
   });
   // A wait for rest given up (the user changed their mind).
   app.post("/terminals/:id/restart/cancel", (c) => {
@@ -882,6 +886,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     // Already being restarted: past giving up.
     if (restartAsked.has(id)) return c.json({ error: "Already restarting" }, 409);
     restartWhenIdle.delete(id);
+    if (restarting) givenUp.add(id);
     host.markRestart(id, false);
     return c.json({ ok: true });
   });
