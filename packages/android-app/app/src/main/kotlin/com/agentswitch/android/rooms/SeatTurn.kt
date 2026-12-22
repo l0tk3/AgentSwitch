@@ -84,8 +84,8 @@ class SeatTurn(
     var stale by mutableStateOf<String?>(null)
         private set
 
-    /** What became of the last Retry pressed here, when nothing went. */
-    private var said by mutableStateOf<String?>(null)
+    /** Why the last Retry pressed here did not go, with the failure it is of: never said under another (review #4374). */
+    private var said by mutableStateOf<Pair<RetryLedger.Key, String>?>(null)
 
     fun live() = session() == on
 
@@ -113,11 +113,11 @@ class SeatTurn(
     fun canRetry(seat: RoomSeat): Boolean = own() != null && failure(seat)?.let { rooms.retries.state(it) != RetryLedger.State.Sending } == true
 
     /** What became of a Retry on this failure (review #1238). */
-    fun retrySays(seat: RoomSeat): String? = when (failure(seat)?.let { rooms.retries.state(it) }) {
+    fun retrySays(seat: RoomSeat): String? = failure(seat)?.let { key -> when (rooms.retries.state(key)) {
         RetryLedger.State.Unsure -> "可能已经重试，请先打开终端查看。"
         RetryLedger.State.Sent -> "已重试。"
-        RetryLedger.State.Sending, null -> said
-    }
+        RetryLedger.State.Sending, null -> said?.takeIf { it.first == key }?.second
+    } }
 
     /** Another failure, or none: what was said of the last one goes. */
     fun failureChanged() { said = null }
@@ -157,7 +157,7 @@ class SeatTurn(
         val api = own() ?: return
         val key = failure(seat) ?: return
         // A service that does not name the failure's session has no such route either.
-        if (seat.failed?.session == null) { said = RoomTurn.tooOld; return }
+        if (seat.failed?.session == null) { said = key to RoomTurn.tooOld; return }
         rooms.retries = rooms.retries.begin(key) ?: return
         said = null
         scope.launch {
@@ -167,7 +167,11 @@ class SeatTurn(
                 when (val went = api.retryFailedTurn(key.failure)) {
                     RoomTurn.Retried.Sent -> came = RetryLedger.State.Sent
                     RoomTurn.Retried.Unsure -> Unit
-                    is RoomTurn.Retried.Refused -> { came = null; if (live()) said = went.why }
+                    is RoomTurn.Retried.Refused -> {
+                        came = null
+                        // A later failure's reason is not covered by an earlier one's late answer (review #4375).
+                        if (live() && said?.let { it.first.failure.at > key.failure.at } != true) said = key to went.why
+                    }
                 }
             } finally {
                 rooms.retries = rooms.retries.end(key, came)

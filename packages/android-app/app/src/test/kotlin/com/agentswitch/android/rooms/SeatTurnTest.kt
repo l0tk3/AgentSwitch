@@ -188,4 +188,74 @@ class SeatTurnTest {
         room.refresh(mac.api)
         assertEquals(listOf(7L, null), told)
     }
+
+    // review #4374, #4375
+    @Test
+    fun refusalForSevenArrivingAfterEightIsNotAboutEight() = run { mac, phone ->
+        val card = phone.card()
+        val gate = CompletableDeferred<Unit>()
+        mac.gates["/retry"] = gate
+        mac.refusal = 409 to """{"error":"这次失败已经过去了","code":"changed"}"""
+        card.retry(seat)
+        settle()
+        assertEquals(1, mac.inputs.size)
+        val next = seat.copy(failed = seat.failed!!.copy(at = 8))
+        card.failureChanged() // LaunchedEffect(turn, seat.failed?.at)
+        assertNull(card.retrySays(next))
+        gate.complete(Unit)
+        settle()
+        assertNull(card.retrySays(next), "failure 8 has never been retried")
+    }
+
+    @Test
+    fun lateSevenDoesNotHideTheReasonForEight() = run { mac, phone ->
+        val card = phone.card()
+        val gate = CompletableDeferred<Unit>()
+        mac.gates["/retry"] = gate
+        card.retry(seat)
+        settle()
+        assertEquals(1, mac.inputs.size)
+        val next = seat.copy(failed = seat.failed!!.copy(at = 8))
+        card.failureChanged()
+        mac.gates.clear()
+        mac.refusal = 409 to """{"error":"输入框里有字","code":"blocked"}"""
+        card.retry(next)
+        settle()
+        assertEquals("没有重试：输入框里有字", card.retrySays(next))
+        mac.refusal = 409 to """{"error":"这次失败已经过去了","code":"changed"}"""
+        gate.complete(Unit)
+        settle()
+        assertEquals("没有重试：输入框里有字", card.retrySays(next))
+    }
+
+    @Test
+    fun leavingAndComingBackKeepsOldCardSilent() = run { a, phone ->
+        val old = phone.card()
+        val b = Mac()
+        phone.switch(b)
+        phone.switch(a)
+        old.look()
+        old.retry(seat)
+        phone.card().retry(seat)
+        settle()
+        assertTrue(a.asked.isEmpty() && b.asked.isEmpty())
+        phone.reopen()
+        phone.card().retry(seat.copy(failed = seat.failed!!.copy(session = RoomSeat.Failed.Session(null))))
+        settle()
+        assertEquals(listOf("""{"session":null,"failedAt":7}"""), a.inputs)
+    }
+
+    @Test
+    fun timeoutAndGoneDoNotWriteToInput() = run { a, phone ->
+        val card = phone.card()
+        a.refusal = 504 to """{"error":"timeout","code":"unknown"}"""
+        card.retry(seat)
+        settle()
+        assertTrue(card.retrySays(seat)!!.contains("可能已经重试"))
+        a.refusal = 404 to """{"error":"not found","code":"gone"}"""
+        card.retry(seat)
+        settle()
+        assertTrue(card.retrySays(seat)!!.contains("终端已经不在"))
+        assertEquals(listOf("/terminals/t1/retry","/terminals/t1/retry"), a.asked)
+    }
 }
