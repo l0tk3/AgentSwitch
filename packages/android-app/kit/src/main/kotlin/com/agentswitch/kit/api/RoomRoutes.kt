@@ -115,12 +115,13 @@ suspend fun AgentSwitchAPI.say(text: String, room: String, replyTo: Int? = null,
 /**
  * A topic whole (user #568; `GET /rooms/:id/messages?topic=n`): the message it hangs from first, then its replies —
  * with the answers to that message said in the room, each where it falls (user #724: 回复和话题用同一个面板). A message
- * with no topic gives itself and its answers. What else an older Mac sends is left out.
+ * with no topic gives itself and its answers. What else an older Mac sends is left out. `around`: of a long one, the
+ * part with this message of it (review #1695 on the iPhone's); not in what comes back when it is not of this topic.
  */
-suspend fun AgentSwitchAPI.topicMessages(room: String, topic: Int): List<RoomMessage> =
+suspend fun AgentSwitchAPI.topicMessages(room: String, topic: Int, around: Int? = null): List<RoomMessage> =
     // Alone, as the room's own read (#2776): a page that asks after its reply was taken does not get the answer to a
     // read that went out before (the same topic open twice; review #3051, RoomTopicModel.tookHere).
-    get(listOf("rooms", room, "messages"), RoomMessagePage.serializer(), listOf(URLQueryItem("topic", topic.toString())), alone = true).messages
+    get(listOf("rooms", room, "messages"), RoomMessagePage.serializer(), listOf(URLQueryItem("topic", (around ?: topic).toString())), alone = true).messages
         .filter { it.seq == topic || it.topic == topic || it.replyTo == topic }
 
 /** The topics the user follows in every room, unseen first (user #782); null from a service before them. */

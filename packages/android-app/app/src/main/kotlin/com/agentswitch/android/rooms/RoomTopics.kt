@@ -72,6 +72,7 @@ import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomMessage
 import com.agentswitch.kit.api.RoomOutgoing
+import com.agentswitch.kit.api.RoomRefs
 import com.agentswitch.kit.api.RoomRow
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomMentions
@@ -83,6 +84,7 @@ import com.agentswitch.kit.api.say
 import com.agentswitch.kit.api.topicMessages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 // Topics (user #568; the Mac's 04a200ef, room-files topic-design/phones.md): a message's talk hangs from it — its foot
@@ -170,7 +172,7 @@ internal fun TopicFromLine(n: Int, root: RoomMessage?, open: () -> Unit) {
 
 /** One topic's page: its messages as the Mac gives them, the box to answer in it, and what the user does to it. */
 @Stable
-class RoomTopicModel(val room: RoomPageModel, val n: Int) : RoomWriting {
+class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : RoomWriting {
     /** The message it hangs from first, then its replies; null before the first read. */
     var messages: List<RoomMessage>? by mutableStateOf(null)
         private set
@@ -215,14 +217,76 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int) : RoomWriting {
 
     val info: RoomTopicInfo? get() = room.detail?.topic(n)
 
+    /** A message of it to bring into sight, once it is among [messages]. */
+    var focus: Int? by mutableStateOf(at?.takeIf { it != n })
+
+    /** One asked for that is not in it, to be said. */
+    var missing: Int? by mutableStateOf(null)
+
+    /** Of a long topic, the part with this message is what the page has; null: its latest. */
+    private var around: Int? = focus
+
+    /** Counts the messages asked for here and the replies sent: what was read for one before another is let go. */
+    private var asks = 0
+
+    /** What asking for a message here came to. */
+    enum class Brought { Here, Elsewhere, Failed, Late }
+
+    /** Message `seq` brought into sight when it is of this topic, the part of it with that message read if need be. */
+    suspend fun bring(api: AgentSwitchAPI?, seq: Int): Brought {
+        asks += 1
+        val ask = asks
+        if (messages?.any { it.seq == seq } == true) { focus = seq; return Brought.Here }
+        if (api == null) return Brought.Elsewhere
+        val part = try {
+            part(api, seq)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return if (ask == asks) Brought.Failed else Brought.Late
+        }
+        if (ask != asks) return Brought.Late
+        if (part == null) return Brought.Elsewhere
+        focus = seq
+        around = seq
+        messages = part
+        return Brought.Here
+    }
+
+    /** The part of the topic with message `seq`, under the one it hangs from; null when that is not of this topic. */
+    private suspend fun part(api: AgentSwitchAPI, seq: Int): List<RoomMessage>? {
+        val read = api.topicMessages(room.id, n, around = seq)
+        if (read.none { it.seq == seq }) return null
+        val root = if (read.none { it.seq == n }) messages?.firstOrNull { it.seq == n } ?: room.message(n) else null
+        return listOfNotNull(root) + read
+    }
+
     suspend fun load(api: AgentSwitchAPI?, demo: List<RoomMessage>? = null, force: Boolean = false) {
         if (api == null) { if (messages == null) messages = demo ?: room.message(n)?.let { listOf(it) }; return }
         // Read again when its topic has a new reply, or the room a new answer to it (user #724: both are in it).
         val last = maxOf(info?.last?.seq ?: 0, room.allMessages.lastOrNull { it.replyTo == n }?.seq ?: 0)
         if (force || messages == null || last != readAt) {
             try {
+                val ask = asks
+                val at = around
+                if (at != null) {
+                    val part = part(api, at)
+                    if (ask != asks) return
+                    if (part != null) {
+                        messages = part
+                        readAt = last
+                        error = null
+                        return seen(api)
+                    }
+                    // Not of this topic, or gone: its latest, and said so.
+                    around = null
+                    focus = null
+                    missing = at
+                }
                 val asked = tookTurns
                 val read = api.topicMessages(room.id, n)
+                // The part with a message asked for meanwhile is what the page has now.
+                if (ask != asks && around != null) return
                 // Taken before this read went out: it says what they are. Taken meanwhile: not in it yet, so put in.
                 tookHere.removeAll { it.first <= asked }
                 val meanwhile = tookHere.map { it.second }.filter { m -> read.none { it.seq == m.seq } }
@@ -238,7 +302,11 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int) : RoomWriting {
                 return
             }
         }
-        // Opened, it is read to its last message (phones.md §2).
+        seen(api)
+    }
+
+    /** Opened, it is read to its last message (phones.md §2). */
+    private suspend fun seen(api: AgentSwitchAPI) {
         val newest = messages?.lastOrNull()?.seq ?: return
         if (newest > (info?.seen ?: 0) && newest > seenSent) {
             val before = seenSent
@@ -259,6 +327,9 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int) : RoomWriting {
         store.say(RoomOutgoing(cid = RoomOutgoing.newCid(), room = room.id, text = text, topic = n, alsoRoom = alsoRoom, attachments = going.size), going)
         alsoRoom = false
         error = null
+        // Said at the topic's end: its latest is read.
+        asks += 1
+        if (around != null) { around = null; readAt = -1 }
     }
 
     /**
@@ -270,6 +341,8 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int) : RoomWriting {
         tookTurns += 1
         tookHere += tookTurns to message
         val now = messages ?: return
+        // Not at the end of a part from further up.
+        if (around != null) return
         if (now.none { it.seq == message.seq }) messages = (now + message).sortedBy { it.seq }
     }
 
@@ -286,12 +359,12 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int) : RoomWriting {
  * topic is read to its last message.
  */
 @Composable
-fun RoomTopicPage(model: RoomPageModel, n: Int) {
+fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
     val classic = LocalLook.current.isClassic
     val scope = rememberCoroutineScope()
-    val topic = remember(model, n) { RoomTopicModel(model, n) }
+    val topic = remember(model, n) { RoomTopicModel(model, n, at) }
     // A reply sent from here that the Mac took stands in its place at once (batch2-send.md).
     // Left, the box kept for the topic lets go of this page's model (review #3256).
     androidx.compose.runtime.DisposableEffect(topic) { val stop = app.rooms.listen(model.id) { topic.took(it) }; onDispose { stop(); topic.leave() } }
@@ -344,7 +417,39 @@ fun RoomTopicPage(model: RoomPageModel, n: Int) {
     val outgoing by app.rooms.outbox.items.collectAsState()
     val pending = remember(outgoing, messages) { RoomOutgoing.numbers(messages).let { had -> outgoing.filter { it.room == model.id && it.topic == n && it.cid !in had } } }
     val state = rememberLazyListState()
-    LaunchedEffect(messages.lastOrNull()?.seq, pending.lastOrNull()?.cid) { if (rows.isNotEmpty()) state.scrollToItem(rows.size + pending.size + 1) }
+    LaunchedEffect(messages.lastOrNull()?.seq, pending.lastOrNull()?.cid) { if (rows.isNotEmpty() && topic.focus == null) state.scrollToItem(rows.size + pending.size + 1) }
+    // The message asked for, once the topic has it: brought into sight and lit a moment, as the room's page does.
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(topic.focus, rows) {
+        val seq = topic.focus ?: return@LaunchedEffect
+        val row = rows.indexOfFirst { it.message.seq == seq }
+        if (row < 0) return@LaunchedEffect
+        // `N 条回复` stands between the first message and the replies.
+        state.scrollToItem(if (row == 0) 0 else row + 1, -120)
+        lifecycle.currentStateFlow.first { it.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) }
+        model.lit = seq
+        topic.focus = null
+    }
+
+    LaunchedEffect(topic.missing) {
+        topic.missing?.let { app.banner = "话题里找不到 #$it" }
+        topic.missing = null
+    }
+
+    /** A `#n` or a quote tapped: here when it is this topic's, else by the room's page. */
+    fun go(seq: Int) {
+        val api = app.api
+        scope.launch {
+            when (topic.bring(api, seq)) {
+                RoomTopicModel.Brought.Elsewhere -> model.following = seq
+                RoomTopicModel.Brought.Failed -> app.banner = "没能读到 #$seq，稍后再试"
+                RoomTopicModel.Brought.Here, RoomTopicModel.Brought.Late -> Unit
+            }
+        }
+    }
+    val known = remember(detail?.room?.lastSeq, messages, model.shown) {
+        detail?.let { d -> RoomRefs.Known(maxOf(d.room.lastSeq, messages.lastOrNull()?.seq ?: 0), (messages + model.shown).filter { it.deleted }.map { it.seq }.toSet()) }
+    }
 
     Column(Modifier.fillMaxSize().background(Theme.base).imePadding()) {
         val back = detail?.room?.name?.takeIf { it.length <= 8 } ?: "Back"
@@ -391,24 +496,24 @@ fun RoomTopicPage(model: RoomPageModel, n: Int) {
         Box(Modifier.weight(1f)) {
             if (detail == null || (topic.messages == null && topic.error == null)) {
                 Text("正在读取话题…", Modifier.padding(16.dp), color = Theme.secondaryInk, style = plain(14))
-            } else LazyColumn(Modifier.fillMaxSize(), state = state) {
+            } else RoomRefTaps(known, ::go) { LazyColumn(Modifier.fillMaxSize(), state = state) {
                 items(rows.take(1), key = { it.message.seq }) { row ->
-                    MessageRow(row, detail, model, handles, showTask = true, forMe = false, openCard = ::openCard, reply = {}, mention = ::mention, showMenu = { menu = it }, jump = {}, inTopic = true, threadRoot = n)
+                    MessageRow(row, detail, model, handles, showTask = true, forMe = false, openCard = ::openCard, reply = {}, mention = ::mention, showMenu = { menu = it }, jump = ::go, inTopic = true, threadRoot = n)
                 }
                 item("count") {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(if (rows.size > 1) RoomTopicWords.replies(rows.size - 1) else "还没有回复", color = Theme.secondaryInk, style = plain(12))
+                        Text(if (rows.size > 1) RoomTopicWords.replies(maxOf(rows.size - 1, info?.replies ?: 0)) else "还没有回复", color = Theme.secondaryInk, style = plain(12))
                         HairRule(Modifier.weight(1f))
                     }
                 }
                 items(rows.drop(1), key = { it.message.seq }) { row ->
                     // An answer said in the room, or a reply sent there as well: 群里 (user #725).
                     val m = row.message
-                    MessageRow(row, detail, model, handles, showTask = false, forMe = false, openCard = ::openCard, reply = {}, mention = ::mention, showMenu = { menu = it }, jump = {}, inTopic = true, threadRoot = n, inRoom = m.topic == null || m.alsoRoom)
+                    MessageRow(row, detail, model, handles, showTask = false, forMe = false, openCard = ::openCard, reply = {}, mention = ::mention, showMenu = { menu = it }, jump = ::go, inTopic = true, threadRoot = n, inRoom = m.topic == null || m.alsoRoom)
                 }
                 items(pending, key = { "out:" + it.cid }) { PendingRow(it, detail, handles) { menu = it } }
                 item("end") { Spacer(Modifier.size(10.dp)) }
-            }
+            } }
         }
         topic.error?.let { Text(it, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), color = Theme.failed, style = plain(13)) }
         HairRule()

@@ -12,6 +12,9 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentswitch.android.components.LocalOpenLink
+import com.agentswitch.kit.api.RoomRefs
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.CompositionLocalProvider
 import com.agentswitch.android.components.TableView
 import com.agentswitch.android.design.plain
 import com.agentswitch.kit.api.RoomTables
@@ -323,7 +326,7 @@ object RoomWords {
         withLink(link) { body() }
     }
 
-    fun text(text: String, handles: Set<String>, classic: Boolean, ink: Color, base: Color, signal: Color, code: Color, onLink: (String) -> Unit = {}): AnnotatedString = buildAnnotatedString {
+    fun text(text: String, handles: Set<String>, classic: Boolean, ink: Color, base: Color, signal: Color, code: Color, onLink: (String) -> Unit = {}, known: RoomRefs.Known? = null): AnnotatedString = buildAnnotatedString {
         val words = ArrayList<InlineRun>()
         fun flush() {
             if (words.isEmpty()) return
@@ -331,7 +334,8 @@ object RoomWords {
             words.clear()
         }
         // Read whole (lead #2553): a `**` before a `code` or an @name closes after it.
-        for (run in RoomMarkdown.message(text, handles)) {
+        val drawn = RoomMarkdown.message(text, handles)
+        for (run in if (known == null) drawn else RoomRefs.linked(drawn, text, known)) {
             when (run) {
                 is RoomRun.Words -> words += run.run
                 is RoomRun.Code -> {
@@ -361,6 +365,16 @@ object RoomWords {
     }
 }
 
+/** The numbers of the room whose words are drawn, `#1572` in them a link (RoomRefs); null: none is. */
+val LocalRoomRefs = compositionLocalOf<RoomRefs.Known?> { null }
+
+/** [content] with the `#1572` in what is said links, taken here: `go` to the message; any other link as before. */
+@Composable
+fun RoomRefTaps(known: RoomRefs.Known?, go: (Int) -> Unit, content: @Composable () -> Unit) {
+    val outer = LocalOpenLink.current
+    CompositionLocalProvider(LocalRoomRefs provides known, LocalOpenLink provides { url -> RoomRefs.seq(url)?.let(go) ?: outer(url) }, content = content)
+}
+
 /**
  * What a message says (user #191: tables in the room): its stretches of text as `RoomWords.text` draws them, its tables
  * (RoomTables) as the Markdown view's, their cells' inline Markdown, `code` and links as anywhere. With no table it is
@@ -371,11 +385,12 @@ object RoomWords {
 fun RoomMessageText(text: String, handles: Set<String>, classic: Boolean, folded: Boolean) {
     val segments = androidx.compose.runtime.remember(text) { RoomTables.segments(text) }
     val onLink = LocalOpenLink.current
+    val known = LocalRoomRefs.current
     val style = plain(15).copy(lineHeight = 21.sp)
     val only = segments.singleOrNull() as? RoomTables.Segment.Text
     if (only != null) {
         Text(
-            RoomWords.text(only.text, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, onLink),
+            RoomWords.text(only.text, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, onLink, known),
             color = Theme.ink, style = style,
             maxLines = if (folded) RoomText.foldLines else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis,
         )
@@ -388,7 +403,7 @@ fun RoomMessageText(text: String, handles: Set<String>, classic: Boolean, folded
     ) {
         for (segment in segments) when (segment) {
             is RoomTables.Segment.Text -> Text(
-                RoomWords.text(segment.text, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, onLink),
+                RoomWords.text(segment.text, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, onLink, known),
                 color = Theme.ink, style = style,
             )
             is RoomTables.Segment.Table -> TableView(segment.table, size = 15)

@@ -22,7 +22,7 @@ class Nav {
 
     /** A page of one thing, pushed over what is there. A page with the same key already on top is left as it is. */
     fun push(key: String, content: @Composable () -> Unit) {
-        if (stack.lastOrNull()?.key == key) return
+        if (stack.lastOrNull()?.let { it.key == key && it.visible.targetState } == true) return
         stack.add(Entry(key, sheet = false, content))
     }
 
@@ -44,6 +44,12 @@ class Nav {
         val at = stack.indexOfLast { it.key == key }
         if (at < 0) return
         for (i in at until stack.size) stack[i].visible.targetState = false
+    }
+
+    /** Takes away everything over the page with this key; over the tabs when it is not there (a tab's own page). */
+    fun backTo(key: String) {
+        val at = stack.indexOfLast { it.key == key && it.visible.targetState }
+        for (i in at + 1 until stack.size) stack[i].visible.targetState = false
     }
 
     /** The page with this key is there and not on its way out. */

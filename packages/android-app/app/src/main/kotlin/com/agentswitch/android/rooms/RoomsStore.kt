@@ -581,15 +581,66 @@ class RoomPageModel(
         }
     }
 
-    /** A message brought into sight (a quote tapped, a search hit, 等你处理): the pages above read until it is there. */
-    suspend fun jump(api: AgentSwitchAPI?, seq: Int) {
+    /** A `#n` followed from a page over the room's to a message not of that page: the room's page takes it. */
+    var following: Int? by mutableStateOf(null)
+
+    /** Where a followed message is, or what is said instead. */
+    sealed class Went {
+        /** In the room's talk: it is brought into sight. */
+        data object Here : Went()
+        /** In topic `n`, to be opened at it. */
+        data class Topic(val n: Int) : Went()
+        data class Said(val words: String) : Went()
+        /** Another was asked for meanwhile: nothing is done or said (review #1696 on the iPhone's). */
+        data object Late : Went()
+    }
+
+    private var jumps = 0
+
+    /**
+     * A message asked for by its number (a `#n` in what is said, a quote tapped, a search hit, 等你处理): found where it
+     * is — here, or asked of the Mac — and, in the room's talk, brought into sight, the pages above read until it is
+     * there. Only the last one asked for goes on. `demo`: a sample room's topics, with no Mac.
+     */
+    suspend fun go(api: AgentSwitchAPI?, seq: Int, demo: List<RoomMessage> = emptyList()): Went {
+        jumps += 1
+        val jump = jumps
+        val failed = Went.Said("没能读到 #$seq，稍后再试")
+        val found = kept[seq] ?: if (api == null) demo.firstOrNull { it.seq == seq } else try {
+            api.roomMessages(id, before = seq + 1, limit = 1).messages.firstOrNull { it.seq == seq }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return if (jump == jumps) failed else Went.Late
+        }
+        if (jump != jumps) return Went.Late
+        if (found == null) return Went.Said("没有 #$seq 这条消息")
+        if (found.deleted) return Went.Said("#$seq 已删除")
+        found.topic?.let { if (!found.alsoRoom) return Went.Topic(it) }
         var pages = 0
-        while (allMessages.none { it.seq == seq } && (allMessages.firstOrNull()?.seq ?: 0) > seq && pages < 25) {
-            if (!loadOlder(api)) break
-            pages++
+        while (seq !in kept) {
+            val top = allMessages.firstOrNull()?.seq
+            if (api == null || top == null || top <= seq) return Went.Said("群里没有 #$seq")
+            if (pages == revealPages) return Went.Said("#$seq 太早了：往前读了 ${revealPages * 200} 条还没到，可以搜它的字")
+            pages += 1
+            val asked = timeline
+            val page = try {
+                api.roomMessages(id, before = top, limit = 200, main = true).messages
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return if (jump == jumps) failed else Went.Late
+            }
+            if (jump != jumps) return Went.Late
+            // The page started over meanwhile (review #2759): read on from where it is now.
+            if (asked != timeline) continue
+            keep(page)
+            if (allMessages.firstOrNull()?.seq == top) return Went.Said("群里没有 #$seq")
         }
         jumpTo = seq
+        return Went.Here
     }
+
     /** What the user had seen when the page opened: later messages that name the user are marked until it closes. */
     var seenAtOpen: Int? by mutableStateOf(detail?.room?.readSeq)
         private set
@@ -820,5 +871,8 @@ class RoomPageModel(
 
     companion object {
         const val pollIntervalMs = 2_000L
+
+        /** How many pages above a message asked for is read for at most. */
+        const val revealPages = 25
     }
 }

@@ -108,6 +108,7 @@ import com.agentswitch.kit.api.RoomTextFiles
 import com.agentswitch.kit.api.RoomMention
 import com.agentswitch.kit.api.RoomMessage
 import com.agentswitch.kit.api.RoomReaders
+import com.agentswitch.kit.api.RoomRefs
 import com.agentswitch.kit.api.RoomRow
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomMentions
@@ -205,12 +206,29 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     /** The board (user #837): the topics with a status, by status. */
     fun board(opening: Int? = null, adding: Boolean = false) = nav.present("roomtasks:$id") { RoomTasksSheet(model, opening = opening, adding = adding) }
 
-    fun jump(seq: Int) { scope.launch { model.jump(app.api, seq) } }
+    /** A topic's page (user #568): the message it hangs from, its replies, and a box to answer in it. */
+    fun topic(n: Int, at: Int? = null) = nav.push("roomtopic:$id:$n") { RoomTopicPage(model, n, at) }
+
+    /** To a message by its number (a `#n`, a quote, a search hit): scrolled to, or its topic opened at it. */
+    fun jump(seq: Int) {
+        val api = app.api
+        scope.launch {
+            when (val went = model.go(api, seq, app.rooms.demoTopics[id]?.values?.flatten().orEmpty())) {
+                is RoomPageModel.Went.Topic -> topic(went.n, at = seq)
+                is RoomPageModel.Went.Said -> app.banner = went.words
+                RoomPageModel.Went.Here, RoomPageModel.Went.Late -> Unit
+            }
+        }
+    }
+    // One followed from a topic's page to a message elsewhere: that page and what else is over this one goes.
+    LaunchedEffect(model.following) {
+        val seq = model.following ?: return@LaunchedEffect
+        model.following = null
+        nav.backTo("room:$id")
+        jump(seq)
+    }
 
     fun search() = nav.present("roomsearch:$id") { RoomSearchSheet(model) { seq -> jump(seq) } }
-
-    /** A topic's page (user #568): the message it hangs from, its replies, and a box to answer in it. */
-    fun topic(n: Int) = nav.push("roomtopic:$id:$n") { RoomTopicPage(model, n) }
 
     /** The room's topics, listed (user #833): one opened from there goes back to the list. */
     fun topicList() = nav.push("roomtopiclist:$id") { RoomTopicListPage(model) { n -> topic(n) } }
@@ -223,9 +241,10 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     LaunchedEffect(detail != null) {
         if (detail == null || opened) return@LaunchedEffect
         opened = true
-        openSeq?.let { model.jump(app.api, it) }
+        // One in a topic: the topic opened at it, not the room's talk searched for it.
+        if (openTopicAt == null || openTopicAt == openSeq) openSeq?.let { jump(it) }
         openCard?.let { members(it) }
-        openTopicAt?.let { topic(it) }
+        openTopicAt?.let { topic(it, at = openSeq) }
     }
 
     // The sample screens that open on one of the room's sheets (`roomtasks`, `roomfiles`, `roommembers`).
@@ -387,12 +406,14 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         ErrorText(model.error, { model.error = null }, Modifier.padding(horizontal = Theme.Space.l, vertical = 6.dp))
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (!classic) Scanlines(Modifier.fillMaxSize())
-            if (detail != null) {
+            // `#1572` in what is said, a link to it (lead #4183).
+            val known = remember(detail?.room?.lastSeq, model.shown) { detail?.let { d -> RoomRefs.Known(d.room.lastSeq, model.shown.filter { it.deleted }.map { it.seq }.toSet()) } }
+            if (detail != null) RoomRefTaps(known, ::jump) {
                 Timeline(
                     // The user's own face opens the choice of their avatar (the Mac's, user #495); another's, its card.
                     detail, model, openCard = { if (it == RoomSeat.you) nav.present("roomavatar:$id:you") { RoomAvatarSheet(model, RoomSeat.you) } else members(it) }, reply = { model.replyTo = it; runCatching { focus.requestFocus() } },
                     mention = ::mention, showMenu = { menu = it }, jump = ::jump, older = { scope.launch { model.loadOlder(app.api) } },
-                    openTopic = ::topic,
+                    openTopic = { topic(it) },
                 )
             }
         }

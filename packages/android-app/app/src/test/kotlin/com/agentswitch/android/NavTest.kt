@@ -24,4 +24,20 @@ class NavTest {
         nav.close("terminal/old")
         assertEquals(listOf("terminal/new", "files"), nav.shown())
     }
+
+    @Test
+    fun backToAPageTakesWhatIsOverIt() {
+        val nav = Nav()
+        nav.push("room:r") {}
+        nav.present("roomtasks:r") {}
+        nav.push("roomtopic:r:5") {}
+        nav.backTo("room:r")
+        assertEquals(listOf(true, false, false), nav.stack.map { it.visible.targetState })
+        // One on its way out does not stand for a new one.
+        nav.push("roomtopic:r:5") {}
+        assertTrue(nav.shows("roomtopic:r:5"))
+        // A tab's own page: everything over the tabs.
+        nav.backTo("room:desk")
+        assertTrue(nav.isEmpty)
+    }
 }
