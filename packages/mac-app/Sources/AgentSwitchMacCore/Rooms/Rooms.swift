@@ -587,12 +587,12 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
     public let topic: String
     public let paused: Bool
     public let members: Int
-    public let last: Last?
-    public let unread: Int
+    public internal(set) var last: Last?
+    public internal(set) var unread: Int
     /// One of the unread is for the user: amber.
-    public let forYou: Bool
+    public internal(set) var forYou: Bool
     /// Sessions have exchanged this many messages with no word from the user (§7); nil under the room's limit.
-    public let rounds: Int?
+    public internal(set) var rounds: Int?
     /// The sessions seated here, by terminal: a session sits in one room at a time.
     public let terminals: [String]
     /// How many things in it wait on the user's hand (等你处理, `GET /rooms/attention`).
@@ -606,7 +606,7 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
     /// Pinned by the user (user #371): listed first, the latest pinned first; the service sorts them.
     public let pinned: Bool
     /// When its messages were cleared, and up to which (`Room.Head.cleared`).
-    public let cleared: RoomCleared?
+    public internal(set) var cleared: RoomCleared?
     public var clearedSeq: Int? { cleared?.seq }
 
     private enum CodingKeys: String, CodingKey { case id, name, topic, paused, members, last, unread, forYou, rounds, terminals, attention, desk, byDesk, working, pinnedAt, cleared }
@@ -657,7 +657,7 @@ public struct RoomTask: Decodable, Equatable, Sendable, Identifiable {
     /// How it ended, in a line.
     public let note: String?
     /// The topic it is talked in: the seq of the message that added it (user #633, tasks as topics).
-    public let topic: Int?
+    public internal(set) var topic: Int?
 
     public var id: Int { n }
     public var name: String { "T\(n)" }
@@ -1010,7 +1010,7 @@ public struct Room: Decodable, Equatable, Sendable {
         /// When it is dissolved by itself, in milliseconds (its lifetime, set by the dispatch; user #252); nil: never.
         public let endsAt: Int64?
         /// When its messages were cleared, and up to which (Clear Messages, user #4555); nil: never.
-        public let cleared: RoomCleared?
+        public internal(set) var cleared: RoomCleared?
         public var clearedSeq: Int? { cleared?.seq }
     }
 
@@ -1028,14 +1028,14 @@ public struct Room: Decodable, Equatable, Sendable {
     public static func roundsSays(_ n: Int) -> String { "这里的会话已经连续往返 \(n) 次，没有你参与。没有中断它们。" }
 
     public let notes: RoomNotes?
-    public let tasks: [RoomTask]
+    public internal(set) var tasks: [RoomTask]
     /// What members say they are changing now.
     public let claims: [RoomClaim]
     /// Who has read which message: message number → the members that were given it whole or read it themselves.
     public let reads: [String: [String]]
     /// The room's shared folder on its node; nil from a service that has none.
     public let folder: String?
-    public let room: Head
+    public internal(set) var room: Head
     public let seats: [RoomSeat]
     public private(set) var messages: [RoomMessage]
     /// Message number → handle → where it is.
@@ -1047,11 +1047,11 @@ public struct Room: Decodable, Equatable, Sendable {
     /// What is on the room's stage (user #368), the latest put up last.
     public let stage: [StageItem]
     /// The room's topics, by the number of the message each hangs from (user #568).
-    public let topics: [Int: RoomTopicInfo]
+    public internal(set) var topics: [Int: RoomTopicInfo]
     /// The room's chains of answers no topic hangs from, by the message each begins with (user #1508: 有回复的消息就算
     /// 一个话题; lead #1514): listed with the topics, opened as one — all of them said in the room. A service before
     /// it: none.
-    public let threads: [Int: RoomTopicInfo]
+    public internal(set) var threads: [Int: RoomTopicInfo]
 
     private enum CodingKeys: String, CodingKey { case room, seats, messages, receipts, notes, tasks, claims, folder, reads, taskStats, stage, topics, threads }
 
@@ -1789,7 +1789,7 @@ public extension DaemonClient {
     /// 撤回 (user #288): the message is deleted, its sender taken back to before it sent it and each member that had it
     /// to before it was given it (Claude Code's only); the others are told to leave it aside. Who could not be.
     func recallMessage(_ seq: Int, in room: String) async throws -> [(handle: String, why: String)] {
-        let data = try await call("DELETE", "/rooms/\(DaemonClient.segment(room))/messages/\(seq)?rewind=1", timeout: 120)
+        let data = try await call("DELETE", "/rooms/\(DaemonClient.segment(room))/messages/\(seq)?rewind=1", timeout: 900)
         let rows = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["rewound"] as? [[String: Any]] ?? []
         return rows.compactMap { r in
             guard (r["ok"] as? Bool) != true, let h = r["handle"] as? String else { return nil }

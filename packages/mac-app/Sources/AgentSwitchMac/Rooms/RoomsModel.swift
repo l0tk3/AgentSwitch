@@ -348,7 +348,9 @@ final class RoomsModel {
         // "Nothing new" counts as an answer; a failure says nothing (as before).
         guard let reply = try? await Optional(client().followedTopics(version: followedVersion)), asks.take(ask, for: "followed"), let answer = reply else { return }
         followedVersion = answer.version
-        if answer.value != followed { followed = answer.value }
+        // Those of messages cleared since it was asked are not told of again.
+        let left = clearings.left(answer.value)
+        if left != followed { followed = left }
     }
 
     /// A followed topic taken from the list: its channel, the topic open at the side.
@@ -369,15 +371,17 @@ final class RoomsModel {
     func reply(in topic: FollowedTopic, _ text: String) async -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !demo else { return false }
+        let at = at(topic.room)
         do {
             try await client().say(text, topic: topic.n, in: topic.room)
+            guard still(at) else { return true }
             problem = nil
             followedVersion = nil
             await loadFollowed()
             if selected == topic.room { await load() }
             return true
         } catch {
-            problem = Self.say(error)
+            if still(at) { problem = Self.say(error) }
             return false
         }
     }
@@ -443,6 +447,7 @@ final class RoomsModel {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard searchAsks else { found = []; return }
         let asked = (q, searchFrom, searchSpan, searchReplies)
+        let at = at(id)
         finding = true
         defer { finding = false }
         do {
@@ -457,8 +462,8 @@ final class RoomsModel {
             if let until { answer = answer.filter { Double($0.at) <= until.timeIntervalSince1970 * 1000 } }
             let gone = clearings.upTo(id)
             answer = answer.filter { !RoomClear.gone($0.seq, gone) }
-            if asked == (query.trimmingCharacters(in: .whitespacesAndNewlines), searchFrom, searchSpan, searchReplies) { found = answer }
-        } catch { problem = Self.say(error) }
+            if still(at), selected == id, asked == (query.trimmingCharacters(in: .whitespacesAndNewlines), searchFrom, searchSpan, searchReplies) { found = answer }
+        } catch { if still(at), selected == id { problem = Self.say(error) } }
     }
 
     /// The heights of the timeline's rows as measured (RoomTable), kept while the page lives: a room opened again
@@ -647,7 +652,8 @@ final class RoomsModel {
     func loadAttention() async {
         // Before the page's own task (the preview crashed there): asked again when the rooms read say something waits.
         guard !demo, hasClient else { return }
-        if let items = try? await client().roomAttention() { attention = items }
+        let ask = asks.ask()
+        if let items = try? await client().roomAttention(), asks.take(ask, for: "attention") { attention = clearings.left(items) }
     }
 
     /// An item of 等你处理 taken: its room, then its task, its message, or its member's card.
@@ -745,8 +751,14 @@ final class RoomsModel {
         }
     }
     /// The room whose messages are asked about (`Clear Messages…`): the one it was asked of, whichever is on screen when
-    /// it is answered.
-    var clearing: (id: String, name: String)?
+    /// it is answered. Sent, if at all, to the node it was asked on.
+    struct Clearing { let at: RoomAt; let name: String; let api: DaemonClient }
+    var clearing: Clearing?
+    func askClear(_ room: Room.Head) { clearing = Clearing(at: at(room.id), name: room.name, api: client()) }
+
+    private func at(_ id: String) -> RoomAt { RoomAt(node: nodeId, round: resets, room: id) }
+    /// The node is the one it was then, not left since. Whether the room is on screen is asked apart.
+    private func still(_ at: RoomAt) -> Bool { at.node == nodeId && at.round == resets }
     /// How far each room of this node was cleared, here or on another device.
     @ObservationIgnored private var clearings = RoomClearings()
 
@@ -779,6 +791,7 @@ final class RoomsModel {
         risen = nil
         followed = []
         followedVersion = nil
+        attention = []
         rooms = []
         pictures = [:]
         asked = []
@@ -794,7 +807,9 @@ final class RoomsModel {
         markdownShown = nil
         clearing = nil
         clearings = RoomClearings()
-        recalling = []
+        deletingMessage = nil
+        selection = nil
+        working.forget()
         viewing = nil
     }
 
@@ -828,7 +843,8 @@ final class RoomsModel {
             guard asks.take(ask, for: "") else { return }
             if let answer {
                 listVersion = answer.version
-                if answer.value != rooms { rooms = answer.value }
+                let left = clearings.left(answer.value)
+                if left != rooms { rooms = left }
                 for room in answer.value { cleared(room.clearedSeq, in: room.id) }
             }
             await loadFollowed()
@@ -913,6 +929,7 @@ final class RoomsModel {
         let gone = { (n: Int?) in RoomClear.gone(n, seq) }
         if let had = kept[id], (had.room.room.clearedSeq ?? -1) < seq { kept[id] = nil }
         if gone(drafts[id]?.replyTo) { drafts[id]?.replyTo = nil }
+        rooms = clearings.left(rooms)
         followed.removeAll { $0.room == id && gone($0.n) }
         followedVersion = nil
         attention.removeAll { $0.room == id && gone($0.seq) }
@@ -923,18 +940,26 @@ final class RoomsModel {
         guard id == selected else { return }
         if let room, (room.room.clearedSeq ?? -1) < seq {
             // Emptied at once; the room's next answer has what was said since, and is asked for whole.
-            self.room = room.with(messages: room.messages.filter { !gone($0.seq) })
+            self.room = room.cleared(upTo: seq)
             rows = RoomRow.rows(self.room!, task: taskFilter, byLatestReply: byLatestReply)
             roomVersion = nil
         }
-        if gone(replyTo) { replyTo = nil }
+        if gone(replyTo) { unquote() }
         if gone(openTopic) || gone(topicRoot) { openTopic = nil }
-        if gone(deletingMessage?.seq) { deletingMessage = nil }
+        if gone(deletingMessage?.message.seq) { deletingMessage = nil }
         if let room = self.room, selection?.follow(room) == false { selection = nil }
         if gone(jump) { jump = nil }
         // A search is over with what it found, one still on its way too (`runSearch` leaves out what is gone).
         if gone(opened) || gone(searchReplies) { closeSearch() } else { found.removeAll { gone($0.seq) } }
         viewing = nil
+    }
+
+    /// The quote taken off what is being written, its words left as they are. Not the user's editing: the same draft, on
+    /// its way as this happens, is still let go once it has arrived.
+    private func unquote() {
+        restoringDraft = true
+        defer { restoringDraft = false }
+        replyTo = nil
     }
 
     private static func say(_ error: Error) -> String { (error as? LocalizedError)?.errorDescription ?? String(describing: error) }
@@ -1354,7 +1379,14 @@ final class RoomsModel {
                     drafts[id] = Draft(task: kept.task, edits: kept.edits + 1)
                 }
             } catch {
-                if here() { self.problem = Self.say(error) }
+                // What it answered was cleared meanwhile (409): said in the service's words, the draft kept without the
+                // quote, sent again only by the user (lead #4590).
+                if let reply, let why = RoomClear.refused(answering: reply, error) {
+                    if here() {
+                        if replyTo == reply { unquote() }
+                        problem = why
+                    } else if resets == round, nodeId == node, drafts[id]?.replyTo == reply { drafts[id]?.replyTo = nil }
+                } else if here() { self.problem = Self.say(error) }
             }
             if sends == tag { sending = false }
             guard resets == round else { return }
@@ -1380,24 +1412,47 @@ final class RoomsModel {
         }
     }
 
-    /// The message the user asked to delete, while its confirmation is open.
-    var deletingMessage: RoomMessage?
+    /// The message the user asked to delete, while its confirmation is open: of the room and node it was asked in.
+    struct DeletingMessage { let at: RoomAt; let message: RoomMessage; let api: DaemonClient }
+    var deletingMessage: DeletingMessage?
+    func askDelete(_ message: RoomMessage) { if let id = selected { deletingMessage = DeletingMessage(at: at(id), message: message, api: client()) } }
 
     /// 删除消息 (user #278); `tell`: those who had it already are told to leave it aside.
-    func delete(message seq: Int, tell: Bool) {
-        guard let id = selected else { return }
+    func delete(_ asked: DeletingMessage, tell: Bool) {
         deletingMessage = nil
-        act { client in try await client.deleteMessage(seq, in: id, tell: tell) }
+        guard selected == asked.at.room else { return }
+        once(asked.at, by: asked.api) { try await $0.deleteMessage(asked.message.seq, in: asked.at.room, tell: tell) } done: { Self.failed($0) }
+    }
+
+    /// 撤回 (user #288): deleted, and its sender and those who had it taken back to before it (Claude Code's). Who
+    /// could not be is said.
+    func recall(_ asked: DeletingMessage) {
+        deletingMessage = nil
+        guard selected == asked.at.room else { return }
+        once(asked.at, by: asked.api, goingBack: true) { try await $0.recallMessage(asked.message.seq, in: asked.at.room) } done: { answer in
+            switch answer {
+            case .success(let missed): return Self.notBack(missed)
+            case .failure(DaemonError.unreachable): return RoomSelection.unsureBack
+            case .failure(let error): return Self.say(error)
+            }
+        }
     }
 
     // several at once (user #4561)
     /// The messages chosen, while they are being chosen (`Select`); nil: not choosing.
-    var selection: RoomSelection? { didSet { if selection == nil { deletingSelected = nil } } }
-    /// The way asked about, of the messages chosen.
-    var deletingSelected: RoomSelection.Way?
-    /// The rooms of this node whose members are going back now: nothing else is deleted or cleared there meanwhile.
-    private(set) var recalling: Set<String> = []
-    var isRecalling: Bool { selected.map(recalling.contains) ?? false }
+    var selection: RoomSelection? { didSet { if deletingSelected != nil, selection != deletingSelected?.chosen { deletingSelected = nil } } }
+    /// The way asked about, and the messages it was asked of: these are deleted, or none.
+    struct DeletingSelected { let at: RoomAt; let way: RoomSelection.Way; let chosen: RoomSelection; let api: DaemonClient }
+    var deletingSelected: DeletingSelected?
+    func askDeleteSelected(_ way: RoomSelection.Way) {
+        guard let id = selected, let chosen = selection, chosen.count > 0 else { return }
+        deletingSelected = DeletingSelected(at: at(id), way: way, chosen: chosen, api: client())
+    }
+
+    /// The rooms of this node being deleted from, recalled in or cleared now: one such at a time in each.
+    private var working = RoomLocks()
+    /// The members of the room shown are going back now: nothing else is deleted or cleared there meanwhile.
+    var isRecalling: Bool { working.goingBack(selected) }
 
     /// A message chosen, or not any more; the first begins the choosing.
     func select(_ message: RoomMessage) {
@@ -1406,36 +1461,53 @@ final class RoomsModel {
     }
 
     /// The messages chosen deleted in the way asked. Sent once: with no answer it is said so, never sent again.
-    func deleteSelected(_ way: RoomSelection.Way) {
-        guard let id = selected, let chosen = selection, chosen.count > 0, !recalling.contains(id) else { return }
-        selection = nil
-        guard !demo else { return }
-        let api = client(), node = nodeId, round = resets
-        if way == .rewind { recalling.insert(id) }
-        Task {
-            var said: String?
-            do {
-                let missed = try await api.deleteMessages(chosen.seqs, way, in: id)
-                if !missed.isEmpty { said = NotRewound(text: missed.map { "@\($0.handle)：\($0.why)" }.joined(separator: "；")).errorDescription }
-            } catch { said = RoomSelection.why(error, way) }
-            guard resets == round, nodeId == node else { return }
-            recalling.remove(id)
-            // Refused, nothing done: still chosen, to try again.
-            if let said, said.hasPrefix(RoomSelection.not), selected == id, selection == nil, !searching { selection = chosen }
-            problem = said
-            await load()
+    func deleteSelected(_ asked: DeletingSelected) {
+        deletingSelected = nil
+        // Others are chosen by now, or another room is shown: what the question said is not so any more.
+        guard selected == asked.at.room, selection == asked.chosen else { return }
+        let opening = roomOpenings
+        let sent = once(asked.at, by: asked.api, goingBack: asked.way == .rewind) { try await $0.deleteMessages(asked.chosen.seqs, asked.way, in: asked.at.room) } done: { [self] answer in
+            guard case .failure(let error) = answer else { return Self.notBack((try? answer.get()) ?? []) }
+            let said = RoomSelection.why(error, asked.way)
+            // Refused, nothing done: still chosen, to try again; not those cleared meanwhile.
+            var chosen = asked.chosen
+            if said.hasPrefix(RoomSelection.not), roomOpenings == opening, selection == nil, !searching, let room, chosen.follow(room) { selection = chosen }
+            return said
         }
+        if sent { selection = nil }
     }
 
-    /// 撤回 (user #288): deleted, and its sender and those who had it taken back to before it (Claude Code's). Who
-    /// could not be is said (they were told to leave it aside instead).
-    func recall(message seq: Int) {
-        guard let id = selected else { return }
-        deletingMessage = nil
-        act { client in
-            let missed = try await client.recallMessage(seq, in: id)
-            if !missed.isEmpty { throw RoomsModel.NotRewound(text: missed.map { "@\($0.handle)：\($0.why)" }.joined(separator: "；")) }
+    /// Done to a room's messages where it was asked, once, and nothing else of the kind there meanwhile. `done`: what came
+    /// of it, only while the node is still the one asked; its words are shown. False: not sent.
+    @discardableResult
+    private func once<T: Sendable>(_ at: RoomAt, by api: DaemonClient, goingBack: Bool = false, _ what: @escaping @Sendable (DaemonClient) async throws -> T,
+                                   done: @escaping (Result<T, Error>) -> String?) -> Bool {
+        guard !demo, still(at) else { return false }
+        guard let key = working.take(at.room, goingBack: goingBack) else {
+            problem = "这个群里正在删除或退回，等它完成再试"
+            return false
         }
+        let name = rooms.first { $0.id == at.room }?.name ?? at.room
+        Task {
+            let answer: Result<T, Error>
+            do { answer = .success(try await what(api)) } catch { answer = .failure(error) }
+            guard still(at) else { return }
+            working.release(at.room, key)
+            let said = done(answer)
+            // Another room is shown by now: told whose it is, and what is said of that one is left.
+            if selected == at.room { problem = said } else if let said { problem = "“\(name)”：\(said)" }
+            await load()
+        }
+        return true
+    }
+
+    private static func failed(_ answer: Result<Void, Error>) -> String? {
+        if case .failure(let error) = answer { say(error) } else { nil }
+    }
+
+    /// The members that could not go back, and why; nil: all did.
+    private static func notBack(_ missed: [(handle: String, why: String)]) -> String? {
+        missed.isEmpty ? nil : "这些成员没能退回：" + missed.map { "@\($0.handle)：\($0.why)" }.joined(separator: "；")
     }
 
     /// The mark on a seat's face is seen.
@@ -1461,19 +1533,17 @@ final class RoomsModel {
         act { _ = try await $0.putRewindFiles(seat: handle, in: id, force: force) }
     }
 
-    private struct NotRewound: LocalizedError { let text: String; var errorDescription: String? { "这些成员没能退回：\(text)" } }
-
     private struct Missed: LocalizedError { let text: String; var errorDescription: String? { "没戳到 \(text)" } }
 
     private func act(_ what: @escaping (DaemonClient) async throws -> Void) {
         guard !demo else { return }
+        let api = client(), node = nodeId, round = resets
         Task {
-            do {
-                try await what(client())
-                problem = nil
-            } catch {
-                self.problem = Self.say(error)
-            }
+            var said: String?
+            do { try await what(api) } catch { said = Self.say(error) }
+            // The node left meanwhile: its answer is not the one's shown now.
+            guard resets == round, nodeId == node else { return }
+            problem = said
             await load()
         }
     }
@@ -1684,14 +1754,14 @@ final class RoomsModel {
     /// `Export First…`: the panel once the question it was asked from has closed. Opened as that one closes, the two hold
     /// each other: the question stays up under the panel.
     func exportFirst() {
-        guard let id = clearing?.id else { return }
+        guard let at = clearing?.at else { return }
         clearing = nil
         Task {
             for _ in 0..<40 {
                 try? await Task.sleep(for: .milliseconds(50))
                 if !NSApp.windows.contains(where: { $0.attachedSheet != nil }) { break }
             }
-            if selected == id { exportRoom() }
+            if still(at), selected == at.room { exportRoom() }
         }
     }
 
@@ -1852,18 +1922,14 @@ final class RoomsModel {
     }
 
     /// `Clear Messages…` answered: the room it was asked of, on the node it is on.
-    func clearMessages(of id: String) {
+    func clearMessages(_ asked: Clearing) {
         clearing = nil
-        guard !demo else { return }
-        let api = client(), node = nodeId, round = resets
-        Task {
-            var said: String?, upTo: Int?
-            do { upTo = try await api.clearRoom(id)?.seq } catch { said = RoomClear.why(error) }
-            guard resets == round, nodeId == node else { return }
+        once(asked.at, by: asked.api) { try await $0.clearRoom(asked.at.room) } done: { [self] answer in
+            switch answer {
             // Emptied by the answer itself: the room read again may not come.
-            cleared(upTo, in: id)
-            problem = said
-            await load()
+            case .success(let upTo): cleared(upTo?.seq, in: asked.at.room); return nil
+            case .failure(let error): return RoomClear.why(error)
+            }
         }
     }
 

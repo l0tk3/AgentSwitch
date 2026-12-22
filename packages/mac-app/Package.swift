@@ -19,5 +19,7 @@ let package = Package(
         // SwiftUI menu-bar app. `swift run AgentSwitchMac` for development; the shipped .app comes from project.yml.
         .executableTarget(name: "AgentSwitchMac", dependencies: ["AgentSwitchMacCore", .product(name: "SwiftTerm", package: "SwiftTerm")]),
         .testTarget(name: "AgentSwitchMacCoreTests", dependencies: ["AgentSwitchMacCore"]),
+        // The pages' models as they are, against a made-up service: what lands after the page went elsewhere.
+        .testTarget(name: "AgentSwitchMacTests", dependencies: ["AgentSwitchMac", "AgentSwitchMacCore"]),
     ]
 )

@@ -321,30 +321,31 @@ private struct RoomsColumns: View {
         // right where the list was (review #2960: it lay under it).
         .onChange(of: model.card) { _, card in if card != nil { state.roomsMembersOver = false } }
         .overlay { if model.sheet != nil { sheet } }
-        .confirmationDialog("删除 #\(model.deletingMessage?.seq ?? 0)？", isPresented: Binding(get: { model.deletingMessage != nil }, set: { if !$0 { model.deletingMessage = nil } }), presenting: model.deletingMessage) { message in
-            Button("Delete", role: .destructive) { model.delete(message: message.seq, tell: false) }
+        .confirmationDialog("删除 #\(model.deletingMessage?.message.seq ?? 0)？", isPresented: Binding(get: { model.deletingMessage != nil }, set: { if !$0 { model.deletingMessage = nil } }), presenting: model.deletingMessage) { asked in
+            let message = asked.message
+            Button("Delete", role: .destructive) { model.delete(asked, tell: false) }
             if message.to.contains(where: { $0 != Room.you }) {
-                Button("Delete and Tell Members") { model.delete(message: message.seq, tell: true) }
+                Button("Delete and Tell Members") { model.delete(asked, tell: true) }
             }
             if let room = model.room, RoomSelection(message).ways(in: room).contains(.rewind) {
-                Button("Recall and Rewind Members") { model.recall(message: message.seq) }
+                Button("Recall and Rewind Members") { model.recall(asked) }
             }
-        } message: { message in
-            Text(model.room.map { RoomSelection(message).ways(in: $0).count > 1 } ?? false
+        } message: { asked in
+            Text(model.room.map { RoomSelection(asked.message).ways(in: $0).count > 1 } ?? false
                  ? "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到。「Delete and Tell Members」会发一句让已收到的成员忽略它。「Recall and Rewind Members」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动；Claude Code、Codex、pi 会在新终端里接着跑，OpenCode 原地退回），其余的成员发一句让它们忽略。"
                  : "文字和附件链接会删掉，原位置留「这条消息已删除」。")
         }
         .sheet(isPresented: Binding(get: { model.filesBack != nil }, set: { if !$0 { model.filesBack = nil } })) {
             if let back = model.filesBack { FilesBackSheet(handle: back.handle, files: back.files, put: { model.putFilesBack(back.handle, force: $0) }, cancel: { model.filesBack = nil }) }
         }
-        .confirmationDialog(model.selection.flatMap { s in model.deletingSelected.map(s.question) } ?? "", isPresented: Binding(get: { model.deletingSelected != nil }, set: { if !$0 { model.deletingSelected = nil } }), presenting: model.deletingSelected) { way in
-            Button(RoomSelectionBar.word(way), role: .destructive) { model.deleteSelected(way) }
-        } message: { way in
-            if let room = model.room, let selection = model.selection { Text(selection.says(way, in: room)) }
+        .confirmationDialog(model.deletingSelected.map { $0.chosen.question($0.way) } ?? "", isPresented: Binding(get: { model.deletingSelected != nil }, set: { if !$0 { model.deletingSelected = nil } }), presenting: model.deletingSelected) { asked in
+            Button(RoomSelectionBar.word(asked.way), role: .destructive) { model.deleteSelected(asked) }
+        } message: { asked in
+            if let room = model.room { Text(asked.chosen.says(asked.way, in: room)) }
         }
-        .confirmationDialog(RoomClear.question(model.clearing?.name ?? ""), isPresented: Binding(get: { model.clearing != nil }, set: { if !$0 { model.clearing = nil } }), presenting: model.clearing) { room in
-            Button("Clear Messages", role: .destructive) { model.clearMessages(of: room.id) }
-            if room.id == model.selected { Button("Export First…") { model.exportFirst() } }
+        .confirmationDialog(RoomClear.question(model.clearing?.name ?? ""), isPresented: Binding(get: { model.clearing != nil }, set: { if !$0 { model.clearing = nil } }), presenting: model.clearing) { asked in
+            Button("Clear Messages", role: .destructive) { model.clearMessages(asked) }
+            if asked.at.room == model.selected { Button("Export First…") { model.exportFirst() } }
         } message: { _ in
             Text(RoomClear.says)
         }
@@ -1148,7 +1149,7 @@ private struct RoomView: View {
                 if room.room.endsAt != nil { Button("Cancel Auto-Dissolve") { model.keepRoom() } }
                 Divider()
                 // All that was said, the room kept (user #4555).
-                Button("Clear Messages…", role: .destructive) { model.clearing = (room.room.id, room.room.name) }.disabled(model.isRecalling)
+                Button("Clear Messages…", role: .destructive) { model.askClear(room.room) }.disabled(model.isRecalling)
                 // 解散 (user #230); not the 调度台, which goes with the dispatch turned off.
                 if room.room.desk != true {
                     Button("Dissolve Channel…", role: .destructive) { model.deleting = true }
@@ -1245,6 +1246,7 @@ private struct RoomView: View {
         if m.alsoRoom, let n = m.topic { a.fromTopic = RoomTopicPeek.title(room.messages.first { $0.seq == n }, n: n, room: room) }
         a.openTopic = { model.openTopic = model.topicFor($0) }
         a.select = model.isRecalling ? nil : { model.select($0) }
+        if model.isRecalling { a.delete = nil }
         a.chosen = model.selection.map { $0.has(m.seq) }
         if model.openTopic == m.seq { a.lit = true }
         return a
@@ -1253,7 +1255,7 @@ private struct RoomView: View {
     private func actions(_ row: RoomRow) -> RoomRowActions {
         let key = "\(room.room.id)#\(row.id)"
         return dressed(row, RoomRowActions(card: { if $0 == Room.you { model.chooseAvatar($0) } else { model.card = $0 } }, reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
-                              jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.deletingMessage = $0 }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showFrom($0) },
+                              jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showFrom($0) },
                               opened: model.openedMessages.contains(key), setOpened: { open in if open { model.openedMessages.insert(key) } else { model.openedMessages.remove(key) } }).withFiles(of: model))
     }
 
@@ -1352,7 +1354,7 @@ private struct RoomView: View {
                         ForEach(shown) { row in
                             if let day = row.day { RoomDayLine(day: day) }
                             RoomMessageRow(row: row, room: room, actions: dressed(row, RoomRowActions(card: { if $0 == Room.you { model.chooseAvatar($0) } else { model.card = $0 } }, reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
-                                                                                       jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.deletingMessage = $0 }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showFrom($0) }).withFiles(of: model)))
+                                                                                       jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showFrom($0) }).withFiles(of: model)))
                                 .opacity(awaited(row.id) ? 0 : 1)
                                 .id(row.id)
                         }
@@ -1496,7 +1498,7 @@ struct RoomSelectionBar: View {
 
     @ViewBuilder private var ways: some View {
         ForEach(selection.ways(in: room), id: \.self) { way in
-            Button { model.deletingSelected = way } label: { BracketLabel(word: Self.word(way) + "…").fixedSize() }
+            Button { model.askDeleteSelected(way) } label: { BracketLabel(word: Self.word(way) + "…").fixedSize() }
                 .buttonStyle(BracketButtonStyle(role: .destructive)).disabled(selection.count == 0)
         }
     }

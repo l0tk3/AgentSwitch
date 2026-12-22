@@ -23,6 +23,13 @@ public enum RoomClear {
         }
     }
 
+    /// Whether the service refused a message because what it answers, `n`, was cleared: in its own words for the user,
+    /// which name it. Any other 409 is not that.
+    public static func refused(answering n: Int, _ error: Error) -> String? {
+        guard case .http(status: 409, let why)? = error as? DaemonError, why.contains("#\(n) 已随群消息一起清空") else { return nil }
+        return why
+    }
+
     /// Whether message `n` was taken away by a clearing up to `cleared`; nil: never cleared.
     public static func gone(_ n: Int?, _ cleared: Int?) -> Bool {
         guard let n, let cleared else { return false }
