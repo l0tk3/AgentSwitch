@@ -553,9 +553,9 @@ class AppModel(
         val seen = if (looking) viewedTerminal else null
         for (terminal in fresh) if (terminal.id != seen) notifier?.post(terminal.id, "${terminal.noticeName} · Needs You", terminal.noticeWait)
         // A turn's end is told from `/live`'s ends, which say how it went — asked at once, before the following ends
-        // with the last terminal's rest (`syncLive`). Without `/live`, from a working terminal gone idle, with no sound.
+        // with the last terminal's rest or exit (`syncLive`). Without `/live`, from a working terminal gone idle, with no sound.
         val done = terminalDone.newlyDone(terminals.terminals)
-        turnEnds.rested(done.map { it.id }, System.currentTimeMillis())
+        turnEnds.look(terminals.terminals, System.currentTimeMillis())
         if (!rooms.liveUnsupported && turnEnds.waits(System.currentTimeMillis())) refreshLive()
         if (asked != session) return
         if (rooms.liveUnsupported && !looking) for (terminal in done) notifier?.post(terminal.id, "${terminal.noticeName} · Done", "这一轮结束了", ring = false)

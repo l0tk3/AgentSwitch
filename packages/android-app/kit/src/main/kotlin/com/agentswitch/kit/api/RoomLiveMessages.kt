@@ -1,5 +1,6 @@
 package com.agentswitch.kit.api
 
+import com.agentswitch.kit.feed.waitsForYou
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -86,7 +87,7 @@ class RoomLiveMessages {
  * #2052, user #2235): each once; not one a room's message started; what is there at the first read is not news, but for
  * a terminal seen at work before. Several at once are all told: a notification each, where the island shows one.
  *
- * It also knows the terminals seen to come to rest whose end the Mac has not said yet: one that went wrong is kept back
+ * It also knows the terminals seen to come to rest, or to exit, whose end the Mac has not said yet: one that went wrong is kept back
  * for some seconds while the Mac looks whether to try again. [waits] is true for a little while then, so that the phone
  * does not stop following just before.
  */
@@ -95,8 +96,17 @@ class TurnEnds {
     private val owed = HashMap<String, Long>()
     private var started = false
 
-    /** These terminals were at work and rest now (`TerminalDoneTracker`); `now`: the phone's clock. */
-    fun rested(ids: List<String>, now: Long) { for (id in ids) owed[id] = now }
+    /** Those in a turn at the last look: at work, or waiting for the user in the middle of it. */
+    private var busy: Set<String> = emptySet()
+
+    /**
+     * The terminals as they are now; `now`: the phone's clock. An end is owed of one in a turn at the last look that
+     * rests or has exited since — a process that ends in its turn ends that badly (review #4222).
+     */
+    fun look(terminals: List<TerminalInfo>, now: Long) {
+        for (t in terminals) if (t.id in busy && (t.status == TerminalStatus.Exited || (t.status == TerminalStatus.Idle && !t.waitsForYou))) owed[t.id] = now
+        busy = terminals.filter { it.status == TerminalStatus.Working || (it.waitsForYou && it.status != TerminalStatus.Exited) }.map { it.id }.toSet()
+    }
 
     fun receive(feed: LiveRooms): List<LiveRooms.End> {
         val told = ArrayList<LiveRooms.End>()
