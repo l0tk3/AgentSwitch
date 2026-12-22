@@ -548,6 +548,13 @@ async function main(): Promise<void> {
         }
         return;
       }
+      // The user's Retry of a failed turn (review #4315): the same look, and the host is told which it was.
+      if (typeof c.retry === "string" && typeof c.ask === "string") {
+        const why = typed ? "draft" : running || exiting || queue.length || early.length || !c.retry.trim() ? "busy" : null;
+        if (!why) { line(`${BOLD}›${OFF} ${plain(c.retry, 2000)}`); void turn(c.retry); }
+        void tell("AcpRetry", { ask: c.ask, ok: !why, ...(why ? { why } : {}) });
+        return;
+      }
       if (typeof c.model === "string") await setOption("model", c.model);
       if (typeof c.effort === "string") await setOption("effort", c.effort);
       // (How it asks is set when the terminal is opened and not here: what can be written into a terminal must not

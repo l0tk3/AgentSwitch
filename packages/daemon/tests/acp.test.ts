@@ -285,6 +285,18 @@ describe("a terminal over ACP, through the service", () => {
     await until(() => host.lastTurn(id)?.ok === false && info().status === "idle");
     expect(JSON.stringify(host.lastTurn(id))).toContain("E400");
     expect(JSON.stringify(host.lastTurn(id))).not.toContain("Internal error");
+    // Retry (review #4315): never with what is typed and not sent, which only the driver knows of; once that is gone, once.
+    const retry = () => call("POST", `/terminals/${id}/retry`, { session: "acp-session-1", failedAt: host.lastTurn(id)!.at });
+    host.write(id, "MY-DRAFT");
+    await until(() => screen().includes("MY-DRAFT"));
+    expect(await retry()).toMatchObject({ status: 409, json: { code: "blocked", error: "输入框里有字" } });
+    expect(host.lastTurn(id)?.ok).toBe(false);
+    host.write(id, "\x7f".repeat(8));
+    const both = await Promise.all([retry(), retry()]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+    await until(() => host.lastTurn(id)?.ok === true && info().status === "idle");
+    expect(screen()).toContain("Hello: continue");
+    expect(screen()).not.toContain("DRAFTcontinue");
     await say("hello again");
     await until(() => host.lastTurn(id)?.ok === true && screen().includes("hello again"));
     await say("softfail");

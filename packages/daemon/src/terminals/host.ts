@@ -294,7 +294,7 @@ export type Companion = {
   sayState?(): "ready" | "sending" | "failed" | "none";
   /** A text for the session the program is on, as a message to it, where the companion's server takes one
    *  (OpenCode's `prompt`: it starts a turn, or is taken after the one at work). False: it has no session yet. */
-  say?(text: string): Promise<boolean>;
+  say?(text: string, session?: string): Promise<boolean>;
   /** How a switch of the agent's own stands for the session the program is on, where the terminal has it (Codex's
    *  Daybreak, read from its server). The switch itself is turned in the program, by its own command. */
   daybreak?(session?: string | null): Promise<boolean>;
@@ -540,7 +540,7 @@ type Listener = (ev: TerminalEvent) => void;
 /** How a terminal's turn ended: `line` is the agent's last answer (its start), the error, or the exit. */
 /** `byRoom`: a room's message started the turn, as it was when the turn ended (review #2074: asked later, the user's
  *  next prompt or the next message given had changed it). */
-export type TurnEnd = { readonly at: number; readonly ok: boolean; readonly line: string; readonly byRoom?: boolean; /** True while AgentSwitch is waiting to auto-retry or running its one automatic retry (user #2753). */ readonly retrying?: true };
+export type TurnEnd = { readonly at: number; readonly ok: boolean; readonly line: string; readonly byRoom?: boolean; /** The session it was a turn of, and its number (`Session.turnSeq`): a Retry is of that one only (review #4318). */ readonly session?: string | null; readonly turn?: number; /** True while AgentSwitch is waiting to auto-retry or running its one automatic retry (user #2753). */ readonly retrying?: true };
 /** One in-flight automatic retry attempt ("重试票", lead #2826): created when an attributable transient failure is
  *  eligible for auto-retry; every exit (cancel, send-failed, start-timeout, abort, 2nd failure, success, drop) settles
  *  through `settleRetryTicket` so `retrying` is stripped and deferred `opts.failed` fires at most once. */
@@ -816,6 +816,8 @@ export const RETRY_TEXT = "continue";
 /** A second Retry of one failure within this long is the same press come twice (the Mac's and a phone's): the agent
  *  has not said yet that it began. */
 const RETRY_AGAIN_MS = 10_000;
+/** How long the ACP driver has to say whether it took a Retry; one from before 2026-12-22 never says. */
+const ACP_RETRY_MS = 4_000;
 
 const TYPING_ONLY_SAY_BLOCKS: ReadonlySet<string> = new Set([
   SAY_BLOCK_REASONS.unsupported,
@@ -1352,6 +1354,10 @@ class Session {
   lastTurn: TurnEnd | null = null;
   /** The failure last tried again by the user (`retryFailed`): its turn's end, and when. */
   retried: { readonly end: number; readonly at: number } | null = null;
+  /** A Retry on its way to the agent's own server or driver: no second one before that is answered, however long. */
+  retrySending = false;
+  /** The Retry the ACP driver was asked for and has not answered: its number, and who waits. */
+  acpRetry: { readonly ask: string; readonly answer: (why: string | null) => void } | null = null;
   /** The screen whose size the terminal has (the last one a user acted on); null: none said, or it left. */
   sizedBy: string | null = null;
   /** Screens following the stream, by their id: the size goes back when its owner's last stream ends. */
@@ -2464,6 +2470,11 @@ export class TerminalHost {
         this.settleRetryTicket(s, "send-failed", false);
         return null;
       }
+      // ACP driver's answer to a Retry of the user's (`askAcpRetry`).
+      case "AcpRetry": {
+        if (s.acpRetry && p.ask === s.acpRetry.ask) s.acpRetry.answer(p.ok === true ? null : p.why === "draft" ? SAY_BLOCK_REASONS.draft : SAY_BLOCK_REASONS.working);
+        return null;
+      }
       // What it is writing: its extension's pieces of the part being written, the text so far; `done` once its
       // message ends (docs/simple-view-v0.md §5.14).
       case "PiWriting":
@@ -2672,42 +2683,61 @@ export class TerminalHost {
   }
 
   /** The user's Retry of a failed turn (review #4301): `RETRY_TEXT` given to the agent only if what the user saw still
-   *  stands — the same session, its last turn still the failure that ended at `failedAt` — and nothing is in the way:
+   *  stands — the session it failed in, no turn begun since the one that ended at `failedAt` — and nothing is in the way:
    *  looked at here, right before it is written, since a screen's copy is always a little old. Unlike a room's message,
    *  text in the input holds it back whatever the setting says: Enter would send the user's unsent words. Null: given;
    *  else why not. */
   async retryFailed(id: string, seen: { readonly session: string | null; readonly failedAt: number }): Promise<{ readonly code: "changed" | "blocked"; readonly why: string } | null> {
     const s = this.sessions.get(id);
     if (!s) return { code: "blocked", why: SAY_BLOCK_REASONS.exited };
-    const look = (): { readonly code: "changed" | "blocked"; readonly why: string } | null => {
-      if (this.sessions.get(id) !== s) return { code: "blocked", why: SAY_BLOCK_REASONS.exited };
-      const state = this.stateBlockReason(s);
-      if (state) return { code: "blocked", why: state };
-      const turn = s.lastTurn;
-      if ((s.agentSessionId ?? null) !== seen.session || !turn || turn.ok || turn.at !== seen.failedAt) return { code: "changed", why: "这次失败已经过去了" };
-      if (s.retried?.end === turn.at && this.o.now() - s.retried.at < RETRY_AGAIN_MS) return { code: "changed", why: "已经重试过了" };
-      return null;
-    };
-    const first = look();
-    if (first) return first;
-    const end = seen.failedAt;
+    const state = this.stateBlockReason(s);
+    if (state) return { code: "blocked", why: state };
+    const turn = s.lastTurn;
+    const same = turn && !turn.ok && turn.at === seen.failedAt && turn.turn === s.turnSeq && turn.session === seen.session && (s.agentSessionId ?? null) === seen.session;
+    if (!same) return { code: "changed", why: "这次失败已经过去了" };
+    if (s.retrySending || (s.retried?.end === turn.at && this.o.now() - s.retried.at < RETRY_AGAIN_MS)) return { code: "changed", why: "已经重试过了" };
+    const take = (): void => { s.retried = { end: seen.failedAt, at: this.o.now() }; this.byPerson(id, { plain: true }); };
+    // By its own server, to the session the user saw and no other. Not typed in when that fails: a server that took it
+    // and was slow to say so would have it twice.
     if (s.companion?.say) {
       if (this.choicesNow(s)) return { code: "blocked", why: SAY_BLOCK_REASONS.choices };
-      const mark = s.retried = { end, at: this.o.now() };
-      if (await s.companion.say(RETRY_TEXT).catch(() => false)) { this.byPerson(id, { plain: true }); return null; }
-      if (s.retried === mark) s.retried = null;
-      const again = look();
-      if (again) return again;
+      if (!seen.session) return { code: "blocked", why: SAY_BLOCK_REASONS.notReady };
+      take();
+      s.retrySending = true;
+      const given = await s.companion.say(RETRY_TEXT, seen.session).catch(() => false).finally(() => { s.retrySending = false; });
+      return given ? null : { code: "blocked", why: SAY_BLOCK_REASONS.companionFailed };
     }
-    if (!s.acp) {
-      const why = !SAY_HARNESSES.has(s.harness) ? SAY_BLOCK_REASONS.unsupported
-        : this.screenBlockReason(s) ?? (this.inputStatus(s) === "empty" ? null : SAY_BLOCK_REASONS.draft);
-      if (why) return { code: "blocked", why };
+    // The driver holds what is typed itself, on no screen read here (review #4315): it is asked, and looks right before
+    // it starts the turn. Never typed in: Enter there sends the draft with it.
+    if (s.acp) {
+      take();
+      s.retrySending = true;
+      const why = await this.askAcpRetry(s).finally(() => { s.retrySending = false; });
+      return why ? { code: "blocked", why } : null;
     }
-    s.retried = { end, at: this.o.now() };
-    this.byPerson(id, { plain: true });
-    this.write(id, replyBytes(RETRY_TEXT, s.acp ? true : this.bracketedPaste(id), true));
+    const why = !SAY_HARNESSES.has(s.harness) ? SAY_BLOCK_REASONS.unsupported
+      : this.screenBlockReason(s) ?? (this.inputStatus(s) === "empty" ? null : SAY_BLOCK_REASONS.draft);
+    if (why) return { code: "blocked", why };
+    take();
+    this.write(id, replyBytes(RETRY_TEXT, this.bracketedPaste(id), true));
     return null;
+  }
+
+  /** The ACP driver asked to try the failed turn again; null once it says it has, else why not. A refusal of its own
+   *  is not a try: the next press may ask again at once. */
+  private async askAcpRetry(s: Session): Promise<string | null> {
+    const ask = randomUUID().slice(0, 8);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const why = await new Promise<string | null>((answer) => {
+      s.acpRetry = { ask, answer };
+      timer = setTimeout(() => answer("终端没有回应，重开这个终端后再试"), ACP_RETRY_MS);
+      timer.unref?.();
+      this.acpControl(s, { retry: RETRY_TEXT, ask });
+    });
+    clearTimeout(timer);
+    if (s.acpRetry?.ask === ask) s.acpRetry = null;
+    if (why === SAY_BLOCK_REASONS.draft || why === SAY_BLOCK_REASONS.working) s.retried = null;
+    return why;
   }
 
   /** Claude Code at work by its state, at rest on its own screen — its turn's end was lost (user #878: a member at
@@ -3215,7 +3245,7 @@ export class TerminalHost {
       s.retryTicket.claimPrompt = false;
     }
     const text = typeof said === "string" ? said.replace(/\s+/g, " ").trim() : "";
-    s.lastTurn = { at: this.o.now(), ok, line: text.slice(0, 400), byRoom: this.opts.turnByRoom?.(s.id) ?? false };
+    s.lastTurn = { at: this.o.now(), ok, line: text.slice(0, 400), byRoom: this.opts.turnByRoom?.(s.id) ?? false, session: s.agentSessionId ?? null, turn: s.turnSeq };
     if (ok && !deferReset) this.settleRetryTicket(s, "succeeded");
   }
 

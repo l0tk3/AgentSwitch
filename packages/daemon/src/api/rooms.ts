@@ -65,7 +65,7 @@ export type SeatView = {
   readonly compacting: boolean;
   /** Its last turn ended in an error (the service out of reach, a limit) and it has not worked since (user #350:
    *  网络失败的时候点一下重试): when, and the error's line. Null: it did not, or it has gone on. */
-  readonly failed: { readonly at: number; readonly line: string } | null;
+  readonly failed: { readonly at: number; readonly line: string; /** The session it failed in: a Retry names it. */ readonly session: string | null } | null;
   /** It waits to try its service again, as its own screen counts it: what, when, which try. */
   readonly retrying: { readonly text: string; readonly retryAt: number | null; readonly attempt: string | null } | null;
   /** When `state === "idle"` yet `host.say` cannot deliver right now: why (never contains terminal input text). */
@@ -161,7 +161,7 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
   const was = info ? wasOf(info) : seat.was ?? null;
   const from = seat.imported?.node || null;
   const turn = info && seat.terminal ? host?.lastTurn?.(seat.terminal) ?? null : null;
-  const failed = info && info.status !== "working" && info.status !== "exited" && turn && !turn.ok && !turn.retrying && turn.at >= info.statusSince - 5_000 ? { at: turn.at, line: turn.line.slice(0, 300) } : null;
+  const failed = info && info.status !== "working" && info.status !== "exited" && turn && !turn.ok && !turn.retrying && turn.at >= info.statusSince - 5_000 ? { at: turn.at, line: turn.line.slice(0, 300), session: turn.session ?? null } : null;
   const sayBlocked = seatSayBlocked(info, waiter);
   return { ...base, from, compacting: info?.status === "working" && info.activity?.tool === "Compact", failed, retrying: info?.retry ?? null, state: seatState(info), ...(sayBlocked ? { sayBlocked } : {}), card: was ? { ...was, mode: info ? info.modeNow ?? info.mode : null, node: info ? null : from } : null, kit: seat.terminal && info && kit ? kit(seat.terminal) : false, stats: stats ?? { wakes: 0, chars: 0, posts: 0, calls: 0 }, unread,
     asks: info?.choices && info.status !== "exited" ? { title: info.choices.title, options: info.choices.options.map((o) => o.label), selected: info.choices.selected, trust: trustYes(info) !== null } : null };

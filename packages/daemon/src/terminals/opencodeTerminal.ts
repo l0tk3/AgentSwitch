@@ -438,15 +438,16 @@ export class OpenCodeCompanion implements Companion {
   /** A message to the session the TUI is on (docs/chatroom-v0.md §12): the server starts a turn with it, or takes it
    *  after the one at work. False before the TUI has a session, or when the server refuses the prompt.
    *  When neither `--session` nor `lastActive` is known, failed deliveries do not pin a target: each retry picks the
-   *  latest main session from `/api/session` so a newer main session the user is actively using takes it (lead #2922). */
-  async say(text: string): Promise<boolean> {
+   *  latest main session from `/api/session` so a newer main session the user is actively using takes it (lead #2922).
+   *  `session`: only that one; false, and nothing sent, when the TUI is on another. */
+  async say(text: string, session?: string): Promise<boolean> {
     if (!this.server || this.stopped) return false;
     this.saying += 1;
     let id: string | null = null;
     try {
-      id = await this.session();
+      id = session === undefined ? await this.session() : (this.lastActive ?? this.pinnedSession()) === session ? session : null;
       if (!id) {
-        this.sayOutcome = "none";
+        if (session === undefined) this.sayOutcome = "none";
         return false;
       }
       await this.call("POST", `/api/session/${encodeURIComponent(id)}/prompt?${this.loc}`, { text });
