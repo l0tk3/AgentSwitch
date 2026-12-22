@@ -169,7 +169,7 @@ struct SettingsView: View {
     private func loadRoomSettings() async {
         guard let api = model.api, let mac = model.profile?.fingerprint else {
             #if DEBUG
-            if roomSettings.settings == nil { roomSettings.demo(RoomSettings()) }
+            if roomSettings.settings == nil { roomSettings.demo(RoomSettings(holdForDraft: true)) }
             #endif
             return
         }

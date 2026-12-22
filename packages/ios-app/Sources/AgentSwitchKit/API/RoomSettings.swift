@@ -8,16 +8,35 @@ public struct RoomSettings: Codable, Equatable, Sendable {
     /// another model on the flag (`fallback`), going on with the model it had.
     public enum SafeguardRewind: String, Codable, Equatable, Sendable, CaseIterable { case stop, fallback }
 
+    /// A change to one of them.
+    public enum Change: Equatable, Sendable {
+        case safeguardRewind(SafeguardRewind)
+        case holdForDraft(Bool)
+    }
+
     public var safeguardRewind: SafeguardRewind
+    /// Wait for Unsent Text (user #4150, lead #4153): a message waits while the agent's input box has text not sent.
+    /// Nil from a Mac before it, which has no such choice.
+    public var holdForDraft: Bool?
 
-    public init(safeguardRewind: SafeguardRewind = .stop) { self.safeguardRewind = safeguardRewind }
+    public init(safeguardRewind: SafeguardRewind = .stop, holdForDraft: Bool? = nil) {
+        self.safeguardRewind = safeguardRewind
+        self.holdForDraft = holdForDraft
+    }
 
-    private enum CodingKeys: String, CodingKey { case safeguardRewind }
+    private enum CodingKeys: String, CodingKey { case safeguardRewind, holdForDraft }
 
     /// A word this app does not know is the Mac's default, as the Mac's app takes it.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         safeguardRewind = (try? c.decodeIfPresent(SafeguardRewind.self, forKey: .safeguardRewind)) ?? .stop
+        holdForDraft = (try? c.decodeIfPresent(Bool.self, forKey: .holdForDraft)) ?? nil
+    }
+
+    /// What Wait for Unsent Text does, on or off (lead #4153, #4160: the same words on the Mac and both phones).
+    public static func holdSays(_ on: Bool) -> String {
+        on ? "Messages wait while an agent's input box has text you haven't sent."
+           : "Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them."
     }
 }
 
@@ -34,7 +53,12 @@ extension AgentSwitchAPI {
 
     /// When a member Claude's safeguard flagged goes back, set; the settings as the Mac now has them.
     public func setSafeguardRewind(_ rewind: RoomSettings.SafeguardRewind) async throws -> RoomSettings {
-        try await send("PUT", ["rooms", "settings"], body: RoomSettings(safeguardRewind: rewind))
+        try await send("PUT", ["rooms", "settings"], body: ["safeguardRewind": rewind])
+    }
+
+    /// Wait for Unsent Text, set: that field alone, the Mac keeps the others as they are.
+    public func setHoldForDraft(_ on: Bool) async throws -> RoomSettings {
+        try await send("PUT", ["rooms", "settings"], body: ["holdForDraft": on])
     }
 }
 
@@ -52,7 +76,7 @@ public final class RoomSettingsHolder {
     /// What went wrong reading or setting them; gone once either works.
     public private(set) var problem: String?
     /// Each Mac's change on its way, by its fingerprint, and the way it goes.
-    private var changing: [String: (to: RoomSettings.SafeguardRewind, task: Task<Void, Never>)] = [:]
+    private var changing: [String: (to: RoomSettings.Change, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private let turn: MacTurn
     /// The turn and the Mac shown.
     @ObservationIgnored private var shown: (ticket: Int, mac: String)?
@@ -62,7 +86,18 @@ public final class RoomSettingsHolder {
     public init(turn: MacTurn) { self.turn = turn }
 
     /// The way being set on the Mac shown, till it answers — one asked in a turn before included.
-    public var setting: RoomSettings.SafeguardRewind? { shown.flatMap { changing[$0.mac]?.to } }
+    public var setting: RoomSettings.SafeguardRewind? {
+        if case .safeguardRewind(let to)? = change { return to }
+        return nil
+    }
+    /// Wait for Unsent Text as shown: the way being set, else as read; nil: a Mac before it, or not read yet.
+    public var holdForDraft: Bool? {
+        if case .holdForDraft(let to)? = change { return to }
+        return settings?.holdForDraft
+    }
+    /// A change of either on its way to the Mac shown: both wait for its answer.
+    public var saving: Bool { change != nil }
+    private var change: RoomSettings.Change? { shown.flatMap { changing[$0.mac]?.to } }
 
     /// What is shown is of Mac `mac` in the turn now: nothing of another turn's.
     public func show(_ mac: String) {
@@ -97,8 +132,21 @@ public final class RoomSettingsHolder {
     /// `rewind` set on Mac `mac` with `write`, as it is when picked; `failed` only while that is still the turn.
     public func set(_ rewind: RoomSettings.SafeguardRewind, on mac: String, write: @escaping @MainActor () async throws -> RoomSettings,
                     failed: @escaping @MainActor (Error) -> Void = { _ in }) {
+        guard let now = settings, now.safeguardRewind != rewind else { return }
+        change(.safeguardRewind(rewind), on: mac, write: write, failed: failed)
+    }
+
+    /// Wait for Unsent Text set on Mac `mac` with `write`, as `set`; not on a Mac before it.
+    public func setHoldForDraft(_ on: Bool, on mac: String, write: @escaping @MainActor () async throws -> RoomSettings,
+                                failed: @escaping @MainActor (Error) -> Void = { _ in }) {
+        guard let now = settings?.holdForDraft, now != on else { return }
+        change(.holdForDraft(on), on: mac, write: write, failed: failed)
+    }
+
+    private func change(_ to: RoomSettings.Change, on mac: String, write: @escaping @MainActor () async throws -> RoomSettings,
+                        failed: @escaping @MainActor (Error) -> Void) {
         let ticket = turn.ticket
-        guard shown?.ticket == ticket, shown?.mac == mac, changing[mac] == nil, let now = settings, now.safeguardRewind != rewind else { return }
+        guard shown?.ticket == ticket, shown?.mac == mac, changing[mac] == nil else { return }
         problem = nil
         let mine = next(mac)
         let task = Task { [weak self] in
@@ -116,7 +164,7 @@ public final class RoomSettingsHolder {
                 failed(error)
             }
         }
-        changing[mac] = (rewind, task)
+        changing[mac] = (to, task)
     }
 
     /// The demo, with no Mac.

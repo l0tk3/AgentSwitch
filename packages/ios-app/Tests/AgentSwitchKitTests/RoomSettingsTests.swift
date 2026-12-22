@@ -65,6 +65,51 @@ final class RoomSettingsTests: XCTestCase {
         XCTAssertEqual(transport.requests.count, 2)
     }
 
+    /// Wait for Unsent Text (lead #4153): only its own field is sent, and a Mac before it has no such choice.
+    func testWaitForUnsentText() async throws {
+        let transport = FakeTransport { req, n in
+            let reply = [#"{"safeguardRewind":"fallback","holdForDraft":true}"#, #"{"safeguardRewind":"fallback","holdForDraft":false}"#, #"{"safeguardRewind":"stop"}"#][n]
+            return (Data(reply.utf8), httpResponse(req.url))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        let read = try await api.roomSettings()
+        XCTAssertEqual(read, RoomSettings(safeguardRewind: .fallback, holdForDraft: true))
+        let set = try await api.setHoldForDraft(false)
+        XCTAssertEqual(set, RoomSettings(safeguardRewind: .fallback, holdForDraft: false))
+        XCTAssertEqual(transport.requests[1].httpBody.map { String(decoding: $0, as: UTF8.self) }, #"{"holdForDraft":false}"#)
+        let before = try await api.roomSettings()
+        XCTAssertNotNil(before)
+        XCTAssertNil(before?.holdForDraft)
+    }
+
+    /// It and Safeguard Rewind are changed one at a time; refused, it is as it was; on a Mac before it, nothing is sent.
+    @MainActor func testWaitForUnsentTextIsOneChangeWithRewind() async {
+        let turn = MacTurn(), holder = RoomSettingsHolder(turn: turn)
+        await holder.load("A") { RoomSettings(holdForDraft: true) }
+        let put = Gate<RoomSettings>()
+        var rewinds = 0, failures = 0
+        holder.setHoldForDraft(false, on: "A", write: { try await put.wait() }, failed: { _ in failures += 1 })
+        await put.reached()
+        XCTAssertEqual(holder.holdForDraft, false, "as picked, till it answers")
+        XCTAssertTrue(holder.saving)
+        XCTAssertNil(holder.setting)
+        holder.set(.fallback, on: "A", write: { rewinds += 1; return RoomSettings(safeguardRewind: .fallback) })
+        put.fail(Refused())
+        while holder.saving { await Task.yield() }
+        XCTAssertEqual(rewinds, 0)
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(holder.holdForDraft, true, "as it was")
+        XCTAssertNotNil(holder.problem)
+
+        turn.next()
+        await holder.load("B") { RoomSettings() }
+        XCTAssertNil(holder.holdForDraft)
+        var writes = 0
+        holder.setHoldForDraft(false, on: "B", write: { writes += 1; return RoomSettings(holdForDraft: false) })
+        XCTAssertFalse(holder.saving)
+        XCTAssertEqual(writes, 0)
+    }
+
     // MARK: - the holder (review #2329, #2330, #2331)
 
     private struct Refused: Error {}

@@ -2,8 +2,9 @@ import AgentSwitchKit
 import SwiftUI
 
 /// 设置 › Rooms: when a member Claude's safeguard flagged goes back (user #2286), as the Mac's room page sets it — kept on
-/// the Mac for all its rooms. Shown once read, or with what went wrong reading it; not for a Mac before them.
+/// the Mac for all its rooms — and Wait for Unsent Text (user #4150), not shown for a Mac without it. Shown once read, or with what went wrong reading it; not for a Mac before them.
 struct RoomsSettingsSection: View {
+    @Environment(AppModel.self) private var model
     let holder: RoomSettingsHolder
 
     var body: some View {
@@ -15,12 +16,30 @@ struct RoomsSettingsSection: View {
                     }
                 }
                 .disabled(holder.settings == nil)
+                if let on = holder.holdForDraft {
+                    Toggle("Wait for Unsent Text", isOn: Binding(get: { on }, set: { hold($0) }))
+                        .disabled(holder.saving)
+                }
             } header: {
                 SectionLabel("Rooms")
             } footer: {
-                if let problem = holder.problem { Text(problem).foregroundStyle(Theme.failed) }
+                VStack(alignment: .leading, spacing: 4) {
+                    if let on = holder.holdForDraft { Text(RoomSettings.holdSays(on)) }
+                    if let problem = holder.problem { Text(problem).foregroundStyle(Theme.failed) }
+                }
             }
         }
+    }
+
+    private func hold(_ on: Bool) {
+        // The Mac as it is now (lead #2326).
+        guard let api = model.api, let mac = model.profile?.fingerprint else {
+            #if DEBUG
+            if var demo = holder.settings { demo.holdForDraft = on; holder.demo(demo) }
+            #endif
+            return
+        }
+        holder.setHoldForDraft(on, on: mac, write: { try await api.setHoldForDraft(on) }) { [model] error in model.handle(error) }
     }
 }
 
@@ -63,14 +82,14 @@ struct SafeguardRewindPage: View {
         }
         .buttonStyle(.plain)
         // One change at a time; nothing to pick before it is read.
-        .disabled(holder.setting != nil || holder.settings == nil)
+        .disabled(holder.saving || holder.settings == nil)
     }
 
     private func pick(_ one: RoomSettings.SafeguardRewind) {
         // The Mac and its asking as they are now (lead #2326).
         guard let api = model.api, let mac = model.profile?.fingerprint else {
             #if DEBUG
-            holder.demo(RoomSettings(safeguardRewind: one))
+            if var demo = holder.settings { demo.safeguardRewind = one; holder.demo(demo) }
             #endif
             return
         }
