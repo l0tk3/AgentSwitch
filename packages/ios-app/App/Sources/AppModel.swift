@@ -310,6 +310,9 @@ final class AppModel {
                                            token: token, classic: InterfaceLook.current.isClassic))
     }
 
+    /// Files let go with the Mac they were for (lead #4494).
+    static func uploadsStopped(_ n: Int) -> String { "\(n) 个没传完的文件已停止上传" }
+
     private func resetSession() {
         session += 1
         ChannelsWidgetFeed.unlink()
@@ -327,7 +330,7 @@ final class AppModel {
         browser.reset()
         rooms.reset()
         let left = files.uploads.anotherMac()
-        if left > 0 { banner = "\(left) 个没传完的文件已停止上传" }
+        if left > 0 { banner = Self.uploadsStopped(left) }
         YourName.show(nil)
         liveFeed = nil
         liveUnsupported = false

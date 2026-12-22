@@ -80,10 +80,23 @@ struct FolderPage: View {
     @AppStorage(FilesPrefs.sortKey) private var sortRaw = FileSort.name.rawValue
     // ⋯ › Upload's three sources (as the terminal page's `+`, files-v0 §12.8).
     @State private var takingPhoto = false
-    @State private var pickingPhotos = false
+    @State private var pickingPhotos: UploadPlace?
     @State private var pickingFiles = false
-    /// The Mac those are picked for: the one in use as Upload was tapped (lead #4494).
-    @State private var target: UploadTarget?
+    /// Where the photo taken or the files picked go. The photos keep theirs themselves: their page closes before they are
+    /// copied, and Upload may be tapped again meanwhile, on another Mac (#4524).
+    @State private var place: UploadPlace?
+
+    /// Where one picking goes: the Mac in use as Upload was tapped, and the folder shown then (lead #4494).
+    private struct UploadPlace: Identifiable {
+        let id = UUID()
+        let target: UploadTarget
+        let dir: String
+    }
+
+    private var here: UploadPlace? {
+        guard let target = model.uploadTarget, let dir = folder.folder?.path else { return nil }
+        return UploadPlace(target: target, dir: dir)
+    }
 
     init(path: String?, session: FilesSession, onPick: @escaping ([MacPick]) -> Void, first: Bool) {
         self.session = session
@@ -145,14 +158,14 @@ struct FolderPage: View {
             try? await Task.sleep(for: .milliseconds(1600))
             model.files.lit = nil
         }
-        .sheet(isPresented: $pickingPhotos) { PhotoFilesPicker(close: { pickingPhotos = false }) { send($0) }.ignoresSafeArea() }
+        .sheet(item: $pickingPhotos) { place in PhotoFilesPicker(close: { pickingPhotos = nil }) { send($0, to: place) }.ignoresSafeArea() }
         .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { send(FilesStore.copies(of: urls)) }
+            if case .success(let urls) = result { send(FilesStore.copies(of: urls), to: place) }
         }
         .fullScreenCover(isPresented: $takingPhoto) {
             CameraPicker { jpeg in
                 takingPhoto = false
-                if let jpeg, let file = FilesStore.cameraFile(jpeg) { send([file]) }
+                if let jpeg, let file = FilesStore.cameraFile(jpeg) { send([file], to: place) }
             }
             .ignoresSafeArea()
         }
@@ -161,11 +174,13 @@ struct FolderPage: View {
     /// The names in this folder now: what a new name is checked against, and what an upload asks about.
     private var taken: Set<String> { Set(folder.folder?.entries.map(\.name) ?? []) }
 
-    /// Picked files on their way into this folder; a name taken here is asked about once for all of them.
-    private func send(_ files: [URL]) {
-        guard let dir = folder.folder?.path, let target, !files.isEmpty else { return }
+    /// Picked files on their way into the folder they were picked for; a name taken here is asked about once for all of them.
+    private func send(_ files: [URL], to place: UploadPlace?) {
+        guard let place, !files.isEmpty else { return }
+        // Another Mac chosen while they were copied: none is sent, and it is said as for those under way.
+        if !place.target.isNow { model.banner = AppModel.uploadsStopped(files.count) }
         model.files.uploads.macName = mac
-        let asking = model.files.uploads.send(files, to: dir, taken: taken, on: target)
+        let asking = model.files.uploads.send(files, to: place.dir, taken: taken, on: place.target)
         if !asking.isEmpty {
             session.clashing = FilesSession.Clashing(uploads: asking, names: model.files.uploads.uploads.filter { asking.contains($0.id) }.map(\.name))
         }
@@ -212,9 +227,9 @@ struct FolderPage: View {
                     Button("New Folder", systemImage: "folder.badge.plus") { if let dir = folder.folder?.path { session.naming = FilesSession.Naming(kind: .folder(in: dir), taken: taken, value: "") } }
                     Button("New File", systemImage: "doc.badge.plus") { if let dir = folder.folder?.path { session.naming = FilesSession.Naming(kind: .file(in: dir), taken: taken, value: "") } }
                     Menu {
-                        Button("Camera", systemImage: "camera") { target = model.uploadTarget; takingPhoto = true }.disabled(!CameraPicker.isAvailable)
-                        Button("Photos", systemImage: "photo.on.rectangle") { target = model.uploadTarget; pickingPhotos = true }
-                        Button("Files", systemImage: "folder") { target = model.uploadTarget; pickingFiles = true }
+                        Button("Camera", systemImage: "camera") { place = here; takingPhoto = true }.disabled(!CameraPicker.isAvailable)
+                        Button("Photos", systemImage: "photo.on.rectangle") { pickingPhotos = here }
+                        Button("Files", systemImage: "folder") { place = here; pickingFiles = true }
                     } label: { Label("Upload", systemImage: "arrow.up.doc") }
                 }
                 .disabled(folder.folder == nil || folder.folder?.path == "/")
