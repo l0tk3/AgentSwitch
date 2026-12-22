@@ -76,11 +76,11 @@ import kotlinx.coroutines.launch
 /** The agents in the order the Mac lists them. */
 private val AGENTS = listOf("claude-code", "codex", "opencode", "pi", "grok", "agy")
 
-fun Nav.openProfiles() = push("profiles") { ProfilesView() }
-fun Nav.openProfile(agent: String, id: String) = push("profiles/$agent/$id") { ProfileDetailView(agent, id) }
-fun Nav.openNewProfile(agent: String, kinds: List<String>) = push("profiles/$agent/new") { NewProfileView(agent, kinds) }
-fun Nav.openIsolate(id: String, name: String) = push("profiles/codex/$id/isolate") { CodexIsolateView(id, name) }
-fun Nav.openAddons(agent: String, id: String) = push("profiles/$agent/$id/addons") { ProfileAddonsView(agent, id) }
+fun Nav.openProfiles() = push("profiles") { OfOneMac { ProfilesView() } }
+fun Nav.openProfile(agent: String, id: String) = push("profiles/$agent/$id") { OfOneMac { ProfileDetailView(agent, id) } }
+fun Nav.openNewProfile(agent: String, kinds: List<String>) = push("profiles/$agent/new") { OfOneMac { NewProfileView(agent, kinds) } }
+fun Nav.openIsolate(id: String, name: String) = push("profiles/codex/$id/isolate") { OfOneMac { CodexIsolateView(id, name) } }
+fun Nav.openAddons(agent: String, id: String) = push("profiles/$agent/$id/addons") { OfOneMac { ProfileAddonsView(agent, id) } }
 
 /** The demo's profiles: a Codex key profile through a relay and one made before profiles had folders of their own. */
 private val demoProfiles: Map<String, ProfileChoices> = mapOf(
@@ -444,8 +444,9 @@ fun ProfileAddonsView(agent: String, id: String) {
     var error by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<ProfileAddon?>(null) }
 
-    suspend fun load() {
-        val api = model.api ?: return
+    /** [api]'s, and nothing when another Mac was chosen since. */
+    suspend fun load(api: AgentSwitchAPI?) {
+        if (api == null || !model.isCurrent(api)) return
         try {
             data = api.profileAddons(agent)
         } catch (e: CancellationException) {
@@ -455,7 +456,7 @@ fun ProfileAddonsView(agent: String, id: String) {
             else { model.handle(e, api); error = e.message ?: e.javaClass.simpleName }
         }
     }
-    LaunchedEffect(model.api) { load() }
+    LaunchedEffect(model.api) { load(model.api) }
 
     fun change(work: suspend (AgentSwitchAPI) -> List<AddonResult>) {
         val api = model.api
@@ -470,7 +471,7 @@ fun ProfileAddonsView(agent: String, id: String) {
             } catch (e: Exception) {
                 model.handle(e, api); error = e.message ?: e.javaClass.simpleName
             } finally {
-                load()
+                load(api)
                 busy = false
             }
         }

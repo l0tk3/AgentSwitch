@@ -128,7 +128,7 @@ private suspend fun <T> quietly(work: suspend () -> T?): T? =
 fun Nav.openClash() = push("clash") { ClashScreen() }
 
 /** A proxy's form, over Settings. */
-fun Nav.openProxy(target: ProxyTarget) = push(target.key) { ProxyFormView(target) }
+fun Nav.openProxy(target: ProxyTarget) = push(target.key) { OfOneMac { ProxyFormView(target) } }
 
 /**
  * Settings › Proxies: one row for Clash, one for the shared browser, one for each profile — each with where it stands

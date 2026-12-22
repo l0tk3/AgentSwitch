@@ -10,6 +10,8 @@ import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.api.clash
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -58,6 +60,18 @@ class MacErrorsTest {
 
     @Test
     fun anEarlierMacsOtherFailureIsNotSaidEither() = assertEquals(emptyList(), lateAnswer(500, switch = true))
+
+    @Test
+    fun aMacChosenAgainIsNotTheOneAskedBefore() {
+        val a = Mac(200)
+        current = a.api
+        assertTrue(errors.isCurrent(a.api))
+        // B, then A once more: a connection of its own.
+        current = Mac(200).api
+        assertFalse(errors.isCurrent(a.api))
+        current = Mac(200).api
+        assertFalse(errors.isCurrent(a.api))
+    }
 
     @Test
     fun thePresentMacs401IsSaid() = assertEquals(listOf("unauthorized"), lateAnswer(401, switch = false))

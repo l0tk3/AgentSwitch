@@ -618,6 +618,9 @@ class AppModel(
      */
     fun handle(error: Throwable, asked: AgentSwitchAPI?) = errors.handle(error, asked)
 
+    /** [asked] is still the Mac connected (null: none is): see [MacErrors.isCurrent]. */
+    fun isCurrent(asked: AgentSwitchAPI?): Boolean = errors.isCurrent(asked)
+
     private val errors = MacErrors({ api }, { connection = ConnectionState.Unauthorized; banner = it }, { banner = it })
 
     /**

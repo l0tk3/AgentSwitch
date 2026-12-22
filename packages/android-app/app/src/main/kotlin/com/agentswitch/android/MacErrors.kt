@@ -14,8 +14,11 @@ internal class MacErrors(
     private val unauthorized: (String?) -> Unit,
     private val say: (String) -> Unit,
 ) {
+    /** [asked] is still the Mac connected: only then is what it answered shown, kept, or asked about again. */
+    fun isCurrent(asked: AgentSwitchAPI?): Boolean = asked === current()
+
     fun handle(error: Throwable, asked: AgentSwitchAPI?) {
-        if (error is CancellationException || asked !== current()) return
+        if (error is CancellationException || !isCurrent(asked)) return
         if (error is APIError) {
             if (error == APIError.Unauthorized) return unauthorized(error.message)
             if (error.isNetworkFailure) return

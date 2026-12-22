@@ -202,12 +202,19 @@ internal fun rememberOpen(): (SettingsRoute) -> Unit {
     return { route -> nav.push(route.key) { RouteContent(route) } }
 }
 
+/**
+ * A page of what one Mac holds: another Mac chosen, it begins anew, so that nothing read from the first, typed for it or
+ * still on its way from it is seen on the page of the other (review #4405).
+ */
+@Composable
+internal fun OfOneMac(page: @Composable () -> Unit) = androidx.compose.runtime.key(com.agentswitch.android.LocalAppModel.current.api) { page() }
+
 @Composable
 internal fun RouteContent(route: SettingsRoute) {
     val model = com.agentswitch.android.LocalAppModel.current
     when (route) {
         SettingsRoute.Mac -> model.profile?.let { MacDetailsView(it) }
-        SettingsRoute.Sessions -> SessionsView()
+        SettingsRoute.Sessions -> OfOneMac { SessionsView() }
         is SettingsRoute.Session -> com.agentswitch.android.terminals.SessionTranscriptView(route.summary)
         SettingsRoute.Voice -> SpeechVoiceView()
         SettingsRoute.SafeguardRewind -> SafeguardRewindPage()

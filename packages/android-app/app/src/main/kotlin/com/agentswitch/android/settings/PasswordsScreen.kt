@@ -94,9 +94,9 @@ import kotlinx.coroutines.launch
 // good for a minute on that entry's page; it is held in memory while shown, never written or logged. A copy leaves the
 // clipboard after a minute (SecretClipboard). The window is kept out of screenshots and the app switcher while one shows.
 
-fun Nav.openPasswords() = push("passwords") { PasswordsView() }
-fun Nav.openPassword(id: String) = push("passwords/$id") { PasswordDetailView(id) }
-fun Nav.openPasswordForm(id: String?) = push("passwords/form/${id ?: "new"}") { PasswordFormView(id) }
+fun Nav.openPasswords() = push("passwords") { OfOneMac { PasswordsView() } }
+fun Nav.openPassword(id: String) = push("passwords/$id") { OfOneMac { PasswordDetailView(id) } }
+fun Nav.openPasswordForm(id: String?) = push("passwords/form/${id ?: "new"}") { OfOneMac { PasswordFormView(id) } }
 
 /** The list as last read, in memory only, for the Mac it is of (the list has no secrets). */
 @Stable
@@ -108,9 +108,10 @@ internal object PasswordBook {
 
     fun keep(mac: String?, list: List<PasswordEntry>) { this.mac = mac; entries = list.sortedBy { it.name.lowercase() } }
 
-    fun put(mac: String?, entry: PasswordEntry) = keep(mac, (of(mac) ?: emptyList()).filter { it.id != entry.id } + entry)
+    /** One saved, one deleted: in the book of [mac] while that is the one held; never another's put away for it (review #4405). */
+    fun put(mac: String?, entry: PasswordEntry) { of(mac)?.let { all -> keep(mac, all.filter { it.id != entry.id } + entry) } }
 
-    fun drop(mac: String?, id: String) = keep(mac, (of(mac) ?: emptyList()).filter { it.id != id })
+    fun drop(mac: String?, id: String) { of(mac)?.let { all -> keep(mac, all.filter { it.id != id }) } }
 }
 
 /** Made-up entries for the sample screens: never anything of a real book. */
@@ -134,13 +135,14 @@ private fun MacLine() {
     Text(model.profile?.name ?: "Mac", color = Theme.secondaryInk, style = mono(11), maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
-/** One call to the Mac, `busy` meanwhile, what went wrong to `fail`. */
-private fun AgentSwitchAPI?.call(model: com.agentswitch.android.AppModel, setBusy: (Boolean) -> Unit, fail: (String?) -> Unit, work: suspend (AgentSwitchAPI) -> Unit) {
+/** One call to the Mac, `busy` meanwhile, what went wrong to `fail`; its answer to `done`, unless another Mac was chosen since. */
+private fun <T> AgentSwitchAPI?.call(model: com.agentswitch.android.AppModel, setBusy: (Boolean) -> Unit, fail: (String?) -> Unit, work: suspend (AgentSwitchAPI) -> T, done: (T) -> Unit) {
     val api = this ?: return
     setBusy(true)
     model.scope.launch {
         try {
-            work(api); fail(null)
+            val answer = work(api)
+            if (model.isCurrent(api)) { done(answer); fail(null) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -171,7 +173,9 @@ fun PasswordsView() {
         val api = model.api
         if (api == null) { if (demo) PasswordBook.keep(mac, demoPasswords); return }
         try {
-            PasswordBook.keep(mac, api.passwords()); error = null
+            val read = api.passwords()
+            if (!model.isCurrent(api)) return
+            PasswordBook.keep(mac, read); error = null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -191,12 +195,14 @@ fun PasswordsView() {
             actions = listOf(PixelBox.Action("Import", PixelBox.Action.Role.Primary) {
                 val uri = chosen ?: return@Action
                 picked = null
-                model.api.call(model, { busy = it }, { error = it }) { api ->
+                model.api.call(model, { busy = it }, { error = it }, { api ->
                     val text = context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
                         ?: throw IllegalStateException("读不了这个文件")
                     val done: PasswordImport = api.importPasswords(text)
+                    done to api.passwords()
+                }) { (done, all) ->
                     note = done.said
-                    PasswordBook.keep(mac, api.passwords())
+                    PasswordBook.keep(mac, all)
                 }
             }),
         )
@@ -324,8 +330,7 @@ fun PasswordDetailView(id: String) {
         owner("查看「${entry?.name ?: ""}」的密码", {
             val api = model.api
             if (api == null) { if (demo) { secret = demoSecret; left = demoSecret.totp?.left ?: 0; then(demoSecret) }; return@owner }
-            api.call(model, { busy = it }, { error = it }) { a ->
-                val got = a.revealPassword(id)
+            api.call(model, { busy = it }, { error = it }, { it.revealPassword(id) }) { got ->
                 secret = got; left = got.totp?.left ?: 0
                 then(got)
             }
@@ -368,7 +373,7 @@ fun PasswordDetailView(id: String) {
             actions = listOf(PixelBox.Action("Delete", PixelBox.Action.Role.Destructive) {
                 if (demo && model.api == null) { PasswordBook.drop(mac, id); nav.pop(); return@Action }
                 val leave = nav.leaveLater()
-                model.api.call(model, { busy = it }, { error = it }) { api -> api.deletePassword(id); PasswordBook.drop(mac, id); leave() }
+                model.api.call(model, { busy = it }, { error = it }, { it.deletePassword(id) }) { PasswordBook.drop(mac, id); leave() }
             }))
     }
 
@@ -461,8 +466,9 @@ fun PasswordFormView(id: String?) {
         if (!ready) return
         if (demo && model.api == null) { nav.pop(); return }
         val leave = nav.leaveLater()
-        model.api.call(model, { busy = it }, { error = it }) { api ->
-            val saved = if (entry == null) api.addPassword(draft.created()) else api.changePassword(entry.id, draft.changes(entry, shown))
+        model.api.call(model, { busy = it }, { error = it }, { api ->
+            if (entry == null) api.addPassword(draft.created()) else api.changePassword(entry.id, draft.changes(entry, shown))
+        }) { saved ->
             PasswordBook.put(mac, saved)
             leave()
         }
@@ -499,14 +505,13 @@ fun PasswordFormView(id: String?) {
                 Spacer(Modifier.weight(1f))
                 Action("Generate") {
                     if (demo && model.api == null) { draft = draft.copy(password = demoSecret.password); plainPassword = true; return@Action }
-                    model.api.call(model, { busy = it }, { error = it }) { api -> draft = draft.copy(password = api.generatePassword(20, true)); plainPassword = true }
+                    model.api.call(model, { busy = it }, { error = it }, { it.generatePassword(20, true) }) { made -> draft = draft.copy(password = made); plainPassword = true }
                 }
                 if (entry != null && shown == null) Action("Show Current") {
                     owner("查看「${entry.name}」的密码", {
                         val api = model.api
                         if (api == null) { if (demo) { shown = demoSecret; draft = draft.copy(password = demoSecret.password, note = demoSecret.note ?: ""); plainPassword = true }; return@owner }
-                        api.call(model, { busy = it }, { error = it }) { a ->
-                            val got = a.revealPassword(entry.id)
+                        api.call(model, { busy = it }, { error = it }, { it.revealPassword(entry.id) }) { got ->
                             shown = got
                             draft = draft.copy(password = got.password, note = got.note ?: "")
                             plainPassword = true
