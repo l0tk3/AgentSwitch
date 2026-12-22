@@ -90,6 +90,17 @@ final class TerminalRestartTests: XCTestCase {
         XCTAssertEqual(TerminalPanes.panes(of: TerminalPanes.settle(root, after, closing: true)).map(\.term), ["other"])
     }
 
+    func testAPaneJustPickedFollowsBeforeAnotherList() {
+        // Picked, then restarted before the next poll (review #4457): the pane has its session from the list at hand.
+        let list = [terminal("other", session: "s2"), terminal("old", session: "s1").onOldVersion()]
+        let picked = TerminalPanes.show(TerminalPanes.settle(TerminalPanes.single("other"), list), 1, "old")
+        let after = [list[0], terminal("new", session: "s1")]
+        XCTAssertEqual(TerminalPanes.following(picked, after), [:])
+        XCTAssertEqual(TerminalPanes.following(TerminalPanes.remembering(picked, list), after), ["old": "new"])
+        // One the list does not have yet is kept, not emptied.
+        XCTAssertEqual(TerminalPanes.remembering(TerminalPanes.single("made"), list), TerminalPanes.single("made"))
+    }
+
     func testAPageMadeAnewFollowsFromWhatItKept() throws {
         // On another node and back while it restarted: the page is new, and knows only the panes it kept.
         let root = TerminalPanes.settle(TerminalPanes.single("old"), [terminal("old", session: "s1")])

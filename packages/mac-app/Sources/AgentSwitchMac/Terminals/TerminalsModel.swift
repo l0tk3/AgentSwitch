@@ -337,8 +337,9 @@ final class TerminalsModel {
     }
 
     func refresh() async {
+        guard !stopped else { return }
         let turn = turns.ask()
-        guard let list = try? await client().terminals(), turns.answered(turn) else { return }
+        guard let list = try? await client().terminals(), !stopped, turns.answered(turn) else { return }
         take(list)
     }
 
@@ -448,6 +449,9 @@ final class TerminalsModel {
     func holding(_ id: String?) -> Bool { hold.holds(id) }
 
     func setLayout(_ next: PaneNode) {
+        // A page that is done with keeps its hands off what the page after it remembers (review #4458).
+        guard !stopped else { return }
+        let next = TerminalPanes.remembering(next, terminals)
         layout = next
         if TerminalPanes.pane(next, focusPane) == nil { focusPane = TerminalPanes.panes(of: next)[0].id }
         if !many { zoomed = false }
@@ -458,6 +462,7 @@ final class TerminalsModel {
     /// Each pane's screen on its terminal, the screens of panes that are gone taken away (their streams end, and with
     /// them their hold on the size).
     func syncPanes() {
+        guard !stopped else { return }
         let all = paneList
         for pane in all {
             let state = panes[pane.id] ?? makePane(pane.id)

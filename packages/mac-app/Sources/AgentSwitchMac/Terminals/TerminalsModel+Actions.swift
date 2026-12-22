@@ -406,6 +406,7 @@ extension TerminalsModel {
 
     /// `Cancel` on one that waits to rest. Refused (409: it is being restarted already), its pane still follows it.
     func cancelRestart(_ terminal: TerminalInfo) {
+        guard !stopped else { return }
         let c = client()
         Task {
             do { try await c.cancelRestart(terminal.id) } catch { tell(RestartWords.cancel, RestartWords.refused(error, confirmed: false)) }

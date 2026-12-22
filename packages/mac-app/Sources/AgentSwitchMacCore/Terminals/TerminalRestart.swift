@@ -125,6 +125,14 @@ extension Array where Element == TerminalInfo {
 }
 
 extension TerminalPanes {
+    /// Each pane with the session its terminal is on, as the list at hand has it; a terminal not listed is left as it
+    /// is. Kept from the moment a pane shows a terminal (review #4457): one just picked may be restarted before the
+    /// next list.
+    public static func remembering(_ root: PaneNode, _ terminals: [TerminalInfo]) -> PaneNode {
+        let listed = Set(terminals.map(\.id))
+        return settle(root, terminals, keeping: Set(panes(of: root).compactMap(\.term)).subtracting(listed))
+    }
+
     /// Panes whose terminal left the list while its session runs on in another one (restarted on the new version, here,
     /// by the service once it rested, or from a phone): old id → new id. By the session a pane remembers, not by the
     /// marks: the service takes `restartPending` off before it starts the new one (review #4435), and a page made anew
