@@ -153,10 +153,12 @@ struct RoomGridView: View {
 /// beside it.
 struct SeatStateMark: View {
     let state: SeatState?
+    /// Drawn otherwise than its state: amber while a message cannot be typed in (`RoomSeat.mark`).
+    var mark: SeatState.Mark?
     @Environment(\.interfaceLook) private var look
 
     var body: some View {
-        switch state?.mark {
+        switch mark ?? state?.mark {
         case .spinner: BrailleSpinner(color: state == .reconnecting ? Theme.secondaryInk : Theme.busy)
         case .amber:
             if look.isClassic { ClassicWaitingDot() } else { PixelSprite(rows: PixelArt.square, pixel: 2, color: Theme.waiting).waitingBlink() }

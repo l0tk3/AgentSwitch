@@ -336,4 +336,38 @@ final class RoomPresenceTests: XCTestCase {
         XCTAssertNil(ledger.state(b))
         XCTAssertEqual(ledger.count, before - 2)
     }
+
+    /// What a waiting message waits for, in the Mac's words (lead #4533).
+    func testAMessageThatWaitsSaysWhatFor() throws {
+        func room(_ state: String, _ blocked: String, _ receipt: String) throws -> RoomDetail {
+            try JSONDecoder().decode(RoomDetail.self, from: Data("""
+            {"room":{"id":"r","name":"n","lastSeq":1},"seats":[{"handle":"you","kind":"user","joinedAt":1},
+             {"handle":"web","kind":"session","joinedAt":1,"state":"\(state)","sayBlocked":\(blocked)}],
+             "messages":[{"seq":1,"from":"you","to":["web"],"text":"x","at":1}],"receipts":{"1":{"web":"\(receipt)"}}}
+            """.utf8))
+        }
+        func word(_ d: RoomDetail) -> String? { RoomReceiptLine.lines(d.messages[0], in: d).first?.word }
+
+        let held = try room("idle", #""输入框里有字""#, "sent")
+        let web = try XCTUnwrap(held.seat("web"))
+        XCTAssertEqual(word(held), "打不进去：输入框里有字")
+        XCTAssertTrue(web.sayHeld)
+        XCTAssertEqual(web.mark, .amber)
+        XCTAssertNil(web.waitingSays)
+        XCTAssertEqual(web.dot, .ready, "not counted among those that wait for the user")
+
+        let trying = try room("idle", #""正在尝试投递""#, "queued")
+        XCTAssertEqual(word(trying), "正在尝试投递")
+        XCTAssertEqual(trying.seat("web")?.mark, .ready, "nothing for the user")
+
+        let rating = try room("waiting", #""agy 在请你打分""#, "queued")
+        XCTAssertEqual(word(rating), "agy 在请你打分")
+        XCTAssertEqual(rating.seat("web")?.waitingSays, "agy 在请你打分")
+
+        // At work, nothing said, given already: as before.
+        XCTAssertEqual(word(try room("busy", #""输入框里有字""#, "queued")), "Queued")
+        XCTAssertEqual(word(try room("idle", "null", "sent")), "Sent")
+        XCTAssertEqual(word(try room("idle", #""""#, "sent")), "Sent")
+        XCTAssertEqual(word(try room("idle", #""输入框里有字""#, "delivered")), "Delivered")
+    }
 }

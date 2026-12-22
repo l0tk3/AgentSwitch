@@ -215,8 +215,11 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     }
     /// It waits to try its service again.
     public var retrying = false
+    /// A room message cannot be typed into it now (the service's `sayBlocked`): why — `输入框里有字`, `屏幕上有选项列表` … —
+    /// never what is typed in its box. Nil: nothing in the way.
+    public var sayBlocked: String?
 
-    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound, from, name, elsewhere, compacting, failed, retrying }
+    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound, from, name, elsewhere, compacting, failed, retrying, sayBlocked }
     private struct Failed: Decodable {
         let at: Int64?, line: String?, session: FailedSession?
         private enum Keys: String, CodingKey { case at, line, session }
@@ -280,7 +283,35 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
         failedAt = failed?.at
         failedSession = failed?.session
         retrying = ((try? c.decodeNil(forKey: .retrying)) == false)
+        sayBlocked = (try? c.decodeIfPresent(String.self, forKey: .sayBlocked)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
     }
+}
+
+/// Why a message for it waits, in the Mac's words (lead #4533; its `RoomSeat`, Android's).
+public extension RoomSeat {
+    /// The service giving it a message right now: in the way a moment, nothing for the user.
+    static let sayTrying = "正在尝试投递"
+
+    /// At rest and a message cannot be typed in: the user's to see to, drawn as what waits on the user; gone when its
+    /// reason is, and nothing is sent out for it.
+    var sayHeld: Bool { state == .idle && sayBlocked != nil && sayBlocked != Self.sayTrying }
+
+    /// `打不进去：输入框里有字` at rest, `正在尝试投递` while one is on its way, what it waits on the user for when the
+    /// service names it (agy asking to be rated). Nil in any other state.
+    var blockedSays: String? {
+        guard let why = sayBlocked else { return nil }
+        switch state {
+        case .idle: return why == Self.sayTrying ? why : "打不进去：\(why)"
+        case .waiting: return why
+        default: return nil
+        }
+    }
+
+    /// Waiting on the user for what the service names: said in place of `Waiting`.
+    var waitingSays: String? { state == .waiting ? blockedSays : nil }
+
+    /// How its mark is drawn: as what waits on the user while it is held at rest, else as its state.
+    var mark: SeatState.Mark? { sayHeld ? .amber : state?.mark }
 }
 
 /// A file a member changed after the moment it was taken back to (退代码, user #290): what putting it back would do.
@@ -1321,7 +1352,8 @@ public struct RoomList: Decodable, Sendable, Hashable {
 public struct RoomReceiptLine: Sendable, Hashable, Identifiable {
     public let handle: String
     public let tick: String
-    /// `Sent`, `Queued`, `Delivered`, `Ended` — or the seat's own state where that says why (`Reconnecting`, `Signed Out`).
+    /// `Sent`, `Queued`, `Delivered`, `Ended` — or the seat's own state where that says why (`Reconnecting`, `Signed Out`), or
+    /// what keeps a message out of it (`打不进去：输入框里有字`).
     public let word: String
     /// It can not be given at all.
     public let failed: Bool
@@ -1340,6 +1372,7 @@ public struct RoomReceiptLine: Sendable, Hashable, Identifiable {
             // One that waits says what for; one that could not be handed over says why — the seat's state, in its word.
             if receipt == .queued, let state, state.holds { word = state.word }
             if receipt == .ended, let state, state != .idle, state != .busy, state != .waiting { word = state.word }
+            if receipt == .sent || receipt == .queued, let why = room.seat(handle)?.blockedSays { word = why }
             return RoomReceiptLine(handle: handle, tick: receipt.tick, word: word, failed: receipt == .ended)
         }
     }

@@ -83,14 +83,18 @@ private struct RoomMemberRow: View {
         HStack(spacing: 12) {
             RoomFaceView(seat: seat, handle: seat.handle, side: 26)
                 .overlay(alignment: .bottomTrailing) {
-                    SeatStateMark(state: seat.state).frame(width: 12, height: 12)
+                    SeatStateMark(state: seat.state, mark: seat.mark).frame(width: 12, height: 12)
                         .background(Theme.base, in: RoundedRectangle(cornerRadius: look.isClassic ? 6 : 0))
                         .offset(x: 5, y: 5)
                 }
             VStack(alignment: .leading, spacing: 2) {
                 Text(seat.isUser ? RoomSeat.youWord : "@\(seat.handle)").font(.system(size: 15, weight: .semibold, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Theme.ink).lineLimit(1)
                 HStack(spacing: 0) {
-                    Text(seat.state?.word(in: look) ?? "—").foregroundStyle(seat.state?.wordColor ?? Theme.secondaryInk)
+                    Text(seat.waitingSays ?? seat.state?.word(in: look) ?? "—").foregroundStyle(seat.state?.wordColor ?? Theme.secondaryInk)
+                    // Why a message cannot be given to it now, its reason alone: the row is narrow, the card says it whole.
+                    if seat.waitingSays == nil, seat.blockedSays != nil, let why = seat.sayBlocked {
+                        Text(" · \(why)").foregroundStyle(seat.sayHeld ? Theme.waiting : Theme.secondaryInk)
+                    }
                     if seat.canAdd { Text(" · Admin").foregroundStyle(.secondary) }
                     if seat.muted { Text(" · 已禁言").foregroundStyle(Theme.waiting) }
                     // Its session has no Chatroom Kit (§6): it needs the user to resume it once.
@@ -141,7 +145,7 @@ private struct SeatCardPage: View {
                         RoomFaceView(seat: seat, handle: seat.handle, side: 36)
                         Text(seat.isUser ? RoomSeat.youWord : "@\(seat.handle)").font(.system(size: 17, weight: .semibold, design: look.isClassic ? .default : .monospaced))
                         Spacer(minLength: 6)
-                        SeatStateMark(state: seat.state)
+                        SeatStateMark(state: seat.state, mark: seat.mark)
                         if let color = seat.card?.color { ProfileDot(color: color) }
                     }
                     if let error = model.error { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
@@ -189,6 +193,10 @@ private struct SeatCardPage: View {
                     }
                     LabeledContent("State") {
                         Text(seat.left != nil ? "Left" : seat.state?.word(in: look) ?? "—").foregroundStyle(seat.left != nil ? Theme.secondaryInk : seat.state?.wordColor ?? Theme.secondaryInk)
+                    }
+                    // A message for it waits: for what, in a line that shows it whole.
+                    if seat.left == nil, let why = seat.blockedSays {
+                        Text(why).font(.subheadline).foregroundStyle(seat.mark == .amber ? Theme.waiting : Theme.secondaryInk)
                     }
                     line("Seated By", RoomWords.who(seat.addedBy))
                     if seat.muted { line("禁言", "@" + (seat.mutedBy ?? "you") + " 禁的") }

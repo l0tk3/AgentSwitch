@@ -1696,11 +1696,10 @@ struct RoomMentionPicker: View {
                 let seat = seats.first { $0.handle == handle }
                 Button { pick(handle) } label: {
                     HStack(spacing: 10) {
-                        if handle == RoomSeat.all { Color.clear.frame(width: 10, height: 10) } else { SeatStateMark(state: seat?.state).frame(width: 10) }
+                        if handle == RoomSeat.all { Color.clear.frame(width: 10, height: 10) } else { SeatStateMark(state: seat?.state, mark: seat?.mark).frame(width: 10) }
                         if handle == RoomSeat.all { Color.clear.frame(width: 20, height: 20) } else { RoomFaceView(seat: seat, handle: handle, side: 20) }
                         Text("@\(handle)").font(.system(size: 14, weight: .semibold, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Theme.ink)
-                        Text(handle == RoomSeat.all ? "全体，只有你能用"
-                             : [seat?.card.map { RoomArt.agentName($0.agent) }, seat?.state?.word(in: look)].compactMap { $0 }.joined(separator: " · "))
+                        about(seat, all: handle == RoomSeat.all)
                             .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                         Spacer(minLength: 0)
                         if let color = seat?.card?.color { ProfileDot(color: color) }
@@ -1715,6 +1714,19 @@ struct RoomMentionPicker: View {
         }
         .grounded(Theme.panel, radius: Theme.Radius.card)
         .framed(look.isClassic ? Theme.line : Theme.ink, radius: Theme.Radius.card)
+    }
+
+    /// Its agent and state; before the agent, why a message would wait (its reason alone, amber where it is the user's to
+    /// see to): the line is one, its end is what is cut.
+    private func about(_ seat: RoomSeat?, all: Bool) -> Text {
+        if all { return Text("全体，只有你能用") }
+        let agent = seat?.card.map { RoomArt.agentName($0.agent) }
+        guard let seat, seat.blockedSays != nil, let why = seat.sayBlocked else {
+            return Text([agent, seat?.state?.word(in: look)].compactMap { $0 }.joined(separator: " · "))
+        }
+        let state = seat.waitingSays == nil ? seat.state.map { $0.word(in: look) + " · " } ?? "" : ""
+        let reason = Text(why).foregroundStyle(seat.mark == .amber ? Theme.waiting : Theme.secondaryInk)
+        return Text("\(state)\(reason)\(agent.map { " · " + $0 } ?? "")")
     }
 }
 
