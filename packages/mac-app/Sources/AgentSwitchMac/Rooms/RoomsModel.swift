@@ -876,7 +876,7 @@ final class RoomsModel {
                 you.read(answer.value, fresh: true)
                 rows = RoomRow.rows(answer.value, task: taskFilter, byLatestReply: byLatestReply)
                 seen(answer.value)
-                selection?.follow(answer.value)
+                if selection?.follow(answer.value) == false { selection = nil }
                 typed()
                 // The topic open at the side, read again when something was said in it.
                 // Its answers said in the room are in it too (user #724), a chain of them as well (user #1493).
@@ -930,7 +930,7 @@ final class RoomsModel {
         if gone(replyTo) { replyTo = nil }
         if gone(openTopic) || gone(topicRoot) { openTopic = nil }
         if gone(deletingMessage?.seq) { deletingMessage = nil }
-        if let room = self.room { selection?.follow(room) }
+        if let room = self.room, selection?.follow(room) == false { selection = nil }
         if gone(jump) { jump = nil }
         // A search is over with what it found, one still on its way too (`runSearch` leaves out what is gone).
         if gone(opened) || gone(searchReplies) { closeSearch() } else { found.removeAll { gone($0.seq) } }
@@ -1664,8 +1664,8 @@ final class RoomsModel {
 
     func dismissCarrying() { carrying = nil }
 
-    /// The room on screen as one zip archive, saved where the user says. The panel is not waited for: asked from a
-    /// question (`Export First…`), that one closes under it.
+    /// The room on screen as one zip archive, saved where the user says. The panel does not hold up what called
+    /// it (`exportFirst`).
     func exportRoom() {
         guard !demo, let id = selected, let name = room?.room.name else { return }
         let api = client()
@@ -1678,6 +1678,20 @@ final class RoomsModel {
                 guard answer == .OK, let url = panel.url else { return }
                 self.export(id, named: name, to: url, by: api)
             }
+        }
+    }
+
+    /// `Export First…`: the panel once the question it was asked from has closed. Opened as that one closes, the two hold
+    /// each other: the question stays up under the panel.
+    func exportFirst() {
+        guard let id = clearing?.id else { return }
+        clearing = nil
+        Task {
+            for _ in 0..<40 {
+                try? await Task.sleep(for: .milliseconds(50))
+                if !NSApp.windows.contains(where: { $0.attachedSheet != nil }) { break }
+            }
+            if selected == id { exportRoom() }
         }
     }
 

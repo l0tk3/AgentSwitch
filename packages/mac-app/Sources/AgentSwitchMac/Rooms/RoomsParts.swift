@@ -272,13 +272,13 @@ struct RoomMessageRow: View {
     private var long: Bool { digest != nil || RoomText.isLong(message.text, lines: foldLines) }
 
     /// Beside the row while several are chosen.
-    static let choiceWidth: CGFloat = 26
+    private var choiceWidth: CGFloat { look.isClassic ? 26 : 32 }
 
     @ViewBuilder
     var body: some View {
         if let chosen = actions.chosen {
             // The whole row is the choice's: no link, name or button in it is pressed meanwhile.
-            shown.allowsHitTesting(false).padding(.leading, Self.choiceWidth)
+            shown.allowsHitTesting(false).padding(.leading, choiceWidth)
                 .overlay {
                     if !message.deleted {
                         Button { actions.select?(message) } label: {

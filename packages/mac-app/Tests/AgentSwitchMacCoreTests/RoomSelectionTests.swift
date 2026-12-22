@@ -32,10 +32,13 @@ final class RoomSelectionTests: XCTestCase {
 
     func testOnesDeletedOrClearedMeanwhileAreLeftOut() throws {
         var s = chosen([2, 3], in: try room())
-        s.follow(try room(deleted: 2))
+        XCTAssertTrue(s.follow(try room(deleted: 2)))
         XCTAssertEqual(s.seqs, [3])
-        s.follow(try room(#","cleared":{"at":1,"seq":3}"#))
+        // Cleared: none left, the choosing is over. The user's own last one let go is not that.
+        let cleared = try room(#","cleared":{"at":1,"seq":3}"#)
+        XCTAssertFalse(s.follow(cleared))
         XCTAssertEqual(s.seqs, [])
+        XCTAssertTrue(s.follow(cleared))
     }
 
     func testWhoIsToldAndWhoGoesBack() throws {

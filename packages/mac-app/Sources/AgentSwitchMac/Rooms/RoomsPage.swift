@@ -344,7 +344,7 @@ private struct RoomsColumns: View {
         }
         .confirmationDialog(RoomClear.question(model.clearing?.name ?? ""), isPresented: Binding(get: { model.clearing != nil }, set: { if !$0 { model.clearing = nil } }), presenting: model.clearing) { room in
             Button("Clear Messages", role: .destructive) { model.clearMessages(of: room.id) }
-            if room.id == model.selected { Button("Export First…") { model.clearing = nil; model.exportRoom() } }
+            if room.id == model.selected { Button("Export First…") { model.exportFirst() } }
         } message: { _ in
             Text(RoomClear.says)
         }

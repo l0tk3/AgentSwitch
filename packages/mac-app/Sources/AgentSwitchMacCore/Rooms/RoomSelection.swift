@@ -23,10 +23,12 @@ public struct RoomSelection: Equatable, Sendable {
         messages[m.seq] = m
     }
 
-    /// Those deleted meanwhile, or cleared, are left out.
-    public mutating func follow(_ room: Room) {
+    /// Those deleted meanwhile, or cleared, are left out. False when that leaves none of those chosen: the choosing is over.
+    public mutating func follow(_ room: Room) -> Bool {
+        guard count > 0 else { return true }
         for m in room.messages where m.deleted { messages[m.seq] = nil }
         messages = messages.filter { !RoomClear.gone($0.key, room.room.clearedSeq) }
+        return count > 0
     }
 
     /// The ways there are: nobody but the user had them, there is none to tell or take back.
