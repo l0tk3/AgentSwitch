@@ -92,7 +92,8 @@ extension FilesTab {
                 let to = FilesStore.holder().appendingPathComponent(name)
                 return (try? Data(count: 2_400_000).write(to: to)) != nil ? to : nil
             }
-            let asking = model.files.send(files, to: "\(p)/docs", taken: ["files-v0.md", "logo.png"]) { model.fileSource }
+            guard let target = model.uploadTarget else { break }
+            let asking = model.files.uploads.send(files, to: "\(p)/docs", taken: ["files-v0.md", "logo.png"], on: target)
             if !asking.isEmpty { session.clashing = FilesSession.Clashing(uploads: asking, names: ["logo.png"]) }
         default: break
         }

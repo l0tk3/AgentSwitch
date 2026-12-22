@@ -82,6 +82,8 @@ struct FolderPage: View {
     @State private var takingPhoto = false
     @State private var pickingPhotos = false
     @State private var pickingFiles = false
+    /// The Mac those are picked for: the one in use as Upload was tapped (lead #4494).
+    @State private var target: UploadTarget?
 
     init(path: String?, session: FilesSession, onPick: @escaping ([MacPick]) -> Void, first: Bool) {
         self.session = session
@@ -161,11 +163,11 @@ struct FolderPage: View {
 
     /// Picked files on their way into this folder; a name taken here is asked about once for all of them.
     private func send(_ files: [URL]) {
-        guard let dir = folder.folder?.path, !files.isEmpty else { return }
-        model.files.macName = mac
-        let asking = model.files.send(files, to: dir, taken: taken) { model.fileSource }
+        guard let dir = folder.folder?.path, let target, !files.isEmpty else { return }
+        model.files.uploads.macName = mac
+        let asking = model.files.uploads.send(files, to: dir, taken: taken, on: target)
         if !asking.isEmpty {
-            session.clashing = FilesSession.Clashing(uploads: asking, names: model.files.uploads.filter { asking.contains($0.id) }.map(\.name))
+            session.clashing = FilesSession.Clashing(uploads: asking, names: model.files.uploads.uploads.filter { asking.contains($0.id) }.map(\.name))
         }
     }
 
@@ -210,9 +212,9 @@ struct FolderPage: View {
                     Button("New Folder", systemImage: "folder.badge.plus") { if let dir = folder.folder?.path { session.naming = FilesSession.Naming(kind: .folder(in: dir), taken: taken, value: "") } }
                     Button("New File", systemImage: "doc.badge.plus") { if let dir = folder.folder?.path { session.naming = FilesSession.Naming(kind: .file(in: dir), taken: taken, value: "") } }
                     Menu {
-                        Button("Camera", systemImage: "camera") { takingPhoto = true }.disabled(!CameraPicker.isAvailable)
-                        Button("Photos", systemImage: "photo.on.rectangle") { pickingPhotos = true }
-                        Button("Files", systemImage: "folder") { pickingFiles = true }
+                        Button("Camera", systemImage: "camera") { target = model.uploadTarget; takingPhoto = true }.disabled(!CameraPicker.isAvailable)
+                        Button("Photos", systemImage: "photo.on.rectangle") { target = model.uploadTarget; pickingPhotos = true }
+                        Button("Files", systemImage: "folder") { target = model.uploadTarget; pickingFiles = true }
                     } label: { Label("Upload", systemImage: "arrow.up.doc") }
                 }
                 .disabled(folder.folder == nil || folder.folder?.path == "/")
@@ -238,11 +240,11 @@ struct FolderPage: View {
                 Text("\(mac) 上没有“\(MacPath.name(gone))”，已打开它最近的上一层。").font(.footnote).foregroundStyle(.secondary)
                     .padding(.horizontal, Theme.Space.l).padding(.top, Theme.Space.m)
             }
-            ForEach(model.files.uploads.filter { $0.dir == level.path }) { up in
-                UploadRow(upload: up, stop: { model.files.stop(up.id) }, retry: { model.files.retry(up.id) { model.fileSource } })
+            ForEach(model.files.uploads.uploads.filter { $0.dir == level.path }) { up in
+                UploadRow(upload: up, stop: { model.files.uploads.stop(up.id) }, retry: { model.files.uploads.retry(up.id) })
             }
             let entries = sort.sorted(level.entries)
-            if entries.isEmpty && !model.files.uploads.contains(where: { $0.dir == level.path }) {
+            if entries.isEmpty && !model.files.uploads.uploads.contains(where: { $0.dir == level.path }) {
                 note(level.scoped ? "仅显示授权范围内的项目。" : "此文件夹为空。")
             } else {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { i, entry in

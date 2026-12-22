@@ -119,6 +119,8 @@ final class AppModel {
     var openRoomAt: RoomRoute.Open?
     /// Where the Mac's files are read from: the API, or the demo screens' made-up disk.
     var fileSource: (any MacFileSource)? { api ?? demoFiles }
+    /// Where files picked now go: the Mac in use, and no other after it (`FileUploads`).
+    var uploadTarget: UploadTarget? { api.map { UploadTarget(MacCall($0, turn: rooms.turn)) } ?? demoFiles.map { UploadTarget(only: $0) } }
     /// The demo screens' made-up disk (`-uiDemo YES`); nil otherwise.
     var demoFiles: (any MacFileSource)?
     /// A browser tab to open (a demo screen), or "new"; the Browser tab takes it.
@@ -324,6 +326,8 @@ final class AppModel {
         terminals.reset()
         browser.reset()
         rooms.reset()
+        let left = files.uploads.anotherMac()
+        if left > 0 { banner = "\(left) 个没传完的文件已停止上传" }
         YourName.show(nil)
         liveFeed = nil
         liveUnsupported = false

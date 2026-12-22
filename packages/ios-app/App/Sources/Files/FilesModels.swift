@@ -17,40 +17,13 @@ final class FilesStore {
     /// The Mac's home folder, as its last answer said (`~` in the terminals' folders).
     var home: String?
     /// Files on their way to the Mac (docs/files-v0.md §12.8): kept here, not on a page, so they go on when the page is
-    /// left; one at a time, in the order picked.
-    var uploads: [Upload] = []
+    /// left; one at a time, in the order picked, each only to the Mac it was picked for.
+    let uploads = FileUploads()
     /// What changed on the Mac from this phone just now (a file landed, a folder made, something moved): the pages
     /// showing it read their level again at once instead of at their next turn.
     var changed = 0
     /// A path just made or landed: its row lights up once.
     var lit: String?
-    @ObservationIgnored var sending: (id: UUID, task: Task<MacUploaded, Error>)?
-    /// The Mac's name, for what a failed upload says.
-    @ObservationIgnored var macName = "Mac"
-    @ObservationIgnored var pumping = false
-
-    /// One file of this phone's on its way into a folder on the Mac.
-    struct Upload: Identifiable, Equatable {
-        let id = UUID()
-        var name: String
-        let size: Int64
-        let dir: String
-        /// The copy on this phone it is read from (gone once it has landed or is let go).
-        let file: URL
-        var conflict: UploadConflict = .fail
-        var progress: Double = 0
-        var state: State = .waiting
-
-        enum State: Equatable {
-            case waiting
-            /// Its name is taken there: asked about first.
-            case asking
-            case sending
-            case failed(String)
-        }
-
-        var path: String { MacPath.join(dir, name) }
-    }
 
     struct Handoff: Equatable {
         let terminal: String
@@ -60,6 +33,15 @@ final class FilesStore {
     init() {
         let data = UserDefaults.standard.data(forKey: Self.lastKey)
         last = data.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        uploads.landed = { [weak self] path in
+            self?.lit = path
+            self?.changed += 1
+        }
+        // The system is asked for the time to finish one when the phone leaves the app.
+        uploads.began = { name in
+            let background = UIApplication.shared.beginBackgroundTask(withName: "upload \(name)")
+            return { UIApplication.shared.endBackgroundTask(background) }
+        }
     }
 
     func lastPlace(on mac: String?) -> String? { mac.flatMap { last[$0] } }

@@ -12,91 +12,6 @@ import UniformTypeIdentifiers
 // MARK: - uploads
 
 extension FilesStore {
-    /// `files` (copies on this phone) into `dir` on the Mac. A name taken there (`taken`) waits to be asked about: its
-    /// uploads' ids come back, for one question about all of them. A file over the limit is not sent.
-    func send(_ files: [URL], to dir: String, taken: Set<String>, source: @escaping @MainActor () -> (any MacFileSource)?) -> [UUID] {
-        var asking: [UUID] = []
-        for file in files {
-            let size = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            var up = Upload(name: file.lastPathComponent, size: size, dir: dir, file: file)
-            if size > AgentSwitchAPI.maxFileShare {
-                up.state = .failed("文件超过 200 MB，未上传。")
-            } else if taken.contains(where: { $0.caseInsensitiveCompare(up.name) == .orderedSame }) {
-                up.state = .asking
-                asking.append(up.id)
-            }
-            uploads.append(up)
-        }
-        pump(source)
-        return asking
-    }
-
-    /// The answer about names taken: `Keep Both`, `Replace`, or nil for `Stop` (those are let go, the others go on).
-    func answer(_ ids: [UUID], _ conflict: UploadConflict?, source: @escaping @MainActor () -> (any MacFileSource)?) {
-        for id in ids {
-            guard let at = uploads.firstIndex(where: { $0.id == id }) else { continue }
-            if let conflict { uploads[at].conflict = conflict; uploads[at].state = .waiting } else { drop(at) }
-        }
-        pump(source)
-    }
-
-    /// `×` on one: stopped if it is going, let go either way.
-    func stop(_ id: UUID) {
-        if sending?.id == id { sending?.task.cancel() }
-        if let at = uploads.firstIndex(where: { $0.id == id }) { drop(at) }
-    }
-
-    func retry(_ id: UUID, source: @escaping @MainActor () -> (any MacFileSource)?) {
-        guard let at = uploads.firstIndex(where: { $0.id == id }) else { return }
-        uploads[at].state = .waiting
-        uploads[at].progress = 0
-        pump(source)
-    }
-
-    private func drop(_ at: Int) {
-        try? FileManager.default.removeItem(at: uploads[at].file.deletingLastPathComponent())
-        uploads.remove(at: at)
-    }
-
-    /// One at a time, while any waits. The system is asked for the time to finish one when the phone leaves the app.
-    private func pump(_ source: @escaping @MainActor () -> (any MacFileSource)?) {
-        guard !pumping else { return }
-        pumping = true
-        Task { @MainActor in
-            defer { pumping = false }
-            while let next = uploads.first(where: { $0.state == .waiting }) {
-                guard let api = source() else { break }
-                set(next.id) { $0.state = .sending; $0.progress = 0 }
-                let id = next.id
-                let background = UIApplication.shared.beginBackgroundTask(withName: "upload \(next.name)")
-                let task = Task { try await api.upload(next.file, to: next.path, conflict: next.conflict) { p in Task { @MainActor in self.set(id) { $0.progress = p } } } }
-                sending = (id, task)
-                do {
-                    let landed = try await task.value
-                    if let at = uploads.firstIndex(where: { $0.id == id }) { drop(at) }
-                    lit = landed.path
-                    changed += 1
-                } catch is CancellationError {
-                    // Stopped with `×`: already let go.
-                } catch {
-                    let said: String
-                    if let e = error as? FileChangeError, e.refusal == .exists { said = "此位置已有“\(next.name)”。" }
-                    else if let e = error as? FileChangeError, let r = e.refusal { said = r == .tooLarge ? "文件超过 200 MB，未上传。" : r.sentence(mac: macName) }
-                    else if case APIError.transport = error, task.isCancelled { said = "" }
-                    else { said = error.localizedDescription }
-                    if said.isEmpty { if let at = uploads.firstIndex(where: { $0.id == id }) { drop(at) } } else { set(id) { $0.state = .failed(said) } }
-                }
-                sending = nil
-                UIApplication.shared.endBackgroundTask(background)
-            }
-        }
-    }
-
-    private func set(_ id: UUID, _ change: (inout Upload) -> Void) {
-        guard let at = uploads.firstIndex(where: { $0.id == id }) else { return }
-        change(&uploads[at])
-    }
-
     /// A folder of its own under the app's temporary folder for each file picked, so a name is kept as it was.
     nonisolated static func holder() -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("uploads", isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -180,7 +95,7 @@ struct PhotoFilesPicker: UIViewControllerRepresentable {
 /// A file on its way: on top of its folder's list, how far it has gone, `×` to stop it; a failed one says why and has
 /// `Retry` (files-v0 §12.8).
 struct UploadRow: View {
-    let upload: FilesStore.Upload
+    let upload: FileUploads.Upload
     let stop: () -> Void
     let retry: () -> Void
     @Environment(\.interfaceLook) private var look
@@ -440,7 +355,7 @@ struct FileChangeQuestions: ViewModifier {
     private func answerClash(_ conflict: UploadConflict?) {
         guard let c = session.clashing else { return }
         session.clashing = nil
-        model.files.answer(c.uploads, conflict) { model.fileSource }
+        model.files.uploads.answer(c.uploads, conflict)
     }
 
     // MARK: sharing
