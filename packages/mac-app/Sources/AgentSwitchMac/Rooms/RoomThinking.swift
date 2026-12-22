@@ -8,11 +8,11 @@ import SwiftUI
 struct RoomThinkingSheet: View {
     @Bindable var model: RoomsModel
     let handle: String
-    @State private var record: SessionRecord?
+    @State private var read = SeatTurnRead()
     @State private var info: TerminalInfo?
-    @State private var problem: String?
     @Environment(\.interfaceLook) private var look
 
+    private var record: SessionRecord? { read.record }
     private var seat: RoomSeat? { model.room?.seat(handle) }
     /// The design preview's made-up turn: shown as it is, nothing asked.
     @MainActor static var demoItems: [RecordItem]?
@@ -41,8 +41,8 @@ struct RoomThinkingSheet: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        if let problem { Text(problem).font(.system(size: 12.5)).foregroundStyle(Color.failed) }
-                        else if record == nil && Self.demoItems == nil { BrailleSpinner().frame(maxWidth: .infinity) }
+                        if let problem = read.problem { Text(problem).font(.system(size: 12.5)).foregroundStyle(Color.failed) }
+                        else if record == nil && !read.nothingYet && Self.demoItems == nil { BrailleSpinner().frame(maxWidth: .infinity) }
                         else if turn.isEmpty { Text("它还没有做过什么。").font(.system(size: 12.5)).foregroundStyle(Look.faint) }
                         ForEach(turn) { item in itemView(item) }
                         now.id("end")
@@ -122,16 +122,17 @@ struct RoomThinkingSheet: View {
     /// Read again every two seconds while the sheet is up.
     private func follow() async {
         if Self.demoItems != nil { return }
-        guard let id = seat?.terminal else { problem = "它在这个节点上没有终端。"; return }
+        guard let id = seat?.terminal else { read.say("它在这个节点上没有终端。"); return }
         while !Task.isCancelled {
+            var reading = false
             do {
                 let now = try await model.client().terminal(id: id)
                 info = now
                 if let session = now.agentSessionId {
-                    record = try await model.client().sessionRecord(harness: now.harness, id: session, limit: 40)
-                    problem = nil
-                } else if record == nil { problem = "它的会话还没开始。" }
-            } catch { if record == nil { problem = (error as? LocalizedError)?.errorDescription ?? String(describing: error) } }
+                    reading = true
+                    read.took(try await model.client().sessionRecord(harness: now.harness, id: session, limit: 40))
+                } else { read.say("它的会话还没开始。") }
+            } catch { read.failed(error, reading: reading) }
             try? await Task.sleep(for: .seconds(2))
         }
     }
