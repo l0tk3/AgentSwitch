@@ -242,7 +242,8 @@ export class OpenCodeCompanion implements Companion {
           // Its turn ended on an error (an API's 400, say; Esc is `session.execution.interrupted`): said here, with
           // the API's message (OpenCode 2, seen 2026-11-28). Such a turn is over within milliseconds, between two of
           // the looks: they never saw it run, and the terminal knew nothing of it.
-          if (event.type === "session.execution.succeeded") this.link?.ended?.(sid);
+          if (event.type === "session.execution.started") this.link?.began?.(sid);
+          if (event.type === "session.execution.succeeded" || event.type === "session.execution.interrupted") this.link?.ended?.(sid);
           if (event.type === "session.execution.failed") this.link?.failed?.(openCodeFailure((event.data ?? {}) as Json), sid);
         }, ctl.signal);
       } catch { /* the server went, or the stream broke: looked at again */ }

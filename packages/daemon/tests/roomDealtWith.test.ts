@@ -202,6 +202,7 @@ for (const how of ["failed", "ended well"]) {
     links.get(a)!.status("idle");
     await another();
     await expect.poll(() => receipt(2), { timeout: 4000 }).toBe("delivered");
+    links.get(a)!.began!("sess-a");
     if (how === "failed") links.get(a)!.failed!("400 bad request", "sess-a"); else links.get(a)!.ended!("sess-a");
     expect(await receipt(2)).toBeNull();
     await goesOn();
@@ -227,3 +228,27 @@ it("Antigravity's turn that ended well, once no error was found after it", async
   await hook(a, "AgyStatus", { at: 2, agent_state: "idle" });
   await expect.poll(receipt, { timeout: 6000 }).toBeNull();
 }, 20_000);
+
+// The end of one turn, heard at once, or only when the message after it is in front of the agent or being worked on.
+for (const heard of ["at once", "after the next is given", "when the next runs"]) {
+  it(`OpenCode's word that a turn ended counts for that turn alone: ${heard} (review #4509)`, async () => {
+    const { a, receipt, another, links, host } = await given({ kit: false, oc: true });
+    const link = links.get(a)!;
+    link.began!("sess-a");
+    if (heard === "at once") {
+      link.ended!("sess-a");   // no look has seen it rest yet
+      expect(await receipt()).toBeNull();
+      return;
+    }
+    link.status("idle");
+    await another();
+    await expect.poll(() => receipt(2), { timeout: 4000 }).toBe("delivered");
+    if (heard === "when the next runs") { link.status("working"); link.failed!("400 late", "sess-a"); expect(host.get(a)?.status).toBe("working"); }
+    else link.ended!("sess-a");
+    expect(await receipt(2)).toBe("delivered");
+    if (heard !== "when the next runs") link.status("working");
+    link.began!("sess-a");
+    link.ended!("sess-a");
+    expect(await receipt(2)).toBeNull();
+  }, 20_000);
+}

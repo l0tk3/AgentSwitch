@@ -322,8 +322,10 @@ export type CompanionLink = {
   /** Its turn ended on an error, where the companion hears it (OpenCode's `session.execution.failed`): what went wrong
    *  (`Error: …`). The turn ends as a failed one. */
   failed?(said: string, session?: string): void;
-  /** Its turn in `session` ended well, where the companion hears it (`session.execution.succeeded`): one over between
-   *  two looks was never seen at work. */
+  /** Its turn in `session` began, and ended well or stopped, where the companion hears it (`session.execution.*`), in
+   *  the order they happened: one over between two looks was never seen at work, and an end can come long after a look
+   *  saw it. */
+  began?(session: string): void;
   ended?(session: string): void;
 };
 
@@ -1348,6 +1350,9 @@ class Session {
   retryFailedTurnSeq = -1;
   /** Turn sequence whose end `opts.turnOver` was told of (at most once per turn). */
   overTurnSeq = -1;
+  /** The turn its agent's server last said began (`CompanionLink.began`), until it says that one ended: its sequence,
+   *  or `unseen` while no look has seen it at work. */
+  run: number | "unseen" | null = null;
   /** Monotonic count of real user typing/input events (ignoring focus/mouse noise). */
   userInputSeq = 0;
   meter: TerminalMeter | null = null;
@@ -1687,10 +1692,21 @@ export class TerminalHost {
       session: (id) => { if (id && id !== s.agentSessionId) this.reported(s, id); },
       subagents: (list) => this.subagentsAre(s, list),
       writing: (w) => this.writes(s, w),
-      // At rest by the looks: a turn none of them saw run, over by itself — not the end of the one before said again
-      // (review #4502).
-      ended: (session) => { if (s.mainStatus === "idle" && session === s.agentSessionId) { s.overTurnSeq = -1; this.over(s); } },
-      failed: (said, session) => { if (s.mainStatus === "idle" && session === s.agentSessionId) s.overTurnSeq = -1; this.settleAll(s); this.noSubagents(s); this.turnEnded(s, false, said, true, false, session); this.setMainStatus(s, "idle"); this.handleFailure(s, said, false); },
+      began: (session) => {
+        if (s.agentSessionId && session !== s.agentSessionId) return;
+        if (s.mainStatus !== "working") { s.run = "unseen"; return; }
+        // The one before ended by its server's word, and no look has seen it rest since: this is the next.
+        if (s.overTurnSeq === s.turnSeq) s.turnSeq += 1;
+        s.run = s.turnSeq;
+      },
+      ended: (session) => { if ((!s.agentSessionId || session === s.agentSessionId) && this.runEnds(s)) this.over(s); },
+      failed: (said, session) => {
+        if (session && session === s.agentSessionId) {
+          if (s.run === null && s.mainStatus === "idle") s.run = "unseen";   // its beginning was not heard
+          if (s.run !== null && !this.runEnds(s)) return;   // a later turn runs already
+        }
+        this.settleAll(s); this.noSubagents(s); this.turnEnded(s, false, said, true, false, session); this.setMainStatus(s, "idle"); this.handleFailure(s, said, false);
+      },
     });
   }
 
@@ -3278,6 +3294,16 @@ export class TerminalHost {
     if (ok && !deferReset) this.over(s);
   }
 
+  /** The turn its server said began has ended: whether that is the one the terminal is on, or last was. One no look saw
+   *  at work is a turn of its own, not the end of the one before said again (review #4502); an end that comes when a
+   *  later turn runs is neither's (review #4509). */
+  private runEnds(s: Session): boolean {
+    const run = s.run;
+    s.run = null;
+    if (run === "unseen") s.overTurnSeq = -1;
+    return run === "unseen" || run === s.turnSeq;
+  }
+
   /** The main turn is over (`opts.turnOver`): told once of each turn. What is put in front of the agent after that is
    *  the next one's, though it has not begun: the same end said twice is not its end (review #4492). Nor is the failure
    *  of another session than the terminal's (OpenCode's server has several). */
@@ -4073,6 +4099,7 @@ export class TerminalHost {
           s.agyHolding = false;
         }
         s.turnSeq += 1;
+        if (s.run === "unseen") s.run = s.turnSeq;
         if (s.retryTicket?.phase === "awaiting-start") {
           if (s.retryTicket.startTimer) { clearTimeout(s.retryTicket.startTimer); s.retryTicket.startTimer = null; }
           s.retryTicket.phase = "running";
