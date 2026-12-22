@@ -10,7 +10,7 @@ public struct RoomOutgoing: Sendable, Hashable, Identifiable {
     public let cid: String
     public let room: String
     public let text: String
-    public let replyTo: Int?
+    public internal(set) var replyTo: Int?
     /// Said in a topic (the number of the message it hangs from); `alsoRoom`: to the room's talk as well.
     public let topic: Int?
     public let alsoRoom: Bool
@@ -25,6 +25,9 @@ public struct RoomOutgoing: Sendable, Hashable, Identifiable {
     public internal(set) var mayBeThere = false
 
     public var id: String { cid }
+
+    /// Its words can go back in the box: refused, not one the Mac may have, nor one with files (kept only for its send).
+    public var canEdit: Bool { state == .notSent && why != nil && !mayBeThere && files == 0 }
 
     /// It stands in the room's own talk (not only in a topic).
     public var inRoom: Bool { topic == nil || alsoRoom }
@@ -103,6 +106,8 @@ public final class RoomOutbox {
     @ObservationIgnored private let random: @Sendable () -> Double
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
 
+    /// How far each room was cleared (`cleared`).
+    @ObservationIgnored private var clearedUpTo: [String: Int] = [:]
     /// Behind: nothing is sent again on a timer.
     @ObservationIgnored private var behind = false
     /// The times it went behind, counted: a timer set before the last one does not end its wait.
@@ -154,12 +159,14 @@ public final class RoomOutbox {
     }
 
     /// Tapped: sent again, with its number, after those waiting now — the user's choice, whether or not the Mac may
-    /// have it already.
+    /// have it already. An answer to a message cleared since goes without its quote: with it, the Mac refuses it each
+    /// time (409; lead #4590).
     public func retry(_ cid: String) {
         guard var item = items.first(where: { $0.cid == cid }) else { return }
         item.state = .sending
         item.why = nil
         item.mayBeThere = false
+        if RoomClear.gone(item.replyTo, clearedUpTo[item.room]) { item.replyTo = nil }
         // One write: a moment with nothing Sending would let go of the time behind just asked for (review #3024).
         var line = items
         line.removeAll { $0.cid == cid }
@@ -174,6 +181,15 @@ public final class RoomOutbox {
         guard let item = items.first(where: { $0.cid == cid }) else { return }
         items.removeAll { $0.cid == cid }
         letGo(item)
+    }
+
+    /// `room`'s messages up to `upTo` were cleared (user #4555): what was still to go to one of their topics has nowhere
+    /// to go, and leaves the line; how many.
+    public func cleared(_ room: String, upTo: Int) -> Int {
+        clearedUpTo[room] = max(upTo, clearedUpTo[room] ?? upTo)
+        let lost = items.filter { $0.room == room && RoomClear.gone($0.topic, upTo) }
+        for item in lost { remove(item.cid) }
+        return lost.count
     }
 
     /// Still on the line: a send of it goes on (its pictures one by one, then the words) only while it is.
@@ -225,6 +241,7 @@ public final class RoomOutbox {
         for wait in waits.values { wait.end() }
         waits = [:]
         items = []
+        clearedUpTo = [:]
         dedupes = nil
     }
 
@@ -281,6 +298,8 @@ public final class RoomOutbox {
                 guard holds(next.cid) else { continue }
                 let api = error as? APIError
                 let way = api?.neverLeft == true || api?.isNetworkFailure == true
+                // What it answers was cleared: a Retry goes without that quote, however soon it is tapped.
+                if let n = next.replyTo, RoomClear.refusesQuote(api, of: n), let i = items.firstIndex(where: { $0.cid == next.cid }) { items[i].replyTo = nil }
                 // It left the phone and no answer came: the Mac may have it, from now on (review #2980).
                 if way, api?.neverLeft != true, let i = items.firstIndex(where: { $0.cid == next.cid }) { items[i].mayBeThere = true }
                 let mayBeThere = items.first { $0.cid == next.cid }?.mayBeThere == true

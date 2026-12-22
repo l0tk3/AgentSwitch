@@ -89,7 +89,8 @@ struct RoomSearchPage: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if let error { Text(error).font(.footnote).foregroundStyle(Theme.failed).padding(Theme.Space.l) }
-                        if let results {
+                        // Cleared meanwhile, or before an answer that was on its way: gone from what was found too.
+                        if let results = results?.filter({ !RoomClear.gone($0.seq, model.clearedUpTo) }) {
                             if results.isEmpty, !query.trimmingCharacters(in: .whitespaces).isEmpty {
                                 Text("没有找到“\(query)”。").font(.subheadline).foregroundStyle(.secondary).padding(Theme.Space.l)
                             }

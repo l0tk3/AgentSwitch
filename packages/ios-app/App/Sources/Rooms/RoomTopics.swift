@@ -279,6 +279,9 @@ final class RoomTopicModel {
     /// A read of the talk: the outbox takes off what it holds (`RoomOutbox.seen`).
     @ObservationIgnored var read: (@MainActor (String, [RoomMessage]) -> Void)?
 
+    /// How far its room is known to be cleared, as it is when asked.
+    @ObservationIgnored var clearedUpTo: (@MainActor () -> Int?)?
+
     /// Read around this message, not the latest of the talk (a `#n` followed into a long one, review #1695): the
     /// page with it in, until something is said here.
     private(set) var around: Int?
@@ -333,18 +336,21 @@ final class RoomTopicModel {
         let ask = asked, at = around
         do {
             var got = try await api.conversation(at ?? n, in: room)
-            guard ask == asked, at == around else { return }
+            // Another Mac chosen while it was on its way: nothing of it is that one's (lead #4614).
+            guard ask == asked, at == around, !elsewhere(api) else { return }
             var missing: Int?
             if let at, !got.messages.contains(where: { $0.seq == at }) {
                 // Not in this talk after all: its latest read, and said so.
                 got = try await api.conversation(n, in: room)
-                guard ask == asked, at == around else { return }
+                guard ask == asked, at == around, !elsewhere(api) else { return }
                 around = nil
                 missing = at
             }
+            // Read before a clearing known by now (lead #4614): its page is closing, or only what was said since is left.
+            if RoomClear.gone(n, clearedUpTo?()) { return }
             error = missing.map { "话题里找不到 #\($0)" }
             head = got.head
-            thread = got.messages
+            thread = got.messages.filter { !RoomClear.gone($0.seq, clearedUpTo?()) }
             loaded = true
             read?(room, got.messages)
             // Seen only unlocked (review #2969), asked as the answer is in: the next reading after the unlock marks it.
@@ -352,7 +358,7 @@ final class RoomTopicModel {
                 _ = try? await api.markTopic(got.head, in: room, seen: last)
             }
         } catch {
-            guard ask == asked, at == around else { return }
+            guard ask == asked, at == around, !elsewhere(api) else { return }
             self.error = error.localizedDescription
         }
     }
@@ -369,10 +375,11 @@ final class RoomTopicModel {
     func bring(_ seq: Int, api: AgentSwitchAPI?, ask: Int) async -> Bool? {
         guard let api, !elsewhere(api) else { return false }
         guard let got = try? await api.conversation(seq, in: room) else { return nil }
-        guard ask == asked, got.messages.contains(where: { $0.seq == seq }), got.head == head || got.head == n else { return false }
+        guard ask == asked, !elsewhere(api), got.messages.contains(where: { $0.seq == seq }), got.head == head || got.head == n else { return false }
+        guard !RoomClear.gone(seq, clearedUpTo?()) else { return false }
         around = seq
         head = got.head
-        thread = got.messages
+        thread = got.messages.filter { !RoomClear.gone($0.seq, clearedUpTo?()) }
         return true
     }
 
@@ -423,6 +430,7 @@ final class RoomTopicModel {
 struct RoomTopicPage: View {
     @Environment(AppModel.self) private var app
     @Environment(\.interfaceLook) private var look
+    @Environment(\.dismiss) private var dismiss
     /// The room's page: its topics as last read, read again after a change here.
     let room: RoomPageModel
     @State private var model: RoomTopicModel
@@ -485,7 +493,7 @@ struct RoomTopicPage: View {
         // `#1572` in what is said, a link to it (lead #1582): here when it is this topic's, else the room's page.
         .environment(\.roomRefs, detail.map { d in
             RoomRefs.Known(last: max(d.room.lastSeq, model.thread.last?.seq ?? 0),
-                           deleted: Set((model.thread + room.shown).lazy.filter(\.deleted).map(\.seq)))
+                           deleted: Set((model.thread + room.shown).lazy.filter(\.deleted).map(\.seq)), cleared: room.clearedUpTo)
         })
         .modifier(RoomRefTaps { seq in
             // Counted on the page too: one asked before and read later does not go over it (review #1726).
@@ -514,6 +522,15 @@ struct RoomTopicPage: View {
                 Task { await room.run(app.api) { _ in } }
             }
             .followsLook()
+        }
+        // The room's page behind reads nothing meanwhile: a clearing is heard of from the list here (user #4555).
+        .modifier(HearsClearing(model: room))
+        .onChange(of: room.clearedUpTo) { _, upTo in
+            // Gone with the room's messages, here or on another device: so is its page, and what is over it.
+            guard RoomClear.gone(model.topic, upTo) else { return }
+            viewing = nil; members = nil; ownAvatar = false; adding = false; closing = false
+            app.banner = RoomClear.topicGone
+            dismiss()
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -562,6 +579,7 @@ struct RoomTopicPage: View {
         }
         .task(id: app.connection.endpoint) {
             model.read = { [weak rooms = app.rooms] room, messages in rooms?.outbox.seen(room, messages) }
+            model.clearedUpTo = { [weak rooms = app.rooms, id = room.id] in rooms?.clearings.upTo(id) }
             while !Task.isCancelled {
                 await model.load(app.api, seen: info?.seen)
                 try? await Task.sleep(for: RoomPageModel.pollInterval)

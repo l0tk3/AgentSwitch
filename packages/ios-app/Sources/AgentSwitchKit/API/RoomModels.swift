@@ -504,7 +504,7 @@ public struct RoomTask: Decodable, Sendable, Hashable, Identifiable {
     /// What was last said of it by whoever changed it.
     public let note: String?
     /// The message its talk hangs from (the Mac's c3827f79): its topic, closed when it is done; nil from a Mac before.
-    public let topic: Int?
+    public internal(set) var topic: Int?
 
     public var id: Int { n }
     public var name: String { "T\(n)" }
@@ -721,10 +721,13 @@ public struct RoomInfo: Decodable, Sendable, Hashable, Identifiable {
     public let desk: Bool
     /// When the service dissolves it on its own (ms since 1970; dispatch-rooms/phones.md §2); nil: never.
     public let endsAt: Int64?
+    /// When its messages were cleared, and up to which (Clear Messages, user #4555); nil: never.
+    public internal(set) var cleared: RoomCleared?
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, lastSeq, readSeq, rounds, roundsLimit, desk, endsAt }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, lastSeq, readSeq, rounds, roundsLimit, desk, endsAt, cleared }
 
-    public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, lastSeq: Int = 0, readSeq: Int = 0, rounds: Int? = nil, roundsLimit: Int = 6, desk: Bool = false, endsAt: Int64? = nil) {
+    public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, lastSeq: Int = 0, readSeq: Int = 0, rounds: Int? = nil, roundsLimit: Int = 6, desk: Bool = false, endsAt: Int64? = nil, cleared: RoomCleared? = nil) {
+        self.cleared = cleared
         self.endsAt = endsAt
         self.desk = desk
         self.rounds = rounds
@@ -749,6 +752,7 @@ public struct RoomInfo: Decodable, Sendable, Hashable, Identifiable {
         readSeq = (try? c.decode(Int.self, forKey: .readSeq)) ?? 0
         rounds = (try? c.decodeIfPresent(Int.self, forKey: .rounds)).flatMap { $0 }
         endsAt = RoomLifetime.decode(c, .endsAt)
+        cleared = RoomCleared.decode(c, .cleared)
         roundsLimit = (try? c.decode(Int.self, forKey: .roundsLimit)) ?? 6
         desk = (try? c.decode(Bool.self, forKey: .desk)) ?? false
     }
@@ -1199,6 +1203,21 @@ public struct RoomDetail: Decodable, Sendable, Hashable {
                    claims: claims, taskStats: taskStats, reads: reads, topics: topics, threads: threads)
     }
 
+    /// As it is once its messages up to `upTo` were cleared (user #4555): they and their topics gone, the rest as it was —
+    /// a done task stays on the board, with no topic to open.
+    public func clearedUpTo(_ upTo: Int) -> RoomDetail {
+        var room = room
+        if (room.cleared?.seq ?? -1) < upTo { room.cleared = RoomCleared(seq: upTo) }
+        let tasks = tasks.map { task in
+            var task = task
+            if RoomClear.gone(task.topic, upTo) { task.topic = nil }
+            return task
+        }
+        return RoomDetail(room: room, seats: seats, messages: messages.filter { $0.seq > upTo }, receipts: receipts.filter { $0.key > upTo }, problems: problems,
+                          notes: notes, tasks: tasks, folder: folder, claims: claims, taskStats: taskStats, reads: reads.filter { $0.key > upTo },
+                          topics: topics.filter { $0.key > upTo }, threads: threads.filter { $0.key > upTo })
+    }
+
     public func seat(_ handle: String) -> RoomSeat? { seats.first { $0.handle == handle } }
     /// The sessions sitting now, in the order they sat down.
     public var sessions: [RoomSeat] { seats.filter { !$0.isUser && $0.here } }
@@ -1261,10 +1280,10 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
     /// Seats taken, the user's among them.
     public let members: Int
     public let faces: [Sitter]
-    public let last: Last?
+    public internal(set) var last: Last?
     /// Messages after what the user has seen; `forYou`: one of them names the user.
-    public let unread: Int
-    public let forYou: Bool
+    public internal(set) var unread: Int
+    public internal(set) var forYou: Bool
     /// Sessions talking among themselves with no word from the user (§7); nil under the room's limit.
     public let rounds: Int?
     /// How the room's tasks stand (§9); all zero from a Mac that has no list.
@@ -1279,11 +1298,14 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
     /// first, the last pinned first; the phone keeps its order.
     public let pinnedAt: Int64?
     public var pinned: Bool { pinnedAt != nil }
+    /// When its messages were cleared, and up to which (Clear Messages, user #4555); nil: never.
+    public internal(set) var cleared: RoomCleared?
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, members, faces, last, unread, forYou, rounds, tasks, attention, desk, endsAt, pinnedAt }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, members, faces, last, unread, forYou, rounds, tasks, attention, desk, endsAt, pinnedAt, cleared }
 
     public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, members: Int = 1, faces: [Sitter] = [], last: Last? = nil, unread: Int = 0, forYou: Bool = false, rounds: Int? = nil,
-                tasks: RoomTaskCounts = RoomTaskCounts(), attention: Int = 0, desk: Bool = false, endsAt: Int64? = nil, pinnedAt: Int64? = nil) {
+                tasks: RoomTaskCounts = RoomTaskCounts(), attention: Int = 0, desk: Bool = false, endsAt: Int64? = nil, pinnedAt: Int64? = nil, cleared: RoomCleared? = nil) {
+        self.cleared = cleared
         self.pinnedAt = pinnedAt
         self.endsAt = endsAt
         self.desk = desk
@@ -1317,9 +1339,22 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
         rounds = (try? c.decodeIfPresent(Int.self, forKey: .rounds)).flatMap { $0 }
         endsAt = RoomLifetime.decode(c, .endsAt)
         pinnedAt = RoomLifetime.decode(c, .pinnedAt)
+        cleared = RoomCleared.decode(c, .cleared)
         tasks = (try? c.decode(RoomTaskCounts.self, forKey: .tasks)) ?? RoomTaskCounts()
         attention = (try? c.decode(Int.self, forKey: .attention)) ?? 0
         desk = (try? c.decode(Bool.self, forKey: .desk)) ?? false
+    }
+
+    /// As it is once its messages up to `upTo` were cleared: read before that, its last words and what was not seen of
+    /// them are gone.
+    public func clearedUpTo(_ upTo: Int) -> RoomSummary {
+        var room = self
+        if (cleared?.seq ?? -1) < upTo { room.cleared = RoomCleared(seq: upTo) }
+        guard RoomClear.gone(last?.seq, upTo) else { return room }
+        room.last = nil
+        room.unread = 0
+        room.forYou = false
+        return room
     }
 
     /// The list's second line: who said the last thing and what; the topic before anything was said.

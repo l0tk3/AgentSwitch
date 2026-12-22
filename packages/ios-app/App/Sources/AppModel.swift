@@ -150,6 +150,8 @@ final class AppModel {
         rooms.newAttention = { [weak self] items in self?.tellAttention(items) }
         // The outbox sends with the API of the Mac in use when each message goes.
         rooms.apiNow = { [weak self] in self?.api }
+        rooms.notice = { [weak self] in self?.banner = $0 }
+        rooms.clearedNotices = { [weak self] room, upTo in self?.notifier.clear(room: room, upTo: upTo, mac: self?.profile?.fingerprint) }
         let push = push
         live.tokens = { id, token in Task { @MainActor in push.received(activity: id, token: token) } }
         live.startToken = { token in Task { @MainActor in push.received(start: token) } }
@@ -675,7 +677,7 @@ final class AppModel {
         for item in items where !(macPushes && pushedByMac(item)) {
             let at = RoomAttentionPage.where(item)
             notifier.post(room: item.room, id: item.id, title: item.roomName.isEmpty ? "等你处理" : item.roomName,
-                          body: "等你处理：" + item.noticeLine, topic: at.topic, seq: at.seq, card: at.card)
+                          body: "等你处理：" + item.noticeLine, topic: at.topic, seq: at.seq, card: at.card, mac: profile?.fingerprint)
         }
     }
 

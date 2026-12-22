@@ -205,6 +205,9 @@ public final class RoomTopicBoxes<Item: RoomDraftItem> {
         boxes[n] = box
         return box
     }
+
+    /// The topics up to `upTo` went with the room's messages, and what was being written to them.
+    public func clearedUpTo(_ upTo: Int) { boxes = boxes.filter { !RoomClear.gone($0.key, upTo) } }
 }
 
 /// The sessions to seat, searched (the Mac's add-sessions search, 2026-11-23): by name, agent, model, profile and

@@ -73,7 +73,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
 
     /// Something in a room newly waits on the user (等你处理): `id` its identity — one notification for each, kept
     /// until another of the same takes its place.
-    func post(room: String, id: String, title: String, body: String, topic: Int?, seq: Int?, card: String?) {
+    /// `mac`: the one it is of, as a pushed one says it.
+    func post(room: String, id: String, title: String, body: String, topic: Int?, seq: Int?, card: String?, mac: String?) {
         Task {
             guard await allowed(), let center else { return }
             let content = UNMutableNotificationContent()
@@ -84,6 +85,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
             if let topic { info["topic"] = topic }
             if let seq { info["seq"] = seq }
             if let card { info["card"] = card }
+            if let mac { info["mac"] = mac }
             content.userInfo = info
             content.threadIdentifier = "room:\(room)"
             try? await center.add(UNNotificationRequest(identifier: "room:\(id)", content: content, trigger: nil))
@@ -93,6 +95,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
     /// What was said about terminal `id` is taken back (it is on screen now).
     func clear(terminal id: String) {
         center?.removeDeliveredNotifications(withIdentifiers: ["terminal:\(id)"])
+    }
+
+    /// `room`'s messages up to `upTo` were cleared on `mac` (user #4555): what was told of them goes, the app's own and the
+    /// pushed alike — not another Mac's room of the same number, nor one that names no Mac.
+    func clear(room: String, upTo: Int, mac: String?) {
+        guard let center, let mac else { return }
+        Task {
+            let gone = await center.deliveredNotifications().filter { RoomClear.told($0.request.content.userInfo, room: room, upTo: upTo, mac: mac) }
+            if !gone.isEmpty { center.removeDeliveredNotifications(withIdentifiers: gone.map(\.request.identifier)) }
+        }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {

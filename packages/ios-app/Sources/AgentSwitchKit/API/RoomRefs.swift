@@ -18,17 +18,20 @@ public enum RoomRefs {
         return n
     }
 
-    /// What numbers a room has: up to its last, those it is known to have deleted left out.
+    /// What numbers a room has: up to its last, those it is known to have deleted or cleared left out.
     public struct Known: Equatable, Sendable {
         public var last: Int
         public var deleted: Set<Int>
+        /// The last one cleared (Clear Messages); nil: none.
+        public var cleared: Int?
 
-        public init(last: Int, deleted: Set<Int> = []) {
+        public init(last: Int, deleted: Set<Int> = [], cleared: Int? = nil) {
+            self.cleared = cleared
             self.last = last
             self.deleted = deleted
         }
 
-        public func has(_ seq: Int) -> Bool { seq >= 1 && seq <= last && !deleted.contains(seq) }
+        public func has(_ seq: Int) -> Bool { seq >= 1 && seq <= last && !deleted.contains(seq) && !RoomClear.gone(seq, cleared) }
     }
 
     /// The numbers written alone in `text` — where each stands, and which.

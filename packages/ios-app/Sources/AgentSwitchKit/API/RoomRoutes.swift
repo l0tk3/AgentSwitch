@@ -26,9 +26,18 @@ private struct RestoredReply: Decodable { let restored: [String]? }
 private struct RecallReply: Decodable {
     struct Row: Decodable { let handle: String; let ok: Bool?; let error: String? }
     let rewound: [Row]?
-}
 
-/// A member a recall could not take back, and why (it was told to leave the message aside instead).
+    var said: RoomRecalled {
+        let rows = rewound ?? []
+        return RoomRecalled(back: rows.filter { $0.ok == true }.map(\.handle),
+                            missed: rows.filter { $0.ok != true }.map { RoomRecallMiss(handle: $0.handle, why: $0.error ?? "没退回") })
+    }
+}
+private struct ClearReply: Decodable { let cleared: RoomCleared?; let error: String? }
+private struct ClearBody: Encodable { let after: Int }
+private struct DeleteManyBody: Encodable { let seqs: [Int]; var tell: Bool? = nil; var rewind: Bool? = nil }
+
+/// A member a recall could not take back, and why.
 public struct RoomRecallMiss: Sendable, Hashable {
     public let handle: String
     public let why: String
@@ -346,11 +355,41 @@ extension AgentSwitchAPI {
     }
 
     /// 撤回 (user #288): deleted, and its sender and those who had it taken back to before it, where they can be (Claude
-    /// Code, Codex and pi in a new terminal, OpenCode in place). Those that could not be are returned.
+    /// Code, Codex and pi in a new terminal, OpenCode in place).
     @discardableResult
-    public func recallRoomMessage(room: String, seq: Int) async throws -> [RoomRecallMiss] {
-        let reply: RecallReply = try await perform("DELETE", ["rooms", room, "messages", String(seq)], query: [URLQueryItem(name: "rewind", value: "1")], body: nil, timeout: 120)
-        return (reply.rewound ?? []).compactMap { $0.ok == true ? nil : RoomRecallMiss(handle: $0.handle, why: $0.error ?? "没退回") }
+    public func recallRoomMessage(room: String, seq: Int) async throws -> RoomRecalled {
+        (try await perform("DELETE", ["rooms", room, "messages", String(seq)], query: [URLQueryItem(name: "rewind", value: "1")], body: nil, timeout: Self.recallWait) as RecallReply).said
+    }
+
+    /// Several deleted at once, all or none (user #4561); `tell`: those who had them are told to leave them aside.
+    @discardableResult
+    public func deleteRoomMessages(room: String, seqs: [Int], tell: Bool = false) async throws -> RoomMessageDeleted {
+        try await post(["rooms", room, "messages", "delete"], body: DeleteManyBody(seqs: seqs, tell: tell ? true : nil))
+    }
+
+    /// Several recalled together (user #4561): the service deletes them all first, then takes each member back once, one
+    /// after another; asked for once, never a message at a time from here.
+    public func recallRoomMessages(room: String, seqs: [Int]) async throws -> RoomRecalled {
+        (try await send("POST", ["rooms", room, "messages", "delete"], body: DeleteManyBody(seqs: seqs, rewind: true), timeout: Self.recallWait) as RecallReply).said
+    }
+
+    /// Members go back one after another, each in tens of seconds: the answer is waited for, not asked for again.
+    private static let recallWait: TimeInterval = 600
+
+    /// Clear Messages (user #4555): all that was said in the room taken away; up to where (nil: nothing had been said).
+    /// `after`: how far it had been cleared when the user was asked (0: never) — cleared elsewhere since, nothing goes, and
+    /// `RoomClearedSince` says how far it is now (lead #4640).
+    public func clearRoom(_ room: String, after: Int) async throws -> RoomCleared? {
+        let body = try JSONEncoder().encode(ClearBody(after: after))
+        let (data, response) = try await exchange("POST", ["rooms", room, "clear"], query: [], body: body, timeout: 60)
+        if response.statusCode == 409, let reply = try? JSONDecoder().decode(ClearReply.self, from: data), let cleared = reply.cleared {
+            cache?.cleared(room, upTo: cleared.seq)
+            throw RoomClearedSince(cleared: cleared, message: reply.error ?? "")
+        }
+        let cleared = (try Self.decode(data, response) as ClearReply).cleared
+        // This Mac's copies, whichever Mac is shown by now.
+        if let cleared { cache?.cleared(room, upTo: cleared.seq) }
+        return cleared
     }
 
     /// The mark on a taken-back member's face is seen.

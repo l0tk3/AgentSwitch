@@ -28,6 +28,15 @@ final class RoomsStore {
     /// does not send `continue` twice; by Mac, so kept across a switch.
     var retries = RetryLedger()
 
+    /// How far each room was cleared (Clear Messages, user #4555), for the lists, the outbox and the open pages alike.
+    let clearings = RoomClearings()
+    /// Clear Messages, and what is deleted or recalled, one at a time in each room; kept past its page.
+    @ObservationIgnored private(set) lazy var deeds = RoomDeeds { [weak self] room, up in self?.cleared(room, upTo: up.seq) }
+    /// The notifications of a room's messages up to a number are to go.
+    @ObservationIgnored var clearedNotices: (@MainActor (_ room: String, _ upTo: Int) -> Void)?
+    /// Told what the user should know of what went without their asking.
+    @ObservationIgnored var notice: (@MainActor (String) -> Void)?
+
     /// The API of the Mac in use now (AppModel's): what the outbox sends with.
     @ObservationIgnored var apiNow: @MainActor () -> AgentSwitchAPI? = { nil }
     /// What the user sent and the Mac has not said back yet, for the Mac in use (batch2-send.md, batch2-ios.md): one
@@ -81,6 +90,40 @@ final class RoomsStore {
     /// Items not there at the last read: the app tells of them (a notification while it is not in front).
     @ObservationIgnored var newAttention: ((@MainActor ([RoomAttentionItem]) -> Void))?
 
+    /// `room`'s messages up to `upTo` were cleared, as an answer of the Mac in use says: what the lists and the line out
+    /// hold of them goes, once.
+    func cleared(_ room: String, upTo: Int?) {
+        if clearings.note(room, upTo) { sweep([room]) }
+    }
+
+    private func sweep(_ rooms: [String]) {
+        guard !rooms.isEmpty else { return }
+        for room in rooms {
+            guard let upTo = clearings.upTo(room) else { continue }
+            // Nor does it stay on the phone's disk, in the shade or among the pictures drawn small (lead #4616).
+            apiNow()?.cache?.cleared(room, upTo: upTo)
+            RoomFileStore.shared.forget(room: room, mac: mac)
+            clearedNotices?(room, upTo)
+        }
+        if let now = list.map(clearings.current) {
+            if now != list { list = now; ChannelsWidgetFeed.save(now, you: YourName.of(mac)) }
+        } else if let kept = apiNow()?.cached(["rooms"], as: RoomList.self) {
+            // Heard of before the list was read: the widget's copy is from an earlier run (review #4632).
+            ChannelsWidgetFeed.save(clearings.current(kept.value), you: YourName.of(mac))
+        } else {
+            ChannelsWidgetFeed.forget()
+        }
+        topics = clearings.current(topics)
+        attention = clearings.current(attention)
+        var lost = 0
+        for room in rooms {
+            guard let upTo = clearings.upTo(room) else { continue }
+            said[room]?.removeAll { RoomClear.gone($0.seq, upTo) }
+            lost += outbox.cleared(room, upTo: upTo)
+        }
+        if lost > 0 { notice?(RoomClear.lost(lost)) }
+    }
+
     /// The items read again; `always`: even when the list's count has not changed (their page is open). `ticket`: the
     /// Mac's, taken where the read began (`turn`).
     func refreshAttention(_ api: AgentSwitchAPI?, always: Bool = false, ticket: Int? = nil) async {
@@ -89,8 +132,10 @@ final class RoomsStore {
         guard always || attentionAt != attentionCount else { return }
         let count = attentionCount
         do {
-            let items = try await api.roomAttention().items
+            let read = try await api.roomAttention().items
             guard turn.isNow(asked) else { return }
+            // Read before a clearing known by now: what is gone is neither listed nor told of.
+            let items = clearings.current(read)
             attention = items
             attentionAt = count
             let ids = Set(items.map(\.id))
@@ -111,13 +156,20 @@ final class RoomsStore {
         let asked = ticket ?? turn.ticket
         guard let api, turn.isNow(asked) else { return }
         if list == nil, let kept = api.cached(["rooms"], as: RoomList.self) {
-            list = kept.value
+            let (now, news) = clearings.take(kept.value)
+            list = now
             keptAt = kept.at
+            sweep(news)
         }
         do {
             let fresh = try await api.rooms(etag: etag)
             guard turn.isNow(asked) else { return }
-            if let fresh { list = fresh.list; etag = fresh.etag }
+            if let fresh {
+                let (now, news) = clearings.take(fresh.list)
+                list = now
+                etag = fresh.etag
+                sweep(news)
+            }
             // The widget's copy written from the list — unchanged too (304): the user's name is not in the list, so a
             // name the Mac said since, in a room's page, reaches the widget only so (review #1158). The same copy is
             // not written twice.
@@ -157,7 +209,8 @@ final class RoomsStore {
         guard turn.isNow(asked), YourName.renames(mac) == renames, topicsOrder.take(mine) else { return }
         // Unchanged since it was asked: what was here then stands, though an earlier read's answer came in between.
         let now = got ?? had
-        if topics != now.topics { topics = now.topics }
+        let there = clearings.current(now.topics)
+        if topics != there { topics = there }
         topicsEtag = now.etag
         // The name the user goes by, as the topics' faces say it (lead #2362): the page names the user by it before any
         // room of this Mac has been opened.
@@ -189,6 +242,8 @@ final class RoomsStore {
         // Nothing of the Mac before's goes to the next (review #2690 on Android).
         outbox.reset()
         outgoingFiles = [:]
+        deeds.reset()
+        clearings.reset()
         said = [:]
         letGoBehind()
         mac = nil
@@ -248,6 +303,7 @@ final class RoomsStore {
 
     /// The Mac has it: kept for the pages until their reads have it (the last few of each room).
     private func saidBack(_ message: RoomMessage, in room: String) {
+        guard !RoomClear.gone(message.seq, clearings.upTo(room)) else { return }
         var kept = said[room] ?? []
         guard !kept.contains(where: { $0.seq == message.seq }) else { return }
         kept.append(message)
@@ -314,6 +370,10 @@ final class RoomPageModel {
     let topicBoxes = RoomTopicBoxes<RoomAttachment>()
     /// A read of the room: the outbox takes off what it holds (`RoomOutbox.seen`).
     @ObservationIgnored var read: (@MainActor (String, [RoomMessage]) -> Void)?
+    /// How far the room is known to be cleared by what else is read of the Mac (the list), as it is when asked; and told
+    /// of what this page's reads say (`RoomsStore`).
+    @ObservationIgnored var clearedElsewhere: (@MainActor () -> Int?)?
+    @ObservationIgnored var tellCleared: (@MainActor (Int) -> Void)?
     /// Why the last message, or a picture for it, did not go: said above the box until the next try (the page's own
     /// error is cleared by the next good read of the room).
     var sendError: String?
@@ -363,6 +423,7 @@ final class RoomPageModel {
 
     func refresh(_ api: AgentSwitchAPI?) async {
         guard let api = here(api), !gone else { return }
+        cleared(clearedElsewhere?())
         // The room as it was last time, while this read is on its way (ResponseCache).
         let first = detail == nil
         if first {
@@ -383,16 +444,23 @@ final class RoomPageModel {
             do {
                 fresh = try await api.room(id, etag: ask.etag, after: ask.after)
             } catch APIError.http(let status, _) where status == 404 {
+                // Another Mac chosen while it was on its way: neither its answer nor its failure is this room's any
+                // more (lead #4614).
+                guard here(api) != nil else { return }
                 // Late, after a later reading was taken: not this room's state now — no closing the page on it, no
                 // stale error over what is shown (review #1276, #2760). Taken, it stands for this reading in the order.
                 guard reads.failed(ask) else { return }
                 gone = true
                 return
             } catch {
-                guard reads.failed(ask) else { return }
+                guard here(api) != nil, reads.failed(ask) else { return }
                 self.error = error.localizedDescription
                 return
             }
+            // Before it touches what the Mac now in use has: its outbox, its clearings.
+            guard here(api) != nil else { return }
+            // The clearing as known now, not as it was when this was asked (lead #4614).
+            cleared(clearedElsewhere?())
             switch reads.took(ask, fresh.map { ($0.room, $0.etag) }, before: detail) {
             // One asked later has been taken already: this answer is older than what is shown — even "unchanged",
             // which was against the version it was asked with. Nothing, not even the error cleared nor the room read.
@@ -406,7 +474,10 @@ final class RoomPageModel {
             case .room(let room, let came, let startOver):
                 if startOver { startedOver += 1 }
                 // Every message that came is the outbox's to look at, not only the last ones the room keeps (#2754).
+                let stale = timeline.isStale(room)
                 take(room, came: came, startOver: startOver)
+                // Read before a clearing known by now: the rest of it is as old, and the room is read whole next.
+                if stale { reads.again(); reads.forget() }
             }
             // What is shown is the Mac's as of when this was asked, not a copy kept from before.
             confirmedAt = startedAt
@@ -453,16 +524,18 @@ final class RoomPageModel {
     }
 
     /// A message looked for by number: had, none in the room, or not to be read now (review #1696).
-    enum Found { case message(RoomMessage), none, failed }
+    enum Found { case message(RoomMessage), none, cleared, failed }
 
     /// A message by number, wherever it is — this page's, or asked of the Mac (a topic's reply, one far above).
     func find(_ seq: Int, api: AgentSwitchAPI?) async -> Found {
+        if RoomClear.gone(seq, clearedUpTo) { return .cleared }
         if let m = message(seq) { return .message(m) }
         #if DEBUG
         if api == nil, DemoRooms.isDemo { return [34, 31].flatMap(DemoRooms.topicThread).first { $0.seq == seq }.map(Found.message) ?? .none }
         #endif
         guard let api = here(api) else { return .failed }
-        guard let page = try? await api.roomMessages(id, before: seq + 1, limit: 1) else { return .failed }
+        guard let page = try? await api.roomMessages(id, before: seq + 1, limit: 1) else { return RoomClear.gone(seq, clearedUpTo) ? .cleared : .failed }
+        if RoomClear.gone(seq, clearedUpTo) { return .cleared }
         return page.messages.first { $0.seq == seq }.map(Found.message) ?? .none
     }
 
@@ -480,6 +553,7 @@ final class RoomPageModel {
     func reveal(_ seq: Int, api: AgentSwitchAPI?, jump: Int? = nil) async -> String? {
         guard api == nil || here(api) != nil else { return nil }
         let jump = jump ?? self.jump()
+        if RoomClear.gone(seq, clearedUpTo) { return RoomClear.wentWith(seq) }
         if !(shown.contains { $0.seq == seq }), let api {
             var tries = 0
             var failed = false
@@ -487,7 +561,8 @@ final class RoomPageModel {
                 tries += 1
                 let era = startedOver
                 let page = try? await api.roomMessages(id, before: top, limit: 200, main: true)
-                guard still(jump) else { return nil }
+                guard still(jump), here(api) != nil else { return nil }
+                if RoomClear.gone(seq, clearedUpTo) { return RoomClear.wentWith(seq) }
                 guard let page else { failed = true; break }
                 // The page started over meanwhile (review #2759): what was above its old first is not above its first
                 // now — read on from where it is. So too when the page above was read above it meanwhile (review #3534).
@@ -519,7 +594,7 @@ final class RoomPageModel {
 
     /// The page above the oldest the page has (Android's `loadOlder`), put above it.
     func readAbove(api: AgentSwitchAPI?) async -> Above {
-        guard let api = here(api), !readingAbove, !noneAbove, let top = shown.first?.seq, top > 1 else { return .skipped }
+        guard let api = here(api), !readingAbove, !noneAbove, !timeline.atStart, let top = shown.first?.seq else { return .skipped }
         readingAbove = true
         defer { readingAbove = false }
         let era = startedOver
@@ -548,7 +623,12 @@ final class RoomPageModel {
     private func take(_ fresh: RoomDetail, came: [RoomMessage]? = nil, startOver: Bool = false, kept: Bool = false) {
         if seenAtOpen == nil { seenAtOpen = fresh.room.readSeq }
         noteYourName(fresh, kept: kept)
+        let before = clearedUpTo
         timeline.show(fresh, came: came ?? [], startOver: startOver)
+        if let upTo = clearedUpTo, upTo > (before ?? -1) {
+            sweep()
+            tellCleared?(upTo)
+        }
         // What the Mac has of the user's: off the outbox (a copy kept on the phone says only what was).
         if !kept { read?(id, came ?? fresh.messages) }
     }
@@ -558,12 +638,6 @@ final class RoomPageModel {
     func readAgain(_ api: AgentSwitchAPI?) async {
         reads.forget()
         await refresh(api)
-    }
-
-    /// One the user deleted or took back: shown so at once and from then on — above the room's last messages no read
-    /// reaches it, and a read asked before would bring its words back (review #3055).
-    private func markDeleted(_ seq: Int) {
-        timeline.deleted(seq)
     }
 
     /// Something the user did to the room: it is read whole, as it is now (what was done may be to an older message).
@@ -603,6 +677,8 @@ final class RoomPageModel {
     /// Sending until the Mac has it — its pictures put into the room's shared folder first, by the outbox.
     func send(into rooms: RoomsStore, api: AgentSwitchAPI?) {
         guard here(api) != nil, canSend else { return }
+        // Cleared, as the list has it and the page has not read yet: an answer to what is gone goes without it.
+        cleared(clearedElsewhere?())
         let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = words.isEmpty ? Self.wordsForFiles(attachments) : words
         let outgoing = RoomOutgoing(room: id, text: text, replyTo: replyTo, files: attachments.count)
@@ -612,6 +688,14 @@ final class RoomPageModel {
         files.clear()
         draft = ""
         replyTo = nil
+    }
+
+    /// One the Mac refused (Not Sent), back in the box after what is written there, to be put right and sent anew: who
+    /// it is for, above all, when what it answered was cleared (lead #4590).
+    func edit(_ outgoing: RoomOutgoing, in rooms: RoomsStore) {
+        guard here(rooms.apiNow()) != nil, rooms.outbox.holds(outgoing.cid) else { return }
+        rooms.outbox.remove(outgoing.cid)
+        draft = [draft, outgoing.text].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n")
     }
 
     /// Something done to the room or one of its seats, then the room read again; false and why when the Mac refuses.
@@ -646,33 +730,81 @@ final class RoomPageModel {
         if !missed.isEmpty { self.error = missed.joined(separator: "\n") }
     }
 
-    /// 删除消息 (user #278): its words and files go, its place stays as 「这条消息已删除」; `tell`: the members who had it
-    /// already are told to leave it aside. The room read again.
-    func deleteMessage(_ seq: Int, tell: Bool, api: AgentSwitchAPI?) async {
-        guard let api = here(api) else { return }
-        do {
-            try await api.deleteRoomMessage(room: id, seq: seq, tell: tell)
-            if replyTo == seq { replyTo = nil }
-            markDeleted(seq)
-        } catch {
-            self.error = error.localizedDescription
+    /// What the user is asked about, while its box is open: one message's `删除消息…`, or what was pressed under several
+    /// chosen — on the Mac, in the room and of the messages it was then (lead #4598).
+    var asking: RoomAsking?
+    /// The messages chosen after `Select` (user #4561); nil: none are being chosen.
+    var picks: RoomPicks?
+    /// The chosen that can still be.
+    var picked: [RoomMessage] { picks?.messages(in: shown) ?? [] }
+
+    /// `messages` as the button drew them: others chosen since, before it was drawn again, nothing is asked (review #4661).
+    func ask(_ messages: [RoomMessage], _ kind: RoomDeedKind? = nil, call: MacCall?) {
+        guard let detail, let call, here(call.api) != nil, still(messages.map(\.seq), kind) == messages.map(\.seq) else { return }
+        asking = RoomAsking(messages, kind: kind, in: detail, clearedUpTo: clearedNow, call: call)
+    }
+
+    func askClear(call: MacCall?) {
+        guard let call, here(call.api) != nil else { return }
+        asking = RoomAsking(clear: id, clearedUpTo: clearedNow, call: call)
+    }
+
+    /// How far the room was cleared, by the last word of it: this page's or the list's.
+    private var clearedNow: Int? { [clearedUpTo, clearedElsewhere?()].compactMap { $0 }.max() }
+
+    /// What a deed asked of `seqs` would be of now: those chosen, or the one message while it is there.
+    private func still(_ seqs: [Int], _ kind: RoomDeedKind?) -> [Int] {
+        kind == nil ? shown.filter { seqs.contains($0.seq) && RoomPicks.can($0) }.map(\.seq) : picked.map(\.seq)
+    }
+
+    /// Yes, in the box opened as `asked`: done once, if it still is to what was asked (review #4633) — the room cleared
+    /// elsewhere since, others chosen, or another Mac: nothing is sent.
+    @discardableResult
+    func confirm(_ asked: RoomAsking, _ kind: RoomDeedKind, with deeds: RoomDeeds) -> Task<Void, Never>? {
+        asking = nil
+        guard asked.room == id, here(asked.call.api) != nil, asked.stands(clearedUpTo: clearedNow, chosen: still(asked.seqs, asked.kind)) else { return nil }
+        return deeds.start(kind, in: id, asked.seqs, after: asked.clearedUpTo ?? 0, call: asked.call)
+    }
+
+    @ObservationIgnored private var deedSeen = 0
+
+    /// One of the room's deeds ended (`RoomDeeds`): the messages it deleted are so here — above the room's last ones no
+    /// read reaches them, and a read asked before would bring their words back (review #3055) — none are chosen any
+    /// more, and the room is read whole, whatever it came to.
+    func ended(_ deed: RoomDeed?, api: AgentSwitchAPI?) async {
+        guard let deed, !deed.running, deed.n > deedSeen, let api = here(api) else { return }
+        deedSeen = deed.n
+        if deed.done {
+            picks = nil
+            if let n = replyTo, deed.seqs.contains(n) { replyTo = nil }
+            timeline.deleted(deed.seqs)
         }
         await readAfterDoing(api)
     }
 
-    /// 撤回 (user #288, on the phone #888): deleted, and its sender and those who had it taken back to before it. Who
-    /// could not be is said (they were told to leave it aside instead).
-    func recallMessage(_ seq: Int, api: AgentSwitchAPI?) async {
-        guard let api = here(api) else { return }
-        do {
-            let missed = try await api.recallRoomMessage(room: id, seq: seq)
-            if replyTo == seq { replyTo = nil }
-            markDeleted(seq)
-            if !missed.isEmpty { self.error = "这些成员没能退回，已发消息让它们忽略：" + missed.map { "@\($0.handle)：\($0.why)" }.joined(separator: "；") }
-        } catch {
-            self.error = error.localizedDescription
-        }
-        await readAfterDoing(api)
+    /// The room's messages up to this were cleared (Clear Messages, user #4555), as far as the page knows; nil: never.
+    var clearedUpTo: Int? { timeline.clearedUpTo }
+
+    /// They were, here or on another device: they go from the page at once, with what was being done to them. What is
+    /// being written stays, but for what it answered; what was being written to a topic goes with it.
+    func cleared(_ upTo: Int?) {
+        guard timeline.cleared(upTo) else { return }
+        sweep()
+    }
+
+    private func sweep() {
+        guard let upTo = clearedUpTo else { return }
+        // A page above asked for before is of what is gone.
+        startedOver += 1
+        topicBoxes.clearedUpTo(upTo)
+        if RoomClear.gone(replyTo, upTo) { replyTo = nil }
+        if RoomClear.gone(focus, upTo) { focus = nil }
+        // Asked of what was there then.
+        asking = nil
+        picks = picks?.clearedUpTo(upTo)
+        // The next read is whole: it is what is kept for the next time the room is opened (ResponseCache).
+        reads.again()
+        reads.forget()
     }
 
     func delete(_ api: AgentSwitchAPI?) async {

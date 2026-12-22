@@ -63,11 +63,14 @@ public struct RoomAttentionItem: Decodable, Sendable, Hashable, Identifiable {
     public let terminal: String?
     public let task: Int?
     /// A stuck topic's number (user #837): it is opened on a tap.
-    public let topic: Int?
+    public private(set) var topic: Int?
     public let seq: Int?
     public let text: String
     /// Milliseconds since 1970.
     public let at: Int64
+
+    /// Its topic went with the room's messages (Clear Messages): the same item, opened at the room.
+    func withoutTopic() -> RoomAttentionItem { var item = self; item.topic = nil; return item }
 
     public var id: String { "\(room)/\(kind.rawValue)/\(handle ?? "")/\(task ?? 0)/\(seq ?? 0)" }
     public var date: Date { Date(timeIntervalSince1970: TimeInterval(at) / 1000) }

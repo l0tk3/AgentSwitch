@@ -35,8 +35,6 @@ struct RoomPage: View {
     /// menu's button takes what the bar's buttons leave (lead #3321, #3379).
     @State private var bar = TitleBar()
     @State private var confirmDelete = false
-    /// The message the user asked to delete, while its confirmation is open (user #278).
-    @State private var deletingMessage: RoomMessage?
     @State private var notes = false
     /// The board: the topics with a status, by state (user #837).
     @State private var board = false
@@ -178,11 +176,15 @@ struct RoomPage: View {
         .task(id: app.connection.endpoint) {
             // What the room's reads hold of the user's is off the outbox.
             model.read = { [weak rooms = app.rooms] room, messages in rooms?.outbox.seen(room, messages) }
+            model.clearedElsewhere = { [weak rooms = app.rooms, id = model.id] in rooms?.clearings.upTo(id) }
+            model.tellCleared = { [weak rooms = app.rooms, id = model.id] in rooms?.cleared(id, upTo: $0) }
             // Opened, or another address: read whole first, then only what is new (RoomReads).
             model.readWhole()
             while !Task.isCancelled {
                 // Read only from the Mac the room is on: another one shown has no such room (and its answer is not
                 // this one's).
+                // Members going back one after another: what is deleted first is seen so meanwhile, not only at the end.
+                if app.rooms.deeds.running(model.id) { model.readWhole() }
                 if app.profile?.fingerprint == model.mac { await model.refresh(app.api) }
                 try? await Task.sleep(for: RoomPageModel.pollInterval)
             }
@@ -194,6 +196,8 @@ struct RoomPage: View {
             app.rooms.retries.settle(mac: model.mac, seats: seats, askedAt: at)
         }
         .modifier(ReadsWholeInFront(model: model))
+        .modifier(HearsClearing(model: model))
+        .onChange(of: model.clearedUpTo) { afterClearing() }
         // The Mac said a message of the user's back: the room read again, the message shown meanwhile.
         .onChange(of: app.rooms.said[model.id]?.last?.seq) { _, seq in
             if seq != nil, app.profile?.fingerprint == model.mac { Task { await model.readAgain(app.api) } }
@@ -259,21 +263,7 @@ struct RoomPage: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { openSampleSheets() }
         }
         #endif
-        .confirmationDialog("删除 #\(String(deletingMessage?.seq ?? 0))？", isPresented: Binding(get: { deletingMessage != nil }, set: { if !$0 { deletingMessage = nil } }),
-                            titleVisibility: .visible, presenting: deletingMessage) { m in
-            Button("删除", role: .destructive) { deletingMessage = nil; Task { await model.deleteMessage(m.seq, tell: false, api: app.api) } }
-            if m.to.contains(where: { $0 != RoomSeat.you }) {
-                Button("删除并告诉成员", role: .destructive) { deletingMessage = nil; Task { await model.deleteMessage(m.seq, tell: true, api: app.api) } }
-            }
-            if m.recallable {
-                Button("撤回并退回成员", role: .destructive) { deletingMessage = nil; Task { await model.recallMessage(m.seq, api: app.api) } }
-            }
-            Button("Cancel", role: .cancel) { deletingMessage = nil }
-        } message: { m in
-            Text(m.recallable
-                 ? "文字和附件链接会删掉，原位置留「这条消息已删除」。「撤回并退回成员」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动），退不回的成员会收到一句让它忽略。"
-                 : "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到；已经收到的成员看过了，删不掉它记得的内容")
-        }
+        .modifier(RoomDeedBoxes(model: model, name: detail?.room.name ?? "", export: carrying == nil ? { export() } : nil))
         .pixelBox(isPresented: $confirmDelete) {
             PixelBox(head: "Dissolve Room", tone: .red, message: "解散“\(detail?.room.name ?? "")”？房间、消息和共享文件夹一并删除。为这个房间新开的会话一起结束，对话记录留着可以恢复；原本就在跑的会话不受影响。",
                      actions: [.init(label: "Dissolve", role: .destructive) { Task { await model.delete(app.api) } }])
@@ -295,6 +285,7 @@ struct RoomPage: View {
             if let detail, !detail.ended.isEmpty { endedBanner(detail.ended) }
             if let detail, let says = RoomCarry.carriedBanner(detail.carried) { carriedBanner(says) }
             if let carrying { carryingLine(carrying) }
+            deedLine
             if let error = model.error {
                 ErrorText(message: Binding(get: { model.error }, set: { model.error = $0 }))
                     .padding(.horizontal, Theme.Space.l).padding(.vertical, 6).id(error)
@@ -306,7 +297,9 @@ struct RoomPage: View {
         .modifier(RoomRefTaps { go(to: $0) })
         .background { ZStack { Theme.base; if !look.isClassic { Scanlines() } }.ignoresSafeArea() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let detail {
+            if let detail, model.picks != nil {
+                RoomPickBar(model: model, detail: detail)
+            } else if let detail {
                 RoomWriter(model: model, seats: detail.seats, writing: $writing) { model.send(into: app.rooms, api: app.api) }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { writerHeight = $0 }
             }
@@ -335,6 +328,7 @@ struct RoomPage: View {
         }
     }
 
+    /// Also before a box that asks: over the keyboard its last buttons were under it.
     private func putKeyboardAway() {
         writing = false
         Keyboard.dismiss()
@@ -343,7 +337,38 @@ struct RoomPage: View {
     /// The numbers a `#n` may name here (lead #1582): up to the room's last, none of those known deleted.
     private func refsKnown(_ detail: RoomDetail?) -> RoomRefs.Known? {
         guard let detail else { return nil }
-        return RoomRefs.Known(last: detail.room.lastSeq, deleted: Set(model.shown.lazy.filter(\.deleted).map(\.seq)))
+        return RoomRefs.Known(last: detail.room.lastSeq, deleted: Set(model.shown.lazy.filter(\.deleted).map(\.seq)), cleared: model.clearedUpTo)
+    }
+
+    /// What is being done to its messages, then what it came to, until it is put away.
+    @ViewBuilder private var deedLine: some View {
+        if let deed = app.rooms.deeds.of(model.id), app.profile?.fingerprint == model.mac {
+            if deed.running {
+                carryingLine(deed.kind.going(deed.seqs.count))
+            } else if let says = deed.says {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(says).font(.system(size: 13)).foregroundStyle(deed.failed ? Theme.failed : Theme.ink).frame(maxWidth: .infinity, alignment: .leading)
+                    Button { app.rooms.deeds.putAway(model.id) } label: { LookGlyph(glyph: "×", symbol: "xmark", size: 15) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("close")
+                }
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.vertical, 8)
+                .overlay(alignment: .bottom) { HairRule() }
+            }
+        }
+    }
+
+    /// Its messages were cleared, here or on another device: what was over them is put away, and what is said next is at
+    /// the end, wherever the reader was.
+    private func afterClearing() {
+        if let set = viewing, set.items.contains(where: { RoomClear.gone($0.seq, model.clearedUpTo) }) { viewing = nil }
+        if RoomClear.gone(topicFocus, model.clearedUpTo) { topicFocus = nil }
+        flash = nil
+        marks.keep = nil
+        aboveFailed = false
+        drawn = RoomDrawn()
+        atEnd = true
+        unseen = false
     }
 
     /// A topic's page, opened at the message a `#n` followed into it named; a `#n` there not in it goes by the room's page.
@@ -492,8 +517,19 @@ struct RoomPage: View {
         }
         // 解散 (user #230); not the 调度台, which goes with the dispatch turned off on the Mac.
         if detail?.room.desk != true {
-            Section { Button("Dissolve Room…", systemImage: "trash", role: .destructive) { confirmDelete = true } }
+            Section {
+                clearItem
+                Button("Dissolve Room…", systemImage: "trash", role: .destructive) { confirmDelete = true }
+            }
+        } else {
+            Section { clearItem }
         }
+    }
+
+    /// All that was said, the room kept (user #4555); not while messages of it are being deleted or recalled.
+    private var clearItem: some View {
+        Button("Clear Messages…", systemImage: "eraser", role: .destructive) { putKeyboardAway(); model.askClear(call: app.macCall) }
+            .disabled(app.rooms.deeds.running(model.id))
     }
 
     /// The name and the members' faces under it, the bar's own title (not Title Menu): a tap, the members (user #3113).
@@ -689,12 +725,15 @@ struct RoomPage: View {
         let range = drawn.range(in: all)
         let rows = Array(all[range])
         let hidden = range.lowerBound
+        let picks = model.picks
+        // Neither chosen nor deleted while that is being done to others.
+        let busy = app.rooms.deeds.running(model.id)
         // After a jump: those after the last one drawn, the newest not on the page.
         let below = all.count - range.upperBound
         OpenClock.mark("timeline built, \(rows.count) of \(all.count) rows")
         let handles = RoomText.handles(of: detail.seats)
         // The room's beginning is on the page: its first message, or none yet.
-        let atStart = messages.first.map { $0.seq <= 1 } ?? true
+        let atStart = messages.isEmpty || model.timeline.atStart
         // All of it drawn and the room's beginning not on the page: the top reached reads the page above (lead #3112).
         let readsAbove = !atStart && app.api != nil && !model.noneAbove
         // Then the first row's foot is kept: the page above come, its day or its name may go, the one before it there.
@@ -748,6 +787,7 @@ struct RoomPage: View {
                                 if row.newDay { RoomDayLine(date: m.date) }
                                 RoomTopicClosedLine(root: m, info: info, conclusion: closed.text, detail: detail) { openTopic = m.seq }
                             }
+                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }) { pick(m.seq) })
                             .background { keptMark(row.id, foot: row.id == footRow, proxy: proxy) }
                             .id(row.id)
                         } else {
@@ -757,19 +797,21 @@ struct RoomPage: View {
                                        forMe: row.message.to.contains(RoomSeat.you) && row.message.seq > (model.seenAtOpen ?? .max) && !seenForMe.contains(m.seq),
                                        flashing: flash == row.id,
                                        openCard: { openCard($0) },
-                                       reply: waitingOne != nil ? nil : { model.replyTo = row.message.seq; writing = true },
+                                       reply: waitingOne != nil || picks != nil ? nil : { model.replyTo = row.message.seq; writing = true },
                                        mention: { mention($0) },
                                        openFile: { showFile($0) },
                                        jump: { seq in Task { if let said = await model.reveal(seq, api: app.api) { app.banner = said } } },
                                        poke: { handles in Task { await model.poke(handles, api: app.api) } },
-                                       delete: { deletingMessage = $0 },
+                                       delete: busy ? nil : { putKeyboardAway(); model.ask([$0], call: app.macCall) },
+                                       select: busy ? nil : { model.picks = RoomPicks($0.seq); putKeyboardAway() },
                                        topic: threads[m.seq],
                                        fromTopic: m.alsoRoom ? m.topic.map { n in RoomTopicWords.title(model.message(n), n: n, detail: detail) } : nil,
                                        openTopic: { openTopic = $0 },
                                        topicOf: { topicRoot(of: $0, detail: detail) },
                                        viewPicture: { openRoomPictures(RoomPictureSet.of(messages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
                                        seen: { withAnimation(.easeOut(duration: 0.8)) { _ = seenForMe.insert(m.seq) } },
-                                       outgoing: waitingOne, rooms: app.rooms)
+                                       outgoing: waitingOne, rooms: app.rooms, edit: { model.edit($0, in: app.rooms); writing = true })
+                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }) { pick(m.seq) })
                             .opacity(flight?.row.id == row.id ? 0 : 1)
                             .background {
                                 if flight?.row.id == row.id {
@@ -855,6 +897,8 @@ struct RoomPage: View {
             .onChange(of: detail.typing.map(\.handle)) { _, now in
                 if atEnd, !now.isEmpty { DispatchQueue.main.async { followEnd(proxy, animated: true) } }
             }
+            // The bar under those being chosen, in the box's place: the end kept in sight too.
+            .onChange(of: picks != nil) { if atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { followEnd(proxy, animated: false) } } }
             .onChange(of: writing) { _, on in if on && atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { followEnd(proxy, animated: false) } } }
             // Over the timeline, not in it: in it, its height moved what is read.
             .overlay(alignment: .top) { if model.readingAbove || aboveFailed { ReadingAbove(failed: aboveFailed).padding(.top, 8) } }
@@ -868,6 +912,11 @@ struct RoomPage: View {
                 }
             }
         }
+    }
+
+    /// Chosen or not any more; as many as go at once are: said so.
+    private func pick(_ seq: Int) {
+        if model.picks?.toggle(seq, in: model.shown) == false { app.banner = "一次最多选 \(RoomPicks.most) 条" }
     }
 
     /// Back at the newest from a message jumped to, or from far up: only the last ones drawn again, as the page opened.
@@ -1040,6 +1089,7 @@ struct RoomPage: View {
             guard model.still(jump) else { return }
             switch found {
             case .failed: app.banner = "没能读到 #\(seq)，稍后再试"
+            case .cleared: app.banner = RoomClear.wentWith(seq)
             case .none: app.banner = "没有 #\(seq) 这条消息"
             case .message(let m) where m.deleted: app.banner = "#\(seq) 已删除"
             case .message(let m):
@@ -1099,6 +1149,137 @@ struct RoomPage: View {
     }
 }
 
+/// Hears of a clearing from what else is read of the Mac (its list, another page): at once, not at the page's next read.
+struct HearsClearing: ViewModifier {
+    let model: RoomPageModel
+    @Environment(AppModel.self) private var app
+
+    func body(content: Content) -> some View {
+        content.onChange(of: app.rooms.clearings.upTo(model.id), initial: true) { _, upTo in
+            if app.profile?.fingerprint == model.mac { model.cleared(upTo) }
+        }
+    }
+}
+
+/// What is asked before the room is cleared, or messages of it deleted or recalled; and what the page does once one of
+/// them ended (`RoomDeeds`). Everything asked is as it was when the box opened: the Mac, the room, the messages.
+private struct RoomDeedBoxes: ViewModifier {
+    @Bindable var model: RoomPageModel
+    let name: String
+    /// Nil: the room is being exported or moved now.
+    let export: (() -> Void)?
+    @Environment(AppModel.self) private var app
+
+    func body(content: Content) -> some View {
+        content
+            .pixelBox(item: $model.asking) { asking in
+                let clears = asking.kind == .clear
+                let yes = asking.offers.map { kind in
+                    PixelBox.Action(label: kind.word, role: .destructive) { model.confirm(asking, kind, with: app.rooms.deeds) }
+                }
+                return PixelBox(head: asking.head, tone: .red, message: clears ? RoomClear.question(name) + "\n\n" + asking.says : asking.says,
+                                cancel: clears ? "Cancel" : "取消",
+                                actions: yes + (clears ? export.map { [.init(label: "Export First…", run: $0)] } ?? [] : []))
+            }
+            .onChange(of: app.rooms.deeds.of(model.id), initial: true) { _, deed in
+                guard deed?.running == false, app.profile?.fingerprint == model.mac else { return }
+                let api = app.api
+                Task {
+                    await model.ended(deed, api: api)
+                    await app.rooms.refresh(api)
+                }
+            }
+    }
+}
+
+/// Under the messages while some are being chosen (user #4561), in the box's place: how many, and the three things done
+/// to one, done to them all. While one is done its button turns and none can be pressed.
+private struct RoomPickBar: View {
+    let model: RoomPageModel
+    let detail: RoomDetail
+    @Environment(AppModel.self) private var app
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        let picked = model.picked
+        let deed = app.rooms.deeds.of(model.id).flatMap { $0.running ? $0 : nil }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("已选 \(picked.count) 条").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
+                Spacer(minLength: 8)
+                Button("取消") { model.picks = nil }.font(.system(size: 15)).tint(look.isClassic ? Theme.signal : Theme.ink)
+            }
+            // One under another where they do not fit side by side: each word whole.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { buttons(picked, deed) }
+                VStack(alignment: .leading, spacing: 8) { buttons(picked, deed) }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background { Theme.base.opacity(0.97).ignoresSafeArea(edges: .bottom) }
+        .overlay(alignment: .top) { HairRule() }
+    }
+
+    private func buttons(_ picked: [RoomMessage], _ deed: RoomDeed?) -> some View {
+        ForEach(RoomDeedKind.ofMessages, id: \.self) { kind in
+            Button { model.ask(picked, kind, call: app.macCall) } label: {
+                HStack(spacing: 6) {
+                    if deed?.kind == kind { PixelSpinner(color: Theme.secondaryInk, classicSmall: true) }
+                    ButtonWord(kind.word).fixedSize()
+                }
+            }
+            .buttonStyle(SquareButtonStyle(destructive: true, expand: false))
+            .disabled(deed != nil || !RoomPicks.offers(kind, picked, in: detail))
+        }
+    }
+}
+
+/// A message while some are being chosen: a tap anywhere on it chooses it or not, and does nothing else. `on` nil: none
+/// are being chosen, the message as it is.
+private struct RoomPickRow: ViewModifier {
+    let message: RoomMessage
+    let on: Bool?
+    let toggle: () -> Void
+
+    func body(content: Content) -> some View {
+        let can = RoomPicks.can(message)
+        HStack(spacing: 0) {
+            if let on {
+                RoomPickMark(on: on).opacity(can ? 1 : 0).padding(.leading, 12).frame(width: 34, alignment: .leading)
+            }
+            content.accessibilityHidden(on != nil)
+        }
+        .background(on == true && can ? Theme.signal.opacity(0.08) : Color.clear)
+        .overlay {
+            // Over the message: its links, pictures and topic are not opened meanwhile.
+            if let on {
+                Button { if can { toggle() } } label: { Color.clear.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .disabled(!can)
+                    .accessibilityLabel(can ? "\(RoomWords.who(message.from))：\(message.text.prefix(80))" : "这条消息已删除")
+                    .accessibilityAddTraits(on && can ? .isSelected : [])
+            }
+        }
+    }
+}
+
+/// The mark beside a message while some are being chosen: ticked or empty.
+private struct RoomPickMark: View {
+    let on: Bool
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        if look.isClassic {
+            Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 20)).foregroundStyle(on ? Theme.signal : Theme.secondaryInk)
+        } else {
+            Rectangle().fill(on ? Theme.signal : Color.clear).overlay { Rectangle().strokeBorder(on ? Theme.signal : Theme.secondaryInk, lineWidth: 1) }
+                .overlay { if on { Text("✓").font(.system(size: 13, weight: .bold, design: .monospaced)).foregroundStyle(Theme.base) } }
+                .frame(width: 18, height: 18)
+        }
+    }
+}
+
 /// A line across with the day in it, over the first row of a day.
 struct RoomDayLine: View {
     let date: Date
@@ -1140,6 +1321,8 @@ struct RoomMessageRow: View {
     let poke: ([String]) -> Void
     /// 删除消息 (user #278): asks first.
     let delete: ((RoomMessage) -> Void)?
+    /// Several to delete or recall together (user #4561), this one first.
+    var select: ((RoomMessage) -> Void)? = nil
     /// Its topic, under it when answered (the Mac's #568); a reply sent to the room as well names the topic it came
     /// from; `openTopic` opens one by the message it hangs from (nil: on a topic's own page).
     var topic: RoomThread? = nil
@@ -1158,6 +1341,8 @@ struct RoomMessageRow: View {
     /// Sent and not said back by the Mac yet (batch2-send.md): its foot says how it goes; Retry and Delete.
     var outgoing: RoomOutgoing? = nil
     var rooms: RoomsStore? = nil
+    /// One the Mac refused, back in the box.
+    var edit: ((RoomOutgoing) -> Void)? = nil
     @Environment(\.interfaceLook) private var look
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// A long message opened whole (user #280: 发送的消息太长的话可以折叠).
@@ -1198,7 +1383,7 @@ struct RoomMessageRow: View {
                     if row.continues, inRoom { roomTag }
                     if let n = m.replyTo, n != threadRoot { quote(n) }
                     said(m, own: m.from == RoomSeat.you)
-                    if let outgoing { RoomOutgoingFoot(outgoing: outgoing, rooms: rooms) } else { readers(m) }
+                    if let outgoing { RoomOutgoingFoot(outgoing: outgoing, rooms: rooms, edit: edit) } else { readers(m) }
                     if let topic, let openTopic { RoomTopicFoot(info: topic, detail: detail) { openTopic(m.seq) } }
                 }
             }
@@ -1231,6 +1416,7 @@ struct RoomMessageRow: View {
                     // Not on the Mac yet: its words, sent again, or taken off the phone.
                     Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = m.text }
                     if outgoing.state == .notSent { Button("Retry", systemImage: "arrow.clockwise") { rooms?.retry(outgoing.cid) } }
+                    if outgoing.canEdit, let edit { Button("Edit", systemImage: "pencil") { edit(outgoing) } }
                     Button("Delete", systemImage: "trash", role: .destructive) { rooms?.outbox.remove(outgoing.cid) }
                 } else {
                 if !m.deleted, let reply { Button("Reply", systemImage: "arrowshape.turn.up.left") { reply() } }
@@ -1239,6 +1425,7 @@ struct RoomMessageRow: View {
                 if m.from != RoomSeat.you, seat?.here == true { Button("Mention", systemImage: "at") { mention(m.from) } }
                 if !m.deleted {
                     Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = m.text }
+                    if let select { Button("Select", systemImage: "checkmark.circle") { select(m) } }
                     if let delete {
                         Divider()
                         Button("删除消息…", systemImage: "trash", role: .destructive) { delete(m) }
@@ -1740,6 +1927,7 @@ struct RoomOutgoingFoot: View {
     let outgoing: RoomOutgoing
     /// Retry goes through the store: the time behind is asked for again.
     let rooms: RoomsStore?
+    var edit: ((RoomOutgoing) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 2) {
@@ -1752,6 +1940,7 @@ struct RoomOutgoingFoot: View {
                 case .notSent:
                     Menu {
                         Button("Retry", systemImage: "arrow.clockwise") { rooms?.retry(outgoing.cid) }
+                        if outgoing.canEdit, let edit { Button("Edit", systemImage: "pencil") { edit(outgoing) } }
                         Button("Delete", systemImage: "trash", role: .destructive) { rooms?.outbox.remove(outgoing.cid) }
                     } label: {
                         Text("Not Sent · Tap to Retry").mono(11).foregroundStyle(Theme.waiting)

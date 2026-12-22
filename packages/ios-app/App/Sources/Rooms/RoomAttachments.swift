@@ -30,6 +30,8 @@ struct RoomFileRef: Hashable {
     }
 
     var key: String { Self.key(mac, room, path) }
+    /// Its room, on its Mac.
+    var place: String { Self.key(mac, room, "") }
     static func key(_ mac: String?, _ room: String, _ path: String) -> String { "\(mac ?? "")|\(room)|\(path)" }
     var name: String { RoomMessage.fileName(path) }
     var isPicture: Bool { RoomMessage.isPicture(path) }
@@ -55,6 +57,31 @@ final class RoomFileStore {
 
     init() { pictures.countLimit = 120 }
 
+    /// The pictures held, by room; and the times each room was cleared (`forget(room:)`).
+    private var keys: [String: Set<String>] = [:]
+    private var eras: [String: Int] = [:]
+
+    /// Its messages were cleared (user #4555): the pictures held of them go, and one asked for before is not kept when
+    /// it comes.
+    func forget(room: String, mac: String?) {
+        let place = RoomFileRef.key(mac, room, "")
+        eras[place, default: 0] += 1
+        for key in keys.removeValue(forKey: place) ?? [] {
+            pictures.removeObject(forKey: key as NSString)
+            large.removeObject(forKey: key as NSString)
+        }
+    }
+
+    /// What is read for `ref` is kept, and shown: its Mac is still the one in use (review #4620), its room not cleared
+    /// since `era`.
+    func era(_ ref: RoomFileRef) -> Int { eras[ref.place, default: 0] }
+    private func keeps(_ ref: RoomFileRef, _ era: Int) -> Bool { ref.isHere && self.era(ref) == era }
+
+    private func keep(_ image: UIImage, _ ref: RoomFileRef, in cache: NSCache<NSString, UIImage>) {
+        cache.setObject(image, forKey: ref.key as NSString)
+        keys[ref.place, default: []].insert(ref.key)
+    }
+
     func held(_ ref: RoomFileRef) -> UIImage? { pictures.object(forKey: ref.key as NSString) }
     func isMissing(_ ref: RoomFileRef) -> Bool { missing.contains(ref.key) }
     func size(of ref: RoomFileRef) -> Int64? { sizes[ref.key] }
@@ -72,14 +99,14 @@ final class RoomFileStore {
         if let image = held(ref) { return (image, false) }
         if missing.contains(ref.key) { return (nil, true) }
         guard ref.isHere else { return (nil, false) }
+        let era = era(ref)
         let got = await small(ref, api: api, files: files)
-        // What comes once another Mac is shown is neither kept nor shown (review #4620).
-        guard ref.isHere else { return (nil, false) }
+        guard keeps(ref, era) else { return (nil, false) }
         switch got {
         case .bytes(let data):
             if ref.under != nil { sizes[ref.key] = Int64(data.count) }
             guard let image = RecordPictureStore.image(data, side: Self.side) else { missing.insert(ref.key); return (nil, true) }
-            pictures.setObject(image, forKey: ref.key as NSString)
+            keep(image, ref, in: pictures)
             return (image, false)
         case .refused:
             missing.insert(ref.key)
@@ -205,15 +232,16 @@ final class RoomFileStore {
     /// this thread; the copy fetched for it is deleted once read.
     func large(_ ref: RoomFileRef, api: AgentSwitchAPI?, files: (any MacFileSource)?) async throws -> UIImage {
         if let image = heldLarge(ref) { return image }
+        let era = era(ref)
         let url = try await file(ref, api: api, files: files)
         let image = await Task.detached(priority: .userInitiated) { () -> UIImage? in
             defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
             guard let data = try? Data(contentsOf: url) else { return nil }
             return RoomPictureDecode.image(data, side: 3000)
         }.value
-        guard ref.isHere else { throw CancellationError() }
+        guard keeps(ref, era) else { throw CancellationError() }
         guard let image else { throw APIError.transport("这张图打不开。") }
-        large.setObject(image, forKey: ref.key as NSString)
+        keep(image, ref, in: large)
         return image
     }
 
@@ -330,7 +358,13 @@ private struct RoomFileTile: View {
         }
         .task(id: ref.key) {
             if ref.isPicture {
-                let got = await store.picture(ref, api: app.api, files: app.fileSource)
+                var era = store.era(ref)
+                var got = await store.picture(ref, api: app.api, files: app.fileSource)
+                // Its room was cleared meanwhile and it is still here, so it was sent after that: asked for again.
+                while got.image == nil, !got.failed, !Task.isCancelled, ref.isHere, store.era(ref) != era {
+                    era = store.era(ref)
+                    got = await store.picture(ref, api: app.api, files: app.fileSource)
+                }
                 image = got.image
                 failed = got.failed
                 guard got.failed else { return }

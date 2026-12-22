@@ -1219,8 +1219,8 @@ final class RoomTests: XCTestCase {
             }
         }
         let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
-        let missed = try await api.recallRoomMessage(room: "r", seq: 4)
-        XCTAssertEqual(missed, [RoomRecallMiss(handle: "web", why: "没有记录")])
+        let recalled = try await api.recallRoomMessage(room: "r", seq: 4)
+        XCTAssertEqual(recalled, RoomRecalled(back: ["api"], missed: [RoomRecallMiss(handle: "web", why: "没有记录")]))
         try await api.rewindSeen("api", in: "r")
         let files = try await api.rewindFiles("api", in: "r")
         XCTAssertEqual(files.map(\.path), ["/w/a.ts", "/w/b.ts"])

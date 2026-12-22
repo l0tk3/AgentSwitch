@@ -171,24 +171,31 @@ public struct RoomReads: Sendable {
 ///   page starts over (review #2759).
 /// - One the user deleted or took back here is shown deleted from then on, whatever comes: a read asked before it, or
 ///   a copy above the room's last that no read reaches any more (review #3055).
+/// - What was cleared (Clear Messages, user #4555) is gone from then on, whatever comes: a read asked before the
+///   clearing is weighed against it as it comes (lead #4614).
 public struct RoomTimeline: Sendable, Equatable {
     public private(set) var detail: RoomDetail?
     public private(set) var older: [RoomMessage] = []
     /// The messages deleted or taken back on this page, by number.
     private var deletedHere: Set<Int> = []
+    /// The room's messages up to this were cleared, as far as is known; nil: never.
+    public private(set) var clearedUpTo: Int?
 
     public init(detail: RoomDetail? = nil) {
         self.detail = detail
+        clearedUpTo = detail?.room.cleared?.seq
     }
 
     /// The room as an answer has it (or a copy kept from before): what had been shown above it and fell off its top
     /// stays, with `came` (every message the answer brought); `startOver`: what the page had is let go first.
     public mutating func show(_ room: RoomDetail, came: [RoomMessage] = [], startOver: Bool = false) {
+        cleared(room.room.cleared?.seq)
+        let room = current(room)
         if startOver {
             older = []
         } else if let first = room.messages.first?.seq {
             var kept: [Int: RoomMessage] = [:]
-            for m in older + (detail?.messages ?? []) + came where m.seq < first { kept[m.seq] = m }
+            for m in older + (detail?.messages ?? []) + came where m.seq < first && !RoomClear.gone(m.seq, clearedUpTo) { kept[m.seq] = m }
             older = marked(kept.values.sorted { $0.seq < $1.seq })
         }
         detail = deletedHere.isEmpty ? room : room.with(messages: marked(room.messages))
@@ -207,15 +214,34 @@ public struct RoomTimeline: Sendable, Equatable {
     public mutating func putAbove(_ page: [RoomMessage]) -> Int {
         let here = Set(older.map(\.seq))
         var added: [Int: RoomMessage] = [:]
-        for m in page where !here.contains(m.seq) { added[m.seq] = m }
+        for m in page where !here.contains(m.seq) && !RoomClear.gone(m.seq, clearedUpTo) { added[m.seq] = m }
         guard !added.isEmpty else { return 0 }
         older = marked((older + added.values).sorted { $0.seq < $1.seq })
         return added.count
     }
 
+    /// Its messages up to `upTo` were cleared, here or on another device: gone at once. False: known already, or further.
+    @discardableResult
+    public mutating func cleared(_ upTo: Int?) -> Bool {
+        guard let upTo, upTo > (clearedUpTo ?? -1) else { return false }
+        clearedUpTo = upTo
+        older.removeAll { $0.seq <= upTo }
+        detail = detail.map(current)
+        return true
+    }
+
+    /// Read before a clearing known by now.
+    public func isStale(_ room: RoomDetail) -> Bool { (clearedUpTo ?? -1) > (room.room.cleared?.seq ?? -1) }
+
+    private func current(_ room: RoomDetail) -> RoomDetail { clearedUpTo.map(room.clearedUpTo) ?? room }
+
+    /// The room's first message is on the page, or none yet: its beginning, where it was last cleared if it was.
+    public var atStart: Bool { shown.first.map { $0.seq <= (clearedUpTo ?? 0) + 1 } ?? true }
+
     /// Deleted or taken back here, the Mac said so: shown deleted at once, and from then on.
-    public mutating func deleted(_ seq: Int) {
-        deletedHere.insert(seq)
+    public mutating func deleted(_ seqs: [Int]) {
+        guard !seqs.isEmpty else { return }
+        deletedHere.formUnion(seqs)
         older = marked(older)
         if let detail { self.detail = detail.with(messages: marked(detail.messages)) }
     }
@@ -236,7 +262,7 @@ public struct RoomTimeline: Sendable, Equatable {
     /// talk after its last, oldest first — one deleted here shown so, as any (review #3080).
     public func notYetRead(_ said: [RoomMessage]) -> [RoomMessage] {
         let last = detail?.messages.last?.seq ?? 0
-        return marked(said.filter { $0.seq > last && ($0.topic == nil || $0.alsoRoom) }.sorted { $0.seq < $1.seq })
+        return marked(said.filter { $0.seq > last && !RoomClear.gone($0.seq, clearedUpTo) && ($0.topic == nil || $0.alsoRoom) }.sorted { $0.seq < $1.seq })
     }
 
     private func marked(_ messages: [RoomMessage]) -> [RoomMessage] {
