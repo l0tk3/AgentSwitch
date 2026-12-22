@@ -307,6 +307,18 @@ iPhone（`App/Sources/Settings/ProfilesScreen.swift`）和安卓（`settings/Pro
   - iPhone 模拟器出了两种外观的图（列表、旧 Codex 配置、key 配置）；
   - 安卓编译通过，但没出图：本机只有 API 28 的模拟器，应用要求 29 以上。
 
+### 3.6.3 OpenCode、pi、Grok 的 key 配置（2026-12-23，用户 #4704）
+
+用户：目前 pi、opencode 要自己写模型配置才能加一个中转 key，AgentSwitch 能不能直接加；Grok 也不能加。
+
+- **字段**：和别的 key 配置一样是名字、地址、key、模型，另多一个 `wire`（地址说的是哪种接口）：`chat`（OpenAI Chat Completions，默认）、`responses`、`messages`（Anthropic）。只有这三家有（`WIRE_AGENTS`）；Claude Code、Codex、Antigravity 各只会一种，给了 `wire` 就忽略（HTTP）或拒绝（命令行）。改配置时不带 `wire` 是保持原来的。OpenCode、pi 没有自家地址，必须填；三家都必须有模型。
+- **pi**：扩展（`piExtension.ts`）启动时 `registerProvider`，内容从这个终端的环境变量来，没有 key；key 是 `!命令`，pi 要用时自己跑。会话和设置仍是这台 Mac 自己的。
+- **Grok**：写进这个配置自己 `GROK_HOME` 的 `config.toml`：`[auth_provider.agentswitch]`（取 key 的命令）和每个模型一张 `[model."…"]`。`GROK_CONFIG` 不认这些表（1.0.116 实测），所以只能写文件；每次启动按表替换自己的，别的不动。
+- **OpenCode**：写进这个终端自己的 `opencode.json` 的 `providers`。它只能从环境变量拿 key，所以由一个小脚本先问服务要 key 再 `exec` 它：**它跑的命令也读得到 key**，同 Antigravity（§6.4）。
+- 三家都没改用户自己的配置文件。
+- **已知的限制**：地址不会说模型多大、会不会思考，pi 里一律按 128k 上下文、不发思考等级；这种配置下选的思考等级不起作用。Grok 启动时会另发一个小请求（模型名是它自己的 `grok-4.6`、不带 key）到这个地址，中转会拒绝，不影响对话。文字界面（`agentswitch config`）新建时一律按 `chat`，别的用 `profiles new --wire`。
+- **实测**（真程序，断外网，本机假接口，一次性目录）：启动参数由 `agentLauncher` 生成，pi 1.10.0、OpenCode 2.3.2、Grok 1.0.116 × 三种接口各跑一轮，九组都拿到回复，请求带的是命令给的 key；key 不在启动参数、环境或 Grok 的文件里。**没试**：真的中转和真 key、ACP 方式、经过模型网关、OpenCode 的伴随服务。
+
 ### 3.7 关掉 Claude Code 的遥测（2026-10-14）
 
 用户：要求新profile可以选择是否关闭cc的遥测（一个环境变量）。
@@ -582,9 +594,9 @@ iPhone（`App/Sources/Settings/ProfilesScreen.swift`）和安卓（`settings/Pro
 |---|---|---|---|---|
 | Claude Code | 另一个家目录，`/login` | 另一个家目录；地址与模型名在启动那层设置里，密钥经它自己的 `apiKeyHelper` 取 | 能（链接） | 有 |
 | Codex | 另一个 `CODEX_HOME`，`codex login --device-auth`（§6.2，已做） | 不另开目录，在这台 Mac 原有的里运行；供应商用启动时的 `-c` 给（§3.6，已做） | 能：`sessions/` 整个链接过去（§6.2） | 有 |
-| OpenCode | 另一套数据目录 | 不必另开目录：AgentSwitch 本来就给每个终端一份它的配置文件，供应商写在那里 | 供应商类能；订阅类不能（会话和登录在同一个目录里） | 有 |
-| pi | 另一个目录 | 同左 | 要实测 | 没有，只跟出口 |
-| Grok | 另一个 `GROK_HOME`；在那个目录里启动，它自己开登录界面（§6.3，已做） | 不做（Grok 只做账号类） | 不能：会话在自己的目录里，不链接 | 没有（登录页仍开在它自己的浏览器里） |
+| OpenCode | 另一套数据目录 | 不另开目录：供应商写在每个终端自己的那份配置文件里（§3.6.3，已做） | 供应商类能；订阅类不能（会话和登录在同一个目录里） | 有 |
+| pi | 另一个目录 | 不另开目录：由扩展登记供应商（§3.6.3，已做） | 要实测 | 没有，只跟出口 |
+| Grok | 另一个 `GROK_HOME`；在那个目录里启动，它自己开登录界面（§6.3，已做） | 自己的 `GROK_HOME`，供应商写在它的 `config.toml`（§3.6.3，已做） | 不能：会话在自己的目录里，不链接 | 没有（登录页仍开在它自己的浏览器里） |
 
 - Codex 另有三处：服务对自己 hook 的信任记在 `CODEX_HOME` 的 `config.toml` 里，每个配置的家目录要各做一次；Daybreak 的默认值每个家目录各一份；它的后台服务也是每个家目录各一个。
 - 用量那几行（各家的额度）之后按配置分开显示。

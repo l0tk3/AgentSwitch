@@ -4,6 +4,7 @@
  *  status line (Antigravity) or from a companion beside it (OpenCode's own server), else from output activity. Permission requests from a hook wait here until a screen answers (or the wait runs out and the agent asks
  *  in the terminal). */
 
+import type { Wire } from "../core/wire.js";
 import { worthShowing } from "../sessions/titles.js";
 import { errorNote } from "../sessions/types.js";
 import { claudeMode } from "../sessions/claude.js";
@@ -250,7 +251,7 @@ export type LaunchRequest = {
   readonly signIn?: true;
   /** Its profile pays by a key (docs/profiles-v0.md §3.6): the agent asks this service for the key when it needs it
    *  (hookClient.ts `key`), and is told here where to send it and the model to start on when none is chosen. */
-  readonly api?: { readonly name: string; readonly baseUrl?: string; readonly model?: string; /** What the address listed for the key (Codex's catalog, codexCatalog.ts). */ readonly models?: readonly string[] };
+  readonly api?: { readonly name: string; readonly baseUrl?: string; readonly model?: string; /** What the address listed for the key (Codex's catalog, codexCatalog.ts). */ readonly models?: readonly string[]; /** The API it speaks (keyedProviders.ts). */ readonly wire?: Wire };
   /** Its profile has Claude Code's telemetry off (docs/profiles-v0.md §3.7): `DISABLE_TELEMETRY=1`. */
   readonly telemetryOff?: true;
   /** Codex: the thread it goes on with last ran under a profile that pays by a key (its model provider is

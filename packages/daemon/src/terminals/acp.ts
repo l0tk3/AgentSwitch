@@ -8,6 +8,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { KEYED_PROVIDER, keyedModel, OPENCODE_KEY_VAR } from "./keyedProviders.js";
 import type { AcpSpec } from "./acpDriver.js";
 import { agyGeminiDir } from "./agy.js";
 import type { LaunchPlan, LaunchRequest, TerminalHarness } from "./host.js";
@@ -363,6 +364,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       // request at all). In manual its commands, edits and fetches ask — in a configuration of this terminal's beside
       // the one launch.ts wrote, `*` first and the protected paths' own deny patterns after it, as OpenCode lets the
       // last matching pattern decide (an `ask` of its own, without them, was seen to lift the deny).
+      keyed(OPENCODE_KEY_VAR);
       if (req.mode === "manual" && plan.env.OPENCODE_CONFIG) env.OPENCODE_CONFIG = openCodeAsking(plan.env.OPENCODE_CONFIG);
       break;
     case "claude-code":
@@ -413,7 +415,9 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
     default: break;
   }
 
-  const model = req.model ?? (req.harness === "agy" ? req.api?.model : undefined);
+  // OpenCode and pi under a key: the model of the provider launch.ts gave them (keyedProviders.ts).
+  const model = req.api && (req.harness === "opencode" || req.harness === "pi") ? `${KEYED_PROVIDER}/${keyedModel(req.api, req.model)}`
+    : req.model ?? (req.harness === "agy" ? req.api?.model : undefined);
   const kit = { name: "chatroom", command: ctx.node, args: [ctx.roomKitScript], env: kitEnv ? ["AGENTSWITCH_TERMINAL_ID", "AGENTSWITCH_TERMINAL_URL", "AGENTSWITCH_TERMINAL_HOOK_TOKEN"].map((name) => ({ name, value: env[name] ?? "" })) : [] };
   const spec: AcpSpec = {
     command: cmd,

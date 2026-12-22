@@ -23,6 +23,7 @@ import { which } from "../util/which.js";
 import { fileURLToPath } from "node:url";
 import { CODEX_FILE_STORE } from "./signIn.js";
 import { protectedDeny } from "../core/opencodeDeny.js";
+import { KEYED_PROVIDER, keyedModel, opencodeKeyed, opencodeProviders, PI_PROVIDER_VAR, piProvider, writeGrokProvider } from "./keyedProviders.js";
 import { rootSpellings, type ProtectedPaths } from "../core/protected.js";
 import { CLAUDE_BG_ID, type Companion, type LaunchPlan, type LaunchRequest, type Launcher, type TerminalHarness } from "./host.js";
 import type { Holding } from "./held.js";
@@ -518,7 +519,11 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // by default OpenCode 2 runs the session in the user's shared background service, where this terminal's
         // environment (its config, the gate) never arrives.
         // A variant is part of the model's name (`provider/model#variant`): none without a model.
-        const named = effortArgs("opencode", req.effort, req.model).model;
+        // One that pays by a key (docs/profiles-v0.md §3.6.3): a provider of ours in the configuration below, the program
+        // started through a script that asks for the key. Its models take no level.
+        const chosen = req.api ? `${KEYED_PROVIDER}/${keyedModel(req.api, req.model)}` : req.model;
+        const program = req.api ? opencodeKeyed(dir, node, script, file) : file;
+        const named = effortArgs("opencode", req.api ? undefined : req.effort, chosen).model;
         const rest: string[] = [];
         if (req.mode !== "manual") rest.push("--auto");   // OpenCode has one switch: approve what is not denied
         if (req.resume) rest.push("--session", req.resume);   // OpenCode cannot fork: always the same session
@@ -531,7 +536,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
           const told = join(dir, "browser.md");
           if (browser) writeFileSync(told, `${BROWSER_GUIDANCE}\n`, { mode: 0o600 });
           const base = opts.protected ? opencodeTerminalConfig(opts.protected, env) : { $schema: "https://opencode.ai/config.json" };
-          writeFileSync(config, JSON.stringify({ ...base, ...mcp, ...(browser ? { instructions: [told] } : {}) }, null, 2), { mode: 0o600 });
+          writeFileSync(config, JSON.stringify({ ...base, ...mcp, ...(req.api ? { providers: opencodeProviders(req.api, req.model) } : {}), ...(browser ? { instructions: [told] } : {}) }, null, 2), { mode: 0o600 });
           own = { ...env, OPENCODE_CONFIG: config };
         }
         // The model is configuration, not a flag: the main command of OpenCode 2.0.25 takes no `-m` (it prints its usage
@@ -540,9 +545,9 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // (scripts/opencode_model_probe.ts). What the user's own environment had there stays, but for its model.
         if (named) own = { ...own, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inlineConfig(own.OPENCODE_CONFIG_CONTENT), model: named }) };
         // A session gone on with keeps the model it was on, whatever the configuration names: the companion sets it there.
-        const onto = req.resume && req.model ? { model: req.model, variant: named && named !== req.model ? named.slice(req.model.length + 1) : null } : null;
-        const companion = opts.opencodeServer ? new OpenCodeCompanion({ binary: file, cwd: req.cwd, env: own, args: rest, asks: req.mode === "manual", ...(onto ? { model: onto } : {}), ...heldServer(dir, req.id) }) : undefined;
-        return { file, args: ["--standalone", ...rest], env: own, hooks: false, ...(companion ? { companion } : {}) };
+        const onto = req.resume && chosen ? { model: chosen, variant: named && named !== chosen ? named.slice(chosen.length + 1) : null } : null;
+        const companion = opts.opencodeServer ? new OpenCodeCompanion({ binary: program, cwd: req.cwd, env: own, args: rest, asks: req.mode === "manual", ...(onto ? { model: onto } : {}), ...heldServer(dir, req.id) }) : undefined;
+        return { file: program, args: ["--standalone", ...rest], env: own, hooks: false, ...(companion ? { companion } : {}) };
       }
       case "pi": {
         // The Chatroom Kit's server, for pi's extension to register while the session sits in a room.
@@ -555,7 +560,11 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         delete env.AGENTSWITCH_PI_TRUST;
         if (opts.trustedFolders && trustsFolder(req.cwd, trustFor(req, opts.trustedFolders()))) env.AGENTSWITCH_PI_TRUST = req.cwd;
         const args = ["--extension", opts.piExtension ?? PI_EXTENSION];
-        if (req.model) args.push("--model", req.model);
+        // One that pays by a key (docs/profiles-v0.md §3.6.3): our extension registers its address as a provider.
+        delete env[PI_PROVIDER_VAR];
+        if (req.api) env[PI_PROVIDER_VAR] = JSON.stringify(piProvider(req.api, req.model, node, script));
+        const chosen = req.api ? `${KEYED_PROVIDER}/${keyedModel(req.api, req.model)}` : req.model;
+        if (chosen) args.push("--model", chosen);
         args.push(...effortArgs("pi", req.effort, req.model).args);
         // The same session goes on (docs/terminal-v0.md §5): pi keeps a folder's sessions under that folder and, started
         // there, opens the one with this id. Started in another folder it would find it and ask, in the terminal,
@@ -584,11 +593,17 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // config.toml for the process), not flags: started with `--model` or `--reasoning-effort`, Grok writes them
         // into the user's config.toml as what every later session of theirs starts on (measured 2026-11-11 with
         // 1.0.77: `--model grok-4.6` left `default = "grok-4.6"` there; the overlay left the file as it was).
-        const level = req.effort && EFFORT.test(req.effort) ? req.effort : undefined;
-        if (req.model || level) {
+        // One that pays by a key (docs/profiles-v0.md §3.6.3): its models are tables of ours in the profile's own folder.
+        if (req.api) {
+          if (!req.configHome) throw new Error("这个 Grok 配置没有自己的目录。");
+          writeGrokProvider(req.configHome, req.api, req.model, node, script);
+        }
+        const chosen = req.api ? keyedModel(req.api, req.model) : req.model;
+        const level = !req.api && req.effort && EFFORT.test(req.effort) ? req.effort : undefined;
+        if (chosen || level) {
           const had = inlineConfig(env.GROK_CONFIG);
           const models = { ...(had.models && typeof had.models === "object" && !Array.isArray(had.models) ? had.models as Record<string, unknown> : {}),
-            ...(req.model ? { default: req.model } : {}), ...(level ? { default_reasoning_effort: level } : {}) };
+            ...(chosen ? { default: chosen } : {}), ...(level ? { default_reasoning_effort: level } : {}) };
           env.GROK_CONFIG = JSON.stringify({ ...had, models });
         }
         // How it asks, in its own words: every time (`default`), its automatic mode, or not at all. Stated, not left

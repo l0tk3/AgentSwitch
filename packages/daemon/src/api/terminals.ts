@@ -28,6 +28,7 @@ import { BrowserError, YOU } from "../browser/types.js";
 import { moveClaudeSession, moveCodexSession } from "../profiles/context.js";
 import { codexFileOf } from "../sessions/monitor.js";
 import { DEFAULT_PROFILE, type ProfileAgent } from "../profiles/store.js";
+import type { Wire } from "../core/wire.js";
 import { browserExitProblem, exitFor } from "./profiles.js";
 import { folderFiles, matchFiles } from "../terminals/files.js";
 import { CLICK, droppedPath, KEY_NAMES, type KeyName, keySequence, replyBytes } from "../terminals/keys.js";
@@ -595,9 +596,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (wanted !== DEFAULT_PROFILE && !profileHome && !paid) return c.json({ error: "no such profile" }, 400);
     const color = wanted !== DEFAULT_PROFILE ? deps.profiles!.colorOf(body.data.harness, wanted) : null;
     const quiet = wanted !== DEFAULT_PROFILE && deps.profiles!.telemetryOff(body.data.harness, wanted);
-    let profile: { id: string; name: string; home?: string; isolated?: true; proxy?: string; exit?: { ip: string; place: string | null }; browserKey?: string; color?: string; api?: { baseUrl?: string; model?: string; models?: readonly string[] }; telemetryOff?: true } | null =
+    let profile: { id: string; name: string; home?: string; isolated?: true; proxy?: string; exit?: { ip: string; place: string | null }; browserKey?: string; color?: string; api?: { baseUrl?: string; model?: string; models?: readonly string[]; wire?: Wire }; telemetryOff?: true } | null =
       wanted !== DEFAULT_PROFILE ? { id: wanted, name: deps.profiles!.nameOf(body.data.harness, wanted) ?? wanted, ...(target?.isolated ? { isolated: true as const } : {}), ...(profileHome ? { home: profileHome } : {}), ...(color ? { color } : {}), ...(quiet ? { telemetryOff: true as const } : {}),
-        ...(paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}) } } : {}) } : null;
+        ...(paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}), ...(paid.wire ? { wire: paid.wire } : {}) } } : {}) } : null;
     // A profile with a proxy of its own: before anything is started under it, the proxy is asked where it lets
     if (!profile && (profileHome || deps.profiles?.proxyOf(body.data.harness, wanted) || deps.profiles?.sessionKeyOf(body.data.harness, wanted)))
       profile = { id: wanted, name: "Default", ...(profileHome ? { home: profileHome } : {}) };
@@ -953,9 +954,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       }
       const color = wanted !== DEFAULT_PROFILE ? deps.profiles!.colorOf("claude-code", wanted) : null;
       const quiet = wanted !== DEFAULT_PROFILE && deps.profiles!.telemetryOff("claude-code", wanted);
-      let profile: { id: string; name: string; home?: string; isolated?: true; proxy?: string; exit?: { ip: string; place: string | null }; browserKey?: string; color?: string; api?: { baseUrl?: string; model?: string; models?: readonly string[] }; telemetryOff?: true } | null =
+      let profile: { id: string; name: string; home?: string; isolated?: true; proxy?: string; exit?: { ip: string; place: string | null }; browserKey?: string; color?: string; api?: { baseUrl?: string; model?: string; models?: readonly string[]; wire?: Wire }; telemetryOff?: true } | null =
         wanted !== DEFAULT_PROFILE ? { id: wanted, name: deps.profiles!.nameOf("claude-code", wanted) ?? wanted, ...(target?.isolated ? { isolated: true as const } : {}), ...(profileHome ? { home: profileHome } : {}), ...(color ? { color } : {}), ...(quiet ? { telemetryOff: true as const } : {}),
-          ...(paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}) } } : {}) } : null;
+          ...(paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}), ...(paid.wire ? { wire: paid.wire } : {}) } } : {}) } : null;
       if (!profile && (profileHome || deps.profiles?.proxyOf("claude-code", wanted) || deps.profiles?.sessionKeyOf("claude-code", wanted))) {
         profile = { id: wanted, name: "Default", ...(profileHome ? { home: profileHome } : {}) };
       }

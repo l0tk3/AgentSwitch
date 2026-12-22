@@ -142,9 +142,10 @@ describe("the profile store", () => {
   it("has Default for every agent, the Mac's own; a new Claude Code profile is a folder with links and no account", () => {
     const { userHome, home, store } = world();
     expect(store.all()["claude-code"]).toEqual({ current: DEFAULT_PROFILE, creatable: true, kinds: ["subscription", "api"], profiles: [{ id: "default", name: "Default", kind: "subscription", createdAt: 0, direct: DEFAULT_DIRECT, account: "me@example.com" }] });
-    // Codex has account profiles and ones that pay by a key; OpenCode and pi `Default` alone.
+    // Codex has account profiles and ones that pay by a key; OpenCode and pi the latter alone.
     expect(store.all().codex).toMatchObject({ current: "default", creatable: true, kinds: ["subscription", "api"], profiles: [{ id: "default" }] });
-    expect(store.all().pi).toMatchObject({ creatable: false, kinds: [] });
+    expect(store.all().pi).toMatchObject({ creatable: true, kinds: ["api"] });
+    expect(store.all().opencode).toMatchObject({ creatable: true, kinds: ["api"] });
     // Antigravity: `Default`, and profiles that pay by a key — no second account (its one sign-in is the keychain's).
     expect(store.all().agy).toMatchObject({ creatable: true, kinds: ["api"], profiles: [{ id: "default" }] });
     expect(() => store.create("agy", "Second", "subscription")).toThrow(/cannot sign in that way/);
@@ -190,7 +191,7 @@ describe("the profile store", () => {
     expect(() => store.setCurrent("claude-code", "nope12")).toThrow(ProfileError);
     expect(() => store.create("claude-code", "work", "subscription")).toThrow(/already/);
     expect(() => store.create("claude-code", "  ", "subscription")).toThrow(/name/);
-    expect(() => store.create("opencode", "Team", "subscription")).toThrow(/Default/);
+    expect(() => store.create("opencode", "Team", "subscription")).toThrow(/cannot sign in that way/);
     expect(() => store.remove("claude-code", "default")).toThrow(ProfileError);
     const relay = store.create("claude-code", "Relay", "api", { key: "enc:v1:" + "A".repeat(40) });
     expect(store.othersOf("claude-code", work.id)).toEqual([join(dir, "..", "..", relay.id)].map((p) => join(p)));
@@ -1379,8 +1380,8 @@ describe("a Claude sign-in put away (profiles/claudeLogin.ts)", () => {
 describe("Grok profiles", () => {
   it("gives an account profile a folder of its own: GROK_HOME, the email in its auth.json, and nothing else of it", () => {
     const { store, home } = world();
-    // A Grok profile signs in with an account, in a folder of its own; it does not pay by a key here.
-    expect(store.all().grok).toMatchObject({ creatable: true, kinds: ["subscription"] });
+    // A Grok profile signs in with an account, in a folder of its own.
+    expect(store.all().grok).toMatchObject({ creatable: true, kinds: ["subscription", "api"] });
     const work = store.create("grok", "Work", "subscription");
     const dir = store.homeOf("grok", work.id)!;
     expect(dir).toBe(join(home, "profiles", "grok", work.id, "home"));

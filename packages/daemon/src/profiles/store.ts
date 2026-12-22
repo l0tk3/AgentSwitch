@@ -12,6 +12,7 @@
  *  rules. No account identity is copied into a new profile. See docs/profiles-v0.md for the isolation boundary. */
 
 import type { AddonPlace } from "./addons.js";
+import type { Wire } from "../core/wire.js";
 import { moveCodexSession } from "./context.js";
 import { DEFAULT_DIRECT, directRule } from "../util/directRules.js";
 import { changeClaudeCopies, claudeCopyOptions, claudeCopyState, prepareClaudeCopies, type ClaudeCopies, type ClaudeCopyList } from "./claudeCopies.js";
@@ -31,14 +32,18 @@ export type ProfileProxy = { readonly server: string; readonly username?: string
  *  address it is sent to; that address when it is not the vendor's own; the model it starts on when none is chosen. */
 /** `models`: what the address listed for the key when it was last asked (user #839) — the new terminal's model menu
  *  under this profile, and the model catalog its Codex is started with (terminals/codexCatalog.ts). Names only. */
-export type ProfileApi = { readonly key: string; readonly baseUrl?: string | undefined; readonly model?: string | undefined; readonly models?: readonly string[] | undefined };
+export type ProfileApi = { readonly key: string; readonly baseUrl?: string | undefined; readonly model?: string | undefined; readonly models?: readonly string[] | undefined; readonly wire?: Wire | undefined };
+/** The agents that can speak any of them (§3.6.3): their key profiles say which, `chat` when they do not. The others
+ *  speak one alone (Claude Code Messages, Codex Responses, Antigravity Gemini's). They also have no model of their own
+ *  at another address, so theirs name one. */
+export const WIRE_AGENTS: ReadonlySet<ProfileAgent> = new Set(["opencode", "pi", "grok"]);
 /** The vendor's own address for each agent that can pay by a key: where a key goes when the profile names no other. */
-export const API_HOME: Partial<Record<ProfileAgent, string>> = { "claude-code": "https://api.anthropic.com", codex: "https://api.openai.com/v1", agy: "https://generativelanguage.googleapis.com" };
+export const API_HOME: Partial<Record<ProfileAgent, string>> = { "claude-code": "https://api.anthropic.com", codex: "https://api.openai.com/v1", agy: "https://generativelanguage.googleapis.com", grok: "https://api.x.ai/v1" };
 /** The ways a profile of each agent can sign in (absent: `Default` alone). A Codex account profile has a home folder of
- *  its own (§6.2); one that pays by a key needs none. A Grok profile signs in with an xAI account and has a folder of its
- *  own (§6.3); it does not pay by a key here. An Antigravity profile pays by a key and nothing else: a second Google
+ *  its own (§6.2); one that pays by a key needs none. A Grok profile has a folder of its own either way (§6.3). OpenCode
+ *  and pi pay by a key and run in the Mac's own folder (§3.6.3). An Antigravity profile pays by a key and nothing else: a second Google
  *  account cannot be signed in beside the first (§6.4). */
-export const PROFILE_KINDS: Partial<Record<ProfileAgent, readonly ProfileKind[]>> = { "claude-code": ["subscription", "api"], codex: ["subscription", "api"], grok: ["subscription"], agy: ["api"] };
+export const PROFILE_KINDS: Partial<Record<ProfileAgent, readonly ProfileKind[]>> = { "claude-code": ["subscription", "api"], codex: ["subscription", "api"], grok: ["subscription", "api"], agy: ["api"], opencode: ["api"], pi: ["api"] };
 const API_MODEL = /^[\w.:/@[\]-]{1,120}$/;
 
 /** An address a key is sent to, as kept: http(s), no account in it, no query, no trailing slash. Null: not one. */
@@ -72,7 +77,7 @@ export type Profile = { readonly id: string; readonly name: string; readonly kin
   readonly exit?: ProfileExit;
   /** One that pays by a key (§3.6): where the key is sent when not the vendor's own, the model it starts on. The key
    *  itself is never told. */
-  readonly api?: { readonly baseUrl?: string; readonly model?: string };
+  readonly api?: { readonly baseUrl?: string; readonly model?: string; readonly wire?: Wire };
   /** It has a claude.ai session key kept for its own browser (§3.4); the key itself is never told. */
   readonly sessionKey?: true;
   /** The device Claude Code says it is under this profile (§3.5): the `userID` of its own file; absent till it has run. */
@@ -809,18 +814,21 @@ export function codexAuthProblem(source: string): string | null {
 }
 
 /** What the screens are told of how a profile reaches its model: never the key. */
-const told = (api: ProfileApi): { baseUrl?: string; model?: string } => ({ ...(api.baseUrl ? { baseUrl: api.baseUrl } : {}), ...(api.model ? { model: api.model } : {}) });
+const told = (api: ProfileApi): { baseUrl?: string; model?: string; wire?: Wire } => ({ ...(api.baseUrl ? { baseUrl: api.baseUrl } : {}), ...(api.model ? { model: api.model } : {}), ...(api.wire ? { wire: api.wire } : {}) });
 
 /** A key, address and model as kept; refused when one of them is not what it should be. */
 function checkedApi(agent: ProfileAgent, api: ProfileApi): ProfileApi {
-  if (!API_HOME[agent]) throw new ProfileError("invalid", "this agent cannot pay by a key here");
+  if (!PROFILE_KINDS[agent]?.includes("api")) throw new ProfileError("invalid", "this agent cannot pay by a key here");
   if (!api.key || api.key.length > 4000 || /\s/.test(api.key)) throw new ProfileError("invalid", "a profile that pays by a key needs the key");
   const baseUrl = api.baseUrl?.trim() ? apiAddress(api.baseUrl) : undefined;
   if (baseUrl === null) throw new ProfileError("invalid", "the address is not an http(s) address");
   const model = api.model?.trim() || undefined;
   if (model && !API_MODEL.test(model)) throw new ProfileError("invalid", "the model's name is not one");
+  if (!baseUrl && !API_HOME[agent]) throw new ProfileError("invalid", "请填写地址。");
+  if (api.wire && !WIRE_AGENTS.has(agent)) throw new ProfileError("invalid", "this agent speaks one API alone");
+  if (WIRE_AGENTS.has(agent) && !model) throw new ProfileError("invalid", "请选一个模型。");
   const models = [...new Set((api.models ?? []).filter((m) => API_MODEL.test(m)))].slice(0, 500);
-  return { key: api.key, ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}), ...(models.length ? { models } : {}) };
+  return { key: api.key, ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}), ...(models.length ? { models } : {}), ...(WIRE_AGENTS.has(agent) ? { wire: api.wire ?? "chat" } : {}) };
 }
 
 const present = (path: string): boolean => { try { lstatSync(path); return true; } catch { return false; } };

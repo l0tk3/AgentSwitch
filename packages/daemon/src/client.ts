@@ -1,5 +1,6 @@
 /** Thin HTTP client used by the CLI and `agentswitch config`. */
 
+import type { Wire } from "./core/wire.js";
 import type { EngineStatus, EngineUpdateRequest } from "./browser/engine/kit.js";
 import type { AgentProfiles, Profile, ProfileAgent, ProfileKind } from "./profiles/store.js";
 import type { Leftover } from "./terminals/leftovers.js";
@@ -53,10 +54,10 @@ export class Client {
   endLeftovers(what: { terminal?: string; pids?: number[] } = {}) { return this.call<{ ended: number[] }>("POST", "/terminals/leftovers/end", what); }
   /** The models an address offers for a key (a ciphertext just sealed for it, or the one `profile` keeps), or what it said instead. */
   profileModels(agent: ProfileAgent, ask: { baseUrl?: string; key?: string; profile?: string }) { return this.call<ModelProbe>("POST", "/profiles/models", { agent, ...ask }); }
-  createProfile(agent: ProfileAgent, name: string, kind: ProfileKind, api?: { key: string; baseUrl?: string; model?: string; force?: boolean }) {
+  createProfile(agent: ProfileAgent, name: string, kind: ProfileKind, api?: { key: string; baseUrl?: string; model?: string; wire?: Wire; force?: boolean }) {
     return this.call<{ profile: Profile; agents: Record<ProfileAgent, AgentProfiles> }>("POST", "/profiles", { agent, name, kind, ...(api ? { api } : {}) });
   }
-  setProfileApi(agent: ProfileAgent, id: string, api: { key: string | null; baseUrl: string | null; model: string | null; force?: boolean }) {
+  setProfileApi(agent: ProfileAgent, id: string, api: { key: string | null; baseUrl: string | null; model: string | null; wire?: Wire; force?: boolean }) {
     return this.call<{ agents: Record<ProfileAgent, AgentProfiles> }>("PUT", `/profiles/${agent}/${encodeURIComponent(id)}/api`, api);
   }
   setProfileColor(agent: ProfileAgent, id: string, color: string) { return this.call<{ agents: Record<ProfileAgent, AgentProfiles> }>("PUT", `/profiles/${agent}/${encodeURIComponent(id)}/color`, { color }); }

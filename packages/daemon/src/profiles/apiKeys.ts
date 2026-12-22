@@ -10,6 +10,7 @@ import type { ClaudeCopies } from "./claudeCopies.js";
  *  settings. What the gate adds is that the key at rest is a ciphertext, and that it opens for one address only. */
 
 import { fetchVia, requestVia, type ProxyWay } from "../util/viaProxy.js";
+import { anthropicRoot, type Wire } from "../core/wire.js";
 import { API_HOME, apiSite, type CodexCopy, type Profile, type ProfileAgent, type ProfileApi, type ProfileKind } from "./store.js";
 
 /** The gate's answer for a ciphertext it may open for one of `sites` (browser/fill.ts `FillResolver`, as the service
@@ -30,7 +31,7 @@ export class ApiKeyError extends Error {}
 /** What a key looks like at the least: one word, not a handful of characters. Vendors' and relays' keys differ. */
 const KEY = /^\S{8,400}$/;
 
-export type ProbeOptions = { readonly timeoutMs?: number | undefined; readonly signal?: AbortSignal | undefined };
+export type ProbeOptions = { /** The API it speaks, where the agent can speak several (store.ts `WIRE_AGENTS`). */ readonly wire?: Wire | undefined; readonly timeoutMs?: number | undefined; readonly signal?: AbortSignal | undefined };
 
 export type ApiKeysOptions = {
   readonly store: ApiKeyStore;
@@ -84,7 +85,7 @@ export async function probeModels(agent: ProfileAgent, baseUrl: string | undefin
   // An OpenAI-style address written without its `/v1` (user #836: `https://relay.example/`): Codex adds `/responses` to
   // what it is given, which such a relay answers with its web page. Where the address gave no list and its path names
   // no version, the same with `/v1` is asked; a list there is the address to use.
-  if (agent !== "claude-code" && agent !== "agy" && ("page" in said || "unlisted" in said || ("status" in said && said.status === 405)) && !/\/v\d+[a-z0-9]*$/i.test(new URL(base).pathname)) {
+  if (agent !== "claude-code" && agent !== "agy" && opts?.wire !== "messages" && ("page" in said || "unlisted" in said || ("status" in said && said.status === 405)) && !/\/v\d+[a-z0-9]*$/i.test(new URL(base).pathname)) {
     const again = await probeAt(agent, `${base}/v1`, key, fetchImpl, opts);
     if ("models" in again) return { ...again, baseUrl: `${base}/v1` };
   }
@@ -114,11 +115,12 @@ function raceSignal<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-function endpointOf(agent: ProfileAgent, base: string, key: string): { readonly url: string; readonly headers: Record<string, string> } {
+function endpointOf(agent: ProfileAgent, base: string, key: string, wire?: Wire): { readonly url: string; readonly headers: Record<string, string> } {
   // Gemini's: `GET <base>/v1beta/models`, the key in `x-goog-api-key` as Antigravity sends it; `{ models: [{ name: "models/<id>" }] }`.
-  const url = agent === "claude-code" ? `${base}/v1/models?limit=1000` : agent === "agy" ? `${base}/v1beta/models?pageSize=1000` : `${base}/models`;
+  const anthropic = agent === "claude-code" || wire === "messages";
+  const url = anthropic ? `${agent === "claude-code" ? base : anthropicRoot(base)}/v1/models?limit=1000` : agent === "agy" ? `${base}/v1beta/models?pageSize=1000` : `${base}/models`;
   const headers: Record<string, string> = !key ? {}
-    : agent === "claude-code" ? { "x-api-key": key, authorization: `Bearer ${key}`, "anthropic-version": "2023-06-01" }
+    : anthropic ? { "x-api-key": key, authorization: `Bearer ${key}`, "anthropic-version": "2023-06-01" }
     : agent === "agy" ? { "x-goog-api-key": key } : { authorization: `Bearer ${key}` };
   return { url, headers };
 }
@@ -129,7 +131,7 @@ function endpointOf(agent: ProfileAgent, base: string, key: string): { readonly 
 export async function probeReach(agent: ProfileAgent, baseUrl: string | undefined, key: string, via: ProxyWay | null | typeof fetch = null, opts?: ProbeOptions): Promise<{ readonly status: number } | { readonly unreachable: string }> {
   const base = (baseUrl ?? API_HOME[agent] ?? "").replace(/\/+$/, "");
   if (!base) return { unreachable: "no base url" };
-  const { url, headers } = endpointOf(agent, base, key);
+  const { url, headers } = endpointOf(agent, base, key, opts?.wire);
   const timeoutMs = opts?.timeoutMs ?? MODELS_TIMEOUT_MS;
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = opts?.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
@@ -150,7 +152,7 @@ export async function probeReach(agent: ProfileAgent, baseUrl: string | undefine
 }
 
 async function probeAt(agent: ProfileAgent, base: string, key: string, fetchImpl: typeof fetch, opts?: ProbeOptions): Promise<ModelProbe> {
-  const { url, headers } = endpointOf(agent, base, key);
+  const { url, headers } = endpointOf(agent, base, key, opts?.wire);
   const timeout = AbortSignal.timeout(opts?.timeoutMs ?? MODELS_TIMEOUT_MS);
   const signal = opts?.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
   let res: Response;
@@ -221,7 +223,7 @@ export class ApiKeys {
   async create(agent: ProfileAgent, name: string, api: ProfileApi, force = false, isolation?: ClaudeCopies, codexCopies?: readonly CodexCopy[]): Promise<Profile> {
     const key = await this.open(agent, api.key, api.baseUrl);
     if (force) return this.o.store.create(agent, name, "api", api, isolation, codexCopies);
-    const at = await this.address(agent, api.baseUrl, key, null);
+    const at = await this.address(agent, api.baseUrl, key, null, api.wire);
     await this.offered(agent, at.models, api.model);
     return this.o.store.create(agent, name, "api", { ...api, baseUrl: at.baseUrl, ...(at.models ? { models: at.models } : {}) }, isolation, codexCopies);
   }
@@ -229,9 +231,9 @@ export class ApiKeys {
   /** What the address says before it is kept: refused when it answers with a web page; the address with `/v1` added
    *  when that is where the API is (`probeModels`); and the models it lists, when it lists them. An address that could
    *  not be asked (down, a status) is kept as it was given, as before. */
-  private async address(agent: ProfileAgent, baseUrl: string | undefined, key: string, via: ProxyWay | null): Promise<{ baseUrl: string | undefined; models: readonly string[] | undefined }> {
+  private async address(agent: ProfileAgent, baseUrl: string | undefined, key: string, via: ProxyWay | null, wire?: Wire): Promise<{ baseUrl: string | undefined; models: readonly string[] | undefined }> {
     if (this.o.models && !this.o.probe) return { baseUrl, models: (await this.o.models(agent, baseUrl, key, via)) ?? undefined };
-    const said = await (this.o.probe ?? probeModels)(agent, baseUrl, key, via);
+    const said = await (this.o.probe ?? probeModels)(agent, baseUrl, key, via, ...(wire ? [{ wire }] : []));
     if ("page" in said) throw new ApiKeyError(PAGE_NOT_API);
     if (!("models" in said)) return { baseUrl, models: undefined };
     return { baseUrl: said.baseUrl ?? baseUrl, models: said.unlisted ? undefined : said.models };
@@ -250,22 +252,23 @@ export class ApiKeys {
   /** `id`'s address and model from now on, and its key when one is given (`key` null: the one it has — which opens
    *  only while the address is on the site it was sealed for). The model is checked against the address when it
    *  changes, through the profile's own way out. */
-  async set(agent: ProfileAgent, id: string, next: { readonly key: string | null; readonly baseUrl?: string | undefined; readonly model?: string | undefined }, force = false): Promise<void> {
+  async set(agent: ProfileAgent, id: string, next: { readonly key: string | null; readonly baseUrl?: string | undefined; readonly model?: string | undefined; /** Absent: the one it has. */ readonly wire?: Wire | undefined }, force = false): Promise<void> {
     const kept = this.o.store.apiOf(agent, id);
     const key = next.key ?? kept?.key;
     if (!key) throw new ApiKeyError("这个配置还没有 API key。");
     if (!next.key && apiSite(agent, next.baseUrl) !== apiSite(agent, kept?.baseUrl)) throw new ApiKeyError("地址换到了另一个站点，原来的 API key 是为原站点加密的，请一并填入新的。");
+    const wire = next.wire ?? kept?.wire, spoken = wire ? { wire } : {};
     const plain = await this.open(agent, key, next.baseUrl);
-    if (force) { const same = sameUrl(kept?.baseUrl, next.baseUrl); this.o.store.setApi(agent, id, { key, baseUrl: next.baseUrl, model: next.model, ...(same && kept?.models ? { models: kept.models } : {}) }); return; }
+    if (force) { const same = sameUrl(kept?.baseUrl, next.baseUrl) && wire === kept?.wire; this.o.store.setApi(agent, id, { key, baseUrl: next.baseUrl, model: next.model, ...spoken, ...(same && kept?.models ? { models: kept.models } : {}) }); return; }
     // The address asked when the model or the address changes, or no list of it is kept yet (a key rotated alone is
     // not): corrected to `/v1` where that is the API, its list kept.
-    const sameAddress = sameUrl(kept?.baseUrl, next.baseUrl);
+    const sameAddress = sameUrl(kept?.baseUrl, next.baseUrl) && wire === kept?.wire;
     const modelChanged = !!next.model && next.model !== kept?.model;
     const ask = modelChanged || !sameAddress || !kept?.models?.length;
-    const at = ask ? await this.address(agent, next.baseUrl, plain, await this.way(agent, id)) : { baseUrl: next.baseUrl, models: undefined };
+    const at = ask ? await this.address(agent, next.baseUrl, plain, await this.way(agent, id), wire) : { baseUrl: next.baseUrl, models: undefined };
     if (next.model && (modelChanged || apiSite(agent, next.baseUrl) !== apiSite(agent, kept?.baseUrl))) await this.offered(agent, at.models, next.model);
     const models = at.models ?? (sameAddress ? kept?.models : undefined);
-    this.o.store.setApi(agent, id, { key, baseUrl: at.baseUrl, model: next.model, ...(models ? { models } : {}) });
+    this.o.store.setApi(agent, id, { key, baseUrl: at.baseUrl, model: next.model, ...spoken, ...(models ? { models } : {}) });
   }
 
   private async way(agent: ProfileAgent, id: string): Promise<ProxyWay | null> {
@@ -275,7 +278,7 @@ export class ApiKeys {
   /** What the address says when asked for its models with a key: `key` a ciphertext just sealed for it (a profile not
    *  made yet), else the key profile `profile` keeps — which opens only while the address is on the site it was sealed
    *  for. Nothing is kept. */
-  async models(agent: ProfileAgent, ask: { readonly key?: string | undefined; readonly profile?: string | undefined; readonly baseUrl?: string | undefined }): Promise<ModelProbe> {
+  async models(agent: ProfileAgent, ask: { readonly key?: string | undefined; readonly profile?: string | undefined; readonly baseUrl?: string | undefined; readonly wire?: Wire | undefined }): Promise<ModelProbe> {
     let sealed = ask.key;
     if (!sealed && ask.profile) {
       const kept = this.o.store.apiOf(agent, ask.profile);
@@ -283,14 +286,15 @@ export class ApiKeys {
       if (apiSite(agent, ask.baseUrl) !== apiSite(agent, kept.baseUrl)) throw new ApiKeyError("地址换到了另一个站点，原来的 API key 是为原站点加密的，请一并填入新的。");
       sealed = kept.key;
     }
+    const wire = ask.wire ?? (ask.profile ? this.o.store.apiOf(agent, ask.profile)?.wire : undefined);
     if (!sealed) throw new ApiKeyError("没有 API key。");
     const plain = await this.open(agent, sealed, ask.baseUrl);
-    const said = await (this.o.probe ?? probeModels)(agent, ask.baseUrl, plain, ask.profile ? await this.way(agent, ask.profile) : null);
+    const said = await (this.o.probe ?? probeModels)(agent, ask.baseUrl, plain, ask.profile ? await this.way(agent, ask.profile) : null, ...(wire ? [{ wire }] : []));
     // A profile asked at the address it keeps: its list kept for its terminals, and the address corrected to `/v1`
     // where the list came from there (a profile saved before this check, user #836).
     if (ask.profile && "models" in said && !said.unlisted) {
       const kept = this.o.store.apiOf(agent, ask.profile);
-      if (kept && sameUrl(kept.baseUrl, ask.baseUrl)) this.o.store.setApi(agent, ask.profile, { ...kept, baseUrl: said.baseUrl ?? kept.baseUrl, models: said.models });
+      if (kept && sameUrl(kept.baseUrl, ask.baseUrl) && wire === kept.wire) this.o.store.setApi(agent, ask.profile, { ...kept, baseUrl: said.baseUrl ?? kept.baseUrl, models: said.models });
     }
     // The address answered (its list, or none): the models to choose from are the program's own names where it has them.
     if ("models" in said || "unlisted" in said) { const own = await this.o.own?.(agent).catch(() => null); if (own?.length) return { models: own, ...("unlisted" in said ? { unlisted: true as const } : {}) }; }
@@ -366,6 +370,7 @@ export class ApiKeys {
   private async open(agent: ProfileAgent, sealed: string, baseUrl: string | undefined): Promise<string> {
     if (!CIPHERTEXT.test(sealed)) throw new ApiKeyError("API key 请以密文提供。");
     if (!this.o.resolve) throw new ApiKeyError("无法打开 API key（加密存储不可用）。");
+    if (!baseUrl?.trim() && !API_HOME[agent]) throw new ApiKeyError("请填写地址。");
     let site: string;
     try { site = apiSite(agent, baseUrl?.trim() || undefined); } catch { throw new ApiKeyError("地址不是一个 http(s) 地址。"); }
     let value: string;

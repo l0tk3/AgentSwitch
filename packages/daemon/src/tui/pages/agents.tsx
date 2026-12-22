@@ -159,7 +159,7 @@ async function askVendor(t: Messages, ui: Ui, agent: ProfileAgent, kept: string 
 /** An address typed: undefined for none (the vendor's own), null when not typed. */
 async function askBaseUrl(t: Messages, ui: Ui, agent: ProfileAgent, kept: string | undefined): Promise<string | undefined | null> {
   const typed = await ui.ask({ title: t.agents.baseUrlTitle, hint: t.agents.baseUrlHint(API_HOME[agent] ?? ""), initial: kept ?? "",
-    check: (v) => (!v.trim() || apiAddress(v) ? null : t.agents.baseUrlBad) });
+    check: (v) => ((!v.trim() && API_HOME[agent]) || apiAddress(v) ? null : t.agents.baseUrlBad) });
   if (typed === null) return null;
   if (!typed.trim()) return undefined;
   const kept2 = apiAddress(typed)!;

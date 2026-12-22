@@ -7,18 +7,19 @@
  *  they are done here and not through `--on`; listing works on another node too. */
 
 import { spawn } from "node:child_process";
-import { API_HOME, apiAddress, apiSite, PROFILE_AGENTS, PROFILE_COLORS, type AgentProfiles, type Profile, type ProfileAgent, type ProfileKind } from "../profiles/store.js";
+import { API_HOME, apiAddress, apiSite, PROFILE_AGENTS, PROFILE_COLORS, WIRE_AGENTS, type AgentProfiles, type Profile, type ProfileAgent, type ProfileKind } from "../profiles/store.js";
+import { WIRES, type Wire } from "../core/wire.js";
 
 /** The calls on the service this needs (client.ts). */
 export type ProfilesClient = {
   profiles(): Promise<{ agents: Record<ProfileAgent, AgentProfiles> }>;
-  createProfile(agent: ProfileAgent, name: string, kind: ProfileKind, api?: { key: string; baseUrl?: string; model?: string; force?: boolean }): Promise<{ profile: Profile }>;
-  setProfileApi(agent: ProfileAgent, id: string, api: { key: string | null; baseUrl: string | null; model: string | null; force?: boolean }): Promise<unknown>;
+  createProfile(agent: ProfileAgent, name: string, kind: ProfileKind, api?: { key: string; baseUrl?: string; model?: string; wire?: Wire; force?: boolean }): Promise<{ profile: Profile }>;
+  setProfileApi(agent: ProfileAgent, id: string, api: { key: string | null; baseUrl: string | null; model: string | null; wire?: Wire; force?: boolean }): Promise<unknown>;
   setProfileColor(agent: ProfileAgent, id: string, color: string): Promise<unknown>;
   removeProfile(agent: ProfileAgent, id: string): Promise<unknown>;
 };
 
-export type ProfilesOptions = { readonly api: boolean; readonly baseUrl?: string | undefined; readonly model?: string | undefined; readonly key: boolean; readonly json: boolean; readonly remote: boolean;
+export type ProfilesOptions = { readonly api: boolean; readonly baseUrl?: string | undefined; readonly model?: string | undefined; readonly wire?: string | undefined; readonly key: boolean; readonly json: boolean; readonly remote: boolean;
   /** Keep a model the address does not list (the service checks it against the address's own list). */
   readonly force?: boolean };
 
@@ -33,15 +34,16 @@ export type ProfilesDeps = {
 
 const USAGE = [
   "profiles [--json]                                        every agent's profiles",
-  'profiles new <agent> "<name>" [--api] [--base-url <url>] [--model <model>] [--force]',
+  'profiles new <agent> "<name>" [--api] [--base-url <url>] [--model <model>] [--wire <api>] [--force]',
   "                                                         a profile that signs in by an account, or (--api, or",
   "                                                         either option) pays by an API key: asked for, never echoed",
-  "profiles api <agent> <profile> [--base-url <url>|\"\"] [--model <model>|\"\"] [--key] [--force]",
+  "profiles api <agent> <profile> [--base-url <url>|\"\"] [--model <model>|\"\"] [--wire <api>] [--key] [--force]",
   "                                                         a key-paying profile's address, model; --key a new key",
   "                                                         (asked for anyway when the address moves to another site)",
   `profiles color <agent> <profile> <${PROFILE_COLORS.join("|")}>`,
   "profiles rm <agent> <profile>",
-  "<agent>: claude-code (claude), codex, opencode, pi; <profile>: its id or its name; a model is checked against the",
+  "<agent>: claude-code (claude), codex, opencode, pi, grok, agy; <profile>: its id or its name; <api>, for opencode,",
+  `pi and grok: what the address speaks (${WIRES.join(", ")}); a model is checked against the`,
   "address's own list (--force keeps one it does not list)",
 ].join("\n");
 
@@ -69,6 +71,15 @@ export function profileOf(agents: Record<ProfileAgent, AgentProfiles>, agent: Pr
 /** Where a key for `agent` at `baseUrl` is sealed for, as the gate binds it: host[:port] of the address's site. */
 export function sealHost(agent: ProfileAgent, baseUrl: string | undefined): string {
   return new URL(apiSite(agent, baseUrl)).host;
+}
+
+/** The API named for an address; undefined when none is. */
+function wireOf(agent: ProfileAgent, said: string | undefined): Wire | undefined {
+  if (said === undefined) return undefined;
+  if (!WIRE_AGENTS.has(agent)) throw new Error(`${agent} speaks one API alone: no --wire`);
+  const wire = WIRES.find((w) => w === said.trim().toLowerCase());
+  if (!wire) throw new Error(`--wire is one of ${WIRES.join(", ")}`);
+  return wire;
 }
 
 /** An address as typed: undefined for none given, null for "" (the vendor's own), else the address as kept. */
@@ -126,11 +137,13 @@ export async function profilesCommand(args: readonly (string | undefined)[], o: 
       }
       if (!kinds.includes("api")) throw new Error(`${agent} profiles cannot pay by an API key`);
       const baseUrl = addressOf(o.baseUrl) ?? undefined;
+      if (!baseUrl && !API_HOME[agent]) throw new Error(`${agent} has no address of its own: name one with --base-url`);
       const model = o.model?.trim() || undefined;
+      const wire = wireOf(agent, o.wire);
       const host = sealHost(agent, baseUrl);
       const key = await deps.readKey(`API key for ${host}: `);
       if (!key) throw new Error("no key typed; nothing made");
-      const { profile } = await deps.client.createProfile(agent, name, "api", { key: await deps.seal(host, key), ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}), ...(o.force ? { force: true } : {}) });
+      const { profile } = await deps.client.createProfile(agent, name, "api", { key: await deps.seal(host, key), ...(baseUrl ? { baseUrl } : {}), ...(model ? { model } : {}), ...(wire ? { wire } : {}), ...(o.force ? { force: true } : {}) });
       deps.print(`made ${agent} profile ${profile.id} (${profile.name}): API key for ${host} (kept sealed)${model ? `, model ${model}` : ""}`);
       return 0;
     }
@@ -139,6 +152,7 @@ export async function profilesCommand(args: readonly (string | undefined)[], o: 
       const { agents } = await deps.client.profiles();
       const p = profileOf(agents, agent, rest[1]);
       if (p.kind !== "api") throw new Error(`${p.name} signs in by an account; it has no API key`);
+      const wire = wireOf(agent, o.wire);
       const given = addressOf(o.baseUrl);
       const baseUrl = given === undefined ? p.api?.baseUrl : given ?? undefined;
       const model = o.model === undefined ? p.api?.model : o.model.trim() || undefined;
@@ -151,7 +165,7 @@ export async function profilesCommand(args: readonly (string | undefined)[], o: 
         if (!typed) throw new Error("no key typed; nothing changed");
         key = await deps.seal(host, typed);
       }
-      await deps.client.setProfileApi(agent, p.id, { key, baseUrl: baseUrl ?? null, model: model ?? null, ...(o.force ? { force: true } : {}) });
+      await deps.client.setProfileApi(agent, p.id, { key, baseUrl: baseUrl ?? null, model: model ?? null, ...(wire ? { wire } : {}), ...(o.force ? { force: true } : {}) });
       deps.print(`${p.name}: ${baseUrl ?? API_HOME[agent]}${model ? `, model ${model}` : ", the agent's own model"}${key ? ", new key" : ""}. Terminals open under it keep the address and model they started with; close one and resume its conversation to use these`);
       return 0;
     }

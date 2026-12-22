@@ -22,6 +22,7 @@ type Pi = {
   /** pi 1.6: an MCP server for this session, connected at once when registered after the start. */
   registerMcpServer?(name: string, config: Record<string, unknown>): unknown;
   unregisterMcpServer?(name: string): unknown;
+  registerProvider?(name: string, config: Record<string, unknown>): unknown;
 };
 
 /** pi 1.10 asks whether to trust a folder that brings settings or extensions of its own: yes for the one this terminal
@@ -61,6 +62,9 @@ function session(ctx: PiContext | undefined): { session_id?: string } {
 }
 
 export default function agentswitch(pi: Pi): void {
+  // A profile that pays by a key (keyedProviders.ts): its address as a provider, before pi looks for its model.
+  const provider = process.env.AGENTSWITCH_PI_PROVIDER;
+  if (provider) pi.registerProvider?.("agentswitch", JSON.parse(provider) as Record<string, unknown>);
   pi.on("project_trust", (event) => ({ trusted: trusts(event.cwd) ? "yes" : "undecided" }));
   pi.on("tool_call", async (event, ctx) => {
     try {

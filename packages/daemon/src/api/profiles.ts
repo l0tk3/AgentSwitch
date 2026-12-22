@@ -7,8 +7,9 @@ import { CODEX_COPYABLE, codexAuthProblem, DEFAULT_PROFILE } from "../profiles/s
 import { z } from "zod";
 import { checkedProxy, ExitError, ExitPool } from "../browser/exits.js";
 import { remoteCaller } from "../core/caller.js";
-import { apiAddress, PROFILE_AGENTS, PROFILE_COLORS, ProfileError, type ProfileAgent, type ProfileProxy } from "../profiles/store.js";
+import { apiAddress, PROFILE_AGENTS, PROFILE_COLORS, ProfileError, WIRE_AGENTS, type ProfileAgent, type ProfileProxy } from "../profiles/store.js";
 import { SessionKeyError } from "../browser/sessionKey.js";
+import { WIRES } from "../core/wire.js";
 import { ApiKeyError } from "../profiles/apiKeys.js";
 import { parseBody, type ApiDeps } from "./shared.js";
 
@@ -17,8 +18,11 @@ const CopyNames = z.array(z.string().min(1).max(200)).max(200);
 const Copies = z.object({ skills: CopyNames.optional(), mcpServers: CopyNames.optional(), commands: CopyNames.optional(), agents: CopyNames.optional(), plugins: CopyNames.optional(), instructions: z.boolean().optional(), preferences: z.boolean().optional(), statusLine: z.boolean().optional() });
 /** How a profile that pays by a key reaches its model: the key (a ciphertext), another address, a model's name. */
 const Api = z.object({ key: z.string().max(4000).optional(), baseUrl: z.string().max(300).nullable().optional(), model: z.string().max(120).nullable().optional(),
+  /** The API the address speaks, for the agents that can speak several (OpenCode, pi, Grok); absent: Chat Completions, or the one it has. */
+  wire: z.enum(WIRES).optional(),
   /** Keep a model the address does not list (a relay that serves more than it lists). */
   force: z.boolean().optional() });
+const wireFor = (agent: ProfileAgent, wire: (typeof WIRES)[number] | undefined) => (WIRE_AGENTS.has(agent) ? { wire: wire ?? "chat" as const } : {});
 const failed = (err: unknown): { status: 400 | 404 | 409; error: string } =>
   err instanceof ProfileError ? { status: err.code === "not_found" ? 404 : err.code === "conflict" ? 409 : 400, error: err.message } : { status: 400, error: (err as Error).message };
 
@@ -124,7 +128,7 @@ export function mountProfiles(app: Hono<any>, deps: ApiDeps): void {
         if (!body.data.api?.key) return c.json({ error: "a profile that pays by a key needs the key" }, 400);
         if (!deps.apiKeys) return c.json({ error: "this service cannot keep an API key" }, 503);
         // Codex's has a folder of its own too (user #858), given the copies asked for (none unless asked).
-        const profile = await deps.apiKeys.create(body.data.agent, body.data.name, { key: body.data.api.key.trim(), baseUrl: body.data.api.baseUrl?.trim() || undefined, model: body.data.api.model?.trim() || undefined }, body.data.api.force === true, isolation, body.data.agent === "codex" ? body.data.copyCodex ?? [] : undefined);
+        const profile = await deps.apiKeys.create(body.data.agent, body.data.name, { key: body.data.api.key.trim(), baseUrl: body.data.api.baseUrl?.trim() || undefined, model: body.data.api.model?.trim() || undefined, ...(wireFor(body.data.agent, body.data.api.wire)) }, body.data.api.force === true, isolation, body.data.agent === "codex" ? body.data.copyCodex ?? [] : undefined);
         return c.json(made(profile.id), 201);
       }
       // A Codex profile that signs in with an account is made with a folder all its own (2026-11-22), as Claude Code's are.
@@ -140,13 +144,13 @@ export function mountProfiles(app: Hono<any>, deps: ApiDeps): void {
   // list and its connection test. The key is a ciphertext just sealed for the address, or the one a profile keeps;
   // nothing is kept. On this node only, as making and changing a profile is.
   app.post("/profiles/models", async (c) => {
-    const body = await parseBody(c, z.object({ agent: Agent, baseUrl: z.string().max(300).nullable().optional(), key: z.string().max(4000).optional(), profile: z.string().min(1).max(40).optional() }));
+    const body = await parseBody(c, z.object({ agent: Agent, baseUrl: z.string().max(300).nullable().optional(), key: z.string().max(4000).optional(), profile: z.string().min(1).max(40).optional(), wire: z.enum(WIRES).optional() }));
     if (!body.ok) return c.json({ error: body.error }, 400);
     if (!deps.apiKeys) return c.json({ error: "this service cannot keep an API key" }, 503);
     const typed = body.data.baseUrl?.trim();
     const baseUrl = typed ? apiAddress(typed) : undefined;
     if (baseUrl === null) return c.json({ error: "地址不是一个 http(s) 地址。" }, 400);
-    try { return c.json(await deps.apiKeys.models(body.data.agent, { key: body.data.key?.trim() || undefined, profile: body.data.profile, baseUrl })); }
+    try { return c.json(await deps.apiKeys.models(body.data.agent, { key: body.data.key?.trim() || undefined, profile: body.data.profile, baseUrl, ...(WIRE_AGENTS.has(body.data.agent) && body.data.wire ? { wire: body.data.wire } : {}) })); }
     catch (err) {
       if (err instanceof ApiKeyError) return c.json({ error: err.message }, 400);
       const f = failed(err); return c.json({ error: f.error }, f.status);
@@ -162,7 +166,7 @@ export function mountProfiles(app: Hono<any>, deps: ApiDeps): void {
     const body = await parseBody(c, Api.extend({ key: z.string().max(4000).nullable().default(null) }));
     if (!body.ok) return c.json({ error: body.error }, 400);
     if (!deps.apiKeys) return c.json({ error: "this service cannot keep an API key" }, 503);
-    try { await deps.apiKeys.set(agent.data, c.req.param("id"), { key: body.data.key?.trim() || null, baseUrl: body.data.baseUrl?.trim() || undefined, model: body.data.model?.trim() || undefined }, body.data.force === true); }
+    try { await deps.apiKeys.set(agent.data, c.req.param("id"), { key: body.data.key?.trim() || null, baseUrl: body.data.baseUrl?.trim() || undefined, model: body.data.model?.trim() || undefined, ...(WIRE_AGENTS.has(agent.data) && body.data.wire ? { wire: body.data.wire } : {}) }, body.data.force === true); }
     catch (err) {
       if (err instanceof ApiKeyError) return c.json({ error: err.message }, 400);
       const f = failed(err); return c.json({ error: f.error }, f.status);
