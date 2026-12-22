@@ -25,6 +25,7 @@ struct NewTerminalSheet: View {
     @State private var starting = false
     @State private var error: String?
     @State private var confirmBypass = false
+    @State private var trust = FolderTrust()
     @FocusState private var typingFolder: Bool
     @Environment(\.interfaceLook) private var look
 
@@ -140,6 +141,7 @@ struct NewTerminalSheet: View {
                         .overlay(alignment: .bottom) { if !look.isClassic { Theme.line.frame(height: 1) } }
                         // The folders it may go on into, as zsh offers them (path-completion/brief.md).
                         FolderSuggestions(text: $folder, active: typingFolder)
+                        TrustLine(trust: $trust, asked: asked, call: call)
                         ForEach(store.recentFolders.map(MacPath.tilde), id: \.self) { f in
                             Button { folder = f } label: {
                                 Text(f).code(12).foregroundStyle(folder == f ? Theme.ink : .secondary).lineLimit(1).truncationMode(.middle)
@@ -184,7 +186,7 @@ struct NewTerminalSheet: View {
                         }
                     }
                         .buttonStyle(SquareButtonStyle(prominent: true))
-                        .disabled(starting || !installed.contains(agent) || folder.trimmingCharacters(in: .whitespaces).isEmpty || model.api == nil)
+                        .disabled(starting || !installed.contains(agent) || folder.trimmingCharacters(in: .whitespaces).isEmpty || model.api == nil || trust.blocks(asked))
                 }
                 .padding(Theme.Space.l)
             }
@@ -266,13 +268,16 @@ struct NewTerminalSheet: View {
         return (choices.profiles.first { $0.id == profileId } ?? choices.offered)?.id
     }
 
+    private var asked: FolderTrust.Asked { .init(agent: agent, folder: folder) }
+
     private func start() async {
-        guard let call else { return }
+        // As the fields are at this tap, not as they were last drawn.
+        guard let call, !trust.blocks(asked) else { return }
         starting = true
         defer { starting = false }
-        let asked = NewTerminalRequest(harness: agent, cwd: folder.trimmingCharacters(in: .whitespaces), model: modelId.isEmpty ? nil : modelId,
-                                       effort: effortId.isEmpty ? nil : effortId, mode: mode, profile: chosenProfile)
-        switch await call.ask({ try await $0.createTerminal(asked) }) {
+        let request = NewTerminalRequest(harness: agent, cwd: folder.trimmingCharacters(in: .whitespaces), model: modelId.isEmpty ? nil : modelId,
+                                         effort: effortId.isEmpty ? nil : effortId, mode: mode, profile: chosenProfile, trust: trust.request(asked))
+        switch await call.ask({ try await $0.createTerminal(request) }) {
         case .success(let terminal)?:
             dismiss()
             started(terminal)
@@ -280,6 +285,57 @@ struct NewTerminalSheet: View {
         // Another Mac chosen: not asked, or its terminal is not opened on that one.
         case nil: dismiss()
         }
+    }
+}
+
+/// `Trust This Folder` under a new session's folder: greyed where there is nothing to choose, why under it
+/// (`NewSessionTrust`). Asked of the Mac a moment after typing stops.
+struct TrustLine: View {
+    @Binding var trust: FolderTrust
+    let asked: FolderTrust.Asked
+    let call: MacCall?
+    @Environment(\.interfaceLook) private var look
+
+    private struct Question: Hashable { let asked: FolderTrust.Asked, call: MacCall? }
+
+    var body: some View {
+        let box = trust.box(asked)
+        if box != .hidden {
+            let on = NewSessionTrust.shownTicked(box, ticked: trust.ticked)
+            let mine = NewSessionTrust.mayToggle(box, ticked: trust.ticked)
+            Button { trust.ticked.toggle() } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        if look.isClassic {
+                            Image(systemName: on ? "checkmark.square.fill" : "square").font(.system(size: 17)).foregroundStyle(on ? Theme.signal : Color.secondary)
+                            Text(NewSessionTrust.title).font(.system(size: 15))
+                        } else {
+                            Text("\(on ? "[x]" : "[ ]") \(NewSessionTrust.title)").mono(13)
+                        }
+                    }
+                    .foregroundStyle(Theme.ink)
+                    .opacity(mine ? 1 : 0.5)
+                    if let note = NewSessionTrust.note(box) { Text(note).font(.footnote).foregroundStyle(.secondary) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!mine)
+            .accessibilityLabel(NewSessionTrust.title)
+            .accessibilityValue(on ? "On" : "Off")
+            .accessibilityHint(NewSessionTrust.note(box) ?? "")
+            .accessibilityAddTraits(.isToggle)
+            .task(id: Question(asked: asked, call: call)) { await ask() }
+        }
+    }
+
+    private func ask() async {
+        guard let call, (try? await Task.sleep(for: .milliseconds(250))) != nil else { return }
+        let asked = asked
+        guard let got = await call.ask({ try await $0.trustCheck(cwd: asked.folder, harness: asked.agent) }), !Task.isCancelled else { return }
+        trust.took(try? got.get(), of: asked)
     }
 }
 

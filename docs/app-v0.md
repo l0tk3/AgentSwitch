@@ -300,6 +300,7 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
   - 群里的图片和文件大小按 Mac 分开记，同群号同路径不会串。
 - **Clash 页的改动排队**（2026-12-22，审计 #4384，lead #4523；`OneAtATime`）：读和写一个一个来，轮到时才按最新的设置改。原来连改两项会同时发出两份整份设置，后存的把前一项抹掉。删除和拖动记的是哪一行的内容，不是第几行，排队期间列表变了也不会改错行。
 - **消息为什么没送进去（iPhone）**（2026-12-22，lead #4533；`RoomSeat.blockedSays`）：成员空闲但打不进它的终端时，成员列表写 `Idle · 输入框里有字`，名片在 State 下面写全句 `打不进去：输入框里有字`，标记和字用琥珀；长按自己消息的 `0/1 已读`，看到的是这句，不再只写 `Sent`。@ 候选只有一行，原因放在 agent 名前面，免得被截掉。`正在尝试投递` 不算要用户处理。agy 请你打分时原因代替 `Waiting`。群名下面的“n 个等你”不把它算进去。
+- **Trust This Folder（iPhone）**（2026-12-22，用户 #4186，lead #4523、#4557；Kit `SessionTrust.swift`，`TrustLine`）：New Terminal 和群里 Add Sessions、New Room 的新会话，文件夹下面都有这个勾，规则和文字同 Mac 与安卓。默认勾着；取消后开会话带 `trust: false`，由 agent 自己问。停止输入 250 ms 后问 `GET /settings/trusted-folders/check`。旧服务（404）、拒绝、没回都一样：勾变灰，写 `Update the service on this Mac to change this.`。取消了勾又换到还没查到的文件夹时不能开始，可以把勾打回去。群里再加一行新会话时，文件夹和勾一起照上一行。
 
 ## 5b. Android 应用（2026-11-11）
 

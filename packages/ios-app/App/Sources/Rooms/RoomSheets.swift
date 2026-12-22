@@ -399,6 +399,15 @@ struct RoomSessionsSheet: View {
         var folder: String
         var agent: String
         var profile: String?
+        /// `Trust This Folder` under its folder.
+        var trust = FolderTrust()
+
+        var asked: FolderTrust.Asked { .init(agent: agent, folder: folder) }
+        /// As it is at the tap: the page goes on being typed in while the ones before it start.
+        func request(profiles: [String: ProfileChoices]) -> NewTerminalRequest {
+            NewTerminalRequest(harness: agent, cwd: asked.folder, mode: "bypass",
+                               profile: profile ?? profiles[agent].flatMap { $0.several ? $0.offered?.id : nil }, trust: trust.request(asked))
+        }
     }
 
     private var creating: Bool { if case .create = purpose { return true } else { return false } }
@@ -415,6 +424,7 @@ struct RoomSessionsSheet: View {
 
     private var ready: Bool {
         !working && (creating ? !name.trimmingCharacters(in: .whitespaces).isEmpty : !picked.isEmpty || !starting.isEmpty)
+            && !starting.contains { $0.trust.blocks($0.asked) }
     }
 
     var body: some View {
@@ -488,6 +498,7 @@ struct RoomSessionsSheet: View {
                         Button { fresh.removeAll { $0.id == one.id } } label: { LookGlyph(glyph: "×", symbol: "minus.circle.fill", size: 16) }
                             .buttonStyle(.plain).foregroundStyle(Theme.failed).accessibilityLabel("Remove")
                     }
+                    TrustLine(trust: $one.trust, asked: one.asked, call: app.macCall)
                     HStack(spacing: 14) {
                         Menu {
                             ForEach(agents, id: \.id) { a in Button(a.name) { one.agent = a.id; one.profile = nil } }
@@ -530,22 +541,23 @@ struct RoomSessionsSheet: View {
     private func addFresh() {
         let agent = fresh.last?.agent ?? agents.first?.id ?? "claude-code"
         let folder = fresh.last?.folder ?? app.terminals.recentFolders.first.map(MacPath.tilde) ?? ""
-        fresh.append(NewSession(folder: folder, agent: agent, profile: fresh.last?.agent == agent ? fresh.last?.profile : nil))
+        fresh.append(NewSession(folder: folder, agent: agent, profile: fresh.last?.agent == agent ? fresh.last?.profile : nil,
+                                // The same folder again: its tick too, or taking it off for the one above would not hold.
+                                trust: fresh.last?.trust ?? FolderTrust()))
     }
 
-    /// The new sessions started and seated in `room`; what went wrong with any of them, in words. `profiles`: the Mac's,
-    /// taken when it was asked; another Mac chosen meanwhile, no more is started (review #1136).
-    private func start(in room: String, api: AgentSwitchAPI, profiles: [String: ProfileChoices], ticket: Int) async -> [String] {
+    /// The new sessions started and seated in `room`; what went wrong with any of them, in words. `asked`: as they were
+    /// at the tap; another Mac chosen meanwhile, no more is started (review #1136).
+    private func start(_ asked: [(id: UUID, request: NewTerminalRequest)], in room: String, api: AgentSwitchAPI, ticket: Int) async -> [String] {
         var problems: [String] = []
-        for one in starting {
+        for one in asked {
             guard app.rooms.turn.isNow(ticket) else { break }
             do {
-                let profile = one.profile ?? profiles[one.agent].flatMap { $0.several ? $0.offered?.id : nil }
-                let made = try await api.createTerminal(NewTerminalRequest(harness: one.agent, cwd: one.folder.trimmingCharacters(in: .whitespaces), mode: "bypass", profile: profile))
+                let made = try await api.createTerminal(one.request)
                 guard app.rooms.turn.isNow(ticket) else { break }
                 _ = try await api.seat(made.id, in: room)
                 fresh.removeAll { $0.id == one.id }
-            } catch { problems.append("\(one.folder)：\(error.localizedDescription)") }
+            } catch { problems.append("\(one.request.cwd)：\(error.localizedDescription)") }
         }
         if !problems.isEmpty, app.rooms.turn.isNow(ticket) { await app.refreshTerminals() }
         return problems
@@ -590,10 +602,12 @@ struct RoomSessionsSheet: View {
     }
 
     private func go() async {
+        guard ready else { return }
         guard let api = app.api else { error = "未连接 Mac。"; return }
         // The Mac it was asked of: another chosen meanwhile, nothing of this one is opened nor said (review #1037 §5).
         let ticket = app.rooms.turn.ticket
         let profiles = app.terminals.profiles
+        let asked = starting.map { (id: $0.id, request: $0.request(profiles: profiles)) }
         working = true
         defer { working = false }
         do {
@@ -601,7 +615,7 @@ struct RoomSessionsSheet: View {
             case .create:
                 let made = try await api.createRoom(name: name.trimmingCharacters(in: .whitespaces), topic: topic.trimmingCharacters(in: .whitespacesAndNewlines),
                                                     terminals: terminals.map(\.id).filter(picked.contains))
-                let problems = made.problems + (await start(in: made.room.id, api: api, profiles: profiles, ticket: ticket))
+                let problems = made.problems + (await start(asked, in: made.room.id, api: api, ticket: ticket))
                 guard app.rooms.turn.isNow(ticket) else { dismiss(); return }
                 await app.rooms.refresh(api, ticket: ticket)
                 // Another Mac chosen while the list was read: nothing of this one is opened (review #1136).
@@ -616,7 +630,7 @@ struct RoomSessionsSheet: View {
                     guard app.rooms.turn.isNow(ticket) else { break }
                     do { try await api.seat(id, in: room); picked.remove(id) } catch { problems.append(error.localizedDescription) }
                 }
-                problems += await start(in: room, api: api, profiles: profiles, ticket: ticket)
+                problems += await start(asked, in: room, api: api, ticket: ticket)
                 guard app.rooms.turn.isNow(ticket) else { dismiss(); return }
                 done(room)
                 if problems.isEmpty { dismiss() } else { error = problems.joined(separator: "\n") }

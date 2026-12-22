@@ -608,8 +608,11 @@ public struct NewTerminalRequest: Encodable, Sendable, Equatable {
     /// The profile it starts under, by its id (`default`: the Mac's own); nil: the one last chosen for a new terminal
     /// (docs/profiles-v0.md §3.3).
     public let profile: String?
+    /// `false`: the folder is left for the agent itself to ask about; nil: trusted, as the service does (`NewSessionTrust`).
+    public let trust: Bool?
 
-    public init(harness: String, cwd: String, model: String? = nil, effort: String? = nil, mode: String? = nil, cols: Int? = nil, rows: Int? = nil, profile: String? = nil) {
+    public init(harness: String, cwd: String, model: String? = nil, effort: String? = nil, mode: String? = nil, cols: Int? = nil, rows: Int? = nil, profile: String? = nil, trust: Bool? = nil) {
+        self.trust = trust
         self.profile = profile
         self.harness = harness
         self.cwd = cwd
