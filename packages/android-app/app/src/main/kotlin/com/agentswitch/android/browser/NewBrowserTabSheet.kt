@@ -84,9 +84,11 @@ fun NewBrowserTabSheet(opened: (BrowserTabInfo) -> Unit) {
         val api = model.browserAPI
         if (target == null || api == null || opening) return
         opening = true
+        val asked = model.session
         scope.launch {
             try {
                 val tab = api.openBrowserTab(target)
+                if (asked != model.session) return@launch
                 if (typed != null) store.remember(typed)
                 back()
                 opened(tab)

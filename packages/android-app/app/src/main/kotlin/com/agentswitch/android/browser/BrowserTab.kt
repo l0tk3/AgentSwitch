@@ -126,35 +126,53 @@ private class BrowserTabState(val model: AppModel, val nav: Nav) {
         }
     }
 
-    fun askToClose(tab: BrowserTabInfo) {
-        if (tab.owner.isAgent) closing = tab else scope.launch { close(tab) }
+    /** Another Mac now: nothing asked about the one before stays. */
+    fun keepTo(turn: Int) {
+        if (keptTo == turn) return
+        keptTo = turn
+        menu = null
+        closing = null
+        opening = null
+        failure = null
     }
 
-    suspend fun close(tab: BrowserTabInfo) {
+    private var keptTo = model.session
+
+    fun askToClose(tab: BrowserTabInfo) {
+        if (tab.owner.isAgent) closing = tab else close(tab)
+    }
+
+    /** On the Mac shown as it is tapped; what it answers once another is shown is not said of that one. */
+    fun close(tab: BrowserTabInfo) {
         val api = model.browserAPI ?: return
-        try {
-            api.closeBrowserTab(tab.id)
-            model.browser.remove(tab.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            failure = e.message ?: e.javaClass.simpleName
+        val asked = model.session
+        scope.launch {
+            try {
+                api.closeBrowserTab(tab.id)
+                if (asked == model.session) model.browser.remove(tab.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (asked == model.session) failure = e.message ?: e.javaClass.simpleName
+            }
         }
     }
 
     suspend fun openServer(server: BrowserLocalServer) {
         val api = model.browserAPI ?: return
+        val asked = model.session
         opening = server.port
         try {
             val tab = api.openBrowserTab(BrowserTarget.Port(server.port))
+            if (asked != model.session) return
             model.browser.add(tab)
             push(tab)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            failure = e.message ?: e.javaClass.simpleName
+            if (asked == model.session) failure = e.message ?: e.javaClass.simpleName
         } finally {
-            opening = null
+            if (asked == model.session) opening = null
         }
     }
 
@@ -196,6 +214,7 @@ fun BrowserTab() {
         store.refreshBrowsers(model.api)
         store.refreshServers(model.browserAPI)
     }
+    LaunchedEffect(model.session) { state.keepTo(model.session) }
     // A tab to open: once the list is there, and when the request comes.
     LaunchedEffect(model.openBrowserRequest, store.list == null) { state.openRequested() }
 
@@ -212,7 +231,7 @@ fun BrowserTab() {
         PixelBox(
             head = "Close Tab", tone = PixelBox.Tone.Red,
             message = "关闭「${tab.displayTitle}」？${tab.owner.label} 正在使用此标签，关闭后它对此标签的操作将失败。",
-            actions = listOf(PixelBox.Action("Close", PixelBox.Action.Role.Primary) { state.scope.launch { state.close(tab) } }),
+            actions = listOf(PixelBox.Action("Close", PixelBox.Action.Role.Primary) { state.close(tab) }),
         )
     }
     PixelBoxEffect(state.failure, onDismiss = { state.failure = null }) { message ->

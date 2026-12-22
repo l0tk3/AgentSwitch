@@ -36,15 +36,19 @@ suspend fun AppModel.open(link: TappedLink, alternates: List<TappedLink> = empty
     val api = browserAPI
     if (api != null && !browser.unsupported) {
         var first: LinkOpening.Failure? = null
+        val asked = session
         for (candidate in listOf(link) + alternates) {
             try {
                 val tab = api.openBrowserTab(candidate.target)
+                // Another Mac now: the tab is open on the one it was asked of, and nothing of it is this one's.
+                if (asked != session) return null
                 browser.add(tab)
                 if (this.tab == MainTab.Browser) openBrowserRequest = tab.id else linkedPage = tab
                 return null
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (asked != session) return null
                 if (first == null) first = LinkOpening.failure(e, candidate)
                 // Another reading only of a path that is not there; any other answer is the answer.
                 if (!(candidate is TappedLink.File && e is APIError.Http && e.status == 404)) break

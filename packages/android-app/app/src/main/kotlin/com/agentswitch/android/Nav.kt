@@ -15,7 +15,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
  */
 @Stable
 class Nav {
-    class Entry(val key: String, val sheet: Boolean, val content: @Composable () -> Unit) {
+    /** `stays`: another Mac chosen, it stays and begins anew ([anotherMac]): it has the way to switch on it. */
+    class Entry(val key: String, val sheet: Boolean, val stays: Boolean = false, val content: @Composable () -> Unit) {
         /** Seen coming in, and going out before it is taken off the stack. */
         val visible = MutableTransitionState(false).apply { targetState = true }
     }
@@ -23,15 +24,15 @@ class Nav {
     val stack = mutableStateListOf<Entry>()
 
     /** A page of one thing, pushed over what is there. A page with the same key already on top is left as it is. */
-    fun push(key: String, content: @Composable () -> Unit) {
+    fun push(key: String, stays: Boolean = false, content: @Composable () -> Unit) {
         if (stack.lastOrNull()?.let { it.key == key && it.visible.targetState } == true) return
-        stack.add(Entry(key, sheet = false, content))
+        stack.add(Entry(key, sheet = false, stays, content))
     }
 
     /** A sheet, risen over what is there. */
-    fun present(key: String, content: @Composable () -> Unit) {
+    fun present(key: String, stays: Boolean = false, content: @Composable () -> Unit) {
         if (stack.any { it.key == key && it.visible.targetState }) return
-        stack.add(Entry(key, sheet = true, content))
+        stack.add(Entry(key, sheet = true, stays, content))
     }
 
     /** Takes the top page or sheet away; false when nothing is over the tabs. */
@@ -81,6 +82,15 @@ class Nav {
         for (entry in stack) entry.visible.targetState = false
     }
 
+    /**
+     * Another Mac is the current one now: the pages and sheets of the one before go, whatever they were in the middle of,
+     * so that nothing on them is done to this one (lead #4416). Those that stay: Files, which has the Macs to
+     * switch by on it, and pairing's own, which brought it and close themselves.
+     */
+    fun anotherMac() {
+        for (entry in stack) if (!entry.stays) entry.visible.targetState = false
+    }
+
     /** An entry that has finished going out is dropped. */
     fun settled(entry: Entry) {
         if (!entry.visible.targetState && entry.visible.isIdle) stack.remove(entry)
@@ -97,6 +107,9 @@ val LocalSettings = staticCompositionLocalOf<AppSettings> { error("no AppSetting
 
 /** Another page or sheet is over this one, or this one is on its way out: the system's back gesture is not its. */
 val LocalCovered = compositionLocalOf { false }
+
+/** This page is on its way out: it takes no more touches and shows no box. */
+val LocalLeaving = compositionLocalOf { false }
 
 /**
  * The back gesture within a page that has steps of its own (a member's card over the list of them): only while the page

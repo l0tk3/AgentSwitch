@@ -144,7 +144,8 @@ fun SettingsTab() {
         // What the Mac and this phone keep, and clearing it (user #1032; StorageScreen.kt).
         FormSection { NavRow("Storage", first = true, monoValue = false) { model.storage.opened(); open(SettingsRoute.Storage) } }
         FeedbackSection(open)
-        if (connected) MacAppSection()
+        // Each Mac's own: the version waiting on one, and its going in, are not said of another (lead #4416).
+        if (connected) OfOneMac { MacAppSection() }
         FormSection("Security") {
             ToggleRow("Unlock with ${lock.biometryName}", lock.enabled, first = true) { lock.setEnabled(it, activity) }
             lock.lastError?.let { NoteRow(it, color = Theme.failed) }

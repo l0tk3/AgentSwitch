@@ -199,4 +199,24 @@ class RoomTopicReadTest {
         assertEquals(asked + 2, mac.asked.count { it == "GET /rooms/r/messages" }, "both of B's askings went to the Mac")
         assertEquals(listOf(5, 18), seqs(a))
     }
+
+    /** Another Mac shown while the room's page is still there: nothing is read into it from that one, or marked read on it (lead #4416). */
+    @Test
+    fun anotherMacIsNotReadIntoAnOpenRoom() = scene { _, _, _, _, _ ->
+        var session = 1
+        val other = Mac()
+        val api = AgentSwitchAPI(endpoints = FixedEndpoint(APIEndpoint(host = "192.168.1.6", port = 4713, kind = EndpointKind.Lan)), transport = other, token = "tok")
+        val room = RoomPageModel("r", opened = 1, session = { session })
+        val topic = RoomTopicModel(room, 5)
+        session = 2
+        room.refresh(api)
+        room.loadFiles(api)
+        topic.load(api, force = true)
+        assertEquals(emptyList(), other.asked.toList())
+        // On its own Mac it reads as before.
+        session = 1
+        room.refresh(api)
+        topic.load(api)
+        assertTrue("GET /rooms/r" in other.asked && "GET /rooms/r/messages" in other.asked, "${other.asked}")
+    }
 }

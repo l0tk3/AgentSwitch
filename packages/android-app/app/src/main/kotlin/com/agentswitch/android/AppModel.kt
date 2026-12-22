@@ -253,7 +253,7 @@ class AppModel(
     var demoFiles: com.agentswitch.kit.api.MacFileSource? = null
     val fileSource: com.agentswitch.kit.api.MacFileSource? get() = api?.asMacFileSource() ?: demoFiles
 
-    init { onReset { files.reset(); browser.reset(); rooms.reset(); roomImport.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null } }
+    init { onReset { files.reset(); browser.reset(); rooms.reset(); roomImport.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null; openTerminalRequest = null; openFilesRequest = null; filesShown = false } }
 
     val isPaired: Boolean get() = !macs.isEmpty
     val deviceName: String get() = services?.deviceName ?: "Android"
@@ -301,7 +301,8 @@ class AppModel(
     }
 
     fun onRefresh(body: suspend () -> Unit) { refreshers.add(body) }
-    fun onReset(body: () -> Unit) { resetters.add(body) }
+    /** [body] as the current Mac changes, before anything is asked of the next; the returned function ends it. */
+    fun onReset(body: () -> Unit): () -> Unit { resetters.add(body); return { resetters.remove(body) } }
 
     // MARK: pairing
 

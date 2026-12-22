@@ -76,4 +76,21 @@ class NavTest {
         nav.backTo("room:desk")
         assertTrue(nav.isEmpty)
     }
+
+    /** Every page of the Mac before goes, sheets too; one that stays does, and one opened after is not taken along (lead #4416). */
+    @Test
+    fun anotherMacTakesThePagesOfTheOneBefore() {
+        val nav = Nav()
+        nav.push("room:r") {}
+        nav.present("newterminal") {}
+        nav.present("files", stays = true) {}
+        nav.present("pair", stays = true) {}
+        nav.anotherMac()
+        assertEquals(listOf("files", "pair"), nav.shown())
+        nav.dismiss("pair")
+        nav.dismiss("files")
+        assertTrue(nav.isEmpty)
+        nav.push("room:r") {}
+        assertEquals(listOf("room:r"), nav.shown())
+    }
 }

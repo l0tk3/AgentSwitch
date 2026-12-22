@@ -1,5 +1,6 @@
 package com.agentswitch.android.design
 
+import com.agentswitch.android.LocalLeaving
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.verticalScroll
@@ -147,8 +148,10 @@ fun <Item : Any> PixelBoxEffect(item: Item?, onDismiss: () -> Unit, make: (Item)
     val owner = remember { Any() }
     val makeNow by rememberUpdatedState(make)
     val dismissNow by rememberUpdatedState(onDismiss)
-    LaunchedEffect(item) {
-        if (item != null) state.show(makeNow(item), owner) { dismissNow() } else state.hide(owner)
+    // A page sliding out takes its box along at once: what it asks is of a page that is left (lead #4416).
+    val leaving = LocalLeaving.current
+    LaunchedEffect(item, leaving) {
+        if (item != null && !leaving) state.show(makeNow(item), owner) { dismissNow() } else state.hide(owner)
     }
     DisposableEffect(owner) { onDispose { state.hide(owner) } }
 }

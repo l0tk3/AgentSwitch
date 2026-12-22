@@ -426,6 +426,7 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
 
     fun go() {
         val api = app.api ?: run { error = "未连接 Mac。"; return }
+        val leave = nav.leaveLater { app.isCurrent(api) }
         scope.launch {
             working = true
             try {
@@ -434,9 +435,11 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
                         val made = api.createRoom(name.trim(), topic.trim(), terminals.map { it.id }.filter { it in picked })
                         val problems = made.problems + start(api, made.room.id)
                         app.rooms.refresh(api)
+                        // Made on the Mac it was asked of: another one shown meanwhile opens no room of it.
+                        if (!app.isCurrent(api)) return@launch
                         // The room is made; a session that could not be started or seated is said, not lost.
                         if (problems.isNotEmpty()) app.banner = problems.joinToString("\n")
-                        nav.pop()
+                        leave()
                         onDone(made.room.id)
                         app.openRoomRequest = made.room.id
                     }
@@ -446,8 +449,9 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
                             try { api.seat(id, purpose.room); picked = picked - id } catch (e: CancellationException) { throw e } catch (e: Exception) { problems += e.message ?: e.javaClass.simpleName }
                         }
                         problems += start(api, purpose.room)
+                        if (!app.isCurrent(api)) return@launch
                         onDone(purpose.room)
-                        if (problems.isEmpty()) nav.pop() else error = problems.joinToString("\n")
+                        if (problems.isEmpty()) leave() else error = problems.joinToString("\n")
                     }
                 }
             } catch (e: CancellationException) {

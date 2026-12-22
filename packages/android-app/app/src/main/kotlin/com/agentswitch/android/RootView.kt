@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -39,6 +40,8 @@ import com.agentswitch.android.platform.UnderTheLock
 import androidx.compose.runtime.SideEffect
 import com.agentswitch.android.platform.rememberActivity
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 
 /**
@@ -48,6 +51,10 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 @Composable
 fun RootView(model: AppModel, settings: AppSettings) {
     val nav = remember { Nav() }
+    DisposableEffect(model, nav) {
+        val stop = model.onReset { nav.anotherMac() }
+        onDispose { stop() }
+    }
     AgentSwitchTheme(settings.look) {
         // The lock (Settings › Security): it locks when the app goes behind, and asks for the owner when it is in front.
         // Locked, the app stays as it was under a window of its own (LockWindow; user #2945, the iPhone's #2859): not
@@ -80,10 +87,10 @@ fun RootView(model: AppModel, settings: AppSettings) {
             // A pairing link from a tap or a scan: who it says it is, before anything is sent.
             val link = model.incomingPairingLink
             LaunchedEffect(link) {
-                if (link != null) nav.present("pair") { PairConfirmView(link) }
+                if (link != null) nav.present("pair", stays = true) { PairConfirmView(link) }
             }
             LaunchedEffect(model.addingMac) {
-                if (model.addingMac) nav.present("addmac") { AddMacSheet() }
+                if (model.addingMac) nav.present("addmac", stays = true) { AddMacSheet() }
             }
             BackHandler(enabled = !nav.isEmpty) { nav.pop() }
         }
@@ -105,11 +112,17 @@ private fun Pages(nav: Nav) {
                 exit = if (entry.sheet) slideOutVertically(spec) { it } else slideOutHorizontally(spec) { it },
             ) {
                 // A page takes every touch on it: nothing under it is tapped through its gaps.
-                Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
-                    CompositionLocalProvider(LocalCovered provides (entry !== nav.top)) { entry.content() }
+                val leaving = !entry.visible.targetState
+                Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }.then(if (leaving) Modifier.untouched() else Modifier)) {
+                    CompositionLocalProvider(LocalCovered provides (entry !== nav.top), LocalLeaving provides leaving) { entry.content() }
                 }
             }
             LaunchedEffect(entry.visible.currentState, entry.visible.targetState) { nav.settled(entry) }
         }
     }
+}
+
+/** Touches on it reach nothing in it: a page sliding out is not one to tap on. */
+private fun Modifier.untouched() = pointerInput(Unit) {
+    awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
 }

@@ -119,7 +119,7 @@ fun MainTabs() {
     LaunchedEffect(model.filesShown) {
         if (!model.filesShown) return@LaunchedEffect
         model.filesShown = false
-        nav.present("files") { FilesSheet { nav.dismiss("files") } }
+        nav.present("files", stays = true) { FilesSheet { nav.dismiss("files") } }
     }
     val barHidden = remember { mutableStateOf(false) }
     CompositionLocalProvider(LocalTabBarHidden provides barHidden) {

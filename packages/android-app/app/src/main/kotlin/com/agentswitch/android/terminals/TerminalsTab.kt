@@ -449,6 +449,8 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
             gone = gone + s.id
             wiping = wiping - s.id
             val error = deleted.await()
+            // Another Mac now: neither its list nor what is said over it is about this one.
+            if (!model.isCurrent(api)) { gone = gone - s.id; return@launch }
             if (error == null) {
                 model.refreshTerminals(sessions = true)
             } else {
@@ -483,6 +485,7 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
             gone = gone + ids
             wiping = wiping - ids
             val outcome = removed.await()
+            if (!model.isCurrent(api)) { gone = gone - ids; return@launch }
             val removal = outcome.getOrNull()
             if (removal != null) {
                 gone = gone - removal.kept

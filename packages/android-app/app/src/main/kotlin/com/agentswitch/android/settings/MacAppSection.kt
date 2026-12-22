@@ -41,8 +41,8 @@ fun MacAppSection() {
         PixelBox(
             head = "安装新版本？", tone = PixelBox.Tone.Amber, message = "正在进行的任务将中断",
             actions = listOf(PixelBox.Action("Install and Restart", PixelBox.Action.Role.Primary) {
-                scope.launch {
-                    val api = model.api ?: return@launch
+                val api = model.api
+                if (api != null) scope.launch {
                     try { api.installUpdate(); requested = true; error = null }
                     catch (e: CancellationException) { throw e }
                     catch (e: Exception) { error = e.message ?: e.javaClass.simpleName }

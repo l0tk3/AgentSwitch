@@ -211,6 +211,8 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
                         effort = effortId.ifEmpty { null }, mode = mode, profile = chosenProfile,
                     ),
                 )
+                // Started on the Mac it was asked of; another one shown meanwhile lists no terminal of it.
+                if (!model.isCurrent(api)) return@launch
                 back()
                 started(terminal)
             } catch (e: CancellationException) {

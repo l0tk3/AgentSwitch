@@ -505,6 +505,9 @@ class RoomPageModel(
      */
     internal fun elsewhere(): Boolean = (session() != opened).also { if (it) error = "已经换到别的 Mac，没有发出" }
 
+    /** As [elsewhere], for a read: another Mac's room of the same number is not this one, nor marked read by it. */
+    internal val past: Boolean get() = session() != opened
+
     private var read: RoomDetail? by mutableStateOf(detail)
     var detail: RoomDetail?
         get() = read
@@ -596,7 +599,7 @@ class RoomPageModel(
     /** The page above the oldest the page has. */
     suspend fun loadOlder(api: AgentSwitchAPI?): Boolean {
         val first = allMessages.firstOrNull()?.seq ?: return false
-        if (api == null || first <= 1 || loadingOlder) return false
+        if (api == null || past || first <= 1 || loadingOlder) return false
         loadingOlder = true
         val asked = timeline
         return try {
@@ -733,7 +736,7 @@ class RoomPageModel(
     }
 
     suspend fun refresh(api: AgentSwitchAPI?) {
-        if (api == null || gone) return
+        if (api == null || gone || past) return
         // The room as it was last time, while this read is on its way (ResponseCache).
         if (detail == null) api.cached(listOf("rooms", id), RoomDetail.serializer())?.let {
             detail = it.first
@@ -788,7 +791,7 @@ class RoomPageModel(
 
     /** The shared folder listed again; what was listed stays when the Mac can not be asked. */
     suspend fun loadFiles(api: AgentSwitchAPI?) {
-        if (api == null) return
+        if (api == null || past) return
         try {
             files = api.roomFiles(id)
             filesError = null

@@ -63,7 +63,7 @@ fun OnboardingView() {
             Spacer(Modifier.weight(1f))
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Theme.Space.m), horizontalAlignment = Alignment.CenterHorizontally) {
                 model.banner?.let { Text(it, color = Theme.failed, style = plain(13), textAlign = TextAlign.Center) }
-                SquareButton("Scan QR Code", { nav.present("scan") { ScannerSheet(onCode = { code -> nav.dismiss("scan"); model.receivePairingLink(code) }) } }, prominent = true)
+                SquareButton("Scan QR Code", { nav.present("scan", stays = true) { ScannerSheet(onCode = { code -> nav.dismiss("scan"); model.receivePairingLink(code) }) } }, prominent = true)
                 Text(
                     "Paste Pairing Link",
                     Modifier.clickable(role = Role.Button) {

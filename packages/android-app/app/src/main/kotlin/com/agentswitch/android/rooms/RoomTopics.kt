@@ -273,6 +273,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
 
     suspend fun load(api: AgentSwitchAPI?, demo: List<RoomMessage>? = null, force: Boolean = false) {
         if (api == null) { if (messages == null) messages = demo ?: room.message(n)?.let { listOf(it) }; return }
+        if (room.past) return
         // Read again when its topic has a new reply, or the room a new answer to it (user #724: both are in it).
         val last = maxOf(info?.last?.seq ?: 0, room.allMessages.lastOrNull { it.replyTo == n }?.seq ?: 0)
         if (force || messages == null || last != readAt) {
