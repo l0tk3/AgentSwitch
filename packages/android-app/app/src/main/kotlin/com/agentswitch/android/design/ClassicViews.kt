@@ -99,6 +99,10 @@ private fun DrawScope.drawSymbol(name: String, frame: Rect, color: Color) {
     when (name) {
         "circle.fill" -> drawCircle(color, box / 2, frame.center)
         "circle" -> drawCircle(color, box / 2 - line / 2, frame.center, style = Stroke(max(1f, box * 0.1f)))
+        "xmark" -> {
+            drawLine(color, p(0.16f, 0.16f), p(0.84f, 0.84f), line * 1.4f, StrokeCap.Round)
+            drawLine(color, p(0.84f, 0.16f), p(0.16f, 0.84f), line * 1.4f, StrokeCap.Round)
+        }
         "lock" -> {
             drawPath(rounded(0.2f, 0.45f, 0.8f, 0.9f, 0.1f), color, style = stroke)
             val shackle = Path().apply {

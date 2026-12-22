@@ -1588,11 +1588,22 @@ private fun FileGlyph(folder: Boolean, color: Color) {
     }
 }
 
+/** The phone's bars read light while this page, a black one, is there. */
+@Composable
+internal fun DarkBarsEffect() {
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        val controller = (view.context as? android.app.Activity)?.window?.let { WindowCompat.getInsetsController(it, view) }
+        controller?.let(DarkBars::hold)
+        onDispose { controller?.let(DarkBars::release) }
+    }
+}
+
 /**
  * The phone's bars read light while any dark terminal page is there. Two are for a moment as a restarted terminal's
  * page gives way to the new one's (lead #4183): only the last to go puts the bars back as they were before the first.
  */
-private object DarkBars {
+internal object DarkBars {
     private var pages = 0
     private var status = false
     private var navigation = false

@@ -6,7 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +22,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import kotlin.math.abs
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -164,12 +170,20 @@ private fun PicturePage(file: File, n: Int) {
     }
 }
 
-/** A picture that fills its place: pinch to zoom, drag to move it, double tap to zoom in and back. Also a room's (RoomFileViews). */
+/**
+ * A picture that fills its place: pinch to zoom, drag to move it, double tap to zoom in and back. Also a room's
+ * (RoomFileViews, RoomPictureViewer): at its size a drag of one finger is left to the pages around it, and [onZoomed]
+ * says when it is larger.
+ */
 @Composable
-internal fun ZoomableImage(bitmap: Bitmap) {
+internal fun ZoomableImage(bitmap: Bitmap?, onZoomed: (Boolean) -> Unit = {}, onTap: () -> Unit = {}) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var box by remember { mutableStateOf(IntSize.Zero) }
+    val zoomed = scale > 1.01f
+    val tellZoomed by rememberUpdatedState(onZoomed)
+    val tapped by rememberUpdatedState(onTap)
+    LaunchedEffect(zoomed) { tellZoomed(zoomed) }
     fun clamp(o: Offset, s: Float): Offset {
         val x = box.width * (s - 1f) / 2f
         val y = box.height * (s - 1f) / 2f
@@ -178,19 +192,40 @@ internal fun ZoomableImage(bitmap: Bitmap) {
     Box(
         Modifier.fillMaxSize().clipToBounds().onSizeChanged { box = it }
             .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = {
+                detectTapGestures(onTap = { tapped() }, onDoubleTap = {
                     if (scale > 1.01f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f
                 })
             }
             .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val s = (scale * zoom).coerceIn(1f, 6f)
-                    scale = s
-                    offset = clamp(offset + pan, s)
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var past = false
+                    var moved = Offset.Zero
+                    var grown = 1f
+                    do {
+                        val event = awaitPointerEvent()
+                        // The pages took it (or a tap ended).
+                        if (event.changes.any { it.isConsumed }) break
+                        val zoom = event.calculateZoom()
+                        val pan = event.calculatePan()
+                        if (event.changes.count { it.pressed } < 2 && scale <= 1.01f) continue
+                        if (!past) {
+                            moved += pan
+                            grown *= zoom
+                            past = moved.getDistance() > viewConfiguration.touchSlop || abs(1 - grown) * minOf(size.width, size.height) / 2 > viewConfiguration.touchSlop
+                        }
+                        if (past) {
+                            val s = (scale * zoom).coerceIn(1f, 6f)
+                            scale = s
+                            offset = clamp(offset + pan, s)
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    if (scale <= 1.01f) { scale = 1f; offset = Offset.Zero }
                 }
             },
     ) {
-        Image(
+        if (bitmap != null) Image(
             bitmap.asImageBitmap(), contentDescription = null,
             Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
             contentScale = ContentScale.Fit,

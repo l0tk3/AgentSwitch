@@ -211,14 +211,14 @@ private fun facts(path: String, size: Long?): String {
     return listOfNotNull(kind, size?.let { FileSize.short(it) }).joinToString(" · ")
 }
 
-/** The files a message comes with, under its words: pictures shown, the rest as cards. */
+/** The files a message comes with, under its words: pictures shown, opened large with those around them ([viewPicture]), the rest as cards. */
 @Composable
-fun MessageFiles(model: RoomPageModel, files: List<String>) {
+fun MessageFiles(model: RoomPageModel, files: List<String>, viewPicture: (String) -> Unit) {
     if (files.isEmpty()) return
     val nav = LocalNav.current
     Column(Modifier.padding(top = 3.dp, bottom = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (path in files) key(path) {
-            if (RoomFilePath.isPicture(path)) MessagePicture(model, path) { nav.openRoomFile(model, path) }
+            if (RoomFilePath.isPicture(path)) MessagePicture(model, path) { viewPicture(path) }
             else RoomFileCard(path, model.listed(path)?.size) { nav.openRoomFile(model, path) }
         }
     }
@@ -291,10 +291,35 @@ fun RoomFileCard(path: String, size: Long?, open: () -> Unit) {
 /** The most of a text file shown as text. */
 private const val maxText = 256 * 1024
 
-private fun localCopy(context: Context, room: String, path: String): File {
+internal fun localCopy(context: Context, room: String, path: String): File {
     val digest = MessageDigest.getInstance("SHA-256").digest("$room\n$path".toByteArray()).take(8).joinToString("") { "%02x".format(it) }
     val dir = File(File(FileCache.root(context), "room"), digest).also { it.mkdirs() }
     return File(dir, RoomFilePath.name(path))
+}
+
+/**
+ * One of a room's files, whole, into [file] on this phone. One in the room's shared folder through the room's route;
+ * elsewhere through the room first (a member's folder, a file a message came with), then as the Files pages read it.
+ */
+internal suspend fun RoomPageModel.fetchWhole(app: AppModel, path: String, file: File, progress: (Double) -> Unit) {
+    val api = app.api
+    val source = app.fileSource
+    val under = RoomFilePath.under(folder, path)
+    if ((listed(path)?.size ?: 0) > AgentSwitchAPI.maxFileDownload) throw APIError.Http(413, FileRefusal.TooLarge.rawValue)
+    val bytes = demoBytes[path] ?: when {
+        api == null -> null
+        under != null -> api.roomFileContent(id, under)
+        else -> try { api.roomFileContent(id, path) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+    }
+    if (bytes != null) withContext(Dispatchers.IO) { file.writeBytes(bytes) }
+    else (source ?: throw APIError.Unreachable).downloadFile(path, file, progress)
+}
+
+/** Why one of a room's files could not be had. */
+internal fun fileWords(e: Exception, mac: String): String = when {
+    e is APIError.Http && (e.status == 413 || e.detail == FileRefusal.TooLarge.rawValue) -> FileRefusal.TooLarge.sentence(mac)
+    // The Files routes answer with a code; the room's route says why in its own words.
+    else -> FileRefusal.of(e)?.sentence(mac) ?: (e.message ?: e.javaClass.simpleName)
 }
 
 /** The first `most` of a file as text, or null when it is not text (a zero byte in it). */
@@ -337,11 +362,7 @@ fun RoomFilePage(model: RoomPageModel, path: String, linked: Boolean = false) {
     var unopenable by remember { mutableStateOf(false) }
     val tooLarge = (size ?: 0) > AgentSwitchAPI.maxFileDownload
 
-    fun words(e: Exception): String = when {
-        e is APIError.Http && (e.status == 413 || e.detail == FileRefusal.TooLarge.rawValue) -> FileRefusal.TooLarge.sentence(mac)
-        // The Files routes answer with a code; the room's route says why in its own words.
-        else -> FileRefusal.of(e)?.sentence(mac) ?: (e.message ?: e.javaClass.simpleName)
-    }
+    fun words(e: Exception): String = fileWords(e, mac)
 
     /** The whole file on this phone, fetched once while the sheet is open; null and why when it can not be. */
     suspend fun whole(): File? {
@@ -350,20 +371,7 @@ fun RoomFilePage(model: RoomPageModel, path: String, linked: Boolean = false) {
         val file = localCopy(context, model.id, path)
         downloading = 0.0
         try {
-            val api = app.api
-            when {
-                demo != null -> withContext(Dispatchers.IO) { file.writeBytes(demo) }
-                api != null && under != null -> {
-                    val bytes = api.roomFileContent(model.id, under)
-                    withContext(Dispatchers.IO) { file.writeBytes(bytes) }
-                }
-                else -> {
-                    // Elsewhere: through the room first (a member's folder, a file a message came with), then the Files routes.
-                    val viaRoom = if (api == null) null else try { api.roomFileContent(model.id, path) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-                    if (viaRoom != null) withContext(Dispatchers.IO) { file.writeBytes(viaRoom) }
-                    else (app.fileSource ?: return null).downloadFile(path, file) { p -> downloading = p }
-                }
-            }
+            model.fetchWhole(app, path, file) { p -> downloading = p }
             size = file.length()
             failure = null
             copy = file

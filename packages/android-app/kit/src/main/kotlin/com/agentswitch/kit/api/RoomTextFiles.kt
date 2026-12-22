@@ -36,6 +36,10 @@ object RoomTextFiles {
         return out
     }
 
+    /** The files shown under [message]: those it came with, then those its words name; none under a deleted one. What is paged through is these too ([RoomPictureSet]). */
+    fun shown(message: RoomMessage, cwd: String?): List<String> =
+        if (message.deleted) emptyList() else message.files + paths(message.text, cwd).filter { it !in message.files }
+
     fun isPicture(path: String): Boolean = extension(path).lowercase() in pictureKinds
 
     private fun extension(path: String): String {

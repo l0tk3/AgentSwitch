@@ -332,6 +332,7 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
 - **群聊的几处小项**（2026-12-22，lead #4183，gap 3.8 到 3.11、3.20，同 iPhone）
   - Rooms 右上角 Import Channel：选一个导出的 zip，在当前这台 Mac 上建成新群并打开（`rooms/RoomImport.kt`）。一次一个；中途换 Mac 就不发、不提；发出后没收到回答写「可能已经导入」，不说失败。归档先在 IO 线程抄进缓存的 `room-imports`，边抄边数，超过 1 GiB（服务的上限）就拒绝，再从文件流式上传，不整份进内存。选文件时 App 被系统关掉过，就不知道是给哪台 Mac 选的，不发，请用户再选。像素外观字号大时 Import 和 New 收进 `⋯`
   - 换 Mac（2026-12-22，lead #4416；`Nav.anotherMac`）：前一台的页面和面板立即拿掉，不滑出，免得滑出时拿前一台的路径去问新的那台（审计 #4455）。只有 Files 留着，它上面就能换 Mac，换后重新开始；配对页也留着，由它自己收。发请求时先取定当前的 Mac，回答晚到、已经换了 Mac 的，不写进新的那台，也不提示。配对链接在页面开着时也能换 Mac，不只是各标签顶上的菜单
+  - 图片翻页（gap 3.7，用户 #4196；`rooms/RoomPictureViewer.kt`，kit `RoomPictureSet.kt`，规则同 iPhone）：点群里或话题里的图片，全屏黑底打开，左右滑翻这一页上的所有图片，正文里写到的也算，同一张只算一次。上面写第几张、谁发的、几点，点一下图片收起。双指或双击放大，放大时拖动只移动图片，缩回原大小才能再翻页。先显示小图，原图到了换上；打不开的写明原因。右上角 Share 分享当前这张。和 iPhone 不同：不从缩略图放大出来，是从下面升起
   - 按 Mac 的证书指纹各记各的：Topics 页卡片上没发的回复（`rooms/TopicReplyDrafts.kt`，只在内存里），New Terminal 的文件夹（lead #4448；`terminals/TerminalFolders.kt`，设置键 `terminal.folder.<指纹>`）。没记过文件夹的 Mac 不拿别台的来填，只用它自己最近用过的；旧的 `terminal.folder` 搬给更新后第一次打开时的当前 Mac，搬完删掉。移除 Mac 时两样都删
   - 群列表每行显示 ⚠ 等你处理的件数；Mentions 不再列会话之间自己聊的；群的 `⋯` 里写 `Notes ·`（有笔记）和 `Board · n`；名片上有 Reset Avatar，两种外观一起恢复，先问。群页里改群、改成员的操作都先核对还是打开时那台 Mac（`RoomPageModel.run`）
   - 顺手修的：列表里未读数和 Paused 原来停在行中间，现在靠右；菜单或确认框开着时按系统返回，原来连下面那一页也退了，现在只关框（`PixelBoxHost`）

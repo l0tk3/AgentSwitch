@@ -255,7 +255,7 @@ class AppModel(
     var demoFiles: com.agentswitch.kit.api.MacFileSource? = null
     val fileSource: com.agentswitch.kit.api.MacFileSource? get() = api?.asMacFileSource() ?: demoFiles
 
-    init { onReset { files.reset(); browser.reset(); rooms.reset(); roomImport.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null; openTerminalRequest = null; openFilesRequest = null; filesShown = false } }
+    init { onReset { files.reset(); browser.reset(); rooms.reset(); com.agentswitch.android.rooms.RoomPictures.forget(); roomImport.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null; openTerminalRequest = null; openFilesRequest = null; filesShown = false } }
 
     val isPaired: Boolean get() = !macs.isEmpty
     val deviceName: String get() = services?.deviceName ?: "Android"

@@ -522,7 +522,7 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
                 Text("正在读取话题…", Modifier.padding(16.dp), color = Theme.secondaryInk, style = plain(14))
             } else RoomRefTaps(known, ::go) { LazyColumn(Modifier.fillMaxSize(), state = state) {
                 items(rows.take(1), key = { it.message.seq }) { row ->
-                    MessageRow(row, detail, model, handles, showTask = true, forMe = false, openCard = ::openCard, reply = {}, mention = ::mention, showMenu = { menu = it }, jump = ::go, inTopic = true, threadRoot = n)
+                    MessageRow(row, detail, model, handles, showTask = true, forMe = false, openCard = ::openCard, reply = {}, mention = ::mention, showMenu = { menu = it }, jump = ::go, inTopic = true, among = messages, threadRoot = n)
                 }
                 item("count") {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -533,7 +533,7 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
                 items(rows.drop(1), key = { it.message.seq }) { row ->
                     // An answer said in the room, or a reply sent there as well: 群里 (user #725).
                     val m = row.message
-                    MessageRow(row, detail, model, handles, showTask = false, forMe = false, openCard = ::openCard, reply = {}, mention = ::mention, showMenu = { menu = it }, jump = ::go, inTopic = true, threadRoot = n, inRoom = m.topic == null || m.alsoRoom)
+                    MessageRow(row, detail, model, handles, showTask = false, forMe = false, openCard = ::openCard, reply = {}, mention = ::mention, showMenu = { menu = it }, jump = ::go, inTopic = true, among = messages, threadRoot = n, inRoom = m.topic == null || m.alsoRoom)
                 }
                 items(pending, key = { "out:" + it.cid }) { PendingRow(it, detail, handles) { menu = it } }
                 item("end") { Spacer(Modifier.size(10.dp)) }

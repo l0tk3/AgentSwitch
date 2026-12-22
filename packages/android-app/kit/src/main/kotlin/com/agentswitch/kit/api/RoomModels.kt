@@ -506,6 +506,9 @@ data class RoomDetail(
 
     fun seat(handle: String): RoomSeat? = seats.firstOrNull { it.handle == handle }
 
+    /** The folder member [handle] works in, where a path in its words is read from. */
+    fun cwd(handle: String): String? = seat(handle)?.card?.cwd
+
     /** The sessions sitting now, in the order they sat down. */
     val sessions: List<RoomSeat> get() = seats.filter { !it.isUser && it.here }
 

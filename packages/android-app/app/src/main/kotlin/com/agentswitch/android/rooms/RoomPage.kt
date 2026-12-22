@@ -104,6 +104,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.agentswitch.kit.api.resumeRoom
 import com.agentswitch.kit.api.RoomFilePath
+import com.agentswitch.kit.api.RoomPictureSet
 import com.agentswitch.kit.api.RoomTextFiles
 import com.agentswitch.kit.api.RoomMention
 import com.agentswitch.kit.api.RoomMessage
@@ -618,7 +619,7 @@ private fun Timeline(
                     row, detail, model, handles, showTask = true,
                     forMe = RoomSeat.you in row.message.to && row.message.seq > (model.seenAtOpen ?: Int.MAX_VALUE),
                     openCard = openCard, reply = { reply(row.message.seq) }, mention = mention, showMenu = showMenu, jump = jump,
-                    openTopic = openTopic,
+                    openTopic = openTopic, among = shown,
                 )
             }
             items(pending, key = { "out:" + it.cid }) { PendingRow(it, detail, handles, showMenu) }
@@ -687,8 +688,11 @@ internal fun MessageRow(
     row: RoomRow, detail: RoomDetail, model: RoomPageModel, handles: Set<String>, showTask: Boolean, forMe: Boolean,
     openCard: (String) -> Unit, reply: () -> Unit, mention: (String) -> Unit, showMenu: (PixelBox) -> Unit, jump: (Int) -> Unit,
     openTopic: (Int) -> Unit = {}, inTopic: Boolean = false, threadRoot: Int? = null, inRoom: Boolean = false,
+    /** The messages on its page: their pictures are paged through from one of its. */
+    among: List<RoomMessage>,
 ) {
     val classic = LocalLook.current.isClassic
+    val nav = LocalNav.current
     val m = row.message
     val seat = detail.seat(m.from)
     val clipboard = LocalClipboardManager.current
@@ -802,8 +806,8 @@ internal fun MessageRow(
                             )
                             // The files it comes with (they are on the Mac), and those its words name, read from where its
                             // writer works (§9.3, user #934): a picture shown, another file as a card; a tap opens one.
-                            val named = remember(m.seq, m.text) { RoomTextFiles.paths(m.text, detail.seats.firstOrNull { it.handle == m.from }?.card?.cwd).filter { it !in m.files } }
-                            MessageFiles(model, m.files + named)
+                            val files = remember(m, detail.cwd(m.from)) { RoomTextFiles.shown(m, detail.cwd(m.from)) }
+                            MessageFiles(model, files) { nav.openRoomPictures(model, RoomPictureSet.of(among, it, m, detail::cwd)) }
                         }
                         }
                         // Its topic's foot (phones.md §1): who is in it, how many replies, new ones, the last; a tap opens it.
