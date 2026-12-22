@@ -137,6 +137,8 @@ describe("the routes (docs/terminal-v0.md §11)", () => {
       const endHeld = (env?: object) => d.app.request("/terminals/held/end", { method: "POST" }, env);
       expect((await endHeld(markRemote({}, { deviceId: "phone-1" }))).status).toBe(403);
       expect(await (await endHeld()).json()).toEqual({ ended: 0 });
+      expect((await d.app.request("/terminals/held", {}, markRemote({}, { deviceId: "phone-1" }))).status).toBe(403);
+      expect(await (await d.app.request("/terminals/held")).json()).toEqual({ running: 0 });
     } finally { d.close(); }
     const off = buildDaemon(cfg(), { terminalLauncher: fakeLauncher });
     try {

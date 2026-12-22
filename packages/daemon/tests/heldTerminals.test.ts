@@ -192,8 +192,10 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     const b = host(fakeLauncher, { restoring: async () => { entered(); await gate; } });
     const taking = b.restore();
     await inside;
+    const counted = b.heldRunning();
     const end = b.endHeldAndWait();
     go();
+    expect(await counted).toBe(1);
     expect(await taking).toBe(1);
     expect(await end).toBe(1);
     expect(alive(x.pid!)).toBe(false);

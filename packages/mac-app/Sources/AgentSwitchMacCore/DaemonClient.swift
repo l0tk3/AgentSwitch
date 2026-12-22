@@ -190,6 +190,13 @@ public struct DaemonClient: Sendable {
         return try JSONDecoder().decode(Ended.self, from: try await call("POST", "/terminals/held/end", timeout: 15)).ended
     }
 
+    /// How many held terminals run, answered once the ones the service is still taking up are listed (review #4098:
+    /// `GET /terminals` lists only those taken up so far). Asked before a new Local port.
+    public func heldTerminalsRunning() async throws -> Int {
+        struct Held: Decodable { let running: Int }
+        return try JSONDecoder().decode(Held.self, from: try await call("GET", "/terminals/held", timeout: 30)).running
+    }
+
     static func segment(_ id: String) -> String {
         id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_.~"))) ?? id
     }

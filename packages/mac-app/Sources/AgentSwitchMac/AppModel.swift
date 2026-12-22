@@ -115,6 +115,8 @@ final class AppModel {
     /// The config the service now starting was checked with, the one it is started with (review #4070: not the config
     /// as it is when its pid comes back).
     @ObservationIgnored let launchedConfig = Locked<RuntimeConfig?>(nil)
+    /// Save & Restart of the ports, one at a time for the app, whichever settings page started it (review #4099, #4103).
+    let portSave = PortSave()
     @ObservationIgnored private(set) var daemon: ProcessSupervisor!
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private let bonjour = BonjourAdvertiser()

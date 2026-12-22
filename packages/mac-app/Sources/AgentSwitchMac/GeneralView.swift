@@ -156,11 +156,11 @@ struct GeneralView: View {
                     if look.isClassic {
                         Button("Save & Restart") { if let draft { save(draft) } }
                             .buttonStyle(.borderedProminent)
-                            .disabled(!portProblems.isEmpty || draft == model.ports)
+                            .disabled(!portProblems.isEmpty || draft == model.ports || model.portSave.busy)
                     } else {
                         Button("Save & Restart") { if let draft { save(draft) } }
                             .buttonStyle(PixelSettingsButtonStyle(prominent: true))
-                            .disabled(!portProblems.isEmpty || draft == model.ports)
+                            .disabled(!portProblems.isEmpty || draft == model.ports || model.portSave.busy)
                     }
                 }
             }
@@ -254,22 +254,23 @@ struct GeneralView: View {
     private var portProblems: [String] { draft?.problems() ?? ["端口必须是数字"] }
 
     private func save(_ next: PortSettings) {
-        let from = model.ports
-        guard model.holdApplied, next.local != from.local else { return model.applyPorts(next) }
+        // The service the save began with, fixed now: what is counted and ended is on the old port (review #4099).
+        let client = model.client, fromPort = model.ports.local
         Task {
-            let running = try? await model.client.terminals().terminals.filter(\.running).count
-            guard HoldTerminals.portChangeAsks(applied: model.holdApplied, running: running, from: from, to: next) else { return model.applyPorts(next) }
-            let alert = NSAlert()
-            alert.messageText = HoldTerminals.portAlertTitle
-            alert.informativeText = HoldTerminals.portAlertText(running: running, from: from.local, to: next.local)
-            alert.addButton(withTitle: HoldTerminals.portAlertEnd)
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            do { try await model.client.endHeldTerminals() } catch {
-                model.errorMessage = "Could not end the terminals kept running: \((error as? DaemonError)?.reason ?? error.localizedDescription)"
-                return
-            }
-            model.applyPorts(next)
+            await model.portSave.save(to: next, held: model.holdApplied, PortSave.Steps(
+                current: { PortSave.Source(ports: model.ports, service: model.daemonState.pid) },
+                count: { try await client.heldTerminalsRunning() },
+                confirm: { running in
+                    let alert = NSAlert()
+                    alert.messageText = HoldTerminals.portAlertTitle
+                    alert.informativeText = HoldTerminals.portAlertText(running: running, from: fromPort, to: next.local)
+                    alert.addButton(withTitle: HoldTerminals.portAlertEnd)
+                    alert.addButton(withTitle: "Cancel")
+                    return alert.runModal() == .alertFirstButtonReturn
+                },
+                end: { try await client.endHeldTerminals() },
+                apply: { model.applyPorts($0) },
+                failed: { model.errorMessage = $0 }))
         }
     }
 

@@ -389,6 +389,12 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   });
   // The held terminals' programs ended, waited for (docs/terminal-v0.md §10): the Mac's Quit when Keep Terminals
   // Running was turned off after this daemon started holding them. From this machine only, as quitting is.
+  // How many held terminals run, answered once the ones being taken up are listed (the Mac asks before a new Local
+  // port, review #4098). From this machine only.
+  app.get("/terminals/held", async (c) => {
+    if (remoteCaller(c.env)) return c.json({ error: "held terminals are seen on the machine itself" }, 403);
+    return c.json({ running: await host.heldRunning() });
+  });
   app.post("/terminals/held/end", async (c) => {
     if (remoteCaller(c.env)) return c.json({ error: "held terminals are ended on the machine itself" }, 403);
     const ended = await host.endHeldAndWait();

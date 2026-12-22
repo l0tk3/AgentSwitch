@@ -2808,6 +2808,12 @@ export class TerminalHost {
 
   /** `endHeld`, waited for: resolves with how many there were once each program has exited (or after the kill grace
    *  and a moment more). The Mac's Quit with Keep Terminals Running turned off since this daemon started holding. */
+  /** How many held terminals run, once any taking up under way is done (review #4098: the list is partial meanwhile). */
+  async heldRunning(): Promise<number> {
+    await this.restoring;
+    return [...this.sessions.values()].filter((s) => s.hold && s.proc && s.status !== "exited").length;
+  }
+
   async endHeldAndWait(): Promise<number> {
     // Those still being taken up are held too: listed once that is done (a failed one is ended there).
     await this.restoring;
