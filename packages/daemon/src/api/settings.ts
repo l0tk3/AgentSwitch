@@ -86,7 +86,7 @@ export function mountSettings(app: Hono, deps: ApiDeps): void {
       try { return c.json(saveTrustList(home, folders, only)); }
       catch (err) { return c.json({ error: (err as Error).message }, 400); }
     });
-    // Before a new session (the Mac asks once per folder): is `cwd` trusted already, and may it be trusted at all
+    // Before a new session (the Mac and the phones ask once per folder): is `cwd` trusted already, and may it be trusted at all
     // (not the home folder, one above it, or /). `listed`: trusted by the user's word already, whatever the box says —
     // with `harness`, in that agent's own records too (user #4186).
     app.get("/settings/trusted-folders/check", (c) => {

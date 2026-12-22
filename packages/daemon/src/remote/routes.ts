@@ -234,6 +234,9 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/dispatch/desk"],
   ["PUT", "/dispatch/desk"],
   ["GET", "/settings/workdir"],
+  // Whether one folder is trusted, for the tick of a new session (user #4186): asked of a folder it names, true or
+  // false. The lists themselves are read and set on the Mac only.
+  ["GET", "/settings/trusted-folders/check"],
   // Which agents' new terminals run over ACP on this node, set from another node's Settings › Agents (docs/acp-v0.md).
   ["GET", "/settings/acp"],
   ["PUT", "/settings/acp"],
