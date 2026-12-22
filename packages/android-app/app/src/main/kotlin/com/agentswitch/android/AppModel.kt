@@ -377,7 +377,7 @@ class AppModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (asked == session && !quiet) handle(e)
+            if (asked == session && !quiet) handle(e, api)
             null
         }
     }
@@ -613,9 +613,11 @@ class AppModel(
     /**
      * Central error funnel: a 401 anywhere means this phone is no longer paired. A network failure is left to the
      * connection line (无法连接（第 N 次）…), which says it better and goes away by itself once the Mac is back.
+     * [asked] is the Mac the call went to: what an earlier one still answers after a switch (that this phone is not
+     * paired with it, say) is not said of the one that is connected now.
      */
-    fun handle(error: Throwable) {
-        if (error is CancellationException) return
+    fun handle(error: Throwable, asked: AgentSwitchAPI?) {
+        if (error is CancellationException || asked !== api) return
         if (error is APIError) {
             if (error == APIError.Unauthorized) {
                 connection = ConnectionState.Unauthorized

@@ -144,7 +144,7 @@ private fun AgentSwitchAPI?.call(model: com.agentswitch.android.AppModel, setBus
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            model.handle(e); fail(said(e))
+            model.handle(e, api); fail(said(e))
         } finally {
             setBusy(false)
         }
@@ -175,7 +175,7 @@ fun PasswordsView() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            model.handle(e); error = said(e, listing = true)
+            model.handle(e, api); error = said(e, listing = true)
         }
     }
     LaunchedEffect(model.api, mac) { load() }

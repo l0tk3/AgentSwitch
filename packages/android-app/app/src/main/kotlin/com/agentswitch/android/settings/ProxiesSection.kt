@@ -245,7 +245,7 @@ fun ProxyFormView(target: ProxyTarget) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            model.handle(e)
+            model.handle(e, api)
             error = e.message ?: e.javaClass.simpleName
         }
     }
@@ -267,7 +267,7 @@ fun ProxyFormView(target: ProxyTarget) {
                     // The Mac's listener for phones does not know the route: an AgentSwitch from before proxies were a phone's.
                     error = "这台 Mac 上的 AgentSwitch 还不能从手机设代理：在 Mac 上更新 AgentSwitch"
                 } else {
-                    model.handle(e)
+                    model.handle(e, api)
                     error = e.message ?: e.javaClass.simpleName
                 }
             } finally {

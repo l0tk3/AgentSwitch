@@ -74,9 +74,9 @@ fun SessionsView() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: APIError.Http) {
-            if (e.status == 404) unsupported = true else { model.handle(e); error = e.message }
+            if (e.status == 404) unsupported = true else { model.handle(e, api); error = e.message }
         } catch (e: Exception) {
-            model.handle(e)
+            model.handle(e, api)
             error = e.message ?: e.javaClass.simpleName
         }
         loaded = true

@@ -76,8 +76,7 @@ fun ClashScreen() {
     val demo = LocalDemo.current
     val screen = LocalDemoScreen.current
     val api = model.api
-    // What an earlier Mac still answers (a lost pairing, say) is not said of the one that is connected now.
-    val clash = remember(api) { ClashModel(model.scope, api, { if (model.api === api) model.handle(it) }, demo) }
+    val clash = remember(api) { ClashModel(model.scope, api, { model.handle(it, api) }, demo) }
     var confirmRemove by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     val openaiAnchor = remember { BringIntoViewRequester() }

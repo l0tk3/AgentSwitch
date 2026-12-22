@@ -80,7 +80,7 @@ private fun pick(model: AppModel, change: RoomSettings.Change) {
         })
         return
     }
-    holder.set(change, mac, write = { api.setRoomSetting(change) }) { model.handle(it) }
+    holder.set(change, mac, write = { api.setRoomSetting(change) }) { model.handle(it, api) }
 }
 
 /**

@@ -112,7 +112,7 @@ private fun rememberRun(busy: Boolean, setBusy: (Boolean) -> Unit, setError: (St
                     throw e
                 } catch (e: Exception) {
                     if (e is APIError.Http && e.status == 404) setError("这台 Mac 上的 AgentSwitch 还不能从手机管理配置：在 Mac 上更新 AgentSwitch")
-                    else { model.handle(e); setError(e.message ?: e.javaClass.simpleName) }
+                    else { model.handle(e, api); setError(e.message ?: e.javaClass.simpleName) }
                 } finally {
                     setBusy(false)
                 }
@@ -140,7 +140,7 @@ fun ProfilesView() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            model.handle(e)
+            model.handle(e, api)
             error = e.message ?: e.javaClass.simpleName
         }
     }
@@ -219,7 +219,7 @@ fun ProfileDetailView(agent: String, id: String) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            model.handle(e)
+            model.handle(e, api)
             error = e.message ?: e.javaClass.simpleName
         }
     }
@@ -447,7 +447,7 @@ fun ProfileAddonsView(agent: String, id: String) {
             throw e
         } catch (e: Exception) {
             if (e is APIError.Http && e.status == 404) error = "这台 Mac 上的 AgentSwitch 还不能从手机看 Add-Ons：在 Mac 上更新 AgentSwitch"
-            else { model.handle(e); error = e.message ?: e.javaClass.simpleName }
+            else { model.handle(e, api); error = e.message ?: e.javaClass.simpleName }
         }
     }
     LaunchedEffect(model.api) { load() }
@@ -463,7 +463,7 @@ fun ProfileAddonsView(agent: String, id: String) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                model.handle(e); error = e.message ?: e.javaClass.simpleName
+                model.handle(e, api); error = e.message ?: e.javaClass.simpleName
             } finally {
                 load()
                 busy = false
