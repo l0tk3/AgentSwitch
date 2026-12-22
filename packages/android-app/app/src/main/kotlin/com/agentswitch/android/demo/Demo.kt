@@ -104,7 +104,7 @@ object Demo {
         model.browser.setDemo(DemoBrowser.list(screen, phoneScreen), DemoBrowser.servers, DemoBrowser.recent, DemoBrowser.zoom(screen),
             browsers = if (screen == "browserprofiles") DemoBrowser.profileBrowsers else null)
         // The Rooms tab's sample rooms: one with its tasks, its shared folder and who is changing which files.
-        model.rooms.setDemo(DemoRooms.list, mapOf(DemoRooms.room to DemoRooms.detail, DemoRooms.desk to DemoRooms.deskDetail), mapOf(DemoRooms.room to DemoRooms.files), DemoRooms.bytes, DemoRooms.attention, DemoRooms.avatars, topics = mapOf(DemoRooms.room to DemoRooms.topics), followed = DemoRooms.followed)
+        model.rooms.setDemo(DemoRooms.list, mapOf(DemoRooms.room to (if (screen == "roomturnfailed") DemoRooms.failedDetail else DemoRooms.detail), DemoRooms.desk to DemoRooms.deskDetail), mapOf(DemoRooms.room to DemoRooms.files), DemoRooms.bytes, DemoRooms.attention, DemoRooms.avatars, topics = mapOf(DemoRooms.room to DemoRooms.topics), followed = DemoRooms.followed)
         // What was sent and the Mac has not said back yet (batch2-send.md): `roomsending`, one Sending… and one Not Sent.
         if (screen == "roomsending") {
             val now = System.currentTimeMillis()

@@ -1,0 +1,143 @@
+package com.agentswitch.kit
+
+import com.agentswitch.kit.api.APIEndpoint
+import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.EndpointKind
+import com.agentswitch.kit.api.FixedEndpoint
+import com.agentswitch.kit.api.RecordItem
+import com.agentswitch.kit.api.RetryLedger
+import com.agentswitch.kit.api.RoomSeat
+import com.agentswitch.kit.api.RoomTurn
+import com.agentswitch.kit.api.TerminalInfo
+import com.agentswitch.kit.api.TerminalStatus
+import com.agentswitch.kit.api.TurnRead
+import com.agentswitch.kit.api.lastTurn
+import com.agentswitch.kit.api.terminal
+import com.agentswitch.kit.support.KitJson
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** A member's turn on its card, and Retry (gap 3.2; the iPhone's `RoomPresenceTests`). */
+class RoomTurnTests {
+    private fun item(id: String, kind: RecordItem.Kind) = RecordItem(id = id, kind = kind)
+    private fun seat(extra: String, terminal: String = "t1"): RoomSeat =
+        KitJson.decodeFromString(RoomSeat.serializer(), """{"handle":"a","kind":"session","terminal":"$terminal","state":"idle"$extra}""")
+    private fun api(transport: FakeTransport) =
+        AgentSwitchAPI(endpoints = FixedEndpoint(APIEndpoint(host = "192.0.2.1", port = 4713, kind = EndpointKind.Lan)), transport = transport, token = "fake")
+
+    @Test
+    fun aTurnIsFromWhatItWasLastAsked() {
+        val items = listOf(item("1", RecordItem.Kind.User), item("2", RecordItem.Kind.Answer), item("3", RecordItem.Kind.User), item("4", RecordItem.Kind.Work), item("5", RecordItem.Kind.Answer))
+        assertEquals(listOf("3", "4", "5"), RoomTurn.last(items).map { it.id })
+        assertEquals(8, RoomTurn.last((1..8).map { item("$it", RecordItem.Kind.Answer) }).size, "nothing asked in what was read: all of it")
+        assertEquals(0, RoomTurn.last(emptyList()).size)
+    }
+
+    @Test
+    fun oneTerminalIsRead() = runTest {
+        val transport = FakeTransport({ req, _ ->
+            """{"terminal":{"id":"t1","harness":"codex","cwd":"/w","name":"x","status":"working","createdAt":1,"lastOutputAt":2,"agentSessionId":"s1"}}""".toByteArray() to httpResponse(req.url)
+        })
+        val t = api(transport).terminal("t1")
+        assertEquals("s1", t.agentSessionId)
+        assertEquals(TerminalStatus.Working, t.status)
+        assertEquals(listOf("/terminals/t1"), transport.requests.map { it.path })
+    }
+
+    @Test
+    fun retryGoesOnlyOnTheFailureItWasPressedOn() {
+        fun terminal(status: TerminalStatus, session: String? = "s1", id: String = "t1") =
+            TerminalInfo(id = id, harness = "codex", cwd = "/w", name = "a", status = status, createdAt = 0, lastOutputAt = 0, agentSessionId = session)
+        val failed = seat(""","failed":{"at":7,"line":"529"}""")
+        val pressed = RoomTurn.Failure("t1", "s1", 7)
+        assertTrue(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Idle)))
+        assertFalse(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Working)), "at work again")
+        assertFalse(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Waiting)), "waits for the user")
+        assertFalse(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Idle, session = "s2")), "another session")
+        assertFalse(RoomTurn.mayRetry(pressed, failed, terminal(TerminalStatus.Idle, id = "t2")), "another terminal")
+        assertFalse(RoomTurn.mayRetry(pressed, seat(""","failed":{"at":9,"line":"529"}"""), terminal(TerminalStatus.Idle)), "a later failure")
+        assertFalse(RoomTurn.mayRetry(pressed, seat(""), terminal(TerminalStatus.Idle)), "no longer failed")
+        assertFalse(RoomTurn.mayRetry(pressed, seat(""","left":5,"failed":{"at":7,"line":"529"}"""), terminal(TerminalStatus.Idle)), "gone from the room")
+        assertFalse(RoomTurn.mayRetry(pressed, null, terminal(TerminalStatus.Idle)))
+        // Not known well enough to be the same (review #1216): no time on the failure, no session in the terminal.
+        assertFalse(RoomTurn.mayRetry(RoomTurn.Failure("t1", "s1", null), seat(""","failed":{"line":"529"}"""), terminal(TerminalStatus.Idle)))
+        assertFalse(RoomTurn.mayRetry(RoomTurn.Failure("t1", null, 7), failed, terminal(TerminalStatus.Idle, session = null)))
+    }
+
+    /** One question, then 45 steps, served a page at a time as the Mac does (`limit`, `before`). */
+    private val items = listOf("""{"id":"0","type":"answer","ts":1,"text":"before"}""", """{"id":"1","type":"user","ts":2,"text":"go"}""") +
+        (2..46).map { """{"id":"$it","type":"answer","ts":${it + 1},"text":"step $it"}""" }
+
+    /**
+     * The pages before are read until the question is there (review #1205); a turn longer than the pages read says it is
+     * cut.
+     */
+    @Test
+    fun aLongTurnIsReadBackToItsQuestion() = runTest {
+        val transport = FakeTransport({ req, _ ->
+            fun query(name: String) = Regex("[?&]$name=(\\d+)").find(req.url)?.groupValues?.get(1)?.toInt()
+            val before = query("before") ?: items.size
+            val start = maxOf(0, before - (query("limit") ?: 40))
+            """{"session":{"harness":"codex","id":"s1","cwd":"/w","title":"t","lastText":"","updatedAt":1,"active":true},"items":[${items.subList(start, before).joinToString(",")}],"more":${start > 0},"cursor":$start,"rev":"r"}""".toByteArray() to httpResponse(req.url)
+        })
+        val api = api(transport)
+        val whole = api.lastTurn("codex", "s1", pageSize = 20)
+        assertEquals("1", whole.items.first().id)
+        assertEquals(46, whole.items.size)
+        assertFalse(whole.cut)
+        assertEquals(3, transport.requests.size)
+        assertTrue(whole.isOf("codex", "s1"))
+        assertFalse(whole.isOf("codex", "s2"))
+        // Read again with what was read before: the last page alone, the rest kept.
+        assertEquals(whole, api.lastTurn("codex", "s1", previous = whole, pageSize = 20))
+        assertEquals(4, transport.requests.size)
+        // Joined, still within what one reading may hold (review #1225): past it, the oldest go and it says so.
+        val small = api.lastTurn("codex", "s1", previous = whole, pageSize = 20, pages = 2)
+        assertEquals(40, small.items.size)
+        assertEquals("46", small.items.last().id)
+        assertTrue(small.cut)
+        assertEquals(5, transport.requests.size)
+        // Not over another session's.
+        api.lastTurn("codex", "s1", previous = TurnRead("codex", "s0", whole.items, false), pageSize = 20)
+        assertEquals(8, transport.requests.size)
+        val cut = api.lastTurn("codex", "s1", pageSize = 20, pages = 2)
+        assertTrue(cut.cut)
+        assertEquals("7", cut.items.first().id)
+        assertEquals(40, cut.items.size)
+    }
+
+    @Test
+    fun aRetryPressedIsNotPressedAgainOnTheSameFailure() {
+        fun key(mac: String, terminal: String, at: Long) = RetryLedger.Key(mac, RoomTurn.Failure(terminal, "s1", at))
+        fun failing(terminal: String, at: Long?) = seat(at?.let { ""","failed":{"at":$it,"line":"x"}""" } ?: "", terminal)
+        val a = key("mac-a", "t1", 7)
+        val b = key("mac-a", "t2", 7)
+        var ledger = assertNotNull(RetryLedger().begin(a))
+        assertNull(ledger.begin(a), "on its way")
+        ledger = ledger.end(a, RetryLedger.State.Unsure, at = 10)
+        assertNull(ledger.begin(a), "may have gone: a card opened again does not send it twice")
+        assertNotNull(ledger.begin(key("mac-a", "t1", 9)), "a later failure")
+        assertNotNull(ledger.begin(key("mac-b", "t1", 7)), "another Mac's")
+        assertNotNull(assertNotNull(ledger.begin(b)).end(b, null).begin(b), "nothing went: free again")
+        ledger = assertNotNull(ledger.begin(b))
+        // A reading asked before it ended says nothing of its end (review #1251): no failure, an earlier one.
+        ledger = ledger.settle("mac-a", listOf(failing("t1", null)), askedAt = 5).settle("mac-a", listOf(failing("t1", 6)), askedAt = 5)
+        assertEquals(RetryLedger.State.Unsure, ledger.state(a))
+        // Asked after: the same failure, or an earlier one, is not its end; one on its way stays.
+        ledger = ledger.settle("mac-a", listOf(failing("t1", 7), failing("t2", null)), askedAt = 11).settle("mac-a", listOf(failing("t1", 6)), askedAt = 11)
+        assertEquals(RetryLedger.State.Unsure, ledger.state(a))
+        assertEquals(RetryLedger.State.Sending, ledger.state(b))
+        ledger = ledger.end(b, RetryLedger.State.Sent, at = 10)
+        // Another Mac's room, or one its terminal is not in, says nothing of it.
+        ledger = ledger.settle("mac-b", listOf(failing("t1", null)), askedAt = 11).settle("mac-a", listOf(failing("t9", null)), askedAt = 11)
+        assertEquals(2, ledger.count)
+        // Cleared, or a later failure: over.
+        ledger = ledger.settle("mac-a", listOf(failing("t1", null), failing("t2", 9)), askedAt = 11)
+        assertEquals(0, ledger.count)
+    }
+}

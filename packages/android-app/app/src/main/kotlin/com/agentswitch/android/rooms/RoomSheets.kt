@@ -4,7 +4,7 @@ import com.agentswitch.kit.api.putRewindFiles
 import com.agentswitch.kit.api.rewindSeen
 import com.agentswitch.kit.api.rewindFiles
 import com.agentswitch.kit.api.createTerminal
-import androidx.activity.compose.BackHandler
+import com.agentswitch.android.PageBackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -101,7 +101,7 @@ fun RoomMembersSheet(model: RoomPageModel, opening: String?, add: () -> Unit, me
     var card by remember { mutableStateOf(opening) }
     val shown = card
     if (shown != null) {
-        BackHandler { card = null }
+        PageBackHandler { card = null }
         SeatCardPage(model, shown, back = { card = null }, mention = { nav.pop(); mention(it) }, close = { nav.pop() })
         return
     }
@@ -200,6 +200,8 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
         val gone = seat.left != null
         // Brought with the room from another node (user #328): no session here, nothing to resume; one is given below.
         val brought = seat.waitsForSession
+        // What it is at this turn (#1045, gap 3.2), before what it is.
+        if (!gone && !brought && !seat.isUser) seat.terminal?.let { SeatTurnSection(model, seat, it) }
         FormSection(footer = (if (brought) RoomCarry.cardSays(seat.from) else if (!gone) seat.state?.says else null) ?: if (seat.noKit) "这个会话启动时还没有 Chatroom Kit：恢复一次之后，它才能在房间里说话、被消息叫醒。" else null) {
             var first = true
             @Composable fun line(label: String, value: String, mono: Boolean = false, color: Color = Theme.secondaryInk) {

@@ -58,6 +58,9 @@ class RoomsStore(
 ) {
     private var made: RoomOutbox? = null
 
+    /** The Retries pressed on members' failed turns, kept beyond one card (SeatTurn), each with its Mac's name. */
+    var retries by mutableStateOf(com.agentswitch.kit.api.RetryLedger())
+
     /**
      * What the user sent and the Mac has not said back yet (user #2488; batch2-send.md, batch2-ios.md): drawn at the end
      * of its room's or topic's page, Sending… or Not Sent, until the Mac has it.
@@ -671,6 +674,9 @@ class RoomPageModel(
      */
     var seen: () -> Boolean = { true }
 
+    /** Told of the seats as the Mac answered a read, and when it was asked (`System.nanoTime`): not of a kept copy. */
+    var seatsRead: (List<com.agentswitch.kit.api.RoomSeat>, Long) -> Unit = { _, _ -> }
+
     /** The room's shared folder, by where it is on the Mac; empty while it is not known. */
     val folder: String get() = detail?.folder?.ifEmpty { null } ?: files?.folder ?: ""
 
@@ -706,6 +712,7 @@ class RoomPageModel(
         // Only what is new, now and then whole (batch2-item5.md); exactly as many new as come at most: whole at once.
         for (round in 0..1) {
             val ask = reads.next()
+            val askedAt = System.nanoTime()
             val fresh = try {
                 api.room(id, ask.etag, ask.after)
             } catch (e: CancellationException) {
@@ -741,6 +748,7 @@ class RoomPageModel(
                     outbox?.seen(id, take.messages)
                 }
             }
+            detail?.let { seatsRead(it.seats, askedAt) }
             break
         }
         error = null

@@ -106,7 +106,7 @@ private fun Pages(nav: Nav) {
             ) {
                 // A page takes every touch on it: nothing under it is tapped through its gaps.
                 Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
-                    entry.content()
+                    CompositionLocalProvider(LocalCovered provides (entry !== nav.top)) { entry.content() }
                 }
             }
             LaunchedEffect(entry.visible.currentState, entry.visible.targetState) { nav.settled(entry) }

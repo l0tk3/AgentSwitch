@@ -192,7 +192,7 @@ import kotlin.math.roundToInt
  * phone's browser, a Mac file's link in the Files tab; no haptics.
  */
 @Composable
-fun TerminalPage(terminal: TerminalInfo) {
+fun TerminalPage(terminal: TerminalInfo, from: String = "Terminals") {
     val settings = LocalSettings.current
     val look = LocalLook.current
     val demo = LocalDemo.current
@@ -219,7 +219,7 @@ fun TerminalPage(terminal: TerminalInfo) {
         onDispose { if (darkPage && controller != null) DarkBars.release(controller) }
     }
     AgentSwitchTheme(look, dark = if (viewMode == TerminalViewMode.Simple) systemDark else true) {
-        PageContent(terminal, page, record, viewMode) { mode ->
+        PageContent(terminal, from, page, record, viewMode) { mode ->
             viewMode = mode
             mode.save(settings, id)
             page.show(mode == TerminalViewMode.Terminal)
@@ -244,7 +244,7 @@ private val keys: List<Pair<TerminalKey, String>> = listOf(
 )
 
 @Composable
-private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: SessionRecordModel, mode: TerminalViewMode, setMode: (TerminalViewMode) -> Unit) {
+private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageModel, record: SessionRecordModel, mode: TerminalViewMode, setMode: (TerminalViewMode) -> Unit) {
     val model = LocalAppModel.current
     val settings = LocalSettings.current
     val nav = LocalNav.current
@@ -789,7 +789,7 @@ private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: S
         PageBar(
             ground = bodyGround, title = TerminalTree.lastComponent(workdir), git = model.terminals.git[workdir]?.said, status = status,
             statusWord = if (page.permissions.isEmpty()) page.status.label else "Waiting", mark = restartMark, simple = simple,
-            onBack = { nav.pop() }, onToggle = { show(if (simple) TerminalViewMode.Terminal else TerminalViewMode.Simple) }, onMore = { openMoreMenu(it) },
+            from = from, onBack = { nav.pop() }, onToggle = { show(if (simple) TerminalViewMode.Terminal else TerminalViewMode.Simple) }, onMore = { openMoreMenu(it) },
         )
         // The connection, under the title as on the lists (user #2488): once it has not been well for a second.
         if (model.showsConnectionLine) ConnectionBanner(Modifier.padding(horizontal = Theme.Space.l, vertical = Theme.Space.xs))
@@ -849,7 +849,7 @@ private fun PageContent(opened: TerminalInfo, page: TerminalPageModel, record: S
 @Composable
 private fun PageBar(
     ground: Color, title: String, git: String?, status: TerminalStatus, statusWord: String, mark: String?, simple: Boolean,
-    onBack: () -> Unit, onToggle: () -> Unit, onMore: (Rect) -> Unit,
+    from: String, onBack: () -> Unit, onToggle: () -> Unit, onMore: (Rect) -> Unit,
 ) {
     val classic = LocalLook.current.isClassic
     var more by remember { mutableStateOf(Rect.Zero) }
@@ -857,8 +857,8 @@ private fun PageBar(
         // 48dp, or as tall as its name and state are at a larger text size (lead #3334). Where the state would be cut,
         // back is its arrow alone, and Git shows only beside a name it leaves whole (lead #3400).
         PageBarLayout(
-            back = { Box(Modifier.padding(start = 8.dp)) { BarBack(onBack, "Terminals") } },
-            arrow = { Box(Modifier.padding(start = 8.dp)) { BarBack(onBack, "Terminals", showWord = false) } },
+            back = { Box(Modifier.padding(start = 8.dp)) { BarBack(onBack, from) } },
+            arrow = { Box(Modifier.padding(start = 8.dp)) { BarBack(onBack, from, showWord = false) } },
             middle = {
                 Box(Modifier.padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
                     Column(Modifier.glitch(status, whenChanged = { it == TerminalStatus.Waiting || it == TerminalStatus.Exited }), horizontalAlignment = Alignment.CenterHorizontally) {

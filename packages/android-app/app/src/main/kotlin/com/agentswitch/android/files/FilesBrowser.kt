@@ -3,7 +3,7 @@ package com.agentswitch.android.files
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.activity.compose.BackHandler
+import com.agentswitch.android.PageBackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -140,7 +140,7 @@ fun FilesBrowser(session: FilesSession, onPick: (List<MacPick>) -> Unit, modifie
     androidx.compose.runtime.DisposableEffect(wantsBarHidden) { barHidden.value = wantsBarHidden; onDispose { barHidden.value = false } }
 
     // The page's own way back: one page off the stack.
-    BackHandler(enabled = stack.isNotEmpty()) { session.stack = stack.dropLast(1) }
+    PageBackHandler(enabled = stack.isNotEmpty()) { session.stack = stack.dropLast(1) }
 
     val keys = HashSet<String>()
     fun model(key: String, path: String?): FolderModel { keys.add(key); return models.getOrPut(key) { FolderModel(path) } }

@@ -114,6 +114,9 @@ enum class ModelChange {
 
 suspend fun AgentSwitchAPI.terminals(): TerminalList = get(listOf("terminals"), TerminalList.serializer())
 
+/** One terminal as it is now, each time its own request: what is typed next may hang on it. */
+suspend fun AgentSwitchAPI.terminal(id: String): TerminalInfo = get(listOf("terminals", id), TerminalEnvelope.serializer(), alone = true).terminal
+
 /** Each agent's profiles, by the agent's id (`GET /profiles`); none from a Mac that has no profiles (an older one). */
 suspend fun AgentSwitchAPI.profiles(): Map<String, ProfileChoices> =
     try {

@@ -1,8 +1,10 @@
 package com.agentswitch.android
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.staticCompositionLocalOf
 
@@ -34,7 +36,7 @@ class Nav {
 
     /** Takes the top page or sheet away; false when nothing is over the tabs. */
     fun pop(): Boolean {
-        val top = stack.lastOrNull { it.visible.targetState } ?: return false
+        val top = top ?: return false
         top.visible.targetState = false
         return true
     }
@@ -73,12 +75,24 @@ class Nav {
         if (!entry.visible.targetState && entry.visible.isIdle) stack.remove(entry)
     }
 
+    /** The page or sheet on top; null: the tabs. */
+    val top: Entry? get() = stack.lastOrNull { it.visible.targetState }
     val isEmpty: Boolean get() = stack.none { it.visible.targetState }
 }
 
 val LocalNav = staticCompositionLocalOf<Nav> { error("no Nav in this composition") }
 val LocalAppModel = staticCompositionLocalOf<AppModel> { error("no AppModel in this composition") }
 val LocalSettings = staticCompositionLocalOf<AppSettings> { error("no AppSettings in this composition") }
+
+/** Another page or sheet is over this one, or this one is on its way out: the system's back gesture is not its. */
+val LocalCovered = compositionLocalOf { false }
+
+/**
+ * The back gesture within a page that has steps of its own (a member's card over the list of them): only while the page
+ * is the top one. Without that, it took the gesture made on a page over it, and stepped back unseen (gap 3.2).
+ */
+@Composable
+fun PageBackHandler(enabled: Boolean = true, onBack: () -> Unit) = BackHandler(enabled && !LocalCovered.current, onBack)
 
 /** The page's own way back: its bar's `Back` or `Cancel` calls this. */
 @Composable

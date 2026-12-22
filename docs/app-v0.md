@@ -311,6 +311,10 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
 - **Markdown 文件渲染显示**（2026-12-22，lead #4183，同 iPhone 的 `MarkdownFileView`）：Files 的预览和群里的 `.md` 文件默认渲染显示，栏上 `Source` / `Rendered` 切换（窄屏大字时收进 `⋯`）；1 MB 以内才渲染，更大的只显示源文本的前一段。同一文件夹内的相对 `.md` 链接在预览里打开，出了文件夹的说明原因，网页链接照常打开；图片不画，只显示文字
   - 下载文本文件原来每行切一次线程、报一次进度，600 KB 要 7 秒左右；现在攒够 64 KB 才写一次（`FileRoutes.downloadFile`），模拟器上不到 1 秒。文本还在路上时显示 `Loading`，不再先显示 `Open Preview`
   - 模拟器走过（临时服务、编的文件）：两种外观、320dp 加 200% 字号、613 KB 渲染后滚动、1.5 MB 只显示源文本。没在真机上试
+- **成员名片 This Turn**（2026-12-22，lead #4183，同 iPhone 的 `RoomTurn.swift`；`rooms/SeatTurn.kt`，kit `RoomTurn.kt`）：名片上写最后被问了什么、最后一步或回答、现在在做什么（压缩、等重试也写），每 2 秒重读；等你确认权限或回答的单独一行。点开是它的终端页，盖在名片上，返回回到名片
+  - 一轮出错结束时有 `Retry`：发之前重读群和终端，还是按下时的那次失败、同一个会话、正闲着才发 `continue`；换了 Mac 不发。同一次失败只发一次，没收到回音的写明未能确认，关掉名片再开也不重发；群里读到这次失败过去了才清掉
+  - 盖在上面的页按系统返回，原来会被下面那页接走（名片悄悄退回成员列表）；页内的返回现在只在自己是最上面一页时才管（`PageBackHandler`），Files 和看板同样改了
+  - 模拟器走过（临时服务、假 agent、编的记录）：批准权限、出错后 Retry、agent 卡住、服务没回音；两种外观，320dp 加 200% 字号。没在真机上试，换 Mac 只有单元测试
 - **演示屏幕**：同 iPhone 的 `-uiDemo YES -uiDemoScreen <名字>`，这里是 `adb shell am start -n com.agentswitch.android/.MainActivity --ez uiDemo true --es uiDemoScreen <名字>`（只在调试版），名字相同；`--es appearance classic` 看经典外观；`--es uiDemoScreen design` 是全部公共零件一页。
 - **拿一个随手可丢的服务来试**：`packages/android-app/scripts/e2e-service.sh` 用 Mac 应用里打包的运行时起一个服务——临时目录、非默认端口、**自己的 HOME**——打印配对链接。`FAKE_AGENT=1` 时 `claude` 是 daemon 测试里的替身，可以开终端、要权限，不调用任何模型。HOME 必须是临时的：服务启动时会往 HOME 下各 agent 自己的配置里写东西（比如 Codex 的 hook 信任哈希），也会把 HOME 里的文件开放给配对的手机；第一次沿用 iPhone 端到端脚本的做法用了真实的 HOME，用户的 `~/.codex/config.toml` 就被写了一次（装着的那个服务下次开 Codex 终端时会改回去）。`../ios-app/scripts/e2e-live.sh` 仍是原来的做法，没有动。
 - **装到手机上**：装 `release` 这一种（`./gradlew :app:assembleRelease`）：不可调试，所以界面比调试版顺；没有开代码压缩。**签名**（2026-11-12）：构建机器上有发布密钥时用它——`packages/android-app/keystore.properties`（不入库）里写密钥库的位置、口令与别名，或者同样四项从环境变量给（`AGENTSWITCH_ANDROID_KEYSTORE` 等，给发布任务用）；都没有时退回构建机器自己的调试密钥，谁都还能构建。密钥本身放在仓库之外，丢了就再也发不出能覆盖安装的更新。签名不同的包不能互相覆盖：换密钥、换机器构建的包，装之前要先卸载，配对随之失效。开启“USB 调试”后 `adb install`，或者把 APK 拷到手机上点开（三星手机要先关掉“自动拦截”才能装商店以外的应用）。演示屏幕与自检页只在调试版里。换一台机器构建的包签名不同，装之前要先卸载，配对随之失效。步骤在 `packages/android-app/README.md`。

@@ -1,6 +1,6 @@
 package com.agentswitch.android.rooms
 
-import androidx.activity.compose.BackHandler
+import com.agentswitch.android.PageBackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -79,12 +79,12 @@ fun RoomTasksSheet(model: RoomPageModel, opening: Int? = null, adding: Boolean =
     val detail = model.detail
     val shown = open
     if (writing) {
-        BackHandler { writing = false }
+        PageBackHandler { writing = false }
         NewTaskPage(model, back = { writing = false })
         return
     }
     if (shown != null) {
-        BackHandler { open = null }
+        PageBackHandler { open = null }
         TaskPage(model, shown, back = { open = null }, openTopic = { openTaskTopic(nav, model, it) })
         return
     }

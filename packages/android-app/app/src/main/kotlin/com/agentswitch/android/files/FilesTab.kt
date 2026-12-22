@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.activity.compose.BackHandler
+import com.agentswitch.android.PageBackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -207,7 +207,7 @@ fun TerminalChooser(picks: List<MacPick>, session: FilesSession, onDelivered: ()
             ),
         )
     }
-    BackHandler { session.choosing = null }
+    PageBackHandler { session.choosing = null }
     // `filessensitive`: the question, as choosing the first terminal would ask it.
     val demoScreen = if (LocalDemo.current) LocalDemoScreen.current else null
     LaunchedEffect(Unit) {

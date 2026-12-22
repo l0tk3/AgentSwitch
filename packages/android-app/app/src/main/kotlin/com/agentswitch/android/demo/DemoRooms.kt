@@ -23,7 +23,13 @@ import com.agentswitch.kit.api.RoomSummary
 import com.agentswitch.kit.api.RoomTask
 import com.agentswitch.kit.api.RoomTaskCounts
 import com.agentswitch.kit.api.RoomTopicInfo
+import com.agentswitch.kit.api.RecordItem
+import com.agentswitch.kit.api.RecordStep
 import com.agentswitch.kit.api.SeatCard
+import com.agentswitch.kit.api.TerminalActivity
+import com.agentswitch.kit.api.TerminalInfo
+import com.agentswitch.kit.api.TerminalPermission
+import com.agentswitch.kit.api.TerminalStatus
 
 /**
  * The Rooms tab's sample rooms (docs/chatroom-v0.md §9, §10), for looking at the screens with no Mac: `rooms` (the
@@ -77,6 +83,42 @@ object DemoRooms {
             card = SeatCard(agent = "claude-code", name = "docs", cwd = "$repo/docs", model = "claude-sonnet-4-6", mode = "default"),
         ),
     )
+
+    /**
+     * The first member's turn on its card (`roomcard`), as it failed (`roomturnfailed`) or waits for a permission
+     * (`roomturnasks`): its terminal, and its record's items.
+     */
+    fun turn(handle: String, screen: String?): Pair<TerminalInfo, List<RecordItem>>? {
+        if (handle != "daemon") return null
+        fun ago(seconds: Int): Long = System.currentTimeMillis() - seconds * 1000L
+        val failed = screen == "roomturnfailed"
+        val asks = screen == "roomturnasks"
+        val info = TerminalInfo(
+            id = "a1b2c3d4", harness = "claude-code", cwd = "$repo/packages/daemon", name = "daemon",
+            status = if (failed) TerminalStatus.Idle else if (asks) TerminalStatus.Waiting else TerminalStatus.Working,
+            createdAt = ago(3600), lastOutputAt = ago(2), agentSessionId = "s-daemon",
+            permissions = if (asks) listOf(TerminalPermission(id = "p1", tool = "Bash", summary = "Bash: npm publish --tag next", at = ago(20))) else emptyList(),
+            activity = if (failed || asks) null else TerminalActivity(tool = "Bash", target = "npm test -- login", note = "Run the login tests"),
+            statusSince = ago(if (failed) 30 else 74),
+        )
+        val items = listOfNotNull(
+            RecordItem(id = "900", kind = RecordItem.Kind.Answer, at = ago(400), text = "接口定了，可以开始了。"),
+            RecordItem(id = "1000", kind = RecordItem.Kind.User, at = ago(80), text = "@daemon 密码错误五次后锁十分钟，手机上该显示什么？顺便补上测试。"),
+            RecordItem(id = "1100", kind = RecordItem.Kind.Work, at = ago(76), seconds = if (failed) 41 else 0, steps = listOf(
+                RecordStep(kind = RecordStep.Kind.Read, text = "packages/daemon/src/api/login.ts"),
+                RecordStep(kind = RecordStep.Kind.Edit, text = "packages/daemon/src/api/login.ts", added = 6, removed = 1),
+                RecordStep(kind = RecordStep.Kind.Edit, text = "packages/daemon/tests/login.test.ts", added = 24, removed = 0),
+            )),
+            if (failed) null else RecordItem(id = "1200", kind = RecordItem.Kind.Answer, at = ago(20), text = "锁住时返回 423 和 `retryAfter`，页面按它写还要等几分钟。正在跑测试。"),
+        )
+        return info to items
+    }
+
+    /** [detail] with that member's last turn failed (`roomturnfailed`). */
+    val failedDetail: RoomDetail
+        get() = detail.copy(seats = detail.seats.map {
+            if (it.handle == "daemon") it.copy(stateName = "idle", failed = RoomSeat.Failed(at = ago(1), line = "API Error: 529 overloaded_error")) else it
+        })
 
     private val tasks = listOf(
         RoomTask(n = 1, title = "定登录接口", stateName = "done", owner = "daemon", topic = 40, by = RoomSeat.you, createdAt = ago(280), updatedAt = ago(200), note = "接口写在 api.md：POST /login，返回 token 和过期时间"),
