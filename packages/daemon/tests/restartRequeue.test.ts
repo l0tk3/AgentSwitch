@@ -1,4 +1,4 @@
-// Review #4080's cases (its review4076.test.ts): a terminal that goes busy again while its restart is under way waits again.
+// Review #4080's and #4081's cases (review4076/review4079.test.ts): a terminal that goes busy again while its restart is under way waits again; one that changed session does not.
 /** An agent updated while its terminals still run the old build (user #4059): they are said to be `outdated`, and
  *  `POST /terminals/restart` ends each one at rest and goes on with the same session under the same profile and
  *  mode on the build there is now; a busy one waits until it rests. */
@@ -118,4 +118,24 @@ for(const now of [false,true])it("going busy in the first check, now="+now,async
  await hook(id,"Stop",{session_id:"one"});
  if(!now) await expect.poll(()=>host.get(id),{timeout:3000}).toBeNull();
  else expect(host.get(id)).toBeTruthy();
+});
+it("a session change while checking its proxy is not a busy retry",async()=>{
+ let callback=async()=>{};
+ const {host,w,open,call,hook,state,launches}=await setUp(()=>callback());
+ const profile=w.store.create("claude-code","profile","subscription").id;
+ const id=await open("one",{profile,allowContextTransfer:true});
+ w.store.setProxy("claude-code",profile,{server:"http://localhost:8888"});
+ state.build="3";
+ await hook(id,"UserPromptSubmit",{session_id:"one",prompt:"start"});
+ expect((await call("/terminals/restart",{ids:[id],confirmed:true})).results[0].pending).toBe(true);
+ callback=async()=>{
+  callback=async()=>{};
+  await hook(id,"SessionStart",{session_id:"two",source:"resume"});
+  await hook(id,"UserPromptSubmit",{session_id:"two",prompt:"go"});
+ };
+ await hook(id,"Stop",{session_id:"one"});
+ await expect.poll(()=>host.get(id)?.agentSessionId).toBe("two");
+ await expect.poll(async()=> (await call("/terminals/restart",{ids:[],confirmed:true})).status).toBe(200);
+ expect(launches.length).toBe(1);
+ expect(host.get(id)?.restartPending).toBeUndefined();
 });
