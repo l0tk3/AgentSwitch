@@ -170,6 +170,8 @@ object Demo {
         "settings", "mac", "offlinemac", "sessions", "transcript", "transcriptfiles", "proxies", "clash", "clashservice",
         "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile",
         "passwords", "password", "passwordedit", "licenses", "license",
+        // Settings › Rooms on Mac (lead #4153): Wait for Unsent Text on, off, a Mac without it; Safeguard Rewind's page.
+        "roomsettings", "roomsettingsoff", "roomsettingsold", "safeguardrewind",
     )
     private val terminalPageScreens = setOf(
         "terminal", "terminalsealed", "terminalslash", "terminalclose", "terminalkeyboard", "terminalquestion", "terminallink", "terminalpath",

@@ -64,6 +64,7 @@ sealed class SettingsRoute(val key: String) {
     data object Sessions : SettingsRoute("settings/sessions")
     data class Session(val summary: SessionSummary) : SettingsRoute("settings/session/${summary.id}")
     data object Voice : SettingsRoute("settings/voice")
+    data object SafeguardRewind : SettingsRoute("settings/safeguardrewind")
     data object Licenses : SettingsRoute("settings/licenses")
     data class LicenseText(val text: String) : SettingsRoute("settings/license/$text")
 }
@@ -200,6 +201,7 @@ internal fun RouteContent(route: SettingsRoute) {
         SettingsRoute.Sessions -> SessionsView()
         is SettingsRoute.Session -> com.agentswitch.android.terminals.SessionTranscriptView(route.summary)
         SettingsRoute.Voice -> SpeechVoiceView()
+        SettingsRoute.SafeguardRewind -> SafeguardRewindPage()
         SettingsRoute.Licenses -> OpenSourceLicensesView()
         is SettingsRoute.LicenseText -> LicenseTextView(route.text)
     }

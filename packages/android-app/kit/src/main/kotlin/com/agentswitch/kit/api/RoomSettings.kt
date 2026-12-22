@@ -1,0 +1,88 @@
+package com.agentswitch.kit.api
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+
+// The rooms' own settings on the Mac, one for all its rooms (`GET`/`PUT /rooms/settings`; docs/chatroom-v0.md, lead
+// #2291, #4153): when a member Claude's safeguard flagged goes back (user #2286), and whether messages wait while an
+// agent's input box holds text not sent (user #4150). The iPhone's `RoomSettings.swift`.
+
+/**
+ * `safeguardRewind`: a word this app does not know is the Mac's default (`stop`). `holdForDraft`: null from a Mac
+ * before it — then there is no switch for it.
+ */
+@Serializable(with = RoomSettingsSerializer::class)
+data class RoomSettings(val safeguardRewind: SafeguardRewind = SafeguardRewind.Stop, val holdForDraft: Boolean? = null) {
+    /**
+     * When a member Claude's safeguard flagged goes back to before the room's message it was answering: once the
+     * safeguard has stopped its reply (`stop`, the Mac's default), or as soon as Claude Code falls back to another model
+     * on the flag (`fallback`), going on with the model it had.
+     */
+    enum class SafeguardRewind(val raw: String) {
+        Stop("stop"), Fallback("fallback");
+
+        /** Its word, as the iPhone's and the Mac's pages say it. */
+        val word: String get() = when (this) { Stop -> "After Stop"; Fallback -> "On Fallback" }
+
+        /** What it does, as the Mac's room page says it. */
+        val says: String get() = when (this) {
+            Stop -> "群成员的 Claude Code 被 safeguard 拦下这一轮之后，退回到它在回的那条群消息之前，那条消息不再送给它（默认）"
+            Fallback -> "群成员的 Claude Code 一因 safeguard 自动换模型，就停下并退回到它在回的那条群消息之前，用换之前的模型接着做；换不了模型的照旧在拦下之后退回"
+        }
+
+        companion object {
+            fun of(raw: String?): SafeguardRewind = entries.firstOrNull { it.raw == raw } ?: Stop
+        }
+    }
+
+    /** One setting changed: only it is sent, so that what another device changed just now is not written over (lead #4153). */
+    sealed class Change {
+        data class Rewind(val to: SafeguardRewind) : Change()
+        data class HoldForDraft(val on: Boolean) : Change()
+
+        internal val body: JsonObject get() = when (this) {
+            is Rewind -> JsonObject(mapOf("safeguardRewind" to JsonPrimitive(to.raw)))
+            is HoldForDraft -> JsonObject(mapOf("holdForDraft" to JsonPrimitive(on)))
+        }
+
+        /** Whether `settings` already are so (nothing to send). */
+        fun isIn(settings: RoomSettings): Boolean = when (this) {
+            is Rewind -> settings.safeguardRewind == to
+            is HoldForDraft -> settings.holdForDraft == on
+        }
+    }
+
+    companion object {
+        /** Wait for Unsent Text (lead #4153). */
+        const val holdWord = "Wait for Unsent Text"
+
+        /** The sentence under it, for the way it is. */
+        fun holdSays(on: Boolean): String =
+            if (on) "Messages wait while an agent's input box has text you haven't sent."
+            else "Messages are typed in right away. Text you haven't sent goes out with them."
+    }
+}
+
+internal object RoomSettingsSerializer : ObjectReader<RoomSettings>("RoomSettings") {
+    override fun read(o: JsonObject) = RoomSettings(
+        safeguardRewind = RoomSettings.SafeguardRewind.of(o.lenientString("safeguardRewind")),
+        holdForDraft = (o["holdForDraft"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull,
+    )
+}
+
+/**
+ * The rooms' settings; null from a Mac before them (404: it has none). Read by itself (review #2333): one shared with a
+ * reading begun before a change would answer with what was there before it.
+ */
+suspend fun AgentSwitchAPI.roomSettings(): RoomSettings? =
+    try {
+        get(listOf("rooms", "settings"), RoomSettings.serializer(), alone = true)
+    } catch (e: APIError.Http) {
+        if (e.status == 404) null else throw e
+    }
+
+/** One setting changed, alone; the settings as the Mac now has them. */
+suspend fun AgentSwitchAPI.setRoomSetting(change: RoomSettings.Change): RoomSettings =
+    send("PUT", listOf("rooms", "settings"), change.body, JsonObject.serializer(), RoomSettings.serializer())

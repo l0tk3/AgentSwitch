@@ -156,6 +156,9 @@ class AppModel(
     /** Chat Room's rooms on the Mac shown (docs/chatroom-v0.md). */
     val rooms = com.agentswitch.android.rooms.RoomsStore(scope) { api }
 
+    /** The rooms' settings on the Mac shown (Settings › Rooms on Mac; lead #2291, #4153), kept past the page. */
+    val roomSettings = com.agentswitch.android.settings.RoomSettingsHolder(scope) { session }
+
     /** What the user sent and waits goes once the connection says it can (an address again, a network again). */
     private val outboxWakes = OutboxWakes { rooms.outbox.connected() }
 

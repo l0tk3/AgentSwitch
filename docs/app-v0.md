@@ -387,6 +387,11 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
   - 审计 #4116：预览用的是当时那台 Mac 的连接，确认时却重取当前连接，中途切了 Mac 会把 A 的清单发给 B。现在问到的清单记着问的是哪台（连接和 `model.session`，kit 的 `RestartAsked`、`RestartFlow`）：切换后回来的清单、提示、结果都丢掉，开着的框也收起，确认时再核一次，不是同一台就什么都不发
   - Kit：`TerminalInfo` 读 `outdated`、`restartPending`（旧 Mac 没有就是 false）；`TerminalRestart.kt` 的 `restartPlan`、`restartTerminals`、`cancelRestart`、`toRestart`、`RestartPlan.within`、`RestartFlow` 和 `RestartWords`。测试 `TerminalRestartTests` 6 条（字段、请求和回答照服务端的样子、只问数到的且只确认问到的、长清单连跳过原因和多条失败完整、问 A 的清单切到 B 后确认 B 零请求、确认框和失败的文字）
   - 模拟器（演示 `terminalsoutdated`、`terminalrestart`、`terminalrestartmenu`、`terminalrestartlong`、`terminalrestartfailed`，两种外观）：411dp 100%，320dp 130%、200%；没有旧版标记的行和改前逐像素比过，只有动画处不同。**没验证**：连真 Mac 点一次重启（要一个真的旧版终端）
+- **设置 › Rooms on Mac**（2026-12-22，用户 #4150，lead #4153；照 iPhone 的 `RoomsSettingsSection`）：安卓原来没有群聊在 Mac 上的设置，Safeguard Rewind（用户 #2286）当时只做了 iPhone 和 Mac。现在设置里 Rooms 下面多一节 Rooms on Mac：`Safeguard Rewind`（点进去 After Stop / On Fallback，各带 Mac 那边的说明）和 `Wait for Unsent Text` 开关，开关下面按开关说 `Messages wait while an agent's input box has text you haven't sent.` 或 `Messages are typed in right away. Text you haven't sent goes out with them.`。一台 Mac 一份，管它所有的群
+  - 接口：`GET /rooms/settings` 读（单独读，不和别的读合并）；改哪个只 `PUT` 哪个字段（`{"holdForDraft": false}` 或 `{"safeguardRewind": "fallback"}`），不把整份写回。老 Mac 没有这个接口（404）整节不显示；有接口没有 `holdForDraft` 只不显示开关
+  - `RoomSettingsHolder`（app，放在 `AppModel` 上，页面重建也还在）：一台 Mac 一次只改一项，改的过程中两项都不能点；回来的结果只在问的那一轮（`model.session`）、而且之后没再问过这台时才收；回到这台 Mac 再读时先等还在路上的那次改完
+  - Kit：`RoomSettings.kt`（`RoomSettings`、`Change`、`roomSettings`、`setRoomSetting`）。测试 `RoomSettingsTests` 3 条（读、老 Mac 没有开关、只发改的那项、404、文字），app 的 `RoomSettingsHolderTest` 3 条（一次一项、切 Mac 不显示别台的结果、再读等改完、失败照说）
+  - 模拟器（演示 `roomsettings`、`roomsettingsoff`、`roomsettingsold`、`safeguardrewind`，两种外观）：点开关，下面的话跟着换；进 Safeguard Rewind 选 On Fallback，返回后那一行跟着变。**没验证**：连真 Mac 改（服务端 `holdForDraft` 还没写）
 - **桌面小组件 Channels**（2026-11-27，用户 #763：安卓小组件也做一下；对照 iPhone 的同名小组件，§5）：
   - 显示与 iPhone 相同：每个频道一行——频道名（调度台前面一个 `◆`，像素外观普通频道前 `#`，暂停的后面 `‖`）、最后一句是谁说的和它的第一行、多久以前、没看的条数（点名你的琥珀色）、等你处理的件数；头上是等你的总数。点某一行打开那个房间（`agentswitch://room/<id>`），点别处打开 Rooms 列表（`agentswitch://rooms`）。
   - 尺寸：可以随意拉伸，放下时 4×2。窄的（宽不到 180 dp）只放一个频道、给它三行字；宽的按高度放得下几行就几行（一行约 52 dp），最多 8 行（`channelsRows`，有测试）。

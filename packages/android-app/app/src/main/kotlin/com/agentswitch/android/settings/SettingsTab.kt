@@ -95,6 +95,7 @@ fun SettingsTab() {
             "passwordedit" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords(); proxyNav.openPassword("d1"); proxyNav.openPasswordForm("d1") }
             // About › 开源许可, and the Apache License's text.
             "licenses" -> open(SettingsRoute.Licenses)
+            "safeguardrewind" -> open(SettingsRoute.SafeguardRewind)
             "license" -> { open(SettingsRoute.Licenses); open(SettingsRoute.LicenseText("Apache-2.0")) }
         }
     }
@@ -130,6 +131,7 @@ fun SettingsTab() {
         }
         AppearanceSection()
         RoomsSection()
+        if (connected || demo) MacRoomsSection(open)
         // Profiles (user #888: 在移动设备上管理配置): each agent's, and what each has installed (ProfilesScreen.kt).
         if (connected) FormSection {
             NavRow("Profiles", first = true, monoValue = false) { proxyNav.openProfiles() }
