@@ -16,8 +16,8 @@ describe("poke", () => {
   const hosts: TerminalHost[] = [];
   afterEach(() => { for (const h of hosts.splice(0)) h.closeAll(); });
 
-  async function atWork(): Promise<{ host: TerminalHost; id: string; events: TerminalEvent[]; sent: string[] }> {
-    const host = new TerminalHost({ launcher });
+  async function atWork(o: { titleRestMs?: number } = {}): Promise<{ host: TerminalHost; id: string; events: TerminalEvent[]; sent: string[] }> {
+    const host = new TerminalHost({ launcher, ...o });
     hosts.push(host);
     const { id } = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
     const events: TerminalEvent[] = [];
@@ -44,6 +44,21 @@ describe("poke", () => {
     expect(written(events)).not.toContain("poke-words");
   }, 15_000);
 
+  it("is given as soon as Claude Code's title says it stopped, not after the whole wait (user #4189)", async () => {
+    const { host, id, sent } = await atWork({ titleRestMs: 100 });
+    host.write(id, "title ◐ Login\r");
+    await until(() => host.get(id)!.title === "Login");
+    sent.length = 0;
+    const began = Date.now(), poked = host.poke(id, "poke-words", { stepMs: 40, waitMs: 6000 });
+    // What Claude Code does on the Esc: no hook, its title at rest.
+    host.write(id, "\r");   // the stand-in reads lines: the Esc alone on one
+    host.write(id, "title ✳ Login\r");
+    host.write(id, "suggest Ask anything\r");
+    expect(await poked).toEqual({ given: true });
+    expect(Date.now() - began).toBeLessThan(3000);
+    expect(sent.at(-1)).toContain("poke-words");
+  }, 15_000);
+
   it("is not given over a draft in its input, not even its Esc (user #3972)", async () => {
     const { host, id, sent } = await atWork();
     host.write(id, "typed a-draft\r");
@@ -51,5 +66,14 @@ describe("poke", () => {
     sent.length = 0;
     expect(await host.poke(id, "poke-words", { stepMs: 40, waitMs: 300 })).toEqual({ given: false, why: "它的输入框里有没发出的字" });
     expect(sent.join("")).toBe("");
+  }, 15_000);
+
+  it("says there is no input when learning its commands has just been stopped and none is drawn (review #4272)", async () => {
+    const host = new TerminalHost({ launcher });
+    hosts.push(host);
+    const { id } = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
+    await until(() => host.get(id)!.title === "fake agent");
+    Object.assign((host as unknown as { sessions: Map<string, object> }).sessions.get(id)!, { learning: true, learnCut: true });
+    expect(await host.poke(id, "poke-words", { stepMs: 5, waitMs: 20 })).toEqual({ given: false, why: "屏幕上没看到它的输入框" });
   }, 15_000);
 });

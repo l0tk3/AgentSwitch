@@ -2623,7 +2623,7 @@ export class TerminalHost {
     if (setup) return SAY_BLOCK_REASONS.setup;
     const input = this.inputStatus(s);
     if (input === "empty") return null;
-    if (s.learning) return SAY_BLOCK_REASONS.learning;
+    if (s.learning && !learned) return SAY_BLOCK_REASONS.learning;
     // What is typed in its input holds a message back again (user #3972, after #3903 took it out): the message would be
     // entered with the user's unsent words. No input on its screen too — Codex's `!` shell would run it as a command.
     if (input === "missing") return SAY_BLOCK_REASONS.noInput;
@@ -2666,7 +2666,9 @@ export class TerminalHost {
   /** Claude Code at work by its state, at rest on its own screen — its turn's end was lost (user #878: a member at
    *  rest was never given what the room wrote it, the room saying it would get it when its turn ended): no working line
    *  (`workingOnScreen`), nothing in its input, nothing asked of the user, no list, for `RESTING_MS` running, its state
-   *  having said "working" for longer than that. Then its state is put right (idle) and true. Asked every little while
+   *  having said "working" for longer than that. Then its state is put right (idle) and true. The last resort: a turn
+   *  stopped with Esc is known by its title (`titleRestLooks`), any other by its Stop hook; this is for a hook lost while
+   *  the service started again, and a title switched off. Asked every little while
    *  by the rooms' delivery; each look that does not see it at rest starts the count again. */
   restingOnScreen(id: string): boolean {
     const s = this.sessions.get(id);
