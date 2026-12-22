@@ -692,8 +692,16 @@ fun TerminalsTab() {
         val list = store.terminals.takeIf { store.list != null } ?: return@LaunchedEffect
         when (demoScreen) {
             "terminalrestart" -> {
+                // As the Mac sorts them: at rest now, or busy (working, waiting for you) until it rests.
+                val older = list.filter { it.outdated }
+                fun busy(t: TerminalInfo) = when {
+                    t.status == TerminalStatus.Working -> "Working"
+                    t.status == TerminalStatus.Waiting || t.permissions.isNotEmpty() -> "Waiting for you"
+                    else -> null
+                }
                 val plan = RestartPlan(
-                    restarts = list.filter { it.outdated && !it.restartPending && it.status != TerminalStatus.Working }.map { RestartPlan.Item(it.id, it.name) },
+                    restarts = older.filter { busy(it) == null }.map { RestartPlan.Item(it.id, it.name) },
+                    waits = older.mapNotNull { t -> busy(t)?.let { RestartPlan.Item(t.id, t.name, "busy", it) } },
                     skipped = listOf(RestartPlan.Item("x", "Pi 草稿", "acp", "Driven over ACP")),
                     confirm = "Each one is ended and goes on with the same conversation on the version installed now; busy ones are restarted once they rest",
                 )
