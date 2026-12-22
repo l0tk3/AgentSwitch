@@ -1664,18 +1664,28 @@ final class RoomsModel {
 
     func dismissCarrying() { carrying = nil }
 
-    /// The room on screen as one zip archive, saved where the user says.
+    /// The room on screen as one zip archive, saved where the user says. The panel is not waited for: asked from a
+    /// question (`Export First…`), that one closes under it.
     func exportRoom() {
         guard !demo, let id = selected, let name = room?.room.name else { return }
+        let api = client()
         let panel = NSSavePanel()
         panel.nameFieldStringValue = RoomCarry.archiveName(name)
         panel.allowedContentTypes = [.zip]
         panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        panel.begin { answer in
+            MainActor.assumeIsolated {
+                guard answer == .OK, let url = panel.url else { return }
+                self.export(id, named: name, to: url, by: api)
+            }
+        }
+    }
+
+    private func export(_ id: String, named name: String, to url: URL, by api: DaemonClient) {
         carrying = ("正在导出“\(name)”…", true)
         Task {
             do {
-                let data = try await client().exportRoom(id)
+                let data = try await api.exportRoom(id)
                 try data.write(to: url, options: .atomic)
                 carrying = ("已导出到 \(url.path(percentEncoded: false))（\(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file))）。在另一个节点上用 File › Import Channel… 导入。", false)
             } catch { carrying = nil; problem = "导出失败：\(Self.say(error))" }
