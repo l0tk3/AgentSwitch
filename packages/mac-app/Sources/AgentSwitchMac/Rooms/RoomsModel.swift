@@ -14,7 +14,9 @@ final class RoomsModel {
     /// being changed.
     enum Sheet: Equatable { case new, add, edit, notes, tasks, files, models, avatar, words, thinking }
 
-    @ObservationIgnored var client: () -> DaemonClient = { fatalError("no client") }
+    @ObservationIgnored var client: () -> DaemonClient = { fatalError("no client") } { didSet { hasClient = true } }
+    /// The page has said whose rooms these are. Its task does, and a task of a view inside it may run before that one.
+    @ObservationIgnored private(set) var hasClient = false
     /// A made-up page for the design preview: shown as it is, the service never asked.
     @ObservationIgnored var demo = false
     /// The rooms are this Mac's own: a file's path is one this Mac has, so files can be picked and shown in Finder.
@@ -639,7 +641,8 @@ final class RoomsModel {
     var attentionCount: Int { rooms.reduce(0) { $0 + $1.attention } }
 
     func loadAttention() async {
-        guard !demo else { return }
+        // Before the page's own task (the preview crashed there): asked again when the rooms read say something waits.
+        guard !demo, hasClient else { return }
         if let items = try? await client().roomAttention() { attention = items }
     }
 
