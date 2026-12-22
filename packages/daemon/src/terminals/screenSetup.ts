@@ -45,9 +45,14 @@ const SETUP: ReadonlyMap<string, { readonly screens: readonly SetupScreen[]; rea
     screens: [
       {
         all: [
-          /Welcome\s+to\s+pi,\s+the\s+minimal\s+coding\s+agent\./i,
-          /Opt-in\s+to\s+anonymous\s+usage\s+data\s+sharing\?/i,
-          /Share\s+anonymous\s+usage\s+data/i,
+          /^\s*→\s+Share\s+anonymous\s+usage\s+data\s*\n\s+Don't\s+share\s*$/im,
+          /↑↓\s+navigate\s+\S+\s+finish\s+\S+\s+skip\s+setup/i,
+        ],
+      },
+      {
+        all: [
+          /^\s+Share\s+anonymous\s+usage\s+data\s*\n\s*→\s+Don't\s+share\s*$/im,
+          /↑↓\s+navigate\s+\S+\s+finish\s+\S+\s+skip\s+setup/i,
         ],
       },
     ],
