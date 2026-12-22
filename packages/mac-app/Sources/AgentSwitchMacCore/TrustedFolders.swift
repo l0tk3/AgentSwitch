@@ -69,9 +69,9 @@ public extension DaemonClient {
     /// `GET /settings/trusted-folders/check?cwd=&harness=` (local only): is the folder trusted already, and may it be;
     /// with the agent, whether it was trusted in that agent's own records too (`listed`).
     func trustCheck(_ cwd: String, harness: String? = nil) async throws -> TrustCheck {
-        var q = URLComponents()
-        q.queryItems = [URLQueryItem(name: "cwd", value: cwd)] + (harness.map { [URLQueryItem(name: "harness", value: $0)] } ?? [])
-        return try decode(TrustCheck.self, try await call("GET", "/settings/trusted-folders/check?\(q.percentEncodedQuery ?? "")"))
+        // Not URLComponents: it leaves a `+` as it is, which the service reads as a space (review #4220: C++ was asked as C).
+        let agent = harness.map { "&harness=\(Self.query($0))" } ?? ""
+        return try decode(TrustCheck.self, try await call("GET", "/settings/trusted-folders/check?cwd=\(Self.query(cwd))\(agent)"))
     }
 }
 

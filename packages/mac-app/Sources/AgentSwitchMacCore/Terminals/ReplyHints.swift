@@ -127,8 +127,6 @@ extension DaemonClient {
     /// The files of a terminal's folder that `query` may mean, best first.
     public func terminalFiles(id: String, query: String) async throws -> [String] {
         struct Reply: Decodable { let files: [String] }
-        var parts = URLComponents()
-        parts.queryItems = [URLQueryItem(name: "q", value: query)]
-        return try JSONDecoder().decode(Reply.self, from: try await call("GET", "/terminals/\(Self.segment(id))/files?\(parts.percentEncodedQuery ?? "")")).files
+        return try JSONDecoder().decode(Reply.self, from: try await call("GET", "/terminals/\(Self.segment(id))/files?q=\(Self.query(query))")).files
     }
 }

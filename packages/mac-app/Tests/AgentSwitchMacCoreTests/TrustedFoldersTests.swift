@@ -62,4 +62,22 @@ final class TrustedFoldersTests: XCTestCase {
         let left = try JSONSerialization.jsonObject(with: JSONEncoder().encode(NewTerminalRequest(harness: "codex", cwd: "~/p"))) as? [String: Any]
         XCTAssertNil(left?["trust"])
     }
+
+    /// Review #4220: a `+` left as it is reads as a space in the service, so `/demo/C++` was checked as `/demo/C`.
+    func testAPathIsAskedWhole() async throws {
+        let sent = SentQueries()
+        let client = DaemonClient(port: 1, transport: sent)
+        _ = try await client.trustCheck("/demo/C++ & 示例", harness: "codex")
+        _ = try? await client.terminalFiles(id: "t1", query: "a+b")
+        let queries = await sent.queries
+        XCTAssertEqual(queries, ["cwd=/demo/C%2B%2B%20%26%20%E7%A4%BA%E4%BE%8B&harness=codex", "q=a%2Bb"])
+    }
+}
+
+private actor SentQueries: HTTPTransport {
+    private(set) var queries: [String] = []
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        queries.append(request.url?.query(percentEncoded: true) ?? "")
+        return (Data(#"{"trusted":true,"allowed":true,"listed":false,"files":[]}"#.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
 }
