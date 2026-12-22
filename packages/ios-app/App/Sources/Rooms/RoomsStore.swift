@@ -768,6 +768,14 @@ final class RoomPageModel {
 
     @ObservationIgnored private var deedSeen = 0
 
+    /// A deed ended: this page read again, then the list, both of the Mac it was asked of (`call`, taken before the first
+    /// wait): another one shown meanwhile is not told of this one's rooms (review #4665).
+    func ended(_ deed: RoomDeed?, call: MacCall?, in rooms: RoomsStore) async {
+        guard let call, call.isNow else { return }
+        await ended(deed, api: call.api)
+        await rooms.refresh(call.api, ticket: call.ticket)
+    }
+
     /// One of the room's deeds ended (`RoomDeeds`): the messages it deleted are so here — above the room's last ones no
     /// read reaches them, and a read asked before would bring their words back (review #3055) — none are chosen any
     /// more, and the room is read whole, whatever it came to.

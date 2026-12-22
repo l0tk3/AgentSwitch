@@ -1183,11 +1183,8 @@ private struct RoomDeedBoxes: ViewModifier {
             }
             .onChange(of: app.rooms.deeds.of(model.id), initial: true) { _, deed in
                 guard deed?.running == false, app.profile?.fingerprint == model.mac else { return }
-                let api = app.api
-                Task {
-                    await model.ended(deed, api: api)
-                    await app.rooms.refresh(api)
-                }
+                let call = app.macCall
+                Task { await model.ended(deed, call: call, in: app.rooms) }
             }
     }
 }
