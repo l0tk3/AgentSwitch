@@ -115,7 +115,8 @@ const ModelId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,199}$/, "not
 /** A session id goes after `--resume` / `resume` / `--session`: likewise never one that could read as a flag. */
 const SessionId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/, "not a session id");
 const Effort = z.string().regex(EFFORT, "not a level");
-const NewTerminal = z.object({ harness: z.enum(TERMINAL_HARNESSES), cwd: z.string().min(1).max(4096), profile: z.string().regex(/^[a-z0-9]{6,16}$|^default$/).optional(), model: ModelId.optional(), effort: Effort.optional(), mode: z.enum(PERMISSION_MODES).optional(), cols: Size.cols.optional(), rows: Size.rows.optional() });
+const NewTerminal = z.object({ harness: z.enum(TERMINAL_HARNESSES), cwd: z.string().min(1).max(4096), profile: z.string().regex(/^[a-z0-9]{6,16}$|^default$/).optional(), model: ModelId.optional(), effort: Effort.optional(), mode: z.enum(PERMISSION_MODES).optional(), cols: Size.cols.optional(), rows: Size.rows.optional(),
+  /** False: the folder is not trusted by being opened here (user #501, #4186: the box unticked); the agent asks. */ trust: z.boolean().optional() });
 const ResumeTerminal = NewTerminal.extend({ agentSessionId: SessionId, title: z.string().max(300).optional(), fork: z.boolean().optional(), allowContextTransfer: z.boolean().optional(), switchFrom: z.string().min(1).max(80).optional() });
 /** `attachments`: a reply's files, each where its placeholder stands in `text` (terminal-v0 §4): one staged with
  *  POST /uploads (`upload`, a phone's, or a picture pasted on the Mac with no file behind it), or one already on this
@@ -646,7 +647,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const mode = carried?.mode ?? body.data.mode;
     const inBatch = Boolean(resumed?.switchFrom && batchMoving.has(resumed.switchFrom));
     try {
-      const info = await host.spawn({ harness: body.data.harness, cwd, ...(profile ? { profile } : {}), ...(signIn ? { signIn: true as const } : {}), ...(model ? { model } : {}), ...(body.data.effort ? { effort: body.data.effort } : {}), ...(agentSessionId ? { resume: agentSessionId, ...(forks ? { fork: forks } : {}) } : {}),
+      const info = await host.spawn({ harness: body.data.harness, cwd, ...(body.data.trust === false ? { trust: false as const } : {}), ...(profile ? { profile } : {}), ...(signIn ? { signIn: true as const } : {}), ...(model ? { model } : {}), ...(body.data.effort ? { effort: body.data.effort } : {}), ...(agentSessionId ? { resume: agentSessionId, ...(forks ? { fork: forks } : {}) } : {}),
         ...(resumed?.title ? { name: resumed.title } : {}), ...(mode ? { mode } : {}),
         ...(provider === CODEX_KEY_PROVIDER && !paid ? { ownProvider: true as const } : {}),
         allowBypass: true,

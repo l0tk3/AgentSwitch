@@ -273,6 +273,12 @@ exit 1
   return { PATH: `${bin}:${path}`, BROWSER: file };
 }
 
+/** The folders trusted for this start: opened with its box unticked (`trust: false`, user #4186), what is trusted only
+ *  by being opened here is not. */
+function trustFor(req: LaunchRequest, list: readonly string[] | TrustList): readonly string[] | TrustList {
+  return req.trust === false && "folders" in list ? { ...list, opened: false } : list;
+}
+
 /** A profile that pays by a key at another vendor's address (user 2026-11-23, `dpsk` at DeepSeek): Claude Code's own
  *  names — Opus, Fable, Sonnet, Haiku, and the small model it uses on its own — are sent there as `claude-…`, which the
  *  address does not serve and quietly answers with its own default. Each is pointed at the profile's model, under that
@@ -388,7 +394,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
           Object.assign(env, quiet);
           return { file, args: ["attach", req.attachedBg], env, hooks: false };
         }
-        if (opts.trustedFolders) pretrust("claude-code", req.cwd, env, opts.trustedFolders());
+        if (opts.trustedFolders) pretrust("claude-code", req.cwd, env, trustFor(req, opts.trustedFolders()));
         const settings = join(dir, "settings.json");
         // In the settings laid over the user's too: an `env` of the user's own settings would win over the process's.
         // A profile that pays by a key (§3.6): Claude Code runs the hook program for it (`apiKeyHelper`, sent as both
@@ -431,7 +437,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // A profile that signs in with an account (docs/profiles-v0.md §6.2): a folder of its own, its sign-in kept in
         // a file there, and OpenAI's own provider whatever the user's config.toml (linked in) names.
         if (req.configHome) env.CODEX_HOME = req.configHome;
-        if (opts.trustedFolders) pretrust("codex", req.cwd, env, opts.trustedFolders());
+        if (opts.trustedFolders) pretrust("codex", req.cwd, env, trustFor(req, opts.trustedFolders()));
         // What is selected on Codex's screen goes to whoever is looking (docs/terminal-v0.md §1 "Codex 里选中的字"):
         // Codex writes the clipboard of the machine it runs on and tells the terminal (OSC 52) only where it takes
         // itself to be reached over SSH — which, seen from another node or a phone, it is.
@@ -566,7 +572,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         env.GROK_DISABLE_AUTOUPDATER = "1";
         // The Chatroom Kit: a table of ours in its config.toml, the terminal named by the environment it starts in.
         opts.grokKit?.(req.configHome);
-        if (opts.trustedFolders) pretrust("grok", req.cwd, env, opts.trustedFolders());
+        if (opts.trustedFolders) pretrust("grok", req.cwd, env, trustFor(req, opts.trustedFolders()));
         const args: string[] = [];
         // The model and the level are configuration of this one start (`GROK_CONFIG`, which Grok lays over its
         // config.toml for the process), not flags: started with `--model` or `--reasoning-effort`, Grok writes them
@@ -596,7 +602,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         if (req.gate) env.AGY_CA_CERT = req.gate.ca;
         // No look for a new version of its own at start (user #460): it starts an updater with every launch.
         env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-        if (opts.trustedFolders) pretrust("agy", req.cwd, env, opts.trustedFolders());
+        if (opts.trustedFolders) pretrust("agy", req.cwd, env, trustFor(req, opts.trustedFolders()));
         // The Chat Room's tools: an entry of ours in its own MCP configuration (agy.ts), looked for now. Its servers
         // get its own environment, the terminal's three variables with it.
         opts.agyMcp?.();

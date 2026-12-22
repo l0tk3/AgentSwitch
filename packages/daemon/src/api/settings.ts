@@ -8,7 +8,7 @@ import { checkCwd } from "./cwdPolicy.js";
 import { issues, parseBody, type ApiDeps } from "./shared.js";
 import { fromNode, remoteCaller } from "../core/caller.js";
 import { defaultWorkdir, expandWorkdir, loadWorkdir, saveWorkdir } from "../files/workdir.js";
-import { loadTrustList, saveTrustList, trustState } from "../terminals/trustedFolders.js";
+import { loadTrustList, saveTrustList, sharedTrust, trustListed, trustState } from "../terminals/trustedFolders.js";
 
 const WorkdirBody = z.object({ path: z.string().min(1).max(1024) });
 const TrustedFoldersBody = z.object({ folders: z.array(z.string().min(1).max(4096)).max(500), only: z.array(z.string().min(1).max(4096)).max(500).optional() });
@@ -87,12 +87,14 @@ export function mountSettings(app: Hono, deps: ApiDeps): void {
       catch (err) { return c.json({ error: (err as Error).message }, 400); }
     });
     // Before a new session (the Mac asks once per folder): is `cwd` trusted already, and may it be trusted at all
-    // (not the home folder, one above it, or /).
+    // (not the home folder, one above it, or /). `listed`: trusted by the user's word already, whatever the box says —
+    // with `harness`, in that agent's own records too (user #4186).
     app.get("/settings/trusted-folders/check", (c) => {
       const path = expandWorkdir((c.req.query("cwd") ?? "").trim());
       if (!path) return c.json({ error: "cwd must be an absolute path" }, 400);
       // Every folder opened here is trusted (user #501): the Mac asks about none it may trust.
-      return c.json(trustState(path, { ...loadTrustList(home), opened: true }));
+      const list = { ...loadTrustList(home), opened: true, shared: () => sharedTrust(home) };
+      return c.json({ ...trustState(path, list), listed: trustListed(path, list, c.req.query("harness")) });
     });
   }
 }

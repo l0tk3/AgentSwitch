@@ -127,6 +127,13 @@ export function trustState(cwd: string, list: TrustList, userHome: string = home
   return { trusted: trustedRootOf(cwd, list.folders) !== null || trustedAlone(cwd, list.only) || (Boolean(list.opened) && allowed), allowed };
 }
 
+/** `cwd` is trusted by the user's word, not only by being opened here: on a list, or in a record of `harness`'s where it
+ *  was said before. Then a start asks nothing, its box ticked or not (user #4186). */
+export function trustListed(cwd: string, list: TrustList, harness?: string): boolean {
+  if (trustedRootOf(cwd, list.folders) !== null || trustedAlone(cwd, list.only)) return true;
+  return (harness === "claude-code" || harness === "codex") && trustedElsewhere(harness, cwd, list.shared?.()[harness] ?? []).length > 0;
+}
+
 /** The names the folder goes by in an agent's own list: as given and resolved (macOS: /tmp is /private/tmp), and its
  *  repository's root when that is inside the trusted folder too. NFC, as Claude Code keys them. */
 export function trustKeys(cwd: string, root: string): string[] {

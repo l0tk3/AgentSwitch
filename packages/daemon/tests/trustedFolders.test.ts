@@ -5,7 +5,11 @@ import { describe, expect, it } from "vitest";
 import { markRemote } from "../src/core/caller.js";
 import { buildDaemon, type DaemonConfig } from "../src/daemon.js";
 import { agentLauncher } from "../src/terminals/launch.js";
-import { claudeConfigFile, loadTrustedFolders, pretrust, sharedTrust, trustState, saveTrustedFolders, trustedElsewhere, trustedRootOf, trustInClaude, trustInCodex, trustRefusal } from "../src/terminals/trustedFolders.js";
+import { Hono } from "hono";
+import type { ApiDeps } from "../src/api/shared.js";
+import { mountTerminals } from "../src/api/terminals.js";
+import { TerminalHost, type LaunchRequest } from "../src/terminals/host.js";
+import { claudeConfigFile, loadTrustedFolders, pretrust, sharedTrust, trustState, saveTrustedFolders, trustedElsewhere, trustedRootOf, trustListed, trustInClaude, trustInCodex, trustRefusal } from "../src/terminals/trustedFolders.js";
 import { TARGETS_PATH } from "./helpers.js";
 
 const temp = () => realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-trust-")));
@@ -259,6 +263,41 @@ describe("trusted folders", () => {
     expect(readFileSync(join(root, "codex-profile/config.toml"), "utf8")).toContain(`[projects.${JSON.stringify(join(root, "work/app"))}]\ntrust_level = "trusted"`);
   });
 
+  it("a start with its box unticked leaves a folder trusted only by being opened here to be asked about; one the user trusted stays trusted (user #4186)", () => {
+    const root = temp();
+    for (const d of ["work/app", "new", "said", "p"]) mkdirSync(join(root, d), { recursive: true });
+    const other = join(root, "other.json");
+    writeFileSync(other, JSON.stringify({ projects: { [join(root, "said")]: { hasTrustDialogAccepted: true } } }));
+    const list = { folders: [join(root, "work")], only: [], opened: true, shared: () => ({ "claude-code": [other] }) };
+    const launch = agentLauncher({ binaries: { "claude-code": "/bin/claude", codex: "/bin/codex", agy: "/bin/agy" }, hookUrl: () => "http://127.0.0.1:1", stateDir: join(root, "state"),
+      env: { PATH: "/usr/bin:/bin", HOME: join(root, "home") }, codexLayer: () => false, trustedFolders: () => list });
+    const start = (cwd: string, trust?: false) => launch({ id: "c1", harness: "claude-code", hookToken: "t", mode: "manual", cwd: join(root, cwd), configHome: join(root, "p"), ...(trust === false ? { trust } : {}) });
+    const marked = () => { try { return Object.keys(JSON.parse(readFileSync(join(root, "p/.claude.json"), "utf8")).projects); } catch { return []; } };
+    start("new", false);
+    expect(marked()).toEqual([]);
+    start("work/app", false);
+    start("said", false);
+    expect(marked()).toEqual([join(root, "work/app"), join(root, "said")]);
+    start("new");
+    expect(marked()).toContain(join(root, "new"));
+    launch({ id: "x1", harness: "codex", hookToken: "t", mode: "manual", cwd: join(root, "new"), configHome: join(root, "p"), trust: false });
+    expect(existsSync(join(root, "p/config.toml")) ? readFileSync(join(root, "p/config.toml"), "utf8") : "").not.toContain(join(root, "new"));
+    // What the box is told: trusted by the user's word, on the list or in that agent's record.
+    expect([trustListed(join(root, "new"), list, "claude-code"), trustListed(join(root, "work/app"), list), trustListed(join(root, "said"), list, "claude-code"), trustListed(join(root, "said"), list, "codex")]).toEqual([false, true, true, false]);
+  });
+
+  it("POST /terminals {trust: false} reaches the launcher; anything else is as before", async () => {
+    const asked: LaunchRequest[] = [];
+    const host = new TerminalHost({ launcher: (req) => { asked.push(req); return { file: "/bin/sh", args: ["-c", "/bin/sleep 30"], env: { PATH: "/usr/bin:/bin" }, hooks: false }; } });
+    try {
+      const app = new Hono();
+      mountTerminals(app, { terminals: { host, audit: { record() { /* not looked at */ } }, agents: ["claude-code"], style: () => ({}), elsewhere: async () => null } } as unknown as ApiDeps);
+      const post = (more: object) => app.request("/terminals", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ harness: "claude-code", cwd: temp(), ...more }) });
+      expect([(await post({ trust: false })).status, (await post({ trust: true })).status, (await post({})).status]).toEqual([201, 201, 201]);
+      expect(asked.map((r) => r.trust)).toEqual([false, undefined, undefined]);
+    } finally { host.closeAll(); }
+  });
+
   it("GET/PUT /settings/trusted-folders on the Mac only", async () => {
     const base = temp();
     const cfg: DaemonConfig = { home: join(base, "as"), targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" };
@@ -278,11 +317,11 @@ describe("trusted folders", () => {
     expect((await call("PUT", "/settings/trusted-folders", { folders: [work], only: [lone, join(work, "x")] })).body).toEqual({ folders: [work], only: [lone] });
     expect((await call("PUT", "/settings/trusted-folders", { folders: [work] })).body).toEqual({ folders: [work], only: [lone] });
     const check = async (cwd: string) => (await call("GET", `/settings/trusted-folders/check?cwd=${encodeURIComponent(cwd)}`)).body;
-    expect(await check(lone)).toEqual({ trusted: true, allowed: true });
+    expect(await check(lone)).toEqual({ trusted: true, allowed: true, listed: true });
     // Every folder opened here is trusted (user #501): one on no list too.
-    expect(await check(join(lone, "sub"))).toEqual({ trusted: true, allowed: true });
-    expect(await check(join(work, "sub"))).toEqual({ trusted: true, allowed: true });
-    expect(await check(process.env.HOME!)).toEqual({ trusted: false, allowed: false });
+    expect(await check(join(lone, "sub"))).toEqual({ trusted: true, allowed: true, listed: false });
+    expect(await check(join(work, "sub"))).toEqual({ trusted: true, allowed: true, listed: true });
+    expect(await check(process.env.HOME!)).toEqual({ trusted: false, allowed: false, listed: false });
     expect((await call("GET", "/settings/trusted-folders/check")).status).toBe(400);
   });
 
