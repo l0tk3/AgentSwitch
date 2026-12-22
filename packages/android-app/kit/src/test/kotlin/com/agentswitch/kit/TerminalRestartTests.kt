@@ -89,9 +89,34 @@ class TerminalRestartTests {
         assertNull(RestartWords.question(none))
         assertEquals("Nothing to restart: C (Driven over ACP).", RestartWords.nothing(none))
         assertEquals("No terminal runs an older version now.", RestartWords.nothing(RestartPlan()))
-        // Many: the first five by name.
-        val many = RestartPlan(restarts = (1..7).map { RestartPlan.Item("t$it", "T$it") }, confirm = "")
-        assertEquals("Now: T1, T2, T3, T4, T5 and 2 more.\nEach goes on with the same conversation on the version installed now.", RestartWords.question(many))
+        // Many: every one by name and reason, none left out (the box scrolls, review #4112).
+        val many = RestartPlan(
+            restarts = (1..7).map { RestartPlan.Item("t$it", "T$it") },
+            waits = (8..14).map { RestartPlan.Item("t$it", "T$it", "waiting", "Waiting for you") }, confirm = "",
+        )
+        val said = assertNotNull(RestartWords.question(many)).lines()
+        assertEquals("Now: T1, T2, T3, T4, T5, T6, T7.", said[0])
+        assertEquals((8..14).joinToString(", ", "Once idle: ", ".") { "T$it (Waiting for you)" }, said[1])
+        assertEquals("Each goes on with the same conversation on the version installed now.", said[2])
+    }
+
+    @Test
+    fun restartAllAsksOnlyForThoseCountedAndConfirmsNoMore() {
+        val idle = terminal(""","outdated":true""")
+        val queued = terminal(""","outdated":true,"restartPending":true""").copy(id = "t2", name = "B")
+        val current = terminal("").copy(id = "t3", name = "C")
+        val ended = terminal(""","outdated":true""").copy(id = "t4", status = TerminalStatus.Exited)
+        // One already waiting for its rest is not counted, nor asked again (review #4112).
+        assertEquals(listOf("t1"), listOf(idle, queued, current, ended).toRestart().map { it.id })
+        // The Mac's plan may hold more than was asked (one queued since, one that came since): only those asked stay.
+        val plan = RestartPlan(
+            restarts = listOf(RestartPlan.Item("t1", "A"), RestartPlan.Item("t5", "E")),
+            waits = listOf(RestartPlan.Item("t2", "B", "working", "Working")),
+            skipped = listOf(RestartPlan.Item("t6", "F", "acp", "Driven over ACP")),
+        ).within(listOf("t1"))
+        assertEquals(listOf("t1"), plan.ids)
+        assertEquals(emptyList(), plan.skipped)
+        assertEquals("Now: A.", RestartWords.question(plan)!!.lines()[0])
     }
 
     @Test
@@ -106,5 +131,9 @@ class TerminalRestartTests {
             RestartResult("t3", "", ok = false, code = "gone", error = ""),
         )
         assertEquals("B: HTTP 500\nt3: Not restarted", RestartWords.failed(results))
+        // Every failure whole, however many and however long (the box scrolls).
+        val long = "The new terminal did not start: claude exited with code 1 before it was ready"
+        val many = (1..14).map { RestartResult("t$it", "T$it", ok = false, code = "failed", error = long) }
+        assertEquals((1..14).joinToString("\n") { "T$it: $long" }, RestartWords.failed(many))
     }
 }

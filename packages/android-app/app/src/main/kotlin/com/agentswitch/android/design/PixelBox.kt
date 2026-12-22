@@ -2,6 +2,8 @@ package com.agentswitch.android.design
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -180,7 +182,8 @@ private fun PixelBoxLayer(box: PixelBox, close: () -> Unit) {
             val origin = menuOrigin(box, anchor, maxWidth.value, maxHeight.value - keys, density)
             Box(Modifier.offset(origin.first.dp, origin.second.dp)) { Menu(box, close) }
         } else {
-            Box(Modifier.fillMaxSize().padding(start = 22.dp, end = 28.dp), contentAlignment = Alignment.Center) { Confirm(box, close) }
+            // Clear of the screen's edges top and bottom too: a long message scrolls in the box, its buttons stay.
+            Box(Modifier.fillMaxSize().padding(start = 22.dp, end = 28.dp, top = 24.dp, bottom = 24.dp), contentAlignment = Alignment.Center) { Confirm(box, close) }
         }
     }
 }
@@ -223,7 +226,7 @@ private fun ClassicConfirm(box: PixelBox, close: () -> Unit) {
             }
         }
         if (box.message.isNotEmpty()) {
-            Text(box.message, Modifier.padding(start = 18.dp, end = 18.dp, top = if (box.head == null) 18.dp else 8.dp), color = Theme.secondaryInk, style = plain(14).copy(lineHeight = 20.sp))
+            Text(box.message, Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(start = 18.dp, end = 18.dp, top = if (box.head == null) 18.dp else 8.dp), color = Theme.secondaryInk, style = plain(14).copy(lineHeight = 20.sp))
         }
         FlowRow(
             Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 16.dp),
@@ -247,7 +250,7 @@ private fun PixelConfirm(box: PixelBox, close: () -> Unit) {
                 }
             }
             if (box.message.isNotEmpty()) {
-                Text(box.message, Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 4.dp), color = Theme.secondaryInk, style = plain(13).copy(lineHeight = 19.sp))
+                Text(box.message, Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 4.dp), color = Theme.secondaryInk, style = plain(13).copy(lineHeight = 19.sp))
             }
             FlowRow(
                 Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),

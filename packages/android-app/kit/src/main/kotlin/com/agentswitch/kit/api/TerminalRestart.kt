@@ -25,7 +25,22 @@ data class RestartPlan(
 
     /** The terminals a confirm asks for: those restarted now and those that wait for their rest. */
     val ids: List<String> get() = (restarts + waits).map { it.id }
+
+    /**
+     * Only the terminals that were asked about (review #4112): the Mac's plan may hold more than the list counted —
+     * one already waiting for its rest, one that came since — and a confirm restarts no more than was shown and asked.
+     */
+    fun within(asked: Collection<String>): RestartPlan {
+        val set = asked.toSet()
+        return copy(restarts = restarts.filter { it.id in set }, waits = waits.filter { it.id in set }, skipped = skipped.filter { it.id in set })
+    }
 }
+
+/**
+ * The terminals `Restart All` is about: those running on an older build and not already waiting for their rest, as
+ * the list counts them (review #4112: one waiting already is not asked again, nor brought back after its `Cancel`).
+ */
+fun List<TerminalInfo>.toRestart(): List<TerminalInfo> = filter { it.isRunning && it.outdated && !it.restartPending }
 
 /** How each restart went. */
 @Serializable
@@ -85,7 +100,7 @@ object RestartWords {
     fun question(plan: RestartPlan): String? {
         if (plan.restarts.isEmpty() && plan.waits.isEmpty()) return null
         val parts = mutableListOf<String>()
-        if (plan.restarts.isNotEmpty()) parts.add("Now: ${names(plan.restarts)}.")
+        if (plan.restarts.isNotEmpty()) parts.add("Now: ${reasoned(plan.restarts)}.")
         if (plan.waits.isNotEmpty()) parts.add("Once idle: ${reasoned(plan.waits)}.")
         if (plan.skipped.isNotEmpty()) parts.add("Left as they are: ${reasoned(plan.skipped)}.")
         parts.add(plan.confirm?.takeIf { it.isNotBlank() }?.let { if (it.endsWith(".")) it else "$it." }
@@ -104,16 +119,9 @@ object RestartWords {
         return failed.joinToString("\n") { r -> "${r.name.ifEmpty { r.id }}: ${r.error?.takeIf { it.isNotBlank() } ?: "Not restarted"}" }
     }
 
-    private fun names(items: List<RestartPlan.Item>, named: Int = 5): String {
-        val shown = items.take(named).joinToString(", ") { it.name.ifEmpty { it.id } }
-        return if (items.size > named) "$shown and ${items.size - named} more" else shown
-    }
-
-    private fun reasoned(items: List<RestartPlan.Item>, named: Int = 5): String {
-        val shown = items.take(named).joinToString(", ") { i ->
-            val name = i.name.ifEmpty { i.id }
-            i.reason?.takeIf { it.isNotBlank() }?.let { "$name ($it)" } ?: name
-        }
-        return if (items.size > named) "$shown and ${items.size - named} more" else shown
+    /** Every one by name, with its reason where it has one (the box scrolls; none is left out, review #4112). */
+    private fun reasoned(items: List<RestartPlan.Item>): String = items.joinToString(", ") { i ->
+        val name = i.name.ifEmpty { i.id }
+        i.reason?.takeIf { it.isNotBlank() }?.let { "$name ($it)" } ?: name
     }
 }

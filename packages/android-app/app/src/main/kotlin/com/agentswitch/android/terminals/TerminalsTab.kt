@@ -103,6 +103,7 @@ import com.agentswitch.kit.api.cancelRestart
 import com.agentswitch.kit.api.deleteSession
 import com.agentswitch.kit.api.restartPlan
 import com.agentswitch.kit.api.restartTerminals
+import com.agentswitch.kit.api.toRestart
 import com.agentswitch.kit.api.deleteSessions
 import com.agentswitch.kit.api.resumeTerminal
 import com.agentswitch.kit.api.searchSessions
@@ -483,16 +484,16 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
     }
 
     /**
-     * The Mac is asked what restarting `ids` (null: all on an older build) would do; the question follows, or why
-     * there is nothing to restart.
+     * The Mac is asked what restarting `ids` would do; the question follows — about those terminals only, whatever
+     * else the Mac would take (review #4112) — or why there is nothing to restart.
      */
-    fun askRestart(ids: List<String>?, head: String) {
+    fun askRestart(ids: List<String>, head: String) {
         val api = model.api ?: return
         if (restartAsking) return
         restartAsking = true
         scope.launch {
             try {
-                val plan = api.restartPlan(ids)
+                val plan = api.restartPlan(ids).within(ids)
                 val question = RestartWords.question(plan)
                 if (question == null) restartSaid = RestartSaid("Not Restarted", RestartWords.nothing(plan))
                 else restartAsk = RestartAsk(plan, head, question)
@@ -693,7 +694,7 @@ fun TerminalsTab() {
         when (demoScreen) {
             "terminalrestart" -> {
                 // As the Mac sorts them: at rest now, or busy (working, waiting for you) until it rests.
-                val older = list.filter { it.outdated }
+                val older = list.toRestart()
                 fun busy(t: TerminalInfo) = when {
                     t.status == TerminalStatus.Working -> "Working"
                     t.status == TerminalStatus.Waiting || t.permissions.isNotEmpty() -> "Waiting for you"
@@ -707,6 +708,21 @@ fun TerminalsTab() {
                 )
                 RestartWords.question(plan)?.let { state.restartAsk = RestartAsk(plan, RestartWords.all, it) }
             }
+            // A long plan and a long failure on a small screen with large text (review #4112): the box scrolls, its
+            // buttons stay.
+            "terminalrestartlong" -> {
+                fun item(i: Int, reason: String? = null) = RestartPlan.Item("t$i", "很长很长的终端名字第 $i 个：登录接口联调和回归测试", reason?.let { "busy" }, reason)
+                val plan = RestartPlan(
+                    restarts = (1..12).map { item(it) }, waits = (13..18).map { item(it, "Waiting for you") },
+                    skipped = (19..24).map { item(it, "This agent cannot continue a session") },
+                    confirm = "Each one is ended and goes on with the same conversation on the version installed now; busy ones are restarted once they rest",
+                )
+                RestartWords.question(plan)?.let { state.restartAsk = RestartAsk(plan, RestartWords.all, it) }
+            }
+            "terminalrestartfailed" -> RestartWords.failed((1..14).map {
+                com.agentswitch.kit.api.RestartResult("t$it", "很长很长的终端名字第 $it 个：登录接口联调和回归测试", ok = false, code = "failed",
+                    error = "The new terminal did not start: claude exited with code 1 before it was ready")
+            })?.let { state.restartSaid = RestartSaid("Not Restarted", it) }
             "terminalrestartmenu" -> list.firstOrNull { it.outdated && !it.restartPending }?.let {
                 state.menu = state.terminalMenu(it, Rect(16 * density, 150 * density, 376 * density, 186 * density))
             }
@@ -806,8 +822,8 @@ fun TerminalsTab() {
                     }
                     if (store.list != null && !(folders.isEmpty() && state.query.isEmpty())) item(key = "search") { SearchLine(state) }
                     // Terminals on an older build of their agent, all restarted at once (lead #4085).
-                    val older = store.terminals.count { it.isRunning && it.outdated && !it.restartPending }
-                    if (older > 0 && !searching && !state.selecting) item(key = "outdated") { OutdatedLine(older, state) }
+                    val older = store.terminals.toRestart()
+                    if (older.isNotEmpty() && !searching && !state.selecting) item(key = "outdated") { OutdatedLine(older, state) }
                     items(lines, key = { it.key }) { line -> LineView(line, state) }
                 }
             }
@@ -1077,7 +1093,8 @@ private fun RestartPill(word: String, modifier: Modifier = Modifier, waiting: Bo
 /** Over the tree: how many terminals run an older build of their agent, and the word that restarts them all. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OutdatedLine(count: Int, state: TerminalsTabState) {
+private fun OutdatedLine(older: List<TerminalInfo>, state: TerminalsTabState) {
+    val count = older.size
     // The word goes under the count where both do not fit (a narrow screen, large text).
     FlowRow(
         Modifier.fillMaxWidth().padding(top = Theme.Space.s),
@@ -1086,7 +1103,8 @@ private fun OutdatedLine(count: Int, state: TerminalsTabState) {
     ) {
         Text(RestartWords.summary(count), Modifier.weight(1f), color = Theme.secondaryInk, style = plain(12))
         RestartWord(buttonWord(RestartWords.allWord(count)), RestartWords.allWord(count), enabled = !state.restartAsking) {
-            state.askRestart(null, RestartWords.allWord(count))
+            // These, as counted: not one already waiting for its rest (review #4112).
+            state.askRestart(older.map { it.id }, RestartWords.allWord(count))
         }
     }
 }
