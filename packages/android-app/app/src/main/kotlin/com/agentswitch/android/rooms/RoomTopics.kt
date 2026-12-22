@@ -421,6 +421,12 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
         }
     }
 
+    // Gone with the room's messages (Clear Messages), here or on another device: so is its page, and what is over it.
+    LaunchedEffect(model.clearedUpTo) {
+        if (!com.agentswitch.kit.api.RoomClear.gone(n, model.clearedUpTo)) return@LaunchedEffect
+        app.banner = "消息已清空，这个话题也没了"
+        nav.dismiss("roomtopic:${model.id}:$n")
+    }
     WhileStarted(app.connection.endpoint) {
         while (true) {
             model.refresh(app.api)
@@ -471,8 +477,8 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
             }
         }
     }
-    val known = remember(detail?.room?.lastSeq, messages, model.shown) {
-        detail?.let { d -> RoomRefs.Known(maxOf(d.room.lastSeq, messages.lastOrNull()?.seq ?: 0), (messages + model.shown).filter { it.deleted }.map { it.seq }.toSet()) }
+    val known = remember(detail?.room?.lastSeq, messages, model.shown, model.clearedUpTo) {
+        detail?.let { d -> RoomRefs.Known(maxOf(d.room.lastSeq, messages.lastOrNull()?.seq ?: 0), (messages + model.shown).filter { it.deleted }.map { it.seq }.toSet(), model.clearedUpTo) }
     }
 
     Column(Modifier.fillMaxSize().background(Theme.base).imePadding()) {

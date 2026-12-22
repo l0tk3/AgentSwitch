@@ -479,6 +479,8 @@ data class RoomInfo(
     val endsAt: Long? = null,
     /** When the user pinned it to the top of the list (ms); null: not pinned. */
     val pinnedAt: Long? = null,
+    /** When its messages were cleared, and up to which (Clear Messages, user #4555); null: never. */
+    val cleared: RoomCleared? = null,
 )
 
 /** A room as its page has it: the seats as they are now, the last messages, and what has not arrived. */
@@ -506,6 +508,20 @@ data class RoomDetail(
 ) {
     /** The room's topics by the number of the message each hangs from (the Mac's `Room.topics`). */
     val topics: Map<Int, RoomTopicInfo> get() = rawTopics.entries.mapNotNull { (k, v) -> k.toIntOrNull()?.let { it to v } }.toMap()
+
+    /** As it is once its messages up to `upTo` were cleared (user #4555): they and their topics gone, the rest as it was. */
+    fun clearedUpTo(upTo: Int): RoomDetail {
+        fun old(key: String): Boolean = RoomClear.gone(key.toIntOrNull(), upTo)
+        val had = room.cleared
+        return copy(
+            room = if (had != null && had.seq >= upTo) room else room.copy(cleared = RoomCleared(System.currentTimeMillis(), upTo)),
+            messages = messages.filter { it.seq > upTo },
+            rawReceipts = rawReceipts.filterKeys { !old(it) },
+            reads = reads.filterKeys { !old(it) },
+            rawTopics = rawTopics.filterKeys { !old(it) },
+            tasks = tasks.map { if (RoomClear.gone(it.topic, upTo)) it.copy(topic = null) else it },
+        )
+    }
 
     /** The topic hanging from message `seq`; null: none (or one nobody has answered and nobody closed). */
     fun topic(seq: Int): RoomTopicInfo? = rawTopics[seq.toString()]
@@ -591,6 +607,8 @@ data class RoomSummary(
     val endsAt: Long? = null,
     /** When the user pinned it to the top of the list (ms); null: not pinned. The service orders the list by it. */
     val pinnedAt: Long? = null,
+    /** When its messages were cleared, and up to which (Clear Messages, user #4555); null: never. */
+    val cleared: RoomCleared? = null,
 ) {
     val pinned: Boolean get() = pinnedAt != null
 

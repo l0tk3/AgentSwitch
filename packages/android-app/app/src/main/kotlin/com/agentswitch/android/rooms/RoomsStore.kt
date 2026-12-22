@@ -31,8 +31,9 @@ import com.agentswitch.kit.api.RoomsUnsupported
 import com.agentswitch.kit.api.deleteRoom
 import com.agentswitch.kit.api.markRoomRead
 import com.agentswitch.kit.api.pokeRoom
-import com.agentswitch.kit.api.deleteRoomMessage
-import com.agentswitch.kit.api.recallRoomMessage
+import com.agentswitch.kit.api.RoomClear
+import com.agentswitch.kit.api.RoomDeedKind
+import com.agentswitch.kit.api.RoomPicks
 import com.agentswitch.kit.api.putRoomFile
 import com.agentswitch.kit.api.room
 import com.agentswitch.kit.api.roomAttention
@@ -134,6 +135,35 @@ class RoomsStore(
         for ((room, tell) in listeners.toList()) if (room == o.room) tell(message)
     }
 
+    /** Clear Messages, and what is done to several messages at once, room by room. */
+    val deeds = RoomDeeds({ scope ?: kotlinx.coroutines.MainScope() }) { room, c -> cleared(room, c.seq) }
+
+    /** How far each room was cleared, as the Mac last said, by whichever read or device; never taken back by an older answer. */
+    private val clearings = mutableStateMapOf<String, Int>()
+
+    fun clearedUpTo(room: String): Int? = clearings[room]
+
+    /** Told what the user should know of what went without their asking. */
+    var notice: (String) -> Unit = {}
+
+    /** [room]'s messages up to [upTo] were cleared (user #4555): what the lists and the line out hold of them goes, once. */
+    fun cleared(room: String, upTo: Int?) {
+        if (upTo == null || upTo <= (clearings[room] ?: -1)) return
+        clearings[room] = upTo
+        followed = followed.filterNot(::gone)
+        followedRead = false
+        attention = attention?.filterNot(::gone)
+        val lost = made?.cleared(room, upTo) ?: 0
+        if (lost > 0) notice("消息已清空，$lost 条还没发出的话题回复也一起没了")
+    }
+
+    private fun gone(t: RoomFollowedTopic): Boolean = RoomClear.gone(t.n, clearings[t.room])
+    /** Only what a message asked: a member's screen or a stuck topic waits on the user still. */
+    private fun gone(i: RoomAttentionItem): Boolean = i.kind == "question" && RoomClear.gone(i.seq, clearings[i.room])
+
+    /** The list was read before a clearing known by now: its last words and counts are of what is gone. */
+    private fun stale(list: RoomList): Boolean = list.rooms.any { (clearings[it.id] ?: -1) > (it.cleared?.seq ?: -1) }
+
     var list: RoomList? by mutableStateOf(null)
         private set
 
@@ -183,7 +213,7 @@ class RoomsStore(
         return try {
             val items = api.roomAttention()
             if (asked != generation) return emptyList()
-            attention = items
+            attention = items.filterNot(::gone)
             attentionError = null
             attentionAt = System.currentTimeMillis()
             attentionTracker.fresh(items)
@@ -226,10 +256,17 @@ class RoomsStore(
         if (api == null || past(api)) return
         val asked = generation
         // The list as it was last time, while this read is on its way (ResponseCache).
-        if (list == null) api.cached(listOf("rooms"), RoomList.serializer())?.let { list = it.first; keptAt = it.second }
+        if (list == null) api.cached(listOf("rooms"), RoomList.serializer())?.let { kept ->
+            for (room in kept.first.rooms) cleared(room.id, room.cleared?.seq)
+            if (!stale(kept.first)) { list = kept.first; keptAt = kept.second }
+        }
         try {
             val fresh = api.rooms(etag)
             if (asked != generation) return
+            if (fresh != null) {
+                if (stale(fresh.first)) return
+                for (room in fresh.first.rooms) cleared(room.id, room.cleared?.seq)
+            }
             keptAt = null
             if (fresh != null) { list = fresh.first; etag = fresh.second; onList?.invoke(fresh.first) }
             unsupported = false
@@ -281,7 +318,7 @@ class RoomsStore(
         val asked = generation
         val topics = try { api.followedTopics() } catch (e: CancellationException) { throw e } catch (e: Exception) { return }
         if (asked != generation) return
-        followed = topics.orEmpty()
+        followed = topics.orEmpty().filterNot(::gone)
         followedKnown = topics != null
         followedRead = true
         // The name the user goes by, before any room of this Mac is opened (user #2355).
@@ -342,6 +379,8 @@ class RoomsStore(
 
     fun reset() {
         generation += 1
+        deeds.reset()
+        clearings.clear()
         // Another Mac: nothing sent to the last one goes to it (batch2-ios.md §6).
         made?.reset()
         outgoingFiles.clear()
@@ -505,6 +544,9 @@ class RoomPageModel(
     val opened: Int = 0,
     /** That count now. */
     private val session: () -> Int = { opened },
+    /** How far the room is known to be cleared by what else is read of it (the list), and told of what its page reads. */
+    private val clearedElsewhere: () -> Int? = { null },
+    private val tellCleared: (Int) -> Unit = {},
 ) : RoomWriting {
     /**
      * Another Mac was chosen since the room was opened: what is asked of it here would go to a room there, one of the
@@ -579,7 +621,7 @@ class RoomPageModel(
     init { detail?.messages?.let { keep(it) } }
 
     /** The room's first message is among them: the room's beginning is shown above it. */
-    val atBeginning: Boolean get() = allMessages.firstOrNull()?.seq?.let { it <= 1 } ?: true
+    val atBeginning: Boolean get() = allMessages.firstOrNull()?.seq?.let { it <= (clearedUpTo ?: 0) + 1 } ?: true
 
     var loadingOlder: Boolean by mutableStateOf(false)
         private set
@@ -598,7 +640,7 @@ class RoomPageModel(
         if (messages.isEmpty()) return
         val next = java.util.TreeMap(kept)
         // The room's own talk (user #568): a topic's replies are read in the topic, but for those sent to the room too.
-        for (m in messages) if (m.topic == null || m.alsoRoom) next[m.seq] = m
+        for (m in messages) if ((m.topic == null || m.alsoRoom) && !RoomClear.gone(m.seq, clearedUpTo)) next[m.seq] = m
         kept = next
         allMessages = next.values.toList()
     }
@@ -606,7 +648,7 @@ class RoomPageModel(
     /** The page above the oldest the page has. */
     suspend fun loadOlder(api: AgentSwitchAPI?): Boolean {
         val first = allMessages.firstOrNull()?.seq ?: return false
-        if (api == null || past || first <= 1 || loadingOlder) return false
+        if (api == null || past || atBeginning || loadingOlder) return false
         loadingOlder = true
         val asked = timeline
         return try {
@@ -650,6 +692,8 @@ class RoomPageModel(
         jumps += 1
         val jump = jumps
         val failed = Went.Said("没能读到 #$seq，稍后再试")
+        val cleared = Went.Said("#$seq 已随消息清空")
+        if (RoomClear.gone(seq, clearedUpTo)) return cleared
         val found = kept[seq] ?: if (api == null) demo.firstOrNull { it.seq == seq } else try {
             api.roomMessages(id, before = seq + 1, limit = 1).messages.firstOrNull { it.seq == seq }
         } catch (e: CancellationException) {
@@ -658,6 +702,7 @@ class RoomPageModel(
             return if (jump == jumps) failed else Went.Late
         }
         if (jump != jumps) return Went.Late
+        if (RoomClear.gone(seq, clearedUpTo)) return cleared
         if (found == null) return Went.Said("没有 #$seq 这条消息")
         if (found.deleted) return Went.Said("#$seq 已删除")
         found.topic?.let { if (!found.alsoRoom) return Went.Topic(it) }
@@ -676,6 +721,7 @@ class RoomPageModel(
                 return if (jump == jumps) failed else Went.Late
             }
             if (jump != jumps) return Went.Late
+            if (RoomClear.gone(seq, clearedUpTo)) return cleared
             // The page started over meanwhile (review #2759): read on from where it is now.
             if (asked != timeline) continue
             keep(page)
@@ -744,9 +790,11 @@ class RoomPageModel(
 
     suspend fun refresh(api: AgentSwitchAPI?) {
         if (api == null || gone || past) return
+        cleared(clearedElsewhere())
         // The room as it was last time, while this read is on its way (ResponseCache).
         if (detail == null) api.cached(listOf("rooms", id), RoomDetail.serializer())?.let {
-            detail = it.first
+            cleared(it.first.room.cleared?.seq)
+            detail = it.first.current()
             keep(it.first.messages)
             reads.known(it.first.messages)
         }
@@ -779,7 +827,11 @@ class RoomPageModel(
                     continue
                 }
                 is RoomReads.Take.Room -> {
-                    val room = take.detail
+                    val upTo = take.detail.room.cleared?.seq
+                    // Read before a clearing the page has heard of since: what is gone is not shown again.
+                    if ((clearedUpTo ?: -1) > (upTo ?: -1)) { reads.again(); reads.forget(); return }
+                    if (upTo != null && upTo > (clearedUpTo ?: -1)) { cleared(upTo); tellCleared(upTo) }
+                    val room = take.detail.current()
                     if (seenAtOpen == null) seenAtOpen = room.room.readSeq
                     if (take.startOver) startOver()
                     detail = room
@@ -795,6 +847,9 @@ class RoomPageModel(
         error = null
         markRead(api)
     }
+
+    /** Without what was cleared: a read of only what is new stands on the messages the page had. */
+    private fun RoomDetail.current(): RoomDetail = clearedUpTo?.let { clearedUpTo(it) } ?: this
 
     /** The shared folder listed again; what was listed stays when the Mac can not be asked. */
     suspend fun loadFiles(api: AgentSwitchAPI?) {
@@ -879,32 +934,89 @@ class RoomPageModel(
         if (missed.isNotEmpty()) error = missed.joinToString("\n")
     }
 
-    /** The message the user asked to delete, while its confirmation is open. */
-    var deleting: RoomMessage? by mutableStateOf(null)
+    /** What the user is asked about before it is done to these messages, as they were when it was asked. */
+    class Asking(val messages: List<RoomMessage>, val kind: RoomDeedKind?, /** The members a recall takes back. */ val back: List<String>)
 
-    /**
-     * 删除消息 (user #278): its words and files gone, its place kept; `tell`: the members who had it already are told to
-     * leave it aside. The room read again; why not in [error].
-     */
-    suspend fun deleteMessage(api: AgentSwitchAPI?, seq: Int, tell: Boolean) {
-        deleting = null
-        // One further up than the room's last messages is not read again: marked here.
-        if (run(api) { it.deleteRoomMessage(id, seq, tell) }) {
-            kept[seq]?.let { keep(listOf(it.asDeleted())) }
-        }
+    /** One message's `删除消息…` (its kind chosen in the box), or what was pressed under several chosen; null: nothing. */
+    var asking: Asking? by mutableStateOf(null)
+
+    fun ask(messages: List<RoomMessage>, kind: RoomDeedKind? = null) {
+        val going = messages.filter(RoomPicks::can).ifEmpty { return }
+        asking = Asking(going, kind, detail?.let { RoomPicks.takenBack(it, going) }.orEmpty())
     }
 
+    /** The messages chosen after `Select` (user #4561), by number; null: none are being chosen. */
+    var picks: Set<Int>? by mutableStateOf(null)
+        private set
+
+    /** The chosen that can still be: one deleted meanwhile, here or elsewhere, is not among them. */
+    val picked: List<RoomMessage> get() = picks.orEmpty().sorted().mapNotNull { kept[it] }.filter(RoomPicks::can)
+
+    fun select(first: Int?) { picks = first?.let { setOf(it) } }
+
+    /** Chosen or not any more; false when as many as go at once are. */
+    fun toggle(seq: Int): Boolean {
+        val now = picks ?: return true
+        if (seq in now) { picks = now - seq; return true }
+        // Those gone since are not counted.
+        val live = picked.mapTo(HashSet()) { it.seq }
+        if (live.size >= RoomPicks.most) return false
+        picks = live + seq
+        return true
+    }
+
+    /** Done to the room's messages, asked of the Mac once ([RoomDeeds]); nothing once another Mac was chosen. */
+    fun begin(deeds: RoomDeeds, api: AgentSwitchAPI?, kind: RoomDeedKind, seqs: List<Int> = emptyList()) {
+        asking = null
+        if (api == null || elsewhere()) return
+        deeds.start(api, id, kind, seqs)
+    }
+
+    private var deedSeen = 0L
+
     /**
-     * 撤回 (user #288; on the phone #888): deleted, and its sender and those who had it taken back to before it. Who could
-     * not be is said in [error] (they were told to leave it aside instead).
+     * One ended: the messages it deleted are so here (those further up than the room's last are not read again), none
+     * are chosen any more, and the room is read whole, whatever it came to.
      */
-    suspend fun recallMessage(api: AgentSwitchAPI?, seq: Int) {
-        deleting = null
-        var missed: List<com.agentswitch.kit.api.RoomRecallMiss> = emptyList()
-        if (run(api) { missed = it.recallRoomMessage(id, seq) }) {
-            kept[seq]?.let { keep(listOf(it.asDeleted())) }
-            if (missed.isNotEmpty()) error = "这些成员没能退回，已发消息让它们忽略：" + missed.joinToString("；") { "@${it.handle}：${it.why}" }
+    suspend fun ended(deed: RoomDeed, api: AgentSwitchAPI?) {
+        if (deed.running || deed.n <= deedSeen || past) return
+        deedSeen = deed.n
+        if (deed.done) {
+            picks = null
+            keep(deed.seqs.mapNotNull { kept[it]?.asDeleted() })
         }
+        reads.again()
+        reads.forget()
+        refresh(api)
+    }
+
+    /** Its messages up to this were cleared (Clear Messages, user #4555), as far as the page knows; null: never. */
+    var clearedUpTo: Int? by mutableStateOf(null)
+        private set
+
+    /**
+     * The room's messages up to [upTo] were cleared, here or on another device: they go from the page at once, with what
+     * was being done to them. What is being written stays, but for what it answered; a topic's goes with its topic.
+     */
+    fun cleared(upTo: Int?) {
+        if (upTo == null || upTo <= (clearedUpTo ?: -1)) return
+        clearedUpTo = upTo
+        fun gone(n: Int?) = RoomClear.gone(n, upTo)
+        detail = detail?.clearedUpTo(upTo)
+        val left = java.util.TreeMap(kept.tailMap(upTo, false))
+        // A page above asked for before is of what is gone.
+        startOver()
+        keep(left.values.toList())
+        topicBoxes.keys.removeAll { gone(it) }
+        if (gone(replyTo)) replyTo = null
+        if (gone(jumpTo)) jumpTo = null
+        if (gone(lit)) lit = null
+        if (gone(following)) following = null
+        if (asking?.messages?.any { gone(it.seq) } == true) asking = null
+        picks = picks?.filterNot { gone(it) }?.toSet()?.ifEmpty { null }
+        // The next read is whole: it is what is kept for the next time the room is opened (ResponseCache).
+        reads.again()
+        reads.forget()
     }
 
     /** The message being poked (戳一下), while it is. */

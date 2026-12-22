@@ -68,6 +68,8 @@ import com.agentswitch.android.components.ErrorText
 import com.agentswitch.android.components.LocalOpenLink
 import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BarBack
+import com.agentswitch.android.design.BarWord
+import androidx.compose.foundation.selection.toggleable
 import com.agentswitch.android.design.BrailleSpinner
 import com.agentswitch.android.design.ClassicIcon
 import com.agentswitch.android.design.ClassicIconKind
@@ -94,6 +96,9 @@ import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomOutgoing
 import com.agentswitch.kit.api.RoomLife
+import com.agentswitch.kit.api.RoomClear
+import com.agentswitch.kit.api.RoomDeedKind
+import com.agentswitch.kit.api.RoomPicks
 import com.agentswitch.kit.api.cancelDissolve
 import com.agentswitch.kit.api.RoomCarry
 import com.agentswitch.kit.api.exportRoom
@@ -144,7 +149,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     val nav = LocalNav.current
     val classic = LocalLook.current.isClassic
     // A sample screen's room (no Mac) opens with what the demo holds for it.
-    val model = remember(id) { RoomPageModel(id, app.rooms.demoDetails[id], app.rooms.demoFiles[id], app.rooms.demoBytes, app.rooms.outbox, app.session, { app.session }) }
+    val model = remember(id) { RoomPageModel(id, app.rooms.demoDetails[id], app.rooms.demoFiles[id], app.rooms.demoBytes, app.rooms.outbox, app.session, { app.session }, { app.rooms.clearedUpTo(id) }, { app.rooms.cleared(id, it) }) }
     // Seen while its lifecycle is started (in front, not locked): only then is the room marked read (review #3028).
     val pageLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     androidx.compose.runtime.SideEffect { model.seen = { pageLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) } }
@@ -159,6 +164,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     val focus = remember { FocusRequester() }
     var menu by remember { mutableStateOf<PixelBox?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
     var moreBounds by remember { mutableStateOf(Rect.Zero) }
     // `x 后解散` said again each minute (dispatch-rooms/phones.md §2), only while the room has an end.
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -180,10 +186,20 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         // Back on screen, or another address: the room read whole first, only what is new after (RoomReads).
         model.readWhole()
         while (true) {
+            // Members going back one after another: what is deleted first is seen so meanwhile, not only at the end.
+            if (app.rooms.deeds.running(id)) model.readWhole()
             model.refresh(app.api)
             delay(RoomPageModel.pollIntervalMs)
         }
     }
+    val deed = app.rooms.deeds.of(id)
+    LaunchedEffect(deed) {
+        if (deed == null || deed.running) return@LaunchedEffect
+        model.ended(deed, app.api)
+        app.rooms.refresh(app.api)
+    }
+    // Cleared: a menu open on a message that is gone goes with it.
+    LaunchedEffect(model.clearedUpTo) { if (model.clearedUpTo != null) menu = null }
     // How large the files the messages come with are is what the shared folder's list says: read when there are such
     // files, and again when a message brings another.
     val shared = remember(detail?.messages, detail?.folder) {
@@ -339,6 +355,8 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
                 if (carrying?.busy != true) PixelBox.Action("Export…") { export() } else null,
                 // Dissolving by itself (dispatch-rooms/phones.md §2): the user may stop it; setting it is the dispatch's.
                 if (d.room.endsAt != null) PixelBox.Action("Cancel Auto-Dissolve") { act { it.cancelDissolve(id) } } else null,
+                // All that was said, the room kept (user #4555); not while messages of it are being deleted or recalled.
+                if (app.rooms.deeds.running(id)) null else PixelBox.Action("Clear Messages…", PixelBox.Action.Role.Destructive, icon = "trash") { confirmClear = true },
                 // 解散 (user #230); not the 调度台, which goes with the dispatch turned off on the Mac.
                 if (d.room.desk) null else PixelBox.Action("Dissolve Room…", PixelBox.Action.Role.Destructive, icon = "trash") { confirmDelete = true },
             ),
@@ -416,11 +434,16 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             BroughtBanner(brought) { members(RoomCarry.brought(detail).firstOrNull()?.handle) }
         }
         carrying?.let { c -> CarryBanner(c) { carrying = null } }
+        // What is being done to its messages, then what it came to, until it is put away.
+        deed?.let { d ->
+            if (d.running) CarryBanner(Carrying(d.kind.going(d.seqs.size), busy = true)) { }
+            else d.says?.let { CarryBanner(Carrying(it, failed = d.failed)) { app.rooms.deeds.putAway(id) } }
+        }
         ErrorText(model.error, { model.error = null }, Modifier.padding(horizontal = Theme.Space.l, vertical = 6.dp))
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (!classic) Scanlines(Modifier.fillMaxSize())
             // `#1572` in what is said, a link to it (lead #4183).
-            val known = remember(detail?.room?.lastSeq, model.shown) { detail?.let { d -> RoomRefs.Known(d.room.lastSeq, model.shown.filter { it.deleted }.map { it.seq }.toSet()) } }
+            val known = remember(detail?.room?.lastSeq, model.shown, model.clearedUpTo) { detail?.let { d -> RoomRefs.Known(d.room.lastSeq, model.shown.filter { it.deleted }.map { it.seq }.toSet(), model.clearedUpTo) } }
             if (detail != null) RoomRefTaps(known, ::jump) {
                 Timeline(
                     // The user's own face opens the choice of their avatar (the Mac's, user #495); another's, its card.
@@ -430,8 +453,11 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
                 )
             }
         }
-        if (detail != null) RoomWriter(model, detail, focus) { model.send(app.rooms, app.api) }
+        if (detail != null) {
+            if (model.picks != null) PickBar(model, deed) else RoomWriter(model, detail, focus) { model.send(app.rooms, app.api) }
+        }
     }
+    com.agentswitch.android.PageBackHandler(model.picks != null) { model.select(null) }
     PixelBoxEffect(menu, { menu = null }) { it }
     PixelBoxEffect(moving, { moving = false }) {
         val others = app.macs.servers.filter { it.fingerprint != app.macs.active }
@@ -448,23 +474,103 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             actions = listOf(PixelBox.Action("Dissolve", PixelBox.Action.Role.Destructive) { scope.launch { model.delete(app.api) } }),
         )
     }
-    // 删除消息 (user #278): asks first; to members, it may also tell those who had it to leave it aside.
-    val doomed = model.deleting
-    PixelBoxEffect(doomed != null, { model.deleting = null }) {
-        val m = doomed!!
-        val toMembers = m.to.any { it != RoomSeat.you }
+    // Clear Messages (user #4555): all that was said, the room kept; asked first, with the way to keep a copy.
+    PixelBoxEffect(confirmClear, { confirmClear = false }) {
+        PixelBox(
+            head = "Clear Messages", tone = PixelBox.Tone.Red,
+            message = RoomClear.question(detail?.room?.name ?: "") + "\n\n" + RoomClear.says,
+            actions = listOfNotNull(
+                PixelBox.Action("Clear Messages", PixelBox.Action.Role.Destructive) { model.begin(app.rooms.deeds, app.api, RoomDeedKind.Clear) },
+                if (carrying?.busy != true) PixelBox.Action("Export First…") { export() } else null,
+            ),
+        )
+    }
+    // 删除消息 (user #278): asks first; to members, it may also tell those who had it to leave it aside. Several chosen
+    // (user #4561): what was pressed under them, asked with how many and who goes back.
+    val asking = model.asking
+    PixelBoxEffect(asking != null, { model.asking = null }) {
+        val going = asking!!.messages
+        val seqs = going.map { it.seq }
+        fun action(kind: RoomDeedKind) = PixelBox.Action(kind.word, PixelBox.Action.Role.Destructive) { model.begin(app.rooms.deeds, app.api, kind, seqs) }
+        val kind = asking.kind
+        if (kind != null) return@PixelBoxEffect PixelBox(
+            head = kind.word, tone = PixelBox.Tone.Red, cancel = "取消",
+            message = RoomPicks.asks(kind, going.size, asking.back), actions = listOf(action(kind)),
+        )
+        val m = going.first()
+        val toMembers = RoomPicks.offers(RoomDeedKind.Tell, going)
         PixelBox(
             head = "删除 #${m.seq}", tone = PixelBox.Tone.Red, cancel = "取消",
             message = "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到；已经收到的成员看过了，删不掉它记得的内容" +
                 (if (toMembers) "——选「删除并告诉成员」会发一句让它们忽略这条。" else "。") +
-                (if (m.recallable) "「撤回并退回成员」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动），退不回的成员会收到一句让它忽略。" else ""),
-            actions = listOfNotNull(
-                PixelBox.Action("删除", PixelBox.Action.Role.Destructive) { scope.launch { model.deleteMessage(app.api, m.seq, tell = false) } },
-                if (toMembers) PixelBox.Action("删除并告诉成员", PixelBox.Action.Role.Destructive) { scope.launch { model.deleteMessage(app.api, m.seq, tell = true) } } else null,
-                // 撤回 (user #288; on the phone #888): the members taken back to before it, where they can be.
-                if (m.recallable) PixelBox.Action("撤回并退回成员", PixelBox.Action.Role.Destructive) { scope.launch { model.recallMessage(app.api, m.seq) } } else null,
-            ),
+                (if (m.recallable) "「撤回并退回成员」会把发它的成员退回到发之前、收到它的成员退回到收到之前（只退对话，代码不动），退不回的成员会收到一句让它忽略。" + RoomPicks.goBack(asking.back).orEmpty() else ""),
+            // 撤回 (user #288; on the phone #888): the members taken back to before it, where they can be.
+            actions = listOf(RoomDeedKind.Delete, RoomDeedKind.Tell, RoomDeedKind.Recall).filter { RoomPicks.offers(it, going) }.map(::action),
         )
+    }
+}
+
+/**
+ * Under the messages while some are being chosen (user #4561), in the writer's place: how many, and the three things
+ * done to one, done to them all. While one is done its button turns and none can be pressed.
+ */
+@Composable
+private fun PickBar(model: RoomPageModel, deed: RoomDeed?) {
+    val picked = model.picked
+    val running = deed?.takeIf { it.running }
+    Column(Modifier.fillMaxWidth().background(Theme.base)) {
+        HairRule()
+        Column(
+            Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = 12.dp, vertical = Theme.Space.s),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("已选 ${picked.size} 条", Modifier.weight(1f), color = Theme.ink, style = plain(14, FontWeight.SemiBold), maxLines = 1)
+                BarWord("取消", { model.select(null) })
+            }
+            // One under another where the text is large: each word whole.
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (kind in listOf(RoomDeedKind.Delete, RoomDeedKind.Tell, RoomDeedKind.Recall)) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (running?.kind == kind) BrailleSpinner(color = Theme.secondaryInk)
+                    SquareButton(kind.word, { model.ask(picked, kind) }, destructive = true, expand = false, enabled = running == null && RoomPicks.offers(kind, picked))
+                }
+            }
+        }
+    }
+}
+
+/** A message while some are being chosen: a tap anywhere on it chooses it or not, and does nothing else. */
+@Composable
+private fun PickRow(m: RoomMessage, on: Boolean, toggle: () -> Unit, content: @Composable () -> Unit) {
+    val can = RoomPicks.can(m)
+    Row(Modifier.fillMaxWidth().background(if (on && can) Theme.signal.copy(alpha = 0.08f) else Color.Transparent), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.width(34.dp).padding(start = 12.dp)) { if (can) PickMark(on) }
+        Box(Modifier.weight(1f)) {
+            content()
+            // Over the message: its links, pictures and topic are not opened meanwhile.
+            Box(
+                Modifier.matchParentSize()
+                    .toggleable(on && can, remember { MutableInteractionSource() }, null, enabled = can, role = Role.Checkbox) { toggle() }
+                    .semantics { contentDescription = if (can) "${RoomWords.who(m.from)}：${RoomRow.quoteLine(m.text)}" else "这条消息已删除" },
+            )
+        }
+    }
+}
+
+/** The square beside a message while some are being chosen: ticked, empty, or none where it can not be. */
+@Composable
+private fun PickMark(on: Boolean) {
+    val classic = LocalLook.current.isClassic
+    Box(
+        Modifier.size(20.dp).grounded(if (on) Theme.signal else Color.Transparent, if (classic) 10.dp else 0.dp).framed(if (on) Theme.signal else Theme.secondaryInk, if (classic) 10.dp else 0.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (on) {
+            // As large as its circle, not as the text.
+            val size = with(androidx.compose.ui.platform.LocalDensity.current) { 12.dp.toSp() }
+            if (classic) Text("✓", color = Color.White, style = mono(12, FontWeight.Bold).copy(fontSize = size, lineHeight = size))
+            else PixelIconView(PixelIcon.check, tier = PixelIcon.Tier.Micro, color = Color.White)
+        }
     }
 }
 
@@ -543,6 +649,7 @@ private fun Timeline(
     detail: RoomDetail, model: RoomPageModel, openCard: (String) -> Unit, reply: (Int) -> Unit, mention: (String) -> Unit,
     showMenu: (PixelBox) -> Unit, jump: (Int) -> Unit, older: () -> Unit, openTopic: (Int) -> Unit,
 ) {
+    val app = LocalAppModel.current
     val shown = model.shown
     val rows = remember(shown, model.allMessages, detail.topics) {
         val made = RoomRow.rows(shown, topics = detail.topics).map { r -> if (r.quoted == null && r.message.replyTo != null) r.copy(quoted = model.message(r.message.replyTo!!)) else r }
@@ -575,6 +682,17 @@ private fun Timeline(
         if (rows.isEmpty()) return@LaunchedEffect
         if (atEnd || shown.lastOrNull()?.from == RoomSeat.you) state.scrollToItem(endAt) else unseen = true
     }
+    // Less room for them (the bar under those being chosen, a line at the top, the keyboard): the end stays in sight.
+    val ends by androidx.compose.runtime.rememberUpdatedState(if (rows.isEmpty()) null else endAt)
+    LaunchedEffect(state) {
+        var had = 0
+        snapshotFlow { state.layoutInfo.viewportSize.height }.collect { height ->
+            if (height < had && atEnd && model.jumpTo == null) ends?.let { state.scrollToItem(it) }
+            had = height
+        }
+    }
+    // Emptied (Clear Messages): what is said next is at the end, wherever the reader was.
+    LaunchedEffect(rows.isEmpty()) { if (rows.isEmpty()) { atEnd = true; unseen = false } }
     LaunchedEffect(rows.size) { if (atEnd && rows.isNotEmpty() && model.jumpTo == null) state.scrollToItem(endAt) }
     // The user's own, just sent: in sight, as when the Mac says it back.
     LaunchedEffect(pending.lastOrNull()?.cid) { if (pending.isNotEmpty()) state.scrollToItem(endAt) }
@@ -615,12 +733,14 @@ private fun Timeline(
                 }
             }
             itemsIndexed(rows, key = { _, r -> r.message.seq }) { _, row ->
-                MessageRow(
+                val one: @Composable () -> Unit = { MessageRow(
                     row, detail, model, handles, showTask = true,
                     forMe = RoomSeat.you in row.message.to && row.message.seq > (model.seenAtOpen ?: Int.MAX_VALUE),
                     openCard = openCard, reply = { reply(row.message.seq) }, mention = mention, showMenu = showMenu, jump = jump,
                     openTopic = openTopic, among = shown,
-                )
+                ) }
+                val picks = model.picks
+                if (picks == null) one() else PickRow(row.message, row.message.seq in picks, { if (!model.toggle(row.message.seq)) app.banner = "一次最多选 ${RoomPicks.most} 条" }, one)
             }
             items(pending, key = { "out:" + it.cid }) { PendingRow(it, detail, handles, showMenu) }
             item("end") { Spacer(Modifier.height(10.dp)) }
@@ -699,6 +819,7 @@ internal fun MessageRow(
     var bounds by remember { mutableStateOf(Rect.Zero) }
     val lit = model.lit == m.seq
     val api = LocalAppModel.current.api
+    val deeds = LocalAppModel.current.rooms.deeds
     val scope = rememberCoroutineScope()
     // A long message folded to 12 lines (user #280), opened whole by the reader.
     val long = remember(m.text) { !m.deleted && RoomText.isLong(m.text) }
@@ -737,7 +858,9 @@ internal fun MessageRow(
                             if (inTopic) null else PixelBox.Action("在话题里回复") { openTopic(m.topic ?: RoomTopicWords.root(m.seq, detail.topics) { n -> model.message(n) }) },
                             if (!inTopic && m.from != RoomSeat.you && seat?.here == true) PixelBox.Action("Mention") { mention(m.from) } else null,
                             PixelBox.Action("Copy", icon = "doc.on.clipboard") { clipboard.setText(AnnotatedString(m.text)) },
-                            if (inTopic) null else PixelBox.Action("删除消息…", PixelBox.Action.Role.Destructive, icon = "trash") { model.deleting = m },
+                            // Several to delete or recall together (user #4561); neither while that is being done.
+                            if (inTopic || deeds.running(model.id)) null else PixelBox.Action("Select") { model.select(m.seq) },
+                            if (inTopic || deeds.running(model.id)) null else PixelBox.Action("删除消息…", PixelBox.Action.Role.Destructive, icon = "trash") { model.ask(listOf(m)) },
                         )))
                     },
                     onClick = { },

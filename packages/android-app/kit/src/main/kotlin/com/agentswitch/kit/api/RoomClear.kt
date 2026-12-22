@@ -1,0 +1,135 @@
+package com.agentswitch.kit.api
+
+import kotlinx.serialization.Serializable
+
+/** A room's last clearing, as the service writes it: when, and up to which message. */
+@Serializable
+data class RoomCleared(val at: Long = 0, val seq: Int = 0)
+
+/**
+ * Clear Messages (user #4555): `POST /rooms/:id/clear` takes away all that was said in a room, its topics too; the
+ * members, tasks, notes and files stay, and the numbers go on from where they were. Which messages are gone is the
+ * service's to say (`cleared.seq`: up to that number), never told from numbers grown smaller: the room may have been
+ * cleared from another device, and more said in it since. The Mac's `RoomClear`, in its words.
+ */
+object RoomClear {
+    const val says = "群里的消息和话题都会删掉，找不回来；还没送到成员手里的消息也不再送。成员、任务、笔记和共享文件都留着。成员看过的内容，它们自己的会话里还记得。\n\n想留一份，先点 Export First… 导出。"
+
+    fun question(name: String): String = "清空“$name”的消息？"
+
+    /** Whether message `n` was taken away by a clearing up to `cleared`; null: never cleared. */
+    fun gone(n: Int?, cleared: Int?): Boolean = n != null && cleared != null && n <= cleared
+}
+
+/** What the user does to a room's messages at once, each asked for once until it is answered. */
+enum class RoomDeedKind {
+    Clear, Delete, Tell, Recall;
+
+    /** Its button (the same words as on one message). */
+    val word: String
+        get() = when (this) {
+            Clear -> "Clear Messages"
+            Delete -> "删除"
+            Tell -> "删除并告诉成员"
+            Recall -> "撤回并退回成员"
+        }
+
+    private val undone: String
+        get() = when (this) {
+            Clear -> "没有清空"
+            Delete, Tell -> "没有删除"
+            Recall -> "没有撤回"
+        }
+
+    /** What is said while it goes on. */
+    fun going(count: Int): String = when (this) {
+        Clear -> "正在清空消息…"
+        Delete, Tell -> "正在删除 $count 条消息…"
+        Recall -> "正在撤回 $count 条消息，成员一个一个退回，可能要几十秒…"
+    }
+
+    /**
+     * Why it was not done. A service without the route answers 404 with nothing or `not found`. No answer to one that
+     * left the phone is not said to have failed: the Mac may have done it, or be doing it.
+     */
+    fun why(error: Exception): String = when {
+        error is APIError.Http && error.status == 404 && (error.detail.isBlank() || error.detail.equals("not found", ignoreCase = true)) ->
+            "$undone：这个群所在那台 Mac 的服务版本较旧，请先更新"
+        error is APIError.Http && (error.status < 500 || error.status == 503) -> "$undone：${error.message}"
+        error is APIError.Transport && error.unsent -> "$undone：${error.message}"
+        error is APIError.Unreachable || error is APIError.Unauthorized || error is APIError.PinMismatch -> "$undone：${error.message}"
+        this == Clear -> "没有收到确认，消息可能已经清空，请看一眼群里还有没有"
+        this == Recall -> "没有收到确认，消息可能已经删掉，成员可能还在退回，请先看一眼群里再决定要不要再撤回"
+        else -> "没有收到确认，消息可能已经删掉，请看一眼群里还有没有"
+    }
+}
+
+/** What a 撤回 came to: the members taken back, and those that could not be (told to leave the messages aside). */
+data class RoomRecalled(val back: List<String> = emptyList(), val missed: List<RoomRecallMiss> = emptyList()) {
+    /** In a line or two; null: nobody had to go back. */
+    val says: String?
+        get() = listOfNotNull(
+            if (back.isEmpty()) null else "已退回：" + back.joinToString("、") { "@$it" },
+            if (missed.isEmpty()) null else "这些成员没能退回，已发消息让它们忽略：" + missed.joinToString("；") { "@${it.handle}：${it.why}" },
+        ).ifEmpty { null }?.joinToString("\n")
+}
+
+/** Several of a room's messages chosen (user #4561): what may be done with them, and what the user is asked first. */
+object RoomPicks {
+    /** The most the service takes at once. */
+    const val most = 200
+
+    /** One that can be chosen: not deleted. */
+    fun can(m: RoomMessage): Boolean = !m.deleted
+
+    fun offers(kind: RoomDeedKind, messages: List<RoomMessage>): Boolean = when (kind) {
+        RoomDeedKind.Clear -> false
+        RoomDeedKind.Delete -> messages.isNotEmpty()
+        RoomDeedKind.Tell -> messages.any { m -> m.to.any { it != RoomSeat.you } }
+        RoomDeedKind.Recall -> messages.any { it.recallable }
+    }
+
+    /**
+     * The members seated that recalling [messages] takes back, by the service's rule: who sent one, whom one has reached
+     * (not one still on its way, which is withdrawn), who read one by itself. In the order of the room's seats.
+     */
+    fun takenBack(detail: RoomDetail, messages: List<RoomMessage>): List<String> {
+        val who = HashSet<String>()
+        for (m in messages) {
+            if (m.deleted) continue
+            val waiting = detail.receipts[m.seq].orEmpty().filterValues { it == RoomReceipt.Sent || it == RoomReceipt.Queued }.keys
+            who += m.from
+            who += m.to.filter { it !in waiting }
+            who += detail.reads[m.seq.toString()].orEmpty()
+        }
+        return detail.sessions.map { it.handle }.filter { it in who }
+    }
+
+    private fun names(who: List<String>): String = who.joinToString("、") { "@$it" }
+
+    /** Who goes back, said in the box that asks about one message too; null: nobody. */
+    fun goBack(who: List<String>): String? = if (who.isEmpty()) null else "会退回：${names(who)}。"
+
+    fun asks(kind: RoomDeedKind, count: Int, who: List<String>): String {
+        val gone = "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到"
+        return when (kind) {
+            RoomDeedKind.Clear -> RoomClear.says
+            RoomDeedKind.Delete -> "删除选中的 $count 条？$gone；已经收到的成员看过了，删不掉它记得的内容。"
+            RoomDeedKind.Tell -> "删除选中的 $count 条？$gone；已经收到的成员会收到一句，让它忽略这些消息。"
+            RoomDeedKind.Recall -> "撤回选中的 $count 条？先全部删掉，" +
+                (if (who.isEmpty()) "没有成员需要退回。"
+                else "再让 ${names(who)} 一个一个退回：每个只退一次，退到它最早碰到其中一条之前，之后没选中的消息会重新送给它。只退对话，它改过的文件不动；退不回的会收到一句让它忽略。可能要几十秒。")
+        }
+    }
+}
+
+/** All that was said in the room taken away; what the service says of the clearing (null: nothing had been said). */
+suspend fun AgentSwitchAPI.clearRoom(room: String): RoomCleared? =
+    perform("POST", listOf("rooms", room, "clear"), emptyList(), null, ClearReply.serializer(), timeout = kotlin.time.Duration.parse("60s")).cleared
+
+/** Several messages deleted at once, all or none (user #4561); `tell`: those who had them are told to leave them aside. */
+suspend fun AgentSwitchAPI.deleteRoomMessages(room: String, seqs: List<Int>, tell: Boolean = false): RoomMessageDeleted =
+    post(listOf("rooms", room, "messages", "delete"), DeleteManyBody(seqs, tell = if (tell) true else null), DeleteManyBody.serializer(), RoomMessageDeleted.serializer())
+
+@Serializable private class ClearReply(val cleared: RoomCleared? = null)
+@Serializable internal class DeleteManyBody(val seqs: List<Int>, val tell: Boolean? = null, val rewind: Boolean? = null)

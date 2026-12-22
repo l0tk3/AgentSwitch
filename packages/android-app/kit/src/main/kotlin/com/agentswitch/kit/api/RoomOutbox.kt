@@ -159,6 +159,16 @@ class RoomOutbox(
         wake(item)
     }
 
+    /**
+     * [room]'s messages up to [upTo] were cleared (user #4555): what was still to go to one of their topics has nowhere
+     * to go, and leaves the line; how many. One the Mac had taken before says nothing more here either.
+     */
+    fun cleared(room: String, upTo: Int): Int {
+        val lost = all.value.filter { it.room == room && RoomClear.gone(it.topic, upTo) }
+        for (item in lost) remove(item.cid)
+        return lost.size
+    }
+
     /** It is still on the line: a send of it goes on (its pictures one by one, then the words) only while it is. */
     fun holds(cid: String): Boolean = all.value.any { it.cid == cid }
 

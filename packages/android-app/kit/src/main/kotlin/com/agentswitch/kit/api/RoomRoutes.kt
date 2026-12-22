@@ -31,6 +31,8 @@ class RoomsUnsupported : Exception("这台 Mac 上的 AgentSwitch 还没有 Chat
 @Serializable private class RestoredReply(val restored: List<String> = emptyList())
 @Serializable private class RecallReply(val rewound: List<Row> = emptyList()) {
     @Serializable class Row(val handle: String, val ok: Boolean? = null, val error: String? = null)
+
+    val said: RoomRecalled get() = RoomRecalled(rewound.filter { it.ok == true }.map { it.handle }, rewound.filter { it.ok != true }.map { RoomRecallMiss(it.handle, it.error ?: "没退回") })
 }
 
 /** A member a recall could not take back, and why (it was told to leave the message aside instead). */
@@ -210,12 +212,21 @@ suspend fun AgentSwitchAPI.deleteRoomMessage(room: String, seq: Int, tell: Boole
 
 /**
  * 撤回 (user #288; on the phone #888): deleted, and its sender and those who had it taken back to before it, where they
- * can be (Claude Code, Codex and pi in a new terminal, OpenCode in place). Those that could not be are returned.
+ * can be (Claude Code, Codex and pi in a new terminal, OpenCode in place).
  */
-suspend fun AgentSwitchAPI.recallRoomMessage(room: String, seq: Int): List<RoomRecallMiss> =
-    perform("DELETE", listOf("rooms", room, "messages", seq.toString()), listOf(URLQueryItem("rewind", "1")), null, RecallReply.serializer(),
-        timeout = kotlin.time.Duration.parse("120s"))
-        .rewound.filter { it.ok != true }.map { RoomRecallMiss(it.handle, it.error ?: "没退回") }
+suspend fun AgentSwitchAPI.recallRoomMessage(room: String, seq: Int): RoomRecalled =
+    perform("DELETE", listOf("rooms", room, "messages", seq.toString()), listOf(URLQueryItem("rewind", "1")), null, RecallReply.serializer(), timeout = recallWait).said
+
+/**
+ * Several recalled together (user #4561): the service deletes them all first, then takes each member back once, one
+ * after another; asked for once, and never a message at a time from here.
+ */
+suspend fun AgentSwitchAPI.recallRoomMessages(room: String, seqs: List<Int>): RoomRecalled =
+    perform("POST", listOf("rooms", room, "messages", "delete"), emptyList(),
+        com.agentswitch.kit.support.KitJson.encodeToString(DeleteManyBody.serializer(), DeleteManyBody(seqs, rewind = true)).toByteArray(), RecallReply.serializer(), timeout = recallWait).said
+
+/** Members go back one after another, each in tens of seconds: the answer is waited for, not asked for again. */
+private val recallWait = kotlin.time.Duration.parse("10m")
 
 /** The mark on a taken-back member's face is seen. */
 suspend fun AgentSwitchAPI.rewindSeen(handle: String, room: String) {

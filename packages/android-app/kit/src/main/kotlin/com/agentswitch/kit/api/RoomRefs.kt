@@ -16,9 +16,9 @@ object RoomRefs {
     /** The number a link of this kind is to; null for any other link. */
     fun seq(link: String): Int? = if (link.startsWith(scheme)) link.substring(scheme.length).toIntOrNull()?.takeIf { it > 0 } else null
 
-    /** What numbers a room has: up to its last, those it is known to have deleted left out. */
-    data class Known(val last: Int, val deleted: Set<Int> = emptySet()) {
-        fun has(seq: Int): Boolean = seq in 1..last && seq !in deleted
+    /** What numbers a room has: up to its last, those it is known to have deleted and those cleared left out. */
+    data class Known(val last: Int, val deleted: Set<Int> = emptySet(), val cleared: Int? = null) {
+        fun has(seq: Int): Boolean = seq in 1..last && seq !in deleted && !RoomClear.gone(seq, cleared)
     }
 
     /** `range`: where it stands, the `#` included. */

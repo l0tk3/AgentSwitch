@@ -57,6 +57,7 @@ import com.agentswitch.kit.api.RoomAttentionItem
 import com.agentswitch.kit.api.RoomMessage
 import com.agentswitch.kit.api.RoomSearch
 import com.agentswitch.kit.api.RoomTopicTask
+import com.agentswitch.kit.api.RoomClear
 import com.agentswitch.kit.api.roomMessages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -122,7 +123,8 @@ fun RoomSearchSheet(model: RoomPageModel, pick: (Int) -> Unit) {
             HairRule()
         }
         error?.let { Text(it, Modifier.padding(horizontal = Theme.Space.l, vertical = 8.dp), color = Theme.failed, style = plain(13)) }
-        val found = hits
+        // Cleared meanwhile, or before an answer that was on its way: gone from what was found too.
+        val found = hits?.filterNot { RoomClear.gone(it.seq, model.clearedUpTo) }
         when {
             found == null -> Text(
                 "搜整个房间的消息。",

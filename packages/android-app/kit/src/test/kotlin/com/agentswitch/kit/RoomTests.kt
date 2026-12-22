@@ -674,7 +674,7 @@ class RoomTests {
             }.toByteArray() to httpResponse(req.url)
         })
         val api = api(transport)
-        assertEquals(listOf(RoomRecallMiss("web", "没有记录")), api.recallRoomMessage("r", 4))
+        assertEquals(listOf(RoomRecallMiss("web", "没有记录")), api.recallRoomMessage("r", 4).missed)
         api.rewindSeen("api", "r")
         val files = api.rewindFiles("api", "r")
         assertEquals(listOf("/w/a.ts", "/w/b.ts"), files.map { it.path })

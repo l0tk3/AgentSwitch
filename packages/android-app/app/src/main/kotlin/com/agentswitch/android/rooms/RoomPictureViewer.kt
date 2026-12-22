@@ -54,6 +54,7 @@ import com.agentswitch.android.files.shareIntent
 import com.agentswitch.android.platform.ImagePrep
 import com.agentswitch.android.terminals.DarkBarsEffect
 import com.agentswitch.android.terminals.ZoomableImage
+import com.agentswitch.kit.api.RoomClear
 import com.agentswitch.kit.api.RoomFilePath
 import com.agentswitch.kit.api.RoomPictureSet
 import com.agentswitch.kit.design.PixelArt
@@ -89,6 +90,8 @@ private fun RoomPictureViewer(model: RoomPageModel, set: RoomPictureSet) {
     val copies = remember { mutableStateMapOf<String, File>() }
     val downloads = rememberDownloads("room")
     DarkBarsEffect()
+    // Its messages were cleared (user #4555), here or on another device: closed with them.
+    LaunchedEffect(model.clearedUpTo) { if (set.items.any { RoomClear.gone(it.seq, model.clearedUpTo) }) nav.dismiss("roompictures:${model.id}") }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(state, Modifier.fillMaxSize(), userScrollEnabled = !zoomed, key = { set.items[it].path }) { i ->
