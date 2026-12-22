@@ -17,7 +17,7 @@ afterEach(async () => { for (const c of closers.splice(0)) await c(); });
 const launcher: Launcher = () => ({ file: "/bin/sh", args: ["-c", "stty -echo; printf '❯ '; exec /bin/sleep 60"], env: { PATH: "/usr/bin:/bin" }, hooks: true });
 
 /** A room with one member at rest that was given message #1, and has begun its turn. */
-async function given(o: { kit: boolean; oc?: boolean; codex?: boolean }) {
+async function given(o: { kit: boolean; oc?: boolean; codex?: boolean; early?: boolean }) {
   const links = new Map<string, CompanionLink>();
   const startFake: Launcher = req => {
     const plan = launcher(req);
@@ -25,7 +25,11 @@ async function given(o: { kit: boolean; oc?: boolean; codex?: boolean }) {
     return { ...plan, companion: {
       start: async () => plan,
       attach(link) { links.set(req.id, link); link.session?.("sess-a"); },
-      say: async () => true,
+      // `early`: its server tells of the whole turn before it answers that it took the prompt.
+      say: async () => {
+        if (o.early && !typed.length) { links.get(req.id)!.status("working"); links.get(req.id)!.status("idle"); await new Promise((r) => setTimeout(r, 30)); }
+        return true;
+      },
       stop() {},
     }};
   };
@@ -56,8 +60,11 @@ async function given(o: { kit: boolean; oc?: boolean; codex?: boolean }) {
   const handle = (await view()).seats.find((s: any) => s.terminal === a).handle as string;
   await send("POST", `/rooms/${room}/messages`, { text: `@${handle} go` });
   const receipt = async (seq = 1) => (await view()).receipts?.[String(seq)]?.[handle] ?? null;
-  await expect.poll(receipt, { timeout: 4000 }).toBe("delivered");
-  if (o.oc) links.get(a)!.status("working"); else await hook(a, "UserPromptSubmit", { prompt: "[Room r · #1]" });
+  await expect.poll(() => typed, { timeout: 4000 }).toEqual(["#1"]);
+  if (o.early) await expect.poll(receipt).not.toBe("sent");
+  else await expect.poll(receipt, { timeout: 4000 }).toBe("delivered");
+  if (o.early) { /* over already */ }
+  else if (o.oc) links.get(a)!.status("working"); else await hook(a, "UserPromptSubmit", { prompt: "[Room r · #1]" });
   /** Its session goes on in another terminal: what message #1 is there. */
   const goesOn = async () => {
     const b = await start();
@@ -150,4 +157,10 @@ it("a program that ends in the middle of a turn leaves its message for the next 
   await expect.poll(() => host.get(a)?.status).toBe("exited");
   expect(await receipt()).not.toBeNull();
   expect(["sent", "queued"]).toContain(await goesOn());
+}, 20_000);
+
+it("OpenCode's turn that was over before its server said it took the message (review #4476)", async () => {
+  const { receipt, goesOn } = await given({ kit: false, oc: true, early: true });
+  expect(await receipt()).toBeNull();
+  expect(await goesOn()).toBeNull();
 }, 20_000);
