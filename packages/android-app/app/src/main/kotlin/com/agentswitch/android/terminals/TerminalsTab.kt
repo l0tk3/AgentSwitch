@@ -12,6 +12,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -45,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -75,6 +78,7 @@ import com.agentswitch.android.design.PixelSprite
 import com.agentswitch.android.design.PlainField
 import com.agentswitch.android.design.Scanlines
 import com.agentswitch.android.design.Theme
+import com.agentswitch.android.design.buttonWord
 import com.agentswitch.android.design.framed
 import com.agentswitch.android.design.glitch
 import com.agentswitch.android.design.grounded
@@ -85,6 +89,8 @@ import com.agentswitch.android.design.runningGlitch
 import com.agentswitch.android.design.stepIn
 import com.agentswitch.android.design.wipeOut
 import com.agentswitch.android.onboarding.MacTabSubtitle
+import com.agentswitch.kit.api.RestartPlan
+import com.agentswitch.kit.api.RestartWords
 import com.agentswitch.kit.api.ResumeOutcome
 import com.agentswitch.kit.api.ResumeTerminalRequest
 import com.agentswitch.kit.api.SessionDeleteWords
@@ -93,7 +99,10 @@ import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.TerminalSubagent
 import com.agentswitch.kit.api.GitSummary
+import com.agentswitch.kit.api.cancelRestart
 import com.agentswitch.kit.api.deleteSession
+import com.agentswitch.kit.api.restartPlan
+import com.agentswitch.kit.api.restartTerminals
 import com.agentswitch.kit.api.deleteSessions
 import com.agentswitch.kit.api.resumeTerminal
 import com.agentswitch.kit.api.searchSessions
@@ -133,9 +142,17 @@ private class SessionBatch(val sessions: List<SessionSummary>)
 
 /** A menu opened by a long press: its rows, and where the row it belongs to is. */
 @Stable
-private class RowMenu(val actions: List<PixelBox.Action>, val anchor: Rect)
+private class RowMenu(val actions: List<PixelBox.Action>, val anchor: Rect, val width: androidx.compose.ui.unit.Dp = PixelBox.menuWidth)
 
 private class Reveal(val key: String, val at: Long = System.currentTimeMillis())
+
+/** A restart asked about: what the Mac says it would do, and the question's head. */
+@Stable
+private class RestartAsk(val plan: RestartPlan, val head: String, val question: String)
+
+/** What a restart box says and nothing more (why nothing restarted, which failed). */
+@Stable
+private class RestartSaid(val head: String, val message: String)
 
 private class Elsewhere(val session: SessionSummary, val app: String, val mode: String?, val folder: String?)
 
@@ -208,6 +225,14 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
 
     /** The profile named for a session being continued (`Resume As`), by the session's id. */
     private val resumeAs = HashMap<String, String?>()
+
+    /**
+     * Restarting on the agent's new version (docs/terminal-v0.md「agent 更新后重启到新版本」, lead #4085): the
+     * question, what came of it, and whether the Mac is being asked now (one at a time).
+     */
+    var restartAsk by mutableStateOf<RestartAsk?>(null)
+    var restartSaid by mutableStateOf<RestartSaid?>(null)
+    var restartAsking by mutableStateOf(false)
 
     /** Why continuing or deleting a session failed: a box over whatever page is open. */
     var failure by mutableStateOf<String?>(null)
@@ -379,6 +404,16 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
         return RowMenu(items, anchor)
     }
 
+    /** A terminal's menu: its folder on the Files tab; on an older build, its restart (or calling off the one it waits for). */
+    fun terminalMenu(t: TerminalInfo, anchor: Rect): RowMenu {
+        val items = ArrayList<PixelBox.Action>()
+        if (t.isRunning && t.restartPending) items.add(PixelBox.Action("Cancel Restart") { cancelRestart(t) })
+        else if (t.isRunning && t.outdated) items.add(PixelBox.Action(RestartWords.one) { askRestart(listOf(t.id), RestartWords.one) })
+        items.add(PixelBox.Action("Show in Files") { model.showInFiles(t.workdir) })
+        // `Restart on New Version` whole (the usual menu cuts it).
+        return RowMenu(items, anchor, if (items.size > 1) 240.dp else PixelBox.menuWidth)
+    }
+
     /** A folder's menu (the iPhone's long-press menu): its folder on the Files tab; its own sessions, all at once. */
     fun folderMenu(f: TerminalTree.Folder, anchor: Rect): RowMenu? {
         val own = f.sessions.filter { it.id !in gone && it.harness in terminalsDeletable }
@@ -443,6 +478,65 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
                 gone = gone - ids
                 val e = outcome.exceptionOrNull()
                 failure = e?.message ?: e?.javaClass?.simpleName
+            }
+        }
+    }
+
+    /**
+     * The Mac is asked what restarting `ids` (null: all on an older build) would do; the question follows, or why
+     * there is nothing to restart.
+     */
+    fun askRestart(ids: List<String>?, head: String) {
+        val api = model.api ?: return
+        if (restartAsking) return
+        restartAsking = true
+        scope.launch {
+            try {
+                val plan = api.restartPlan(ids)
+                val question = RestartWords.question(plan)
+                if (question == null) restartSaid = RestartSaid("Not Restarted", RestartWords.nothing(plan))
+                else restartAsk = RestartAsk(plan, head, question)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = e.message ?: e.javaClass.simpleName
+            } finally {
+                restartAsking = false
+            }
+        }
+    }
+
+    /** Confirmed: those at rest restart now, one after the other; the busy ones once they rest. Failures are said. */
+    fun restart(plan: RestartPlan) {
+        val api = model.api ?: return
+        restartAsking = true
+        scope.launch {
+            try {
+                val results = api.restartTerminals(plan.ids)
+                RestartWords.failed(results)?.let { restartSaid = RestartSaid("Not Restarted", it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = e.message ?: e.javaClass.simpleName
+            } finally {
+                restartAsking = false
+                model.refreshTerminals()
+            }
+        }
+    }
+
+    /** A restart waiting for its terminal's rest, called off (too late once it is under way: the Mac says so). */
+    fun cancelRestart(t: TerminalInfo) {
+        val api = model.api ?: return
+        scope.launch {
+            try {
+                api.cancelRestart(t.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = e.message ?: e.javaClass.simpleName
+            } finally {
+                model.refreshTerminals()
             }
         }
     }
@@ -592,9 +686,27 @@ fun TerminalsTab() {
             "terminaldeletemany" -> state.deletingMany = SessionBatch(firstSessions.take(5))
         }
     }
+    // The restart's question as the Mac would answer for the sample list (`terminalrestart`), and a terminal's menu
+    // with its restart (`terminalrestartmenu`).
+    LaunchedEffect(demoScreen, store.list != null) {
+        val list = store.terminals.takeIf { store.list != null } ?: return@LaunchedEffect
+        when (demoScreen) {
+            "terminalrestart" -> {
+                val plan = RestartPlan(
+                    restarts = list.filter { it.outdated && !it.restartPending && it.status != TerminalStatus.Working }.map { RestartPlan.Item(it.id, it.name) },
+                    skipped = listOf(RestartPlan.Item("x", "Pi 草稿", "acp", "Driven over ACP")),
+                    confirm = "Each one is ended and goes on with the same conversation on the version installed now; busy ones are restarted once they rest",
+                )
+                RestartWords.question(plan)?.let { state.restartAsk = RestartAsk(plan, RestartWords.all, it) }
+            }
+            "terminalrestartmenu" -> list.firstOrNull { it.outdated && !it.restartPending }?.let {
+                state.menu = state.terminalMenu(it, Rect(16 * density, 150 * density, 376 * density, 186 * density))
+            }
+        }
+    }
 
     // MARK: boxes
-    PixelBoxEffect(state.menu, onDismiss = { state.menu = null }) { m -> PixelBox(cancel = null, actions = m.actions, anchor = m.anchor) }
+    PixelBoxEffect(state.menu, onDismiss = { state.menu = null }) { m -> PixelBox(cancel = null, actions = m.actions, anchor = m.anchor, width = m.width) }
     PixelBoxEffect(state.bypassResume, onDismiss = { state.bypassResume = null }) { s ->
         PixelBox(
             head = "Bypass", tone = PixelBox.Tone.Amber, message = "「${s.displayTitle}」上次以 Bypass 运行。$bypassNote",
@@ -622,6 +734,15 @@ fun TerminalsTab() {
             message = "「${e.session.displayTitle}」正在 ${e.app} 中运行。同一会话同时只能由一个程序写入。请先在 ${e.app} 中退出，或创建分支：新会话包含全部历史，原会话保持不变。",
             actions = listOf(PixelBox.Action("Fork", PixelBox.Action.Role.Primary) { state.scope.launch { state.resume(e.session, fork = true, chosen = e.mode, folder = e.folder) } }),
         )
+    }
+    PixelBoxEffect(state.restartAsk, onDismiss = { state.restartAsk = null }) { ask ->
+        PixelBox(
+            head = ask.head, tone = PixelBox.Tone.Amber, message = ask.question,
+            actions = listOf(PixelBox.Action("Restart", PixelBox.Action.Role.Primary) { state.restart(ask.plan) }),
+        )
+    }
+    PixelBoxEffect(state.restartSaid, onDismiss = { state.restartSaid = null }) { said ->
+        PixelBox(head = said.head, tone = PixelBox.Tone.Amber, message = said.message, cancel = null, actions = listOf(PixelBox.Action("OK", PixelBox.Action.Role.Primary) {}))
     }
     PixelBoxEffect(state.leftSaid, onDismiss = { state.leftSaid = null }) { message ->
         PixelBox(head = "Not Deleted", tone = PixelBox.Tone.Amber, message = message, cancel = null, actions = listOf(PixelBox.Action("OK", PixelBox.Action.Role.Primary) {}))
@@ -676,6 +797,9 @@ fun TerminalsTab() {
                         item(key = "empty") { Text("尚无终端。点 New 在 Mac 上启动 agent。", Modifier.padding(top = 40.dp), color = Theme.secondaryInk, style = plain(13)) }
                     }
                     if (store.list != null && !(folders.isEmpty() && state.query.isEmpty())) item(key = "search") { SearchLine(state) }
+                    // Terminals on an older build of their agent, all restarted at once (lead #4085).
+                    val older = store.terminals.count { it.isRunning && it.outdated && !it.restartPending }
+                    if (older > 0 && !searching && !state.selecting) item(key = "outdated") { OutdatedLine(older, state) }
                     items(lines, key = { it.key }) { line -> LineView(line, state) }
                 }
             }
@@ -712,8 +836,9 @@ private fun LineView(line: Line, state: TerminalsTabState) {
                 Modifier.stepIn(index, active).trackAnchor(anchor).combinedClickable(
                     onClick = { state.pushTerminal(line.t) },
                     // Its folder on the Files tab (docs/files-v0.md §5).
-                    onLongClick = { state.menu = RowMenu(listOf(PixelBox.Action("Show in Files") { model.showInFiles(line.t.workdir) }), anchor.rect) },
+                    onLongClick = { state.menu = state.terminalMenu(line.t, anchor.rect) },
                 ),
+                state,
             )
         }
         is Line.Subagent -> {
@@ -764,6 +889,7 @@ private fun LineView(line: Line, state: TerminalsTabState) {
             TerminalRowView(
                 line.t, line.last, 0, title = if (line.titleHit) marked(line.t.name, state.query, classic) else null,
                 Modifier.clickable { state.pushTerminal(line.t) },
+                state,
             )
         }
         is Line.FoundSession -> {
@@ -859,30 +985,101 @@ private fun ClassicFolderLine(name: String, folded: Boolean, depth: Int, own: Bo
 }
 
 @Composable
-private fun TerminalRowView(t: TerminalInfo, last: Boolean, depth: Int, title: AnnotatedString?, modifier: Modifier) {
+private fun TerminalRowView(t: TerminalInfo, last: Boolean, depth: Int, title: AnnotatedString?, modifier: Modifier, state: TerminalsTabState) {
     val classic = LocalLook.current.isClassic
     val status = if (t.permissions.isEmpty()) t.status else TerminalStatus.Waiting
-    Row(
+    // Where its name starts: the restart line under the row starts there too.
+    var nameAt by remember { mutableStateOf(0) }
+    Column(
         modifier.fillMaxWidth()
             // Now and then while it works (2026-10-01, user: 正在运行中的都改成这个效果); the full burst once, as it comes to
             // need you or exits.
             .runningGlitch(status == TerminalStatus.Working)
             .glitch(status) { it == TerminalStatus.Waiting || it == TerminalStatus.Exited }
             .padding(vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        TreeLine(last, depth)
-        TerminalStatusMark(status, if (classic) Modifier.width(16.dp) else Modifier)
-        Text(
-            title ?: AnnotatedString(t.name), Modifier.weight(1f), color = if (t.isRunning) Theme.ink else Theme.secondaryInk,
-            style = plain(15), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-        )
-        // The classic look says what its dot means (the pixel look's square blinks).
-        if (classic && status == TerminalStatus.Waiting) NeedsYouPill()
-        // Under a profile other than the Mac's own, while it runs: that profile's lit dot.
-        t.profile?.color?.let { color -> if (t.isRunning) ProfileDot(color, Modifier.semantics { contentDescription = "配置 ${t.profile?.name}" }) }
-        PixelSprite(PixelArt.agents[t.harness] ?: PixelArt.square, pixel = 2.dp, color = Theme.secondaryInk, strength = 0.8f, shadow = false)
-        LookGlyph("›", LookSymbol.ChevronRight, color = Theme.inkDim)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            TreeLine(last, depth)
+            TerminalStatusMark(status, if (classic) Modifier.width(16.dp) else Modifier)
+            Text(
+                title ?: AnnotatedString(t.name), Modifier.weight(1f).onPlaced { nameAt = it.positionInParent().x.toInt() },
+                color = if (t.isRunning) Theme.ink else Theme.secondaryInk,
+                style = plain(15), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+            // The classic look says what its dot means (the pixel look's square blinks).
+            if (classic && status == TerminalStatus.Waiting) NeedsYouPill()
+            // Under a profile other than the Mac's own, while it runs: that profile's lit dot.
+            t.profile?.color?.let { color -> if (t.isRunning) ProfileDot(color, Modifier.semantics { contentDescription = "配置 ${t.profile?.name}" }) }
+            PixelSprite(PixelArt.agents[t.harness] ?: PixelArt.square, pixel = 2.dp, color = Theme.secondaryInk, strength = 0.8f, shadow = false)
+            LookGlyph("›", LookSymbol.ChevronRight, color = Theme.inkDim)
+        }
+        // On an older build of its agent (lead #4085), on a line of its own under the name, so that the name keeps its
+        // room: the word that restarts it; one waiting for its rest says so, and `Cancel` calls that off.
+        if (t.isRunning && (t.restartPending || t.outdated)) {
+            RestartLine(t, state, Modifier.padding(start = with(LocalDensity.current) { nameAt.toDp() }))
+        }
+    }
+}
+
+/** Under a terminal's name: `Old Version` and the word that restarts it, or `Restarts when idle` and `Cancel`. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RestartLine(t: TerminalInfo, state: TerminalsTabState, modifier: Modifier) {
+    FlowRow(
+        modifier.padding(top = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (t.restartPending) {
+            RestartPill(RestartWords.pending, waiting = true)
+            RestartWord(buttonWord(RestartWords.cancel), "Cancel Restart", enabled = true) { state.cancelRestart(t) }
+        } else {
+            RestartPill(RestartWords.outdated)
+            RestartWord(buttonWord(RestartWords.one), RestartWords.one, enabled = !state.restartAsking) { state.askRestart(listOf(t.id), RestartWords.one) }
+        }
+    }
+}
+
+@Composable
+private fun RestartWord(word: String, label: String, enabled: Boolean, onClick: () -> Unit) {
+    Text(
+        word,
+        Modifier.clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = onClick).padding(vertical = 2.dp),
+        // Whole, over two lines if it must (a narrow screen, large text).
+        color = if (enabled) Theme.signal else Theme.inkDim, style = plain(12, FontWeight.SemiBold),
+    )
+}
+
+/**
+ * A terminal's restart mark: `Old Version` quiet (it is not asking anything of you), `Restarts when idle` in the
+ * colour of waiting.
+ */
+@Composable
+private fun RestartPill(word: String, modifier: Modifier = Modifier, waiting: Boolean = false) {
+    val classic = LocalLook.current.isClassic
+    val color = if (waiting) Theme.waiting else Theme.secondaryInk
+    Text(
+        word,
+        modifier.background(color.copy(alpha = 0.14f), androidx.compose.foundation.shape.RoundedCornerShape(if (classic) 50 else 0))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        color = color, style = plain(11, FontWeight.SemiBold), maxLines = 1, softWrap = false,
+    )
+}
+
+/** Over the tree: how many terminals run an older build of their agent, and the word that restarts them all. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OutdatedLine(count: Int, state: TerminalsTabState) {
+    // The word goes under the count where both do not fit (a narrow screen, large text).
+    FlowRow(
+        Modifier.fillMaxWidth().padding(top = Theme.Space.s),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(2.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(RestartWords.summary(count), Modifier.weight(1f), color = Theme.secondaryInk, style = plain(12))
+        RestartWord(buttonWord(RestartWords.allWord(count)), RestartWords.allWord(count), enabled = !state.restartAsking) {
+            state.askRestart(null, RestartWords.allWord(count))
+        }
     }
 }
 

@@ -342,6 +342,13 @@ data class TerminalInfo(
     /** How full its context and the allowances are, as its status line said last (docs/simple-view-v0.md §5.25);
      *  null: not said (and from a Mac that does not say). */
     val meter: TerminalMeter? = null,
+    /**
+     * It runs an older build of its agent than a new terminal would start (docs/terminal-v0.md「agent 更新后重启到新版本」;
+     * false from a Mac that does not say).
+     */
+    val outdated: Boolean = false,
+    /** It is to be restarted on the new build once it rests (`POST /terminals/restart`); it can be called off. */
+    val restartPending: Boolean = false,
 ) {
     /** [createdAt], milliseconds since 1970. */
     val created: Long get() = createdAt
@@ -361,14 +368,15 @@ data class TerminalInfo(
             subagents: List<TerminalSubagent> = emptyList(), modelNow: String? = null, effort: String? = null, suggestion: String? = null,
             daybreak: Boolean? = null, sets: Boolean? = null, progress: TurnProgress? = null, sent: List<SentReply> = emptyList(),
             choices: ScreenChoices? = null, notices: List<ScreenNotice> = emptyList(), profile: TerminalProfile? = null,
-            meter: TerminalMeter? = null, retry: TerminalRetry? = null,
+            meter: TerminalMeter? = null, retry: TerminalRetry? = null, outdated: Boolean = false, restartPending: Boolean = false,
         ): TerminalInfo = TerminalInfo(
             id = id, harness = harness, cwd = cwd, workdir = workdir ?: cwd, model = model, modelNow = modelNow, suggestion = suggestion,
             daybreak = daybreak, sets = sets, effort = effort, mode = mode, name = name, customName = customName, status = status,
             cols = cols, rows = rows, createdAt = createdAt, lastOutputAt = lastOutputAt, exitCode = exitCode,
             agentSessionId = agentSessionId, resumedFrom = resumedFrom, forked = forked, permissions = permissions,
             activity = activity, statusSince = statusSince, subagents = subagents, progress = progress, sent = sent,
-            choices = choices, notices = notices, profile = profile, meter = meter, retry = retry,
+            choices = choices, notices = notices, profile = profile, meter = meter, retry = retry, outdated = outdated,
+            restartPending = restartPending,
         )
     }
 }
@@ -412,6 +420,8 @@ internal object TerminalInfoSerializer : ObjectReader<TerminalInfo>("TerminalInf
             notices = o.lenient("notices", ListSerializer(ScreenNotice.serializer())) ?: emptyList(),
             profile = o.lenient("profile", TerminalProfile.serializer()),
             meter = o.lenient("meter", TerminalMeter.serializer()),
+            outdated = o.lenientBool("outdated") ?: false,
+            restartPending = o.lenientBool("restartPending") ?: false,
         )
     }
 }

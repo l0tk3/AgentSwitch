@@ -157,6 +157,9 @@ object DemoData {
         val prompt = screen == "simpleprompt"
         val idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest"
         val five = listOf("low", "medium", "high", "xhigh", "max")
+        // `terminalsoutdated`, `terminalrestart`, `terminalrestartmenu`: an agent updated while its terminals ran
+        // (docs/terminal-v0.md「agent 更新后重启到新版本」) — two on the older build, one of them to restart once it rests.
+        val outdated = screen == "terminalsoutdated" || screen == "terminalrestart" || screen == "terminalrestartmenu"
         val first = TerminalInfo(
             id = "a1b2c3d4", harness = if (daybreak) "codex" else "claude-code", cwd = repo,
             model = if (clash) "gpt-6.1-sol" else if (daybreak) "gpt-6-sol" else "claude-opus-5-5", mode = if (daybreak) "manual" else "auto", name = "iPhone 终端标签页",
@@ -187,10 +190,11 @@ object DemoData {
             sent = if (screen == "simplebusy") listOf(SentReply(id = "s1", text = "顺便把测试也跑一遍", at = ago(3))) else emptyList(),
             // `terminalprofiles`: under a profile other than the Mac's own (docs/profiles-v0.md §3.2) — its lit dot.
             profile = if (screen == "terminalprofiles") TerminalProfile(name = "work", color = ProfileColor.Violet) else null,
+            outdated = outdated,
         )
         val second = TerminalInfo(
             id = "e5f6a7b8", harness = "codex", cwd = repo, model = "gpt-6-luna", name = "daemon 审计修复", status = TerminalStatus.Working,
-            createdAt = ago(900), lastOutputAt = ago(2),
+            createdAt = ago(900), lastOutputAt = ago(2), outdated = outdated, restartPending = outdated,
         )
         val profiled = if (screen == "terminalprofiles") listOf(
             TerminalInfo(
@@ -200,7 +204,7 @@ object DemoData {
         ) else emptyList()
         val blog = TerminalInfo(
             id = "c3d4e5f6", harness = "opencode", cwd = "/Users/me/Projects/demo-site", name = "demo-site", status = TerminalStatus.Idle,
-            createdAt = ago(7200), lastOutputAt = ago(3000),
+            createdAt = ago(7200), lastOutputAt = ago(3000), outdated = outdated,
         )
         return TerminalList(
             terminals = listOf(first, second) + profiled + listOf(blog),
