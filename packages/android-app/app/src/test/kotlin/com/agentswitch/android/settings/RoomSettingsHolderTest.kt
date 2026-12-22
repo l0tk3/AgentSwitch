@@ -9,9 +9,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -27,7 +28,8 @@ class RoomSettingsHolderTest {
     private val on = RoomSettings(SafeguardRewind.Stop, holdForDraft = true)
 
     private fun <T> withHolder(block: suspend CoroutineScope.(RoomSettingsHolder, IntArray) -> T): T = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        // The caller's own thread, as the app's main scope is (review #4170 ②): nothing runs between our steps.
+        val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         val turn = intArrayOf(1)
         try {
             withTimeout(5000) { block(RoomSettingsHolder(scope) { turn[0] }, turn) }
@@ -98,5 +100,40 @@ class RoomSettingsHolderTest {
         assertEquals("busy", holder.problem)
         assertEquals("busy", said?.message)
         assertEquals(true, holder.settings?.holdForDraft)
+    }
+
+    @Test
+    fun aChangeCalledOffFreesTheMac() = withHolder { holder, _ ->
+        holder.load("A") { on }
+        holder.set(Change.HoldForDraft(false), "A", write = { throw CancellationException("called off") })
+        until { holder.setting == null }
+        // Both settings can be changed again, and a reading is not held back.
+        var read = false
+        holder.load("A") { read = true; on }
+        assertTrue(read)
+        val sent = mutableListOf<Change>()
+        holder.set(Change.Rewind(SafeguardRewind.Fallback), "A", write = { sent.add(Change.Rewind(SafeguardRewind.Fallback)); on.copy(safeguardRewind = SafeguardRewind.Fallback) })
+        until { holder.setting == null }
+        assertEquals(listOf<Change>(Change.Rewind(SafeguardRewind.Fallback)), sent)
+        assertEquals(SafeguardRewind.Fallback, holder.settings?.safeguardRewind)
+    }
+
+    @Test
+    fun aScopeGoneLeavesNothingWaiting() = runBlocking {
+        val gone = CoroutineScope(Job()).apply { cancel() }
+        val holder = RoomSettingsHolder(gone) { 1 }
+        holder.load("A") { on }
+        holder.set(Change.HoldForDraft(false), "A", write = { on })
+        assertNull(holder.setting)
+    }
+
+    @Test
+    fun steadyOverManyRuns() {
+        repeat(300) {
+            readThenOneChangeAtATimeOnlyItSent()
+            anAnswerFromAnotherTurnIsNotShownAndTheNextReadingWaitsForIt()
+            aMacWithoutThemHasNoneAndAFailureIsSaid()
+            aChangeCalledOffFreesTheMac()
+        }
     }
 }

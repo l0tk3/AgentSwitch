@@ -86,23 +86,36 @@ class RoomSettingsHolder(private val scope: CoroutineScope, private val turn: ()
         if (shown != (ticket to mac) || changing[mac] != null || change.isIn(now)) return
         problem = null
         val mine = next(mac)
-        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            val answer = try {
-                Result.success(write())
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Result.failure(e)
+        lateinit var job: Job
+        job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            // However it ends — answered, failed or called off (review #4170 ①) — the Mac is free to change again, and
+            // only once its answer is shown: no longer being set means what came back is there.
+            try {
+                val answer = try {
+                    Result.success(write())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                if (turn() != ticket || asked[mac] != mine) return@launch
+                answer.fold(
+                    onSuccess = { settings = it; problem = null },
+                    onFailure = { e -> problem = e.message ?: e.javaClass.simpleName; failed(e as Exception) },
+                )
+            } finally {
+                release(mac, job)
             }
-            changing = changing - mac
-            if (turn() != ticket || asked[mac] != mine) return@launch
-            answer.fold(
-                onSuccess = { settings = it; problem = null },
-                onFailure = { e -> problem = e.message ?: e.javaClass.simpleName; failed(e as Exception) },
-            )
         }
         changing = changing + (mac to Changing(change, job))
         job.start()
+        // A scope already gone never runs it: free the Mac all the same.
+        if (job.isCompleted) release(mac, job)
+    }
+
+    /** Mac `mac` no longer waits on `job` — only if it is still the one it waits on. */
+    private fun release(mac: String, job: Job) {
+        if (changing[mac]?.job === job) changing = changing - mac
     }
 
     /** The demo, with no Mac. */
