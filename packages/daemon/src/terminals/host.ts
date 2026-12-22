@@ -262,7 +262,7 @@ export type LaunchRequest = {
   readonly trust?: false;
   readonly hookToken: string;
 };
-export type LaunchPlan = { readonly file: string; readonly args: readonly string[]; readonly env: Record<string, string>; readonly hooks: boolean; readonly companion?: Companion;
+export type LaunchPlan = { readonly file: string; /** The agent's own program, where `file` is a shell that asks for its key first. */ readonly program?: string; readonly args: readonly string[]; readonly env: Record<string, string>; readonly hooks: boolean; readonly companion?: Companion;
   /** The program is AgentSwitch's own ACP driver (acpDriver.ts), which speaks to the agent for this terminal: nothing
    *  is read off its screen, and what it is told goes to it as it is (docs/acp-v0.md). */
   readonly acp?: true;
@@ -1649,9 +1649,10 @@ export class TerminalHost {
       else plan.companion.stop();
     }
     let proc: Pty;
-    s.program = plan.file;
+    const program = plan.program ?? plan.file;
+    s.program = program;
     if (req.harness === "claude-code") s.configDir = env.CLAUDE_CONFIG_DIR ? resolve(req.cwd, env.CLAUDE_CONFIG_DIR) : join(env.HOME || homedir(), ".claude");
-    s.programPrint = this.opts.currentProgram?.(req.harness) === plan.file ? this.print.fresh(plan.file) : null;
+    s.programPrint = this.opts.currentProgram?.(req.harness) === program ? this.print.fresh(program) : null;
     s.given = { ...(req.profile?.proxy ? { proxy: req.profile.proxy } : {}), ...(s.apiBaseUrl ? { apiBaseUrl: s.apiBaseUrl } : {}), ...(plan.browser ? { browser: plan.browser } : {}) };
     try {
       proc = await this.startProgram(s, plan.file, args, env);
@@ -2256,10 +2257,10 @@ export class TerminalHost {
    *  null: it has none. Throws for a terminal or a token that is not there. */
   /** The profile terminal `id` runs under, for its agent asking for the key it pays by (proven by its hook token);
    *  null: the Mac's own. */
-  profileOf(id: string, token: string): { readonly harness: TerminalHarness; readonly profile: string | null } {
+  profileOf(id: string, token: string): { readonly harness: TerminalHarness; readonly profile: string | null; /** Its address when it was started; null: the vendor's own. */ readonly baseUrl: string | null } {
     const s = this.sessions.get(id);
     if (!s || !same(token, s.hookToken)) throw new TerminalError("forbidden", "unknown terminal or hook token");
-    return { harness: s.harness, profile: s.profile?.id ?? null };
+    return { harness: s.harness, profile: s.profile?.id ?? null, baseUrl: s.apiBaseUrl };
   }
 
   /** The browser session terminal `id`'s agent was given as it started (its token too), or null. */

@@ -295,7 +295,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     try {
       const of = host.profileOf(id, token);
       if (!of.profile || !deps.apiKeys) return refuse(409, "this terminal's profile pays by no key");
-      try { return c.json({ key: await deps.apiKeys.plain(of.harness, of.profile) }); }
+      try { return c.json({ key: await deps.apiKeys.plain(of.harness, of.profile, of.baseUrl ?? undefined) }); }
       catch (err) { return refuse(502, (err as Error).message); }
     } catch (err) { return failed(c, err); }
   });

@@ -841,7 +841,7 @@ describe("a profile that pays by a key (§3.6)", () => {
     expect(own).toMatchObject({ name: "Key", kind: "api", api: {} });
     expect(JSON.stringify(store.all())).not.toContain(SEALED);
     expect(existsSync(join(home, "profiles", "claude-code", own.id, "home", ".claude.json"))).toBe(true);
-    expect(await keys.plain("claude-code", own.id)).toBe("sk-ant-api03-made-up");
+    expect(await keys.plain("claude-code", own.id, undefined)).toBe("sk-ant-api03-made-up");
     // Sealed for another site than the one it would be sent to: nothing is made.
     await expect(keys.create("claude-code", "Wrong", { key: OTHER })).rejects.toBeInstanceOf(ApiKeyError);
     await expect(keys.create("claude-code", "Plain", { key: "sk-ant-api03-in-the-clear" })).rejects.toBeInstanceOf(ApiKeyError);
@@ -868,7 +868,7 @@ describe("a profile that pays by a key (§3.6)", () => {
     expect(existsSync(join(home, "profiles", "codex"))).toBe(false);
     expect(() => store.create("pi", "Key", "api", { key: SEALED })).toThrow(ProfileError);
     // Without the gate no key is handed over.
-    await expect(new ApiKeys({ store, models: NO_LIST }).plain("codex", own.id)).rejects.toThrow(/加密存储不可用/);
+    await expect(new ApiKeys({ store, models: NO_LIST }).plain("codex", own.id, undefined)).rejects.toThrow(/加密存储不可用/);
   });
 
   it("refuses a model that is plainly another spelling of one the address lists, saying which; keeps an alias or an unlisted one, and anything when forced or when the address lists none", async () => {

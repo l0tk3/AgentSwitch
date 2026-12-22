@@ -53,6 +53,8 @@ export type OpenCodeCompanionOptions = {
   readonly env: Record<string, string>;
   /** The TUI's arguments besides the server choice (--auto, --session). */
   readonly args: readonly string[];
+  /** It pays by a key it has in its environment: what its server says is not written in the service's log. */
+  readonly keyed?: true;
   /** The model a session gone on with (`--session`) is to be on. A new session opens on the one the configuration
    *  names (launch.ts); one gone on with keeps its own, so it is set on the server, once that lists its models. */
   readonly model?: { readonly model: string; readonly variant: string | null };
@@ -103,6 +105,9 @@ const refOf = (model: string): { providerID: string; id: string } | null => {
   const cut = model.indexOf("/");
   return cut > 0 && cut < model.length - 1 ? { providerID: model.slice(0, cut), id: model.slice(cut + 1) } : null;
 };
+
+/** In place of what a server started with a key said: it has the key in its environment, and may have printed it. */
+const UNTOLD = "(it has a key: what it said is not written here)";
 
 export class OpenCodeCompanion implements Companion {
   /** When the companion was made: a session of this folder made since is the TUI's own. */
@@ -206,12 +211,12 @@ export class OpenCodeCompanion implements Companion {
         this.server = { url: s.url, password: s.password, stderrTail: s.stderrTail, proc: childServer(s) };
       }
     } catch (err) {
-      log(`opencode terminal: its server did not start, the TUI starts its own: ${(err as Error).message}`);
+      log(`opencode terminal: its server did not start, the TUI starts its own: ${this.o.keyed ? UNTOLD : (err as Error).message}`);
       return null;
     }
     if (this.stopped) { void this.server.proc.stop(STOP_GRACE); return null; }
     if (this.o.held) this.notePort(this.server.url);
-    this.server.proc.onExit(() => { if (!this.stopped) log(`opencode terminal: its server exited: ${this.server?.stderrTail() ?? ""}`); });
+    this.server.proc.onExit(() => { if (!this.stopped) log(`opencode terminal: its server exited: ${this.o.keyed ? UNTOLD : this.server?.stderrTail() ?? ""}`); });
     const { OPENCODE_SERVER_PASSWORD: _server, OPENCODE_PASSWORD: _own, ...env } = this.o.env;
     return { args: ["--server", this.server.url, ...this.o.args], env: { ...env, OPENCODE_PASSWORD: this.server.password } };
   }

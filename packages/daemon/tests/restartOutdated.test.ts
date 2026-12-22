@@ -27,7 +27,7 @@ function world() {
 /** Terminals of a made-up Claude Code: "/bin/sh" is its program, and `build` which build that path stands for. */
 async function setUp() {
   const w = world();
-  const state = { build: "2.1.0", other: false, during: async () => {} };
+  const state = { build: "2.1.0", other: false, wrapped: false, during: async () => {} };
   const launches: LaunchRequest[] = [];
   const host = new TerminalHost({
     currentProgram: () => "/bin/sh",
@@ -35,7 +35,7 @@ async function setUp() {
     launcher(req) {
       launches.push(req);
       // `other`: a program other than the agent's own (as the sign-in's shell): never said outdated.
-      return { file: state.other ? "/bin/zsh" : "/bin/sh", args: ["-c", "printf '❯ '; exec /bin/sleep 30"], env: { PATH: "/usr/bin:/bin" }, hooks: true };
+      return { file: state.other || state.wrapped ? "/bin/zsh" : "/bin/sh", ...(state.wrapped ? { program: "/bin/sh" } : {}), args: ["-c", "printf '❯ '; exec /bin/sleep 30"], env: { PATH: "/usr/bin:/bin" }, hooks: true };
     },
   });
   closers.push(() => host.closeAll());
@@ -64,6 +64,12 @@ it("a terminal is outdated once its agent's program is another build than it sta
   state.build = "2.2.0";
   expect(host.get(a)?.outdated).toBe(true);
   expect(host.get(b)?.outdated).toBeUndefined();
+  // One started through a shell that asks for its key first is known by its own program (review #4714).
+  Object.assign(state, { other: false, wrapped: true });
+  const c = await open("sess-c");
+  expect(host.get(c)?.outdated).toBeUndefined();
+  state.build = "2.3.0";
+  expect(host.get(c)?.outdated).toBe(true);
 });
 
 it("lists the outdated ones, then restarts one at rest on the same session, profile and mode; the old one goes", async () => {

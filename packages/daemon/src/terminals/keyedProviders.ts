@@ -15,6 +15,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { anthropicRoot, type Wire } from "../core/wire.js";
+import { tomlTables } from "./tomlTables.js";
 
 export const KEYED_PROVIDER = "agentswitch";
 /** The variable OpenCode reads the key from. */
@@ -72,22 +73,54 @@ export function opencodeKeyed(dir: string, node: string, script: string, opencod
 }
 
 const GROK_API: Record<Wire, string> = { chat: "chat_completions", responses: "responses", messages: "messages" };
-/** Our own tables of a config.toml: the key's command, and the models that name it. */
-const OURS = `auth_provider = "${KEYED_PROVIDER}"`;
+/** Said on the header's line of each table of ours: Grok writes the file anew itself and keeps it (seen, 1.0.116). */
+const MARK = "# AgentSwitch";
+const XAI_API = "https://api.x.ai/v1";
+/** A line of a model's table that is ours to write; what else stands in the table is the user's. */
+const MODEL_LINE = /^\s*(?:model|name|base_url|api_backend|auth_provider)\s*=/;
+const conflict = (what: string): Error => new Error(`这个配置目录里的 config.toml ${what}，没有改它，Grok 也没有启动。`);
+const siteOf = (url: string): string | null => { try { return new URL(url).origin; } catch { return null; } };
 
-/** `text` (a config.toml) with our tables at its end, in place of the ones there before. They are known one by one, not
- *  as a block: Grok writes the file anew itself, and puts tables of its own between ours (seen, 1.0.116). A model the
- *  file has a table of its own for keeps that one. */
+/** `text` (a config.toml) with our tables, in place of those there before: a table is ours by its mark, and what the
+ *  user added to one stays. A model the user has a table of their own for keeps that one. Throws, the file to be left
+ *  as it is, when the text cannot be followed or says something of its own where ours must stand. */
 export function withGrokProvider(text: string, api: KeyedApi, chosen: string | undefined, node: string, script: string): string {
-  const tables: string[][] = [[]];
-  for (const line of text.split("\n")) { if (/^\s*\[/.test(line)) tables.push([]); tables[tables.length - 1]!.push(line); }
-  const head = (t: readonly string[]) => t[0]?.trim() ?? "";
-  const rest = tables.filter((t) => !(head(t) === `[auth_provider.${KEYED_PROVIDER}]` || (/^\[model\./.test(head(t)) && t.some((l) => l.trim() === OURS))));
-  const own = new Set(rest.map(head)), kept = rest.map((t) => t.join("\n")).join("\n").trimEnd();
-  const wire = api.wire ?? "chat", base = versioned(addressOf(api), wire), q = JSON.stringify;
-  const models = modelsOf(api, chosen).filter((id) => !own.has(`[model.${q(id)}]`) && !own.has(`[model.${id}]`))
-    .map((id) => `[model.${q(id)}]\nmodel = ${q(id)}\nname = ${q(id)}\nbase_url = ${q(base)}\napi_backend = ${q(GROK_API[wire])}\n${OURS}\n`);
-  return `${kept ? `${kept}\n\n` : ""}${[`[auth_provider.${KEYED_PROVIDER}]\ncommand = ${q(keyCommand(node, script))}\n`, ...models].join("\n")}`;
+  const tables = tomlTables(text);
+  if (!tables) throw conflict("读不懂");
+  const wire = api.wire ?? "chat", base = versioned(api.baseUrl ?? XAI_API, wire), q = JSON.stringify;
+  const lines = (id: string) => [`model = ${q(id)}`, `name = ${q(id)}`, `base_url = ${q(base)}`, `api_backend = ${q(GROK_API[wire])}`, `auth_provider = ${q(KEYED_PROVIDER)}`];
+  const helper = [`[auth_provider.${KEYED_PROVIDER}] ${MARK}`, `command = ${q(keyCommand(node, script))}`];
+  const wanted = modelsOf(api, chosen), kept: string[] = [], own = new Set<string>();
+  for (const t of tables) {
+    const [kind, id] = t.path, header = t.text.split("\n", 1)[0]!.trim();
+    if (!t.path.length && t.keys.some((k) => k === "model" || k === "auth_provider")) throw conflict("在开头写了 model 或 auth_provider");
+    if (t.path.length === 1 && (kind === "model" || kind === "auth_provider") && (t.array || t.keys.length)) throw conflict(`有一张自己的 [${kind}]`);
+    const ours = t.path.length === 2 && !t.array && header.endsWith(MARK);
+    if (kind === "auth_provider" && id === KEYED_PROVIDER) {
+      if (!ours) throw conflict(`有一张自己的 [auth_provider.${KEYED_PROVIDER}]`);
+      kept.push(t.text.split("\n").slice(1).filter((l) => !/^command\s*=/.test(l)).join("\n"));
+    } else if (kind === "model" && ours && id !== undefined) {
+      const theirs = t.text.split("\n").slice(1).filter((l) => !MODEL_LINE.test(l));
+      // Something of the user's in it: it stays a table, at the address of now.
+      if (theirs.some((l) => l.trim() && !l.trim().startsWith("#"))) { own.add(id); kept.push([`[model.${q(id)}] ${MARK}`, ...lines(id), ...theirs].join("\n")); }
+      else kept.push(theirs.join("\n"));
+    } else {
+      if (kind === "model" && id !== undefined) {
+        own.add(id);
+        // Theirs, with our key: only to the site the key is for.
+        const said = /^\s*base_url\s*=\s*(?:"([^"]*)"|'([^']*)')/m.exec(t.text), at = said?.[1] ?? said?.[2];
+        if (/^\s*auth_provider\s*=\s*["']agentswitch["']/m.test(t.text) && at !== undefined && siteOf(at) !== siteOf(base)) throw conflict(`的 [model.${q(id)}] 把这个配置的 key 用在别的地址`);
+      }
+      kept.push(t.text);
+    }
+  }
+  const rest = kept.join("").trimEnd();
+  const added = [helper, ...wanted.filter((id) => !own.has(id)).map((id) => [`[model.${q(id)}] ${MARK}`, ...lines(id)])].map((t) => `${t.join("\n")}\n`).join("\n");
+  const next = `${rest ? `${rest}\n\n` : ""}${added}`;
+  // Looked at once more before it is anybody's file: followed to its end, no table twice.
+  const names = tomlTables(next)?.filter((t) => t.path.length && !t.array).map((t) => q(t.path));
+  if (!names || new Set(names).size !== names.length) throw conflict("和要写的内容对不上");
+  return next;
 }
 
 /** The same, in the profile's own folder. Throws when it cannot be written: Grok would start signed in to nobody. */

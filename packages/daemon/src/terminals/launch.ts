@@ -23,7 +23,7 @@ import { which } from "../util/which.js";
 import { fileURLToPath } from "node:url";
 import { CODEX_FILE_STORE } from "./signIn.js";
 import { protectedDeny } from "../core/opencodeDeny.js";
-import { KEYED_PROVIDER, keyedModel, opencodeKeyed, opencodeProviders, PI_PROVIDER_VAR, piProvider, writeGrokProvider } from "./keyedProviders.js";
+import { KEYED_PROVIDER, keyedModel, OPENCODE_KEY_VAR, opencodeKeyed, opencodeProviders, PI_PROVIDER_VAR, piProvider, writeGrokProvider } from "./keyedProviders.js";
 import { rootSpellings, type ProtectedPaths } from "../core/protected.js";
 import { CLAUDE_BG_ID, type Companion, type LaunchPlan, type LaunchRequest, type Launcher, type TerminalHarness } from "./host.js";
 import type { Holding } from "./held.js";
@@ -365,6 +365,9 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
       AGENTSWITCH_TERMINAL_URL: opts.hookUrl(),
       AGENTSWITCH_TERMINAL_HOOK_TOKEN: req.hookToken,
     };
+    // What another terminal of ours was given for its key is not this one's (the service itself started from one).
+    delete env[OPENCODE_KEY_VAR];
+    delete env[PI_PROVIDER_VAR];
     // A profile with a proxy of its own (docs/profiles-v0.md §4): what the agent and the commands it runs send
     // leaves through it. What stays on this Mac — the hook, the browser bridge, a local server — does not.
     const proxied = req.gate ? proxyEnv(req.gate.proxy) : req.proxy ? proxyEnv(req.proxy) : null;
@@ -550,8 +553,8 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         if (named) own = { ...own, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inlineConfig(own.OPENCODE_CONFIG_CONTENT), model: named }) };
         // A session gone on with keeps the model it was on, whatever the configuration names: the companion sets it there.
         const onto = req.resume && chosen ? { model: chosen, variant: named && named !== chosen ? named.slice(chosen.length + 1) : null } : null;
-        const companion = opts.opencodeServer ? new OpenCodeCompanion({ binary: program, cwd: req.cwd, env: own, args: rest, asks: req.mode === "manual", ...(onto ? { model: onto } : {}), ...heldServer(dir, req.id) }) : undefined;
-        return { file: program, args: ["--standalone", ...rest], env: own, hooks: false, ...(companion ? { companion } : {}) };
+        const companion = opts.opencodeServer ? new OpenCodeCompanion({ binary: program, cwd: req.cwd, env: own, args: rest, asks: req.mode === "manual", ...(onto ? { model: onto } : {}), ...(req.api ? { keyed: true as const } : {}), ...heldServer(dir, req.id) }) : undefined;
+        return { file: program, ...(req.api ? { program: file } : {}), args: ["--standalone", ...rest], env: own, hooks: false, ...(companion ? { companion } : {}) };
       }
       case "pi": {
         // The Chatroom Kit's server, for pi's extension to register while the session sits in a room.
@@ -565,7 +568,6 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         if (opts.trustedFolders && trustsFolder(req.cwd, trustFor(req, opts.trustedFolders()))) env.AGENTSWITCH_PI_TRUST = req.cwd;
         const args = ["--extension", opts.piExtension ?? PI_EXTENSION];
         // One that pays by a key (docs/profiles-v0.md §3.6.3): our extension registers its address as a provider.
-        delete env[PI_PROVIDER_VAR];
         if (req.api) env[PI_PROVIDER_VAR] = JSON.stringify(piProvider(req.api, req.model, node, script));
         const chosen = req.api ? `${KEYED_PROVIDER}/${keyedModel(req.api, req.model)}` : req.model;
         if (chosen) args.push("--model", chosen);
@@ -655,7 +657,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // no file: its documentation, and seen with 1.5.18). So it is asked of the service as the program starts —
         // the hook program's `key`, as Claude Code's and Codex's ask — and is in the environment of that one program
         // and of what it runs: not in the service's, not in the plan, not in a file.
-        if (req.api) return { file: "/bin/sh", args: ["-c", AGY_KEYED, "sh", node, script, file, ...args], env, hooks: true };
+        if (req.api) return { file: "/bin/sh", program: file, args: ["-c", AGY_KEYED, "sh", node, script, file, ...args], env, hooks: true };
         return { file, args, env, hooks: true };
       }
     }

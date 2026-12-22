@@ -89,7 +89,7 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     const again = b.get(info.id)!;
     expect(again).toMatchObject({ id: info.id, name: "kept", pid: info.pid, harness: "claude-code" });
     // Its agent's hooks are let in with the token it was started with.
-    expect(b.profileOf(info.id, kept.hookToken)).toEqual({ harness: "claude-code", profile: null });
+    expect(b.profileOf(info.id, kept.hookToken)).toEqual({ harness: "claude-code", profile: null, baseUrl: null });
     expect(() => b.profileOf(info.id, "wrong")).toThrow(/hook token/);
     const after: TerminalEvent[] = [];
     b.subscribe(info.id, null, (e) => after.push(e));

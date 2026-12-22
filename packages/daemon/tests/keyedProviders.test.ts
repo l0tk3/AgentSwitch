@@ -100,15 +100,15 @@ describe("a key profile of OpenCode, pi and Grok", () => {
 
   it("Grok: tables of ours in the profile's own config.toml, replaced one by one; what else is there stays", () => {
     const home = tmp();
-    writeFileSync(join(home, "config.toml"), '[ui]\ntheme = "dark"\n\n[model."b.2"]\nmodel = "mine"\n');
+    writeFileSync(join(home, "config.toml"), '# mine\n[ui]\ntheme = "dark"\n\n[model."b.2"]\nmodel = "mine"\n');
     const launch = launcher(tmp());
     const plan = launch({ ...base, id: "g1", harness: "grok", configHome: home, api: { ...relay, wire: "responses" } });
     expect(JSON.parse(plan.env.GROK_CONFIG!)).toEqual({ models: { default: "z/glm-5" } });
     const text = readFileSync(join(home, "config.toml"), "utf8");
-    expect(text).toContain('[model."z/glm-5"]\nmodel = "z/glm-5"\nname = "z/glm-5"\nbase_url = "https://relay.example/v1"\napi_backend = "responses"\nauth_provider = "agentswitch"');
+    expect(text).toContain('[model."z/glm-5"] # AgentSwitch\nmodel = "z/glm-5"\nname = "z/glm-5"\nbase_url = "https://relay.example/v1"\napi_backend = "responses"\nauth_provider = "agentswitch"');
     expect(text.match(/\[model\."b\.2"\]/g)).toHaveLength(1);
     // Grok writes a table of its own between ours: it stays, ours are not doubled, a model gone from the list goes.
-    const mixed = text.replace('[model."z/glm-5"]', '[marketplace]\nkept = true\n\n[model."z/glm-5"]');
+    const mixed = text.replace('[model."z/glm-5"]', '[marketplace]\nkept = true\n\n# about the next\n[model."z/glm-5"]');
     const next = withGrokProvider(mixed, { ...relay, model: "new", models: ["new"] }, undefined, "/n/node", "/h/hook.js");
     expect(next).toContain("[marketplace]\nkept = true");
     expect(next).toContain('theme = "dark"');
@@ -118,6 +118,115 @@ describe("a key profile of OpenCode, pi and Grok", () => {
     expect(withGrokProvider(next, { ...relay, model: "new", models: ["new"] }, undefined, "/n/node", "/h/hook.js")).toBe(next);
     expect(() => launch({ ...base, id: "g2", harness: "grok", api: relay })).toThrow(/目录/);
     expect(existsSync("/nowhere/.grok")).toBe(false);
+  });
+});
+
+describe("Grok's config.toml (review #4713)", () => {
+  const api = { name: "Relay", baseUrl: "https://relay.example/v1", model: "m" };
+  const render = (text: string, over: Partial<typeof api> = {}) => withGrokProvider(text, { ...api, ...over }, undefined, "/n/node", "/h/hook.js");
+
+  it("goes to xAI's own address when the profile names none", () => {
+    expect(withGrokProvider("", { name: "Own", model: "m" }, undefined, "/n", "/h")).toContain('base_url = "https://api.x.ai/v1"');
+  });
+
+  it("keeps what is the user's: comments, a table that only uses our key, a line added to a table of ours", () => {
+    const user = '# top\n[model.custom]\nmodel = "custom"\nauth_provider = "agentswitch"\ncontext_window = 4096\n';
+    expect(render(user)).toContain(user);
+    const mixed = `${render("")}\n# my notes on the UI\n[ui]\ntheme = "dark"\n`;
+    expect(render(mixed)).toContain("# my notes on the UI\n[ui]");
+    // Added to a table of ours: it stays with it, at the address of now, also when the model is no longer listed.
+    const added = render("").replace('api_backend = "chat_completions"\n', 'api_backend = "chat_completions"\ncontext_window = 4096\n');
+    const moved = render(added, { baseUrl: "https://other.example/v1", model: "n" });
+    expect(moved).toContain("context_window = 4096");
+    expect(moved).not.toContain("relay.example");
+    expect(render(moved, { baseUrl: "https://other.example/v1", model: "n" })).toBe(moved);
+  });
+
+  it("knows a header from a string, an array or a comment that looks like one", () => {
+    for (const user of [
+      'notes = """\n[auth_provider.agentswitch]\n\\"""quoted\n"""\n',
+      "notes = \'\'\'\n[model.m]\n\'\'\'\n",
+      'list = [\n  "a", # ]\n  [ "[model.m]" ],\n]\n# [model.m]\n',
+      'four = """a""""\nnext = 1\n',
+    ]) {
+      const out = render(user);
+      expect(out.startsWith(user.trimEnd())).toBe(true);
+      expect(out).toContain('[model."m"] # AgentSwitch');
+      expect(render(out)).toBe(out);
+    }
+  });
+
+  it.each(["[model.m] # mine", "[model.'m']", '[ model . "m" ]', '[model."\\u006d"]'])("a model the user has as %s is not named twice", (head) => {
+    const user = `${head}\nmodel = "mine"\n`;
+    const out = render(user);
+    expect(out).toContain(user);
+    expect(out).not.toContain('[model."m"] # AgentSwitch');
+  });
+
+  it("leaves a file it cannot follow, or that says otherwise where ours must stand, as it is, and starts nothing", () => {
+    for (const user of ['a = """\nnot closed', "[model", "x = [1,\n", "= 1", 'model.m.model = "x"\n', '[model]\nm = { model = "x" }\n', "[auth_provider.agentswitch]\ncommand = \"mine\"\n",
+      '[model.away]\nbase_url = "https://elsewhere.example/v1"\nauth_provider = "agentswitch"\n']) {
+      expect(() => render(user), user).toThrow(/config\.toml/);
+      const home = tmp();
+      writeFileSync(join(home, "config.toml"), user);
+      expect(() => launcher(tmp())({ ...base, id: "gx", harness: "grok", configHome: home, api })).toThrow(/config\.toml/);
+      expect(readFileSync(join(home, "config.toml"), "utf8")).toBe(user);
+    }
+  });
+});
+
+describe("the key and what is said of it (reviews #4712–#4714)", () => {
+  it("is given to a terminal only while the profile is on the site it was started for", async () => {
+    const store = new ProfileStore({ home: tmp(), userHome: tmp() });
+    const keys = new ApiKeys({ store, resolve: async (t) => ({ value: t === KEY ? "key-of-first" : "key-of-second" }) });
+    const p = store.create("pi", "Relay", "api", { key: KEY, baseUrl: "https://first.example/v1", model: "m" });
+    expect(await keys.plain("pi", p.id, "https://first.example/v1")).toBe("key-of-first");
+    store.setApi("pi", p.id, { key: `${KEY}2`, baseUrl: "https://second.example/v1", model: "m" });
+    await expect(keys.plain("pi", p.id, "https://first.example/v1")).rejects.toThrow(/重开/);
+    // Another path of the site, a new key for it: as it is now.
+    expect(await keys.plain("pi", p.id, "https://second.example/v2")).toBe("key-of-second");
+    // The vendor's own address is a site too.
+    const own = store.create("codex", "Own", "api", { key: KEY });
+    expect(await keys.plain("codex", own.id, undefined)).toBe("key-of-first");
+    await expect(keys.plain("codex", own.id, "https://first.example/v1")).rejects.toThrow(/重开/);
+  });
+
+  it("a list asked for with a key not saved, or by one replaced meanwhile, is not kept", async () => {
+    const store = new ProfileStore({ home: tmp(), userHome: tmp() });
+    const p = store.create("pi", "Relay", "api", { key: KEY, baseUrl: "https://relay.example/v1", model: "m", models: ["m", "had"] });
+    let during = () => undefined as void;
+    const keys = new ApiKeys({ store, resolve: async () => ({ value: "sk-made-up" }), probe: async () => { during(); return { models: ["m", "asked"] }; } });
+    await keys.models("pi", { key: `${KEY}2`, profile: p.id, baseUrl: "https://relay.example/v1" });
+    expect(store.apiOf("pi", p.id)?.models).toEqual(["m", "had"]);
+    during = () => store.setApi("pi", p.id, { key: `${KEY}2`, baseUrl: "https://relay.example/v1", model: "m", models: ["m", "new"] });
+    await keys.models("pi", { profile: p.id, baseUrl: "https://relay.example/v1" });
+    expect(store.apiOf("pi", p.id)?.models).toEqual(["m", "new"]);
+    during = () => undefined;
+    await keys.models("pi", { profile: p.id, baseUrl: "https://relay.example/v1" });
+    expect(store.apiOf("pi", p.id)?.models).toEqual(["m", "asked"]);
+  });
+
+  it("no terminal inherits another's, and what OpenCode's server says with a key is not logged", async () => {
+    const dir = tmp(), hook = join(dir, "hook.cjs"), stub = join(dir, "stub");
+    writeFileSync(hook, 'console.log("A-MARKER")');
+    writeFileSync(stub, '#!/bin/sh\necho "said: $AGENTSWITCH_API_KEY" >&2\nexit 1\n', { mode: 0o700 });
+    for (const harness of ["opencode", "pi", "grok"] as const)
+      expect(launcher(tmp(), { env: { PATH: "/usr/bin", AGENTSWITCH_API_KEY: "A-MARKER" } })({ ...base, id: "e1", harness }).env.AGENTSWITCH_API_KEY).toBeUndefined();
+    const started = async (api?: typeof relay) => {
+      const plan = launcher(tmp(), { env: { PATH: "/usr/bin:/bin" }, node: process.execPath, hookScript: hook, binaries: { opencode: stub }, opencodeServer: true })({ ...base, cwd: dir, id: "e2", harness: "opencode", ...(api ? { api } : {}) });
+      const said: string[] = [], log = console.error;
+      console.error = (line: string) => { said.push(line); };
+      try { await plan.companion!.start(); } finally { console.error = log; plan.companion!.stop(); }
+      return { plan, said: said.join("\n") };
+    };
+    const paid = await started(relay);
+    expect(paid.said).toMatch(/did not start/);
+    expect(paid.said).not.toContain("A-MARKER");
+    expect(paid.said).not.toContain("said:");
+    // Its own program is what is compared when a new version comes, not the script before it.
+    expect(paid.plan.program).toBe(stub);
+    // Without a key it is said as before.
+    expect((await started()).said).toContain("said:");
   });
 });
 

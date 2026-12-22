@@ -280,6 +280,8 @@ export class ApiKeys {
    *  for. Nothing is kept. */
   async models(agent: ProfileAgent, ask: { readonly key?: string | undefined; readonly profile?: string | undefined; readonly baseUrl?: string | undefined; readonly wire?: Wire | undefined }): Promise<ModelProbe> {
     let sealed = ask.key;
+    /** The key the profile has as this is asked: its list is kept only for that one. */
+    const asKept = ask.profile ? this.o.store.apiOf(agent, ask.profile)?.key : undefined;
     if (!sealed && ask.profile) {
       const kept = this.o.store.apiOf(agent, ask.profile);
       if (!kept) throw new ApiKeyError("这个配置没有 API key。");
@@ -294,7 +296,7 @@ export class ApiKeys {
     // where the list came from there (a profile saved before this check, user #836).
     if (ask.profile && "models" in said && !said.unlisted) {
       const kept = this.o.store.apiOf(agent, ask.profile);
-      if (kept && sameUrl(kept.baseUrl, ask.baseUrl) && wire === kept.wire) this.o.store.setApi(agent, ask.profile, { ...kept, baseUrl: said.baseUrl ?? kept.baseUrl, models: said.models });
+      if (kept && kept.key === asKept && sealed === asKept && sameUrl(kept.baseUrl, ask.baseUrl) && wire === kept.wire) this.o.store.setApi(agent, ask.profile, { ...kept, baseUrl: said.baseUrl ?? kept.baseUrl, models: said.models });
     }
     // The address answered (its list, or none): the models to choose from are the program's own names where it has them.
     if ("models" in said || "unlisted" in said) { const own = await this.o.own?.(agent).catch(() => null); if (own?.length) return { models: own, ...("unlisted" in said ? { unlisted: true as const } : {}) }; }
@@ -360,10 +362,13 @@ export class ApiKeys {
     }
   }
 
-  /** The key itself, for the agent of a terminal under `id` to send. */
-  async plain(agent: ProfileAgent, id: string): Promise<string> {
+  /** The key itself, for the agent of a terminal under `id` to send. `sentTo`: the address that terminal was started
+   *  with, which it goes on sending to: a profile moved to another site since has a key that is not for there
+   *  (review #4712). A new key for the same site is given as it is. */
+  async plain(agent: ProfileAgent, id: string, sentTo: string | undefined): Promise<string> {
     const kept = this.o.store.apiOf(agent, id);
     if (!kept) throw new ApiKeyError("这个配置没有 API key。");
+    if (apiSite(agent, sentTo) !== apiSite(agent, kept.baseUrl)) throw new ApiKeyError("这个配置的地址换到了另一个站点，请重开这个终端。");
     return this.open(agent, kept.key, kept.baseUrl);
   }
 
