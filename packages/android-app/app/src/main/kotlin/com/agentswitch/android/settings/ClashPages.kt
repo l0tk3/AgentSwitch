@@ -292,7 +292,8 @@ internal fun ClashTextScreen(clash: ClashModel, template: ClashTemplate?) {
 
     fun keep(edited: String?) {
         saving = true
-        val leave = nav.leaveLater()
+        val asked = model.api
+        val leave = nav.leaveLater { model.isCurrent(asked) }
         model.scope.launch {
             problem = clash.keep(template, edited)
             saving = false

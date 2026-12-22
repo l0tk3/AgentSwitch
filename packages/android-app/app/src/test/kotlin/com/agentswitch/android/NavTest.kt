@@ -30,7 +30,7 @@ class NavTest {
         val nav = Nav()
         nav.push("passwords") {}
         nav.push("form") {}
-        val leave = nav.leaveLater()
+        val leave = nav.leaveLater { true }
         nav.pop()
         leave()
         assertEquals(listOf("passwords"), nav.shown())
@@ -38,8 +38,27 @@ class NavTest {
         nav.push("form") {}
         leave()
         assertEquals(listOf("passwords", "form"), nav.shown())
-        nav.leaveLater()()
+        nav.leaveLater { true }()
         assertEquals(listOf("passwords"), nav.shown())
+    }
+
+    /** Another Mac was switched to: the page is the same entry, its form the other Mac's (review #4421). */
+    @Test
+    fun whatAnEarlierMacAnswersClosesNoPage() {
+        val nav = Nav()
+        nav.push("profiles") {}
+        nav.push("profiles/codex/new") {}
+        val a = Any()
+        val b = Any()
+        var mac = a
+        val leave = nav.leaveLater { mac === a }
+        mac = b
+        leave()
+        assertEquals(listOf("profiles", "profiles/codex/new"), nav.shown())
+        // Back on the Mac that was asked: its page goes.
+        mac = a
+        leave()
+        assertEquals(listOf("profiles"), nav.shown())
     }
 
     @Test

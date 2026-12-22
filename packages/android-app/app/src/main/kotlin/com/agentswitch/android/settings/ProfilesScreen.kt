@@ -228,7 +228,8 @@ fun ProfileDetailView(agent: String, id: String) {
     PixelBoxEffect(confirmDelete, { confirmDelete = false }) {
         PixelBox(head = "删除「${profile?.name ?: ""}」？", tone = PixelBox.Tone.Red,
             actions = listOf(PixelBox.Action("Delete", PixelBox.Action.Role.Destructive) {
-                val leave = nav.leaveLater()
+                val asked = model.api
+                val leave = nav.leaveLater { model.isCurrent(asked) }
                 run { api -> show(api.deleteProfile(agent, id)); leave() }
             }))
     }
@@ -350,7 +351,8 @@ fun NewProfileView(agent: String, kinds: List<String>) {
         if (busy) BrailleSpinner() else Text("Create", Modifier.padding(end = 8.dp).then(if (ready) Modifier.clickableNoRipple {
             val typed = name.trim(); val k = key.trim(); val base = baseUrl.trim(); val m = modelName.trim()
             val chosen = if (agent == "codex") copyOptions.filter { it in copies } else null
-            val leave = nav.leaveLater()
+            val asked = model.api
+            val leave = nav.leaveLater { model.isCurrent(asked) }
             run { api ->
                 val sealed = if (byKey) api.vaultSeal(k) else null
                 api.createProfile(agent, typed, sealed, base.ifEmpty { null }, m.ifEmpty { null }, chosen)
@@ -416,7 +418,8 @@ fun CodexIsolateView(id: String, name: String) {
     }
     fun go(endTerminals: Boolean) {
         val chosen = (options ?: emptyList()).filter { it in carry }
-        val leave = nav.leaveLater()
+        val asked = model.api
+        val leave = nav.leaveLater { model.isCurrent(asked) }
         run { api -> api.isolateCodexProfile(id, chosen, endTerminals); leave() }
     }
     ProxyPage("Make Independent · $name", back = "Profile", trailing = {

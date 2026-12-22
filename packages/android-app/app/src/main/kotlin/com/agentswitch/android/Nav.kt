@@ -62,11 +62,12 @@ class Nav {
 
     /**
      * Takes the page that is on top now away later, when what it asked for is done: that page, or none when it was left
-     * meanwhile — never the one that is on top by then.
+     * meanwhile — never the one that is on top by then. [still]: the Mac it asked is the one connected; after a switch
+     * the page is the same one here but shows the other Mac's, and an earlier Mac's answer does not close it (review #4421).
      */
-    fun leaveLater(): () -> Unit {
+    fun leaveLater(still: () -> Boolean): () -> Unit {
         val page = top
-        return { close(stack.indexOfFirst { it === page && it.visible.targetState }) }
+        return { if (still()) close(stack.indexOfFirst { it === page && it.visible.targetState }) }
     }
 
     private fun close(at: Int) {
