@@ -335,26 +335,27 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
             if (forRoom == null) Column(verticalArrangement = Arrangement.spacedBy(Theme.Space.s)) {
                 SectionLabel("Permissions")
                 // One of three: `< >` / `<x>`; a segmented control's look in the classic one.
-                Row(
-                    Modifier.fillMaxWidth().then(if (classic) Modifier.grounded(Theme.raised, 10.dp).padding(2.dp) else Modifier),
-                    horizontalArrangement = if (classic) Arrangement.Start else Arrangement.spacedBy(Theme.Space.l),
+                val pick = { id: String -> if (id == "bypass" && mode != "bypass") confirmBypass = true else modeKept.set(id) }
+                if (classic) Row(Modifier.fillMaxWidth().grounded(Theme.raised, 10.dp).padding(2.dp)) {
+                    for ((id, name) in newTerminalModes) {
+                        val on = mode == id
+                        Text(
+                            name, Modifier.weight(1f).clickable(role = Role.RadioButton) { pick(id) }
+                                .background(if (on) Theme.panel else Color.Transparent, RoundedCornerShape(8.dp)).padding(vertical = 7.dp),
+                            color = if (on) Theme.ink else Theme.secondaryInk, style = plain(14, if (on) FontWeight.SemiBold else FontWeight.Normal),
+                            textAlign = TextAlign.Center, maxLines = 1,
+                        )
+                    }
+                } else androidx.compose.foundation.layout.FlowRow(
+                    // With large text the last goes to a line of its own, its word whole.
+                    Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Theme.Space.l),
                 ) {
                     for ((id, name) in newTerminalModes) {
                         val on = mode == id
-                        val pick = { if (id == "bypass" && mode != "bypass") confirmBypass = true else modeKept.set(id) }
-                        if (classic) {
-                            Text(
-                                name, Modifier.weight(1f).clickable(role = Role.RadioButton, onClick = pick)
-                                    .background(if (on) Theme.panel else Color.Transparent, RoundedCornerShape(8.dp)).padding(vertical = 7.dp),
-                                color = if (on) Theme.ink else Theme.secondaryInk, style = plain(14, if (on) FontWeight.SemiBold else FontWeight.Normal),
-                                textAlign = TextAlign.Center, maxLines = 1,
-                            )
-                        } else {
-                            Text(
-                                "${if (on) "<x>" else "< >"} $name", Modifier.clickable(role = Role.RadioButton, onClick = pick).padding(vertical = 4.dp),
-                                color = if (on) Theme.ink else Theme.secondaryInk, style = mono(14), maxLines = 1,
-                            )
-                        }
+                        Text(
+                            "${if (on) "<x>" else "< >"} $name", Modifier.clickable(role = Role.RadioButton) { pick(id) }.padding(vertical = 4.dp),
+                            color = if (on) Theme.ink else Theme.secondaryInk, style = mono(14), maxLines = 1,
+                        )
                     }
                 }
                 if (mode == "bypass") {
