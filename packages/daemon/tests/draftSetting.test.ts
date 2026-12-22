@@ -10,7 +10,7 @@ let host: TerminalHost;
 afterEach(() => host.closeAll());
 const opts = { stepMs: 5, waitMs: 20 };
 
-async function on(screen: string, hold: () => boolean, working = false, agent: "codex" | "claude-code" = "claude-code") {
+async function on(screen: string, hold: () => boolean, working = false, agent: "codex" | "claude-code" | "agy" = "claude-code") {
   host = new TerminalHost({ launcher, holdForDraft: hold });
   const { id } = await host.spawn({ harness: agent, cwd: tmpdir() });
   await expect.poll(() => host.get(id)?.title).toBe("fake agent");
@@ -73,4 +73,59 @@ it("off: a question asked of the user still holds it back", async () => {
   expect(await host.say(id, "room-text")).toBe(false);
   expect((await host.poke(id, "poke-text", opts)).given).toBe(false);
   expect(writes).toEqual([]);
+});
+
+// The auditor's cases (review #4161): a command under an empty first line, an old command above the box, what comes
+// back after the Esc, the setting turned on meanwhile, and a Claude at work with a draft, whose state is not touched.
+it.each(["claude-code","agy","codex"] as const)("off: slash on first nonblank line in %s is still a command", async (agent)=>{
+  const mark = agent==="agy" ? ">" : agent==="codex"?"›":"❯";
+  const {id,writes}=await on("──────────\r\n"+mark+" \r\n  /clear\r\n──────────",()=>false,false,agent);
+  const reason = host.sayBlocked(id);
+  const said = await host.say(id,"room-text");
+  const poked = await host.poke(id,"poke-text",opts);
+  expect({reason,said,given:poked.given,writes}).toEqual({reason:"输入框里有命令",said:false,given:false,writes:[]});
+});
+it("off: an old dim Codex slash above a new ordinary draft",async()=>{
+  const {id}=await on("\x1b[2m› /model\x1b[0m\r\n──────────\r\n» normal draft\r\n──────────",()=>false,false,"codex");
+  expect(host.sayBlocked(id)).toBeNull();
+  expect(await host.say(id,"room-text")).toBe(true);
+});
+it("off: a command returned by Esc is held",async()=>{
+  const {id,s,writes,draw}=await on("❯ draft",()=>false,true);
+  const p=host.poke(id,"poke-text",{stepMs:20,waitMs:400});
+  await draw("❯ /clear");
+  await host.hook(id,s.hookToken,{event:"Stop",payload:{}});
+  expect((await p).given).toBe(false);
+  expect(writes).toEqual(["\x1b"]);
+});
+it("off -> on: Esc does not use the previous setting",async()=>{
+  let hold = false;
+  const {id,s,writes,draw}=await on("❯ draft",()=>hold,true);
+  const p=host.poke(id,"poke-text",{stepMs:20,waitMs:400});
+  hold=true;
+  await draw("❯ new draft");
+  await host.hook(id,s.hookToken,{event:"Stop",payload:{}});
+  expect((await p).given).toBe(false);
+  expect(writes).toEqual(["\x1b"]);
+});
+it("off: wait for a real busy Claude even if the input has text",async()=>{
+  const {id,s}=await on("✻ Pondering… (esc to interrupt)\r\n❯ my draft",()=>false,true);
+  let now=s.statusSince+21000;
+  (host as any).o.now=()=>now;
+  expect(host.restingOnScreen(id)).toBe(false);
+  now+=21000;
+  expect(host.restingOnScreen(id)).toBe(false);
+  expect(host.get(id)?.status).toBe("working");
+});
+it("off: a draft whose later line begins with a slash, or that has a mark in a later line, goes; a command with such a line does not", async () => {
+  const rule = "─".repeat(36), box = (...lines: string[]) => [rule, ...lines, rule].join("\r\n");
+  const { id, draw } = await on(box("› look at", "  /usr/bin"), () => false, false, "codex");
+  expect(host.sayBlocked(id)).toBeNull();
+  await draw(box("› first", "  › /quoted"));
+  expect(host.sayBlocked(id)).toBeNull();
+  await draw(box("› /clear", "  › more"));
+  expect(host.sayBlocked(id)).toBe("输入框里有命令");
+  // A rule in what the agent said before, not the box's: its words do not hide the command.
+  await draw([rule, "an answer", "› /clear", rule].join("\r\n"));
+  expect(host.sayBlocked(id)).toBe("输入框里有命令");
 });

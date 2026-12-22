@@ -16,7 +16,7 @@ import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
 import * as pty from "node-pty";
 import { grokCall, grokTitle } from "./grokHooks.js";
-import { AGY_RATING_TITLE, AGY_STATUS_EVENT, agyInputState, agyRatingOnScreen, agyStatus, type InputState } from "./agy.js";
+import { AGY_RATING_TITLE, AGY_STATUS_EVENT, agyFirstTyped, agyInputState, agyRatingOnScreen, agyStatus, type InputState } from "./agy.js";
 import { attachHeld, endHeld, HoldError, startHeld, type HoldPlace, type Holding } from "./held.js";
 import { keySequence, replyBytes, type KeyContext } from "./keys.js";
 import { asksAgyRating, asksYesOrNo, choicesOnScreen, type ScreenChoices } from "./screenChoices.js";
@@ -834,30 +834,31 @@ function boxSides(row: ScreenRow): boolean {
   return /^\s*[│|]/u.test(row.text);
 }
 
-/** Whether `row` holds a character typed, from column `from`: not dim, not space, and not a side of the box the input
+/** The first character typed in `row`, from column `from`; null: none. Typed: not dim, not space, and not a side of the box the input
  *  is drawn in — `boxed` read off the mark's line, not this row's: with no sides, a `|` typed on a continued line is text
  *  (review #3975, #3982). */
-function typedFrom(row: ScreenRow, from: number, boxed: boolean): boolean {
+function firstTyped(row: ScreenRow, from: number, boxed: boolean): string | null {
   for (let x = from; x < row.text.length; x++) {
     const c = row.text[x]!;
-    if (c.trim() && !row.dim[x] && !(boxed && /[│|]/u.test(c))) return true;
+    if (c.trim() && !row.dim[x] && !(boxed && /[│|]/u.test(c))) return c;
   }
-  return false;
-}
-
-/** What is typed in an input on the screen begins with `/`: a command of the agent's, run when it is entered. Any row
- *  that begins with an input's mark is looked at: an old message above that begins so only holds a message back. */
-export function commandTyped(rows: readonly ScreenRow[]): boolean {
-  return rows.some((r) => /^\s*[│|┃]?\s*[❯›»>]\s*\//u.test(r.text));
+  return null;
 }
 
 export function inputState(rows: readonly ScreenRow[]): InputState {
+  return readInput(rows).state;
+}
+
+/** The input's state and, for a draft, the first character typed in it — of the whole box, from its first row, when it
+ *  is drawn between two rules: a `/` there is a command of the agent's, on the mark's row or under it (review #4161). */
+export function readInput(rows: readonly ScreenRow[]): { readonly state: InputState; readonly first: string | null } {
+  const missing = { state: "missing", first: null } as const;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
     // Its shell's input below anything that looks like the agent's (an answer quoting `› 示例`): there is no input of
     // the agent's to type into (review #3907) — a message would be run as a command there.
     const shell = SHELL_MARK.exec(row.text);
-    if (shell && !row.dim[shell[0].length - 1]) return "missing";
+    if (shell && !row.dim[shell[0].length - 1]) return missing;
     const from = inputMarkEnd(row.text, row.dim);
     if (from < 0) continue;
     // A line of its shell's input above it in the same box (to the rule over the box): what looked like the agent's
@@ -867,19 +868,29 @@ export function inputState(rows: readonly ScreenRow[]): InputState {
       const above = rows[j]!;
       if (INPUT_RULE.test(above.text)) { top = j; break; }
       const sh = SHELL_MARK.exec(above.text);
-      if (sh && !above.dim[sh[0].length - 1]) return "missing";
+      if (sh && !above.dim[sh[0].length - 1]) return missing;
     }
     const boxed = boxSides(row);
-    if (typedFrom(row, from, boxed)) return "draft";
     // In a box (a rule over it and one under it), any line of it typed in is a draft too: a continued line (`› first`
     // then `  ›`), or the line under an empty first one (review #3975). Without both rules nothing else is read as
     // the input — an answer above it or hints below are not.
     let bottom = -1;
     for (let j = i + 1; j < rows.length; j++) if (INPUT_RULE.test(rows[j]!.text)) { bottom = j; break; }
-    if (top >= 0 && bottom >= 0) for (let j = top + 1; j < bottom; j++) if (j !== i && typedFrom(rows[j]!, 0, boxed)) return "draft";
-    return "empty";
+    const first = firstTyped(row, from, boxed);
+    if (top >= 0 && bottom >= 0) {
+      // The box's first row begins with its mark; the lowest one (`i`) may be a line of the draft's. Where that row has
+      // none, what is between the rules may be more than the input: the mark's own row says what is typed first.
+      const head = inputMarkEnd(rows[top + 1]!.text, rows[top + 1]!.dim);
+      if (head < 0 && first !== null) return { state: "draft", first };
+      for (let j = top + 1; j < bottom; j++) {
+        const c = j === i ? first : firstTyped(rows[j]!, j === top + 1 ? Math.max(0, head) : 0, boxed);
+        if (c !== null) return { state: "draft", first: c };
+      }
+    }
+    if (first !== null) return { state: "draft", first };
+    return { state: "empty", first: null };
   }
-  return "missing";
+  return missing;
 }
 
 /** The agent's input line is on the screen and holds nothing typed: its mark, then nothing or only its dim words (a
@@ -2607,8 +2618,8 @@ export class TerminalHost {
     const s = this.sessions.get(id);
     if (!s || s.harness !== "claude-code" || s.acp || s.status !== "working") { if (s) s.quietSince = null; return false; }
     const now = this.o.now();
-    const quiet = now - s.statusSince >= RESTING_MS && !this.stillWaiting(s) && !this.choicesNow(s)
-      && (this.inputClear(s) || (this.inputStatus(s) === "draft" && this.draftHolds(s) === null)) && !workingOnScreen(this.screenTail(s.id, s.rows));
+    const quiet = now - s.statusSince >= RESTING_MS && !this.stillWaiting(s) && !this.choicesNow(s) && this.inputClear(s)
+      && !workingOnScreen(this.screenTail(s.id, s.rows));
     if (!quiet) { s.quietSince = null; return false; }
     s.quietSince ??= now;
     if (now - s.quietSince < RESTING_MS) return false;
@@ -2636,7 +2647,8 @@ export class TerminalHost {
    *  be run. */
   private draftHolds(s: Session): string | null {
     if (this.opts.holdForDraft?.() ?? true) return SAY_BLOCK_REASONS.draft;
-    return commandTyped(screenRows(s.term, s.rows)) ? SAY_BLOCK_REASONS.draftCommand : null;
+    const rows = screenRows(s.term, s.rows);
+    return (s.harness === "agy" ? agyFirstTyped(rows) : readInput(rows).first) === "/" ? SAY_BLOCK_REASONS.draftCommand : null;
   }
 
   private inputClear(s: Session): boolean {

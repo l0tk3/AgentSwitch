@@ -228,6 +228,11 @@ export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): 
   return AGY_MODE_HINTS.has(letters.map((l) => l.ch).join("")) && letters.slice(1).every((l) => l.faint) ? "empty" : "draft";
 }
 
+/** The first character typed in its input; null: none. A `/` there is a command, on the mark's row or under it. */
+export function agyFirstTyped(rows: readonly ScreenRow[]): string | null {
+  return agyInputLetters(rows)?.find((l) => !l.dim)?.ch ?? null;
+}
+
 /** Its input line is on the screen and holds nothing typed: the last row that begins with its mark (`>`), with
  *  nothing after it but dim words (in `auto` it names the mode there). */
 export function agyInputEmpty(rows: readonly ScreenRow[]): boolean {
