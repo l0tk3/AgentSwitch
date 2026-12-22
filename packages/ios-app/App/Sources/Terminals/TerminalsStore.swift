@@ -24,6 +24,11 @@ final class TerminalsStore {
     @ObservationIgnored private var generation = 0
 
     var terminals: [TerminalInfo] { list?.terminals ?? [] }
+    /// Terminals being restarted on their agent's new build now (Restart on New Version): their rows say so until the
+    /// Mac has answered.
+    var restarting: Set<String> = []
+    /// Those that run an older build of their agent and can be asked to restart (not waiting to already).
+    var outdated: [TerminalInfo] { terminals.filter { $0.isRunning && $0.outdated && !$0.restartPending } }
     var folders: [TerminalTree.Folder] { TerminalTree.build(terminals: terminals, sessions: sessions, git: git) }
     /// Terminals waiting for an answer: the tab's badge.
     var waiting: Int { terminals.filter(\.waitsForYou).count }

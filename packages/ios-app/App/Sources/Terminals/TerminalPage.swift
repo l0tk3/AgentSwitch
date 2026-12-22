@@ -49,6 +49,11 @@ struct TerminalPage: View {
     @State private var saidHides: Task<Void, Never>?
     /// What the last turn changed, opened from the menu.
     @State private var lastTurnChanges = false
+    /// Restart on New Version asked from the menu (user #4059).
+    @State private var restartAsk: RestartAsk?
+    /// It waited to restart on the new build when last listed: gone, it was restarted (the Mac did it as it rested) and
+    /// the page follows the new terminal.
+    @State private var restartWaited = false
 
     /// The terminal as it was opened: where its agent worked until the list says otherwise.
     private let opened: TerminalInfo
@@ -178,6 +183,12 @@ struct TerminalPage: View {
                 // `+` › Files on Mac sheet, what is picked there landing in this reply box.
                 Button("Show in Files", systemImage: "folder") { browsing = MacBrowse(start: workdir) }
                 Divider()
+                // On an older build of its agent: the same session on the new one (user #4059); waiting to, given up.
+                if listed.restartPending {
+                    Button("Cancel Restart", systemImage: "xmark") { Task { await cancelRestart() } }
+                } else if listed.outdated && page.status != .exited {
+                    Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [page.id]) }
+                }
                 Button("Rename", systemImage: "pencil") { newName = page.name; renaming = true }
                 Button("Close", systemImage: "xmark", role: .destructive) { if page.status == .exited && !canDeleteRecord { Task { await close() } } else { confirmClose = true } }
             } label: { LookGlyph.more }
@@ -214,7 +225,31 @@ struct TerminalPage: View {
         HStack(spacing: 5) {
             TerminalStatusMark(status: status)
             LookWord(page.permissions.isEmpty ? page.status.label : "Waiting").mono(11).foregroundStyle(.secondary)
+            if page.status != .exited, let mark = restartMark { Text("· " + mark).mono(11).foregroundStyle(Theme.waiting).lineLimit(1) }
         }
+    }
+
+    /// Restart on New Version, as its row in the list says it.
+    private var restartMark: String? {
+        if model.terminals.restarting.contains(page.id) { return "Restarting" }
+        if listed.restartPending { return "Restarts when idle" }
+        return listed.outdated ? "Old Version" : nil
+    }
+
+    /// The terminal that took this one's session when the Mac restarted it once it rested.
+    private func followRestart() async {
+        let old = page.id, harness = listed.harness, session = listed.agentSessionId
+        guard let session else { return }
+        await model.refreshTerminals()
+        if let next = model.terminals.terminals.first(where: { $0.id != old && $0.isRunning && $0.harness == harness && $0.agentSessionId == session }) {
+            model.openTerminal(next.id)
+        }
+    }
+
+    private func cancelRestart() async {
+        guard let api = model.api else { return }
+        do { try await api.cancelRestart(page.id) } catch { say(error.localizedDescription) }
+        await model.refreshTerminals()
     }
 
     /// The program's own screen, with what floats over it.
@@ -254,6 +289,8 @@ struct TerminalPage: View {
             Button("Save") { Task { await page.rename(newName) } }
             Button("Cancel", role: .cancel) {}
         }
+        // Restarted: the new terminal takes this page's place (the old one is gone, and the page with it).
+        .modifier(RestartFlow(ask: $restartAsk) { old, next in if old == page.id { model.openTerminal(next) } })
         .pixelBox(isPresented: $confirmClose) {
             var actions: [PixelBox.Action] = []
             if canDeleteRecord { actions.append(.init(label: "Delete Record", role: .destructive) { Task { await close(deleteRecord: true) } }) }
@@ -359,7 +396,15 @@ struct TerminalPage: View {
         }
         .onAppear { model.viewedTerminal = page.id; model.notifier.prepare() }
         .onDisappear { if model.viewedTerminal == page.id { model.viewedTerminal = nil } }
-        .onChange(of: page.removed) { if page.removed { TerminalViewMode.forget(page.id); model.terminals.remove(page.id); dismiss() } }
+        .onChange(of: page.removed) {
+            guard page.removed else { return }
+            TerminalViewMode.forget(page.id)
+            model.terminals.remove(page.id)
+            dismiss()
+            if restartWaited { Task { await followRestart() } }
+        }
+        // Whether it waits to restart, as long as the list holds it (gone from it, `listed` is as it was opened).
+        .onChange(of: model.terminals.terminals.first { $0.id == page.id }?.restartPending) { _, now in if let now { restartWaited = now } }
         .onChange(of: fontSize) { page.screen.setFontSize(CGFloat(fontSize)) }
         // Files handed over from the Files tab while a reply was on its way: taken once it went.
         .onChange(of: page.sending) { if !page.sending { takeHandoff() } }

@@ -51,6 +51,8 @@ struct TerminalsTab: View {
     @State private var resumeAs: [String: String] = [:]
     @State private var contextTransfer: (session: SessionSummary, profile: String)?
     @State private var continueTarget: (terminal: TerminalInfo, profile: ProfileChoice)?
+    /// Restart on New Version, asked for one terminal or all on an older build (user #4059).
+    @State private var restartAsk: RestartAsk?
     /// Why continuing or deleting a session failed: a box over whatever page is open.
     @State private var failure: String?
     /// A session to continue whose folder is gone: a folder is picked for it (docs/terminal-v0.md §5).
@@ -86,6 +88,7 @@ struct TerminalsTab: View {
                     if store.list != nil && folders.isEmpty && query.isEmpty {
                         Text("尚无终端。点 New 在 Mac 上启动 agent。").font(.footnote).foregroundStyle(.secondary).padding(.top, 40)
                     }
+                    if !store.outdated.isEmpty && query.isEmpty { restartAllLine(store.outdated.count) }
                     if store.list != nil && !(folders.isEmpty && query.isEmpty) { searchLine }
                     if query.trimmingCharacters(in: .whitespaces).isEmpty {
                         ForEach(folders) { f in folderView(f, depth: 0, at: 0, above: []) }
@@ -258,6 +261,7 @@ struct TerminalsTab: View {
                          actions: [.init(label: "Fork", role: .primary) { Task { await resume(e.session, fork: true, mode: e.mode, in: e.folder) } }])
             }
         }
+        .modifier(RestartFlow(ask: $restartAsk))
         .pixelBox(item: $leftSaid) { message in
             PixelBox(head: "Not Deleted", tone: .amber, message: message, cancel: nil, actions: [.init(label: "OK", role: .primary) {}])
         }
@@ -369,6 +373,11 @@ struct TerminalsTab: View {
                         // Its folder on the Files tab (docs/files-v0.md §5).
                         .contextMenu {
                             Button("Show in Files", systemImage: "folder") { model.showInFiles(t.workdir) }
+                            if t.restartPending {
+                                Button("Cancel Restart", systemImage: "xmark") { Task { await cancelRestart(t) } }
+                            } else if t.isRunning && t.outdated {
+                                Button("Restart on New Version", systemImage: "arrow.clockwise") { restartAsk = RestartAsk(ids: [t.id]) }
+                            }
                             if ["claude-code", "codex"].contains(t.harness), t.agentSessionId != nil,
                                let choices = model.terminals.profiles[t.harness], choices.several {
                                 Menu("Continue As") {
@@ -439,6 +448,8 @@ struct TerminalsTab: View {
             TerminalStatusMark(status: status).frame(width: look.isClassic ? 16 : nil)
             (title ?? Text(t.name)).font(.subheadline).foregroundStyle(t.isRunning ? Theme.ink : .secondary).lineLimit(1)
             Spacer(minLength: 6)
+            // On an older build of its agent, or to restart on the new one once it rests (user #4059).
+            if let mark = restartMark(t) { Text(mark).mono(11).foregroundStyle(Theme.waiting).lineLimit(1).layoutPriority(1) }
             // The classic look says what its dot means (the pixel look's square blinks).
             if look.isClassic && status == .waiting { NeedsYouPill() }
             // Under a profile other than the Mac's own, while it runs: that profile's lit dot.
@@ -452,6 +463,38 @@ struct TerminalsTab: View {
         // need you or exits.
         .runningGlitch(status == .working)
         .glitch(on: status, when: { $0 == .waiting || $0 == .exited })
+    }
+
+    /// What a row says of Restart on New Version: being restarted, waiting to, or on an older build.
+    private func restartMark(_ t: TerminalInfo) -> String? {
+        guard t.isRunning else { return nil }
+        if model.terminals.restarting.contains(t.id) { return "Restarting" }
+        if t.restartPending { return "Restarts when idle" }
+        return t.outdated ? "Old Version" : nil
+    }
+
+    /// Over the list while some run an older build of their agent: how many, and all of them restarted on the new one.
+    /// Side by side where both fit on a line, else one over the other (large text).
+    private func restartAllLine(_ count: Int) -> some View {
+        let words = Text(count == 1 ? "1 terminal runs an older version" : "\(count) terminals run an older version")
+            .font(.footnote).foregroundStyle(.secondary)
+        let button = Button("Restart All on New Version") { restartAsk = RestartAsk(ids: model.terminals.outdated.map(\.id), all: true) }
+            .font(look.isClassic ? .footnote.weight(.semibold) : .system(size: 12, weight: .semibold, design: .monospaced))
+            .tint(Theme.signal)
+            .disabled(!model.terminals.restarting.isEmpty)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { words.lineLimit(1); Spacer(minLength: 6); button.lineLimit(1) }
+            VStack(alignment: .leading, spacing: 6) { words; button.multilineTextAlignment(.leading) }
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 6)
+    }
+
+    /// A wait to restart once it rests, given up.
+    private func cancelRestart(_ t: TerminalInfo) async {
+        guard let api = model.api else { return }
+        do { try await api.cancelRestart(t.id) } catch { failure = error.localizedDescription }
+        await model.refreshTerminals()
     }
 
     // MARK: search
@@ -907,4 +950,101 @@ struct TerminalStatusMark: View {
         default: PixelSprite(rows: PixelArt.square, pixel: 2, color: Theme.done)
         }
     }
+}
+
+/// What `Restart on New Version` is asked for: these terminals — for `all`, those the list counts as on an older
+/// build and not waiting already (review #4112).
+struct RestartAsk: Equatable {
+    let id = UUID()
+    let ids: [String]
+    var all = false
+}
+
+/// Restart on New Version (user #4059, docs/terminal-v0.md agent 更新后重启到新版本): the Mac is asked what it would do
+/// first — those restarted at once, those that wait to rest, those left — and its answer is the question; confirmed,
+/// the same ones restart, each going on with its session on the new build. A busy one waits (`Restarts when idle`, to
+/// cancel). `restarted`: an old terminal's id and the new one's, for a page to follow it.
+struct RestartFlow: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Binding var ask: RestartAsk?
+    var restarted: (_ old: String, _ new: String) -> Void = { _, _ in }
+    @State private var plan: Planned?
+    @State private var said: String?
+
+    struct Planned: Equatable {
+        let id = UUID()
+        let plan: RestartPlan
+        let all: Bool
+    }
+
+    func body(content: Content) -> some View {
+        content
+            // Not a task by the ask: letting the ask go would cancel the question on its way.
+            .onChange(of: ask) {
+                guard let asked = ask else { return }
+                ask = nil
+                Task { await askMac(asked) }
+            }
+            .pixelBox(item: $plan) { p in
+                PixelBox(head: p.all ? "Restart All on New Version" : "Restart on New Version", tone: .amber, message: RestartWords.question(p.plan),
+                         actions: [.init(label: "Restart", role: .primary) { Task { await restart(p.plan) } }])
+            }
+            .pixelBox(item: $said) { message in
+                PixelBox(head: "Restart on New Version", tone: .amber, message: message, cancel: nil, actions: [.init(label: "OK", role: .primary) {}])
+            }
+    }
+
+    private func askMac(_ asked: RestartAsk) async {
+        guard let api = model.api else { return }
+        do {
+            // Only what was asked about: the Mac may list more (one queued since), and those are not sent again.
+            let answer = try await api.restartPlan(asked.ids).within(asked.ids)
+            if answer.ids.isEmpty { said = RestartWords.nothing(answer); return }
+            plan = Planned(plan: answer, all: asked.all)
+        } catch { said = error.localizedDescription }
+    }
+
+    private func restart(_ plan: RestartPlan) async {
+        guard let api = model.api else { return }
+        let store = model.terminals
+        let now = Set(plan.restarts.map(\.id))
+        store.restarting.formUnion(now)
+        defer { store.restarting.subtract(now) }
+        do {
+            let results = try await api.restartTerminals(plan.ids)
+            var moved: [(String, String)] = []
+            for r in results { if case .restarted(let next) = r.outcome { store.remove(r.id); moved.append((r.id, next)) } }
+            await model.refreshTerminals()
+            for (old, next) in moved { restarted(old, next) }
+            if let failed = RestartWords.failed(results) { said = failed }
+        } catch {
+            await model.refreshTerminals()
+            said = error.localizedDescription
+        }
+    }
+}
+
+/// The words of Restart on New Version, in English as the rest of its buttons (lead #4062).
+enum RestartWords {
+    static func question(_ plan: RestartPlan) -> String {
+        var lines: [String] = []
+        if !plan.restarts.isEmpty { lines.append("Restarts now: " + plan.restarts.map(\.name).joined(separator: ", ")) }
+        if !plan.waits.isEmpty { lines.append("Restarts when idle: " + plan.waits.map(named).joined(separator: ", ")) }
+        if !plan.skipped.isEmpty { lines.append("Left as is: " + plan.skipped.map(named).joined(separator: ", ")) }
+        lines.append(plan.confirm.map { $0 + "." } ?? "Each one goes on with the same conversation on the version installed now.")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Nothing to restart: why each asked for is left, or that none runs an older version.
+    static func nothing(_ plan: RestartPlan) -> String {
+        plan.skipped.isEmpty ? "No terminal runs an older version." : "Not restarted: " + plan.skipped.map(named).joined(separator: ", ")
+    }
+
+    /// Those that did not restart, each with the Mac's reason (which says what became of the old one); nil when none failed.
+    static func failed(_ results: [RestartResult]) -> String? {
+        let lines = results.compactMap { r -> String? in if case .failed(let why) = r.outcome { return "\(r.name): \(why)" } else { return nil } }
+        return lines.isEmpty ? nil : "Not restarted:\n" + lines.joined(separator: "\n")
+    }
+
+    private static func named(_ e: RestartPlan.Entry) -> String { e.reason.map { "\(e.name) (\($0))" } ?? e.name }
 }

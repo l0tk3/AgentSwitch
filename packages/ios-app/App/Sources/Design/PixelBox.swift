@@ -93,6 +93,8 @@ private struct PixelBoxLayer: View {
                     confirm
                         .padding(.leading, 22)
                         .padding(.trailing, 28)
+                        // Room above and below: a long sentence scrolls in the box, its buttons stay (review #4112).
+                        .padding(.vertical, 48)
                         .frame(width: g.size.width, height: g.size.height)
                 }
             }
@@ -119,13 +121,15 @@ private struct PixelBoxLayer: View {
                 .padding(.top, 18)
             }
             if !box.message.isEmpty {
-                Text(box.message)
-                    .font(.system(size: 14))
-                    .lineSpacing(3)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 18)
-                    .padding(.top, box.head == nil ? 18 : 8)
+                ScrollsWhenLong {
+                    Text(box.message)
+                        .font(.system(size: 14))
+                        .lineSpacing(3)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 18)
+                        .padding(.top, box.head == nil ? 18 : 8)
+                }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
@@ -156,14 +160,16 @@ private struct PixelBoxLayer: View {
                 .background(toneColor)
             }
             if !box.message.isEmpty {
-                Text(box.message)
-                    .font(.system(size: 13))
-                    .lineSpacing(3)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 10)
-                    .padding(.bottom, 4)
+                ScrollsWhenLong {
+                    Text(box.message)
+                        .font(.system(size: 13))
+                        .lineSpacing(3)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 10)
+                        .padding(.bottom, 4)
+                }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
@@ -344,5 +350,17 @@ extension View {
     func pixelBox(isPresented: Binding<Bool>, _ make: @escaping () -> PixelBox) -> some View {
         let item = Binding<Bool?>(get: { isPresented.wrappedValue ? true : nil }, set: { isPresented.wrappedValue = $0 ?? false })
         return modifier(PixelBoxPresenter(item: item, make: { _ in make() }))
+    }
+}
+
+/// What fits shown as it is; taller than the room it has, it scrolls (a long list in a confirm box, review #4112).
+private struct ScrollsWhenLong<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView { content }.scrollIndicators(.visible)
+        }
     }
 }

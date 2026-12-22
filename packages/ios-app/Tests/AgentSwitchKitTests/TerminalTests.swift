@@ -170,6 +170,51 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(transport.paths.first, "/terminals/resume")
     }
 
+    /// Restart on New Version (user #4059): the list says which run an older build and which wait to restart; the
+    /// plan is asked first, then the same ids confirmed, as the Mac's replies are shaped (daemon api/terminals.ts).
+    func testRestartOnNewVersionAsksThePlanThenConfirmsItsIds() async throws {
+        let listed = try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"t1","status":"idle","outdated":true}"#.utf8))
+        XCTAssertTrue(listed.outdated)
+        XCTAssertFalse(listed.restartPending)
+        let waiting = try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"t2","status":"working","restartPending":true}"#.utf8))
+        XCTAssertTrue(waiting.restartPending)
+        XCTAssertFalse(waiting.outdated)
+        let older = try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"t3","status":"idle"}"#.utf8))
+        XCTAssertFalse(older.outdated || older.restartPending)
+
+        let transport = FakeTransport { req, _ in
+            let body = req.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let reply: String
+            if req.url?.path.hasSuffix("/cancel") == true { reply = #"{"ok":true}"# }
+            else if body["confirmed"] as? Bool == true {
+                reply = #"{"results":[{"id":"t1","name":"a","ok":true,"terminal":"t9"},{"id":"t2","name":"b","ok":false,"pending":true,"code":"working","error":"Restarted once it rests"},{"id":"t4","name":"d","ok":false,"code":"failed","error":"HTTP 502"}]}"#
+            } else {
+                reply = #"{"restarts":[{"id":"t1","name":"a","outdated":true}],"waits":[{"id":"t2","name":"b","code":"working","reason":"Working"}],"skipped":[{"id":"t5","name":"e","code":"acp","reason":"Driven over ACP"}],"confirm":"Each one is ended"}"#
+            }
+            return (Data(reply.utf8), httpResponse(req.url))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        let plan = try await api.restartPlan()
+        XCTAssertEqual(plan.restarts.map(\.id), ["t1"])
+        XCTAssertEqual(plan.waits, [RestartPlan.Entry(id: "t2", name: "b", code: "working", reason: "Working")])
+        XCTAssertEqual(plan.skipped.first?.reason, "Driven over ACP")
+        XCTAssertEqual(plan.ids, ["t1", "t2"])
+        // Asked about t1 alone, the Mac's answer naming t2 too (queued since, or its wait just given up): only t1 is
+        // confirmed (review #4112).
+        XCTAssertEqual(plan.within(["t1"]).ids, ["t1"])
+        XCTAssertEqual(plan.within(["t1", "t5"]).skipped.map(\.id), ["t5"])
+        XCTAssertEqual(plan.within([]).ids, [])
+        let results = try await api.restartTerminals(plan.ids)
+        XCTAssertEqual(results.map(\.outcome), [.restarted(terminal: "t9"), .pending, .failed("HTTP 502")])
+        try await api.cancelRestart("t2")
+        XCTAssertEqual(transport.paths, ["/terminals/restart", "/terminals/restart", "/terminals/t2/restart/cancel"])
+        let asked = try XCTUnwrap(transport.requests[0].httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        XCTAssertTrue(asked.isEmpty, "no ids: every outdated one; not confirmed")
+        let confirmed = try XCTUnwrap(transport.requests[1].httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        XCTAssertEqual(confirmed["ids"] as? [String], ["t1", "t2"])
+        XCTAssertEqual(confirmed["confirmed"] as? Bool, true)
+    }
+
     func testKeysAndInputGoByNameAndThroughTheSealer() async throws {
         let transport = FakeTransport { req, _ in
             let reply = req.url?.path.hasSuffix("/input") == true ? #"{"ok":true,"sealed":1}"# : #"{"ok":true}"#

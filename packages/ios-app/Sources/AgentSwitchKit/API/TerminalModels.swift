@@ -357,6 +357,11 @@ public struct TerminalInfo: Decodable, Sendable, Hashable, Identifiable {
     /// The room whose message set its turn going (lead #2238), by its id; nil: the user's own turn (and from a Mac that
     /// does not say).
     public let forRoom: String?
+    /// Its agent is another build now than the one it started on (an update since): `Restart on New Version` (user
+    /// #4059, docs/terminal-v0.md). False from a Mac that does not say.
+    public let outdated: Bool
+    /// It is restarted on the new build once it rests (it worked or asked when that was asked); cancelable.
+    public let restartPending: Bool
 
     public init(id: String, harness: String, cwd: String, workdir: String? = nil, model: String? = nil, mode: String = "manual", name: String,
                 customName: Bool = false, status: TerminalStatus, cols: Int = 80, rows: Int = 24, createdAt: Int64,
@@ -364,7 +369,9 @@ public struct TerminalInfo: Decodable, Sendable, Hashable, Identifiable {
                 forked: Bool = false, permissions: [TerminalPermission] = [], activity: TerminalActivity? = nil, statusSince: Int64? = nil,
                 subagents: [TerminalSubagent] = [], modelNow: String? = nil, effort: String? = nil, suggestion: String? = nil, daybreak: Bool? = nil, sets: Bool? = nil,
                 progress: TurnProgress? = nil, sent: [SentReply] = [], choices: ScreenChoices? = nil, notices: [ScreenNotice] = [], profile: TerminalProfile? = nil,
-                retry: TerminalRetry? = nil, forRoom: String? = nil) {
+                retry: TerminalRetry? = nil, forRoom: String? = nil, outdated: Bool = false, restartPending: Bool = false) {
+        self.outdated = outdated
+        self.restartPending = restartPending
         self.forRoom = forRoom
         self.retry = retry
         self.profile = profile
@@ -402,7 +409,7 @@ public struct TerminalInfo: Decodable, Sendable, Hashable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, harness, cwd, workdir, model, modelNow, suggestion, meter, daybreak, sets, effort, mode, name, customName, status, cols, rows, createdAt, lastOutputAt, exitCode,
-             agentSessionId, resumedFrom, forked, permissions, activity, statusSince, subagents, progress, retry, sent, choices, notices, profile, forRoom
+             agentSessionId, resumedFrom, forked, permissions, activity, statusSince, subagents, progress, retry, sent, choices, notices, profile, forRoom, outdated, restartPending
     }
 
     public init(from decoder: Decoder) throws {
@@ -441,6 +448,8 @@ public struct TerminalInfo: Decodable, Sendable, Hashable, Identifiable {
         notices = (try? c.decodeIfPresent([ScreenNotice].self, forKey: .notices)) ?? []
         profile = (try? c.decodeIfPresent(TerminalProfile.self, forKey: .profile)) ?? nil
         forRoom = (try? c.decodeIfPresent(String.self, forKey: .forRoom)).flatMap { $0?.isEmpty == false ? $0 : nil }
+        outdated = ((try? c.decodeIfPresent(Bool.self, forKey: .outdated)) ?? nil) ?? false
+        restartPending = ((try? c.decodeIfPresent(Bool.self, forKey: .restartPending)) ?? nil) ?? false
     }
 
     public var created: Date { Date(milliseconds: createdAt) }
@@ -658,6 +667,84 @@ public enum ResumeOutcome: Sendable, Equatable {
     case existing(TerminalInfo)
     case elsewhere(app: String?, pid: Int?)
     case folderGone(cwd: String, alike: [String], near: String?)
+}
+
+/// What `POST /terminals/restart` would do, asked without `confirmed` (docs/terminal-v0.md, agent 更新后重启到新版本):
+/// those restarted at once, those that wait to rest first (working, asking), those left as they are, and the Mac's
+/// sentence for the question. A reason is the Mac's English words; `code` its key.
+public struct RestartPlan: Decodable, Sendable, Equatable {
+    public struct Entry: Decodable, Sendable, Equatable, Identifiable {
+        public let id: String
+        public let name: String
+        public let code: String?
+        public let reason: String?
+
+        public init(id: String, name: String, code: String? = nil, reason: String? = nil) {
+            self.id = id; self.name = name; self.code = code; self.reason = reason
+        }
+    }
+
+    public let restarts: [Entry]
+    public let waits: [Entry]
+    public let skipped: [Entry]
+    public let confirm: String?
+
+    public init(restarts: [Entry], waits: [Entry] = [], skipped: [Entry] = [], confirm: String? = nil) {
+        self.restarts = restarts; self.waits = waits; self.skipped = skipped; self.confirm = confirm
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        restarts = (try? c.decodeIfPresent([Entry].self, forKey: .restarts)) ?? []
+        waits = (try? c.decodeIfPresent([Entry].self, forKey: .waits)) ?? []
+        skipped = (try? c.decodeIfPresent([Entry].self, forKey: .skipped)) ?? []
+        confirm = (try? c.decodeIfPresent(String.self, forKey: .confirm)) ?? nil
+    }
+
+    private enum CodingKeys: String, CodingKey { case restarts, waits, skipped, confirm }
+
+    /// The ones the confirmed request names: those restarted now and those that wait.
+    public var ids: [String] { (restarts + waits).map(\.id) }
+
+    /// Only those asked about: what the list counted is what is confirmed — one queued meanwhile, or one whose wait
+    /// was just given up, is not sent again because the Mac listed it too (review #4112).
+    public func within(_ asked: [String]) -> RestartPlan {
+        let ask = Set(asked)
+        return RestartPlan(restarts: restarts.filter { ask.contains($0.id) }, waits: waits.filter { ask.contains($0.id) },
+                           skipped: skipped.filter { ask.contains($0.id) }, confirm: confirm)
+    }
+}
+
+/// How one terminal's restart went: the new terminal that took its session, waiting to rest, or not done (the old
+/// one kept, to be continued again).
+public struct RestartResult: Decodable, Sendable, Equatable, Identifiable {
+    public enum Outcome: Sendable, Equatable {
+        case restarted(terminal: String)
+        case pending
+        case failed(String)
+    }
+
+    public let id: String
+    public let name: String
+    public let outcome: Outcome
+
+    public init(id: String, name: String, outcome: Outcome) { self.id = id; self.name = name; self.outcome = outcome }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? id
+        let ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+        if ok, let terminal = (try? c.decodeIfPresent(String.self, forKey: .terminal)) ?? nil {
+            outcome = .restarted(terminal: terminal)
+        } else if (try? c.decodeIfPresent(Bool.self, forKey: .pending)) == true {
+            outcome = .pending
+        } else {
+            outcome = .failed(((try? c.decodeIfPresent(String.self, forKey: .error)) ?? nil) ?? "Not restarted")
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, ok, terminal, pending, error }
 }
 
 /// The named keys `POST /terminals/:id/keys` takes (daemon terminals/keys.ts).

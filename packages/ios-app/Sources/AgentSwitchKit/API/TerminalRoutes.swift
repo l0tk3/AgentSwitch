@@ -27,6 +27,7 @@ public struct TerminalAttachmentRef: Encodable, Sendable, Equatable {
 }
 private struct CommandList: Decodable { let commands: [SlashCommand] }
 private struct ModelBody: Encodable { let model: String }
+private struct RestartBody: Encodable { let ids: [String]?; let confirmed: Bool?; let cols: Int?; let rows: Int? }
 private struct EffortBody: Encodable { let effort: String }
 private struct DaybreakBody: Encodable { let on: Bool }
 private struct DaybreakReply: Decodable { let on: Bool? }
@@ -99,6 +100,25 @@ extension AgentSwitchAPI {
         }
         let envelope: TerminalEnvelope = try Self.decode(reply, response)
         return envelope.existing == true ? .existing(envelope.terminal) : .started(envelope.terminal)
+    }
+
+    /// What restarting on the agent's new build would do (`POST /terminals/restart` without `confirmed`): `ids`, or
+    /// every outdated terminal when nil (docs/terminal-v0.md, agent 更新后重启到新版本).
+    public func restartPlan(_ ids: [String]? = nil) async throws -> RestartPlan {
+        try await post(["terminals", "restart"], body: RestartBody(ids: ids, confirmed: nil, cols: nil, rows: nil))
+    }
+
+    /// Restart these, the ones a plan listed: each at rest goes on with its session on the new build, one after the
+    /// other; a busy one waits to rest. Slow: each waits for its new terminal to be ready.
+    public func restartTerminals(_ ids: [String], cols: Int? = nil, rows: Int? = nil) async throws -> [RestartResult] {
+        struct Reply: Decodable { let results: [RestartResult] }
+        return (try await send("POST", ["terminals", "restart"], body: RestartBody(ids: ids, confirmed: true, cols: cols, rows: rows),
+                               timeout: min(600, Self.createTaskTimeout + 30 * TimeInterval(ids.count))) as Reply).results
+    }
+
+    /// A wait to restart once it rests, given up (409: it is restarting now).
+    public func cancelRestart(_ id: String) async throws {
+        let _: OKReply = try await post(["terminals", id, "restart", "cancel"], body: EmptyBody())
     }
 
     /// A reply, sealed on the Mac first (credentials reach the agent as ciphertext); `submit` presses return after it.
