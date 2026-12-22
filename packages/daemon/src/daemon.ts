@@ -510,8 +510,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   const terminalHost = cfg.terminals || overrides.terminalLauncher
     ? new TerminalHost({
       holdForDraft: () => roomSettings.get().holdForDraft,
-      allowAsked: (id, payload, cwd) => {
-        if (!terminalSettings.get().bypassAllow || !allowInBypass(payload, cwd)) return false;
+      allowAsked: (id, payload, cwd, configDir) => {
+        if (!terminalSettings.get().bypassAllow || !allowInBypass(payload, cwd, configDir)) return false;
         terminalAudit.record({ terminal: id, action: "permission", via: "service", detail: { decision: "allow", tool: "Bash", bypass: true } });
         return true;
       },

@@ -1,6 +1,6 @@
 /** What Claude Code still asks in bypass mode, answered when the command deletes nothing (user #4572, #4673). */
 
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -50,7 +50,7 @@ describe("who may switch it on", () => {
 
 describe("which requests are answered", () => {
   const home = dir(), none = join(home, "none");
-  const ask = (over: Record<string, unknown> = {}, cwd = home) => allowInBypass({ permission_mode: "bypassPermissions", tool_name: "Bash", tool_input: { command: "ls" }, ...over }, cwd, home, none);
+  const ask = (over: Record<string, unknown> = {}, cwd = home, at: string | null = join(home, ".claude")) => allowInBypass({ permission_mode: "bypassPermissions", tool_name: "Bash", tool_input: { command: "ls" }, ...over }, cwd, at, none);
 
   it("only a command, and only in bypass", () => {
     expect(ask()).toBe(true);
@@ -62,20 +62,30 @@ describe("which requests are answered", () => {
   it("not where the user has Claude Code ask on purpose: their settings, a profile's, the project's or a folder's above, the company's", () => {
     const put = (at: string, name: string, permissions: unknown) => { mkdirSync(at, { recursive: true }); writeFileSync(join(at, name), typeof permissions === "string" ? permissions : JSON.stringify({ permissions })); };
     const rule = { ask: ["Bash(git push:*)"] };
-    const user = dir(); put(join(user, ".claude"), "settings.json", rule);
-    expect(allowInBypass({ permission_mode: "bypassPermissions", tool_name: "Bash", tool_input: { command: "ls" } }, home, user, none)).toBe(false);
-    const profile = dir(); put(profile, "settings.json", rule);
-    expect(ask({ transcript_path: join(profile, "projects", "-w", "s.jsonl") })).toBe(false);
+    const user = dir(); put(user, "settings.json", rule);
+    expect(ask({}, home, user)).toBe(false);
+    // Where its settings are is not known: asked.
+    expect(ask({}, home, null)).toBe(false);
     const project = dir(), below = join(project, "a", "b"); mkdirSync(below, { recursive: true }); put(join(project, ".claude"), "settings.local.json", rule);
     expect(ask({}, below)).toBe(false);
     expect(ask({ cwd: below })).toBe(false);
     const company = dir(); put(join(company, "managed-settings.d"), "a.json", { blockReadsOutsideWorkingDirectories: true });
     expect(asksOnPurpose([home], [], company)).toBe(true);
     // Rules for other tools do not count; a file that does not read as settings does.
-    for (const [permissions, on] of [[{ ask: ["WebFetch"], allow: ["Bash"] }, false], [{ ask: [] }, false], [{ ask: ["*"] }, true], [{ ask: "Bash" }, true], ["{ not json", true], ["", false]] as const) {
+    for (const [permissions, on] of [[{ ask: ["WebFetch"], allow: ["Bash"] }, false], [{ ask: [] }, false], [{ ask: ["*"] }, true], [{ ask: "Bash" }, true], [{ ask: {} }, true], [{ ask: null }, true], [{ blockReadsOutsideWorkingDirectories: "yes" }, true], [{ blockReadsOutsideWorkingDirectories: false }, false],
+      ["{ not json", true], ["", true], ["null", true], ["[]", true], ['{"permissions":false}', true], ['{"permissions":null}', true], ['{"permissions":[]}', true], ["{}", false]] as const) {
       const at = dir(); put(at, "settings.json", permissions);
       expect(asksOnPurpose([], [at], none)).toBe(on);
     }
+  });
+
+  it("a settings file, or the company's folder, that is there and can not be read has it ask", () => {
+    const at = dir(); mkdirSync(join(at, "settings.json"));
+    expect(asksOnPurpose([], [at], none)).toBe(true);
+    const company = dir(); mkdirSync(join(company, "managed-settings.d"));
+    expect(asksOnPurpose([], [home], company)).toBe(false);
+    chmodSync(join(company, "managed-settings.d"), 0);
+    try { if (process.getuid?.() !== 0) expect(asksOnPurpose([], [home], company)).toBe(true); } finally { chmodSync(join(company, "managed-settings.d"), 0o700); }
   });
 
   it("off until switched on, kept over a restart; a broken file is off", () => {

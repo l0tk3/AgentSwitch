@@ -11,7 +11,8 @@ import type { Writing } from "../core/writing.js";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
 import * as pty from "node-pty";
@@ -424,8 +425,9 @@ export type TerminalHostOptions = {
    *  #4150). Absent: it does. */
   readonly holdForDraft?: () => boolean;
   /** Whether what Claude Code asks in terminal `id` (its PermissionRequest hook's `payload`) is answered with allow at
-   *  once, no card shown (terminals/bypassAsk.ts, user #4673). Absent: never. */
-  readonly allowAsked?: (id: string, payload: Record<string, unknown>, cwd: string) => boolean;
+   *  once, no card shown (terminals/bypassAsk.ts, user #4673). `configDir`: where its settings are; null: not known.
+   *  Absent: never. */
+  readonly allowAsked?: (id: string, payload: Record<string, unknown>, cwd: string, configDir: string | null) => boolean;
   /** The program a new terminal of `harness` starts now (the service's own lookup): a terminal that started another
    *  build of it is `outdated`. Absent: never said. */
   readonly currentProgram?: (harness: TerminalHarness) => string | undefined;
@@ -540,6 +542,7 @@ export type KeptTerminal = {
    *  not at all (absent in a meta.json written before 1.5.30; review #4591). */
   readonly modelNow?: string | null;
   readonly modelBefore?: string | null;
+  readonly configDir?: string | null;
   readonly customName: string | null;
   readonly givenName: string | null;
   readonly resumedFrom: string | null;
@@ -1326,6 +1329,8 @@ class Session {
   modelNow: string | null = null;
   /** `TerminalInfo.modelBeforeFallback`. */
   modelBefore: string | null = null;
+  /** Claude Code's config folder as it was started (`CLAUDE_CONFIG_DIR`, else `~/.claude`): its settings are there. */
+  configDir: string | null = null;
   modeNow: string | null = null;
   suggestion: string | null = null;
   suggestTimer: NodeJS.Timeout | null = null;
@@ -1644,6 +1649,7 @@ export class TerminalHost {
     }
     let proc: Pty;
     s.program = plan.file;
+    if (req.harness === "claude-code") s.configDir = env.CLAUDE_CONFIG_DIR ? resolve(req.cwd, env.CLAUDE_CONFIG_DIR) : join(env.HOME || homedir(), ".claude");
     s.programPrint = this.opts.currentProgram?.(req.harness) === plan.file ? this.print.fresh(plan.file) : null;
     s.given = { ...(req.profile?.proxy ? { proxy: req.profile.proxy } : {}), ...(s.apiBaseUrl ? { apiBaseUrl: s.apiBaseUrl } : {}), ...(plan.browser ? { browser: plan.browser } : {}) };
     try {
@@ -1742,7 +1748,7 @@ export class TerminalHost {
     if (!hold || !s.hold) return;
     const kept: KeptTerminal = {
       v: 1, id: s.id, harness: s.harness, cwd: s.cwd, model: s.model, mode: s.mode, hookToken: s.hookToken, createdAt: s.createdAt,
-      cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, programPrint: s.programPrint, effort: s.effort, modelNow: s.modelNow, modelBefore: s.modelBefore, customName: s.customName, givenName: s.givenName,
+      cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, programPrint: s.programPrint, effort: s.effort, modelNow: s.modelNow, modelBefore: s.modelBefore, configDir: s.configDir, customName: s.customName, givenName: s.givenName,
       resumedFrom: s.resumedFrom, forked: s.forked, ...(s.attachedBg ? { attachedBg: true } : {}), agentSessionId: s.agentSessionId, ownSessionId: s.ownSessionId, sessionByHook: s.sessionByHook,
       profile: s.profile, browserKey: s.browserKey, given: s.given, hold: s.hold, companion: s.companion?.keep?.() ?? null,
     };
@@ -1806,7 +1812,7 @@ export class TerminalHost {
     await hold.restoring?.(kept);
     const held = await attachHeld(kept.hold, 0);
     const s = new Session(kept.id, kept.harness, kept.cwd, kept.model, kept.mode, kept.hookToken, kept.createdAt, kept.cols, kept.rows, this.o.scrollback);
-    s.hooks = kept.hooks; s.acp = kept.acp === true; s.program = kept.program; s.programPrint = kept.programPrint ?? null; s.effort = kept.effort; s.modelNow = kept.modelNow ?? null; s.modelBefore = kept.modelBefore ?? null; s.customName = kept.customName; s.givenName = kept.givenName;
+    s.hooks = kept.hooks; s.acp = kept.acp === true; s.program = kept.program; s.programPrint = kept.programPrint ?? null; s.effort = kept.effort; s.modelNow = kept.modelNow ?? null; s.modelBefore = kept.modelBefore ?? null; s.configDir = kept.configDir ?? null; s.customName = kept.customName; s.givenName = kept.givenName;
     s.resumedFrom = kept.resumedFrom; s.forked = kept.forked; s.attachedBg = Boolean(kept.attachedBg); s.ownSessionId = kept.ownSessionId; s.sessionByHook = kept.sessionByHook;
     if (s.attachedBg) s.notices = [{ id: BG_ATTACH_NOTICE, text: BG_ATTACH_TEXT, at: this.o.now() }];
     s.profile = kept.profile; s.apiBaseUrl = kept.given.apiBaseUrl?.trim() || null; s.browserKey = kept.browserKey; s.given = kept.given; s.hold = kept.hold;
@@ -2653,7 +2659,7 @@ export class TerminalHost {
       case "PermissionRequest": {
         const tool = String(p.tool_name ?? "tool");
         const input = p.tool_input ?? null;
-        if (s.harness === "claude-code" && !s.acp && this.opts.allowAsked?.(s.id, p, s.cwd)) return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } };
+        if (s.harness === "claude-code" && !s.acp && this.opts.allowAsked?.(s.id, p, s.cwd, s.configDir)) return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } };
         // The call it is for: the latest begun with this tool and this input that no request is tied to yet.
         const tied = new Set([...s.pending.values()].map((x) => x.call));
         const wanted = JSON.stringify(input);

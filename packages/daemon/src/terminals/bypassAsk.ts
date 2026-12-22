@@ -13,9 +13,8 @@
  *  `blockReadsOutsideWorkingDirectories`. With either in a settings file, nothing is answered here. (Not seen: a
  *  hook of the user's own that returns `ask`, settings a company sends from its server.) */
 
-import { existsSync, readdirSync, readFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 
 /** Longer than this is not read through. */
 const MAX = 20_000;
@@ -83,8 +82,32 @@ export function deletesNothing(command: string): boolean {
 /** Where a company's settings are put on this system. */
 const managed = (): string => (process.platform === "darwin" ? "/Library/Application Support/ClaudeCode" : "/etc/claude-code");
 
-/** Whether the user (their settings, the project's, the company's) has Claude Code ask on purpose, whatever the mode.
- *  A file that does not read as settings may say so: it does. */
+/** `read`, or null for what is not there; what is there and can not be read throws. */
+function present<T>(read: () => T): T | null {
+  try { return read(); } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw err;
+  }
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Whether one settings file has Claude Code ask about commands on purpose. One that is not as settings are may: true. */
+function asksIn(text: string): boolean {
+  const settings: unknown = JSON.parse(text);
+  if (!isObject(settings)) return true;
+  const permissions = settings.permissions;
+  if (permissions === undefined) return false;
+  if (!isObject(permissions)) return true;
+  const { ask, blockReadsOutsideWorkingDirectories: block } = permissions;
+  if (block !== undefined && block !== false) return true;
+  if (ask === undefined) return false;
+  return !Array.isArray(ask) || ask.some((rule) => typeof rule !== "string" || /^\s*Bash|^[^(]*\*/.test(rule));
+}
+
+/** Whether the user (their settings in `configDir`, the project's), or their company, has Claude Code ask on purpose,
+ *  whatever the mode. What can not be read, or not understood, may say so: it does. */
 export function asksOnPurpose(cwds: readonly string[], configDirs: readonly string[], managedDir: string = managed()): boolean {
   const files = new Set<string>();
   for (const dir of configDirs) files.add(join(dir, "settings.json"));
@@ -94,35 +117,28 @@ export function asksOnPurpose(cwds: readonly string[], configDirs: readonly stri
       if (dir === dirname(dir)) break;
     }
   }
-  files.add(join(managedDir, "managed-settings.json"));
-  try { for (const f of readdirSync(join(managedDir, "managed-settings.d"))) if (f.endsWith(".json")) files.add(join(managedDir, "managed-settings.d", f)); } catch { /* none */ }
-  for (const file of files) {
-    try {
-      if (!existsSync(file)) continue;
-      const text = readFileSync(file, "utf8");
-      if (!text.trim()) continue;
-      const permissions = (JSON.parse(text) as { permissions?: { ask?: unknown; blockReadsOutsideWorkingDirectories?: unknown } } | null)?.permissions;
-      if (!permissions) continue;
-      if (permissions.blockReadsOutsideWorkingDirectories) return true;
-      if (permissions.ask === undefined) continue;
-      if (!Array.isArray(permissions.ask)) return true;
-      if (permissions.ask.some((rule) => typeof rule !== "string" || /^\s*Bash|^[^(]*\*/.test(rule))) return true;
-    } catch { return true; }
-  }
-  return false;
+  try {
+    files.add(join(managedDir, "managed-settings.json"));
+    const more = join(managedDir, "managed-settings.d");
+    for (const f of present(() => readdirSync(more)) ?? []) if (f.endsWith(".json")) files.add(join(more, f));
+    for (const file of files) {
+      const text = present(() => readFileSync(file, "utf8"));
+      if (text !== null && asksIn(text)) return true;
+    }
+    return false;
+  } catch { return true; }
 }
 
-/** Whether a PermissionRequest of Claude Code's is answered with allow: `payload` as its hook sent it. */
-export function allowInBypass(payload: Record<string, unknown>, cwd: string, home: string = homedir(), managedDir?: string): boolean {
+/** Whether a PermissionRequest of Claude Code's is answered with allow: `payload` as its hook sent it, in a terminal
+ *  started in `cwd` with its settings in `configDir` (null: not known, as for one an earlier version started). */
+export function allowInBypass(payload: Record<string, unknown>, cwd: string, configDir: string | null, managedDir?: string): boolean {
   // The mode this very call is made in, a sub-agent's its own.
   if (payload.permission_mode !== "bypassPermissions" || payload.tool_name !== "Bash") return false;
+  if (!configDir || !isAbsolute(configDir) || !isAbsolute(cwd)) return false;
   const input = payload.tool_input;
-  const command = input && typeof input === "object" ? (input as { command?: unknown }).command : null;
+  const command = isObject(input) ? input.command : null;
   if (typeof command !== "string" || !deletesNothing(command)) return false;
-  // A profile's settings are in its own config folder, which its record is under.
-  const record = typeof payload.transcript_path === "string" ? payload.transcript_path : "";
-  const at = record.lastIndexOf("/projects/");
-  return !asksOnPurpose([cwd, ...(typeof payload.cwd === "string" && payload.cwd.startsWith("/") ? [payload.cwd] : [])], [join(home, ".claude"), ...(at > 0 ? [record.slice(0, at)] : [])], managedDir);
+  return !asksOnPurpose([cwd, ...(typeof payload.cwd === "string" && isAbsolute(payload.cwd) ? [payload.cwd] : [])], [configDir], managedDir);
 }
 
 /** The terminals' own settings (`terminal-settings.json`). `bypassAllow`: the above, off until switched on. */

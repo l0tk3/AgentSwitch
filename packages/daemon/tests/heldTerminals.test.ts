@@ -4,7 +4,7 @@
  *  meanwhile seen; a holder that is gone forgotten. No model is called; no systemd scope is made (`scope: false`). */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -119,6 +119,28 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(await b.restore()).toBe(2);
     expect(ids.map((id) => goesOnWith(b.get(id)!).model)).toEqual(["chosen", "claude-opus-5-5"]);
     expect(b.get(ids[1]!)!.modelNow).toBe("claude-opus-4-8");
+  });
+
+  it("where Claude Code's settings are is known to the next daemon as it was started; not for one kept without it (review #4682)", async () => {
+    const launcher: Launcher = (req) => { const plan = fakeLauncher(req); return { ...plan, env: { ...plan.env, HOME: "/Users/someone", CLAUDE_CONFIG_DIR: req.configHome ?? "" } }; };
+    const told: (string | null)[] = [];
+    const make = () => { const h = new TerminalHost({ launcher, killGraceMs: 300, hold: { holding, dir }, allowAsked: (_id, _p, _cwd, configDir) => { told.push(configDir); return true; } }); hosts.push(h); return h; };
+    const tokens: string[] = [];
+    const asked = async (h: TerminalHost, id: string, i: number) => h.hook(id, tokens[i]!, { event: "PermissionRequest", payload: { tool_name: "Bash", tool_input: { command: "ls" } } });
+    const a = make();
+    const ids = [(await a.spawn({ harness: "claude-code", cwd: tmpdir() })).id, (await a.spawn({ harness: "claude-code", cwd: tmpdir(), profile: { id: "work", name: "Work", home: "/profiles/work" } })).id];
+    for (const id of ids) tokens.push((JSON.parse(readFileSync(join(dir, id, "meta.json"), "utf8")) as { hookToken: string }).hookToken);
+    for (const [i, id] of ids.entries()) await asked(a, id, i);
+    expect(told.splice(0)).toEqual(["/Users/someone/.claude", "/profiles/work"]);
+    a.closeAll();
+    // The second as a version before this one kept it.
+    const meta = join(dir, ids[1]!, "meta.json");
+    const { configDir: _was, ...old } = JSON.parse(readFileSync(meta, "utf8")) as Record<string, unknown>;
+    writeFileSync(meta, JSON.stringify(old));
+    const b = make();
+    expect(await b.restore()).toBe(2);
+    for (const [i, id] of ids.entries()) await asked(b, id, i);
+    expect(told).toEqual(["/Users/someone/.claude", null]);
   });
 
   it("output made while no daemon was there is not lost", async () => {
