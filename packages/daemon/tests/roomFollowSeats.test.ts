@@ -98,3 +98,9 @@ it("the terminal of a member who left, its session not said yet, is not taken by
   follow(store, [run("app", null)]);
   expect(bound("site")).toBe("site");
 });
+it("a session a member goes on in from this look on is its own in the same look: a fork of it is not taken by a name (review #4496)", () => {
+  const { store, note, bound } = pair();
+  note("app", "app-id");
+  follow(store, [run("new", "later-id", { resumedFrom: "app-id" }), run("fork", "fork-id", { resumedFrom: "later-id", forked: true })]);
+  expect([bound("site"), bound("app")]).toEqual(["site", "new"]);
+});

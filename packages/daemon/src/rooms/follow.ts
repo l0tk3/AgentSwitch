@@ -63,6 +63,7 @@ export function follow(store: RoomStore, running: readonly Running[]): string[] 
         if (session) store.note(room.id, seat.handle, session);
         taken.add(to.id);
         moved.add(room.id);
+        if (to.session) ids.get(seat)!.push(to.session);   // its own from here on, in this look too (review #4496)
       } catch { /* taken meanwhile: it stays ended */ }
     };
     const idOf = (seat: Seat): string | null => ids.get(seat)![0] ?? null;
