@@ -143,7 +143,7 @@ struct FolderPage: View {
             try? await Task.sleep(for: .milliseconds(1600))
             model.files.lit = nil
         }
-        .sheet(isPresented: $pickingPhotos) { PhotoFilesPicker { send($0) }.ignoresSafeArea() }
+        .sheet(isPresented: $pickingPhotos) { PhotoFilesPicker(close: { pickingPhotos = false }) { send($0) }.ignoresSafeArea() }
         .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { send(FilesStore.copies(of: urls)) }
         }

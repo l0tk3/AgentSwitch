@@ -127,6 +127,8 @@ extension FilesStore {
 /// Photos and videos as the files they are (HEIC stays HEIC, as AirDrop sends them; files-v0 §12.8), named as the
 /// library names them (`IMG_0412.HEIC`). The system's picker: no access to the library is asked for.
 struct PhotoFilesPicker: UIViewControllerRepresentable {
+    /// Done or ✕ tapped: the picker does not close by itself, and copying the photos may take a while.
+    let close: () -> Void
     let onDone: ([URL]) -> Void
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
@@ -141,13 +143,15 @@ struct PhotoFilesPicker: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
 
-    func makeCoordinator() -> Coordinator { Coordinator(onDone: onDone) }
+    func makeCoordinator() -> Coordinator { Coordinator(close: close, onDone: onDone) }
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let close: () -> Void
         let onDone: ([URL]) -> Void
-        init(onDone: @escaping ([URL]) -> Void) { self.onDone = onDone }
+        init(close: @escaping () -> Void, onDone: @escaping ([URL]) -> Void) { self.close = close; self.onDone = onDone }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            close()
             let done = onDone
             Task {
                 var files: [URL] = []
