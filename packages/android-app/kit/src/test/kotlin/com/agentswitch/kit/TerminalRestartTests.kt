@@ -92,12 +92,14 @@ class TerminalRestartTests {
         // Many: every one by name and reason, none left out (the box scrolls, review #4112).
         val many = RestartPlan(
             restarts = (1..7).map { RestartPlan.Item("t$it", "T$it") },
-            waits = (8..14).map { RestartPlan.Item("t$it", "T$it", "waiting", "Waiting for you") }, confirm = "",
+            waits = (8..14).map { RestartPlan.Item("t$it", "T$it", "waiting", "Waiting for you") },
+            skipped = (15..21).map { RestartPlan.Item("t$it", "T$it", "no-resume", "This agent cannot continue a session") }, confirm = "",
         )
         val said = assertNotNull(RestartWords.question(many)).lines()
         assertEquals("Now: T1, T2, T3, T4, T5, T6, T7.", said[0])
         assertEquals((8..14).joinToString(", ", "Once idle: ", ".") { "T$it (Waiting for you)" }, said[1])
-        assertEquals("Each goes on with the same conversation on the version installed now.", said[2])
+        assertEquals((15..21).joinToString(", ", "Left as they are: ", ".") { "T$it (This agent cannot continue a session)" }, said[2])
+        assertEquals("Each goes on with the same conversation on the version installed now.", said[3])
     }
 
     @Test
@@ -117,6 +119,39 @@ class TerminalRestartTests {
         assertEquals(listOf("t1"), plan.ids)
         assertEquals(emptyList(), plan.skipped)
         assertEquals("Now: A.", RestartWords.question(plan)!!.lines()[0])
+    }
+
+    @Test
+    fun aRestartAskedOfOneMacIsNeverSentToAnother() = runTest {
+        // Review #4116: the plan asked of A comes back after the app moved to B; a confirm then sends nothing anywhere.
+        val plan = """{"restarts":[{"id":"deadbeef","name":"A"}],"waits":[],"skipped":[]}"""
+        val first = FakeTransport({ req, _ -> plan.toByteArray() to httpResponse(req.url) })
+        val second = FakeTransport({ req, _ -> """{"results":[]}""".toByteArray() to httpResponse(req.url) })
+        val a = api(first)
+        val b = AgentSwitchAPI(endpoints = FixedEndpoint(APIEndpoint(host = "192.168.1.6", port = 4713, kind = EndpointKind.Lan)), transport = second, token = "tok")
+        val asked = (RestartFlow.ask(a, session = 3, ids = listOf("deadbeef"), head = RestartWords.one) as RestartFlow.Asked.Question).asked
+        assertEquals(listOf("deadbeef"), asked.plan.ids)
+        // Another Mac now (a new session, another client), or the same client after a switch and back: nothing sent.
+        assertNull(RestartFlow.confirm(asked, b, session = 4))
+        assertNull(RestartFlow.confirm(asked, a, session = 4))
+        assertNull(RestartFlow.confirm(asked, null, session = 3))
+        assertEquals(emptyList(), second.requests.map { it.path })
+        assertEquals(1, first.requests.size)
+        // Still on it: the confirm goes to the Mac it was asked of.
+        val failing = FakeTransport({ req, _ ->
+            (if (req.jsonBody?.get("confirmed") == null) plan else """{"results":[{"id":"deadbeef","name":"A","ok":false,"code":"failed","error":"HTTP 500"}]}""")
+                .toByteArray() to httpResponse(req.url)
+        })
+        val c = api(failing)
+        val again = (RestartFlow.ask(c, session = 5, ids = listOf("deadbeef"), head = RestartWords.one) as RestartFlow.Asked.Question).asked
+        assertEquals("A: HTTP 500", RestartWords.failed(assertNotNull(RestartFlow.confirm(again, c, session = 5))))
+        assertEquals(JsonArray(listOf(JsonPrimitive("deadbeef"))), failing.requests[1].jsonBody!!["ids"])
+        // Nothing to restart: no question, and why — the reasons whole.
+        val none = FakeTransport({ req, _ ->
+            """{"restarts":[],"waits":[],"skipped":[{"id":"t3","name":"C","code":"acp","reason":"Driven over ACP"}]}""".toByteArray() to httpResponse(req.url)
+        })
+        val said = RestartFlow.ask(api(none), session = 1, ids = listOf("t3"), head = RestartWords.one) as RestartFlow.Asked.Nothing
+        assertEquals("Nothing to restart: C (Driven over ACP).", said.words)
     }
 
     @Test

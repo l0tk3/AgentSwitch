@@ -125,3 +125,35 @@ object RestartWords {
         i.reason?.takeIf { it.isNotBlank() }?.let { "$name ($it)" } ?: name
     }
 }
+
+/**
+ * A restart asked of one Mac stays with that Mac (review #4116): the plan, its question and the confirm go to the Mac
+ * that was asked, and none of it is kept once the app is on another — a plan that comes back after the switch is
+ * dropped, a confirm then sends nothing, and what came of a restart is not said over the other Mac's list.
+ * `session` is the app's count of Mac changes.
+ */
+class RestartAsked(val plan: RestartPlan, val head: String, val question: String, val api: AgentSwitchAPI?, val session: Int) {
+    /** Still the Mac it was asked of. */
+    fun isOn(api: AgentSwitchAPI?, session: Int): Boolean = api != null && api === this.api && session == this.session
+}
+
+object RestartFlow {
+    sealed class Asked {
+        class Question(val asked: RestartAsked) : Asked()
+        /** Nothing to restart, and why. */
+        class Nothing(val words: String) : Asked()
+    }
+
+    /** What restarting `ids` would do, asked of `api`: about those terminals only (review #4112). */
+    suspend fun ask(api: AgentSwitchAPI, session: Int, ids: List<String>, head: String): Asked {
+        val plan = api.restartPlan(ids).within(ids)
+        val question = RestartWords.question(plan) ?: return Asked.Nothing(RestartWords.nothing(plan))
+        return Asked.Question(RestartAsked(plan, head, question, api, session))
+    }
+
+    /** Confirmed, on the Mac it was asked of; null — nothing sent — when the app is on another Mac now. */
+    suspend fun confirm(asked: RestartAsked, api: AgentSwitchAPI?, session: Int): List<RestartResult>? {
+        if (!asked.isOn(api, session)) return null
+        return api!!.restartTerminals(asked.plan.ids)
+    }
+}

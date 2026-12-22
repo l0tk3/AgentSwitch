@@ -89,6 +89,8 @@ import com.agentswitch.android.design.runningGlitch
 import com.agentswitch.android.design.stepIn
 import com.agentswitch.android.design.wipeOut
 import com.agentswitch.android.onboarding.MacTabSubtitle
+import com.agentswitch.kit.api.RestartAsked
+import com.agentswitch.kit.api.RestartFlow
 import com.agentswitch.kit.api.RestartPlan
 import com.agentswitch.kit.api.RestartWords
 import com.agentswitch.kit.api.ResumeOutcome
@@ -101,8 +103,6 @@ import com.agentswitch.kit.api.TerminalSubagent
 import com.agentswitch.kit.api.GitSummary
 import com.agentswitch.kit.api.cancelRestart
 import com.agentswitch.kit.api.deleteSession
-import com.agentswitch.kit.api.restartPlan
-import com.agentswitch.kit.api.restartTerminals
 import com.agentswitch.kit.api.toRestart
 import com.agentswitch.kit.api.deleteSessions
 import com.agentswitch.kit.api.resumeTerminal
@@ -147,13 +147,10 @@ private class RowMenu(val actions: List<PixelBox.Action>, val anchor: Rect, val 
 
 private class Reveal(val key: String, val at: Long = System.currentTimeMillis())
 
-/** A restart asked about: what the Mac says it would do, and the question's head. */
-@Stable
-private class RestartAsk(val plan: RestartPlan, val head: String, val question: String)
 
 /** What a restart box says and nothing more (why nothing restarted, which failed). */
 @Stable
-private class RestartSaid(val head: String, val message: String)
+private class RestartSaid(val head: String, val message: String, val session: Int)
 
 private class Elsewhere(val session: SessionSummary, val app: String, val mode: String?, val folder: String?)
 
@@ -231,7 +228,7 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
      * Restarting on the agent's new version (docs/terminal-v0.md「agent 更新后重启到新版本」, lead #4085): the
      * question, what came of it, and whether the Mac is being asked now (one at a time).
      */
-    var restartAsk by mutableStateOf<RestartAsk?>(null)
+    var restartAsk by mutableStateOf<RestartAsked?>(null)
     var restartSaid by mutableStateOf<RestartSaid?>(null)
     var restartAsking by mutableStateOf(false)
 
@@ -490,35 +487,43 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
     fun askRestart(ids: List<String>, head: String) {
         val api = model.api ?: return
         if (restartAsking) return
+        // Asked of this Mac, kept with it: after a switch to another, what comes back is dropped (review #4116).
+        val session = model.session
         restartAsking = true
         scope.launch {
             try {
-                val plan = api.restartPlan(ids).within(ids)
-                val question = RestartWords.question(plan)
-                if (question == null) restartSaid = RestartSaid("Not Restarted", RestartWords.nothing(plan))
-                else restartAsk = RestartAsk(plan, head, question)
+                val asked = RestartFlow.ask(api, session, ids, head)
+                if (model.session != session) return@launch
+                when (asked) {
+                    is RestartFlow.Asked.Question -> restartAsk = asked.asked
+                    is RestartFlow.Asked.Nothing -> restartSaid = RestartSaid("Not Restarted", asked.words, session)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failure = e.message ?: e.javaClass.simpleName
+                if (model.session == session) failure = e.message ?: e.javaClass.simpleName
             } finally {
                 restartAsking = false
             }
         }
     }
 
-    /** Confirmed: those at rest restart now, one after the other; the busy ones once they rest. Failures are said. */
-    fun restart(plan: RestartPlan) {
-        val api = model.api ?: return
+    /**
+     * Confirmed: those at rest restart now, one after the other; the busy ones once they rest. Failures are said. Only
+     * on the Mac it was asked of: on another now, nothing is sent (review #4116).
+     */
+    fun restart(asked: RestartAsked) {
+        if (!asked.isOn(model.api, model.session)) return
         restartAsking = true
         scope.launch {
             try {
-                val results = api.restartTerminals(plan.ids)
-                RestartWords.failed(results)?.let { restartSaid = RestartSaid("Not Restarted", it) }
+                val results = RestartFlow.confirm(asked, model.api, model.session) ?: return@launch
+                if (model.session != asked.session) return@launch
+                RestartWords.failed(results)?.let { restartSaid = RestartSaid("Not Restarted", it, asked.session) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failure = e.message ?: e.javaClass.simpleName
+                if (model.session == asked.session) failure = e.message ?: e.javaClass.simpleName
             } finally {
                 restartAsking = false
                 model.refreshTerminals()
@@ -706,7 +711,7 @@ fun TerminalsTab() {
                     skipped = listOf(RestartPlan.Item("x", "Pi 草稿", "acp", "Driven over ACP")),
                     confirm = "Each one is ended and goes on with the same conversation on the version installed now; busy ones are restarted once they rest",
                 )
-                RestartWords.question(plan)?.let { state.restartAsk = RestartAsk(plan, RestartWords.all, it) }
+                RestartWords.question(plan)?.let { state.restartAsk = RestartAsked(plan, RestartWords.all, it, model.api, model.session) }
             }
             // A long plan and a long failure on a small screen with large text (review #4112): the box scrolls, its
             // buttons stay.
@@ -717,12 +722,12 @@ fun TerminalsTab() {
                     skipped = (19..24).map { item(it, "This agent cannot continue a session") },
                     confirm = "Each one is ended and goes on with the same conversation on the version installed now; busy ones are restarted once they rest",
                 )
-                RestartWords.question(plan)?.let { state.restartAsk = RestartAsk(plan, RestartWords.all, it) }
+                RestartWords.question(plan)?.let { state.restartAsk = RestartAsked(plan, RestartWords.all, it, model.api, model.session) }
             }
             "terminalrestartfailed" -> RestartWords.failed((1..14).map {
                 com.agentswitch.kit.api.RestartResult("t$it", "很长很长的终端名字第 $it 个：登录接口联调和回归测试", ok = false, code = "failed",
                     error = "The new terminal did not start: claude exited with code 1 before it was ready")
-            })?.let { state.restartSaid = RestartSaid("Not Restarted", it) }
+            })?.let { state.restartSaid = RestartSaid("Not Restarted", it, model.session) }
             "terminalrestartmenu" -> list.firstOrNull { it.outdated && !it.restartPending }?.let {
                 state.menu = state.terminalMenu(it, Rect(16 * density, 150 * density, 376 * density, 186 * density))
             }
@@ -759,13 +764,19 @@ fun TerminalsTab() {
             actions = listOf(PixelBox.Action("Fork", PixelBox.Action.Role.Primary) { state.scope.launch { state.resume(e.session, fork = true, chosen = e.mode, folder = e.folder) } }),
         )
     }
-    PixelBoxEffect(state.restartAsk, onDismiss = { state.restartAsk = null }) { ask ->
+    // Only over the Mac they are about (review #4116): after a switch they are let go.
+    val session = model.session
+    LaunchedEffect(session) {
+        state.restartAsk?.let { if (it.session != session) state.restartAsk = null }
+        state.restartSaid?.let { if (it.session != session) state.restartSaid = null }
+    }
+    PixelBoxEffect(state.restartAsk?.takeIf { it.session == session }, onDismiss = { state.restartAsk = null }) { ask ->
         PixelBox(
             head = ask.head, tone = PixelBox.Tone.Amber, message = ask.question,
-            actions = listOf(PixelBox.Action("Restart", PixelBox.Action.Role.Primary) { state.restart(ask.plan) }),
+            actions = listOf(PixelBox.Action("Restart", PixelBox.Action.Role.Primary) { state.restart(ask) }),
         )
     }
-    PixelBoxEffect(state.restartSaid, onDismiss = { state.restartSaid = null }) { said ->
+    PixelBoxEffect(state.restartSaid?.takeIf { it.session == session }, onDismiss = { state.restartSaid = null }) { said ->
         PixelBox(head = said.head, tone = PixelBox.Tone.Amber, message = said.message, cancel = null, actions = listOf(PixelBox.Action("OK", PixelBox.Action.Role.Primary) {}))
     }
     PixelBoxEffect(state.leftSaid, onDismiss = { state.leftSaid = null }) { message ->
