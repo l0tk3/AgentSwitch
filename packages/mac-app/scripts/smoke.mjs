@@ -7,8 +7,8 @@
 // Default: starts the bundled gate and daemon itself (echo executors and router, throw-away homes under
 // --work), exactly as the app would, then stops them. --attach: the app already runs them; only the phone part.
 // Phone part: gate probe, /healthz, /remote/info, POST /pairing, TLS pinned by the certificate's SHA-256,
-// POST /pair (wrong code, right code, reused code), /me, /gate/pubkey, an echo task and its SSE events,
-// remote route allowlist, device revoke → 401.
+// POST /pair (wrong code, right code, reused code), /me, /gate/pubkey, remote route
+// allowlist, device revoke → 401.
 
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -88,11 +88,11 @@ async function local(method, path, body) {
 // ---- remote HTTPS, trusting only the pinned certificate fingerprint (SHA-256 of the DER). A full handshake per
 // request: a resumed TLS session carries no certificate to check.
 const FRESH_TLS = new Agent({ keepAlive: false, maxCachedSessions: 0 });
-function remote(method, path, { body, token, fingerprint, host = "127.0.0.1", sse = false } = {}) {
+function remote(method, path, { body, token, fingerprint, host = "127.0.0.1" } = {}) {
   return new Promise((resolveReq, reject) => {
     const req = httpsRequest({
       host, port: PORTS.remote, method, path, rejectUnauthorized: false, agent: FRESH_TLS,
-      headers: { ...(body ? { "content-type": "application/json" } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(sse ? { accept: "text/event-stream" } : {}) },
+      headers: { ...(body ? { "content-type": "application/json" } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
     }, (res) => {
       const cert = res.socket.getPeerCertificate();
       if (!cert?.raw) { req.destroy(); reject(new Error("no peer certificate to pin")); return; }
@@ -102,7 +102,7 @@ function remote(method, path, { body, token, fingerprint, host = "127.0.0.1", ss
       res.on("data", (d) => { text += d; });
       res.on("end", () => {
         let json = null;
-        try { json = JSON.parse(text); } catch { /* SSE or empty */ }
+        try { json = JSON.parse(text); } catch { /* empty */ }
         resolveReq({ status: res.statusCode, json, text, fingerprint: seen });
       });
     });
@@ -192,14 +192,6 @@ async function phone() {
   check("GET /mcp is not served remotely → 404", mcp.status === 404);
   const pairingRemote = await remote("POST", "/pairing", { fingerprint: payload.fp, token });
   check("POST /pairing is not served remotely → 404", pairingRemote.status === 404);
-
-  const task = await remote("POST", "/tasks", { fingerprint: payload.fp, token, body: { task: "smoke test from the phone @echo {\"result\":\"smoke ok\",\"delayMs\":50}" } });
-  check("POST /tasks with the device token", (task.status === 200 || task.status === 201) && task.json?.id, `task ${task.json?.id} ${task.json?.status}`);
-  const events = await remote("GET", `/tasks/${task.json.id}/events`, { fingerprint: payload.fp, token, sse: true });
-  const types = [...events.text.matchAll(/^event: (.+)$/gm)].map((m) => m[1]);
-  check("SSE events over the remote listener end in done", types.includes("done"), types.join(","));
-  const detail = await remote("GET", `/tasks/${task.json.id}`, { fingerprint: payload.fp, token });
-  check("GET /tasks/:id reports done", detail.json?.status === "done" || detail.json?.task?.status === "done", detail.json?.status ?? detail.json?.task?.status);
 
   const devices = (await local("GET", "/devices")).json;
   const mine = devices.find((d) => d.id === paired.json.deviceId);

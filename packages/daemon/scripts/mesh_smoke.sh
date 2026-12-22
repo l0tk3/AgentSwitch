@@ -12,23 +12,24 @@
 # service's AGENTSWITCH_HOME, ports and gate settings; a `serve` that inherited them would run a second service on the
 # real state. A temporary folder of its own too: at its start the service deletes the attachments
 # ($TMPDIR/agentswitch-attach) of every terminal it does not know, and in the shared folder those are the real service's.
+# SECRET_GATE_PUBLIC: an empty place, so an installed gate service is not found and its keys not read.
 # Nor may it reach the real Clash core, whose socket is found by user id, whatever HOME says. The script stops if either service is not on
 # its own throw-away state.
 set -u
 D="$(cd "$(dirname "$0")/.." && pwd)"
-S="$(mktemp -d "${TMPDIR:-/tmp}/agentswitch-mesh.XXXXXX")"
+S="$(mktemp -d "${TMPDIR:-/tmp}/agentswitch-mesh.XXXXXX")" && [ -d "$S" ] || { echo "no temp folder" >&2; exit 1; }
 NODE_BIN="$(dirname "$(command -v node)")"
 # The service is node itself with tsx as its loader, not tsx's launcher: the launcher starts node as a child, and a
 # signal sent to it leaves that child running.
 RUN=("$NODE_BIN/node" --no-warnings=ExperimentalWarning --import tsx src/cli.ts)
 cd "$D"
-mkdir -p "$S/tmp" "$S/a/tmp" "$S/b/tmp"
+mkdir -p "$S/tmp" "$S/a/tmp" "$S/b/tmp" || exit 1
 NO_CLASH='(version 1)(allow default)(deny file-read* file-write* network-outbound (subpath "/private/var/run/clash-verge-service"))'
 clean() {  # home local-port command…
   local home="$1" port="$2"; shift 2
   env -i PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$S/$home" TMPDIR="$S/$home/tmp" LANG=en_US.UTF-8 \
     AGENTSWITCH_HOME="$S/$home/state" AGENTSWITCH_PORT="$port" AGENTSWITCH_EXECUTORS=echo \
-    AGENTSWITCH_BROWSER_HOST=0 AGENTSWITCH_TERMINALS="${MESH_SMOKE_TERMINALS:-0}" AGENTSWITCH_SESSIONS=0 /usr/bin/sandbox-exec -p "$NO_CLASH" "$@"
+    AGENTSWITCH_BROWSER_HOST=0 AGENTSWITCH_TERMINALS="${MESH_SMOKE_TERMINALS:-0}" AGENTSWITCH_SESSIONS=0 SECRET_GATE_PUBLIC="$S/$home/no-gate-service" /usr/bin/sandbox-exec -p "$NO_CLASH" "$@"
 }
 serve() {  # name home local-port remote-port
   mkdir -p "$S/$2"
