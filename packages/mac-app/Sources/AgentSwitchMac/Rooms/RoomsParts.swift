@@ -209,6 +209,10 @@ struct RoomRowActions {
     var poke: ([String]) -> Void = { _ in }
     /// 删除消息 (user #278): asks first.
     var delete: ((RoomMessage) -> Void)?
+    /// Begins choosing several, with this one (user #4561).
+    var select: ((RoomMessage) -> Void)?
+    /// Several are being chosen: whether this is one of them; nil: they are not.
+    var chosen: Bool?
     /// The messages that answer this one (user #554), opened at the side with its topic (user #724).
     var replies: ((Int) -> Void)?
     /// Shown in the side panel of this message's talk: a reply to it is not quoted there (all of them are).
@@ -267,8 +271,31 @@ struct RoomMessageRow: View {
     private var digest: (lead: String, more: Int)? { layout == .digest && !message.deleted ? RoomLayout.digest(message.text) : nil }
     private var long: Bool { digest != nil || RoomText.isLong(message.text, lines: foldLines) }
 
+    /// Beside the row while several are chosen.
+    static let choiceWidth: CGFloat = 26
+
     @ViewBuilder
     var body: some View {
+        if let chosen = actions.chosen {
+            // The whole row is the choice's: no link, name or button in it is pressed meanwhile.
+            shown.allowsHitTesting(false).padding(.leading, Self.choiceWidth)
+                .overlay {
+                    if !message.deleted {
+                        Button { actions.select?(message) } label: {
+                            LookChoice(on: chosen, multi: true).foregroundStyle(chosen ? Color.signal : Look.ink2)
+                                .padding(.leading, look.isClassic ? 16 : 10).padding(.top, 9)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Select #\(message.seq)").accessibilityAddTraits(chosen ? .isSelected : [])
+                    }
+                }
+        } else { shown }
+    }
+
+    @ViewBuilder
+    private var shown: some View {
         // A topic closed (user #573: 折叠): one line in the talk, its conclusion; the rest a click away.
         if let topic = actions.topic, let conclusion = topic.closed {
             RoomTopicClosedRow(message: message, room: room, peek: topic, conclusion: conclusion) { actions.openTopic?(message.seq) }
@@ -412,6 +439,7 @@ struct RoomMessageRow: View {
                 if long { Button(expanded ? "Collapse" : "Expand") { toggleExpanded() } }
                 if let delete = actions.delete {
                     Divider()
+                    if let select = actions.select { Button("Select") { select(message) } }
                     Button("Delete Message…", role: .destructive) { delete(message) }
                 }
             }

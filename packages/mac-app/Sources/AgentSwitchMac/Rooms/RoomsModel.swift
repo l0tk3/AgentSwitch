@@ -69,6 +69,7 @@ final class RoomsModel {
             replyTo = nil
             files = []
             card = nil
+            selection = nil
             taskFilter = nil
             draftTask = nil
             drawer = false
@@ -130,6 +131,7 @@ final class RoomsModel {
     var taskFilter: Int? {
         didSet {
             guard taskFilter != oldValue else { return }
+            selection = nil
             if let taskFilter { draftTask = taskFilter } else { draftTask = nil }
             if let room { rows = RoomRow.rows(room, task: taskFilter, byLatestReply: byLatestReply); seen(room) }
             if searching { Task { await runSearch() } }
@@ -410,7 +412,7 @@ final class RoomsModel {
     }
 
     // searching (⌕)
-    var searching = false
+    var searching = false { didSet { if searching { selection = nil } } }
     var query = ""
     private(set) var found: [RoomMessage] = []
     private(set) var finding = false
@@ -792,6 +794,7 @@ final class RoomsModel {
         markdownShown = nil
         clearing = nil
         clearings = RoomClearings()
+        recalling = []
         viewing = nil
     }
 
@@ -873,6 +876,7 @@ final class RoomsModel {
                 you.read(answer.value, fresh: true)
                 rows = RoomRow.rows(answer.value, task: taskFilter, byLatestReply: byLatestReply)
                 seen(answer.value)
+                selection?.follow(answer.value)
                 typed()
                 // The topic open at the side, read again when something was said in it.
                 // Its answers said in the room are in it too (user #724), a chain of them as well (user #1493).
@@ -926,6 +930,7 @@ final class RoomsModel {
         if gone(replyTo) { replyTo = nil }
         if gone(openTopic) || gone(topicRoot) { openTopic = nil }
         if gone(deletingMessage?.seq) { deletingMessage = nil }
+        if let room = self.room { selection?.follow(room) }
         if gone(jump) { jump = nil }
         // A search is over with what it found, one still on its way too (`runSearch` leaves out what is gone).
         if gone(opened) || gone(searchReplies) { closeSearch() } else { found.removeAll { gone($0.seq) } }
@@ -1383,6 +1388,43 @@ final class RoomsModel {
         guard let id = selected else { return }
         deletingMessage = nil
         act { client in try await client.deleteMessage(seq, in: id, tell: tell) }
+    }
+
+    // several at once (user #4561)
+    /// The messages chosen, while they are being chosen (`Select`); nil: not choosing.
+    var selection: RoomSelection? { didSet { if selection == nil { deletingSelected = nil } } }
+    /// The way asked about, of the messages chosen.
+    var deletingSelected: RoomSelection.Way?
+    /// The rooms of this node whose members are going back now: nothing else is deleted or cleared there meanwhile.
+    private(set) var recalling: Set<String> = []
+    var isRecalling: Bool { selected.map(recalling.contains) ?? false }
+
+    /// A message chosen, or not any more; the first begins the choosing.
+    func select(_ message: RoomMessage) {
+        guard !isRecalling else { return }
+        if selection == nil { selection = RoomSelection(message) } else { selection?.toggle(message) }
+    }
+
+    /// The messages chosen deleted in the way asked. Sent once: with no answer it is said so, never sent again.
+    func deleteSelected(_ way: RoomSelection.Way) {
+        guard let id = selected, let chosen = selection, chosen.count > 0, !recalling.contains(id) else { return }
+        selection = nil
+        guard !demo else { return }
+        let api = client(), node = nodeId, round = resets
+        if way == .rewind { recalling.insert(id) }
+        Task {
+            var said: String?
+            do {
+                let missed = try await api.deleteMessages(chosen.seqs, way, in: id)
+                if !missed.isEmpty { said = NotRewound(text: missed.map { "@\($0.handle)：\($0.why)" }.joined(separator: "；")).errorDescription }
+            } catch { said = RoomSelection.why(error, way) }
+            guard resets == round, nodeId == node else { return }
+            recalling.remove(id)
+            // Refused, nothing done: still chosen, to try again.
+            if let said, said.hasPrefix(RoomSelection.not), selected == id, selection == nil, !searching { selection = chosen }
+            problem = said
+            await load()
+        }
     }
 
     /// 撤回 (user #288): deleted, and its sender and those who had it taken back to before it (Claude Code's). Who

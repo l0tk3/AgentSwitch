@@ -337,6 +337,11 @@ private struct RoomsColumns: View {
         .sheet(isPresented: Binding(get: { model.filesBack != nil }, set: { if !$0 { model.filesBack = nil } })) {
             if let back = model.filesBack { FilesBackSheet(handle: back.handle, files: back.files, put: { model.putFilesBack(back.handle, force: $0) }, cancel: { model.filesBack = nil }) }
         }
+        .confirmationDialog(model.selection.flatMap { s in model.deletingSelected.map(s.question) } ?? "", isPresented: Binding(get: { model.deletingSelected != nil }, set: { if !$0 { model.deletingSelected = nil } }), presenting: model.deletingSelected) { way in
+            Button(RoomSelectionBar.word(way), role: .destructive) { model.deleteSelected(way) }
+        } message: { way in
+            if let room = model.room, let selection = model.selection { Text(selection.says(way, in: room)) }
+        }
         .confirmationDialog(RoomClear.question(model.clearing?.name ?? ""), isPresented: Binding(get: { model.clearing != nil }, set: { if !$0 { model.clearing = nil } }), presenting: model.clearing) { room in
             Button("Clear Messages", role: .destructive) { model.clearMessages(of: room.id) }
             if room.id == model.selected { Button("Export First…") { model.clearing = nil; model.exportRoom() } }
@@ -822,6 +827,7 @@ private struct RoomView: View {
             if room.room.paused { banner } else if let rounds = room.room.rounds { told(rounds) }
             needs
             if let said = model.problem ?? model.error { problem(said) }
+            if model.isRecalling { carried("正在让成员退回，可能要几十秒…", busy: true) }
             if let carrying = model.carrying { carried(carrying.text, busy: carrying.busy) }
             VStack(spacing: 0) {
                 if model.searching { RoomSearchResults(model: model, room: room) } else { timeline }
@@ -843,7 +849,9 @@ private struct RoomView: View {
             // Over the box below, so what flies from it is drawn whole.
             .zIndex(1)
             HairRule(color: look.isClassic ? .clear : Look.line)
-            RoomWriter(model: model, room: room)
+            Group {
+                if let selection = model.selection { RoomSelectionBar(model: model, room: room, selection: selection) } else { RoomWriter(model: model, room: room) }
+            }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { writerHeight = $0 }
                 // The names offered after `@` stand over the timeline's foot: while they show, the box is over the
                 // timeline, not under it (user #931: the last message lay over them).
@@ -1140,7 +1148,7 @@ private struct RoomView: View {
                 if room.room.endsAt != nil { Button("Cancel Auto-Dissolve") { model.keepRoom() } }
                 Divider()
                 // All that was said, the room kept (user #4555).
-                Button("Clear Messages…", role: .destructive) { model.clearing = (room.room.id, room.room.name) }
+                Button("Clear Messages…", role: .destructive) { model.clearing = (room.room.id, room.room.name) }.disabled(model.isRecalling)
                 // 解散 (user #230); not the 调度台, which goes with the dispatch turned off.
                 if room.room.desk != true {
                     Button("Dissolve Channel…", role: .destructive) { model.deleting = true }
@@ -1211,6 +1219,8 @@ private struct RoomView: View {
             h.combine(info.recent.count)
         }
         h.combine(m.alsoRoom && m.topic != nil)
+        // Narrower beside its choice.
+        h.combine(model.selection != nil)
         // The read count beside the box takes its width first: the words wrap in what is left.
         if m.from == Room.you {
             let who = room.readers(of: m)
@@ -1234,6 +1244,8 @@ private struct RoomView: View {
         }
         if m.alsoRoom, let n = m.topic { a.fromTopic = RoomTopicPeek.title(room.messages.first { $0.seq == n }, n: n, room: room) }
         a.openTopic = { model.openTopic = model.topicFor($0) }
+        a.select = model.isRecalling ? nil : { model.select($0) }
+        a.chosen = model.selection.map { $0.has(m.seq) }
         if model.openTopic == m.seq { a.lit = true }
         return a
     }
@@ -1456,6 +1468,41 @@ private struct RoomView: View {
     private var example: String {
         let first = room.sessions.first?.handle
         return first.map { "写一句并用 @ 指定收件人，例如：@\($0) 接口改完了吗" } ?? "先把正在运行的会话拉进来（成员栏的 Add）。"
+    }
+}
+
+/// In the box's place while several messages are chosen (user #4561): how many, and what may be done with them.
+struct RoomSelectionBar: View {
+    @Bindable var model: RoomsModel
+    let room: Room
+    let selection: RoomSelection
+
+    /// As in the question about one message.
+    static func word(_ way: RoomSelection.Way) -> String {
+        switch way { case .delete: "Delete"; case .tell: "Delete and Tell Members"; case .rewind: "Recall and Rewind Members" }
+    }
+
+    var body: some View {
+        // Side by side where they fit, else one under another.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { count; Spacer(minLength: 8); ways; cancel }
+            VStack(alignment: .leading, spacing: 8) { HStack { count; Spacer(minLength: 8); cancel }; ways }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var count: some View { Text("\(selection.count) Selected").font(.system(size: 13, weight: .medium)).foregroundStyle(Look.ink).monospacedDigit().fixedSize() }
+
+    @ViewBuilder private var ways: some View {
+        ForEach(selection.ways, id: \.self) { way in
+            Button { model.deletingSelected = way } label: { BracketLabel(word: Self.word(way) + "…").fixedSize() }
+                .buttonStyle(BracketButtonStyle(role: .destructive)).disabled(selection.count == 0)
+        }
+    }
+
+    private var cancel: some View {
+        Button { model.selection = nil } label: { BracketLabel(word: "Cancel", key: "esc").fixedSize() }.buttonStyle(BracketButtonStyle()).keyboardShortcut(.cancelAction)
     }
 }
 

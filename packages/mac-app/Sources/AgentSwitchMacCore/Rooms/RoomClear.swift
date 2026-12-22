@@ -12,12 +12,14 @@ public enum RoomClear {
     public static let says = "群里的消息和话题都会删掉，找不回来；还没送到成员手里的消息也不再送。成员、任务、笔记和共享文件都留着。成员看过的内容，它们自己的会话里还记得。\n\n想留一份，先点 Export First… 导出。"
 
     /// Why it was not done. A service without the route answers 404, one reached through another node "not found".
-    public static func why(_ error: Error) -> String {
+    public static func why(_ error: Error) -> String { why(error, not: "没有清空", tooOld: tooOld, unsure: unsure) }
+
+    static func why(_ error: Error, not: String, tooOld: String, unsure: String) -> String {
         switch error as? DaemonError {
         case .notSupported, .http(status: 404, message: "not found"): tooOld
         case .unreachable, .http(status: 500..., _), nil: unsure
-        case .http(status: 409, let message): "没有清空：\(message)"
-        case .some(let other): "没有清空：\(other.errorDescription ?? String(describing: other))"
+        case .http(status: 409, let message): "\(not)：\(message)"
+        case .some(let other): "\(not)：\(other.errorDescription ?? String(describing: other))"
         }
     }
 

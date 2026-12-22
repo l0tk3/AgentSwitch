@@ -1,0 +1,83 @@
+import XCTest
+@testable import AgentSwitchMacCore
+
+/// Several messages deleted or recalled together (user #4561).
+final class RoomSelectionTests: XCTestCase {
+    /// alpha said #2, to you and beta; #3 is yours, to alpha and beta, still on its way to beta; gamma read #2 itself;
+    /// gone has left.
+    private func room(_ more: String = "", deleted: Int? = nil) throws -> Room {
+        func seat(_ h: String, _ rest: String = #""left":null"#) -> String { #"{"handle":"\#(h)","kind":"session","terminal":"t-\#(h)","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle",\#(rest)}"# }
+        func said(_ n: Int, _ from: String, _ to: String) -> String { #"{"seq":\#(n),"from":"\#(from)","to":[\#(to)],"text":"x","at":1\#(deleted == n ? #","deleted":{"at":2,"by":"you"}"# : "")}"# }
+        let json = #"{"room":{"id":"r","name":"n","topic":"","paused":false,"lastSeq":4,"readSeq":4\#(more)},"seats":[\#([seat("alpha"), seat("beta"), seat("gamma"), seat("gone", #""left":5"#)].joined(separator: ","))],"messages":[\#([said(1, "you", ""), said(2, "alpha", #""you","beta","gone""#), said(3, "you", #""alpha","beta""#), said(4, "gone", #""you""#)].joined(separator: ","))],"receipts":{"3":{"alpha":"delivered","beta":"queued"}},"reads":{"2":["gamma"]}}"#
+        return try JSONDecoder().decode(Room.self, from: Data(json.utf8))
+    }
+
+    private func chosen(_ seqs: [Int], in room: Room) -> RoomSelection {
+        var s = RoomSelection()
+        for m in room.messages where seqs.contains(m.seq) { s.toggle(m) }
+        return s
+    }
+
+    func testChosenAndNotAnyMore() throws {
+        let r = try room()
+        var s = chosen([3, 2], in: r)
+        XCTAssertEqual(s.seqs, [2, 3])
+        s.toggle(r.messages[1])
+        XCTAssertEqual(s.seqs, [3])
+        s.toggle(RoomMessage(seq: 9, from: "alpha", text: "", deleted: true))
+        XCTAssertEqual(s.seqs, [3], "one deleted is not chosen")
+        for n in 10..<400 { s.toggle(RoomMessage(seq: n, from: "alpha", text: "x")) }
+        XCTAssertEqual(s.count, 200)
+    }
+
+    func testOnesDeletedOrClearedMeanwhileAreLeftOut() throws {
+        var s = chosen([2, 3], in: try room())
+        s.follow(try room(deleted: 2))
+        XCTAssertEqual(s.seqs, [3])
+        s.follow(try room(#","cleared":{"at":1,"seq":3}"#))
+        XCTAssertEqual(s.seqs, [])
+    }
+
+    func testWhoIsToldAndWhoGoesBack() throws {
+        let r = try room()
+        XCTAssertEqual(chosen([2, 3], in: r).reached(in: r), ["alpha", "beta"])
+        XCTAssertEqual(chosen([3], in: r).reached(in: r), ["alpha"], "beta's is still on its way")
+        XCTAssertEqual(chosen([2], in: r).goingBack(in: r), ["alpha", "beta", "gamma"], "who said it, was given it, read it; not one that left")
+        XCTAssertEqual(chosen([1], in: r).goingBack(in: r), [])
+        XCTAssertTrue(chosen([2], in: r).says(.rewind, in: r).contains("会退回的成员：@alpha @beta @gamma"))
+        XCTAssertFalse(chosen([2], in: r).says(.delete, in: r).contains("@"))
+    }
+
+    func testTheWaysThereAre() throws {
+        let r = try room()
+        XCTAssertEqual(chosen([1], in: r).ways, [.delete])
+        XCTAssertEqual(chosen([1, 3], in: r).ways, [.delete, .tell, .rewind])
+        XCTAssertEqual(chosen([4], in: r).ways, [.delete, .rewind])
+    }
+
+    func testSentAsTheServiceTakesThem() async throws {
+        let t = StubTransport { _ in (200, #"{"ok":true,"reached":["alpha","beta"],"withdrawn":[],"rewound":[{"handle":"alpha","ok":true,"terminal":"t2","again":[4]},{"handle":"beta","ok":false,"error":"找不到"}],"told":5}"#) }
+        let api = DaemonClient(port: 4711, transport: t)
+        let missed = try await api.deleteMessages([2, 3], .rewind, in: "r")
+        XCTAssertEqual(missed.map(\.handle), ["beta"])
+        XCTAssertEqual(missed.map(\.why), ["找不到"])
+        _ = try await api.deleteMessages([2], .tell, in: "r")
+        _ = try await api.deleteMessages([2], .delete, in: "r")
+        XCTAssertEqual(Set(t.requests.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "")" }), ["POST /rooms/r/messages/delete"])
+        let bodies = try t.requests.map { try JSONSerialization.jsonObject(with: $0.httpBody ?? Data()) as! NSDictionary }
+        XCTAssertEqual(bodies, [["seqs": [2, 3], "rewind": true], ["seqs": [2], "tell": true], ["seqs": [2]]])
+        XCTAssertGreaterThan(t.requests[0].timeoutInterval, 300, "members go back one after another")
+    }
+
+    func testRefusals() async {
+        func said(_ status: Int, _ body: String, _ way: RoomSelection.Way) async -> String {
+            do { _ = try await DaemonClient(port: 4711, transport: StubTransport { _ in (status, body) }).deleteMessages([2], way, in: "r"); return "" } catch { return RoomSelection.why(error, way) }
+        }
+        let old = await said(404, "404 Not Found", .delete), busy = await said(409, #"{"error":"正在退回，等它完成再试"}"#, .rewind), lost = await said(502, "", .rewind)
+        XCTAssertEqual(old, RoomSelection.tooOld)
+        XCTAssertEqual(busy, "没有删除：正在退回，等它完成再试")
+        XCTAssertEqual(lost, RoomSelection.unsureBack)
+        XCTAssertFalse(lost.hasPrefix(RoomSelection.not))
+        XCTAssertFalse(RoomSelection.unsure.hasPrefix(RoomSelection.not))
+    }
+}
