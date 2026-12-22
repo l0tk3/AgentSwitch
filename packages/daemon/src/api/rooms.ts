@@ -550,8 +550,10 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   });
 
   // Everything said goes, the room stays (user #4555). The user's alone: no tool of a member's does it.
-  // `after`: the number it was cleared to when the user was asked. Cleared since (from another device, or this same
-  // request sent twice), what was said after that is not what they agreed to lose: refused, with where it is now.
+  // `after`: the number it was cleared to when the user was asked. Cleared since (from another device, or by
+  // this same request before), what was said after that is not what they agreed to lose: refused, with where it is now.
+  // A clearing that found nothing to clear moves no number, so the same request again is not told apart: apps never
+  // send one again by themselves.
   app.post("/rooms/:id/clear", async (c) => {
     const text = await c.req.text();
     let raw: unknown = {};
