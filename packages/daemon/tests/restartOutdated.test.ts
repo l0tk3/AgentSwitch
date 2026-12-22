@@ -190,3 +190,38 @@ it('print of a new process cannot come from cached status of the last one',{time
  expect(h.get(a.id)?.outdated).toBe(true);
  expect(h.get(b.id)?.outdated).toBeUndefined();
 });
+
+it("Default given a key, or back on its own sign-in: a terminal gone on with is not started on the other's model (user #4704)", async () => {
+  const { w, state, host, call, open, launches } = await setUp();
+  const again = async (id: string, build: string) => {
+    state.build = build;
+    await expect.poll(() => host.get(id)?.status).toBe("idle");
+    const done = await call("/terminals/restart", { confirmed: true, ids: [id] });
+    expect(done.results[0]).toMatchObject({ ok: true });
+    return done.results[0].terminal as string;
+  };
+  const a = await open("sess-a", { model: "opus" });
+  expect(launches.at(-1)).toMatchObject({ model: "opus" });
+  expect(launches.at(-1)!.api).toBeUndefined();
+  w.store.setApi("claude-code", "default", { key: "asv:1:abcdefghijklmnopqrstuvwx", baseUrl: "https://relay.example", model: "m1", models: ["m1", "m2"] });
+  // What is open stays as it was started; restarted, it is the key's, on the key's model.
+  expect(host.get(a)?.profile).toBeFalsy();
+  const paid = await again(a, "2.2.0");
+  expect(launches.at(-1)).toMatchObject({ resume: "sess-a", api: { baseUrl: "https://relay.example", model: "m1" } });
+  expect(launches.at(-1)!.model).toBeUndefined();
+  expect(host.get(paid)?.profile).toMatchObject({ id: "default", keyed: true });
+  // No browser of its own for a key alone.
+  expect(launches.at(-1)!.browserKey).toBeUndefined();
+  // A conversation gone on with by a model remembered: one the address has, one it has not.
+  const b = await open("sess-b", { model: "m2" });
+  expect(launches.at(-1)!.model).toBe("m2");
+  await open("sess-c", { model: "opus" });
+  expect(launches.at(-1)!.model).toBeUndefined();
+  // The same payment: its model goes on.
+  const b2 = await again(b, "2.3.0");
+  expect(launches.at(-1)!.model).toBe("m2");
+  w.store.clearDefaultApi("claude-code");
+  await again(b2, "2.4.0");
+  expect(launches.at(-1)!.api).toBeUndefined();
+  expect(launches.at(-1)!.model).toBeUndefined();
+});

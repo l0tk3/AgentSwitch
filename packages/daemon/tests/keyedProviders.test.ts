@@ -3,9 +3,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import { ApiKeys, probeModels } from "../src/profiles/apiKeys.js";
 import { ProfileStore } from "../src/profiles/store.js";
+import { mountProfiles } from "../src/api/profiles.js";
+import { claudeAcpSettings } from "../src/terminals/acp.js";
 import agentswitch from "../src/terminals/piExtension.js";
 import { withGrokProvider } from "../src/terminals/keyedProviders.js";
 import { agentLauncher } from "../src/terminals/launch.js";
@@ -115,5 +118,51 @@ describe("a key profile of OpenCode, pi and Grok", () => {
     expect(withGrokProvider(next, { ...relay, model: "new", models: ["new"] }, undefined, "/n/node", "/h/hook.js")).toBe(next);
     expect(() => launch({ ...base, id: "g2", harness: "grok", api: relay })).toThrow(/目录/);
     expect(existsSync("/nowhere/.grok")).toBe(false);
+  });
+});
+
+describe("Default with an address and a key", () => {
+  it("is given them and goes back to the Mac's own sign-in; Grok's is not", async () => {
+    const store = new ProfileStore({ home: tmp(), userHome: tmp() });
+    const app = new Hono();
+    mountProfiles(app, { profiles: store, apiKeys: new ApiKeys({ store, resolve: async () => ({ value: "sk-made-up" }), probe: async () => ({ models: ["m1"] }) }) } as never);
+    const put = (agent: string, id: string, body: unknown) => app.request(`/profiles/${agent}/${id}/api`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    for (const agent of ["claude-code", "codex", "opencode", "pi", "agy"] as const) {
+      expect(store.all()[agent].defaultKey).toBe(true);
+      expect((await put(agent, "default", { key: KEY, baseUrl: "https://relay.example/v1", model: "m1" })).status).toBe(200);
+      expect(store.all()[agent].profiles).toMatchObject([{ id: "default", name: "Default", kind: "api", api: { baseUrl: "https://relay.example/v1", model: "m1" } }]);
+      expect((await put(agent, "default", { off: true })).status).toBe(200);
+      expect(store.kindOf(agent, "default")).toBe("subscription");
+      expect(store.apiOf(agent, "default")).toBeNull();
+      expect((await put(agent, "default", { off: true })).status).toBe(200);
+    }
+    expect(store.all().grok.defaultKey).toBeUndefined();
+    expect((await put("grok", "default", { key: KEY, baseUrl: "https://relay.example/v1", model: "m1" })).status).toBe(400);
+    const own = store.create("pi", "Relay", "api", { key: KEY, baseUrl: "https://relay.example/v1", model: "m1" });
+    expect((await put("pi", own.id, { off: true })).status).toBe(400);
+    const account = store.create("codex", "Work", "subscription");
+    expect((await put("codex", account.id, { key: KEY, model: "m1" })).status).toBe(400);
+  });
+
+  it("Claude Code: the user's own token and address are not used beside the key", () => {
+    const launch = launcher(tmp(), { binaries: { "claude-code": "/bin/claude" }, env: { PATH: "/usr/bin", HOME: "/nowhere", ANTHROPIC_AUTH_TOKEN: "users-own", ANTHROPIC_API_KEY: "users-own" } });
+    const settings = (req: Record<string, unknown>) => { const p = launch({ ...base, id: "c1", harness: "claude-code", ...req }); return { p, env: JSON.parse(readFileSync(p.args[1]!, "utf8")).env ?? {} }; };
+    const blank = { ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "" };
+    const keyed = settings({ api: { name: "Default", baseUrl: "https://relay.example", model: "m1" } });
+    expect(keyed.env).toMatchObject({ ...blank, ANTHROPIC_BASE_URL: "https://relay.example" });
+    expect(JSON.stringify(keyed.p)).not.toContain("users-own");
+    expect(settings({ api: { name: "Default" } }).env).toMatchObject({ ...blank, ANTHROPIC_BASE_URL: "https://api.anthropic.com" });
+    // One linked to the user's settings the same; one with settings of its own keeps what the user wrote there.
+    expect(settings({ configHome: tmp(), api: { name: "Old" } }).env).toMatchObject(blank);
+    expect(settings({ configHome: tmp(), isolated: true, api: { name: "New" } }).env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    // Without a key nothing of the user's is touched.
+    const plain = settings({});
+    expect(plain.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(plain.p.env.ANTHROPIC_AUTH_TOKEN).toBe("users-own");
+    // Over ACP the same, in the settings its adapter is given.
+    const file = join(tmp(), "settings.json");
+    writeFileSync(file, JSON.stringify({ apiKeyHelper: "k", env: blank }));
+    expect(JSON.parse(readFileSync(claudeAcpSettings(file, true)!, "utf8"))).toEqual({ apiKeyHelper: "k", env: blank });
+    expect(JSON.parse(readFileSync(claudeAcpSettings(file)!, "utf8"))).toEqual({});
   });
 });

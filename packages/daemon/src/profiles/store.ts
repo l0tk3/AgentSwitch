@@ -44,6 +44,9 @@ export const API_HOME: Partial<Record<ProfileAgent, string>> = { "claude-code": 
  *  and pi pay by a key and run in the Mac's own folder (§3.6.3). An Antigravity profile pays by a key and nothing else: a second Google
  *  account cannot be signed in beside the first (§6.4). */
 export const PROFILE_KINDS: Partial<Record<ProfileAgent, readonly ProfileKind[]>> = { "claude-code": ["subscription", "api"], codex: ["subscription", "api"], grok: ["subscription", "api"], agy: ["api"], opencode: ["api"], pi: ["api"] };
+/** The agents whose `Default` can be given an address and a key too (§3.6.4), for the terminals AgentSwitch starts.
+ *  Not Grok: it takes an address from its own folder's files alone, and `Default`'s is the user's. */
+export const DEFAULT_KEY_AGENTS: ReadonlySet<ProfileAgent> = new Set(["claude-code", "codex", "opencode", "pi", "agy"]);
 const API_MODEL = /^[\w.:/@[\]-]{1,120}$/;
 
 /** An address a key is sent to, as kept: http(s), no account in it, no query, no trailing slash. Null: not one. */
@@ -87,7 +90,8 @@ export type Profile = { readonly id: string; readonly name: string; readonly kin
   /** What its browser and terminals reach straight, past its proxy (§4.3): its own rules, else `DEFAULT_DIRECT`. */
   readonly direct?: readonly string[] };
 export type AgentProfiles = { readonly current: string; readonly profiles: readonly Profile[]; /** More than `Default` can be made for this agent. */ readonly creatable: boolean;
-  /** The ways a new profile of this agent can sign in; empty where none can be made. */ readonly kinds: readonly ProfileKind[] };
+  /** The ways a new profile of this agent can sign in; empty where none can be made. */ readonly kinds: readonly ProfileKind[];
+  /** `Default` can be given an address and a key (`PUT /profiles/:agent/default/api`); absent: it cannot. */ readonly defaultKey?: true };
 
 type Stored = { current?: string; profiles?: { id: string; name: string; kind: ProfileKind; createdAt: number; color?: ProfileColor; proxy?: ProfileProxy; exit?: ProfileExit; api?: ProfileApi;
   isolated?: true;
@@ -229,7 +233,17 @@ export class ProfileStore {
   /** `id`'s key, address and model from now on. Only a profile that pays by a key has them. */
   setApi(agent: ProfileAgent, id: string, api: ProfileApi): void {
     const checked = checkedApi(agent, api);
-    this.change(agent, id, (p) => { if (p.kind !== "api") throw new ProfileError("invalid", "this profile signs in with an account"); return { ...p, api: checked }; });
+    if (id === DEFAULT_PROFILE) {
+      if (!DEFAULT_KEY_AGENTS.has(agent)) throw new ProfileError("invalid", "Grok 的 Default 不能用 API key，请新建一个配置。");
+      this.keepDefault(agent);
+    }
+    this.change(agent, id, (p) => { if (p.kind !== "api" && id !== DEFAULT_PROFILE) throw new ProfileError("invalid", "this profile signs in with an account"); return { ...p, kind: "api", api: checked }; });
+  }
+
+  /** `Default` back to the Mac's own sign-in: its key, address and model forgotten. */
+  clearDefaultApi(agent: ProfileAgent): void {
+    if (!this.apiOf(agent, DEFAULT_PROFILE)) return;
+    this.change(agent, DEFAULT_PROFILE, ({ api: _was, ...p }) => ({ ...p, kind: "subscription" }));
   }
 
   /** The folder the agent is started with for `id`; null for `Default` (the Mac's own), for one that has none (Codex's
@@ -390,6 +404,12 @@ export class ProfileStore {
   private ensureDefault(agent: ProfileAgent, id: string): void {
     if (id !== DEFAULT_PROFILE) return;
     if (agent !== "claude-code" && agent !== "codex") throw new ProfileError("invalid", "this Default profile does not support this setting");
+    this.keepDefault(agent);
+  }
+
+  /** An entry for `Default`, which has none until something is kept with it. */
+  private keepDefault(agent: ProfileAgent): void {
+    const id = DEFAULT_PROFILE;
     const file = this.read(), stored = file.agents?.[agent] ?? {};
     if (stored.profiles?.some((p) => p.id === id)) return;
     this.write({ ...file, agents: { ...file.agents, [agent]: { ...stored, profiles: [
@@ -619,7 +639,7 @@ export class ProfileStore {
       ...(proxy ? { proxy: { server: proxy.server, ...(proxy.username ? { username: proxy.username } : {}), sealed: Boolean(proxy.password) } } : {}),
       ...this.account(agent, p.id === DEFAULT_PROFILE ? null : join(this.dir, agent, p.id, "home")) }));
     const profiles: Profile[] = [own.find((p) => p.id === DEFAULT_PROFILE) ?? { id: DEFAULT_PROFILE, name: "Default", kind: "subscription", createdAt: 0, direct: DEFAULT_DIRECT, ...this.account(agent, null) }, ...own.filter((p) => p.id !== DEFAULT_PROFILE)];
-    return { current: profiles.some((p) => p.id === stored.current) ? stored.current! : DEFAULT_PROFILE, profiles, creatable: Boolean(PROFILE_KINDS[agent]), kinds: PROFILE_KINDS[agent] ?? [] };
+    return { current: profiles.some((p) => p.id === stored.current) ? stored.current! : DEFAULT_PROFILE, profiles, creatable: Boolean(PROFILE_KINDS[agent]), kinds: PROFILE_KINDS[agent] ?? [], ...(DEFAULT_KEY_AGENTS.has(agent) ? { defaultKey: true as const } : {}) };
   }
 
   /** Grok's own folder where `Default` signs in: `GROK_HOME`, else the Mac's `~/.grok` (sessions/grok.ts reads the

@@ -35,6 +35,7 @@ import { CLICK, droppedPath, KEY_NAMES, type KeyName, keySequence, replyBytes } 
 import { deleteTranscript } from "../terminals/transcripts.js";
 import { GitStatus } from "../terminals/gitStatus.js";
 import { CODEX_KEY_PROVIDER } from "../terminals/launch.js";
+import { bareModel } from "../terminals/keyedProviders.js";
 import type { SentReply, TerminalInfo } from "../terminals/host.js";
 import { subagentDoing } from "./live.js";
 import { selectableModels } from "../models/targets.js";
@@ -512,6 +513,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if ((threadMove || (transfer && (target?.isolated || sourceProfile?.isolated))) && !transcript) return c.json({ error: "找不到要传递的会话记录；旧终端保持运行。" }, 409);
     // Continue As: the session goes on with the model chosen and how it asks now, whatever a screen sent (user #2273).
     let carried: ReturnType<typeof goesOnWith> | null = null;
+    /** The profile, as the terminal gone on from was started with it. */
+    let carriedFrom: TerminalInfo["profile"] | null = null;
     if (resumed?.switchFrom) {
       const previous = host.get(resumed.switchFrom);
       if (!previous || previous.harness !== resumed.harness || previous.agentSessionId !== agentSessionId || fork || (!resumed.profile && !isRestart))
@@ -522,6 +525,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
         if ((previous.profile?.id ?? DEFAULT_PROFILE) === resumed.profile) return c.json({ terminal: previous, existing: true });
       } else if (!RESUMES.has(previous.harness)) return c.json({ error: `${previous.harness} cannot continue a session` }, 400);
       carried = goesOnWith(previous);
+      carriedFrom = previous.profile ?? null;
       const problem = checkTerminalCwd(cwd);
       if (problem) return c.json({ error: problem }, 400);
       // Validate the target's exit before interrupting the old process (a restart's: the profile it runs under).
@@ -592,16 +596,18 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     }
     // One that pays by a key (§3.6): the agent is told where to send it and asks for the key itself. Codex's has no
     // folder of its own.
-    const paid = wanted === DEFAULT_PROFILE ? null : deps.profiles?.apiOf(body.data.harness, wanted) ?? null;
+    const paid = deps.profiles?.apiOf(body.data.harness, wanted) ?? null;
+    const payment = paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}), ...(paid.wire ? { wire: paid.wire } : {}) } } : {};
     if (wanted !== DEFAULT_PROFILE && !profileHome && !paid) return c.json({ error: "no such profile" }, 400);
     const color = wanted !== DEFAULT_PROFILE ? deps.profiles!.colorOf(body.data.harness, wanted) : null;
     const quiet = wanted !== DEFAULT_PROFILE && deps.profiles!.telemetryOff(body.data.harness, wanted);
     let profile: { id: string; name: string; home?: string; isolated?: true; proxy?: string; exit?: { ip: string; place: string | null }; browserKey?: string; color?: string; api?: { baseUrl?: string; model?: string; models?: readonly string[]; wire?: Wire }; telemetryOff?: true } | null =
       wanted !== DEFAULT_PROFILE ? { id: wanted, name: deps.profiles!.nameOf(body.data.harness, wanted) ?? wanted, ...(target?.isolated ? { isolated: true as const } : {}), ...(profileHome ? { home: profileHome } : {}), ...(color ? { color } : {}), ...(quiet ? { telemetryOff: true as const } : {}),
-        ...(paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}), ...(paid.wire ? { wire: paid.wire } : {}) } } : {}) } : null;
+        ...payment } : null;
     // A profile with a proxy of its own: before anything is started under it, the proxy is asked where it lets
-    if (!profile && (profileHome || deps.profiles?.proxyOf(body.data.harness, wanted) || deps.profiles?.sessionKeyOf(body.data.harness, wanted)))
-      profile = { id: wanted, name: "Default", ...(profileHome ? { home: profileHome } : {}) };
+    // `Default` with settings of its own. One with a key alone goes on in the shared browser, as without it.
+    const ownDefault = Boolean(profileHome || deps.profiles?.proxyOf(body.data.harness, wanted) || deps.profiles?.sessionKeyOf(body.data.harness, wanted));
+    if (!profile && (ownDefault || paid)) profile = { id: wanted, name: "Default", ...(profileHome ? { home: profileHome } : {}), ...payment };
     // traffic out. One that does not answer starts nothing — the agent is not let out another way (§4).
     if (profile) {
       const way = await exitFor(deps, body.data.harness, wanted, profile.name);
@@ -609,7 +615,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       profile = { ...profile, ...way };
       // A browser of its own goes with a folder of its own: without one the shared browser, and the system's for a
       // page the agent asks to have opened.
-      if (!profile.home && wanted !== DEFAULT_PROFILE) delete profile.browserKey;
+      if (wanted === DEFAULT_PROFILE ? !ownDefault : !profile.home) delete profile.browserKey;
     }
     // A profile nobody is signed in to starts at its sign-in (docs/profiles-v0.md §3.1), not at a prompt that cannot
     // answer. Asked of the agent itself; when it does not say, nothing is assumed.
@@ -655,7 +661,15 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const byKey = (id: string | null | undefined) => deps.profiles?.kindOf(body.data.harness, id ?? DEFAULT_PROFILE) === "api";
     // Continue As: the one the service finds, whatever a screen sent (review #2287); a resume, the one asked for.
     // A restart stays under the same profile: its model goes on whatever kind it is (review #4071 ③).
-    const model = carried ? (carried.model && (isRestart || (!byKey(previousProfile) && !byKey(wanted))) ? carried.model : undefined) : body.data.model;
+    // `Default` may have been given a key, or had it taken away, since the terminal gone on from was started: its model
+    // is then the other's.
+    const wasKeyed = carriedFrom?.keyed === true;
+    const same = isRestart ? wanted !== DEFAULT_PROFILE || wasKeyed === Boolean(paid) : !byKey(previousProfile) && !byKey(wanted) && !wasKeyed;
+    const asked = carried ? (same ? carried.model : undefined) : body.data.model;
+    // The same of a conversation gone on with by a model somebody remembered (a room's seat, a screen's list).
+    const foreign = resume && !carried && wanted === DEFAULT_PROFILE && asked
+      && (paid ? Boolean(paid.models?.length) && ![paid.model, ...paid.models!].includes(bareModel(asked)) : asked !== bareModel(asked));
+    const model = foreign ? undefined : asked;
     const mode = carried?.mode ?? body.data.mode;
     const inBatch = Boolean(resumed?.switchFrom && batchMoving.has(resumed.switchFrom));
     try {
@@ -947,7 +961,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
         noteFail("原配置已不存在，旧终端已保留");
         return c.json({ error: "no such profile" }, 400);
       }
-      const paid = wanted === DEFAULT_PROFILE ? null : deps.profiles?.apiOf("claude-code", wanted) ?? null;
+      const paid = deps.profiles?.apiOf("claude-code", wanted) ?? null;
+      const payment = paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}), ...(paid.wire ? { wire: paid.wire } : {}) } } : {};
       if (wanted !== DEFAULT_PROFILE && !profileHome && !paid) {
         noteFail("原配置已不存在，旧终端已保留");
         return c.json({ error: "no such profile" }, 400);
@@ -956,9 +971,10 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       const quiet = wanted !== DEFAULT_PROFILE && deps.profiles!.telemetryOff("claude-code", wanted);
       let profile: { id: string; name: string; home?: string; isolated?: true; proxy?: string; exit?: { ip: string; place: string | null }; browserKey?: string; color?: string; api?: { baseUrl?: string; model?: string; models?: readonly string[]; wire?: Wire }; telemetryOff?: true } | null =
         wanted !== DEFAULT_PROFILE ? { id: wanted, name: deps.profiles!.nameOf("claude-code", wanted) ?? wanted, ...(target?.isolated ? { isolated: true as const } : {}), ...(profileHome ? { home: profileHome } : {}), ...(color ? { color } : {}), ...(quiet ? { telemetryOff: true as const } : {}),
-          ...(paid ? { api: { ...(paid.baseUrl ? { baseUrl: paid.baseUrl } : {}), ...(paid.model ? { model: paid.model } : {}), ...(paid.models?.length ? { models: paid.models } : {}), ...(paid.wire ? { wire: paid.wire } : {}) } } : {}) } : null;
-      if (!profile && (profileHome || deps.profiles?.proxyOf("claude-code", wanted) || deps.profiles?.sessionKeyOf("claude-code", wanted))) {
-        profile = { id: wanted, name: "Default", ...(profileHome ? { home: profileHome } : {}) };
+          ...payment } : null;
+      const ownDefault = Boolean(profileHome || deps.profiles?.proxyOf("claude-code", wanted) || deps.profiles?.sessionKeyOf("claude-code", wanted));
+      if (!profile && (ownDefault || paid)) {
+        profile = { id: wanted, name: "Default", ...(profileHome ? { home: profileHome } : {}), ...payment };
       }
       if (profile) {
         const way = await exitFor(deps, "claude-code", wanted, profile.name);
@@ -967,7 +983,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
           return c.json({ error: way.refused }, way.status);
         }
         profile = { ...profile, ...way };
-        if (!profile.home && wanted !== DEFAULT_PROFILE) delete profile.browserKey;
+        if (wanted === DEFAULT_PROFILE ? !ownDefault : !profile.home) delete profile.browserKey;
       }
       if (action === "stop-resume") {
         const already = host.list().find((x) => x.status !== "exited" && x.harness === "claude-code" && x.agentSessionId === bg.sessionId);

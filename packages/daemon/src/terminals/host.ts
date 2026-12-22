@@ -145,7 +145,7 @@ export type TerminalInfo = {
   /** The profile it runs under (docs/profiles-v0.md): its id and its name as it was at the start; null: the
    *  Mac's own (`Default`). */
   readonly profile: { readonly id: string; readonly name: string; /** Where its own proxy let traffic out when this terminal was about to start (§4); absent: it has none, this Mac's way out. */ readonly exit?: { readonly ip: string; readonly place: string | null };
-    /** The profile's colour, by its name in the palette (§3.2): the dot the screens mark this terminal with. */ readonly color?: string } | null;
+    /** The profile's colour, by its name in the palette (§3.2): the dot the screens mark this terminal with. */ readonly color?: string; /** It pays by a key (§3.6): for `Default`, as it was when this terminal was started. */ readonly keyed?: true } | null;
   /** The device the agent says it is (Claude Code's own id for the folder it runs with, docs/profiles-v0.md §3.5);
    *  null: not known (it has not run there yet), or an agent that is not asked. */
   readonly device: string | null;
@@ -1450,7 +1450,7 @@ class Session {
   /** When a hook last said a compaction was over. */
   compactEndedAt = 0;
   compactTimer: NodeJS.Timeout | null = null;
-  profile: { id: string; name: string; exit?: { ip: string; place: string | null }; color?: string } | null = null;
+  profile: { id: string; name: string; exit?: { ip: string; place: string | null }; color?: string; keyed?: true } | null = null;
   /** Its profile's own browser, by its key (docs/profiles-v0.md §5.1); null: the shared one. */
   browserKey: string | null = null;
   device: string | null = null;
@@ -1614,7 +1614,7 @@ export class TerminalHost {
     s.acp = plan.acp === true;
     // (Only a pi whose extension is loaded can say it is through: one without is not waited for.)
     if (req.harness === "pi" && plan.hooks) { let done = () => {}; const through = new Promise<void>((r) => { done = r; }); s.starting = { through, done }; }
-    s.profile = req.profile ? { id: req.profile.id, name: req.profile.name, ...(req.profile.exit ? { exit: req.profile.exit } : {}), ...(req.profile.color ? { color: req.profile.color } : {}) } : null;
+    s.profile = req.profile ? { id: req.profile.id, name: req.profile.name, ...(req.profile.exit ? { exit: req.profile.exit } : {}), ...(req.profile.color ? { color: req.profile.color } : {}), ...(req.profile.api ? { keyed: true as const } : {}) } : null;
     s.apiBaseUrl = req.profile?.api?.baseUrl?.trim() || null;
     s.browserKey = req.profile?.browserKey ?? null;
     s.device = this.device(s);

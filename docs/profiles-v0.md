@@ -319,6 +319,14 @@ iPhone（`App/Sources/Settings/ProfilesScreen.swift`）和安卓（`settings/Pro
 - **已知的限制**：地址不会说模型多大、会不会思考，pi 里一律按 128k 上下文、不发思考等级；这种配置下选的思考等级不起作用。Grok 启动时会另发一个小请求（模型名是它自己的 `grok-4.6`、不带 key）到这个地址，中转会拒绝，不影响对话。文字界面（`agentswitch config`）新建时一律按 `chat`，别的用 `profiles new --wire`。
 - **实测**（真程序，断外网，本机假接口，一次性目录）：启动参数由 `agentLauncher` 生成，pi 1.10.0、OpenCode 2.3.2、Grok 1.0.116 × 三种接口各跑一轮，九组都拿到回复，请求带的是命令给的 key；key 不在启动参数、环境或 Grok 的文件里。**没试**：真的中转和真 key、ACP 方式、经过模型网关、OpenCode 的伴随服务。
 
+### 3.6.4 Default 也能填地址和 key（2026-12-23，用户 #4704）
+
+- `PUT /profiles/:agent/default/api`，字段同别的 key 配置；`{off: true}` 忘掉 key，回到这台 Mac 自己的登录。`GET /profiles` 里 `defaultKey: true` 表示这家可以。
+- **只对 AgentSwitch 之后开的终端生效**，不写用户自己的配置文件，用户自己在别处开的不变。会话还在原来的目录，浏览器还是共用的那个。
+- **Grok 不行**：它只从自己目录的文件里认地址（§3.6.3），Default 的目录是用户的。要用就新建配置。
+- **不把用户自己的 token 发给新地址**：用户的 `~/.claude/settings.json` 里若有 `env.ANTHROPIC_AUTH_TOKEN`，Claude Code 会把它和我们的 key 一起发出去（真程序实测，本机假接口）。现在启动时把用户的 token、key、自定义头置空，地址写明。2026-11-15 以前建的、链接着用户设置的 Claude key 配置有同样的问题，一并修了；独立配置里用户自己写的仍生效。
+- **模型**：Default 换了付费方式以后，继续或重启原来的终端不带旧模型，用新的那边的；恢复会话时带来的模型不在地址的清单里也不用（清单没有时照用）。限制：从 key 换回自己的登录后恢复旧会话，Claude Code、Codex、Antigravity 认不出那是中转的模型名，可能要 `/model` 换一次。
+
 ### 3.7 关掉 Claude Code 的遥测（2026-10-14）
 
 用户：要求新profile可以选择是否关闭cc的遥测（一个环境变量）。

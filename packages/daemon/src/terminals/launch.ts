@@ -409,7 +409,11 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // agent自己的开启时的更新提醒): AgentSwitch's Agents page says when there is one, and installs it.
         const quiet = { DISABLE_AUTOUPDATER: "1", ...(req.telemetryOff ? { DISABLE_TELEMETRY: "1" } : {}), ...(req.configHome ? { DISABLE_ERROR_REPORTING: "1" } : {}) };
         Object.assign(env, quiet);
-        const own = { ...proxied, ...quiet, ...(req.api?.baseUrl ? { ANTHROPIC_BASE_URL: req.api.baseUrl } : {}), ...vendorAliases(req.api) };
+        // A key where the settings are the user's own (`Default`; a profile linked to them, made before 2026-11-15): what
+        // that settings.json names in its `env` — a token, another address — would be
+        // laid under ours, the token sent to the new address: each is named here, empty (as unset) or as it is now.
+        const over = req.api && !req.isolated ? { ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "", ANTHROPIC_CUSTOM_HEADERS: "", ANTHROPIC_BASE_URL: "https://api.anthropic.com" } : {};
+        const own = { ...proxied, ...quiet, ...over, ...(req.api?.baseUrl ? { ANTHROPIC_BASE_URL: req.api.baseUrl } : {}), ...vendorAliases(req.api) };
         // A status line of ours, which tells the service how full the context and the allowances are and draws the
         // user's own as before (meter.ts).
         const statusLine = claudeStatusLine(hookCommand, join(dir, "statusline.json"), ownStatusLine(req.cwd, env.CLAUDE_CONFIG_DIR, req.isolated));

@@ -190,12 +190,14 @@ export function openCodeAsking(file: string): string {
 /** Claude Code's settings of a terminal (launch.ts `--settings`) as its session over ACP has them: its permission rules
  *  and its PreToolUse hook — the protected paths' floor — alone, beside it as `settings-acp.json`; null where the file
  *  cannot be read. */
-export function claudeAcpSettings(file: string): string | null {
+export function claudeAcpSettings(file: string, paid = false): string | null {
   let cfg: Record<string, unknown>;
   try { cfg = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>; } catch { return null; }
   const hooks = cfg.hooks && typeof cfg.hooks === "object" ? (cfg.hooks as Record<string, unknown>) : {};
   const out = join(dirname(file), "settings-acp.json");
-  writeFileSync(out, JSON.stringify({ ...(cfg.permissions ? { permissions: cfg.permissions } : {}), ...(hooks.PreToolUse ? { hooks: { PreToolUse: hooks.PreToolUse } } : {}) }, null, 2), { mode: 0o600 });
+  writeFileSync(out, JSON.stringify({ ...(cfg.permissions ? { permissions: cfg.permissions } : {}), ...(hooks.PreToolUse ? { hooks: { PreToolUse: hooks.PreToolUse } } : {}),
+    // A key over the user's own settings: the key's command, and our `env` over the user's own token and address (launch.ts).
+    ...(paid ? { ...(cfg.apiKeyHelper ? { apiKeyHelper: cfg.apiKeyHelper } : {}), ...(cfg.env ? { env: cfg.env } : {}) } : {}) }, null, 2), { mode: 0o600 });
   return out;
 }
 
@@ -380,7 +382,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
         // hooks: the driver says the turns, and asks for permissions itself.
         const at = plan.args.indexOf("--settings");
         const file = at >= 0 ? plan.args[at + 1] : undefined;
-        const own = file ? claudeAcpSettings(file) : null;
+        const own = file ? claudeAcpSettings(file, Boolean(req.api && !req.isolated)) : null;
         const options: Record<string, unknown> = { ...(own ? { extraArgs: { settings: own } } : {}) };
         // An isolated profile reads only the user's settings, as its terminal does (`--setting-sources user`).
         if (plan.args.includes("--setting-sources")) options.settingSources = ["user"];

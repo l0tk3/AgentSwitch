@@ -141,7 +141,7 @@ describe("the profile store", () => {
 
   it("has Default for every agent, the Mac's own; a new Claude Code profile is a folder with links and no account", () => {
     const { userHome, home, store } = world();
-    expect(store.all()["claude-code"]).toEqual({ current: DEFAULT_PROFILE, creatable: true, kinds: ["subscription", "api"], profiles: [{ id: "default", name: "Default", kind: "subscription", createdAt: 0, direct: DEFAULT_DIRECT, account: "me@example.com" }] });
+    expect(store.all()["claude-code"]).toEqual({ current: DEFAULT_PROFILE, creatable: true, kinds: ["subscription", "api"], defaultKey: true, profiles: [{ id: "default", name: "Default", kind: "subscription", createdAt: 0, direct: DEFAULT_DIRECT, account: "me@example.com" }] });
     // Codex has account profiles and ones that pay by a key; OpenCode and pi the latter alone.
     expect(store.all().codex).toMatchObject({ current: "default", creatable: true, kinds: ["subscription", "api"], profiles: [{ id: "default" }] });
     expect(store.all().pi).toMatchObject({ creatable: true, kinds: ["api"] });
@@ -997,7 +997,7 @@ describe("a profile that pays by a key (§3.6)", () => {
     expect(claude.args.slice(claude.args.indexOf("--model"), claude.args.indexOf("--model") + 2)).toEqual(["--model", "claude-made-up"]);
     // Anthropic's own address is not named; the model chosen for the terminal goes before the profile's.
     const plain = launch({ id: "k2", harness: "claude-code", cwd: "/tmp", mode: "manual", hookToken: "tok", configHome: "/as/p/home", model: "opus", api: { name: "Key", model: "claude-made-up" } });
-    expect(JSON.parse(readFileSync(join(stateDir, "k2", "settings.json"), "utf8")).env).toEqual({ DISABLE_AUTOUPDATER: "1", DISABLE_ERROR_REPORTING: "1" });
+    expect(JSON.parse(readFileSync(join(stateDir, "k2", "settings.json"), "utf8")).env).toEqual({ DISABLE_AUTOUPDATER: "1", DISABLE_ERROR_REPORTING: "1", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "", ANTHROPIC_CUSTOM_HEADERS: "", ANTHROPIC_BASE_URL: "https://api.anthropic.com" });
     expect(plain.args).toContain("opus");
     expect(plain.args).not.toContain("claude-made-up");
     const codex = launch({ id: "k3", harness: "codex", cwd: "/tmp", mode: "manual", hookToken: "tok", api: { name: "Key" } });

@@ -163,8 +163,14 @@ export function mountProfiles(app: Hono<any>, deps: ApiDeps): void {
   app.put("/profiles/:agent/:id/api", async (c) => {
     const agent = Agent.safeParse(c.req.param("agent"));
     if (!agent.success) return c.json({ error: "no such agent" }, 404);
-    const body = await parseBody(c, Api.extend({ key: z.string().max(4000).nullable().default(null) }));
+    const body = await parseBody(c, Api.extend({ key: z.string().max(4000).nullable().default(null),
+      /** `Default` alone: back to the Mac's own sign-in, the key forgotten. */ off: z.boolean().optional() }));
     if (!body.ok) return c.json({ error: body.error }, 400);
+    if (body.data.off) {
+      if (c.req.param("id") !== DEFAULT_PROFILE) return c.json({ error: "only Default goes back to the Mac's own sign-in" }, 400);
+      try { store.clearDefaultApi(agent.data); } catch (err) { const f = failed(err); return c.json({ error: f.error }, f.status); }
+      return c.json({ agents: store.all() });
+    }
     if (!deps.apiKeys) return c.json({ error: "this service cannot keep an API key" }, 503);
     try { await deps.apiKeys.set(agent.data, c.req.param("id"), { key: body.data.key?.trim() || null, baseUrl: body.data.baseUrl?.trim() || undefined, model: body.data.model?.trim() || undefined, ...(WIRE_AGENTS.has(agent.data) && body.data.wire ? { wire: body.data.wire } : {}) }, body.data.force === true); }
     catch (err) {
