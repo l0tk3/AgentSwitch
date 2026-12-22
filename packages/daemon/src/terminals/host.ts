@@ -1645,7 +1645,17 @@ export class TerminalHost {
   /** Whether this host holds its terminals (and so takes up the last daemon's). */
   get holds(): boolean { return this.opts.hold !== undefined; }
 
-  async restore(): Promise<number> {
+  /** The taking up under way, if one is: what ends the held terminals waits for it (review #4074). */
+  private restoring: Promise<void> | null = null;
+
+  restore(): Promise<number> {
+    const going = this.takeUpAll();
+    const done: Promise<void> = going.then(() => undefined, () => undefined).then(() => { if (this.restoring === done) this.restoring = null; });
+    this.restoring = done;
+    return going;
+  }
+
+  private async takeUpAll(): Promise<number> {
     const hold = this.opts.hold;
     if (!hold) return 0;
     let ids: string[];
@@ -2799,6 +2809,8 @@ export class TerminalHost {
   /** `endHeld`, waited for: resolves with how many there were once each program has exited (or after the kill grace
    *  and a moment more). The Mac's Quit with Keep Terminals Running turned off since this daemon started holding. */
   async endHeldAndWait(): Promise<number> {
+    // Those still being taken up are held too: listed once that is done (a failed one is ended there).
+    await this.restoring;
     const ids = [...this.sessions].filter(([, s]) => s.hold && s.proc && s.status !== "exited").map(([id]) => id);
     await Promise.all(ids.map((id) => this.stopped(id)));
     return ids.length;

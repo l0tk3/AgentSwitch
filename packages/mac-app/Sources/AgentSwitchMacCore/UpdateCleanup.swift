@@ -1,0 +1,68 @@
+import Foundation
+
+/// What is stopped after a new copy did not start (AppModel.stopCopy): everything still running from the bundle's
+/// `Contents/` — its service, the gate, their helpers — except the terminals held for the next service
+/// (docs/terminal-v0.md §10): a pty-hold and every process under it (the agent, its hooks, a companion's server) carry
+/// the same path in their command lines, and the copy put back takes them up again (review #4069).
+public enum UpdateCleanup {
+    public struct Process: Sendable, Equatable {
+        public let pid: Int32
+        public let ppid: Int32
+        public let command: String
+
+        public init(pid: Int32, ppid: Int32, command: String) {
+            self.pid = pid
+            self.ppid = ppid
+            self.command = command
+        }
+    }
+
+    /// A holder's command line: `<runtime>/daemon/native/build/pty-hold <socket>`.
+    static let holder = "/native/build/pty-hold"
+
+    public static func isHolder(_ command: String) -> Bool {
+        let program = command.split(separator: " ", maxSplits: 1).first.map(String.init) ?? command
+        return program.hasSuffix(holder) || command.contains(holder + " ")
+    }
+
+    /// The pids to stop: running from `bundle`'s Contents, not `own`, not a holder nor under one.
+    public static func victims(_ table: [Process], bundle: String, own: Int32) -> [Int32] {
+        let marker = bundle + "/Contents/"
+        let parent = Dictionary(table.map { ($0.pid, $0.ppid) }, uniquingKeysWith: { first, _ in first })
+        let holders = Set(table.filter { isHolder($0.command) }.map(\.pid))
+        func held(_ pid: Int32) -> Bool {
+            var at = pid, steps = 0
+            while at > 1, steps < 64 {
+                if holders.contains(at) { return true }
+                guard let up = parent[at] else { return false }
+                at = up
+                steps += 1
+            }
+            return false
+        }
+        return table.filter { $0.command.contains(marker) && $0.pid != own && !held($0.pid) }.map(\.pid)
+    }
+
+    /// `ps -axo pid=,ppid=,command=`, read.
+    public static func parse(_ ps: String) -> [Process] {
+        ps.split(separator: "\n").compactMap { line in
+            let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            guard fields.count == 3, let pid = Int32(fields[0]), let ppid = Int32(fields[1]) else { return nil }
+            return Process(pid: pid, ppid: ppid, command: String(fields[2]))
+        }
+    }
+
+    /// This Mac's processes now; empty when `ps` cannot be run.
+    public static func table() -> [Process] {
+        let ps = Foundation.Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axo", "pid=,ppid=,command="]
+        let out = Pipe()
+        ps.standardOutput = out
+        ps.standardError = FileHandle.nullDevice
+        do { try ps.run() } catch { return [] }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        return parse(String(decoding: data, as: UTF8.self))
+    }
+}

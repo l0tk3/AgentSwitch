@@ -112,6 +112,9 @@ final class AppModel {
     // MARK: plumbing
 
     @ObservationIgnored let config: Locked<RuntimeConfig>
+    /// The config the service now starting was checked with, the one it is started with (review #4070: not the config
+    /// as it is when its pid comes back).
+    @ObservationIgnored let launchedConfig = Locked<RuntimeConfig?>(nil)
     @ObservationIgnored private(set) var daemon: ProcessSupervisor!
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private let bonjour = BonjourAdvertiser()
@@ -159,8 +162,8 @@ final class AppModel {
         config = Locked(RuntimeConfig(paths: paths, ports: ports, options: options, path: LoginShellPath.merge(shellPath: nil, home: home.path),
                                       baseEnvironment: base, remoteName: name, remoteEnabled: remoteEnabled,
                                       holdTerminals: holdTerminals))
-        let box = config
-        daemon = ProcessSupervisor(name: "daemon", preflight: { await RuntimePreflight.daemon(box.get()) },
+        let box = config, launched = launchedConfig
+        daemon = ProcessSupervisor(name: "daemon", preflight: { let c = box.get(); launched.set(c); return await RuntimePreflight.daemon(c) },
                                    observer: { [weak self] s in Task { @MainActor in self?.daemonChanged(s) } })
         bonjour.onStatus = { [weak self] line in self?.bonjourStatus = line }
         releases.client = { [weak self] in self?.client }
@@ -223,7 +226,8 @@ final class AppModel {
         // Turned off since the service started holding: its terminals end with it, as they would have without holding
         // (a stopping service only lets go of held ones). Before an update or a restart too: the next service, not
         // holding, would end them at its start anyway.
-        if HoldTerminals.endsHeldAtStop(applied: holdApplied, chosen: holdTerminals), daemonReady {
+        // Whenever the process runs, answering or not yet (review #4070): a failed ask leaves them to the next service.
+        if HoldTerminals.endsHeldAtStop(applied: holdApplied, chosen: holdTerminals), daemonState.isRunning {
             do { try await client.endHeldTerminals() } catch { LogFiles.appendLine(paths.daemonLog, "app: ending the held terminals: \(error.localizedDescription)") }
         }
         await daemon.stop()
@@ -294,7 +298,7 @@ final class AppModel {
         // A new process: it was started with the programs the config named just now.
         if let pid = s.pid, pid != daemonState.pid {
             agentsApplied = config.get().agentBinaries
-            holdApplied = config.get().holdTerminals
+            holdApplied = (launchedConfig.get() ?? config.get()).holdTerminals
         }
         if !s.isRunning {
             daemonReady = false
@@ -492,11 +496,9 @@ final class AppModel {
         copy.terminate()
         for _ in 0..<20 where !copy.isTerminated { try? await Task.sleep(for: .milliseconds(500)) }
         if !copy.isTerminated { copy.forceTerminate() }
-        let pkill = Process()
-        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        pkill.arguments = ["-9", "-f", bundle.path + "/Contents/"]
-        try? pkill.run()
-        pkill.waitUntilExit()
+        // What it started from the bundle, but not the terminals held for the next service (review #4069): this copy,
+        // put back, takes them up again.
+        for pid in UpdateCleanup.victims(UpdateCleanup.table(), bundle: bundle.path, own: getpid()) { kill(pid, SIGKILL) }
     }
 
     /// Whatever is at `bundle` now starts afresh; this copy leaves.

@@ -182,6 +182,23 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(await b.endHeldAndWait()).toBe(0);
   });
 
+  // Review #4074: the end asked for while the next daemon is still taking a terminal up waits for that, not missing it.
+  it("ending the held terminals while one is being taken up ends that one too", async () => {
+    const a = host();
+    const x = await a.spawn({ harness: "claude-code", cwd: tmpdir() });
+    a.closeAll();
+    let entered!: () => void, go!: () => void;
+    const inside = new Promise<void>((r) => { entered = r; }), gate = new Promise<void>((r) => { go = r; });
+    const b = host(fakeLauncher, { restoring: async () => { entered(); await gate; } });
+    const taking = b.restore();
+    await inside;
+    const end = b.endHeldAndWait();
+    go();
+    expect(await taking).toBe(1);
+    expect(await end).toBe(1);
+    expect(alive(x.pid!)).toBe(false);
+  });
+
   it("a program that cannot start is refused at once, with the reason", async () => {
     const a = host(() => ({ file: "/nonexistent/agent", args: [], env: { PATH: "/usr/bin:/bin" }, hooks: false }));
     await expect(a.spawn({ harness: "pi", cwd: tmpdir() })).rejects.toThrow(/cannot start \/nonexistent\/agent/);
