@@ -120,3 +120,31 @@ describe("a list on the agent's own screen", () => {
     expect(choicesOnScreen(["something said before", "─".repeat(30), "  Pick one", "› 1. a", "  2. b"])).toEqual({ title: "Pick one", selected: 0, options: [{ label: "a" }, { label: "b" }] });
   });
 });
+
+/** pi 1.10's lists as they are drawn, 100 columns wide (seen in a scratch home, 2026-12-22): `→` before the selected row,
+ *  a rule and the footer under the hint (user #4189). */
+describe("pi's lists", () => {
+  const RULE = "─".repeat(100);
+  const FOOTER = ["~/work", "0.0%/272k (auto)                                       gpt-6.2-sol • medium"];
+  const TRUST = [RULE, " Trust project folder?", " /tmp/work", "", " This allows pi to load .pi settings and resources, install missing project packages, and execute", " project extensions.", "",
+    " → Trust", "   Trust parent folder (/tmp)", "   Trust (this session only)", "   Do not trust", "", " ↑↓ navigate  enter select  escape/ctrl+c cancel", "", RULE];
+  const MODELS = [RULE, "", "Only showing models from configured providers. Use /login to add providers.", "", "> gpt", "",
+    "    chat-latest [openai]", "→ ✓ gpt-6.2-sol [openai]", "    gpt-4.1 [openai]", "  (2/45)", "", "  Model Name: GPT-6.2 Sol", "", "  Model catalogs refreshed.", "",
+    "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel", RULE, ...FOOTER];
+
+  it("are read: the folder question and its models", () => {
+    const trust = choicesOnScreen(TRUST, 100, "pi")!;
+    expect(trust.options.map((o) => o.label)).toEqual(["Trust", "Trust parent folder (/tmp)", "Trust (this session only)", "Do not trust"]);
+    expect(trust).toMatchObject({ selected: 0, title: expect.stringContaining("Trust project folder?") });
+    const models = choicesOnScreen(MODELS, 100, "pi")!;
+    expect(models.options.map((o) => o.label)).toEqual(["chat-latest [openai]", "gpt-6.2-sol [openai]", "gpt-4.1 [openai]"]);
+    expect(models.selected).toBe(1);
+    expect(models.title).toContain("Only showing models");
+  });
+
+  it("are none once something else stands under the hint, nor on another agent's screen", () => {
+    expect(choicesOnScreen([...TRUST.slice(0, -2), "• Done.", RULE, "", RULE, ...FOOTER], 100, "pi")).toBeNull();
+    expect(choicesOnScreen([...TRUST, "", " Working on it", " with", " more", " words", RULE, ...FOOTER], 100, "pi")).toBeNull();
+    expect(choicesOnScreen(TRUST, 100, "codex")).toBeNull();
+  });
+});

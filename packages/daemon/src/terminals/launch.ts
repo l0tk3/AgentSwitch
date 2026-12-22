@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { codexLayerArgs, codexNamesOwnProfile, codexTakesLayer } from "./codexLayer.js";
 import { CODEX_DAYBREAK_FEATURE } from "../harness/codexFeatures.js";
 import { OpenCodeCompanion } from "./opencodeTerminal.js";
-import { pretrust, type TrustList } from "./trustedFolders.js";
+import { pretrust, trustsFolder, type TrustList } from "./trustedFolders.js";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { which } from "../util/which.js";
@@ -548,6 +548,12 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // The Chatroom Kit's server, for pi's extension to register while the session sits in a room.
         env.AGENTSWITCH_ROOM_KIT_NODE = node;
         env.AGENTSWITCH_ROOM_KIT_SCRIPT = opts.roomKitScript ?? ROOM_KIT_SCRIPT;
+        // No look for a new version of its own at start (user #460), as the others'.
+        env.PI_SKIP_VERSION_CHECK = "1";
+        // Whether to trust a folder that brings settings of its own (`.pi/`, asked since pi 1.10): our extension answers
+        // for one trusted here (piExtension.ts); nothing is written into pi's own list.
+        delete env.AGENTSWITCH_PI_TRUST;
+        if (opts.trustedFolders && trustsFolder(req.cwd, trustFor(req, opts.trustedFolders()))) env.AGENTSWITCH_PI_TRUST = req.cwd;
         const args = ["--extension", opts.piExtension ?? PI_EXTENSION];
         if (req.model) args.push("--model", req.model);
         args.push(...effortArgs("pi", req.effort, req.model).args);

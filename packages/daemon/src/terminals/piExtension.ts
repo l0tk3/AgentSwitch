@@ -9,6 +9,8 @@
  *  it imports nothing of the service: it only calls the hook route with this terminal's own hook token, as the hook
  *  command does. */
 
+import { realpathSync } from "node:fs";
+
 type PiEvent = Record<string, unknown>;
 /** What pi hands a handler beside the event; only the session's id is read (pi 0.87.1 and 1.1.0 both have it). */
 type PiContext = { sessionManager?: { getSessionId?: () => unknown } };
@@ -21,6 +23,15 @@ type Pi = {
   registerMcpServer?(name: string, config: Record<string, unknown>): unknown;
   unregisterMcpServer?(name: string): unknown;
 };
+
+/** pi 1.10 asks whether to trust a folder that brings settings or extensions of its own: yes for the one this terminal
+ *  was opened in when it is trusted in AgentSwitch (launch.ts), this time only; for any other pi asks itself. */
+function trusts(cwd: unknown): boolean {
+  const given = process.env.AGENTSWITCH_PI_TRUST;
+  if (!given || typeof cwd !== "string") return false;
+  if (cwd === given) return true;
+  try { return realpathSync(cwd) === realpathSync(given); } catch { return false; }
+}
 
 /** Same budget as the quick hooks: the check answers from memory. */
 const WAIT_MS = 10_000;
@@ -50,6 +61,7 @@ function session(ctx: PiContext | undefined): { session_id?: string } {
 }
 
 export default function agentswitch(pi: Pi): void {
+  pi.on("project_trust", (event) => ({ trusted: trusts(event.cwd) ? "yes" : "undecided" }));
   pi.on("tool_call", async (event, ctx) => {
     try {
       const out = await call("PiToolCall", { tool: event.toolName, input: event.input, ...session(ctx) });

@@ -288,6 +288,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
     default: break;
   }
 
+  const model = req.model ?? (req.harness === "agy" ? req.api?.model : undefined);
   const kit = { name: "chatroom", command: ctx.node, args: [ctx.roomKitScript], env: kitEnv ? ["AGENTSWITCH_TERMINAL_ID", "AGENTSWITCH_TERMINAL_URL", "AGENTSWITCH_TERMINAL_HOOK_TOKEN"].map((name) => ({ name, value: env[name] ?? "" })) : [] };
   const spec: AcpSpec = {
     command: cmd,
@@ -295,7 +296,8 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
     ...(auth ? { auth } : {}),
     ...(req.resume && !req.fork ? { resume: req.resume } : {}),
     ...(mode ? { mode } : {}),
-    ...(req.model ? { model: req.model } : {}),
+    // agy has its model from here alone: a key profile's own when none is named, as on its own screen (launch.ts).
+    ...(model ? { model } : {}),
     ...(req.effort ? { effort: req.effort } : {}),
     mcp: [kit],
     ...(sessionExtra ? { sessionExtra } : {}),

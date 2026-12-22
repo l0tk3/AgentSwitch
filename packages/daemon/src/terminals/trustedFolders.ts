@@ -9,7 +9,8 @@
  *  - Codex (0.171.0): `<CODEX_HOME or ~/.codex>/config.toml`, `[projects."<folder>"] trust_level = "trusted"`.
  *  - Antigravity CLI (1.5.17): `<~/.gemini>/antigravity-cli/settings.json`, the folder's path in `trustedWorkspaces`
  *    (where its own "Yes, I trust this folder" puts it: seen).
- *  - OpenCode and pi ask no such question: nothing. Grok's is not written yet.
+ *  - pi (1.10) asks for a folder with settings of its own (`.pi/`): our extension answers it (piExtension.ts).
+ *  - OpenCode asks no such question: nothing.
  *
  *  Each file is read, changed and replaced whole (a temporary file renamed over it); everything else in it is kept
  *  as it was. When the file changed while it was being changed (the agent writing it), it is done again from what is
@@ -125,6 +126,11 @@ export function trustedAlone(cwd: string, only: readonly string[]): boolean {
 export function trustState(cwd: string, list: TrustList, userHome: string = homedir()): { trusted: boolean; allowed: boolean } {
   const allowed = trustRefusal(cwd, userHome) === null;
   return { trusted: trustedRootOf(cwd, list.folders) !== null || trustedAlone(cwd, list.only) || (Boolean(list.opened) && allowed), allowed };
+}
+
+/** Whether an agent that keeps no list for us to write (pi) is told `cwd` is trusted. */
+export function trustsFolder(cwd: string, trusted: readonly string[] | TrustList): boolean {
+  return isAbsolute(cwd) && trustState(cwd, "folders" in trusted ? trusted : { folders: trusted, only: [] }).trusted;
 }
 
 /** `cwd` is trusted by the user's word, not only by being opened here: on a list, or in a record of `harness`'s where it

@@ -3079,7 +3079,7 @@ describe("terminal pieces", () => {
     const handlers = new Map<string, (event: Record<string, unknown>, ctx?: object) => unknown>();
     extension({ on: (event, handler) => handlers.set(event, handler) });
     // The driver says the session, the turns and the writing: none of those is listened to.
-    expect([...handlers.keys()].sort()).toEqual(["agent_end", "tool_call"]);
+    expect([...handlers.keys()].sort()).toEqual(["agent_end", "project_trust", "tool_call"]);
     await handlers.get("tool_call")!({ toolName: "read", input: { path: "/x" } });
     handlers.get("agent_end")!({ messages: [{ role: "assistant", stopReason: "stop" }] });
     handlers.get("agent_end")!({ messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "400: refused" }] });

@@ -145,6 +145,9 @@ describe("a terminal's plan over ACP", () => {
     expect(spec.command.slice(0, 2)).toEqual(["/bin/sh", "-c"]);
     expect(spec.command.slice(3)).toEqual(["sh", "/n/node", "/d/hookClient.js", "GEMINI_API_KEY", "/bin/agy", "acp"]);
     expect(spec.quirks?.errorText).toBeTruthy();
+    // A key profile's own model where none was named (user #4189): it has none of it from its arguments.
+    const keyed = (more: object) => specOf(acpPlan(req({ harness: "agy", api: { name: "k", model: "gemini-own" }, ...more }), { file: "/bin/agy", args: [], env, hooks: true }, ["/bin/agy", "acp"], ctx)).model;
+    expect([keyed({}), keyed({ model: "gemini-named" })]).toEqual(["gemini-own", "gemini-named"]);
     const claude = specOf(acpPlan(req({ harness: "claude-code", api: { name: "k", baseUrl: "https://relay.example" } }), { file: "/bin/claude", args: [], env, hooks: true }, ["/n/node", "/a/claude.js"], ctx));
     expect(claude.env).toEqual({ CLAUDE_CODE_EXECUTABLE: "/bin/claude", ANTHROPIC_BASE_URL: "https://relay.example" });
     expect(claude.command.slice(3, 7)).toEqual(["sh", "/n/node", "/d/hookClient.js", "ANTHROPIC_API_KEY"]);

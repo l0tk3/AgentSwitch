@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { markRemote } from "../src/core/caller.js";
 import { buildDaemon, type DaemonConfig } from "../src/daemon.js";
 import { agentLauncher } from "../src/terminals/launch.js";
@@ -9,7 +9,7 @@ import { Hono } from "hono";
 import type { ApiDeps } from "../src/api/shared.js";
 import { mountTerminals } from "../src/api/terminals.js";
 import { TerminalHost, type LaunchRequest } from "../src/terminals/host.js";
-import { claudeConfigFile, loadTrustedFolders, pretrust, sharedTrust, trustState, saveTrustedFolders, trustedElsewhere, trustedRootOf, trustListed, trustInClaude, trustInCodex, trustRefusal } from "../src/terminals/trustedFolders.js";
+import { claudeConfigFile, loadTrustedFolders, pretrust, sharedTrust, trustState, saveTrustedFolders, trustedElsewhere, trustedRootOf, trustListed, trustInClaude, trustInCodex, trustRefusal, type TrustList } from "../src/terminals/trustedFolders.js";
 import { TARGETS_PATH } from "./helpers.js";
 
 const temp = () => realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-trust-")));
@@ -333,5 +333,33 @@ describe("trusted folders", () => {
     expect(pretrust("claude-code", join(root, "lone/sub"), { CLAUDE_CONFIG_DIR: config }, list, () => undefined)).toBeNull();
     expect(pretrust("claude-code", join(root, "lone"), { CLAUDE_CONFIG_DIR: config }, list, () => undefined)).toBe("written");
     expect(Object.keys(JSON.parse(readFileSync(join(config, ".claude.json"), "utf8")).projects)).toEqual([join(root, "lone")]);
+  });
+});
+
+/** pi 1.10 asks whether to trust a folder with settings of its own; our extension answers for it (user #4189). */
+describe("pi's folder question", () => {
+  const stateDir = temp();
+  const start = (cwd: string, more: Record<string, unknown> = {}, list: TrustList = { folders: [], only: [], opened: true }) =>
+    agentLauncher({ binaries: { pi: "/bin/pi" }, hookUrl: () => "http://127.0.0.1:1", stateDir, node: "/n/node", hookScript: "/h/hook.js", env: { PATH: "/usr/bin", HOME: "/Users/u", AGENTSWITCH_PI_TRUST: "/left/over" }, trustedFolders: () => list })({ id: "0a1b2c3d", harness: "pi", cwd, hookToken: "t", mode: "manual", ...more } as never).env;
+
+  it("is answered for a folder trusted here, not for one started without trusting it", () => {
+    const cwd = temp();
+    expect(start(cwd)).toMatchObject({ AGENTSWITCH_PI_TRUST: cwd, PI_SKIP_VERSION_CHECK: "1" });
+    expect(start(cwd, { trust: false }).AGENTSWITCH_PI_TRUST).toBeUndefined();
+    expect(start(cwd, { trust: false }, { folders: [cwd], only: [], opened: true }).AGENTSWITCH_PI_TRUST).toBe(cwd);
+  });
+
+  it("is left to pi for any other folder", async () => {
+    const cwd = temp(), handlers = new Map<string, (event: Record<string, unknown>) => unknown>();
+    const { default: extension } = await import("../src/terminals/piExtension.js");
+    extension({ on: (event: string, handler: (event: Record<string, unknown>) => unknown) => void handlers.set(event, handler) } as never);
+    const asked = (at: string) => handlers.get("project_trust")!({ type: "project_trust", cwd: at });
+    vi.stubEnv("AGENTSWITCH_PI_TRUST", cwd);
+    expect(asked(cwd)).toEqual({ trusted: "yes" });
+    expect(asked(realpathSync(cwd))).toEqual({ trusted: "yes" });
+    expect(asked(join(cwd, "other"))).toEqual({ trusted: "undecided" });
+    vi.stubEnv("AGENTSWITCH_PI_TRUST", "");
+    expect(asked(cwd)).toEqual({ trusted: "undecided" });
+    vi.unstubAllEnvs();
   });
 });

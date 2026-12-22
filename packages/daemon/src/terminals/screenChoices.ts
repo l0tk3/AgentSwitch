@@ -103,7 +103,7 @@ export function choicesOnScreen(all: readonly string[], cols?: number, harness?:
     return { title: AGY_RATING_TITLE, options: [{ label: AGY_RATING_SKIP_LABEL, key: "0" }], selected: 0 };
   }
   const picker = harness === "agy" ? withoutEffort(aboveStatusLine(all)) : null;
-  const lines = picker ? picker.lines : all;
+  const lines = picker ? picker.lines : harness === "pi" ? piList(all) : all;
   const width = cols ?? Math.max(0, ...lines.map((l) => l.trimEnd().length));
   const own = harness === "grok" ? radio(lines) ?? keyed(lines, width) : null;
   const hint = harness === "agy" ? AGY_HINT : TAKE_HINT;
@@ -168,6 +168,34 @@ function aboveStatusLine(lines: readonly string[]): readonly string[] {
     if (!lines[i]!.trim()) continue;
     if (AGY_HINT.test(lines[i]!)) return under ? lines.slice(0, i + 1) : lines;
     under += 1;
+  }
+  return lines;
+}
+
+/** pi's selection mark (1.10). */
+const PI_MARK = /^(\s*)→(\s)/u;
+const PI_IN_USE = /^(\s*(?:›\s)?\s*)✓(?=\s)/u;
+const PI_COUNT_ROW = /^\s*\(\d+\/\d+\)\s*$/u;
+const PI_SEARCH = /^>(?:\s|$)/u;
+/** The rows under a list of pi's: the rule that ends it, then its footer. */
+const PI_FOOTER_ROWS = 4;
+
+/** A screen of pi's with its list as the others draw theirs: `›` before the selected row, and nothing under the hint —
+ *  pi closes a list with a rule, under which its footer stays. A hint with anything else under it is no open list. */
+function piList(lines: readonly string[]): readonly string[] {
+  let under = 0;
+  for (let i = lines.length - 1; i >= 0 && under <= PI_FOOTER_ROWS; i--) {
+    if (!lines[i]!.trim()) continue;
+    if (!TAKE_HINT.test(lines[i]!)) { under += 1; continue; }
+    const next = lines.slice(i + 1).find((l) => l.trim());
+    if (next !== undefined && !RULE_ROW.test(next)) return lines;
+    const mark = lines.slice(0, i).findLastIndex((l) => PI_MARK.test(l));
+    if (mark < 0) return lines;
+    // Its `/model` says more between the rows and the hint: how many there are, the selected one's name.
+    let end = mark;
+    while (end + 1 < i && lines[end + 1]!.trim() && !PI_COUNT_ROW.test(lines[end + 1]!)) end += 1;
+    // …and marks the model in use, and has a search field over them, which asks nothing.
+    return [...lines.slice(0, end + 1).filter((l, j) => j < mark - MAX_CHOICES || !PI_SEARCH.test(l)).map((l) => l.replace(PI_MARK, "$1›$2").replace(PI_IN_USE, "$1 ")), lines[i]!];
   }
   return lines;
 }
