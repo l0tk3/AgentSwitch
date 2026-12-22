@@ -65,10 +65,14 @@ public struct TerminalInfo: Decodable, Equatable, Sendable, Identifiable {
     /// The device Claude Code says it is in this terminal (docs/profiles-v0.md §3.5): its own id for the folder it runs
     /// with, a profile's own; nil: not known yet, or another agent.
     public private(set) var device: String?
+    /// It runs an older build of its agent than the one installed now, and it is to be restarted on that once it rests
+    /// (docs/terminal-v0.md "agent 更新后重启到新版本"); a service from before says neither.
+    public private(set) var outdated = false
+    public private(set) var restartPending = false
 
     private enum CodingKeys: String, CodingKey {
         case id, harness, cwd, workdir, model, effort, modeNow, suggestion, meter, sets, daybreak, mode, name, customName, status, cols, rows, createdAt, exitCode, agentSessionId, resumedFrom, forked,
-             permissions, subagents, profile, device
+             permissions, subagents, profile, device, outdated, restartPending
     }
 
     public init(id: String, harness: String, cwd: String, workdir: String? = nil, model: String? = nil, mode: String? = nil,
@@ -135,6 +139,8 @@ public struct TerminalInfo: Decodable, Equatable, Sendable, Identifiable {
         profileColor = profile?.color.flatMap(ProfileColor.init(rawValue:))
         device = ((try? c.decodeIfPresent(String.self, forKey: .device)) ?? nil).flatMap { DeviceID.valid($0) ? $0 : nil }
         meter = (try? c.decodeIfPresent(TerminalMeter.self, forKey: .meter)) ?? nil
+        outdated = ((try? c.decodeIfPresent(Bool.self, forKey: .outdated)) ?? nil) ?? false
+        restartPending = ((try? c.decodeIfPresent(Bool.self, forKey: .restartPending)) ?? nil) ?? false
     }
 
     public var running: Bool { status != "exited" }
@@ -160,6 +166,16 @@ public struct TerminalInfo: Decodable, Equatable, Sendable, Identifiable {
         copy.profileId = profileId
         copy.profileColor = profileColor
         copy.device = device
+        copy.outdated = outdated
+        copy.restartPending = restartPending
+        return copy
+    }
+
+    /// The same terminal as one on an older build of its agent, waiting to be restarted or not.
+    public func onOldVersion(pending: Bool = false) -> TerminalInfo {
+        var copy = self
+        copy.outdated = true
+        copy.restartPending = pending
         return copy
     }
 

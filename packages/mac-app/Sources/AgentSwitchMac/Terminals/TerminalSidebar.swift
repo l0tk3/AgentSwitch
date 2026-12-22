@@ -33,6 +33,7 @@ struct TerminalSidebar: View {
         VStack(spacing: 0) {
             SearchLine(model: model)
             if model.filters { FilterLine(model: model) }
+            if !model.outdated.isEmpty, !model.selecting, model.query.isEmpty { OutdatedLine(model: model) }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(model.rows) { row in
@@ -303,6 +304,77 @@ private struct FilterMark<Label: View>: View {
     }
 }
 
+/// Over the list while some terminals run an older build of their agent (user #4059): how many, and all of them
+/// restarted on the new one.
+private struct OutdatedLine: View {
+    let model: TerminalsModel
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        // As drawn: what is counted is what is asked for (review #4112).
+        let list = model.outdated
+        let words = Text(RestartWords.summary(list.count))
+            .font(.system(size: 11, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Look.ink2).lineLimit(1)
+        let button = RowButton(word: RestartWords.allWord(list.count)) { model.restart(list, all: true) }
+            .disabled(!model.restarting.isEmpty)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { words; Spacer(minLength: 6); button.fixedSize() }
+            VStack(alignment: .leading, spacing: 3) { words; button.fixedSize().padding(.leading, look.isClassic ? 0 : -4) }
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(EdgeInsets(top: 2, leading: look.isClassic ? 16 : 14, bottom: 6, trailing: look.isClassic ? 16 : 12))
+    }
+}
+
+/// Under a terminal on an older build of its agent: `Old Version` with `Restart on New Version`, `Restarts when idle`
+/// with `Cancel`, `Restarting`. Where the list is too narrow for both, the word to press comes under the pointer.
+private struct OldVersionRow: View {
+    let terminal: TerminalInfo
+    let twig: String
+    let depth: Int
+    let model: TerminalsModel
+    @State private var hovering = false
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        let busy = model.restarting.contains(terminal.id)
+        HStack(spacing: 0) {
+            if look.isClassic {
+                // From the status mark's column, not the name's: both words fit at the list's own width.
+                Color.clear.frame(width: CGFloat(depth) * 14 + 27 - 8 + 6, height: 1)
+            } else {
+                Text(twig).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Look.line)
+                    .padding(.leading, (3 + CGFloat(depth) * 2) * ListLook.ch)
+                    .padding(.trailing, ListLook.ch)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { mark(busy).fixedSize(); Spacer(minLength: 0); if !busy { button.fixedSize() } }
+                HStack(spacing: 0) { if hovering, !busy { button } else { mark(busy) }; Spacer(minLength: 0) }
+            }
+        }
+        .lineLimit(1)
+        .padding(.leading, look.isClassic ? 8 : 10)
+        .padding(.trailing, look.isClassic ? 8 : 12)
+        .frame(height: look.isClassic ? 24 : 22)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+
+    private func mark(_ busy: Bool) -> some View {
+        Text(RestartWords.mark(terminal, restarting: busy) ?? "")
+            .font(.system(size: 11, design: look.isClassic ? .default : .monospaced))
+            .foregroundStyle(busy || terminal.restartPending ? Look.ink2 : Color.waiting)
+    }
+
+    @ViewBuilder private var button: some View {
+        if terminal.restartPending {
+            RowButton(word: "Cancel") { model.cancelRestart(terminal) }.help(RestartWords.cancel)
+        } else {
+            RowButton(word: RestartWords.one) { model.restart([terminal]) }.disabled(!model.restarting.isEmpty)
+        }
+    }
+}
+
 private struct ListRow: View {
     let row: TerminalListRow
     let model: TerminalsModel
@@ -312,6 +384,7 @@ private struct ListRow: View {
         case .folder(let folder): FolderLine(folder: folder, model: model)
         case .terminal(let terminal, let twig, let depth, let index): TerminalRow(terminal: terminal, twig: twig, depth: depth, index: index, model: model)
         case .subagent(let agent, let terminal, let twig, let depth): SubagentRow(agent: agent, terminal: terminal, twig: twig, depth: depth, model: model)
+        case .version(let terminal, let twig, let depth): OldVersionRow(terminal: terminal, twig: twig, depth: depth, model: model)
         case .session(let session, let twig, let depth): SessionRow(session: session, twig: twig, depth: depth, model: model)
         case .more(let cwd, let twig, let depth, let hidden, let all): MoreRow(cwd: cwd, twig: twig, depth: depth, hidden: hidden, all: all, model: model)
         case .hit(_, let text, let twig, let terminal, let session): HitRow(text: text, twig: twig, terminal: terminal, session: session, model: model)
@@ -635,6 +708,11 @@ private struct TerminalRow: View {
     @ViewBuilder
     private var singleMenu: some View {
         Button("Rename") { model.startRename(terminal.id) }
+        if terminal.running, terminal.restartPending {
+            Button(RestartWords.cancel) { model.cancelRestart(terminal) }
+        } else if terminal.running, terminal.outdated {
+            Button(RestartWords.one) { model.restart([terminal]) }.disabled(!model.restarting.isEmpty)
+        }
         if ["claude-code", "codex"].contains(terminal.harness), terminal.agentSessionId != nil,
            let choices = model.profiles[terminal.harness], choices.several {
             Menu("Continue As") {

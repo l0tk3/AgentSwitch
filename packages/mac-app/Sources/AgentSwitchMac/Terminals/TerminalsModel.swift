@@ -39,6 +39,10 @@ struct TerminalSheet: Identifiable, Equatable {
     var offers: [String]?
     /// Answers of its own, one a row, in place of the confirm button; esc still cancels.
     var choices: [String]?
+    /// Something said, not asked: one button, no Cancel.
+    var told = false
+    /// Its words may be many (a line a terminal): they scroll past a height.
+    var long = false
 
     struct Answer {
         let ok: Bool
@@ -117,6 +121,11 @@ final class TerminalsModel {
     var renameText = ""
     /// The session being continued (its row is dimmed until it is open).
     var opening: String?
+    /// The terminals being restarted on the new version now, and whether the service is being asked what it would do.
+    var restarting: Set<String> = []
+    @ObservationIgnored var askingRestart = false
+    /// The page is done with (its window closed, or on another node): an answer that comes late asks and says nothing.
+    @ObservationIgnored private(set) var stopped = false
     /// A terminal being taken back (user #395: Rewind…), its points and what is picked.
     var rewinding: TerminalRewind?
     /// Sessions are being picked to delete together (docs/terminal-v0.md §5 批量删除): a click on a session's row takes
@@ -318,6 +327,7 @@ final class TerminalsModel {
     }
 
     func stop() {
+        stopped = true
         setActive(false)
         searchTask?.cancel()
         noticeTask?.cancel()
@@ -350,7 +360,10 @@ final class TerminalsModel {
         if effortDefaults != list.effortDefaults { effortDefaults = list.effortDefaults }
         if daybreakDefaults != list.daybreak { daybreakDefaults = list.daybreak }
         if profileModels != list.profileModels { profileModels = list.profileModels }
-        let next = TerminalPanes.settle(layout, terminals, closing: settled, keeping: hold.keeping(listed: Set(terminals.map(\.id))))
+        let kept = hold.keeping(listed: Set(terminals.map(\.id)))
+        // Restarted on the new version: its pane goes on with the terminal that took its session.
+        let followed = TerminalPanes.replacing(layout, TerminalPanes.following(layout, terminals, keeping: kept))
+        let next = TerminalPanes.settle(followed, terminals, closing: settled, keeping: kept)
         if next != layout { setLayout(next) }
         let first = !settled
         settled = true

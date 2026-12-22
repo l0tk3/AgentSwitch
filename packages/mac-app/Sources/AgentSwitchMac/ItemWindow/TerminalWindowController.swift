@@ -48,11 +48,16 @@ final class TerminalWindowController: NSObject {
     var newTerminal: () -> Void = {}
     private var keyMonitor: Any?
     private var observers: [NSObjectProtocol] = []
+    private let client: () -> DaemonClient
+    private var leaving = false
+    /// Its terminal went on as this one.
+    var onMoved: (TerminalInfo) -> Void = { _ in }
 
     static let sizeKey = "AgentSwitchTerminalWindowSize"
 
     init(id: String, client: @escaping () -> DaemonClient, info: TerminalInfo? = nil) {
         self.id = id
+        self.client = client
         model = TerminalWindowModel(id: id, client: client, info: info)
         screen = TerminalScreenController(client: client)
         screen.takesOnOpen = true
@@ -75,7 +80,7 @@ final class TerminalWindowController: NSObject {
         screen.onShortcut = { [weak self] key, shift, _ in
             if key == "t", !shift { self?.newTerminal() }
         }
-        model.onGone = { [weak self] in self?.close() }
+        model.onGone = { [weak self] in self?.gone() }
         model.onNote = { [weak self] text in self?.screen.note(text) }
         model.onClaim = { [weak self] in self?.screen.claim() }
         model.onFocusScreen = { [weak self] in
@@ -93,7 +98,7 @@ final class TerminalWindowController: NSObject {
 
     // MARK: the window
 
-    func open(frame: NSRect) {
+    func open(frame: NSRect, front: Bool = true) {
         guard window == nil else { return raise() }
         let window = Self.makeWindow(model: model, stage: ItemTerminalStage(screen: screen), frame: frame)
         self.window = window
@@ -101,7 +106,7 @@ final class TerminalWindowController: NSObject {
         watchKeys()
         model.start()
         screen.workdir = model.info?.workdir
-        raise()
+        if front { raise() }
         // Shown once the window is the key one: a terminal opened in a window in use takes its size from it.
         screen.show(id)
     }
@@ -140,6 +145,30 @@ final class TerminalWindowController: NSObject {
     }
 
     func close() { window?.close() }
+
+    /// The terminal is no longer there: its window closes — or, restarted on the new version (docs/terminal-v0.md
+    /// "agent 更新后重启到新版本"), gives its place to the terminal its session goes on in.
+    private func gone() {
+        guard let info = model.info, let session = info.agentSessionId else { return close() }
+        guard !leaving else { return }
+        leaving = true
+        let c = client()
+        Task {
+            let next = try? await c.terminals().terminals.successor(of: id, harness: info.harness, session: session)
+            guard window != nil else { return }
+            if let next { onMoved(next) }
+            close()
+        }
+    }
+
+    /// In the place of `old`'s window, which it follows: brought forward only if that one was in use.
+    func open(instead old: NSWindow) {
+        guard window == nil else { return }
+        let inUse = old.isKeyWindow
+        open(frame: old.frame, front: inUse)
+        if !inUse, !old.isMiniaturized { window?.order(.above, relativeTo: old.windowNumber) }
+        if old.isMiniaturized { window?.miniaturize(nil) }
+    }
 
     /// The window is the one in use: its terminal's turns need no telling (the Live Activity).
     var watching: Bool {

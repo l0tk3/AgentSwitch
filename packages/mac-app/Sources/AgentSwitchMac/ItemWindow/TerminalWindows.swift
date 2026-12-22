@@ -62,13 +62,17 @@ final class TerminalWindows {
         for controller in Array(open.values) { controller.close() }
     }
 
-    private func present(_ id: String, info: TerminalInfo) {
+    private func present(_ id: String, info: TerminalInfo, instead old: NSWindow? = nil) {
         let controller = TerminalWindowController(id: id, client: client, info: info)
         controller.newTerminal = { [weak self] in self?.newTerminal() }
         controller.onClosed = { [weak self] in self?.closed(id) }
+        controller.onMoved = { [weak self, weak controller] next in
+            guard let self, open[next.id] == nil, let window = controller?.window else { return }
+            present(next.id, info: next, instead: window)
+        }
         let wasEmpty = open.isEmpty
         open[id] = controller
-        controller.open(frame: frame())
+        if let old { controller.open(instead: old) } else { controller.open(frame: frame()) }
         last = controller
         if wasEmpty { onVisibilityChange(true) }
         onChange(ids)

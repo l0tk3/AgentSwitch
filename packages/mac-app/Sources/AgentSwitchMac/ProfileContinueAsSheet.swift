@@ -161,7 +161,7 @@ struct ProfileContinueAsSheet: View {
 }
 
 /// A list as tall as it is, up to `most`, scrolling past that: every row can be read, the sheet stays on the screen.
-private struct FitScroll<Content: View>: View {
+struct FitScroll<Content: View>: View {
     var most: CGFloat = 280
     @ViewBuilder let content: Content
     @State private var height: CGFloat = 1

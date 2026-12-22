@@ -62,6 +62,7 @@ final class TerminalsPageRulesTests: XCTestCase {
             case .folder(let f): "\(String(repeating: " ", count: f.depth))\(f.name)/ \(f.closed ? "closed" : "open")\(f.holds ? " holds" : "") live \(f.live)\(f.waiting ? "!" : "") sessions \(f.sessions)"
             case .terminal(let t, let twig, _, let index): "\(twig) \(t.id) #\(index.map { String($0 + 1) } ?? "-")"
             case .subagent(let a, _, let twig, _): "\(twig) sub \(a.name)"
+            case .version(let t, let twig, _): "\(twig) old \(t.id)"
             case .session(let s, let twig, _): "\(twig) \(s.sessionId)"
             case .more(_, let twig, _, let hidden, let all): "\(twig) \(all ? "less" : "\(hidden) more")"
             case .hit(_, let text, let twig, _, _): "\(twig) “\(text)”"

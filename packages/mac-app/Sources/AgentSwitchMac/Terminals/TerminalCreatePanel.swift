@@ -428,6 +428,11 @@ struct TerminalSheetView: View {
     @State private var pickingFolder = false
     @State private var completion = PathCompleter()
 
+    private var words: some View {
+        Text(sheet.body).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineSpacing(4).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     var body: some View {
         @Bindable var model = model
         ZStack {
@@ -437,8 +442,8 @@ struct TerminalSheetView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(sheet.title).font(.system(size: 14, weight: .bold)).foregroundStyle(Look.ink).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true).padding(.bottom, 6)
-                Text(sheet.body).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineSpacing(4).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true).padding(.bottom, 12)
+                // A list of terminals may be long: it scrolls, the buttons stay (review #4112).
+                Group { if sheet.long { FitScroll { words } } else { words } }.padding(.bottom, 12)
                 if let offers = sheet.offers {
                     HStack(spacing: 10) {
                         Text("❯").font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Color.signal)
@@ -485,8 +490,10 @@ struct TerminalSheetView: View {
                 if let choices = sheet.choices { SheetChoices(choices: choices, model: model).padding(.bottom, 12) }
                 HStack(spacing: 12) {
                     Spacer()
-                    Button { model.answerSheet(ok: false) } label: { BracketLabel(word: "Cancel", key: "esc") }
-                        .buttonStyle(BracketButtonStyle(size: 12.5))
+                    if !sheet.told {
+                        Button { model.answerSheet(ok: false) } label: { BracketLabel(word: "Cancel", key: "esc") }
+                            .buttonStyle(BracketButtonStyle(size: 12.5))
+                    }
                     if sheet.choices == nil { Button { model.answerSheet(ok: true) } label: { BracketLabel(word: sheet.confirm, key: "↩") }
                         .buttonStyle(BracketButtonStyle(role: sheet.destructive ? .destructive : .primary, size: 12.5))
                         .disabled(sheet.offers != nil && model.sheetFolder.trimmingCharacters(in: .whitespaces).isEmpty) }

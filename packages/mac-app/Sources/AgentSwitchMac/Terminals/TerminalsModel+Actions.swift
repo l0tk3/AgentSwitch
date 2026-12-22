@@ -359,6 +359,70 @@ extension TerminalsModel {
         if let first = order.first(where: here) { select(first) } else { showCreate() }
     }
 
+    // MARK: restarted on the new version
+
+    /// The terminals the list's line counts, and `Restart All` asks for.
+    var outdated: [TerminalInfo] { terminals.toRestart }
+
+    /// Restart on New Version: the service says what it would do with these, the user confirms, and just those are
+    /// restarted. All of it on the one client the terminals were listed by; a page left for another node meanwhile
+    /// (`stopped`) sends nothing and says nothing.
+    func restart(_ list: [TerminalInfo], all: Bool = false) {
+        let ids = list.toRestart.map(\.id)
+        guard !ids.isEmpty, !askingRestart, !stopped else { return }
+        askingRestart = true
+        let c = client()
+        let title = all ? RestartWords.allWord(ids.count) : RestartWords.one
+        Task {
+            let plan: RestartPlan
+            do {
+                defer { askingRestart = false }
+                plan = try await c.restartPlan(ids)
+            } catch {
+                return tell(title, RestartWords.refused(error, confirmed: false))
+            }
+            guard !stopped, sheet == nil else { return }
+            guard !plan.ids.isEmpty else {
+                await refresh()
+                return tell(title, RestartWords.nothing(plan))
+            }
+            let answer = await ask(TerminalSheet(title: "\(title)?", body: RestartWords.question(plan), confirm: "Restart", long: true))
+            guard !stopped else { return }
+            onFocusScreen(focusPane)
+            guard answer.ok else { return }
+            let now = Set(plan.restarts.map(\.id))
+            restarting.formUnion(now)
+            defer { restarting.subtract(now) }
+            do {
+                let results = try await c.restartTerminals(plan.ids)
+                await refresh()
+                if let failed = RestartWords.failed(results) { tell("Not Restarted", failed) }
+            } catch {
+                await refresh()
+                tell(title, RestartWords.refused(error, confirmed: true))
+            }
+        }
+    }
+
+    /// `Cancel` on one that waits to rest. Refused (409: it is being restarted already), its pane still follows it.
+    func cancelRestart(_ terminal: TerminalInfo) {
+        let c = client()
+        Task {
+            do { try await c.cancelRestart(terminal.id) } catch { tell(RestartWords.cancel, RestartWords.refused(error, confirmed: false)) }
+            await refresh()
+        }
+    }
+
+    /// Said in a box of its own, read at leisure; at the foot of the page while the box is taken by a question.
+    private func tell(_ title: String, _ text: String) {
+        guard !stopped else { return }
+        guard sheet == nil else { return say(text) }
+        Task {
+            _ = await ask(TerminalSheet(title: title, body: text, confirm: "OK", told: true, long: true))
+            if !stopped { onFocusScreen(focusPane) }
+        }
+    }
+
     // MARK: names, closing, deleting
 
     func startRename(_ id: String) {

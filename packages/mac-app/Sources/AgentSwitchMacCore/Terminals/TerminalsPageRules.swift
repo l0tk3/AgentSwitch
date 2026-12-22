@@ -27,6 +27,8 @@ public enum TerminalListRow: Equatable, Sendable, Identifiable {
     /// A terminal: `index` is its ⌘1–9 (by when it was opened), `twig` its branch of the tree (`├─`, `└─`).
     case terminal(TerminalInfo, twig: String, depth: Int, index: Int?)
     case subagent(TerminalSubagent, terminal: String, twig: String, depth: Int)
+    /// Under a terminal on an older build of its agent: that it is, and what restarts it.
+    case version(TerminalInfo, twig: String, depth: Int)
     case session(SessionSummary, twig: String, depth: Int)
     /// `3 More` / `Less` under a folder's first sessions.
     case more(cwd: String, twig: String, depth: Int, hidden: Int, all: Bool)
@@ -42,6 +44,7 @@ public enum TerminalListRow: Equatable, Sendable, Identifiable {
         case .folder(let f): "d:\(f.cwd)"
         case .terminal(let t, _, _, _): "t:\(t.id)"
         case .subagent(let a, let terminal, _, _): "a:\(terminal):\(a.id)"
+        case .version(let t, _, _): "v:\(t.id)"
         case .session(let s, _, _): "s:\(s.recordID)"
         case .more(let cwd, _, _, _, _): "m:\(cwd)"
         case .hit(let id, _, _, _, _): "h:\(id)"
@@ -141,11 +144,14 @@ public enum TerminalListRows {
         return out.isEmpty ? [.note(noSessions)] : out
     }
 
-    /// A terminal's sub-agents at work, a step under it; none once it has ended.
+    /// What is a step under a terminal: the version it runs when that is an old one, its sub-agents at work; nothing once
+    /// it has ended.
     static func subagents(of terminal: TerminalInfo, under twig: String, depth: Int) -> [TerminalListRow] {
         guard terminal.running else { return [] }
         let stem = twig == "└─" ? "\u{a0}\u{a0}" : "│\u{a0}"
-        return terminal.subagents.enumerated().map { index, agent in
+        let old: [TerminalListRow] = terminal.outdated || terminal.restartPending
+            ? [.version(terminal, twig: stem + (terminal.subagents.isEmpty ? "└─" : "├─"), depth: depth)] : []
+        return old + terminal.subagents.enumerated().map { index, agent in
             .subagent(agent, terminal: terminal.id, twig: stem + (index == terminal.subagents.count - 1 ? "└─" : "├─"), depth: depth)
         }
     }
