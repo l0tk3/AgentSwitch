@@ -550,3 +550,11 @@ AgentSwitch 启动的会话，hook 通过**会话自己的配置**注入（命�
 - Mac 上新建终端时，文件夹不在名单里（且可以加入），先问一次：`Don't Trust`（照常启动，agent 自己再问）、`Trust This Folder`（进 `only`）、`Trust This Folder and All Subfolders`（进 `folders`）。只对本机、只对会问这个问题的 agent。Claude Code 自己会沿父文件夹向上找信任记录，所以「只这一个」在 Claude Code 里对子文件夹同样生效；AgentSwitch 自己的提问仍按 `only` 算。
 - 接口（仅本机）：`GET|PUT /settings/trusted-folders` → `{folders, only}`（PUT 不带 `only` 则保留原值）；`GET /settings/trusted-folders/check?cwd=` → `{trusted, allowed}`。
 - 设置 › General › `Trusted Folders`：每行可改 `With Subfolders` / `This Folder Only`，可移除。
+
+## agent 更新后重启到新版本（2026-12-22，用户 #4059）
+
+agent 自己更新了（`claude update`、Codex 装了新版、Agents 页换了版本），已经开着的终端还在跑旧的那份程序。
+
+- **认出旧版本**：终端启动时记下它的程序是哪一份（`programPrint`：顺着链接找到的真实文件、大小、写入时间；Claude Code 和 Codex 的安装器更新时把 `~/.local/bin/<名字>` 指到新版本的文件夹，同一个文件被覆盖则大小或时间变）。服务现在给这个 agent 用的程序（`currentProgram`，即新终端会起的那个）已经不是这一份，终端信息里就多一项 `outdated: true`。只认 agent 自己的程序：登录用的 shell、ACP 驱动起的不算。被持有进程托着的终端把它写进 `meta.json`，服务重启接回后照样认得。同一路径的查询 3 秒内复用。
+- **重启**：`POST /terminals/restart`。不带 `confirmed`：列出要重启的（`ids` 里的，没给就是所有 `outdated` 的）`restarts`、正在干活或等你回答、要等空下来的 `waits`、不能重启的 `skipped`（已结束、还没有会话、后台会话的查看窗口、正在启动、走 ACP 的、这个 agent 不能接着会话），原因是英文的 `code` 和 `reason`。带 `confirmed` 和 `ids`：空闲的一个接一个地结束旧进程，用同一个会话、同一个配置、同样的权限模式和模型在新程序上接着（走 `/terminals/resume` 的 `switchFrom` + `restart`，与批量 Continue As 同一套：新的就绪了旧的才拿走，起不来旧的留着可再续接；房间座位跟着会话走）。忙的记为 `restartPending`，服务每 2 秒看一次，空下来就重启；带 `now` 时忙的不动，只说原因。`POST /terminals/:id/restart/cancel` 取消等待。两条都对配对设备开放。
+- 界面（Mac 终端列表、手机）：`outdated` 的标出来，每个一个 `Restart on New Version`，列表上一个全部重启；`restartPending` 的标为等空下来再重启，可取消。

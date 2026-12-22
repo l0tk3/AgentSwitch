@@ -48,6 +48,9 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/terminals/style"],
   ["POST", "/terminals"],
   ["POST", "/terminals/resume"],
+  // An agent updated: its terminals restarted on the version there is now (user #4059).
+  ["POST", "/terminals/restart"],
+  ["POST", "/terminals/:id/restart/cancel"],
   ["GET", "/terminals/:id"],
   ["PATCH", "/terminals/:id"],
   ["GET", "/terminals/:id/stream"],

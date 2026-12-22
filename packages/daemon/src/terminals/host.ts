@@ -25,6 +25,7 @@ import { inputMarkEnd } from "./inputLine.js";
 import { AUTO_RETRY_DELAY_MS, AUTO_RETRY_HARNESSES, AUTO_RETRY_NOTICE_ID, AUTO_RETRY_NOTICE_TEXT, AUTO_RETRY_TEXT, codexErrorOnScreen, isExplicitNonTransientTurnError, isTransientTurnError, isUserTyping } from "./autoRetry.js";
 import { setupOnScreen } from "./screenSetup.js";
 import { screenView } from "./screenView.js";
+import { cachedPrints } from "./programPrint.js";
 import { agyMeter, CLAUDE_METER_EVENT, claudeMeter, type TerminalMeter } from "./meter.js";
 
 export const TERMINAL_HARNESSES = ["claude-code", "codex", "opencode", "pi", "grok", "agy"] as const;
@@ -133,6 +134,12 @@ export type TerminalInfo = {
   readonly subagents: readonly Subagent[];
   /** When the status last changed (the Live Activity's clock: working since, waiting since). */
   readonly statusSince: number;
+  /** The agent's program has been updated (or another version chosen) since this terminal started it: it runs the
+   *  older one until it is restarted (`POST /terminals/restart`, user #4059). Absent: it runs the one there is now, or
+   *  that is not known (a program other than the agent's own, as the sign-in's shell or the ACP driver). */
+  readonly outdated?: true;
+  /** It is to be restarted on the agent's version there is now as soon as it rests (asked while it was busy). */
+  readonly restartPending?: true;
   /** The profile it runs under (docs/profiles-v0.md): its id and its name as it was at the start; null: the
    *  Mac's own (`Default`). */
   readonly profile: { readonly id: string; readonly name: string; /** Where its own proxy let traffic out when this terminal was about to start (§4); absent: it has none, this Mac's way out. */ readonly exit?: { readonly ip: string; readonly place: string | null };
@@ -392,6 +399,11 @@ export type TerminalHostOptions = {
   /** The user typed a prompt into the terminal itself (not a room's delivery): a word to give the session with it,
    *  or null (docs/chatroom-v0.md: a member the user talks to directly is reminded to tell its room). */
   readonly prompted?: (id: string, prompt: string) => string | null;
+  /** The program a new terminal of `harness` starts now (the service's own lookup): a terminal that started another
+   *  build of it is `outdated`. Absent: never said. */
+  readonly currentProgram?: (harness: TerminalHarness) => string | undefined;
+  /** Which build a program's path stands for (`programPrint`); a test's own. */
+  readonly programPrint?: (file: string) => string | null;
   /** The program ended (or never started): what was made for this terminal's agent ends too (its browser session). */
   readonly onExit?: (id: string) => void;
   /** A terminal's agent writes this conversation now — one it was started on, or one it says it is in: under which
@@ -494,6 +506,8 @@ export type KeptTerminal = {
   readonly hooks: boolean;
   readonly acp?: boolean;
   readonly program: string;
+  /** `programPrint` of the program when it started (absent in a meta.json written before 1.5.30). */
+  readonly programPrint?: string | null;
   readonly effort: string | null;
   readonly customName: string | null;
   readonly givenName: string | null;
@@ -1341,6 +1355,10 @@ class Session {
   notices: ScreenNotice[] = [];
   /** The program it runs (the launcher's), for what is learned of that program (`learnCommands`). */
   program = "";
+  /** `programPrint` of the agent's own program when it started; null: not the agent's own (or not found). */
+  programPrint: string | null = null;
+  /** To be restarted as soon as it rests (`TerminalHost.restartWhenIdle`). */
+  restartPending = false;
   learning = false;
   /** While its commands are learned: the `/` typed into its input may still be there (`learnCut`). */
   learnSlash = false;
@@ -1435,10 +1453,13 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint">> & { now: () => number };
   private helperChecked = false;
+  /** Which build a program's path stands for, asked again at most every few seconds. */
+  private readonly print: (file: string) => string | null;
 
   constructor(private readonly opts: TerminalHostOptions) {
+    this.print = opts.programPrint ?? cachedPrints();
     this.o = {
       bufferBytes: opts.bufferBytes ?? DEFAULT_BUFFER_BYTES,
       scrollback: opts.scrollback ?? DEFAULTS.scrollback,
@@ -1525,6 +1546,7 @@ export class TerminalHost {
     }
     let proc: Pty;
     s.program = plan.file;
+    s.programPrint = this.opts.currentProgram?.(req.harness) === plan.file ? this.print(plan.file) : null;
     s.given = { ...(req.profile?.proxy ? { proxy: req.profile.proxy } : {}), ...(s.apiBaseUrl ? { apiBaseUrl: s.apiBaseUrl } : {}), ...(plan.browser ? { browser: plan.browser } : {}) };
     try {
       proc = await this.startProgram(s, plan.file, args, env);
@@ -1601,7 +1623,7 @@ export class TerminalHost {
     if (!hold || !s.hold) return;
     const kept: KeptTerminal = {
       v: 1, id: s.id, harness: s.harness, cwd: s.cwd, model: s.model, mode: s.mode, hookToken: s.hookToken, createdAt: s.createdAt,
-      cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, effort: s.effort, customName: s.customName, givenName: s.givenName,
+      cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, programPrint: s.programPrint, effort: s.effort, customName: s.customName, givenName: s.givenName,
       resumedFrom: s.resumedFrom, forked: s.forked, ...(s.attachedBg ? { attachedBg: true } : {}), agentSessionId: s.agentSessionId, ownSessionId: s.ownSessionId, sessionByHook: s.sessionByHook,
       profile: s.profile, browserKey: s.browserKey, given: s.given, hold: s.hold, companion: s.companion?.keep?.() ?? null,
     };
@@ -1655,7 +1677,7 @@ export class TerminalHost {
     await hold.restoring?.(kept);
     const held = await attachHeld(kept.hold, 0);
     const s = new Session(kept.id, kept.harness, kept.cwd, kept.model, kept.mode, kept.hookToken, kept.createdAt, kept.cols, kept.rows, this.o.scrollback);
-    s.hooks = kept.hooks; s.acp = kept.acp === true; s.program = kept.program; s.effort = kept.effort; s.customName = kept.customName; s.givenName = kept.givenName;
+    s.hooks = kept.hooks; s.acp = kept.acp === true; s.program = kept.program; s.programPrint = kept.programPrint ?? null; s.effort = kept.effort; s.customName = kept.customName; s.givenName = kept.givenName;
     s.resumedFrom = kept.resumedFrom; s.forked = kept.forked; s.attachedBg = Boolean(kept.attachedBg); s.ownSessionId = kept.ownSessionId; s.sessionByHook = kept.sessionByHook;
     if (s.attachedBg) s.notices = [{ id: BG_ATTACH_NOTICE, text: BG_ATTACH_TEXT, at: this.o.now() }];
     s.profile = kept.profile; s.apiBaseUrl = kept.given.apiBaseUrl?.trim() || null; s.browserKey = kept.browserKey; s.given = kept.given; s.hold = kept.hold;
@@ -4027,13 +4049,29 @@ export class TerminalHost {
     s.emit({ type: "notices", notices: [...s.notices] });
   }
 
+  /** Its agent's program is another build now than the one it started (`TerminalInfo.outdated`). */
+  private outdated(s: Session): boolean {
+    if (!s.programPrint || s.status === "exited") return false;
+    const now = this.opts.currentProgram?.(s.harness);
+    if (!now) return false;
+    const print = this.print(now);
+    return print !== null && print !== s.programPrint;
+  }
+
+  /** Marks (or unmarks) terminal `id` to be restarted once it rests; the service does the restart. */
+  markRestart(id: string, on: boolean): void {
+    const s = this.sessions.get(id);
+    if (!s || s.restartPending === on) return;
+    s.restartPending = on;
+  }
+
   private info(s: Session): TerminalInfo {
     return {
       id: s.id, harness: s.harness, cwd: s.cwd, workdir: s.agentCwd ?? s.cwd, model: s.model, modelNow: s.modelNow, modelBeforeFallback: s.modelBefore, modeNow: s.modeNow, suggestion: s.suggestion, meter: s.meter, sets: s.acp || DIRECT.has(s.harness) || !!s.companion?.setModel, daybreak: s.daybreak, effort: s.effort, mode: s.mode, name: this.nameOf(s), customName: s.customName !== null, title: s.title,
       status: s.status, pid: s.proc?.pid ?? null,
       cols: s.cols, rows: s.rows, createdAt: s.createdAt, lastOutputAt: s.lastOutputAt, exitCode: s.exitCode,
       agentSessionId: s.agentSessionId, resumedFrom: s.resumedFrom, forked: s.forked, ...(s.attachedBg ? { attachedBg: true as const } : {}), ...(s.startingRecover ? { startingRecover: true as const } : {}), hooks: s.hooks, ...(s.acp ? { acp: true } : {}), permissions: [...s.pending.values()].map((p) => p.ask),
-      activity: s.activity, progress: s.progress, retry: s.retry, subagents: [...s.subagents.values()].map((a) => ({ ...a })), statusSince: s.statusSince, device: s.device, sent: [...s.sent], choices: s.choices, notices: [...s.notices], profile: s.profile, sayBlocked: s.status === "idle" || s.agyRatingWait ? this.sayBlockReason(s) : null, seq: s.seq,
+      activity: s.activity, progress: s.progress, retry: s.retry, subagents: [...s.subagents.values()].map((a) => ({ ...a })), statusSince: s.statusSince, ...(this.outdated(s) ? { outdated: true as const } : {}), ...(s.restartPending && s.status !== "exited" ? { restartPending: true as const } : {}), device: s.device, sent: [...s.sent], choices: s.choices, notices: [...s.notices], profile: s.profile, sayBlocked: s.status === "idle" || s.agyRatingWait ? this.sayBlockReason(s) : null, seq: s.seq,
     };
   }
 }

@@ -77,6 +77,8 @@ export type Terminals = {
   readonly stopClaudeBg?: (bgId: string, opts: { readonly cwd: string; readonly configHome?: string }) => Promise<{ readonly ok: boolean; readonly error?: string }>;
   /** How long `POST /terminals/:id/notice-action` waits for an explicit startup readiness signal (default 5000ms). */
   readonly recoverWaitMs?: number;
+  /** How often terminals waiting to be restarted are looked at (`POST /terminals/restart`); a test's shorter. */
+  readonly restartLookMs?: number;
 };
 
 const execFileAsync = promisify(execFile);
@@ -114,7 +116,9 @@ const ModelId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,199}$/, "not
 const SessionId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/, "not a session id");
 const Effort = z.string().regex(EFFORT, "not a level");
 const NewTerminal = z.object({ harness: z.enum(TERMINAL_HARNESSES), cwd: z.string().min(1).max(4096), profile: z.string().regex(/^[a-z0-9]{6,16}$|^default$/).optional(), model: ModelId.optional(), effort: Effort.optional(), mode: z.enum(PERMISSION_MODES).optional(), cols: Size.cols.optional(), rows: Size.rows.optional() });
-const ResumeTerminal = NewTerminal.extend({ agentSessionId: SessionId, title: z.string().max(300).optional(), fork: z.boolean().optional(), allowContextTransfer: z.boolean().optional(), switchFrom: z.string().min(1).max(80).optional() });
+const ResumeTerminal = NewTerminal.extend({ agentSessionId: SessionId, title: z.string().max(300).optional(), fork: z.boolean().optional(), allowContextTransfer: z.boolean().optional(), switchFrom: z.string().min(1).max(80).optional(),
+  /** With `switchFrom`: the same session goes on under the same profile, on the agent's program there is now (user #4059). */
+  restart: z.boolean().optional() });
 /** `attachments`: a reply's files, each where its placeholder stands in `text` (terminal-v0 §4): one staged with
  *  POST /uploads (`upload`, a phone's, or a picture pasted on the Mac with no file behind it), or one already on this
  *  Mac by where it is (`path`, the Mac app's: a file dragged into its reply box is not copied, its path is typed as a
@@ -457,7 +461,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const noted = resumed ? deps.profiles?.sessionProfile(resumed.harness, resumed.agentSessionId) ?? null : null;
     const keyed = provider === CODEX_KEY_PROVIDER && !noted ? (deps.profiles?.all().codex.profiles ?? []).filter((p) => p.kind === "api") : [];
     const recorded = resumed ? noted ?? (keyed.length === 1 ? keyed[0]!.id : DEFAULT_PROFILE) : null;
-    const wanted = body.data.profile ?? recorded ?? deps.profiles?.current(body.data.harness) ?? DEFAULT_PROFILE;
+    // A restart goes on under the profile the terminal ran under, whatever else is noted (user #4059).
+    const restartOf = resumed?.restart && resumed.switchFrom ? host.get(resumed.switchFrom) : undefined;
+    const wanted = restartOf ? restartOf.profile?.id ?? DEFAULT_PROFILE : body.data.profile ?? recorded ?? deps.profiles?.current(body.data.harness) ?? DEFAULT_PROFILE;
     const profileHome = deps.profiles?.homeOf(body.data.harness, wanted) ?? null;
     const target = deps.profiles?.all()[body.data.harness].profiles.find((p) => p.id === wanted);
     if (wanted !== DEFAULT_PROFILE && !target) return c.json({ error: "no such profile" }, resumed?.switchFrom ? 404 : 400);
@@ -478,17 +484,22 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     let carried: ReturnType<typeof goesOnWith> | null = null;
     if (resumed?.switchFrom) {
       const previous = host.get(resumed.switchFrom);
-      if (!previous || previous.harness !== resumed.harness || previous.agentSessionId !== agentSessionId || fork || !resumed.profile)
+      if (!previous || previous.harness !== resumed.harness || previous.agentSessionId !== agentSessionId || fork || (!resumed.profile && !resumed.restart))
         return c.json({ error: "the terminal and session must match, with a target profile and no fork" }, 409);
-      if (previous.harness !== "claude-code" && previous.harness !== "codex") return c.json({ error: "this agent cannot switch profiles" }, 400);
-      if (!deps.profiles?.all()[previous.harness].profiles.some((p) => p.id === resumed.profile)) return c.json({ error: "no such profile" }, 404);
-      if ((previous.profile?.id ?? DEFAULT_PROFILE) === resumed.profile) return c.json({ terminal: previous, existing: true });
+      if (!resumed.restart) {
+        if (previous.harness !== "claude-code" && previous.harness !== "codex") return c.json({ error: "this agent cannot switch profiles" }, 400);
+        if (!deps.profiles?.all()[previous.harness].profiles.some((p) => p.id === resumed.profile)) return c.json({ error: "no such profile" }, 404);
+        if ((previous.profile?.id ?? DEFAULT_PROFILE) === resumed.profile) return c.json({ terminal: previous, existing: true });
+      } else if (!RESUMES.has(previous.harness)) return c.json({ error: `${previous.harness} cannot continue a session` }, 400);
       carried = goesOnWith(previous);
       const problem = checkTerminalCwd(cwd);
       if (problem) return c.json({ error: problem }, 400);
-      // Validate the target's exit before interrupting the old process.
-      const way = await exitFor(deps, previous.harness, resumed.profile, deps.profiles.nameOf(previous.harness, resumed.profile) ?? resumed.profile);
-      if ("refused" in way) return c.json({ error: way.refused }, way.status);
+      // Validate the target's exit before interrupting the old process (a restart's: the profile it runs under).
+      const goesTo = resumed.restart ? previous.profile?.id : resumed.profile;
+      if (goesTo && deps.profiles) {
+        const way = await exitFor(deps, previous.harness, goesTo, deps.profiles.nameOf(previous.harness, goesTo) ?? goesTo);
+        if ("refused" in way) return c.json({ error: way.refused }, way.status);
+      }
       // A batch's: looked at again with no await before the stop — while its exit was checked it may have begun a
       // turn, asked something or moved (review #3711 ②).
       const mustBeUnder = batchMoving.get(previous.id);
@@ -727,6 +738,113 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       audit.record({ terminal: "*", action: "continue-as", via: via(c), detail: { harness, from, to, moved: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length } });
       return c.json({ results });
     } finally { batching = false; }
+  });
+
+  // Restarted on the agent's version there is now (user #4059: an agent updated while terminals still run the old
+  // one). Without `confirmed`: the terminals that run an older build (`outdated`), or those in `ids`, and which are
+  // left as they are and why. With it and `ids`: each one at rest is ended and goes on with the same session under the
+  // same profile, mode and model, one after the other; a busy one (working, asking) is restarted as soon as it rests
+  // (`restartPending`), unless `now` — then it is not touched and said so. Each says how it went; a failed one keeps
+  // its old (ended) terminal, to be continued again.
+  const RestartBody = z.object({
+    ids: z.array(z.string().min(1).max(80)).max(200).optional(),
+    confirmed: z.boolean().optional(),
+    now: z.boolean().optional(),
+    cols: Size.cols.optional(),
+    rows: Size.rows.optional(),
+  }).strict();
+  /** Why a terminal is not restarted at all (a busy one waits instead): an English code and words. */
+  const cannotRestart = (x: TerminalInfo): { code: string; reason: string } | null => {
+    if (x.status === "exited") return { code: "exited", reason: "Ended" };
+    if (!x.agentSessionId) return { code: "no-session", reason: "No session yet" };
+    if (x.attachedBg) return { code: "viewer", reason: "A background session's viewer" };
+    if (x.startingRecover) return { code: "starting", reason: "Starting" };
+    if (x.acp) return { code: "acp", reason: "Driven over ACP" };
+    if (!RESUMES.has(x.harness)) return { code: "no-resume", reason: "This agent cannot continue a session" };
+    return null;
+  };
+  const busy = (x: TerminalInfo): { code: string; reason: string } | null =>
+    x.status === "working" ? { code: "working", reason: "Working" } : x.status === "waiting" ? { code: "waiting", reason: "Waiting for you" } : null;
+  /** Terminals to restart once they rest, by id; looked at every `RESTART_LOOK_MS`. */
+  const restartWhenIdle = new Set<string>();
+  let restarting = false;
+  type RestartResult = { id: string; name: string; ok: true; terminal: string } | { id: string; name: string; ok: false; code: string; error: string } | { id: string; name: string; ok: false; pending: true; code: string; error: string };
+  const restartOne = async (id: string, size: { cols?: number; rows?: number }, env: unknown): Promise<RestartResult> => {
+    const x = host.get(id);
+    if (!x) return { id, name: id, ok: false, code: "gone", error: "No longer there" };
+    const why = cannotRestart(x) ?? busy(x);
+    if (why) return { id, name: x.name, ok: false, ...why, error: why.reason };
+    const own = x.profile?.id ?? DEFAULT_PROFILE;
+    const resume = { harness: x.harness, cwd: x.cwd, agentSessionId: x.agentSessionId!, title: x.name, switchFrom: x.id, restart: true,
+      ...(size.cols ? { cols: size.cols } : {}), ...(size.rows ? { rows: size.rows } : {}) };
+    batchMoving.set(x.id, own);
+    let answer: Response;
+    try { answer = await app.request("/terminals/resume", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(resume) }, env as never); }
+    finally { batchMoving.delete(x.id); }
+    const said = (await answer.json().catch(() => ({}))) as { terminal?: { id?: string }; error?: string; skipped?: boolean };
+    if (answer.ok && said.terminal?.id && said.terminal.id !== x.id) return { id, name: x.name, ok: true, terminal: said.terminal.id };
+    return { id, name: x.name, ok: false, code: said.skipped ? "busy" : "failed", error: said.error ?? `HTTP ${answer.status}` };
+  };
+  const RESTART_LOOK_MS = t.restartLookMs ?? 2000;
+  const lookRestarts = async () => {
+    if (restarting || batching || restartWhenIdle.size === 0) return;
+    restarting = true;
+    try {
+      for (const id of [...restartWhenIdle]) {
+        const x = host.get(id);
+        if (!x || cannotRestart(x)) { restartWhenIdle.delete(id); host.markRestart(id, false); continue; }
+        if (busy(x)) continue;
+        restartWhenIdle.delete(id);
+        host.markRestart(id, false);
+        const done = await restartOne(id, {}, undefined);
+        audit.record({ terminal: done.ok ? done.terminal : id, action: "restart", via: "service", detail: { from: id, ok: done.ok, ...(done.ok ? {} : { error: done.error }), waited: true } });
+      }
+    } finally { restarting = false; }
+  };
+  const restartTimer = setInterval(() => { void lookRestarts(); }, RESTART_LOOK_MS);
+  restartTimer.unref();
+  app.post("/terminals/restart", async (c) => {
+    const body = await parseBody(c, RestartBody);
+    if (!body.ok) return c.json({ error: body.error }, 400);
+    const chosen = body.data.ids ? [...new Set(body.data.ids)].map((id) => host.get(id)).filter((x): x is TerminalInfo => Boolean(x)) : host.list().filter((x) => x.outdated);
+    if (!body.data.confirmed) {
+      const restarts: { id: string; name: string; outdated: boolean }[] = [], waits: { id: string; name: string; code: string; reason: string }[] = [], skipped: { id: string; name: string; code: string; reason: string }[] = [];
+      for (const x of chosen) {
+        const no = cannotRestart(x);
+        if (no) { if (x.status !== "exited") skipped.push({ id: x.id, name: x.name, ...no }); continue; }
+        const later = busy(x);
+        if (later) waits.push({ id: x.id, name: x.name, ...later });
+        else restarts.push({ id: x.id, name: x.name, outdated: Boolean(x.outdated) });
+      }
+      return c.json({ restarts, waits, skipped, confirm: "Each one is ended and goes on with the same conversation on the version installed now; busy ones are restarted once they rest" });
+    }
+    if (!body.data.ids) return c.json({ error: "ids: the terminals the list showed" }, 400);
+    if (batching || restarting) return c.json({ error: "Another batch is under way, try again in a moment" }, 409);
+    restarting = true;
+    try {
+      const results: RestartResult[] = [];
+      for (const id of new Set(body.data.ids)) {
+        const x = host.get(id);
+        const later = x && !cannotRestart(x) ? busy(x) : null;
+        if (x && later && !body.data.now) {
+          restartWhenIdle.add(id);
+          host.markRestart(id, true);
+          results.push({ id, name: x.name, ok: false, pending: true, ...later, error: "Restarted once it rests" });
+          continue;
+        }
+        results.push(await restartOne(id, { ...(body.data.cols ? { cols: body.data.cols } : {}), ...(body.data.rows ? { rows: body.data.rows } : {}) }, c.env));
+      }
+      audit.record({ terminal: "*", action: "restart", via: via(c), detail: { restarted: results.filter((r) => r.ok).length, pending: results.filter((r) => "pending" in r).length, failed: results.filter((r) => !r.ok && !("pending" in r)).length } });
+      return c.json({ results });
+    } finally { restarting = false; }
+  });
+  // A wait for rest given up (the user changed their mind).
+  app.post("/terminals/:id/restart/cancel", (c) => {
+    const id = c.req.param("id");
+    if (!host.get(id)) return c.json({ error: "not found" }, 404);
+    restartWhenIdle.delete(id);
+    host.markRestart(id, false);
+    return c.json({ ok: true });
   });
 
   // Execute an actionable ScreenNotice button (e.g. Claude Code background-running recovery: attach / stop-resume / fork, #2939).

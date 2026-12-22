@@ -521,6 +521,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       // The list of sessions is made after the terminals: asked through it once it is there.
       saidTitle: (harness, sessionId) => saidTitle(harness, sessionId),
       onRename: (harness, sessionId, title) => sessionTitles.rename(harness, sessionId, title),
+      // A terminal that started another build of its agent than there is now is said to be outdated (user #4059).
+      ...(overrides.terminalLauncher ? {} : { currentProgram: (harness: TerminalHarness) => agentBinaries[harness] }),
       launcher: overrides.terminalLauncher ?? agentLauncher({ binaries: agentBinaries, hookUrl: () => `http://127.0.0.1:${localPort}`, stateDir: join(cfg.home, "terminals"), roomFiles: roomFilesDir, protected: termProt,
         // Through `current` where the runtime has one: a terminal that outlives this runtime runs the next one's hooks.
         node: stable(process.execPath), hookScript: stable(HOOK_SCRIPT), holding: held,
