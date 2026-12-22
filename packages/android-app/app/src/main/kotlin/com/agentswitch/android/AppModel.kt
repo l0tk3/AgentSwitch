@@ -553,11 +553,7 @@ class AppModel(
     suspend fun refreshTerminals(sessions: Boolean = false) {
         val api = api ?: return
         val asked = session
-        terminals.refreshList(api)
-        if (sessions) {
-            terminals.refreshSessions(api)
-            terminals.refreshGit(api)
-        }
+        terminals.refresh(api, sessions)
         if (asked != session) return
         val fresh = terminalCues.newlyWaiting(terminals.terminals)
         // The "needs you" cue for a terminal that newly waits, read aloud in voice mode.

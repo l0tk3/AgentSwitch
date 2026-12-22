@@ -73,6 +73,15 @@ class TerminalsStore {
             return byTime.sortedByDescending { it.second }.map { it.first }.filter { it.isNotEmpty() && seen.add(it) }.take(8)
         }
 
+    /** The list, and with [sessions] the other sessions, profiles and git, one after another: no more of them once another Mac is shown. */
+    suspend fun refresh(api: AgentSwitchAPI, sessions: Boolean) {
+        val asked = generation
+        refreshList(api)
+        if (!sessions || asked != generation) return
+        refreshSessions(api)
+        if (asked == generation) refreshGit(api)
+    }
+
     suspend fun refreshList(api: AgentSwitchAPI?) {
         if (api == null) return
         val asked = generation
@@ -101,7 +110,8 @@ class TerminalsStore {
         if (api == null) return
         val asked = generation
         quiet { api.sessions(limit = everySession) }?.let { if (asked == generation) sessions = it }
-        refreshProfiles(api)
+        // Another Mac meanwhile: this one's profiles are not asked for, as they would be taken for the other's (review #4473).
+        if (asked == generation) refreshProfiles(api)
     }
 
     /**
@@ -126,6 +136,7 @@ class TerminalsStore {
         generation += 1
         list = null
         keptAt = null
+        profiles = emptyMap()
         sessions = emptyList()
         git = emptyMap()
         style = null

@@ -314,8 +314,11 @@ class RoomsStore(
     suspend fun loadAvatars(api: AgentSwitchAPI?): String? {
         if (avatars != null) return null
         if (api == null) return "未连接 Mac。"
+        val asked = generation
         return try {
-            avatars = api.roomAvatars()
+            val library = api.roomAvatars()
+            // Another Mac's by now: its own is read when a picker opens.
+            if (asked == generation) avatars = library
             null
         } catch (e: CancellationException) {
             throw e

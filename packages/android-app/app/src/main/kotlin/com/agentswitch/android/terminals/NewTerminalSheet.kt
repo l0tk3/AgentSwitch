@@ -140,6 +140,8 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     val look = LocalLook.current
     val classic = look.isClassic
     val store = model.terminals
+    // The Mac it was opened on: a tap that comes after a switch starts nothing on the other (review #4473).
+    val opened = remember { model.session }
     val agentKept = remember { Kept("terminal.agent", "claude-code", settings::putString, settings::string) }
     val modeKept = remember { Kept("terminal.mode", "manual", settings::putString, settings::string) }
     // The Mac's the sheet was opened on (lead #4448).
@@ -201,6 +203,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     }
 
     fun start() {
+        if (model.session != opened) return
         forRoom?.let { take ->
             take(NewTerminalRequest(harness = agent, cwd = folder.trim(), model = modelId.ifEmpty { null }, effort = effortId.ifEmpty { null }, mode = "bypass", profile = chosenProfile))
             back()
