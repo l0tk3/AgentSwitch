@@ -804,6 +804,13 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
         restartWhenIdle.delete(id);
         host.markRestart(id, false);
         const done = await restartOne(id, {}, undefined);
+        // It began a turn or asked something again while its profile's exit was checked: the old one is kept, and it
+        // waits for its next rest again (review #4078).
+        if (!done.ok && ["busy", "working", "waiting"].includes(done.code) && host.get(id)) {
+          restartWhenIdle.add(id);
+          host.markRestart(id, true);
+          continue;
+        }
         audit.record({ terminal: done.ok ? done.terminal : id, action: "restart", via: "service", detail: { from: id, ok: done.ok, ...(done.ok ? {} : { error: done.error }), waited: true } });
       }
     } finally { restarting = false; }

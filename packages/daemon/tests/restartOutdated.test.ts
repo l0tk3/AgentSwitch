@@ -27,7 +27,7 @@ function world() {
 /** Terminals of a made-up Claude Code: "/bin/sh" is its program, and `build` which build that path stands for. */
 async function setUp() {
   const w = world();
-  const state = { build: "2.1.0", other: false };
+  const state = { build: "2.1.0", other: false, during: async () => {} };
   const launches: LaunchRequest[] = [];
   const host = new TerminalHost({
     currentProgram: () => "/bin/sh",
@@ -41,7 +41,9 @@ async function setUp() {
   closers.push(() => host.closeAll());
   const app = new Hono();
   const audit: unknown[] = [];
-  mountTerminals(app, { sessions: { find: () => null, locate: () => null }, profiles: w.store, profileBrowsers: { of: () => ({ visible: () => false }) },
+  // A profile's proxy, made up: its check runs `state.during` first.
+  const exits = { check: async () => { await state.during(); return { ip: "", place: null, timezone: null }; }, address: async () => ({ server: "http://127.0.0.1:9", username: "u", password: "p" }), drop: async () => {}, directChanged: () => {} };
+  mountTerminals(app, { sessions: { find: () => null, locate: () => null }, profiles: w.store, exits, profileBrowsers: { of: () => ({ visible: () => false }) },
     terminals: { host, recoverWaitMs: 2000, restartLookMs: 40, audit: { record: (x: unknown) => audit.push(x) }, agents: ["claude-code", "codex"], style: () => ({}), elsewhere: async () => null, signedIn: async () => true } } as unknown as ApiDeps);
   const call = async (path: string, body: unknown) => {
     const res = await app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -114,6 +116,26 @@ it("the build a path stands for is asked again only after a while, or at once fo
   expect(print.get("/a")).toBe("x2");
   expect(print.fresh("/a")).toBe("x3");
   expect(print.get("/a")).toBe("x3");
+});
+
+it("one that went busy again while its profile's proxy was checked keeps waiting, and is restarted at its next rest (review #4078)", { timeout: 15000 }, async () => {
+  const { w, state, host, call, open, hook, launches } = await setUp();
+  const own = w.store.create("claude-code", "Proxied", "subscription").id;
+  w.store.setProxy("claude-code", own, { server: "http://127.0.0.1:9" } as never);
+  const a = await open("sess-p", { profile: own, allowContextTransfer: true });
+  state.build = "2.2.0";
+  await hook(a, "UserPromptSubmit", { session_id: "sess-p", prompt: "go" });
+  expect((await call("/terminals/restart", { confirmed: true, ids: [a] })).results[0].pending).toBe(true);
+  let once = true;
+  state.during = async () => { if (once) { once = false; await hook(a, "UserPromptSubmit", { session_id: "sess-p", prompt: "again" }); } };
+  const before = launches.length;
+  await hook(a, "Stop", { session_id: "sess-p" });
+  await expect.poll(() => once).toBe(false);
+  await new Promise((r) => setTimeout(r, 200));
+  expect({ status: host.get(a)?.status, pending: host.get(a)?.restartPending, launched: launches.length - before }).toEqual({ status: "working", pending: true, launched: 0 });
+  await hook(a, "Stop", { session_id: "sess-p" });
+  await expect.poll(() => host.get(a) ?? undefined, { timeout: 5000 }).toBeUndefined();
+  expect(host.list().find((x) => x.agentSessionId === "sess-p")?.profile?.id).toBe(own);
 });
 
 // Review #4071's cases (its file review4066.test.ts).
