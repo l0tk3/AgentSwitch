@@ -292,10 +292,17 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         scope.launch {
             carrying = try {
                 val zip = api.exportRoom(id)
-                // Under the folder the FileProvider shares (res/xml/file_paths.xml), one archive at a time.
+                // Under the folder the FileProvider shares (res/xml/file_paths.xml), one archive at a time — but one just
+                // handed to another app, which may still be reading it.
                 val file = withContext(Dispatchers.IO) {
-                    val dir = java.io.File(context.cacheDir, "agentswitch-files/rooms").apply { deleteRecursively(); mkdirs() }
-                    java.io.File(dir, RoomCarry.archiveName(title)).apply { writeBytes(zip) }
+                    val rooms = java.io.File(com.agentswitch.android.files.FileCache.root(context), "rooms")
+                    com.agentswitch.kit.storage.PhoneStorage.clear(listOf(rooms))
+                    val dir = java.io.File(rooms, java.util.UUID.randomUUID().toString())
+                    java.io.File(dir, RoomCarry.archiveName(title)).also {
+                        com.agentswitch.kit.storage.PhoneStorage.lend(it)
+                        dir.mkdirs()
+                        it.writeBytes(zip)
+                    }
                 }
                 context.startActivity(shareIntent(context, listOf(file)))
                 null

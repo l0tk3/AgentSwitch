@@ -313,6 +313,7 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
 - **Markdown 文件渲染显示**（2026-12-22，lead #4183，同 iPhone 的 `MarkdownFileView`）：Files 的预览和群里的 `.md` 文件默认渲染显示，栏上 `Source` / `Rendered` 切换（窄屏大字时收进 `⋯`）；1 MB 以内才渲染，更大的只显示源文本的前一段；群里的文件已知超过 4 MB 时不取，仍是 `Open Preview`。同一文件夹内的相对 `.md` 链接在预览里打开，出了文件夹的说明原因，网页链接照常打开；图片不画，只显示文字
   - 下载文本文件原来每行切一次线程、报一次进度，600 KB 要 7 秒左右；现在攒够 64 KB 才写一次（`FileRoutes.downloadFile`），模拟器上不到 1 秒。文本还在路上时显示 `Loading`，不再先显示 `Open Preview`
   - 模拟器走过（临时服务、编的文件）：两种外观、320dp 加 200% 字号、613 KB 渲染后滚动、1.5 MB 只显示源文本。没在真机上试
+- **Settings › Storage**（2026-12-22，lead #4183，同 iPhone 的 `StorageScreen.swift`；`settings/StorageScreen.kt`、`StorageHolder.kt`，kit `StorageRoutes.kt`、`PhoneStorage.kt`）：各群共享文件夹占用（点进去按图片 / 30 天前 / 逐个选了删）、Mac 缓存和无主文件（逐项或整组清）、本机缓存。都先问再清，清完写释放多少、哪些没清掉和原因；只发给这些数字所属的那台 Mac，换 Mac 就丢掉。离开页面清理照常进行。请求发出后没等到回答，写「可能已经做完」并重读，不说没清。本机：正在下载、打开着的文件不清；交给别的 App 的文件留 10 分钟（安卓不会告诉我们对方何时读完）；等待上传的不动。旧 Mac 写一行请更新
 - **成员名片 This Turn**（2026-12-22，lead #4183，同 iPhone 的 `RoomTurn.swift`；`rooms/SeatTurn.kt`，kit `RoomTurn.kt`）：名片上写最后被问了什么、最后一步或回答、现在在做什么（压缩、等重试也写），每 2 秒重读；等你确认权限或回答的单独一行。点开是它的终端页，盖在名片上，返回回到名片
   - 一轮出错结束时有 `Retry`：发之前重读群和终端，还是按下时的那次失败、同一个会话、正闲着才发 `continue`；换了 Mac 不发。同一次失败只发一次，没收到回音的写明未能确认，关掉名片再开也不重发；群里读到这次失败过去了才清掉
   - 盖在上面的页按系统返回，原来会被下面那页接走（名片悄悄退回成员列表）；页内的返回现在只在自己是最上面一页时才管（`PageBackHandler`），Files 和看板同样改了

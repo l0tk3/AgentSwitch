@@ -284,8 +284,8 @@ suspend fun AgentSwitchAPI.deleteRoomTask(room: String, n: Int) {
     perform("DELETE", listOf("rooms", room, "tasks", n.toString()), emptyList(), null, Done.serializer())
 }
 
-/** What is in the room's shared folder (§9), the newest first. */
-suspend fun AgentSwitchAPI.roomFiles(room: String): RoomFiles = get(listOf("rooms", room, "files"), RoomFiles.serializer())
+/** What is in the room's shared folder (§9), the newest first. `alone`: not a reading begun before (some just deleted). */
+suspend fun AgentSwitchAPI.roomFiles(room: String, alone: Boolean = false): RoomFiles = get(listOf("rooms", room, "files"), RoomFiles.serializer(), alone = alone)
 
 /** A file put into a room's shared folder: where it is on the Mac now, and under which name (another, when one was there). */
 @Serializable

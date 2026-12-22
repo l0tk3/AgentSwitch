@@ -174,6 +174,8 @@ object Demo {
         "passwords", "password", "passwordedit", "licenses", "license",
         // Settings › Rooms on Mac (lead #4153): Wait for Unsent Text on, off, a Mac without it; Safeguard Rewind's page.
         "roomsettings", "roomsettingsoff", "roomsettingsold", "safeguardrewind",
+        // Settings › Storage (user #1032): the page, after a clearing, one room's files.
+        "storage", "storagecleared", "storageroom",
     )
     private val terminalPageScreens = setOf(
         "terminal", "terminalsealed", "terminalslash", "terminalclose", "terminalkeyboard", "terminalquestion", "terminallink", "terminalpath",

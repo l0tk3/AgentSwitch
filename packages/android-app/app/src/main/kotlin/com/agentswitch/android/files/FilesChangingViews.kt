@@ -1,5 +1,6 @@
 package com.agentswitch.android.files
 
+import com.agentswitch.kit.storage.PhoneStorage
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -110,6 +111,8 @@ fun uriOf(context: Context, file: File): Uri = FileProvider.getUriForFile(contex
 
 /** The system's share sheet for files on this phone. */
 fun shareIntent(context: Context, files: List<File>): Intent {
+    // Read by the app chosen when it likes: a clearing of this phone's caches leaves them a while.
+    files.forEach { PhoneStorage.lend(it) }
     val uris = files.map { uriOf(context, it) }
     val send = if (uris.size == 1) {
         Intent(Intent.ACTION_SEND).apply { type = mimeOf(files[0]); putExtra(Intent.EXTRA_STREAM, uris[0]) }
@@ -125,6 +128,7 @@ fun shareIntent(context: Context, files: List<File>): Intent {
 
 /** Opens a file on this phone in whatever app can; false when none can. */
 fun viewFile(context: Context, file: File): Boolean {
+    PhoneStorage.lend(file)
     val view = Intent(Intent.ACTION_VIEW).setDataAndType(uriOf(context, file), mimeOf(file)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     return try { context.startActivity(view); true } catch (_: ActivityNotFoundException) { false }
 }

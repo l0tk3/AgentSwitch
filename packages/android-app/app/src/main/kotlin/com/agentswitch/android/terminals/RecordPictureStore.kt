@@ -1,5 +1,6 @@
 package com.agentswitch.android.terminals
 
+import com.agentswitch.kit.storage.PhoneStorage
 import android.graphics.Bitmap
 import android.util.LruCache
 import com.agentswitch.android.platform.ImagePrep
@@ -66,8 +67,11 @@ class RecordPictureStore(cacheDir: File) {
     suspend fun file(api: AgentSwitchAPI?, source: RecordPictureSource, item: String, step: Int? = null, n: Int): File? {
         val read = read(api, source, item, step, n) as? Read.Picture ?: return null
         return withContext(Dispatchers.IO) {
-            dir.mkdirs()
             val file = File(dir, "Image ${n + 1}.${RecordDisplay.pictureExtension(read.data)}")
+            // Written, then read at once by the page it opens in: a clearing of the caches meanwhile leaves it.
+            PhoneStorage.lend(file, ms = 60_000)
+            PhoneStorage.hold(dir)
+            dir.mkdirs()
             val part = File(dir, file.name + ".part")
             try {
                 part.writeBytes(read.data)
@@ -76,6 +80,8 @@ class RecordPictureStore(cacheDir: File) {
             } catch (_: java.io.IOException) {
                 part.delete()
                 null
+            } finally {
+                PhoneStorage.release(dir)
             }
         }
     }

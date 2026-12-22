@@ -293,9 +293,13 @@ private fun WindowInsets.excludeTop(): WindowInsets = object : WindowInsets {
 
 /** A group of rows: its label above (`// Label`), a sentence under it when it needs saying. */
 @Composable
-fun FormSection(label: String? = null, footer: String? = null, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+fun FormSection(label: String? = null, footer: String? = null, modifier: Modifier = Modifier, action: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
     Column(modifier.fillMaxWidth().padding(top = 14.dp)) {
-        if (label != null) SectionLabel(label, Modifier.padding(start = 16.dp, bottom = 7.dp))
+        // A word for the whole group (`Clear All`) stands at the right of its label.
+        if (label != null && action != null) Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel(label, Modifier.weight(1f))
+            action()
+        } else if (label != null) SectionLabel(label, Modifier.padding(start = 16.dp, bottom = 7.dp))
         // The classic look: a grouped list's round card. The pixel look: square rows on a deck a step off the page,
         // with a frame and a hard shadow (docs/ui-v0.md §9.2, user #644).
         Column(

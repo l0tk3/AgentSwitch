@@ -1,5 +1,7 @@
 package com.agentswitch.android.files
 
+import androidx.compose.runtime.DisposableEffect
+import com.agentswitch.kit.storage.PhoneStorage
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -142,6 +144,12 @@ fun FilePreviewPage(path: String, session: FilesSession, onPick: (List<MacPick>)
     var rendered by remember { mutableStateOf(true) }
     val tooLarge = (details?.size ?: 0) > AgentSwitchAPI.maxFileDownload
 
+    // What the page fetched, or is fetching, stays through a clearing of the caches while it is open.
+    DisposableEffect(path) {
+        val dir = cacheFile(context, path).parentFile
+        dir?.let(PhoneStorage::hold)
+        onDispose { dir?.let(PhoneStorage::release) }
+    }
     LaunchedEffect(path, model.api) {
         val source = model.fileSource ?: return@LaunchedEffect
         try {

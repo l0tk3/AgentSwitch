@@ -160,6 +160,9 @@ class AppModel(
     /** The rooms' settings on the Mac shown (Settings › Rooms on Mac; lead #2291, #4153), kept past the page. */
     val roomSettings = com.agentswitch.android.settings.RoomSettingsHolder(scope) { session }
 
+    /** Settings › Storage: the Mac's and this phone's, and a clearing under way, past the page. */
+    val storage = com.agentswitch.android.settings.StorageHolder(scope) { session }
+
     /** What the user sent and waits goes once the connection says it can (an address again, a network again). */
     private val outboxWakes = OutboxWakes { rooms.outbox.connected() }
 

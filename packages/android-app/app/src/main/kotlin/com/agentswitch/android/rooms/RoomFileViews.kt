@@ -1,5 +1,7 @@
 package com.agentswitch.android.rooms
 
+import androidx.compose.runtime.DisposableEffect
+import com.agentswitch.kit.storage.PhoneStorage
 import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
@@ -153,6 +155,9 @@ object RoomPictures {
     fun get(room: String, path: String): Bitmap? = held.get("$room\n$path")
 
     fun keep(room: String, path: String, bitmap: Bitmap) { held.put("$room\n$path", bitmap) }
+
+    /** This phone's caches are cleared (Settings › Storage): read again as they show. */
+    fun forget() = held.evictAll()
 }
 
 /**
@@ -373,6 +378,12 @@ fun RoomFilePage(model: RoomPageModel, path: String, linked: Boolean = false) {
         }
     }
 
+    // What the page fetched, or is fetching, stays through a clearing of the caches while it is open.
+    DisposableEffect(path) {
+        val dir = localCopy(context, model.id, path).parentFile
+        dir?.let(PhoneStorage::hold)
+        onDispose { dir?.let(PhoneStorage::release) }
+    }
     LaunchedEffect(path) {
         // How large it is, where the room's folder says: a large one is not fetched just to be looked at.
         if (under != null && model.files == null) model.loadFiles(app.api)

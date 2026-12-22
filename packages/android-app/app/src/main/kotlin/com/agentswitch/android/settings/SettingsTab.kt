@@ -95,6 +95,8 @@ fun SettingsTab() {
             "passwordedit" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords(); proxyNav.openPassword("d1"); proxyNav.openPasswordForm("d1") }
             // About › 开源许可, and the Apache License's text.
             "licenses" -> open(SettingsRoute.Licenses)
+            "storage", "storagecleared" -> open(SettingsRoute.Storage)
+            "storageroom" -> { open(SettingsRoute.Storage); open(SettingsRoute.StorageRoom(com.agentswitch.android.demo.DemoStorage.report.rooms[0], model.session)) }
             "safeguardrewind" -> open(SettingsRoute.SafeguardRewind)
             "license" -> { open(SettingsRoute.Licenses); open(SettingsRoute.LicenseText("Apache-2.0")) }
         }
@@ -139,6 +141,8 @@ fun SettingsTab() {
             NavRow("Passwords", monoValue = false) { proxyNav.openPasswords() }
         }
         if (connected) Column(Modifier.onGloballyPositioned { proxiesTop = it.positionInParent().y.toInt() }) { ProxiesSection() }
+        // What the Mac and this phone keep, and clearing it (user #1032; StorageScreen.kt).
+        FormSection { NavRow("Storage", first = true, monoValue = false) { model.storage.opened(); open(SettingsRoute.Storage) } }
         FeedbackSection(open)
         if (connected) MacAppSection()
         FormSection("Security") {

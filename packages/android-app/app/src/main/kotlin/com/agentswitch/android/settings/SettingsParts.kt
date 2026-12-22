@@ -65,6 +65,10 @@ sealed class SettingsRoute(val key: String) {
     data class Session(val summary: SessionSummary) : SettingsRoute("settings/session/${summary.id}")
     data object Voice : SettingsRoute("settings/voice")
     data object SafeguardRewind : SettingsRoute("settings/safeguardrewind")
+    data object Storage : SettingsRoute("settings/storage")
+
+    /** One room's files, in the Mac's turn its row was read in. */
+    data class StorageRoom(val room: com.agentswitch.kit.api.StorageReport.Room, val ticket: Int) : SettingsRoute("settings/storage/${room.id}")
     data object Licenses : SettingsRoute("settings/licenses")
     data class LicenseText(val text: String) : SettingsRoute("settings/license/$text")
 }
@@ -110,14 +114,19 @@ internal fun SettingsPage(
 /** A row that leads to a page: its word, what it says now, and the chevron. Dim and still when `enabled` is false. */
 @Composable
 internal fun NavRow(label: String, first: Boolean = false, value: String? = null, enabled: Boolean = true, monoValue: Boolean = true, onClick: () -> Unit) {
-    val classic = LocalLook.current.isClassic
     FormRow(Modifier.alpha(if (enabled) 1f else 0.4f), first = first, onClick = if (enabled) onClick else null) {
         Text(label, color = Theme.ink, style = plain(16), maxLines = 1)
         Spacer(Modifier.weight(1f))
         if (value != null) Text(value, color = Theme.secondaryInk, style = if (monoValue) mono(13) else plain(16), maxLines = 1)
-        if (classic) LookSymbolIcon(LookSymbol.ChevronRight, side = 13.dp, color = Theme.inkDim, bold = true)
-        else PixelIconView(PixelIcon.chevronRight, tier = PixelIcon.Tier.Micro, color = Theme.inkDim)
+        Chevron()
     }
+}
+
+/** What a row that leads to a page ends with. */
+@Composable
+internal fun Chevron() {
+    if (LocalLook.current.isClassic) LookSymbolIcon(LookSymbol.ChevronRight, side = 13.dp, color = Theme.inkDim, bold = true)
+    else PixelIconView(PixelIcon.chevronRight, tier = PixelIcon.Tier.Micro, color = Theme.inkDim)
 }
 
 /** A row with a switch: one single toggleable accessibility node carrying label and state; right switch is visual only. */
@@ -202,6 +211,8 @@ internal fun RouteContent(route: SettingsRoute) {
         is SettingsRoute.Session -> com.agentswitch.android.terminals.SessionTranscriptView(route.summary)
         SettingsRoute.Voice -> SpeechVoiceView()
         SettingsRoute.SafeguardRewind -> SafeguardRewindPage()
+        SettingsRoute.Storage -> StoragePage()
+        is SettingsRoute.StorageRoom -> RoomStoragePage(route.room, route.ticket)
         SettingsRoute.Licenses -> OpenSourceLicensesView()
         is SettingsRoute.LicenseText -> LicenseTextView(route.text)
     }

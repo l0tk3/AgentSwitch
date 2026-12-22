@@ -120,13 +120,14 @@ fun Modifier.deck(): Modifier = composed {
 
 /**
  * One row of a deck drawn row by row (a lazy list's items): the frame's top on the first, its bottom and the shadow's
- * foot on the last, its sides and the shadow's right edge on every one — together the same deck as [deck].
+ * foot on the last, its sides and the shadow's right edge on every one — together the same deck as [deck]. [raised]: in
+ * the classic look on a form's ground, as FormSection's cards are.
  */
-fun Modifier.deckPart(first: Boolean, last: Boolean): Modifier = composed {
+fun Modifier.deckPart(first: Boolean, last: Boolean, raised: Boolean = false): Modifier = composed {
     if (LocalLook.current.isClassic) {
         val r = 12.dp
         clip(androidx.compose.foundation.shape.RoundedCornerShape(topStart = if (first) r else 0.dp, topEnd = if (first) r else 0.dp, bottomStart = if (last) r else 0.dp, bottomEnd = if (last) r else 0.dp))
-            .background(Theme.panel)
+            .background(if (raised) Theme.raised else Theme.panel)
     } else {
         val shadow = Theme.pixelShadow
         val ground = Theme.deck
