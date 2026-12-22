@@ -87,6 +87,8 @@ const siteOf = (url: string): string | null => { try { return new URL(url).origi
 export function withGrokProvider(text: string, api: KeyedApi, chosen: string | undefined, node: string, script: string): string {
   const tables = tomlTables(text);
   if (!tables) throw conflict("读不懂");
+  // Before anything of ours is taken out: what is said twice there would be gone from the text looked at below.
+  if (tomlClash(tables)) throw conflict("里有重复或互相冲突的内容");
   const wire = api.wire ?? "chat", base = versioned(api.baseUrl ?? XAI_API, wire), q = JSON.stringify;
   const lines = (id: string) => [`model = ${q(id)}`, `name = ${q(id)}`, `base_url = ${q(base)}`, `api_backend = ${q(GROK_API[wire])}`, `auth_provider = ${q(KEYED_PROVIDER)}`];
   const helper = [`[auth_provider.${KEYED_PROVIDER}] ${MARK}`, `command = ${q(keyCommand(node, script))}`];

@@ -210,6 +210,14 @@ describe("whole keys and values, and saves that cross (review #4722)", () => {
     expect(render(said)).toBe(said);
   });
 
+  it("a file that already says something twice is left as it is, also in a table of ours", () => {
+    const ours = render("");
+    for (const user of [ours.replace('name = "m"\n', 'name = "m"\nname = "other"\n'), `${ours}\n[model."m"] # AgentSwitch\nmodel = "m"\n`, ours.replace("command =", 'command = "x"\ncommand =')]) {
+      expect(user).not.toBe(ours);
+      expect(() => render(user), user).toThrow(/config\.toml/);
+    }
+  });
+
   it("a value where a table stands is refused, by the whole name; arrays of tables are each their own", () => {
     for (const user of ["[auth_provider.agentswitch.command]\nx = 1\n", '[model."m".name]\nx = 1\n', "a.b = 1\n[a.b.c]\n", "a.b = 1\na.b.c = 2\n", "[a]\nb.c = 1\n[a.b]\n", "[a]\n[a]\n", "[[a]]\n[a]\n"])
       expect(() => render(user), user).toThrow(/config\.toml/);
