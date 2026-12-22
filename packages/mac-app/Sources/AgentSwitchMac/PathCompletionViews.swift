@@ -169,6 +169,7 @@ struct PathCompletionList: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
+                        // A row is its folder, never its place: with `.id(index)` the lazy stack kept the rows of the listing before.
                         ForEach(Array(completer.candidates.enumerated()), id: \.element) { index, name in
                             Button { completer.take(name, text: text, write: write) } label: {
                                 HStack(spacing: 8) {
@@ -182,7 +183,6 @@ struct PathCompletionList: View {
                             }
                             .buttonStyle(.plain)
                             .onHover { hovered = $0 ? name : (hovered == name ? nil : hovered) }
-                            .id(index)
                         }
                         if completer.more > 0 {
                             Text("+\(completer.more)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Look.faint).padding(.horizontal, 8).frame(height: 20)
@@ -191,7 +191,7 @@ struct PathCompletionList: View {
                     .padding(.vertical, 3)
                 }
                 .frame(height: min(CGFloat(completer.candidates.count + (completer.more > 0 ? 1 : 0)), 8) * 22 + 6)
-                .onChange(of: completer.highlight) { _, lit in if let lit { proxy.scrollTo(lit) } }
+                .onChange(of: completer.highlight) { _, lit in if let lit, completer.candidates.indices.contains(lit) { proxy.scrollTo(completer.candidates[lit]) } }
             }
             .background(Look.panel)
             .overlay(RoundedRectangle(cornerRadius: Look.controlRadius).strokeBorder(Look.line, lineWidth: 1))
