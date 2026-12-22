@@ -319,6 +319,24 @@ final class RoomClearTests: XCTestCase {
         XCTAssertTrue(try onDisk().contains("SECRET6"))
     }
 
+    /// Review #4668: a Mac connected to again has a second cache on the same folder: two rooms cleared at once through
+    /// the two are both remembered.
+    func testTwoCachesOfOneFolderForgetNoClearing() throws {
+        let old = Data(#"{"room":{"id":"r"},"messages":[{"seq":3,"from":"web","text":"SECRET","at":1}]}"#.utf8)
+        for round in 0..<30 {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let caches = [ResponseCache(folder: folder), ResponseCache(folder: folder)]
+            DispatchQueue.concurrentPerform(iterations: 40) { i in caches[i % 2].cleared("\(i % 2 == 0 ? "r" : "s")\(i / 2)", upTo: 5) }
+            for i in 0..<20 {
+                for room in ["r\(i)", "s\(i)"] {
+                    caches[0].save(old, for: ["rooms", room])
+                    XCTAssertNil(caches[1].load(["rooms", room]), "\(room), round \(round)")
+                }
+            }
+        }
+    }
+
     /// Review #4632: the followed topics are not kept, and what an app before kept goes.
     func testFollowedTopicsAreNotOnTheDisk() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

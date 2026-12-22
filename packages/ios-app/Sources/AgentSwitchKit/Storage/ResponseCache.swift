@@ -12,8 +12,9 @@ import Foundation
 /// clearing that comes after it is not written back.
 public final class ResponseCache: Sendable {
     public let folder: URL
-    /// One at a time: a late answer's write and a clearing's sweep.
-    private let lock = NSLock()
+    /// One at a time: a late answer's write and a clearing's sweep. Every instance's: a Mac connected to again has a new
+    /// one on the same folder, while the one before still writes what comes late (review #4668).
+    private static let lock = NSLock()
 
     public init(folder: URL) {
         self.folder = folder
@@ -46,7 +47,7 @@ public final class ResponseCache: Sendable {
     }
 
     public func save(_ data: Data, for path: [String]) {
-        lock.withLock { if let data = current(data, path) { write(data, path) } }
+        Self.lock.withLock { if let data = current(data, path) { write(data, path) } }
     }
 
     private func write(_ data: Data, _ path: [String]) {
@@ -56,7 +57,7 @@ public final class ResponseCache: Sendable {
 
     /// The bytes kept for `path` and when they came.
     public func load(_ path: [String]) -> (data: Data, at: Date)? {
-        lock.withLock { read(path).flatMap { kept in current(kept.data, path).map { ($0, kept.at) } } }
+        Self.lock.withLock { read(path).flatMap { kept in current(kept.data, path).map { ($0, kept.at) } } }
     }
 
     private func read(_ path: [String]) -> (data: Data, at: Date)? {
@@ -67,7 +68,7 @@ public final class ResponseCache: Sendable {
     }
 
     /// A Mac removed or paired again: nothing of it stays.
-    public func clear() { lock.withLock { try? FileManager.default.removeItem(at: folder) } }
+    public func clear() { Self.lock.withLock { try? FileManager.default.removeItem(at: folder) } }
 
     // MARK: rooms cleared
 
@@ -80,7 +81,7 @@ public final class ResponseCache: Sendable {
 
     /// `room`'s messages up to `upTo` were cleared: nothing of them stays in what is kept, nor comes back into it.
     public func cleared(_ room: String, upTo: Int) {
-        lock.withLock {
+        Self.lock.withLock {
             var all = clearings()
             if upTo > (all[room] ?? -1) {
                 all[room] = upTo
