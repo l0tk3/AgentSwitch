@@ -75,7 +75,9 @@ object Demo {
                 ProfileChoice(id = "default", name = "Default", account = "me@example.com"),
                 ProfileChoice(id = "abc123def0", name = "work", account = "work@example.com", color = ProfileColor.Violet),
                 ProfileChoice(id = "abc123def1", name = "side", color = ProfileColor.Sand),
-            )),
+            // `…profilemany`: the 24 a Mac keeps at most, two of the names alike to near their end (review #4195).
+            ) + if (screen.endsWith("many")) (4..22).map { ProfileChoice(id = "p$it", name = "profile $it") } +
+                listOf("east", "west").map { ProfileChoice(id = it, name = "client-research-shared-account-$it") } else emptyList()),
         ) else emptyMap()
         // `terminalsconnecting`: the first connection still being made, nothing read yet (the Terminals tab's one line).
         if (screen == "terminalsconnecting") {

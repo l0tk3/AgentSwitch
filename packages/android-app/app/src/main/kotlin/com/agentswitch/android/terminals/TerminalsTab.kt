@@ -93,8 +93,6 @@ import com.agentswitch.kit.api.RestartAsked
 import com.agentswitch.kit.api.RestartPlan
 import com.agentswitch.kit.api.RestartWords
 import com.agentswitch.kit.api.ProfileChoice
-import com.agentswitch.kit.api.ResumeOutcome
-import com.agentswitch.kit.api.ResumeTerminalRequest
 import com.agentswitch.kit.api.SessionDeleteWords
 import com.agentswitch.kit.api.SessionSummary
 import com.agentswitch.kit.api.TerminalInfo
@@ -104,7 +102,6 @@ import com.agentswitch.kit.api.GitSummary
 import com.agentswitch.kit.api.deleteSession
 import com.agentswitch.kit.api.toRestart
 import com.agentswitch.kit.api.deleteSessions
-import com.agentswitch.kit.api.resumeTerminal
 import com.agentswitch.kit.api.searchSessions
 import com.agentswitch.kit.design.PixelArt
 import com.agentswitch.kit.feed.TerminalSearch
@@ -148,18 +145,6 @@ private class SessionBatch(val sessions: List<SessionSummary>)
 private class RowMenu(val actions: List<PixelBox.Action>, val anchor: Rect, val width: androidx.compose.ui.unit.Dp = PixelBox.menuWidth, val head: String? = null)
 
 private class Reveal(val key: String, val at: Long = System.currentTimeMillis())
-
-
-/** What a restart box says and nothing more (why nothing restarted, which failed). */
-@Stable
-
-private class Elsewhere(val session: SessionSummary, val app: String, val mode: String?, val folder: String?)
-
-/** `Resume As` another profile, asked first: its old context goes along (lead #4183); `mac`: the Mac it was asked on. */
-private class ContextTransfer(val session: SessionSummary, val profile: String, val name: String, val mac: Int)
-
-/** `Continue As`: a running terminal going on under another profile, asked first (lead #4183); `mac`: the Mac it was asked on. */
-private class ContinueAs(val terminal: TerminalInfo, val profile: ProfileChoice, val mac: Int)
 
 /** A folder a line sits in, and where that folder's own line falls. */
 private class Within(val key: String, val at: Int)
@@ -225,28 +210,18 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
     var wiping by mutableStateOf<Set<String>>(emptySet())
     var gone by mutableStateOf<Set<String>>(emptySet())
 
-    /** A session last run in bypass, asked about before it goes on. */
-    var bypassResume by mutableStateOf<SessionSummary?>(null)
-
-    /** A `Continue As` waiting for the user's yes. */
-    var continueAs by mutableStateOf<ContinueAs?>(null)
-
-    /** A `Resume As` waiting for the user's yes to take the old context along. */
-    var contextTransfer by mutableStateOf<ContextTransfer?>(null)
-
-    /** The profile named for a session being continued (`Resume As`), by the session's id. */
-    private val resumeAs = HashMap<String, String?>()
+    /** Sessions going on (`Resume`, `Resume As`, `Continue As`), each on the Mac it was asked on. */
+    val resumes = SessionResumes(
+        api = { model.api }, turn = { model.session }, scope = model.scope,
+        started = { terminal, replaced -> replaced?.let { model.terminals.remove(it) }; opened(terminal) },
+        failed = { failure = it },
+    )
 
     /** Restarting on the agent's new version (lead #4085), shared with a terminal's page. */
     val restarts = TerminalRestarts(model)
 
     /** Why continuing or deleting a session failed: a box over whatever page is open. */
     var failure by mutableStateOf<String?>(null)
-
-    /** A session to continue whose folder is gone: a folder is picked for it (docs/terminal-v0.md §5). */
-    var movedFolder by mutableStateOf<MovedFolder?>(null)
-    var elsewhere by mutableStateOf<Elsewhere?>(null)
-    var opening by mutableStateOf<String?>(null)
 
     /** The search line (docs/terminal-v0.md §1 搜索); the Mac's answer for the words said in sessions, and what it was asked. */
     var query by mutableStateOf("")
@@ -257,8 +232,31 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
 
     fun pushTerminal(t: TerminalInfo) = nav.push("terminal/${t.id}") { TerminalPage(t) }
 
-    fun pushSession(s: SessionSummary) = nav.push("session/${s.id}") {
-        SessionTranscriptView(s, resuming = opening == s.id, resume = { scope.launch { resume(s) } })
+    fun pushSession(s: SessionSummary) {
+        // Its page goes on with it on this Mac only (review #4185).
+        val turn = model.session
+        nav.push("session/${s.id}") { SessionTranscriptView(s, resuming = resumes.opening?.id == s.id, resume = { resumes.resume(s, turn) }) }
+    }
+
+    /** Another Mac now: nothing asked about the one before stays. */
+    fun keepTo(turn: Int) {
+        if (keptTo == turn) return
+        keptTo = turn
+        resumes.keepTo(turn)
+        restarts.keepTo(turn)
+        menu = null
+        deletingSession = null
+        deletingMany = null
+        leftSaid = null
+        failure = null
+        nav.dismiss("movedfolder")
+    }
+
+    private var keptTo = model.session
+
+    /** The other profiles a session may go on under, in a menu of their own: their names whole, however many. */
+    private fun pickProfile(head: String, others: List<ProfileChoice>, anchor: Rect, pick: (ProfileChoice) -> Unit) {
+        menu = RowMenu(others.map { p -> PixelBox.Action(p.name) { pick(p) } }, anchor, 240.dp, head)
     }
 
     fun newTerminal() {
@@ -395,10 +393,12 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
     fun sessionMenu(s: SessionSummary, anchor: Rect): RowMenu {
         val items = ArrayList<PixelBox.Action>()
         if (s.harness in terminalsResumable) {
-            items.add(PixelBox.Action("Resume") { scope.launch { resume(s) } })
+            val turn = model.session
+            items.add(PixelBox.Action("Resume") { resumes.resume(s, turn) })
             // Under another profile than the one it last ran under (docs/profiles-v0.md §3.3), where the agent has more than the Mac's own.
             model.terminals.profiles[s.harness]?.takeIf { it.several }?.let { choices ->
-                for (p in choices.profiles) if (p.id != (s.profile ?: "default")) items.add(PixelBox.Action("Resume As ${p.name}") { contextTransfer = ContextTransfer(s, p.id, p.name, model.session) })
+                val others = choices.profiles.filter { it.id != (s.profile ?: "default") }
+                if (others.isNotEmpty()) items.add(PixelBox.Action("Resume As…") { pickProfile("Resume As", others, anchor) { resumes.resume(s, turn, it) } })
             }
         }
         // Its folder on the Files tab, as on the Mac's list (docs/files-v0.md §12.4).
@@ -421,9 +421,8 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
         // Mac's own: the profiles in a menu of their own, as the iPhone's submenu — their names whole, however many.
         if (t.harness in continuable && t.agentSessionId != null) model.terminals.profiles[t.harness]?.takeIf { it.several }?.let { choices ->
             val others = choices.profiles.filter { it.id != (t.profile?.id ?: "default") }
-            if (others.isNotEmpty()) items.add(PixelBox.Action("Continue As…") {
-                menu = RowMenu(others.map { p -> PixelBox.Action(p.name) { continueAs = ContinueAs(t, p, model.session) } }, anchor, head = "Continue As")
-            })
+            val turn = model.session
+            if (others.isNotEmpty()) items.add(PixelBox.Action("Continue As…") { pickProfile("Continue As", others, anchor) { resumes.continueAs(t, turn, it) } })
         }
         // `Restart on New Version` whole (the usual menu cuts it).
         return RowMenu(items, anchor, if (items.size > 1) 240.dp else PixelBox.menuWidth)
@@ -510,75 +509,6 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
         list.terminals.firstOrNull { it.id == id }?.let { pushTerminal(it) }
     }
 
-    /**
-     * Continue a session in place (one record, one writer): the terminal that has it already, a new one, or — open in
-     * another program — the choice to fork. It goes on in the mode it last had; bypass is asked about first. Its folder
-     * gone, a folder is picked and it goes on `folder` (after the box it was picked in: `picking`).
-     */
-    suspend fun resume(s: SessionSummary, profile: String? = null, fork: Boolean = false, chosen: String? = null, folder: String? = null, picking: MovedFolder? = null) {
-        val api = model.api ?: return
-        // `Resume As`: the profile named is kept through the questions that may come in between (its mode, a fork,
-        // another folder), each of which comes back here; asked afresh, what was named before is let go.
-        // Another profile is only named once the user said yes to taking the old context along (`contextTransfer`).
-        if (chosen == null && !fork && folder == null) resumeAs[s.id] = profile
-        val named = resumeAs[s.id]
-        if (s.mode == "bypass" && chosen == null) {
-            bypassResume = s
-            return
-        }
-        opening = s.id
-        try {
-            val mode = chosen ?: s.mode
-            val request = ResumeTerminalRequest(
-                harness = s.harness, cwd = s.cwd, agentSessionId = s.sessionId, title = s.title.ifEmpty { null },
-                mode = mode, fork = if (fork) true else null, profile = named, allowContextTransfer = if (named != null) true else null,
-            )
-            when (val outcome = api.resumeTerminal(folder?.let { request.continuing(it) } ?: request)) {
-                is ResumeOutcome.Started -> opened(outcome.terminal)
-                is ResumeOutcome.Existing -> opened(outcome.terminal)
-                is ResumeOutcome.Elsewhere -> elsewhere = Elsewhere(s, outcome.app ?: "其他程序", mode, folder)
-                is ResumeOutcome.FolderGone ->
-                    movedFolder = if (picking != null && folder != null) picking.picked(folder)
-                    else MovedFolder(s, outcome.cwd, outcome.alike, outcome.near, fork, mode)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            failure = e.message ?: e.javaClass.simpleName
-        } finally {
-            opening = null
-        }
-    }
-
-    /**
-     * `Continue As`: the Mac ends the running terminal and goes on with its session under `profile`, its old context
-     * along (a Bypass one in Auto); the new terminal takes its place and opens. One at a time, as `resume`.
-     */
-    suspend fun continueAs(t: TerminalInfo, profile: ProfileChoice) {
-        val api = model.api ?: return
-        val session = t.agentSessionId ?: return
-        if (opening != null) return
-        opening = session
-        try {
-            val request = ResumeTerminalRequest(
-                harness = t.harness, cwd = t.cwd, agentSessionId = session, title = t.name,
-                mode = if (t.mode == "bypass") "auto" else t.mode, profile = profile.id, allowContextTransfer = true, switchFrom = t.id,
-            )
-            when (val outcome = api.resumeTerminal(request)) {
-                is ResumeOutcome.Started -> { model.terminals.remove(t.id); opened(outcome.terminal) }
-                is ResumeOutcome.Existing -> { model.terminals.remove(t.id); opened(outcome.terminal) }
-                is ResumeOutcome.Elsewhere -> failure = "The session is open in another program. Quit it there first."
-                is ResumeOutcome.FolderGone -> failure = "The session's folder is gone. Resume it from its earlier session and pick a folder."
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            failure = e.message ?: e.javaClass.simpleName
-        } finally {
-            opening = null
-        }
-    }
-
     private fun opened(t: TerminalInfo) {
         model.terminals.add(t)
         unfold(t.cwd)
@@ -640,12 +570,12 @@ fun TerminalsTab() {
         }
     }
     // A session to continue whose folder is gone: the sheet that picks another one.
-    val moved = state.movedFolder
+    val moved = state.resumes.movedFolder
     LaunchedEffect(moved) {
         if (moved == null) return@LaunchedEffect
-        state.movedFolder = null
+        state.resumes.movedFolder = null
         nav.present("movedfolder") {
-            MovedFolderSheet(moved) { folder -> state.scope.launch { state.resume(moved.session, fork = moved.fork, chosen = moved.mode, folder = folder, picking = moved) } }
+            MovedFolderSheet(moved) { folder -> state.resumes.inFolder(moved, folder) }
         }
     }
     // The sample screens that open a menu, a box or the search line, as a long press and its delete would.
@@ -664,14 +594,18 @@ fun TerminalsTab() {
             "terminalmenuprofile" -> firstSessions.firstOrNull { it.harness == "claude-code" }?.let { state.menu = state.sessionMenu(it, anchor) }
             // `Resume As` another profile, asked first (lead #4183).
             "terminalresumeprofile" -> firstSessions.firstOrNull { it.harness == "claude-code" }?.let {
-                state.contextTransfer = ContextTransfer(it, "abc123def0", "work", model.session)
+                state.resumes.resume(it, model.session, ProfileChoice(id = "abc123def0", name = "work"))
+            }
+            // As many profiles as a Mac keeps, two of the names alike to near their end (review #4195).
+            "terminalpickresumeprofilemany" -> firstSessions.firstOrNull { it.harness == "claude-code" }?.let { s ->
+                state.sessionMenu(s, anchor).actions.firstOrNull { it.label == "Resume As…" }?.run?.invoke()
             }
             // `Continue As` on a running Claude Code terminal (lead #4183): its menu, and the question.
-            "terminalmenucontinueprofile", "terminalpickcontinueprofile", "terminalcontinueprofile" -> store.list?.terminals?.firstOrNull { it.harness == "claude-code" && it.agentSessionId != null }?.let { t ->
+            "terminalmenucontinueprofile", "terminalpickcontinueprofile", "terminalpickcontinueprofilemany", "terminalcontinueprofile" -> store.list?.terminals?.firstOrNull { it.harness == "claude-code" && it.agentSessionId != null }?.let { t ->
                 val menu = state.terminalMenu(t, Rect(16 * density, 150 * density, 376 * density, 186 * density))
                 if (demoScreen == "terminalmenucontinueprofile") state.menu = menu
-                else if (demoScreen == "terminalpickcontinueprofile") menu.actions.firstOrNull { it.label == "Continue As…" }?.run?.invoke()
-                else model.terminals.profiles[t.harness]?.profiles?.firstOrNull { it.id != "default" }?.let { state.continueAs = ContinueAs(t, it, model.session) }
+                else if (demoScreen != "terminalcontinueprofile") menu.actions.firstOrNull { it.label == "Continue As…" }?.run?.invoke()
+                else model.terminals.profiles[t.harness]?.profiles?.firstOrNull { it.id != "default" }?.let { state.resumes.continueAs(t, model.session, it) }
             }
             "terminalsearch" -> state.query = "终端"
             "terminaldelete" -> state.deletingSession = first
@@ -727,13 +661,17 @@ fun TerminalsTab() {
     }
 
     // MARK: boxes
+    // Only over the Mac they are about (review #4116, #4185): after a switch they are let go.
+    val session = model.session
+    val resumes = state.resumes
+    LaunchedEffect(session) { state.keepTo(session) }
     PixelBoxEffect(state.menu, onDismiss = { state.menu = null }) { m -> PixelBox(head = m.head, cancel = null, actions = m.actions, anchor = m.anchor, width = m.width) }
-    PixelBoxEffect(state.bypassResume, onDismiss = { state.bypassResume = null }) { s ->
+    PixelBoxEffect(resumes.bypass?.takeIf { it.turn == session }, onDismiss = { resumes.bypass = null }) { r ->
         PixelBox(
-            head = "Bypass", tone = PixelBox.Tone.Amber, message = "「${s.displayTitle}」上次以 Bypass 运行。$bypassNote",
+            head = "Bypass", tone = PixelBox.Tone.Amber, message = "「${r.title}」上次以 Bypass 运行。$bypassNote",
             actions = listOf(
-                PixelBox.Action("Auto") { state.scope.launch { state.resume(s, chosen = "auto") } },
-                PixelBox.Action("Bypass", PixelBox.Action.Role.Primary) { state.scope.launch { state.resume(s, chosen = "bypass") } },
+                PixelBox.Action("Auto") { resumes.inMode(r, "auto") },
+                PixelBox.Action("Bypass", PixelBox.Action.Role.Primary) { resumes.inMode(r, "bypass") },
             ),
         )
     }
@@ -749,31 +687,18 @@ fun TerminalsTab() {
             actions = listOf(PixelBox.Action("Delete", PixelBox.Action.Role.Primary) { state.deleteSessions(batch.sessions) }),
         )
     }
-    PixelBoxEffect(state.elsewhere, onDismiss = { state.elsewhere = null }) { e ->
+    PixelBoxEffect(resumes.elsewhere?.takeIf { it.resuming.turn == session }, onDismiss = { resumes.elsewhere = null }) { e ->
         PixelBox(
             head = "In Use", tone = PixelBox.Tone.Amber,
-            message = "「${e.session.displayTitle}」正在 ${e.app} 中运行。同一会话同时只能由一个程序写入。请先在 ${e.app} 中退出，或创建分支：新会话包含全部历史，原会话保持不变。",
-            actions = listOf(PixelBox.Action("Fork", PixelBox.Action.Role.Primary) { state.scope.launch { state.resume(e.session, fork = true, chosen = e.mode, folder = e.folder) } }),
+            message = "「${e.resuming.title}」正在 ${e.app} 中运行。同一会话同时只能由一个程序写入。请先在 ${e.app} 中退出，或创建分支：新会话包含全部历史，原会话保持不变。",
+            actions = listOf(PixelBox.Action("Fork", PixelBox.Action.Role.Primary) { resumes.fork(e.resuming) }),
         )
     }
-    // Only over the Mac they are about (review #4116): after a switch they are let go.
-    val session = model.session
-    LaunchedEffect(session) {
-        state.contextTransfer?.let { if (it.mac != session) state.contextTransfer = null }
-        state.continueAs?.let { if (it.mac != session) state.continueAs = null }
-    }
-    PixelBoxEffect(state.continueAs?.takeIf { it.mac == session }, onDismiss = { state.continueAs = null }) { c ->
+    PixelBoxEffect(resumes.ask?.takeIf { it.resuming.turn == session }, onDismiss = { resumes.ask = null }) { a ->
         PixelBox(
-            head = "Continue As ${c.profile.name}?", tone = PixelBox.Tone.Amber,
-            message = "Its old context goes along: messages, code, paths and tool output. The conversation's record moves to ${c.profile.name} and gets a new session ID; your working files stay as they are. This terminal ends, and what it is doing now is cut off. A Bypass session goes on in Auto.",
-            actions = listOf(PixelBox.Action("Continue", PixelBox.Action.Role.Primary) { state.scope.launch { state.continueAs(c.terminal, c.profile) } }),
-        )
-    }
-    PixelBoxEffect(state.contextTransfer?.takeIf { it.mac == session }, onDismiss = { state.contextTransfer = null }) { t ->
-        PixelBox(
-            head = "Resume As ${t.name}?", tone = PixelBox.Tone.Amber,
-            message = "Its old context goes along: messages, code, paths and tool output. The conversation's record moves to ${t.name} and gets a new session ID; your working files stay as they are.",
-            actions = listOf(PixelBox.Action("Continue", PixelBox.Action.Role.Primary) { state.scope.launch { state.resume(t.session, profile = t.profile) } }),
+            head = if (a.ends) "Continue As ${a.profile}?" else "Resume As ${a.profile}?", tone = PixelBox.Tone.Amber,
+            message = if (a.ends) "${SessionResumes.context} ${SessionResumes.ending}" else SessionResumes.context,
+            actions = listOf(PixelBox.Action("Continue", PixelBox.Action.Role.Primary) { resumes.goOn(a.resuming) }),
         )
     }
     RestartBoxes(state.restarts, session)
@@ -1161,7 +1086,7 @@ private fun SessionRowView(s: SessionSummary, last: Boolean, depth: Int, state: 
     val source = remember { MutableInteractionSource() }
     val held = source.collectIsPressedAsState().value
     val anchor = remember { Anchor() }
-    val opening = state.opening
+    val opening = state.resumes.opening?.id
     Row(
         modifier.fillMaxWidth().background(if (held || picking == true) Theme.raised else Color.Transparent)
             .padding(vertical = 8.dp).trackAnchor(anchor),
@@ -1202,7 +1127,7 @@ private fun SessionRowView(s: SessionSummary, last: Boolean, depth: Int, state: 
         }
         if (resumable && picking == null) {
             Box(
-                Modifier.clickable(enabled = opening == null, role = Role.Button) { state.scope.launch { state.resume(s) } }.padding(horizontal = 2.dp, vertical = 2.dp),
+                Modifier.clickable(enabled = opening == null, role = Role.Button) { state.resumes.resume(s, state.model.session) }.padding(horizontal = 2.dp, vertical = 2.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 if (opening == s.id) BrailleSpinner(color = Theme.secondaryInk)

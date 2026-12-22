@@ -46,6 +46,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role as SemanticsRole
 import androidx.compose.ui.semantics.isTraversalGroup
@@ -157,11 +158,9 @@ fun PixelBoxEffect(isPresented: Boolean, onDismiss: () -> Unit, make: () -> Pixe
 }
 
 private const val menuRow = 36
-/**
- * A menu's first line: up to three lines of small mono text and its padding (about what it comes to: it only decides
- * whether the menu goes under or over its anchor).
- */
-private const val menuHead = 58
+/** A menu's least distance from the screen's top and foot. */
+private const val menuTop = 60f
+private const val menuFoot = 40f
 
 /** The veil and the box, over the whole screen. */
 @Composable
@@ -179,8 +178,13 @@ private fun PixelBoxLayer(box: PixelBox, close: () -> Unit) {
             // The keyboard covers the foot of the screen: a menu that would open under it opens over its anchor (a reply
             // box's `+` sits right above the keys).
             val keys = WindowInsets.ime.getBottom(LocalDensity.current) / density
-            val origin = menuOrigin(box, anchor, maxWidth.value, maxHeight.value - keys, density)
-            Box(Modifier.offset(origin.first.dp, origin.second.dp)) { Menu(box, close) }
+            val room = maxHeight.value - keys
+            // As tall as it is, at most the screen's room (it scrolls then), and placed by that.
+            Box(Modifier.layout { measurable, constraints ->
+                val menu = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0, maxHeight = max(0f, (room - menuTop - menuFoot) * density).toInt()))
+                val (x, y) = menuOrigin(box, anchor, menu.height / density, maxWidth.value, room, density)
+                layout(constraints.maxWidth, constraints.maxHeight) { menu.place((x * density).toInt(), (y * density).toInt()) }
+            }) { Menu(box, close) }
         } else {
             // Clear of the screen's edges top and bottom too: a long message scrolls in the box, its buttons stay.
             Box(Modifier.fillMaxSize().padding(start = 22.dp, end = 28.dp, top = 24.dp, bottom = 24.dp), contentAlignment = Alignment.Center) { Confirm(box, close) }
@@ -189,12 +193,11 @@ private fun PixelBoxLayer(box: PixelBox, close: () -> Unit) {
 }
 
 /** Under the row, at the right (as the desktop's); over it when there is no room below. In dp. */
-private fun menuOrigin(box: PixelBox, anchor: Rect, width: Float, height: Float, density: Float): Pair<Float, Float> {
-    val rowsHeight = box.actions.size * menuRow + 2 + (if (box.head == null) 0 else menuHead)
+private fun menuOrigin(box: PixelBox, anchor: Rect, tall: Float, width: Float, height: Float, density: Float): Pair<Float, Float> {
     val x = max(12f, width - 28 - box.width.value)
     val minY = anchor.top / density
     val below = anchor.bottom / density + 4
-    val y = if (below + rowsHeight + 40 < height) below else max(60f, minY - 4 - rowsHeight)
+    val y = if (below + tall + menuFoot <= height) below else max(menuTop, minY - 4 - tall)
     return x to y
 }
 
@@ -222,7 +225,7 @@ private fun ClassicConfirm(box: PixelBox, close: () -> Unit) {
         if (box.head != null) {
             Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (box.tone != PixelBox.Tone.Plain) Box(Modifier.size(8.dp).background(toneColor(box.tone), CircleShape))
-                Text(box.head, color = Theme.ink, style = plain(16, FontWeight.SemiBold), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(box.head, color = Theme.ink, style = plain(16, FontWeight.SemiBold), maxLines = 8, overflow = TextOverflow.Ellipsis)
             }
         }
         if (box.message.isNotEmpty()) {
@@ -246,7 +249,7 @@ private fun PixelConfirm(box: PixelBox, close: () -> Unit) {
                     Modifier.fillMaxWidth().heightIn(min = 24.dp).background(toneColor(box.tone)).padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(box.head, color = if (box.tone == PixelBox.Tone.Plain) Theme.ink else Color.Black, style = mono(12), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(box.head, color = if (box.tone == PixelBox.Tone.Plain) Theme.ink else Color.Black, style = mono(12), maxLines = 8, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (box.message.isNotEmpty()) {
@@ -319,7 +322,8 @@ private fun MenuRows(box: PixelBox, close: () -> Unit) {
                 color = Theme.secondaryInk, style = code(11), maxLines = 3, overflow = TextOverflow.MiddleEllipsis,
             )
         }
-        for (a in box.actions) MenuRow(a, close)
+        // More of them than the screen holds scroll, under the first line (review #4195).
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { for (a in box.actions) MenuRow(a, close) }
     }
 }
 
@@ -332,10 +336,10 @@ private fun MenuRow(a: PixelBox.Action, close: () -> Unit) {
     val ink = if (classic) (if (destructive) Theme.failed else Theme.ink) else (if (pressed) Theme.base else if (destructive) Theme.failed else Theme.ink)
     val fill = if (!pressed) Color.Transparent else if (classic) Theme.raised else Theme.ink
     Row(
-        Modifier.fillMaxWidth().height(menuRow.dp).background(fill).clickable(source, null, role = SemanticsRole.Button) { close(); a.run() }.padding(horizontal = 12.dp),
+        Modifier.fillMaxWidth().heightIn(min = menuRow.dp).background(fill).clickable(source, null, role = SemanticsRole.Button) { close(); a.run() }.padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(a.label, Modifier.weight(1f), color = ink, style = if (classic) plain(15) else mono(14), maxLines = 1, softWrap = false, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        Text(a.label, Modifier.weight(1f), color = ink, style = if (classic) plain(15) else mono(14))
         if (a.icon != null) {
             val flat = if (!classic) com.agentswitch.kit.design.PixelIcon.forSymbol(a.icon) else null
             if (flat != null) PixelIconView(flat, tier = com.agentswitch.kit.design.PixelIcon.Tier.Inline, color = ink)

@@ -33,7 +33,6 @@ import com.agentswitch.android.design.code
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.rememberBack
-import com.agentswitch.kit.api.SessionSummary
 import com.agentswitch.kit.support.PathDisplay
 
 /**
@@ -60,7 +59,7 @@ fun MovedFolderSheet(gone: MovedFolder, resume: (String) -> Unit) {
         ) {
             val missing = gone.missing?.let { "所选的 ${PathDisplay.short(it)} 也不存在。" } ?: ""
             Text(
-                "「${gone.session.displayTitle}」原来在 ${PathDisplay.short(gone.cwd)}，该文件夹可能已被移动、改名或删除。${missing}请选择一个文件夹，会话将在那里继续。",
+                "「${gone.title}」原来在 ${PathDisplay.short(gone.cwd)}，该文件夹可能已被移动、改名或删除。${missing}请选择一个文件夹，会话将在那里继续。",
                 color = Theme.secondaryInk, style = plain(15),
             )
             Column(verticalArrangement = Arrangement.spacedBy(Theme.Space.s)) {
@@ -80,19 +79,14 @@ fun MovedFolderSheet(gone: MovedFolder, resume: (String) -> Unit) {
 
 /** A session to continue whose folder is gone, and what the Mac offers in its place. */
 data class MovedFolder(
-    val session: SessionSummary,
+    val title: String,
     /** The folder it ran in. */
     val cwd: String,
     /** Folders of the same name the Mac knows; the nearest folder above `cwd` still there. */
     val alike: List<String>,
     val near: String?,
-    val fork: Boolean,
-    val mode: String?,
     /** A folder picked before that is missing too. */
-    val missing: String? = null,
-) {
-    val id: String get() = session.id
-
-    /** The same, after `folder` was picked and is missing too. */
-    fun picked(folder: String): MovedFolder = copy(missing = folder)
-}
+    val missing: String?,
+    /** What goes on once one is picked, on the Mac it was asked on. */
+    val resuming: Resuming,
+)
