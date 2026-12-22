@@ -94,13 +94,18 @@ it("another service's attachments, in the folder they share, are not this one's 
   const home = mkdtempSync(join(tmpdir(), "agentswitch-claims-"));
   roots.push(home);
   const mine = new AttachmentClaims(home);
-  mine.claim("aaaaaaaa");
-  mine.claim("../escape");
-  mine.claim("dddddddd");   // cleared by the system since
-  expect(sweepAttachments(dir, new Set(), { owns: (id) => mine.owns(id) })).toBe(1);
-  expect(existsSync(join(dir, "aaaaaaaa"))).toBe(false);
-  for (const theirs of ["bbbbbbbb", "cccccccc"]) expect(existsSync(join(dir, theirs))).toBe(true);
-  mine.claim("eeeeeeee");
-  mine.prune(dir, new Set(["eeeeeeee"]));
+  const at = (id: string) => join(dir, id);
+  mine.claim(at("aaaaaaaa"));
+  mine.claim(at("not-an-id"));
+  expect(mine.make(at("bbbbbbbb"))).toBe(false);   // already there: not made, so nobody's
+  for (const id of ["dddddddd", "eeeeeeee", "ffffffff"]) expect(mine.make(at(id))).toBe(true);
+  rmSync(at("dddddddd"), { recursive: true });   // cleared by the system since
+  rmSync(at("ffffffff"), { recursive: true });   // cleared, and another made by that name (review #4349)
+  mkdirSync(at("ffffffff"));
+  writeFileSync(join(at("ffffffff"), "other.txt"), "other");
+  expect(sweepAttachments(dir, new Set(["eeeeeeee"]), { owns: (folder) => mine.owns(folder) })).toBe(1);
+  expect(existsSync(at("aaaaaaaa"))).toBe(false);
+  for (const stays of ["bbbbbbbb", "cccccccc", "eeeeeeee", "ffffffff/other.txt"]) expect(existsSync(at(stays))).toBe(true);
+  mine.prune(dir);
   expect(readdirSync(join(home, "attachments"))).toEqual(["eeeeeeee"]);
 });

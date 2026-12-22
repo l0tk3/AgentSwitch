@@ -3,8 +3,8 @@
  *  ended, and what earlier daemons left (terminals that ended with a daemon, or before this was done: 241 folders on
  *  one Mac in five weeks) is swept once at start. A held terminal waiting to be taken up (`meta.json`) is never touched. */
 
-import { lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { StorageTerminalRules } from "../files/storage.js";
 import { pictureType } from "../sessions/record.js";
 
@@ -66,51 +66,68 @@ export function attachmentsMayGo(folder: string, keep: ((folder: string) => bool
   return !holdsPictures(folder);
 }
 
-/** Which terminals' attachments are this service's own to delete: an empty file by the terminal's id under its home,
- *  written before the first file is put there. The folder itself is under the user's `$TMPDIR`, which every service of
- *  theirs shares: one started for a test took the running one's terminals for ended and deleted what the user had sent
- *  them (#4319, 2026-12-22). A folder with no such file is left to the system, which clears its temporary folder. */
+/** Which attachment folders are this service's own to delete: a file by the terminal's id under its home, holding which
+ *  folder it made (its inode and when it was made, so another of the same name later is not taken for it, review #4349).
+ *  The folders are under the user's `$TMPDIR`, which every service of theirs shares: one started for a test took the
+ *  running one's terminals for ended and deleted what the user had sent them (#4319, 2026-12-22). A folder that is not
+ *  known to be this one's is left to the system, which clears its temporary folder. */
 export class AttachmentClaims {
   private readonly dir: string;
   constructor(home: string) { this.dir = join(home, "attachments"); }
-  /** Throws when it cannot be written down: a folder nobody owns would stay unseen in Settings › Storage. */
-  claim(id: string): void {
-    if (!TERMINAL_ID.test(id)) return;
+  /** Makes `folder` (named by its terminal's id) and writes it down as this service's; false, and nothing written, when
+   *  something is already there. */
+  make(folder: string): boolean {
+    mkdirSync(dirname(folder), { recursive: true, mode: 0o700 });
+    try { mkdirSync(folder, { mode: 0o700 }); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw err;
+    }
+    try { this.claim(folder); } catch { /* used all the same; the system clears it */ }
+    return true;
+  }
+  /** A folder made for nothing: gone again, and forgotten, if it is empty. */
+  unmake(folder: string): void {
+    const file = this.file(folder);
+    try { rmdirSync(folder); if (file) rmSync(file, { force: true }); } catch { /* something came into it: it stays, as this service's */ }
+  }
+  /** What stands at `folder` now is this service's. */
+  claim(folder: string): void {
+    const file = this.file(folder), what = identity(folder);
+    if (!file || !what) return;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(this.dir, id), "", { mode: 0o600 });
+    writeFileSync(file, what, { mode: 0o600 });
   }
-  /** Taken back: no folder was made after all. */
-  release(id: string): void {
-    if (TERMINAL_ID.test(id)) rmSync(join(this.dir, id), { force: true });
+  owns(folder: string): boolean {
+    const file = this.file(folder), what = identity(folder);
+    if (!file || !what) return false;
+    try { return readFileSync(file, "utf8") === what; } catch { return false; }
   }
-  owns(id: string): boolean {
-    if (!TERMINAL_ID.test(id)) return false;
-    try { return lstatSync(join(this.dir, id)).isFile(); } catch { return false; }
-  }
-  /** Those whose folder is gone under `root` (deleted, or cleared by the system) are forgotten, but for the terminals
-   *  still here. */
-  prune(root: string, live: ReadonlySet<string>): void {
+  /** Those whose folder is gone under `root` (deleted, or cleared by the system), or is another by now, are forgotten. */
+  prune(root: string): void {
     let ids: string[];
     try { ids = readdirSync(this.dir).filter((n) => TERMINAL_ID.test(n)); } catch { return; }
-    for (const id of ids) {
-      if (live.has(id)) continue;
-      try { lstatSync(join(root, id)); } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") rmSync(join(this.dir, id), { force: true });
-      }
-    }
+    for (const id of ids) if (!this.owns(join(root, id))) rmSync(join(this.dir, id), { force: true });
   }
+  private file(folder: string): string | null {
+    const id = basename(folder);
+    return TERMINAL_ID.test(id) ? join(this.dir, id) : null;
+  }
+}
+
+function identity(path: string): string | null {
+  try { const st = lstatSync(path, { bigint: true }); return `${st.ino}:${st.birthtimeNs}`; } catch { return null; }
 }
 
 /** What was sent to terminals that are no more (`$TMPDIR/agentswitch-attach/<id>`: pictures and files of a reply). The
  *  folder goes when its terminal is deleted; one whose terminal ended with a daemon stayed. Not one whose terminal is
  *  live or held for a daemon to take up (`held`), nor one `attachmentsMayGo` keeps, nor one not this service's
  *  (`owns`, `AttachmentClaims`). */
-export function sweepAttachments(dir: string, live: ReadonlySet<string>, o: { readonly owns: (id: string) => boolean; readonly held?: (id: string) => boolean; readonly keep?: (folder: string) => boolean }): number {
+export function sweepAttachments(dir: string, live: ReadonlySet<string>, o: { readonly owns: (folder: string) => boolean; readonly held?: (id: string) => boolean; readonly keep?: (folder: string) => boolean }): number {
   let names: string[];
   try { names = readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && TERMINAL_ID.test(d.name)).map((d) => d.name); } catch { return 0; }
   let removed = 0;
   for (const id of names) {
-    if (!o.owns(id) || live.has(id) || o.held?.(id)) continue;
+    if (!o.owns(join(dir, id)) || live.has(id) || o.held?.(id)) continue;
     // A picture there that should have been kept and could not be: the folder stays for the next time.
     if (!attachmentsMayGo(join(dir, id), o.keep)) continue;
     try { rmSync(join(dir, id), { recursive: true, force: true }); removed += 1; } catch { /* left for the next start */ }
@@ -124,7 +141,7 @@ export function storageTerminalRules(home: string, keep: ((folder: string) => bo
   const terminals = join(home, "terminals");
   const claims = new AttachmentClaims(home);
   return {
-    ownsAttachments: (id) => claims.owns(id),
+    ownsAttachments: (folder) => claims.owns(folder),
     isId: (name) => TERMINAL_ID.test(name),
     hold: (id) => terminalHold(terminals, id),
     attachmentsMayGo: (folder) => attachmentsMayGo(folder, keep),

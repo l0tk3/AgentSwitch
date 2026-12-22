@@ -851,11 +851,11 @@ export async function serve(cfg: DaemonConfig): Promise<{ daemon: Daemon; close:
         const sessions = daemon.sessions;
         const claims = new AttachmentClaims(cfg.home), attached = join(tmpdir(), "agentswitch-attach");
         sweepAttachments(attached, live, {
-          owns: (id) => claims.owns(id),
+          owns: (folder) => claims.owns(folder),
           held: (id) => heldTerminal(join(cfg.home, "terminals"), id),
           ...(sessions ? { keep: (folder: string) => sessions.keepPicturesIn(folder) } : {}),
         });
-        claims.prune(attached, live);
+        claims.prune(attached);
       }
     });
     console.error(`agentswitchd ${VERSION} listening on http://127.0.0.1:${info.port}  home=${cfg.home}`);

@@ -41,11 +41,11 @@ function setUp(o: Partial<StorageDeps> & { readonly noKeeper?: boolean } = {}) {
   // terminal's, a link out.
   file(join(attachRoot, "aaaaaaaa", "a.png"), 10);
   file(join(attachRoot, "ffffffff", "another-service.png"), 15);
-  for (const id of ["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee"]) new AttachmentClaims(home).claim(id);
   file(join(attachRoot, "bbbbbbbb", "b.png"), 20);
   file(join(attachRoot, "eeeeeeee", "e.png"), 25);
   file(join(attachRoot, "not-an-id", "c.png"), 30);
   symlinkSync(outside, join(attachRoot, "cccccccc"));
+  for (const id of ["aaaaaaaa", "bbbbbbbb", "cccccccc", "eeeeeeee"]) new AttachmentClaims(home).claim(join(attachRoot, id));
   // Uploads: one given up on, one just made, one that is not an upload's.
   file(join(home, "uploads", "0123456789ab", "old.txt"), 40);
   const old = new Date(Date.now() - STALE_UPLOAD_MS - 60_000);
@@ -138,8 +138,9 @@ describe("what may go", () => {
   });
 
   it("with no copies made here, leaves a folder with pictures and says why; one without goes (review #1188)", () => {
-    const { attachRoot, outside, place } = setUp({ noKeeper: true });
+    const { attachRoot, home, outside, place } = setUp({ noKeeper: true });
     file(join(attachRoot, "dddddddd", "notes.txt"), 5);
+    new AttachmentClaims(home).claim(join(attachRoot, "dddddddd"));
     const cleared = place("attachments").clear();
     expect(cleared.items).toBe(2);   // dddddddd, and the link (not what it points at)
     expect(existsSync(join(outside, "keep.bin"))).toBe(true);

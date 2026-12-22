@@ -123,8 +123,8 @@ export type StorageTerminalRules = {
   isId(name: string): boolean;
   hold(id: string): "held" | "free" | "unknown";
   attachmentsMayGo(folder: string): boolean;
-  /** Whether the attachments under that id are this service's: the folder they are in is every service's of the user. */
-  ownsAttachments(id: string): boolean;
+  /** Whether an attachments folder is this service's: the folder they are in is every service's of the user. */
+  ownsAttachments(folder: string): boolean;
 };
 
 export type StorageDeps = {
@@ -175,7 +175,7 @@ export function storagePlaces(d: StorageDeps): StoragePlace[] {
     });
     return { going, unsure };
   };
-  const attachments = () => orphansIn(realFolder(dirname(d.attachRoot), basename(d.attachRoot)), (id) => d.terminalRules.ownsAttachments(id));
+  const attachments = () => orphansIn(realFolder(dirname(d.attachRoot), basename(d.attachRoot)), (id) => d.terminalRules.ownsAttachments(join(d.attachRoot, id)));
   const terminalFiles = () => orphansIn(terminalsDir());
   const unsureLeft = (n: number): string => `${n} 个终端读不出是否还要接回，先没删`;
   const staleUploads = (): string[] => {
