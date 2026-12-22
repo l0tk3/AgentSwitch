@@ -163,4 +163,12 @@ describe("pi's lists", () => {
     expect(models(["→   gamma [demo]"]).options).toEqual([{ label: "gamma [demo]" }]);
     expect(models(["    alpha [demo]", "→   gamma [demo]"])).toMatchObject({ selected: 1, options: [{ label: "alpha [demo]" }, { label: "gamma [demo]" }] });
   });
+
+  it("are read whole on a very narrow screen: an empty row in a broken one, a path in Chinese (review #4273)", () => {
+    const list = (rows: string[], cols: number) => choicesOnScreen(["", " project extensions.", "", ...rows, "", " ↑↓ navigate  enter", " select  escape/ctrl+c", " cancel", "", "─".repeat(cols)], cols, "pi")!;
+    const refuse = list(["   Trust", "   Trust parent folder", "", " (/Users/test/Desktop/", " WorkSpace/Projects)", "   Trust (this session", " only)", " → Do not trust", "   Do not trust (this", " session only)"], 23);
+    expect(refuse.options.map((o) => o.label)).toEqual(["Trust", "Trust parent folder (/Users/test/Desktop/WorkSpace/Projects)", "Trust (this session only)", "Do not trust", "Do not trust (this session only)"]);
+    expect(refuse.selected).toBe(3);
+    expect(list([" → Trust", "   Trust parent folder (/Users/test/notes/工", " 作目录/第二层)", "   Do not trust"], 45).options[1]!.label).toBe("Trust parent folder (/Users/test/notes/工作目录/第二层)");
+  });
 });

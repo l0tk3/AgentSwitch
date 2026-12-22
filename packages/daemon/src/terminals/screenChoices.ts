@@ -262,7 +262,11 @@ const PI_SEARCH = /^>(?:\s|$)/u;
 const PI_FOOTER = /^\s*[~/]/u;
 const PI_FOOTER_ROWS = 4;
 /** The rows its line of keys takes on a narrow screen. */
-const PI_HINT_ROWS = 4;
+const PI_HINT_ROWS = 6;
+
+/** How many columns `text` takes: a wide letter (CJK, full-width) two. */
+const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/gu;
+const cells = (text: string): number => text.length + (text.match(WIDE)?.length ?? 0);
 
 /** A list of pi's: a question of its own or an extension's, its models. At the end of the screen a rule closes it, with
  *  nothing but the footer under that; over the rule its keys, on a narrow screen in several rows; over those, after what
@@ -280,17 +284,44 @@ function piList(lines: readonly string[], width: number): Found | null {
   if (keys - i > PI_HINT_ROWS || !TAKE_HINT.test(lines.slice(i + 1, keys + 1).map((l) => l.trim()).join(" "))) return null;
   const mark = lines.slice(0, i + 1).findLastIndex((l) => PI_MARK.test(l));
   if (mark < 0 || lines.slice(mark, i + 1).some((l) => RULE_ROW.test(l))) return null;
-  const own = (l: string | undefined): boolean => !!l?.trim() && !RULE_ROW.test(l) && !PI_COUNT_ROW.test(l);
-  let first = mark, last = mark;
-  while (first > 0 && own(lines[first - 1])) first -= 1;
-  while (last < i && own(lines[last + 1])) last += 1;
   const at = PI_MARK.exec(lines[mark]!)![1]!.length;
-  const rows: { marked: boolean; text: string; full: boolean }[] = [];
+  // Where the words of its rows begin; the models' leave room for the tick.
+  const words = lines[mark]!.slice(at + 1).search(/[^\s✓]/u) + at + 1;
+  const begins = (l: string): boolean => PI_MARK.test(l) || l.replace("✓", " ").search(/\S/u) === words;
+  const goesOn = (l: string): boolean => l.search(/\S/u) === at && !PI_MARK.test(l);
+  const own = (l: string | undefined): boolean => !!l?.trim() && !RULE_ROW.test(l) && !PI_COUNT_ROW.test(l) && (begins(l) || goesOn(l));
+  // A row broken over several may have an empty one in it (23 columns, review #4273): the list goes on past it.
+  const past = (from: number, step: 1 | -1): number => { let n = from; while (n > 0 && n < i && !lines[n]!.trim()) n += step; return n; };
+  let first = mark, last = mark;
+  for (;;) {
+    while (first > 0 && own(lines[first - 1])) first -= 1;
+    let top = past(first - 1, -1), row = false;
+    if (top < 0 || top === first - 1) break;
+    const from = top;
+    for (; top >= 0 && own(lines[top]); top -= 1) row ||= begins(lines[top]!);
+    if (!row) break;
+    first = from;
+  }
+  for (;;) {
+    while (last < i && own(lines[last + 1])) last += 1;
+    const next = past(last + 1, 1);
+    if (next > i || next === last + 1 || !own(lines[next])) break;
+    last = next;
+  }
+  const rows: { marked: boolean; text: string; room: number }[] = [];
   for (const line of lines.slice(first, last + 1)) {
-    const marked = PI_MARK.test(line), text = line.slice(at).replace(/^→/u, "").trim(), full = line.trimEnd().length >= width - 1;
-    if (marked || line.search(/\S/u) >= at + 2) rows.push({ marked, text: text.replace(PI_IN_USE, ""), full });
+    if (!line.trim()) { if (rows.length) rows[rows.length - 1]!.room = width; continue; }   // broken between words
+    const marked = PI_MARK.test(line), text = line.slice(at).replace(/^→/u, "").trim(), room = width - 1 - cells(line.trimEnd());
+    if (begins(line)) rows.push({ marked, text: text.replace(PI_IN_USE, ""), room });
     else if (!rows.length) return null;   // begins in the middle of a row: its top is off the screen
-    else { const row = rows[rows.length - 1]!; row.text += `${row.full ? "" : " "}${text}`; row.full = full; }
+    else {
+      // Broken inside a word only where the row was full (or had no room for the wide letter that came next) and the word
+      // is one no row would hold, or between wide letters; a word that would fit was carried over whole.
+      const row = rows[rows.length - 1]!, word = /\S*$/u.exec(row.text)![0] + /^\S*/u.exec(text)![0];
+      const inside = row.room < cells(text[0]!) && (cells(word) > width - 2 || cells(row.text.at(-1)!) > 1 || cells(text[0]!) > 1);
+      row.text += `${inside ? "" : " "}${text}`;
+      row.room = room;
+    }
   }
   if (rows.length > MAX_CHOICES || rows.filter((r) => r.marked).length !== 1) return null;
   const above = lines.slice(0, first).filter((l, n) => first - n > MAX_GAP || !PI_SEARCH.test(l));
