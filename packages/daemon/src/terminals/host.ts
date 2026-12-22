@@ -396,6 +396,9 @@ export type TerminalHostOptions = {
    *  an agent that does not, it is only told. `ok`: true when the main turn ended cleanly on `Stop` (separate from
    *  `takes` so safeguard fallback protection still clears when a sub-agent wait holds back `takes`, review #2888). */
   readonly mail?: (id: string, takes: boolean, ok?: boolean) => string | null;
+  /** A terminal's turn was stopped (Esc, a refusal the agent gave up on) with no result to tell of: what it was given
+   *  is dealt with all the same. Told before it rests: what comes for it then is new. */
+  readonly stopped?: (id: string) => void;
   /** A terminal's turn ended with these words of its agent's last (Claude Code's and Codex's end of turn say them):
    *  told before `mail`, which may give it more (a room posts them for it when it posted nothing; user #586). */
   readonly turnSaid?: (id: string, said: unknown) => void;
@@ -1517,7 +1520,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "stopped" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -1839,6 +1842,7 @@ export class TerminalHost {
       if (this.sessions.get(s.id) !== s || !stopped() || this.choicesNow(s) || workingOnScreen(this.screenTail(s.id, s.rows))) return;
       this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
       this.abortAutoRetry(s);
+      this.opts.stopped?.(s.id);
       this.workDone(s); this.setMainStatus(s, "idle");
     }, this.o.titleRestMs);
     s.titleRestTimer.unref();
@@ -2412,6 +2416,7 @@ export class TerminalHost {
         if (agentId) { this.clearSubagent(s, agentId); return null; }
         this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
         this.abortAutoRetry(s);
+        this.opts.stopped?.(s.id);
         this.workDone(s); this.setMainStatus(s, "idle");
         return null;
       }
@@ -3144,6 +3149,7 @@ export class TerminalHost {
       return true;
     }
     this.abortAutoRetry(s);
+    this.opts.stopped?.(s.id);
     this.workDone(s);
     this.setMainStatus(s, "idle");
     return true;

@@ -13,7 +13,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const until = async (get: () => boolean, ms = 8000) => { const end = Date.now() + ms; while (!get()) { if (Date.now() > end) throw new Error("timed out"); await sleep(10); } };
 
 async function atWork() {
-  const host = new TerminalHost({ launcher, idleAfterMs: 10_000_000, titleRestMs: 150 });
+  const stopped: string[] = [];
+  const host = new TerminalHost({ launcher, idleAfterMs: 10_000_000, titleRestMs: 150, stopped: (id) => stopped.push(id) });
   closers.push(() => host.closeAll());
   const { id } = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
   await until(() => host.screenTail(id, 20).join("\n").includes("fake agent ready"));
@@ -22,16 +23,18 @@ async function atWork() {
   let titled = 0;
   const title = async (words: string) => { titled += 1; host.write(id, `title ${words}\r`); await until(() => host.screenTail(id, 40).join("\n").split("\n").filter((l) => l === "titled").length >= titled); };
   await hook("UserPromptSubmit");
-  return { host, id, hook, title, status: () => host.get(id)!.status };
+  return { host, id, hook, title, stopped, status: () => host.get(id)!.status };
 }
 
 describe("a Claude Code turn stopped with Esc", () => {
   it("is over when its title goes from work to rest, with no result to tell of", async () => {
-    const { host, id, title, status } = await atWork();
+    const { host, id, title, status, stopped } = await atWork();
     await title("◐ Fix the login");
     await title("✳ Fix the login");
     await until(() => status() === "idle", 2000);
     expect(host.lastTurn(id)).toBeNull();
+    // A room's message it was on is dealt with (lead #4450).
+    expect(stopped).toEqual([id]);
   }, 20_000);
 
   it("goes on when the title does within the moment", async () => {

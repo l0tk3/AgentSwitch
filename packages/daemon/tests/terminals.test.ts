@@ -874,7 +874,8 @@ describe("terminal host", () => {
   });
 
   it("ends a Codex turn its hooks never end: an error (no Stop comes) and an interruption, as Codex says them on its screen (OSC 7501)", async () => {
-    const host = new TerminalHost({ launcher: fakeLauncher(() => "http://127.0.0.1:9", true) });
+    const stopped: string[] = [];
+    const host = new TerminalHost({ stopped: (id) => stopped.push(id), launcher: fakeLauncher(() => "http://127.0.0.1:9", true) });
     closers.push(() => host.closeAll());
     const info = await host.spawn({ harness: "codex", cwd: tmpdir() });
     await until(() => host.get(info.id)!.title === "fake agent");
@@ -902,6 +903,8 @@ describe("terminal host", () => {
     await hook("UserPromptSubmit");
     host.write(info.id, "state idle\r");
     await until(() => status() === "idle");
+    // A room's message it was on is dealt with (lead #4450).
+    expect(stopped).toEqual([info.id]);
     expect(host.lastTurn(info.id)).toMatchObject({ ok: false, line: "这一轮出错结束" });
 
     // One that waits on a permission, answered with Esc in Codex's own screen: `state=idle`, and Codex kills the hook.

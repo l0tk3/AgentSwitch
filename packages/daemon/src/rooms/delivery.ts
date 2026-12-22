@@ -101,12 +101,19 @@ export class RoomDelivery {
 
   constructor(private readonly o: DeliveryOptions) {}
 
-  /** A session's turn ended. What it was given before is dealt with; what waits for it now is the text to go on with
-   *  (null: nothing, it stops). */
-  atTurnEnd(terminal: string, takes = true): string | null {
+  /** A session's turn is over, whichever way (also stopped by the user, also one without the Kit): what it was given is
+   *  dealt with. Left as given, it would be given again to the terminal the session goes on in next (store.rebind;
+   *  lead #4450: a restart on a new version sent every member its last message once more). */
+  dealtWith(terminal: string): void {
     for (const { room, seat } of this.o.store.roomsOf(terminal)) {
       for (const [seq, of] of Object.entries(room.receipts)) if (of[seat.handle] === "delivered") this.o.store.setReceipt(room.id, Number(seq), seat.handle, null);
     }
+  }
+
+  /** A session's turn ended. What it was given before is dealt with; what waits for it now is the text to go on with
+   *  (null: nothing, it stops). */
+  atTurnEnd(terminal: string, takes = true): string | null {
+    this.dealtWith(terminal);
     // An agent that takes nothing at this moment is given what waits the other way, now that it rests.
     if (!takes) { queueMicrotask(() => this.look()); return null; }
     return this.take(terminal);
