@@ -148,6 +148,54 @@ class ProxyTests {
         assertEquals(JsonObject(mapOf("service" to JsonPrimitive("claude"), "scope" to JsonPrimitive("all"))), body(8))
     }
 
+    /** Several subscriptions (docs/clash-v0.md §10): read as the Mac lists them, and each call as the service takes it. */
+    @Test
+    fun testSeveralSubscriptionsAreReadAndChanged() = runTest {
+        val old = decodeClash()
+        assertFalse(old.keepsSeveral)
+        assertNull(old.table)
+        assertFalse(old.ownRules)
+        val subscriptions = """[{"id":"0","kind":"link","name":"Main","host":"sub.example","updatedAt":1,"nodes":2,"providers":[],"hours":24},
+            {"id":"3f9a12c0","kind":"file","name":"spare.yaml","updatedAt":2,"nodes":1,"providers":[],"hours":0,"error":"没有取到"}]"""
+        val nodes = """[{"name":"A","sub":"0","type":"vless","off":false},{"name":"b","sub":"0","type":"ss","off":true},{"name":"A · spare.yaml","sub":"3f9a12c0","type":"trojan","off":false}]"""
+        val answer = JsonObject(KitJson.parseToJsonElement(clash).jsonObject + mapOf("together" to JsonPrimitive(true), "subscriptions" to KitJson.parseToJsonElement(subscriptions), "table" to KitJson.parseToJsonElement(nodes)))
+        val view = KitJson.decodeFromJsonElement(ClashView.serializer(), answer)
+        // Several: the rules are AgentSwitch's alone, whatever the switch kept says.
+        assertTrue(view.keepsSeveral && view.ownRules && !view.settings.ownRules)
+        assertEquals(listOf("sub.example", "File"), view.subscriptions?.map { it.origin })
+        assertEquals(listOf(true, false), view.subscriptions?.map { it.fetched })
+        assertEquals(listOf(24, 0), view.subscriptions?.map { it.hours })
+        val table = assertNotNull(view.table)
+        assertEquals(listOf("A · spare.yaml"), ClashText.filtered(table, "3f9a12c0", "").map { it.name })
+        assertEquals(listOf("b"), ClashText.filtered(table, null, " B ").map { it.name })
+        assertEquals(listOf("3 Nodes · 1 Off", "1 Node"), listOf(ClashText.nodeCount(3, 1), ClashText.nodeCount(1, 0)))
+
+        val transport = FakeTransport({ req, _ ->
+            (if (req.path == "/clash/delays") """{"delays":{"A":96,"b":null}}""" else answer.toString()).toByteArray() to httpResponse(req.url)
+        })
+        val api = api(transport)
+        api.addClashSubscription(link = "https://sub.example/a?token=s")
+        api.addClashSubscription(yaml = "proxies: []", name = "spare.yaml")
+        api.addClashSubscriptionVerge("Lbw7BJYzpand")
+        api.editClashSubscription("3f9a12c0", name = "Spare")
+        api.editClashSubscription("0", hours = 6)
+        api.updateClashSubscription("0")
+        api.removeClashSubscription("3f9a12c0")
+        api.setClashNode("A · spare.yaml", off = true)
+        assertEquals(mapOf("A" to 96, "b" to null), api.clashDelays())
+        assertEquals(
+            listOf("POST /clash/subscriptions", "POST /clash/subscriptions", "POST /clash/subscriptions", "PATCH /clash/subscriptions/3f9a12c0", "PATCH /clash/subscriptions/0",
+                "POST /clash/subscriptions/0/update", "DELETE /clash/subscriptions/3f9a12c0", "POST /clash/node", "POST /clash/delays"),
+            transport.requests.map { "${it.method} ${it.path}" },
+        )
+        fun body(n: Int) = transport.requests[n].jsonBody.toString()
+        assertEquals("""{"link":"https://sub.example/a?token=s"}""", body(0))
+        assertEquals("""{"name":"Spare"}""", body(3)) // only what is said goes
+        assertEquals("""{"hours":6}""", body(4))
+        assertEquals("""{"name":"A · spare.yaml","off":true}""", body(7))
+        assertEquals("""{"service":"any","scope":"all"}""", body(8))
+    }
+
     @Test
     fun testAMacThatKeepsProxiesToItselfShowsNothing() = runTest {
         for (status in listOf(403, 404)) {

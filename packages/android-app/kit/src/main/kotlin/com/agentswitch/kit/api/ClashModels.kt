@@ -274,6 +274,36 @@ data class ClashSource(
     val traffic: ClashTraffic? = null,
 )
 
+/**
+ * One of the subscriptions worked from (docs/clash-v0.md §10): a link or a file with its own name and its own interval.
+ */
+@Serializable
+data class ClashSubscription(
+    val id: String,
+    /** `link` or `file`. */
+    val kind: String,
+    val name: String,
+    val host: String? = null,
+    /** Ms since 1970. */
+    @Serializable(with = WholeNumber::class) val updatedAt: Long,
+    val nodes: Int,
+    val providers: List<ClashSourceProvider>,
+    val error: String? = null,
+    val traffic: ClashTraffic? = null,
+    /** Fetched again after this many hours; 0: only when asked. */
+    val hours: Int,
+) {
+    /** Where it comes from, in a word: a link's host, `File` for a file. */
+    val origin: String get() = if (kind == "link") (host ?: name) else "File"
+
+    /** There is something to fetch: a link, or a file that names node sets by link. */
+    val fetched: Boolean get() = kind == "link" || providers.isNotEmpty()
+}
+
+/** A node in the table of them all: its name as Clash has it, the subscription it is of, whether it is switched off. */
+@Serializable
+data class ClashNode(val name: String, val sub: String, val type: String, val off: Boolean)
+
 @Serializable
 data class ClashServiceState(
     /** Its two groups by the names they have in Clash. */
@@ -389,8 +419,15 @@ data class ClashView(
     val version: String? = null,
     val tun: Boolean? = null,
     val source: ClashSource? = null,
-    /** Every node of the subscription, by name. */
+    /** Every node that can be used, by name. */
     val nodes: List<String>,
+    /**
+     * Each subscription, every node of them with the ones switched off, and whether there are several (§10). null from
+     * a Mac that knows of one subscription alone (not yet updated).
+     */
+    val subscriptions: List<ClashSubscription>? = null,
+    val table: List<ClashNode>? = null,
+    val together: Boolean? = null,
     /** Clash Verge's own subscriptions, to import one. */
     val profiles: List<ClashProfile>,
     val settings: ClashSettings,
@@ -407,6 +444,12 @@ data class ClashView(
     /** null from a Mac from before §12. */
     val phone: ClashPhone? = null,
 ) {
+    /** The Mac keeps several subscriptions (§10); one that does not has the one, replaced or removed. */
+    val keepsSeveral: Boolean get() = subscriptions != null
+
+    /** The groups and the rules are AgentSwitch's alone: asked for, or there are several subscriptions. */
+    val ownRules: Boolean get() = settings.ownRules || together == true
+
     fun state(service: ClashService): ClashServiceState? = services[service.rawValue]
 
     fun state(template: ClashTemplate): ClashTemplateState? = templates[template.rawValue]
@@ -463,6 +506,21 @@ object ClashText {
 
     /** `1 h`, `24 h`; `Off` for never. */
     fun interval(hours: Int): String = if (hours == 0) "Off" else "$hours h"
+
+    /** `42 Nodes`, `1 Node`. */
+    fun nodes(count: Int): String = if (count == 1) "1 Node" else "$count Nodes"
+
+    /** `47 Nodes`, and how many are switched off when any is: `47 Nodes · 3 Off`. */
+    fun nodeCount(shown: Int, off: Int): String = nodes(shown) + if (off > 0) " · $off Off" else ""
+
+    /**
+     * What the table of nodes shows: one subscription's alone where one is picked (null: all), and those whose name has
+     * what is searched for, whatever its case.
+     */
+    fun filtered(table: List<ClashNode>, subscription: String?, search: String): List<ClashNode> {
+        val wanted = search.trim()
+        return table.filter { (subscription == null || it.sub == subscription) && it.name.contains(wanted, ignoreCase = true) }
+    }
 
     /** `169 Rules`, `1 Rule`. */
     fun rules(count: Int): String = if (count == 1) "1 Rule" else "$count Rules"

@@ -453,6 +453,19 @@ object DemoData {
                     "kind" to "link", "name" to "Mine", "host" to "sub.example.net", "updatedAt" to ago(5400), "nodes" to 42,
                     "providers" to emptyList<Any?>(), "traffic" to mapOf("used" to 13_207_024_435.0, "total" to 107_374_182_400.0, "expire" to 1_793_456_000_000.0),
                 ),
+                "together" to true,
+                "subscriptions" to listOf(
+                    mapOf(
+                        "id" to "0", "kind" to "link", "name" to "Mine", "host" to "sub.example.net", "updatedAt" to ago(5400), "nodes" to 7, "providers" to emptyList<Any?>(), "hours" to 24,
+                        "traffic" to mapOf("used" to 13_207_024_435.0, "total" to 107_374_182_400.0, "expire" to 1_793_456_000_000.0),
+                    ),
+                    mapOf("id" to "3f9a12c0", "kind" to "file", "name" to "spare.yaml", "updatedAt" to ago(260_000), "nodes" to 4, "providers" to emptyList<Any?>(), "hours" to 0),
+                ),
+                "table" to listOf(
+                    listOf("🇯🇵 日本家宽-01", "0", "vless"), listOf("🇯🇵 日本家宽-02", "0", "vless"), listOf("🇯🇵 日本-03", "0", "trojan"), listOf("🇺🇸 美国家宽-01", "0", "vless"),
+                    listOf("🇺🇸 美国-02", "0", "vless"), listOf("🇸🇬 新加坡-01", "0", "ss"), listOf("🇸🇬 新加坡-02", "0", "ss"), listOf("🇬🇧 英国-01", "3f9a12c0", "hysteria2"),
+                    listOf("🇩🇪 德国-01", "3f9a12c0", "hysteria2"), listOf("🇰🇷 韩国-01", "3f9a12c0", "ss"), listOf("🇯🇵 日本-03 · spare.yaml", "3f9a12c0", "ss"),
+                ).map { (name, sub, type) -> mapOf("name" to name, "sub" to sub, "type" to type, "off" to name.endsWith("spare.yaml")) },
                 "nodes" to listOf("🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇯🇵 日本-03", "🇺🇸 美国家宽-01", "🇺🇸 美国-02", "🇸🇬 新加坡-01", "🇸🇬 新加坡-02", "🇬🇧 英国-01", "🇩🇪 德国-01", "🇰🇷 韩国-01"),
                 "profiles" to listOf(mapOf("uid" to "Lbw7BJYzpand", "name" to "mine.yaml", "type" to "local"), mapOf("uid" to "Ro3yUVdr9kT1", "name" to "Other", "type" to "remote")),
                 "settings" to mapOf(
@@ -541,7 +554,7 @@ object DemoData {
 
     /** Where 设置 opens for a demo screen. */
     fun settingsPath(screen: String?): List<DemoSettingsRoute> = when (screen) {
-        "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource" -> listOf(DemoSettingsRoute.Clash)
+        "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes" -> listOf(DemoSettingsRoute.Clash)
         "proxybrowser" -> listOf(DemoSettingsRoute.ProxyBrowser)
         "proxyprofile" -> ownedProxyProfiles.firstOrNull()?.let { listOf(DemoSettingsRoute.ProxyProfile(it.first, it.second)) } ?: emptyList()
         "mac", "offlinemac" -> listOf(DemoSettingsRoute.Mac)

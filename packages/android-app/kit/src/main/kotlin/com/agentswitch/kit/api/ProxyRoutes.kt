@@ -10,6 +10,7 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 // Proxies from the phone (docs/clash-v0.md §9, docs/profiles-v0.md §4.2, docs/browser-v0.md §7.6): Clash Integration,
@@ -84,6 +85,41 @@ suspend fun AgentSwitchAPI.clashTemplate(template: ClashTemplate): ClashTemplate
 
 /** The DNS template's text as it is in use. */
 suspend fun AgentSwitchAPI.clashDNS(): ClashDNSText = get(listOf("clash", "dns"), ClashDNSText.serializer())
+
+// MARK: several subscriptions (docs/clash-v0.md §10)
+
+private fun subscriptions(vararg more: String) = listOf("clash", "subscriptions") + more
+
+/** One more subscription to work from: a link (kept by the Mac), a file's text, or one of Clash Verge's own. */
+suspend fun AgentSwitchAPI.addClashSubscription(link: String): ClashView =
+    send("POST", subscriptions(), mapOf("link" to link), stringMap, ClashView.serializer(), timeout = ClashText.fetchTimeout)
+
+suspend fun AgentSwitchAPI.addClashSubscription(yaml: String, name: String): ClashView =
+    send("POST", subscriptions(), mapOf("yaml" to yaml, "name" to name), stringMap, ClashView.serializer(), timeout = ClashText.fetchTimeout)
+
+suspend fun AgentSwitchAPI.addClashSubscriptionVerge(uid: String): ClashView =
+    send("POST", subscriptions(), mapOf("verge" to uid), stringMap, ClashView.serializer(), timeout = ClashText.fetchTimeout)
+
+/** A subscription's name, or how often it is fetched again: only what is given is sent. */
+suspend fun AgentSwitchAPI.editClashSubscription(id: String, name: String? = null, hours: Int? = null): ClashView {
+    val body = JsonObject(listOfNotNull(name?.let { "name" to JsonPrimitive(it) }, hours?.let { "hours" to JsonPrimitive(it) }).toMap())
+    return send("PATCH", subscriptions(id), body, JsonObject.serializer(), ClashView.serializer(), timeout = 20.seconds)
+}
+
+suspend fun AgentSwitchAPI.removeClashSubscription(id: String): ClashView =
+    perform("DELETE", subscriptions(id), emptyList(), null, ClashView.serializer(), timeout = 20.seconds)
+
+/** One subscription fetched again now. */
+suspend fun AgentSwitchAPI.updateClashSubscription(id: String): ClashView =
+    perform("POST", subscriptions(id, "update"), emptyList(), null, ClashView.serializer(), timeout = ClashText.fetchTimeout)
+
+/** A node is left out of everything from now on, or is back. */
+suspend fun AgentSwitchAPI.setClashNode(name: String, off: Boolean): ClashView =
+    send("POST", listOf("clash", "node"), JsonObject(mapOf("name" to JsonPrimitive(name), "off" to JsonPrimitive(off))), JsonObject.serializer(), ClashView.serializer(), timeout = 20.seconds)
+
+/** How long every node takes to answer, in ms (null: no answer), whatever it is used for. */
+suspend fun AgentSwitchAPI.clashDelays(): Map<String, Int?> =
+    send("POST", listOf("clash", "delays"), mapOf("service" to "any", "scope" to "all"), stringMap, ClashDelaysAnswer.serializer(), timeout = 30.seconds).delays
 
 // MARK: a profile's own proxy
 

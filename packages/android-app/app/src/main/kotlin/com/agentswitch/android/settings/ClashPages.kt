@@ -59,6 +59,8 @@ import com.agentswitch.kit.api.ClashService
 import com.agentswitch.kit.api.ClashTemplate
 import com.agentswitch.kit.api.ClashText
 import com.agentswitch.kit.api.ClashView
+import com.agentswitch.kit.api.addClashSubscription
+import com.agentswitch.kit.api.addClashSubscriptionVerge
 import com.agentswitch.kit.api.clashDNS
 import com.agentswitch.kit.api.clashTemplate
 import com.agentswitch.kit.api.setClashSource
@@ -224,7 +226,7 @@ private fun EditGlyph(glyph: String, label: String, enabled: Boolean, onClick: (
 
 /** The search field under the bar (the iPhone's `searchable`): a magnifier, the words, a clear mark. */
 @Composable
-private fun SearchField(query: String, onChange: (String) -> Unit) {
+internal fun SearchField(query: String, onChange: (String) -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(top = 6.dp).background(Theme.raised, lookShape(10.dp)).padding(horizontal = 10.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -327,6 +329,8 @@ internal fun ClashSourceSheet(clash: ClashModel) {
     var link by remember { mutableStateOf("") }
     var problem by remember { mutableStateOf<String?>(null) }
     val typed = link.trim()
+    // The Mac keeps several subscriptions (§10): this one is added; else it takes the place of the one there is.
+    val several = clash.view?.keepsSeveral ?: false
 
     fun use(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> ClashView) {
         clash.fetch(work)
@@ -337,7 +341,7 @@ internal fun ClashSourceSheet(clash: ClashModel) {
         if (uri != null) {
             model.scope.launch {
                 val read = withContext(Dispatchers.IO) { readYaml(context, uri) }
-                if (read == null) problem = "读不了这个文件，或者它超过 8 MB、不是文本" else use { it.setClashSource(yaml = read.first, name = read.second) }
+                if (read == null) problem = "读不了这个文件，或者它超过 8 MB、不是文本" else use { if (several) it.addClashSubscription(yaml = read.first, name = read.second) else it.setClashSource(yaml = read.first, name = read.second) }
             }
         }
     }
@@ -353,13 +357,13 @@ internal fun ClashSourceSheet(clash: ClashModel) {
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
                 )
             }
-            FormButton("Use Link", { use { it.setClashSource(link = typed) } }, enabled = typed.length >= 8)
+            FormButton(if (several) "Add Link" else "Use Link", { use { if (several) it.addClashSubscription(link = typed) else it.setClashSource(link = typed) } }, enabled = typed.length >= 8)
         }
         val profiles = clash.view?.profiles ?: emptyList()
         if (profiles.isNotEmpty()) {
             FormSection("From Clash Verge") {
                 profiles.forEachIndexed { i, profile ->
-                    FormRow(first = i == 0, onClick = { use { it.setClashSourceVerge(profile.uid) } }) {
+                    FormRow(first = i == 0, onClick = { use { if (several) it.addClashSubscriptionVerge(profile.uid) else it.setClashSourceVerge(profile.uid) } }) {
                         Text(profile.name, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(profile.type, color = Theme.secondaryInk, style = mono(12), maxLines = 1)
                     }

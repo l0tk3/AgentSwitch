@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -95,6 +96,8 @@ fun ClashScreen() {
                 "clashnodes" -> nav.push("clash:nodes:claude") { ClashNodesScreen(clash, ClashService.Claude) }
                 "clashtext" -> nav.push("clash:text:domestic") { ClashTextScreen(clash, ClashTemplate.Domestic) }
                 "clashsource" -> adding()
+                "clashsubscription" -> clash.view?.subscriptions?.firstOrNull()?.let { s -> nav.push("clash:sub:${s.id}") { ClashSubscriptionScreen(clash, s.id) } }
+                "clashallnodes" -> nav.push("clash:all") { ClashAllNodesScreen(clash) }
             }
         }
     }
@@ -123,7 +126,8 @@ fun ClashScreen() {
         val view = clash.view
         if (view != null) {
             StatusSection(view)
-            SubscriptionSection(clash, view, adding = adding, remove = { confirmRemove = true })
+            // A Mac that keeps several subscriptions (§10) lists them; one that does not has its one, as before.
+            if (view.keepsSeveral) SubscriptionsSection(clash, view, adding) else SubscriptionSection(clash, view, adding = adding, remove = { confirmRemove = true })
             if (view.source != null) {
                 for (service in ClashService.entries) {
                     ClashServiceSection(clash, view, service, anchor = if (service == ClashService.Openai) openaiAnchor else null)
@@ -180,18 +184,42 @@ private fun SubscriptionSection(clash: ClashModel, view: ClashView, adding: () -
     }
 }
 
-/** The iPhone's menu `Picker`: the interval at the right, a tap opens the choices by the row. */
+/** Every subscription a row that opens it, one to add another, and the table of all their nodes (§10). */
 @Composable
-private fun AutoUpdateRow(hours: Int, choose: (Int) -> Unit) {
+private fun SubscriptionsSection(clash: ClashModel, view: ClashView, adding: () -> Unit) {
+    val nav = LocalNav.current
+    val subscriptions = view.subscriptions ?: emptyList()
+    FormSection("Subscriptions") {
+        subscriptions.forEachIndexed { i, one ->
+            NavRow({ nav.push("clash:sub:${one.id}") { ClashSubscriptionScreen(clash, one.id) } }, first = i == 0) {
+                Text(one.name, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (one.error == null) ClashText.nodes(one.nodes) else "Not Updated", color = if (one.error == null) Theme.secondaryInk else Theme.waiting, style = mono(13), maxLines = 1)
+            }
+        }
+        FormButton("Add Subscription…", adding, first = subscriptions.isEmpty(), enabled = !clash.fetching)
+        val table = view.table ?: emptyList()
+        if (table.isNotEmpty()) NavRow({ nav.push("clash:all") { ClashAllNodesScreen(clash) } }) {
+            Text("All Nodes", color = Theme.ink, style = plain(16), maxLines = 1)
+            Text(ClashText.nodeCount(table.size, table.count { it.off }), Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+internal fun AutoUpdateRow(hours: Int, choose: (Int) -> Unit) =
+    MenuRow("Auto Update", ClashText.interval(hours), ClashSettings.updateHours.map { h -> ClashText.interval(h) to { choose(h) } })
+
+/** The iPhone's menu `Picker`: what is chosen at the right, a tap opens the choices by the row. */
+@Composable
+internal fun MenuRow(label: String, value: String, choices: List<Pair<String, () -> Unit>>, first: Boolean = false) {
     var bounds by remember { mutableStateOf(Rect.Zero) }
     var menu by remember { mutableStateOf<Rect?>(null) }
     PixelBoxEffect(menu, { menu = null }) { anchor ->
-        PixelBox(cancel = null, anchor = anchor, actions = ClashSettings.updateHours.map { h -> PixelBox.Action(ClashText.interval(h)) { choose(h) } })
+        PixelBox(cancel = null, anchor = anchor, actions = choices.map { (word, run) -> PixelBox.Action(word, run = run) })
     }
-    FormRow(Modifier.onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = { menu = bounds }) {
-        Text("Auto Update", color = Theme.ink, style = plain(16), maxLines = 1)
-        Spacer(Modifier.weight(1f))
-        Text(ClashText.interval(hours), color = Theme.secondaryInk, style = mono(13), maxLines = 1)
+    FormRow(Modifier.onGloballyPositioned { bounds = it.boundsInRoot() }, first = first, onClick = { menu = bounds }) {
+        Text(label, color = Theme.ink, style = plain(16), maxLines = 1)
+        Text(value, Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis)
         LookGlyph("▾", LookSymbol.ChevronDown, color = Theme.secondaryInk, size = 13)
     }
 }
@@ -205,10 +233,11 @@ private fun RulesSection(clash: ClashModel, view: ClashView) {
     FormSection(
         "Rules",
     ) {
-        SwitchRow("Only My Rules", settings.ownRules, { on -> clash.change { it.copy(ownRules = on) } }, first = true)
+        // With several subscriptions the groups and rules are AgentSwitch's alone (§10): on, and not to be turned off.
+        SwitchRow("Only My Rules", view.ownRules, { on -> clash.change { it.copy(ownRules = on) } }, first = true, enabled = view.together != true)
         for (template in ClashTemplate.entries) {
             // The domestic template is on while only these rules are: without it everything at home goes by Manual.
-            val held = template == ClashTemplate.Domestic && settings.ownRules
+            val held = template == ClashTemplate.Domestic && view.ownRules
             SwitchRow(
                 template.title, held || settings.templates[template].on,
                 { on -> clash.change { it.copy(templates = it.templates.with(template, it.templates[template].copy(on = on))) } },
@@ -226,7 +255,7 @@ private fun RulesSection(clash: ClashModel, view: ClashView) {
         }
         if (view.dns.on && view.dns.overridden) FormNote("Clash Verge 自己的“DNS 覆写”开着：内核用的是它那一份，这里的 DNS 不起作用", Theme.waiting)
         val group = view.defaultGroup
-        if (group != null && !settings.ownRules) {
+        if (group != null && !view.ownRules) {
             SwitchRow("Rename $group to Manual", settings.renameDefault, { on -> clash.change { it.copy(renameDefault = on) } })
         }
     }

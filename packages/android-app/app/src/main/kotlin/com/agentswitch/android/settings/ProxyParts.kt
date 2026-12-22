@@ -161,8 +161,10 @@ internal fun RightField(
 internal fun ChoiceMark(on: Boolean, box: Boolean) {
     if (LocalLook.current.isClassic) {
         if (box) {
+            // As large as its check grows with the text, or the check is cut off.
+            val side = with(androidx.compose.ui.platform.LocalDensity.current) { androidx.compose.ui.unit.TextUnit(18f, androidx.compose.ui.unit.TextUnitType.Sp).toDp() }
             Box(
-                Modifier.size(18.dp).clip(RoundedCornerShape(4.dp)).then(if (on) Modifier.background(Theme.signal) else Modifier.border(1.5.dp, Theme.secondaryInk, RoundedCornerShape(4.dp))),
+                Modifier.size(side).clip(RoundedCornerShape(4.dp)).then(if (on) Modifier.background(Theme.signal) else Modifier.border(1.5.dp, Theme.secondaryInk, RoundedCornerShape(4.dp))),
                 contentAlignment = Alignment.Center,
             ) { if (on) Text("✓", color = Theme.onFill, style = plain(12, androidx.compose.ui.text.font.FontWeight.Bold)) }
         } else {

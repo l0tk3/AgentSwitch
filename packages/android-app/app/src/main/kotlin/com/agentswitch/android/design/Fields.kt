@@ -65,6 +65,8 @@ fun PlainField(
     singleLine: Boolean = true,
     enabled: Boolean = true,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    /** The keyboard's own key (Done, Go); null: what it does by itself. */
+    onKeyboardAction: androidx.compose.foundation.text.input.KeyboardActionHandler? = null,
 ) {
     BasicTextField(
         state = state,
@@ -73,6 +75,7 @@ fun PlainField(
         textStyle = style.copy(color = Theme.ink),
         cursorBrush = SolidColor(Theme.signal),
         keyboardOptions = keyboardOptions,
+        onKeyboardAction = onKeyboardAction,
         lineLimits = if (singleLine) TextFieldLineLimits.SingleLine else TextFieldLineLimits.MultiLine(),
         decorator = TextFieldDecorator { inner ->
             Box {

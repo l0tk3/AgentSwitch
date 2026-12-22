@@ -70,8 +70,35 @@ class ClashModel(
     var checking by mutableStateOf(false)
         private set
 
+    /** How long every node took when all were tried, whatever they are used for; and that they are being tried. */
+    var allDelays by mutableStateOf<Map<String, Int?>>(emptyMap())
+        private set
+    var testingAll by mutableStateOf(false)
+        private set
+
     /** Something of the page's own is under way: a poll leaves it alone. */
-    val busy: Boolean get() = fetching || testing.isNotEmpty() || checking
+    val busy: Boolean get() = fetching || testing.isNotEmpty() || testingAll || checking || writing > 0
+
+    /** The changes sent, how many are on their way, and the latest whose answer is shown. */
+    private var sent = 0
+    private var writing = 0
+    private var shown = 0
+
+    /**
+     * What a change left on the Mac is shown, unless a later change's answer already is: two asked one after the other
+     * (nodes switched off in a row) may be answered in the other order.
+     */
+    private suspend fun write(work: suspend () -> ClashView) {
+        val mine = ++sent
+        writing += 1
+        try {
+            val now = work()
+            if (mine > shown) { shown = mine; view = now }
+            error = null
+        } finally {
+            writing -= 1
+        }
+    }
 
     suspend fun load() {
         val api = api
@@ -79,14 +106,21 @@ class ClashModel(
             if (demo) {
                 view = ClashDemo.view()
                 delays = ClashDemo.delays()
+                allDelays = delays[ClashService.Claude] ?: emptyMap()
                 checked = ClashDemo.checked()
                 loaded = true
             }
             return
         }
+        // A change on its way, or sent while this was read: what it leaves is shown, not what was there before it.
+        val before = sent
+        val still = writing == 0
         try {
-            view = api.clash()
-            error = null
+            val now = api.clash()
+            if (view == null || (still && sent == before)) {
+                view = now
+                error = null
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -110,10 +144,7 @@ class ClashModel(
     /** One call to the Mac; what it has afterwards is shown. */
     fun run(work: suspend (AgentSwitchAPI) -> ClashView) {
         val api = api ?: return
-        launchSaying {
-            view = work(api)
-            error = null
-        }
+        launchSaying { write { work(api) } }
     }
 
     /** The same for a call that fetches from the subscription service: said to be under way meanwhile. */
@@ -123,8 +154,7 @@ class ClashModel(
         fetching = true
         scope.launch {
             try {
-                view = work(api)
-                error = null
+                write { work(api) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -168,6 +198,24 @@ class ClashModel(
         }
     }
 
+    fun testAll() {
+        val api = api ?: return
+        if (testingAll) return
+        testingAll = true
+        scope.launch {
+            try {
+                allDelays = api.clashDelays()
+                error = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                say(e)
+            } finally {
+                testingAll = false
+            }
+        }
+    }
+
     fun check() {
         val api = api ?: return
         if (checking) return
@@ -200,7 +248,7 @@ class ClashModel(
             settings.copy(dns = settings.dns.copy(text = text))
         }
         return try {
-            view = api.saveClash(next)
+            write { api.saveClash(next) }
             null
         } catch (e: CancellationException) {
             throw e
