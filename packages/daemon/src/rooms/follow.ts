@@ -3,7 +3,7 @@
  *  so the seat keeps the agent's own session id while its terminal lives, and when that terminal is gone and the same
  *  session runs in another, the seat goes there by itself — nobody has to bring it back. */
 
-import type { RoomStore, SeatSession, SeatWas } from "./store.js";
+import type { RoomStore, Seat, SeatSession, SeatWas } from "./store.js";
 
 /** A terminal as the rooms need to know it. */
 export type Running = {
@@ -36,8 +36,14 @@ export function follow(store: RoomStore, running: readonly Running[]): string[] 
   const moved: string[] = [];
   for (const room of store.list()) {
     const taken = new Set(room.seats.flatMap((s) => (s.left === undefined && s.terminal ? [s.terminal] : [])));
-    for (const seat of room.seats) {
-      if (seat.kind !== "session" || seat.left !== undefined || !seat.terminal) continue;
+    const idOf = (s: Seat): string | null => s.session?.id ?? (s.terminal ? byId.get(s.terminal)?.session : null) ?? null;
+    const sits = room.seats.filter((s) => s.kind === "session" && s.left === undefined && s.terminal);
+    // Those known by their session first, whatever their place in the room: one known only by its name took the
+    // terminal of another's session, and that one's messages with it (review #4480).
+    const nameless = sits.filter((s) => !idOf(s));
+    const known = room.seats.filter((s) => s.kind === "session" && idOf(s));   // also of who left: still not another's
+    for (const seat of [...sits.filter((s) => idOf(s)), ...nameless]) {
+      if (!seat.terminal) continue;
       const now = byId.get(seat.terminal);
       if (now && !now.exited) {
         const session = sessionOf(now);
@@ -46,12 +52,16 @@ export function follow(store: RoomStore, running: readonly Running[]): string[] 
       }
       const free = alive.filter((t) => !taken.has(t.id) && t.was.agent === seat.was?.agent);
       // The same session, by its id: running again, or continued (not forked) in another terminal.
-      const id = seat.session?.id ?? now?.session ?? null;
+      const id = idOf(seat);
       let next = id ? free.find((t) => t.session === id || (t.resumedFrom === id && !t.forked)) : undefined;
-      // A seat taken before session ids were kept has only its agent and its name: taken when exactly one fits.
+      // A seat whose session was never said (kept before session ids were, or ended before it began) has only its agent
+      // and its name: moved when exactly one terminal fits it, no session of another seat's (nor a fork of one), and it
+      // is the only seat that terminal fits.
       if (!next && !id) {
-        const same = free.filter((t) => t.was.name === seat.was?.name);
-        if (same.length === 1) next = same[0];
+        const alike = (s: Seat): boolean => s !== seat && byId.get(s.terminal!)?.exited !== false && s.was?.agent === seat.was?.agent && s.was?.name === seat.was?.name;
+        const others = (t: Running): boolean => known.some((s) => s.was?.agent === t.was.agent && (idOf(s) === t.session || idOf(s) === t.resumedFrom));
+        const same = free.filter((t) => t.was.name === seat.was?.name && !others(t));
+        if (same.length === 1 && !nameless.some(alike)) next = same[0];
       }
       if (!next) continue;
       try {
