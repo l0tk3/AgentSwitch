@@ -11,7 +11,10 @@ import java.util.UUID
  */
 object PhoneStorage {
     enum class Part {
-        /** Files opened from the Mac or shared to another app (`agentswitch-files`; emptied at each start too). */
+        /**
+         * Files opened from the Mac or shared to another app (`agentswitch-files`; emptied at each start too), and a
+         * room's archive on its way to the Mac (`room-imports`), in use until it is sent.
+         */
         Files,
 
         /** The pages' last answers, shown at once and with no network ([ResponseCache], `responses`). */
@@ -23,7 +26,7 @@ object PhoneStorage {
 
     /** The folders of [part], under the app's cache directory. */
     fun folders(part: Part, caches: File): List<File> = when (part) {
-        Part.Files -> listOf(File(caches, "agentswitch-files"))
+        Part.Files -> listOf(File(caches, "agentswitch-files"), File(caches, "room-imports"))
         Part.Pages -> listOf(File(caches, "responses"))
         Part.Temporary -> listOf(File(caches, "record-pictures")) + caches.listFiles().orEmpty().filter { isAside(it.name) }
     }

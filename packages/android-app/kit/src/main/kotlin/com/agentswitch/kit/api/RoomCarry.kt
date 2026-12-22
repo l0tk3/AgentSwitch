@@ -1,5 +1,6 @@
 package com.agentswitch.kit.api
 
+import java.io.File
 import kotlinx.serialization.Serializable
 
 // A room carried to another node (user #328, #330; docs/chatroom-v0.md §13.5; the Mac's RoomCarry.swift): the whole of
@@ -16,7 +17,23 @@ data class RoomImported(val room: RoomSummary, val files: Int = 0, val missing: 
 /** The room as one zip archive (`GET /rooms/:id/export`), to be imported on another node or kept. */
 suspend fun AgentSwitchAPI.exportRoom(id: String): ByteArray = bytes(listOf("rooms", id, "export"))
 
-/** An archive made a new room on this node (`POST /rooms/import`); the room it came from is not touched. */
+/**
+ * An archive made a new room on this node (`POST /rooms/import`); the room it came from is not touched. Sent from the
+ * file as it is read, never whole in memory: the Mac takes up to [RoomCarry.maxArchive] (review #4395).
+ */
+suspend fun AgentSwitchAPI.importRoom(archive: File): RoomImported {
+    val endpoint = endpoints.endpoint()
+    val base = request("POST", endpoint, listOf("rooms", "import"), emptyList(), null, timeout = AgentSwitchAPI.fileSendTimeout)
+    try {
+        val (data, response) = transport.upload(base.copy(headers = base.headers + ("Content-Type" to "application/octet-stream")), archive) { }
+        return AgentSwitchAPI.decode(data, response, RoomImported.serializer())
+    } catch (error: APIError) {
+        if (error.isNetworkFailure) endpoints.reportFailure(endpoint)
+        throw error
+    }
+}
+
+/** The same, of a room just exported from another node ([exportRoom]). */
 suspend fun AgentSwitchAPI.importRoom(archive: ByteArray): RoomImported =
     perform("POST", listOf("rooms", "import"), emptyList(), archive, RoomImported.serializer(),
         timeout = AgentSwitchAPI.uploadTimeout, contentType = "application/octet-stream")
@@ -26,6 +43,9 @@ suspend fun AgentSwitchAPI.takeSeat(handle: String, room: String, terminal: Stri
     send("POST", listOf("rooms", room, "seats", handle, "terminal"), TakeSeatBody(terminal), TakeSeatBody.serializer(), TakenSeat.serializer()).seat
 
 object RoomCarry {
+    /** The most an archive may be (`MAX_ZIP`, the service's rooms/zip.ts). */
+    const val maxArchive = 1024L * 1024 * 1024
+
     /** `<name>.agentswitch-room.zip`, as the service names it: what a file name may not hold made a space. */
     fun archiveName(room: String): String {
         val clean = room.map { if (it in "/\\:*?\"<>|" || it.isISOControl()) ' ' else it }.joinToString("")

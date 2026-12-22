@@ -475,7 +475,15 @@ class RoomPageModel(
     val outbox: RoomOutbox? = null,
     /** The app's count of Mac changes as the room was opened: its members' terminals are of that Mac (review #4310). */
     val opened: Int = 0,
+    /** That count now. */
+    private val session: () -> Int = { opened },
 ) : RoomWriting {
+    /**
+     * Another Mac was chosen since the room was opened: what is asked of it here would go to a room there, one of the
+     * same name perhaps (review #4394). Asked where the Mac to send to has just been taken, before anything is sent.
+     */
+    private fun elsewhere(): Boolean = (session() != opened).also { if (it) error = "已经换到别的 Mac，没有发出" }
+
     private var read: RoomDetail? by mutableStateOf(detail)
     var detail: RoomDetail?
         get() = read
@@ -799,7 +807,7 @@ class RoomPageModel(
 
     /** Something done to the room or one of its seats, then the room read again; false and why when the Mac refuses. */
     suspend fun run(api: AgentSwitchAPI?, work: suspend (AgentSwitchAPI) -> Unit): Boolean {
-        if (api == null) return false
+        if (api == null || elsewhere()) return false
         return try {
             work(api)
             // What was done may be to an older message (deleted, taken back): the room read whole, as it is now.
@@ -820,7 +828,7 @@ class RoomPageModel(
      * again; those it could not be given to said in [error] (`没戳到 @ui：…`).
      */
     suspend fun poke(api: AgentSwitchAPI?, seq: Int) {
-        if (api == null || poking != null) return
+        if (api == null || poking != null || elsewhere()) return
         val waiting = waitingFor(seq).ifEmpty { return }
         poking = seq
         val missed = ArrayList<String>()
@@ -875,7 +883,7 @@ class RoomPageModel(
         detail?.receipts?.get(seq)?.filterValues { it == RoomReceipt.Sent || it == RoomReceipt.Queued }?.keys?.toList() ?: emptyList()
 
     suspend fun delete(api: AgentSwitchAPI?) {
-        if (api == null) return
+        if (api == null || elsewhere()) return
         try { api.deleteRoom(id); gone = true } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName }
     }
 

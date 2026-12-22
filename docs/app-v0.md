@@ -330,8 +330,8 @@ iPhone: AgentSwitch (SwiftUI)                        Mac: AgentSwitch.app (菜�
   - 下载文本文件原来每行切一次线程、报一次进度，600 KB 要 7 秒左右；现在攒够 64 KB 才写一次（`FileRoutes.downloadFile`），模拟器上不到 1 秒。文本还在路上时显示 `Loading`，不再先显示 `Open Preview`
   - 模拟器走过（临时服务、编的文件）：两种外观、320dp 加 200% 字号、613 KB 渲染后滚动、1.5 MB 只显示源文本。没在真机上试
 - **群聊的几处小项**（2026-12-22，lead #4183，gap 3.8 到 3.11、3.20，同 iPhone）
-  - Rooms 右上角 Import Channel：选一个导出的 zip，在当前这台 Mac 上建成新群并打开（`rooms/RoomImport.kt`）。一次一个；中途换 Mac 就不发、不提；发出后没收到回答写「可能已经导入」，不说失败。像素外观字号大时 Import 和 New 收进 `⋯`
-  - 群列表每行显示 ⚠ 等你处理的件数；Mentions 不再列会话之间自己聊的；群的 `⋯` 里写 `Notes ·`（有笔记）和 `Board · n`；名片上有 Reset Avatar，两种外观一起恢复，先问
+  - Rooms 右上角 Import Channel：选一个导出的 zip，在当前这台 Mac 上建成新群并打开（`rooms/RoomImport.kt`）。一次一个；中途换 Mac 就不发、不提；发出后没收到回答写「可能已经导入」，不说失败。归档先在 IO 线程抄进缓存的 `room-imports`，边抄边数，超过 1 GiB（服务的上限）就拒绝，再从文件流式上传，不整份进内存。选文件时 App 被系统关掉过，就不知道是给哪台 Mac 选的，不发，请用户再选。像素外观字号大时 Import 和 New 收进 `⋯`
+  - 群列表每行显示 ⚠ 等你处理的件数；Mentions 不再列会话之间自己聊的；群的 `⋯` 里写 `Notes ·`（有笔记）和 `Board · n`；名片上有 Reset Avatar，两种外观一起恢复，先问。群页里改群、改成员的操作都先核对还是打开时那台 Mac（`RoomPageModel.run`）
   - 顺手修的：列表里未读数和 Paused 原来停在行中间，现在靠右；菜单或确认框开着时按系统返回，原来连下面那一页也退了，现在只关框（`PixelBoxHost`）
 - **Clash 多订阅**（2026-12-22，lead #4183，同 iPhone 的 `ClashScreen.swift`，规则见 clash-v0 §10；`settings/ClashSubscriptions.kt`、`ClashModel.kt`）：Clash 页列出每份订阅和节点数，可加链接、文件或 Clash Verge 里的；每份一页，能改名、改自动更新间隔、立即更新、删除（先问）。All Nodes 是全部节点，按名字搜、按订阅筛、Test All 测速，点一下把单个节点关掉或打开。两份以上时 Only My Rules 锁定为开。旧 Mac 仍是原来的单订阅表单
   - 改动排队：上一个有了回答才发下一个，轮到时才按最新的设置改那一项；改之前就开始的轮询不会盖掉改动，较早按下的成功也不会清掉后来的失败

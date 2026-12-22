@@ -27,10 +27,12 @@ import com.agentswitch.android.design.plain
  */
 @Composable
 fun DispatchDeskTab() {
-    val store = LocalAppModel.current.rooms
+    val app = LocalAppModel.current
+    val store = app.rooms
     val desk = store.rooms.firstOrNull { it.desk }
     if (desk != null) {
-        key(desk.id) { RoomPage(desk.id, desk = true) }
+        // Another Mac's desk is another room, whatever its id.
+        key(desk.id, app.session) { RoomPage(desk.id, desk = true) }
         return
     }
     Column(Modifier.fillMaxSize().background(Theme.base)) {

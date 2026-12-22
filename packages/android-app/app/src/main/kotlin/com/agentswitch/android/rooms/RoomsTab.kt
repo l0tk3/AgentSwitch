@@ -93,8 +93,9 @@ fun RoomsTab() {
     // A channel held down: Pin to Top / Unpin (the Mac's right click, user #371). The service keeps it and orders the list.
     var held by remember { mutableStateOf<RoomSummary?>(null) }
     fun pin(room: RoomSummary, on: Boolean) {
+        val api = model.api ?: return
         scope.launch {
-            try { model.api?.updateRoom(room.id, pinned = on); store.refresh(model.api) }
+            try { api.updateRoom(room.id, pinned = on); store.refresh(api) }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { model.banner = e.message ?: e.javaClass.simpleName }
         }
@@ -126,18 +127,22 @@ fun RoomsTab() {
     // A room exported from a node, made a new room on this one; the Mac is the one shown as the picker was opened.
     val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val import = model.roomImport
-    var pickedOn by remember { mutableStateOf<Int?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val from = import.picked()
         val api = model.api
-        if (uri != null && api != null) import.start(
-            from = pickedOn ?: import.turn, name = com.agentswitch.android.terminals.nameAndSize(context, uri).first ?: "这个文件",
-            read = { withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw java.io.IOException("读不了这个文件") } },
-            send = { api.importRoom(it) }, refresh = { store.refresh(api) },
-        )
-        pickedOn = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (from == null || api == null) return@rememberLauncherForActivityResult import.unbound()
+        model.scope.launch {
+            val (name, size) = withContext(Dispatchers.IO) { com.agentswitch.android.terminals.nameAndSize(context, uri) }
+            import.start(
+                from = from, name = name ?: "这个文件",
+                read = { withContext(Dispatchers.IO) { RoomArchiveFile.take(java.io.File(context.cacheDir, "room-imports"), size) { context.contentResolver.openInputStream(uri) } } },
+                send = { api.importRoom(it) }, drop = RoomArchiveFile::drop, refresh = { store.refresh(api) },
+            )
+        }
     }
     // Some apps hand a zip out under a type of their own; what is no room's archive the Mac refuses.
-    fun importRoom() { pickedOn = import.turn; picker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }
+    fun importRoom() { import.pick(); picker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }
     LaunchedEffect(import.done) { import.done?.room?.let { open(it) } }
     PixelBoxEffect(import.done, { import.seen() }) { done ->
         PixelBox(if (done.room != null) "Imported" else "Import", if (done.room != null) PixelBox.Tone.Plain else PixelBox.Tone.Red, done.words, cancel = "OK", actions = emptyList())

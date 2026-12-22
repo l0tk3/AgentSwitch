@@ -7,6 +7,11 @@ import androidx.compose.runtime.setValue
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.RoomCarry
 import com.agentswitch.kit.api.RoomImported
+import com.agentswitch.kit.storage.PhoneStorage
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -31,39 +36,108 @@ class RoomImport(private val scope: CoroutineScope) {
         private set
     private var run = 0
 
+    /** Which Mac the open picker is for; null: none is open, or another Mac was chosen since (review #4394). */
+    private var picking: Int? = null
+
+    /** A picker is opened for the Mac shown. */
+    fun pick() { picking = turn }
+
+    /** What it was opened for, once; null when that is not known any more: what it picked is sent nowhere. */
+    fun picked(): Int? = picking.also { picking = null }
+
+    /** Something was picked, but for which Mac is not known: said, not guessed. */
+    fun unbound() { if (!busy) done = Done("没有导入：选文件的时候 App 重新打开过，或者换了 Mac。请再选一次。") }
+
     /** Another Mac. */
-    fun reset() { turn += 1; run += 1; busy = false; done = null }
+    fun reset() { turn += 1; run += 1; picking = null; busy = false; done = null }
 
     /** Read by the user. */
     fun seen() { done = null }
 
-    /** [read] the archive, named [name], and [send] it; [refresh] the list before what came of it is said. */
-    fun start(from: Int, name: String, read: suspend () -> ByteArray, send: suspend (ByteArray) -> RoomImported, refresh: suspend () -> Unit) {
+    /**
+     * [read] the archive, named [name], and [send] it; [refresh] the list before what came of it is said. What was read
+     * is let go by [drop], sent or not.
+     */
+    fun <A> start(from: Int, name: String, read: suspend () -> A, send: suspend (A) -> RoomImported, drop: (A) -> Unit = {}, refresh: suspend () -> Unit) {
         if (from != turn || busy) return
         val mine = ++run
         busy = true
         done = null
         scope.launch {
-            // Past this the Mac may have it, whatever is heard back.
-            var sending = false
-            val came = try {
-                val archive = read()
+            try {
+                val came = bring(name, read, send, drop) { run == mine } ?: return@launch
+                if (came.sent) refresh()
+                if (run == mine) done = came.done
+            } finally {
+                // Cancelled too: the next is not held up. One begun for another Mac since keeps its own.
+                if (run == mine) busy = false
+            }
+        }
+    }
+
+    private class Came(val done: Done, val sent: Boolean)
+
+    /** Null: another Mac was chosen ([still]). */
+    private suspend fun <A> bring(name: String, read: suspend () -> A, send: suspend (A) -> RoomImported, drop: (A) -> Unit, still: () -> Boolean): Came? {
+        // Past this the Mac may have it, whatever is heard back.
+        var sending = false
+        val done = try {
+            val archive = read()
+            try {
                 // Picked on one Mac, read as another was chosen: not sent.
-                if (run != mine) return@launch
+                if (!still()) return null
                 sending = true
                 val made = send(archive)
                 Done(RoomCarry.imported(made, at = null), made.room.id)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val lost = sending && (e is APIError.Transport && !e.unsent || e is APIError.Decoding || e is APIError.Http && e.status in 502..504)
-                Done(if (lost) "没有收到 Mac 的回答，$name 可能已经导入，请先看群列表再决定要不要重试。" else "导入 $name 失败：${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                drop(archive)
             }
-            if (run != mine) return@launch
-            if (sending) refresh()
-            if (run != mine) return@launch
-            busy = false
-            done = came
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val lost = sending && (e is APIError.Transport && !e.unsent || e is APIError.Decoding || e is APIError.Http && e.status in 502..504)
+            Done(if (lost) "没有收到 Mac 的回答，$name 可能已经导入，请先看群列表再决定要不要重试。" else "导入 $name 失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        return if (still()) Came(done, sending) else null
+    }
+}
+
+/** A picked archive copied into the app's cache, to be sent from there: a picker's stream may be anything, of any length. */
+object RoomArchiveFile {
+    /**
+     * [open]'s bytes in a file of its own in [dir], in use (PhoneStorage) until [drop]. No more than [limit] is taken,
+     * whatever [size] the picker's app gave (-1: none): it may be wrong. Blocking: on an IO thread.
+     */
+    fun take(dir: File, size: Long, limit: Long = RoomCarry.maxArchive, room: Long? = null, open: () -> InputStream?): File {
+        // What an import cut short left behind; one still being sent is in use and stays.
+        PhoneStorage.clear(listOf(dir))
+        if (size > limit) throw tooLarge(limit)
+        val file = File(dir, UUID.randomUUID().toString() + ".zip")
+        PhoneStorage.hold(file)
+        try {
+            dir.mkdirs()
+            if (size > (room ?: dir.usableSpace)) throw IOException("手机空间不够")
+            (open() ?: throw IOException("读不了这个文件")).use { from ->
+                file.outputStream().use { to ->
+                    val chunk = ByteArray(64 * 1024)
+                    var taken = 0L
+                    while (true) {
+                        val n = from.read(chunk)
+                        if (n < 0) break
+                        taken += n
+                        if (taken > limit) throw tooLarge(limit)
+                        to.write(chunk, 0, n)
+                    }
+                }
+            }
+            return file
+        } catch (e: Throwable) {
+            drop(file)
+            throw e
         }
     }
+
+    fun drop(file: File) { file.delete(); PhoneStorage.release(file) }
+
+    private fun tooLarge(limit: Long) = IOException("太大了（最多 ${limit / 1024 / 1024} MB）")
 }

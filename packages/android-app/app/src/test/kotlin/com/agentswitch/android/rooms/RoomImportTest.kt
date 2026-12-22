@@ -1,17 +1,29 @@
 package com.agentswitch.android.rooms
 
+import com.agentswitch.kit.api.APIEndpoint
 import com.agentswitch.kit.api.APIError
+import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.AvatarChoice
+import com.agentswitch.kit.api.EndpointKind
+import com.agentswitch.kit.api.FixedEndpoint
+import com.agentswitch.kit.api.HTTPRequest
+import com.agentswitch.kit.api.HTTPResponse
+import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.api.RoomAttentionItem
 import com.agentswitch.kit.api.RoomImported
 import com.agentswitch.kit.api.RoomSummary
+import com.agentswitch.kit.api.setSeatAvatar
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -74,6 +86,87 @@ class RoomImportTest {
         next.complete(Unit)
         settle()
         assertEquals("new", import.done?.room)
+    }
+
+    @Test
+    fun aPickerWhoseMacIsNotKnownSendsNothing() = run {
+        val import = RoomImport(this)
+        import.pick()
+        assertEquals(import.turn, import.picked())
+        // Once: and not after another Mac was chosen, nor in an app started again.
+        assertNull(import.picked())
+        import.pick()
+        import.reset()
+        assertNull(import.picked())
+        import.unbound()
+        assertNull(assertNotNull(import.done).room)
+    }
+
+    @Test
+    fun oneCutShortHoldsUpNoOther() = run {
+        val import = RoomImport(this)
+        var dropped = 0
+        import.start(import.turn, "a.zip", { throw CancellationException("read") }, { _: ByteArray -> made }) { }
+        settle()
+        assertFalse(import.busy)
+        import.start(import.turn, "a.zip", { byteArrayOf(1) }, { made }, { dropped += 1 }) { throw CancellationException("refresh") }
+        settle()
+        assertFalse(import.busy)
+        // Cut short after another Mac was chosen: the import begun there goes on.
+        val gate = CompletableDeferred<Unit>()
+        import.start(import.turn, "a.zip", { gate.await(); throw CancellationException("read") }, { _: ByteArray -> made }) { }
+        settle()
+        import.reset()
+        val next = CompletableDeferred<Unit>()
+        import.start(import.turn, "b.zip", { byteArrayOf(1) }, { next.await(); made }, { dropped += 1 }) { }
+        settle()
+        gate.complete(Unit)
+        settle()
+        assertTrue(import.busy)
+        next.complete(Unit)
+        settle()
+        assertFalse(import.busy)
+        assertEquals(2, dropped)
+    }
+
+    @Test
+    fun anArchiveIsTakenUpToTheLimitWhateverSizeIsSaid() {
+        val dir = java.nio.file.Files.createTempDirectory("imports").toFile()
+        try {
+            val whole = RoomArchiveFile.take(dir, size = -1, limit = 100_000) { ByteArray(100_000).inputStream() }
+            assertEquals(100_000, whole.length())
+            // One in use stays when the next is taken; let go, it is deleted.
+            fun refused(size: Long, room: Long? = null, open: () -> java.io.InputStream?) =
+                assertFailsWith<java.io.IOException> { RoomArchiveFile.take(dir, size, limit = 100_000, room = room, open = open) }.message.orEmpty()
+            assertTrue("太大了" in refused(-1) { ByteArray(100_001).inputStream() })
+            assertTrue("太大了" in refused(5) { ByteArray(100_001).inputStream() })
+            assertTrue("太大了" in refused(100_001) { error("not opened") })
+            assertTrue("空间不够" in refused(10, room = 9) { error("not opened") })
+            assertEquals("读不了这个文件", refused(-1) { null })
+            assertEquals(listOf(whole), dir.listFiles().orEmpty().toList())
+            RoomArchiveFile.drop(whole)
+            assertEquals(0, dir.listFiles().orEmpty().size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun whatIsAskedInARoomGoesToNoOtherMac() = run {
+        val asked = mutableListOf<String>()
+        val b = AgentSwitchAPI(endpoints = FixedEndpoint(APIEndpoint(host = "192.0.2.1", port = 4713, kind = EndpointKind.Lan)), token = "fake", transport = object : HTTPTransport {
+            override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> { asked += request.url; return "{}".toByteArray() to HTTPResponse(200) }
+            override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T = error("not used")
+        })
+        var session = 1
+        val model = RoomPageModel("r", opened = session, session = { session })
+        // Reset pressed on A; the coroutine runs when B is the one connected.
+        session += 1
+        assertFalse(model.run(b) { it.setSeatAvatar("r", "ada", AvatarChoice.Reset, AvatarChoice.Reset) })
+        model.delete(b)
+        assertEquals(emptyList(), asked)
+        assertFalse(model.gone)
+        assertNotNull(model.error)
     }
 
     @Test

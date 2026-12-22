@@ -1,5 +1,8 @@
 package com.agentswitch.kit
 
+import com.agentswitch.kit.api.APIError
+import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.FixedEndpoint
 import com.agentswitch.kit.api.RoomCarry
 import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomImported
@@ -7,15 +10,19 @@ import com.agentswitch.kit.api.RoomInfo
 import com.agentswitch.kit.api.RoomLife
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomSummary
+import com.agentswitch.kit.api.importRoom
 import com.agentswitch.kit.support.KitJson
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** A room carried to another node (room-export/phones-brief.md): `from`, the result's sentence, the brought members. */
 class RoomCarryTests {
+    private val lan = com.agentswitch.kit.api.APIEndpoint(host = "192.0.2.1", port = 4713, kind = com.agentswitch.kit.api.EndpointKind.Lan)
+
     @Test
     fun fromIsReadWhereItIsAndAbsentWhereNot() {
         val detail = KitJson.decodeFromString(RoomDetail.serializer(), """{"room":{"id":"r"},"seats":[
@@ -54,6 +61,29 @@ class RoomCarryTests {
             "已导入为新群“登录接口”。有 2 个附件在原节点上已经不在了。原来的成员保留名字和头像，还没有会话：点成员头像，给它换一个这个节点上的会话。",
             RoomCarry.imported(RoomImported(RoomSummary(id = "n", name = "登录接口"), files = 0, missing = 2), at = null),
         )
+    }
+
+    @Test
+    fun anArchiveIsSentFromItsFileOnce() = kotlinx.coroutines.test.runTest {
+        val file = java.io.File.createTempFile("room", ".zip").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        try {
+            var fails = false
+            val transport = FakeTransport({ req, _ -> if (fails) throw APIError.Transport("lost") else """{"room":{"id":"n","name":"a"},"files":1}""".toByteArray() to httpResponse(req.url) })
+            val api = AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = transport, token = "tok")
+            assertEquals("n", api.importRoom(file).room.id)
+            val sent = transport.requests.single()
+            assertEquals("POST", sent.method)
+            assertEquals("/rooms/import", sent.path)
+            assertEquals("application/octet-stream", sent.header("Content-Type"))
+            assertEquals("Bearer tok", sent.header("Authorization"))
+            assertEquals(listOf<Byte>(1, 2, 3), sent.body?.toList())
+            // The Mac may have made the room: not sent again.
+            fails = true
+            assertFailsWith<APIError.Transport> { api.importRoom(file) }
+            assertEquals(2, transport.requests.size)
+        } finally {
+            file.delete()
+        }
     }
 
     @Test
