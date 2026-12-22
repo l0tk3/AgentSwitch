@@ -293,7 +293,7 @@ describe("an Antigravity terminal", () => {
     const grey = (text: string, from: number, to = Infinity) => ({ text, dim: [...text].map(() => false), grey: [...text].map((_, i) => i >= from && i < to) });
     expect(agyInputEmpty([row("────"), grey(H, 3), row("────")])).toBe(true);
     expect(agyInputEmpty([grey(H, 2)])).toBe(true);
-    expect(agyInputEmpty([grey("> Plan mode: read-only (shift+tab to cycle)", 3)])).toBe(true);
+    expect(agyInputEmpty([grey("> Plan mode: research & plan only (shift+tab to cycle)", 3)])).toBe(true);
     expect(agyInputEmpty([row("────"), grey("> Accept-edits mode: file edits", 3), grey("auto-approved (shift+tab to cycle)", 0), row("────")])).toBe(true);
     // Words typed are a draft all the same: one letter (the cursor's place is no reason to pass it), the mode's own
     // words typed in bright, the hint with something typed after it or before it, and typed words that mention the mode.
@@ -311,6 +311,21 @@ describe("an Antigravity terminal", () => {
     expect(agyInputEmpty([row("────"), row(H, 2), row("────"), row("Orchestrator (Neon)")])).toBe(true);
     expect(agyInputEmpty([row("> Custom mode: my draft (shift+tab to cycle)")])).toBe(false);
     expect(agyInputEmpty([row("> xyz", 3)])).toBe(false);
+    // Only its own words, whole (review #4149): a letter typed before them or in place of their first, or another mode's.
+    expect(agyInputEmpty([grey("> A" + H.slice(2), 3)])).toBe(false);
+    expect(agyInputEmpty([grey("> Q" + H.slice(3), 3)])).toBe(false);
+    expect(agyInputEmpty([grey("> Custom mode: my draft (shift+tab to cycle)", 2)])).toBe(false);
+    // The box is read from its first row: a draft whose last line is a mark, or that has a line of dashes in it.
+    expect(agyInputEmpty([row("────"), row("> my draft"), row("  > "), row("────")])).toBe(false);
+    expect(agyInputEmpty([row("────"), row("> my draft"), row("  ────"), row("  > "), row("────")])).toBe(false);
+    expect(agyInputEmpty([row("────"), row(">"), row("  ────"), row("  my draft"), row("────")])).toBe(false);
+    // A message sent before, in rules of its own, is not the box.
+    expect(agyInputEmpty([row("────"), row("> sent before"), row("────"), row("  done"), row("────"), row(">"), row("────")])).toBe(true);
+    // Broken over rows anywhere, in the middle of a word too.
+    for (let w = 8; w < 70; w++) {
+      const parts = H.slice(2).match(new RegExp(`.{1,${w}}`, "gu"))!;
+      expect(agyInputEmpty([row("────"), ...parts.map((t, i) => grey((i ? "  " : "> ") + t, i ? 0 : 3)), row("────")])).toBe(true);
+    }
     expect(agyInputEmpty([row("Requesting permission for:"), row("   rm x")])).toBe(false);
   });
 });

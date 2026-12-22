@@ -173,58 +173,59 @@ export function agyRatingOnScreen(lines: readonly string[], statusLine?: string)
   return false;
 }
 
-/** What Antigravity shows in its empty input for the permission mode it is in — `Accept-edits mode: file edits
- *  auto-approved (shift+tab to cycle)`, `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)` — drawn
- *  faint: dim, or a grey that is not the terminal's dim (1.5.31; user #4120: a seat held back as 输入框里有字 with
- *  nothing typed). On a narrow screen it goes on in the rows under. */
-const AGY_MODE_HINT = /^[A-Z][A-Za-z-]* mode: .+\(shift\+tab to cycle\)$/u;
+/** What Antigravity shows in its empty input for the permission mode it is in, word for word (all there are in 1.5.31),
+ *  drawn faint: dim, or a grey that is not the terminal's dim (user #4120: a seat held back as 输入框里有字 with nothing
+ *  typed). Spaces are left out: on a narrow screen the words are broken over rows anywhere. */
+const AGY_MODE_HINTS: ReadonlySet<string> = new Set([
+  "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+  "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+  "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+  "Plan mode: research & plan only (shift+tab to cycle)",
+].map((hint) => hint.replace(/\s+/gu, "")));
 
-/** The rule over and under its input box. */
-const AGY_BOX_RULE = /^\s*[─━]{4,}\s*$/u;
+const AGY_MARK = /^(\s*)>(?:\s|$)/u;
 
-/** The input's words from `from` on `rows[i]` and the rows it goes on in (to the rule under the box), with which of
- *  their letters are faint (dim or grey). */
-function agyInputWords(rows: readonly ScreenRow[], i: number, from: number): { text: string; faint: boolean[] } {
-  let text = "";
-  const faint: boolean[] = [];
-  const take = (row: ScreenRow, start: number) => {
-    for (let x = start; x < row.text.length; x++) { text += row.text[x]; faint.push(Boolean(row.dim[x] || row.grey?.[x])); }
-  };
-  take(rows[i]!, from);
-  for (let j = i + 1; j < rows.length && j <= i + 3; j++) {
-    const row = rows[j]!;
-    if (AGY_BOX_RULE.test(row.text) || /^\s*>(?:\s|$)/u.test(row.text)) break;
-    text += " "; faint.push(true);
-    take(row, 0);
+/** The rule over or under the input box whose mark stands `indent` columns in: what is typed stands further in than the
+ *  box's edge, so a line of dashes in a draft is not one. */
+const agyBoxRule = (text: string, indent: number): boolean => { const m = /^(\s*)[─━]{4,}\s*$/u.exec(text); return !!m && m[1]!.length <= indent; };
+
+/** The input box's letters (no spaces), each with whether it is dim and whether it is faint (dim or grey); null when
+ *  its mark is not on the screen. The lowest row that begins with `>` is in the box, but may be a line of the draft:
+ *  the box begins at the first row under the rule over it, when that is a mark too. */
+function agyInputLetters(rows: readonly ScreenRow[]): { ch: string; dim: boolean; faint: boolean }[] | null {
+  let head = rows.length - 1;
+  while (head >= 0 && !AGY_MARK.test(rows[head]!.text)) head -= 1;
+  if (head < 0) return null;
+  for (let i = head - 1; i >= 0; i--) {
+    const m = AGY_MARK.exec(rows[i]!.text);
+    if (m && i > 0 && agyBoxRule(rows[i - 1]!.text, m[1]!.length)) {
+      // Closed before the lowest mark: another box (a message sent before), not this one.
+      if (!rows.slice(i + 1, head).some((r) => agyBoxRule(r.text, m[1]!.length))) head = i;
+      break;
+    }
   }
-  return { text, faint };
+  const mark = AGY_MARK.exec(rows[head]!.text)!;
+  const close = rows.findIndex((r, i) => i > head && agyBoxRule(r.text, mark[1]!.length));
+  const letters: { ch: string; dim: boolean; faint: boolean }[] = [];
+  for (let i = head; i < (close < 0 ? head + 1 : close); i++) {
+    const row = rows[i]!;
+    for (let x = i === head ? mark[0].length : 0; x < row.text.length; x++) {
+      if (row.text[x]!.trim()) letters.push({ ch: row.text[x]!, dim: Boolean(row.dim[x]), faint: Boolean(row.dim[x] || row.grey?.[x]) });
+    }
+  }
+  return letters;
 }
 
-/** Whether Antigravity's input line (`>`) is on screen and empty, has non-dim text typed in it, or is not visible. */
+/** Whether Antigravity's input (`>`) is on screen and empty, has non-dim text typed in it, or is not visible. */
 export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): InputState {
   // When the bottom rating prompt replaces the input box, do not scan up into prior `> user message` history as draft.
   if (agyRatingOnScreen(rows.map((r) => r.text), statusLine)) return "missing";
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i]!;
-    const m = /^\s*>(?:\s|$)/u.exec(row.text);
-    if (!m) continue;
-    // Its mode's hint, faint all but at most its first letter (where the cursor stands, drawn reversed): nothing typed.
-    // The same words typed in (not faint) are a draft.
-    const words = agyInputWords(rows, i, m[0].length);
-    const lead = words.text.search(/\S/u);
-    if (lead >= 0 && AGY_MODE_HINT.test(words.text.replace(/\s+/gu, " ").trim())) {
-      let bright = 0;
-      for (let x = lead + 1; x < words.text.length; x++) if (words.text[x]!.trim() && !words.faint[x]) bright += 1;
-      if (bright === 0) return "empty";
-    }
-    const typed = (r: ScreenRow, start: number) => { for (let x = start; x < r.text.length; x++) if (r.text[x]!.trim() && !r.dim[x]) return true; return false; };
-    if (typed(row, m[0].length)) return "draft";
-    // A draft of more lines: the box's other rows count too, when the rule that closes it is on the screen.
-    const end = rows.findIndex((r, j) => j > i && AGY_BOX_RULE.test(r.text));
-    if (end > 0 && rows.slice(i + 1, end).some((r) => typed(r, 0))) return "draft";
-    return "empty";
-  }
-  return "missing";
+  const letters = agyInputLetters(rows);
+  if (!letters) return "missing";
+  if (letters.every((l) => l.dim)) return "empty";
+  // Its mode's hint, faint but for at most its first letter (where the cursor stands, drawn reversed): nothing typed.
+  // The same words typed in (not faint) are a draft.
+  return AGY_MODE_HINTS.has(letters.map((l) => l.ch).join("")) && letters.slice(1).every((l) => l.faint) ? "empty" : "draft";
 }
 
 /** Its input line is on the screen and holds nothing typed: the last row that begins with its mark (`>`), with
