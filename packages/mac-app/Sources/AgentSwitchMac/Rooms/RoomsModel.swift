@@ -1769,6 +1769,8 @@ final class RoomsModel {
         var profile: String?
         var model: String?
         var effort: String?
+        /// Sent as the start request's `trust`: false, or nil for the service's own way.
+        var trust: Bool? = nil
     }
 
     /// The sessions asked for, started (permissions bypassed, as a session an admin brings in) and seated in `room`;
@@ -1777,7 +1779,7 @@ final class RoomsModel {
         var problems: [String] = []
         for one in fresh {
             do {
-                let made = try await client().createTerminal(NewTerminalRequest(harness: one.agent, cwd: one.folder, model: one.model, effort: one.effort, mode: "bypass", profile: one.profile))
+                let made = try await client().createTerminal(NewTerminalRequest(harness: one.agent, cwd: one.folder, model: one.model, effort: one.effort, mode: "bypass", profile: one.profile, trust: one.trust))
                 try await client().seat(terminal: made.id, in: room)
             } catch { problems.append("\(one.folder)：\(Self.say(error))") }
         }

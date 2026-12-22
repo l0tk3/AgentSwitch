@@ -66,10 +66,11 @@ public extension DaemonClient {
         return try await saveTrustedFolders(alone ? list.addingOnly(path) : list.adding(path))
     }
 
-    /// `GET /settings/trusted-folders/check?cwd=` (local only): is the folder trusted already, and may it be.
-    func trustCheck(_ cwd: String) async throws -> TrustCheck {
+    /// `GET /settings/trusted-folders/check?cwd=&harness=` (local only): is the folder trusted already, and may it be;
+    /// with the agent, whether it was trusted in that agent's own records too (`listed`).
+    func trustCheck(_ cwd: String, harness: String? = nil) async throws -> TrustCheck {
         var q = URLComponents()
-        q.queryItems = [URLQueryItem(name: "cwd", value: cwd)]
+        q.queryItems = [URLQueryItem(name: "cwd", value: cwd)] + (harness.map { [URLQueryItem(name: "harness", value: $0)] } ?? [])
         return try decode(TrustCheck.self, try await call("GET", "/settings/trusted-folders/check?\(q.percentEncodedQuery ?? "")"))
     }
 }
@@ -77,6 +78,45 @@ public extension DaemonClient {
 public struct TrustCheck: Codable, Equatable, Sendable {
     public let trusted: Bool
     public let allowed: Bool
+    /// Trusted by the user's word already, not only by being opened here; nil from a service before it said so.
+    public let listed: Bool?
+
+    public init(trusted: Bool, allowed: Bool, listed: Bool? = nil) {
+        self.trusted = trusted
+        self.allowed = allowed
+        self.listed = listed
+    }
+}
+
+/// The `Trust This Folder` box under a new session's folder (user #4186, lead #4188): ticked unless the user took
+/// the tick off; greyed where there is nothing to choose. The folder opened is trusted by the service unless the
+/// request says `trust: false`.
+public enum NewSessionTrust {
+    public enum Box: Equatable, Sendable {
+        /// Not shown: another node's folder, an agent that does not ask, or no folder.
+        case hidden
+        /// The user's to tick; also while the service has not said yet, so an untick is never lost to a slow answer.
+        case open
+        /// Ticked and greyed: on the list already.
+        case listed
+        /// Unticked and greyed, with why.
+        case refused(String)
+    }
+
+    public static let refusedText = "The home folder can't be trusted as a whole."
+
+    public static func box(remote: Bool, agent: String, folder: String, check: TrustCheck?) -> Box {
+        guard !remote, TrustChoice.asks(agent), !folder.isEmpty else { return .hidden }
+        guard let check else { return .open }
+        if !check.allowed { return .refused(refusedText) }
+        if check.listed == true { return .listed }
+        return .open
+    }
+
+    /// What the start request carries: `false` only where the box could be unticked and was; nil otherwise.
+    public static func request(_ box: Box, ticked: Bool) -> Bool? {
+        box == .open && !ticked ? false : nil
+    }
 }
 
 /// What a new session's folder is asked about before the agent starts (user #463), in the order shown.

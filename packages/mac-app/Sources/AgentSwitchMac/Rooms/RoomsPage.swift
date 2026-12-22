@@ -161,6 +161,9 @@ private struct DeskOff: View {
 struct RoomsDemo {
     /// The design preview: what floats over the made-up room when it is drawn.
     @MainActor static var opens: RoomsModel.Sheet?
+    /// The folder typed in the new session's field, and what the service says of it.
+    @MainActor static var folder: String?
+    @MainActor static var trust: TrustCheck?
     #if DEBUG
     /// The stage of the design preview (user #368): a member's tab, a terminal, a file; made-up all.
     @MainActor static func stage(on model: RoomsModel, showing: String) {
@@ -1852,6 +1855,13 @@ private struct RoomSheet: View {
     @State private var query = ""
     @State private var said: [String: String] = [:]
     @State private var saidFor = ""
+    /// The folder's completion, as on the new-terminal panel (user #4186).
+    @State private var completion = PathCompleter()
+    /// `Trust This Folder` (lead #4188): ticked again for each session added; what the service said of the folder,
+    /// and the agent and folder it said it of.
+    @State private var trustTicked = true
+    @State private var trustCheck: TrustCheck?
+    @State private var trustCheckedFor = ""
     @Environment(\.interfaceLook) private var look
 
     private var title: String {
@@ -1945,11 +1955,12 @@ private struct RoomSheet: View {
                     Button { model.sheet = nil; model.deleting = true } label: { BracketLabel(word: "Dissolve…") }.buttonStyle(BracketButtonStyle(role: .destructive))
                 }
                 Spacer()
-                Button { model.sheet = nil } label: { BracketLabel(word: "Cancel", key: "esc") }.buttonStyle(BracketButtonStyle()).keyboardShortcut(.cancelAction)
-                Button { model.finish(name: name, topic: topic, picked: picked, fresh: starting) } label: {
+                // While folders are offered, Esc and ↩ are the list's (the field has the keyboard then).
+                Button { model.sheet = nil } label: { BracketLabel(word: "Cancel", key: "esc") }.buttonStyle(BracketButtonStyle()).keyboardShortcut(completion.shown ? nil : .cancelAction)
+                Button(action: create) {
                     BracketLabel(word: kind == .new ? "Create" : kind == .add ? "Add" : "Save", key: "↩")
                 }
-                .buttonStyle(BracketButtonStyle(role: .primary)).keyboardShortcut(.defaultAction).disabled(!ready)
+                .buttonStyle(BracketButtonStyle(role: .primary)).keyboardShortcut(completion.shown ? nil : .defaultAction).disabled(!ready)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -1958,7 +1969,35 @@ private struct RoomSheet: View {
         .roomFloat()
         .onAppear {
             if kind == .edit, let room = model.room { name = room.room.name; topic = room.room.topic }
+            if model.demo, let typed = RoomsDemo.folder { folder = typed }
         }
+    }
+
+    private func create() {
+        guard ready else { return }
+        model.finish(name: name, topic: topic, picked: picked, fresh: starting)
+    }
+
+    private var typedFolder: String { folder.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var trustKey: String { agent + "|" + typedFolder }
+
+    /// The box for the agent and the folder in the fields.
+    private var trustBox: NewSessionTrust.Box {
+        NewSessionTrust.box(remote: model.client().isRemote, agent: agent, folder: typedFolder, check: trustCheckedFor == trustKey ? trustCheck : nil)
+    }
+
+    /// What the service says of the folder typed, a moment after typing stops; this Mac's folders only.
+    private func checkTrust() async {
+        let key = trustKey, typed = typedFolder, agent = agent
+        guard !typed.isEmpty, TrustChoice.asks(agent), !model.client().isRemote else { return }
+        if model.demo { trustCheck = RoomsDemo.trust; trustCheckedFor = key; return }
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled else { return }
+        let got = try? await model.client().trustCheck(typed, harness: agent)
+        guard !Task.isCancelled, key == trustKey else { return }
+        trustCheck = got
+        trustCheckedFor = key
     }
 
     /// What is started on Create: the sessions added, and the one in the fields when it has a folder.
@@ -1968,7 +2007,8 @@ private struct RoomSheet: View {
     }
 
     private func filled(_ folder: String) -> RoomsModel.NewSession {
-        RoomsModel.NewSession(folder: folder, agent: agent, profile: chosenProfile, model: chosenModel, effort: chosenEffort)
+        RoomsModel.NewSession(folder: folder, agent: agent, profile: chosenProfile, model: chosenModel, effort: chosenEffort,
+                              trust: NewSessionTrust.request(trustBox, ticked: trustTicked))
     }
 
     /// The model picked for the agent, while the agent still lists it.
@@ -2001,18 +2041,28 @@ private struct RoomSheet: View {
                     }
                     if let id = one.model { Text([ModelName.display(id), one.effort?.capitalized].compactMap { $0 }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(1) }
                     Spacer(minLength: 4)
+                    if one.trust == false { Text("Not Trusted").mono(11.5).foregroundStyle(Look.faint).lineLimit(1) }
                     Button { fresh.removeAll { $0.id == one.id } } label: { LookGlyph(glyph: "×", symbol: "xmark", size: 12) }.buttonStyle(.plain).foregroundStyle(Look.ink2).help("Remove")
                 }
                 .padding(.horizontal, 4)
             }
             HStack(spacing: 8) {
-                RoomField(prompt: "~/Folder", text: $folder)
+                // Folders completed as they are typed (user #4186): Tab, ↑↓, ↩ and Esc as on the new-terminal panel.
+                PlainField(text: $folder, placeholder: "~/Folder", onSubmit: create,
+                           onCancel: { model.sheet = nil }, completion: completion)
+                    .onAppear { completion.client = { model.client() } }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .grounded(Look.raised, radius: Look.controlRadius)
+                    .framed(Look.line, radius: Look.controlRadius)
                 if !model.client().isRemote {
                     Button {
                         if let url = FolderPanel.choose(message: "选择新会话所在的文件夹。", startingAt: nil) { folder = url.path }
                     } label: { BracketLabel(word: "Choose…") }.buttonStyle(BracketButtonStyle(size: 12))
                 }
             }
+            PathCompletionList(completer: completion, text: folder) { folder = $0 }
+            trustLine
             HStack(spacing: 8) {
                 Picker("", selection: $agent) {
                     ForEach(TerminalListText.agents, id: \.id) { Text($0.name).tag($0.id) }
@@ -2044,8 +2094,9 @@ private struct RoomSheet: View {
                 }
                 Spacer(minLength: 4)
                 Button {
-                    fresh.append(filled(folder.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    fresh.append(filled(typedFolder))
                     folder = ""
+                    trustTicked = true
                 } label: { BracketLabel(word: "Add Another") }
                 .buttonStyle(BracketButtonStyle(size: 12))
                 .disabled(folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -2058,6 +2109,26 @@ private struct RoomSheet: View {
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder) else { return false }
             folder = isFolder.boolValue ? url.path : url.deletingLastPathComponent().path
             return true
+        }
+        .task(id: trustKey) { await checkTrust() }
+    }
+
+    /// `Trust This Folder` under the folder (lead #4188): this Mac's folders, for the agents that ask about one.
+    @ViewBuilder private var trustLine: some View {
+        let box = trustBox
+        if box != .hidden {
+            let on = box == .listed || (box == .open && trustTicked)
+            Button { trustTicked.toggle() } label: {
+                HStack(spacing: 8) {
+                    LookChoice(on: on, multi: true, size: 12.5).foregroundStyle(on && box == .open ? Color.signal : Look.ink2)
+                    Text("Trust This Folder").font(.system(size: 12.5)).foregroundStyle(box == .open ? Look.ink2 : Look.faint)
+                    if case .refused(let why) = box { Text(why).font(.system(size: 12)).foregroundStyle(Look.faint).lineLimit(1) }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(box != .open)
+            .help(box == .listed ? "You trusted this folder before." : box == .open ? "Unticked, the agent asks about the folder itself when it starts." : "")
         }
     }
 

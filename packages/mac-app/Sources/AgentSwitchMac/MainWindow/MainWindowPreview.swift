@@ -188,6 +188,22 @@ enum MainWindowPreview {
         }
     }
 
+    /// Add Sessions with a folder typed (user #4186): the trust box to tick, on the list already, and refused.
+    static func renderNewSession(model: AppModel, into directory: URL) async throws {
+        let look = InterfaceLook.current.isClassic ? "classic" : "pixel"
+        defer { RoomsDemo.opens = nil; RoomsDemo.folder = nil; RoomsDemo.trust = nil }
+        RoomsDemo.opens = .add
+        for (tail, folder, check) in [("open", "~/Desktop/demo", TrustCheck(trusted: true, allowed: true, listed: false)),
+                                      ("listed", "~/Desktop/demo", TrustCheck(trusted: true, allowed: true, listed: true)),
+                                      ("home", "~", TrustCheck(trusted: false, allowed: false, listed: false))] {
+            RoomsDemo.folder = folder
+            RoomsDemo.trust = check
+            for (shade, system) in [("light", NSAppearance(named: .aqua)), ("dark", NSAppearance(named: .darkAqua))] {
+                try await shot(model: model, page: .rooms, system: system, size: NSSize(width: 1180, height: 720), to: directory.appendingPathComponent("new-session-\(look)-\(tail)-\(shade).png"))
+            }
+        }
+    }
+
     static func renderRooms(model: AppModel, into directory: URL) async throws {
         let name = InterfaceLook.current.isClassic ? "main-rooms-classic" : "main-rooms"
         // The layouts side by side on a busy room (user #548), and two members answering while the user's message

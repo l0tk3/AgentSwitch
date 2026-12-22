@@ -297,9 +297,13 @@ public struct NewTerminalRequest: Encodable, Sendable, Equatable {
     /// The profile it starts under, by its id (`default`: the Mac's own); nil: the one last chosen for a new terminal
     /// (docs/profiles-v0.md §3.3).
     public let profile: String?
+    /// `false`: the folder is not trusted for it, so the agent asks itself (lead #4188); nil (not sent): the service's
+    /// own way, which trusts a folder opened here.
+    public let trust: Bool?
 
-    public init(harness: String, cwd: String, model: String? = nil, effort: String? = nil, mode: String? = nil, cols: Int? = nil, rows: Int? = nil, profile: String? = nil) {
+    public init(harness: String, cwd: String, model: String? = nil, effort: String? = nil, mode: String? = nil, cols: Int? = nil, rows: Int? = nil, profile: String? = nil, trust: Bool? = nil) {
         self.profile = profile
+        self.trust = trust
         self.harness = harness
         self.cwd = cwd
         self.model = model

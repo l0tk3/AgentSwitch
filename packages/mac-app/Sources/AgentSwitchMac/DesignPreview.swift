@@ -41,6 +41,11 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Keep Terminals Running) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "newsession" {
+                    try await MainWindowPreview.renderNewSession(model: model, into: directory)
+                    FileHandle.standardError.write(Data("design preview (a channel's new session) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "lights" {
                     // One settings window gone through every page, as a person does: where the window's lights and
                     // its content's top are on each (user #401: 红绿灯的位置不一致). The same on all, or it fails.
