@@ -61,7 +61,7 @@ data class RoomSettings(val safeguardRewind: SafeguardRewind = SafeguardRewind.S
         /** The sentence under it, for the way it is. */
         fun holdSays(on: Boolean): String =
             if (on) "Messages wait while an agent's input box has text you haven't sent."
-            else "Messages are typed in right away. Text you haven't sent goes out with them."
+            else "Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them."
     }
 }
 

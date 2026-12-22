@@ -54,7 +54,7 @@ class RoomSettingsTests {
     fun theWordsUnderTheSwitch() {
         assertEquals("Wait for Unsent Text", RoomSettings.holdWord)
         assertEquals("Messages wait while an agent's input box has text you haven't sent.", RoomSettings.holdSays(true))
-        assertEquals("Messages are typed in right away. Text you haven't sent goes out with them.", RoomSettings.holdSays(false))
+        assertEquals("Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them.", RoomSettings.holdSays(false))
         assertEquals(listOf("After Stop", "On Fallback"), RoomSettings.SafeguardRewind.entries.map { it.word })
     }
 }
