@@ -265,6 +265,30 @@ describe("Codex terminal companion", () => {
     expect(got).toEqual([["gpt-6-astra", "high"], ["gpt-6-sol", null]]);
   });
 
+  it("the TUI went to another session its hooks named: that one is followed, and only its model is taken (review #4591)", async () => {
+    let tell: ((method: string, params: Record<string, unknown>) => void) | undefined;
+    const { c, seen } = await companion(["th1", "th2"], { model: "gpt-6-sol" }, { resumed: (notify) => { tell = notify; } });
+    await c.start();
+    let on = "th1";
+    const got: unknown[] = [];
+    c.attach({ status: () => undefined, ask: async () => null, current: () => on, model: (model) => got.push(model) });
+    const followed = () => seen.filter((m) => m.method === "thread/resume").map((m) => m.params?.threadId);
+    const until = async (ok: () => boolean) => { for (const end = Date.now() + 6000; !ok() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20)); };
+    const changed = (threadId: string | undefined, model: string) => tell!("thread/settings/updated", { ...(threadId ? { threadId } : {}), threadSettings: { model } });
+    await until(() => followed().length === 1);
+    await new Promise((r) => setTimeout(r, 50));
+    changed(undefined, "whose?");
+    on = "th2";
+    changed("th1", "late");
+    await until(() => followed().length === 2);
+    await new Promise((r) => setTimeout(r, 50));
+    changed("th1", "later");
+    changed("th2", "gpt-6-astra");
+    await until(() => got.length > 0);
+    expect(followed()).toEqual(["th1", "th2"]);
+    expect(got).toEqual(["gpt-6-astra"]);
+  });
+
   it("a server that does not start leaves the TUI to run on its own", async () => {
     const c = new CodexCompanion({ binary: "/bin/codex", cwd: tmpdir(), env: {}, args: ["-m", "x"], dir: tmpdir(), serve: async () => { throw new Error("no such binary"); }, log: () => undefined });
     expect(await c.start()).toBeNull();

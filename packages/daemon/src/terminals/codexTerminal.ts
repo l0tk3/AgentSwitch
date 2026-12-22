@@ -242,7 +242,9 @@ export class CodexCompanion implements Companion {
       if (params.threadId !== undefined && params.threadId !== this.followed) return;
       if (method === "thread/settings/updated") {
         const now = (params.threadSettings ?? {}) as Json;
-        if (typeof now.model === "string") link.model?.(now.model, typeof now.effort === "string" ? now.effort : null);
+        // Only of the thread this client follows, and the hooks say the TUI is on: it may have gone to another since (review #4591).
+        const on = link.current?.() ?? this.followed;
+        if (typeof now.model === "string" && typeof params.threadId === "string" && params.threadId === on) link.model?.(now.model, typeof now.effort === "string" ? now.effort : null);
         return;
       }
       const piece = typeof params.delta === "string" ? params.delta : "";
@@ -255,7 +257,7 @@ export class CodexCompanion implements Companion {
       if (this.stopped) return;
       try {
         const rpc = await this.rpc();
-        const { thread } = await this.thread(rpc, null, 0);
+        const { thread } = await this.thread(rpc, link.current?.() ?? null, 0);
         if (thread && thread !== this.followed) {
           await rpc.request("thread/resume", { threadId: thread }, CALL_TIMEOUT_MS);
           this.followed = thread;

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { attachHeld, HoldError, specBytes, startHeld, type Holding } from "../src/terminals/held.js";
-import { endLeftHeld, TerminalHost, type Launcher, type TerminalEvent, type TerminalHostOptions } from "../src/terminals/host.js";
+import { endLeftHeld, goesOnWith, TerminalHost, type Launcher, type TerminalEvent, type TerminalHostOptions } from "../src/terminals/host.js";
 import { HOOK_SCRIPT } from "../src/terminals/launch.js";
 
 const FAKE = resolve(import.meta.dirname, "fixtures", "fakeTerminalAgent.mjs");
@@ -102,6 +102,23 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(exit).toMatchObject({ code: 3 });
     expect(existsSync(meta)).toBe(false);
     await until(() => !existsSync(kept.hold.socket));
+  });
+
+  it("the model it is on, and the one before a fallback, are known to the next daemon as well (review #4591)", async () => {
+    const a = host();
+    const ids: string[] = [];
+    for (const harness of ["codex", "claude-code"] as const) {
+      const { id } = await a.spawn({ harness, cwd: tmpdir(), model: "initial" });
+      const token = (a as unknown as { sessions: Map<string, { hookToken: string }> }).sessions.get(id)!.hookToken;
+      if (harness === "codex") await a.hook(id, token, { event: "UserPromptSubmit", payload: { session_id: "th1", model: "chosen", prompt: "go" } });
+      else await a.hook(id, token, { event: "PostModelSwitch", payload: { from_model: "claude-opus-5-5", to_model: "claude-opus-4-8", source: "auto" } });
+      ids.push(id);
+    }
+    a.closeAll();
+    const b = host();
+    expect(await b.restore()).toBe(2);
+    expect(ids.map((id) => goesOnWith(b.get(id)!).model)).toEqual(["chosen", "claude-opus-5-5"]);
+    expect(b.get(ids[1]!)!.modelNow).toBe("claude-opus-4-8");
   });
 
   it("output made while no daemon was there is not lost", async () => {

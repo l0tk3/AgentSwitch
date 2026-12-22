@@ -319,6 +319,8 @@ export type CompanionLink = {
   subagents?(list: readonly { readonly id: string; readonly type: string; readonly name: string }[]): void;
   /** What it is writing now, where the companion hears it (Codex's server, OpenCode's): null once it is not. */
   writing?(writing: Writing | null): void;
+  /** The session the terminal is on, as its hooks said last: null before any did. */
+  current?(): string | null;
   /** The model and the level the program is on, where the companion hears them change (Codex's server: `/model` typed
    *  in the terminal). */
   model?(model: string, effort: string | null): void;
@@ -531,6 +533,10 @@ export type KeptTerminal = {
   /** `programPrint` of the program when it started (absent in a meta.json written before 1.5.30). */
   readonly programPrint?: string | null;
   readonly effort: string | null;
+  /** The model it is on, and the one before a fallback, as its agent said last: said again only with its next turn, or
+   *  not at all (absent in a meta.json written before 1.5.30; review #4591). */
+  readonly modelNow?: string | null;
+  readonly modelBefore?: string | null;
   readonly customName: string | null;
   readonly givenName: string | null;
   readonly resumedFrom: string | null;
@@ -1703,7 +1709,8 @@ export class TerminalHost {
       session: (id) => { if (id && id !== s.agentSessionId) this.reported(s, id); },
       subagents: (list) => this.subagentsAre(s, list),
       writing: (w) => this.writes(s, w),
-      model: (model, effort) => { this.onModel(s, model); s.effort = effort; },
+      current: () => s.agentSessionId,
+      model: (model, effort) => { s.effort = effort; this.onModel(s, model); this.persist(s); },
       began: (session) => {
         if (s.agentSessionId && session !== s.agentSessionId) return;
         // The stream is behind the looks: this is the turn they saw end, not the next (review #4515).
@@ -1732,7 +1739,7 @@ export class TerminalHost {
     if (!hold || !s.hold) return;
     const kept: KeptTerminal = {
       v: 1, id: s.id, harness: s.harness, cwd: s.cwd, model: s.model, mode: s.mode, hookToken: s.hookToken, createdAt: s.createdAt,
-      cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, programPrint: s.programPrint, effort: s.effort, customName: s.customName, givenName: s.givenName,
+      cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, programPrint: s.programPrint, effort: s.effort, modelNow: s.modelNow, modelBefore: s.modelBefore, customName: s.customName, givenName: s.givenName,
       resumedFrom: s.resumedFrom, forked: s.forked, ...(s.attachedBg ? { attachedBg: true } : {}), agentSessionId: s.agentSessionId, ownSessionId: s.ownSessionId, sessionByHook: s.sessionByHook,
       profile: s.profile, browserKey: s.browserKey, given: s.given, hold: s.hold, companion: s.companion?.keep?.() ?? null,
     };
@@ -1796,7 +1803,7 @@ export class TerminalHost {
     await hold.restoring?.(kept);
     const held = await attachHeld(kept.hold, 0);
     const s = new Session(kept.id, kept.harness, kept.cwd, kept.model, kept.mode, kept.hookToken, kept.createdAt, kept.cols, kept.rows, this.o.scrollback);
-    s.hooks = kept.hooks; s.acp = kept.acp === true; s.program = kept.program; s.programPrint = kept.programPrint ?? null; s.effort = kept.effort; s.customName = kept.customName; s.givenName = kept.givenName;
+    s.hooks = kept.hooks; s.acp = kept.acp === true; s.program = kept.program; s.programPrint = kept.programPrint ?? null; s.effort = kept.effort; s.modelNow = kept.modelNow ?? null; s.modelBefore = kept.modelBefore ?? null; s.customName = kept.customName; s.givenName = kept.givenName;
     s.resumedFrom = kept.resumedFrom; s.forked = kept.forked; s.attachedBg = Boolean(kept.attachedBg); s.ownSessionId = kept.ownSessionId; s.sessionByHook = kept.sessionByHook;
     if (s.attachedBg) s.notices = [{ id: BG_ATTACH_NOTICE, text: BG_ATTACH_TEXT, at: this.o.now() }];
     s.profile = kept.profile; s.apiBaseUrl = kept.given.apiBaseUrl?.trim() || null; s.browserKey = kept.browserKey; s.given = kept.given; s.hold = kept.hold;
@@ -2017,7 +2024,7 @@ export class TerminalHost {
     // Nor does Grok (it has no hook for a change of model): the same. Grok keeps the choice as what its later sessions
     // start on, as Claude Code does; so its `/effort`.
     // (Antigravity's status line says which model it is on afterwards: `AgyStatus`. It keeps the choice as its default too.)
-    if ((s.harness === "pi" || s.harness === "grok") && s.modelNow !== model) { s.modelNow = model; s.emit({ type: "model", model }); }
+    if ((s.harness === "pi" || s.harness === "grok") ) this.onModel(s, model);
   }
 
   /** How long after one of Antigravity's commands is typed its Enter follows: while a command with something after it
@@ -2119,8 +2126,9 @@ export class TerminalHost {
     if (s.status !== "idle" || s.pending.size) throw new TerminalError("busy", "the agent is at work or waits for an answer");
     let now: { model: string; variant: string | null };
     try { now = await s.companion!.setModel!({ ...want, session: s.agentSessionId }); } catch (err) { throw new TerminalError("invalid", (err as Error).message); }
-    if (now.model !== s.modelNow) { s.modelNow = now.model; s.emit({ type: "model", model: now.model }); }
     s.effort = now.variant;
+    this.onModel(s, now.model);
+    this.persist(s);
   }
 
   /** What Claude Code offers as the next message, looked for once its screen has been still a moment: only while
@@ -2157,6 +2165,7 @@ export class TerminalHost {
     if (!model || model.length > 200 || model === s.modelNow) return;
     s.modelNow = model;
     s.emit({ type: "model", model });
+    this.persist(s);
   }
 
   private modeIs(s: Session, mode: string): void {
@@ -2312,7 +2321,8 @@ export class TerminalHost {
       if (p.source !== "auto") s.modelBefore = null;
       else if (s.modelBefore === null && fell) s.modelBefore = from;
       if (to === s.modelBefore) s.modelBefore = null;
-      if (to !== s.modelNow) { s.modelNow = to; s.emit({ type: "model", model: to }); }
+      this.onModel(s, to);
+      this.persist(s);   // the model before a fallback, too
       if (fell) this.opts.fellBack?.(s.id);
       return null;
     }
@@ -2575,7 +2585,7 @@ export class TerminalHost {
           const named = this.opts.modelNamed?.(s.harness, now.model) ?? null;
           const model = named?.model ?? now.model;
           if (named) s.effort = named.effort;
-          if (model !== s.modelNow) { s.modelNow = model; s.emit({ type: "model", model }); }
+          this.onModel(s, model);
         }
         if (now.state === "waiting") { s.attention = true; this.mainWaitingStarted(s); }
         else if (now.state === "working") { s.attention = false; this.setMainStatus(s, "working"); }
