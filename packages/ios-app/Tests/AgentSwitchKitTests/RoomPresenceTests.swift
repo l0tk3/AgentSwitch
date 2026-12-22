@@ -234,6 +234,35 @@ final class RoomPresenceTests: XCTestCase {
         XCTAssertEqual(cut.items.count, 40)
     }
 
+    /// A member just seated, nothing said to it yet: its session has no record, which is no fault (lead #4445).
+    func testASessionWithNothingSaidYetHasAnEmptyTurn() async throws {
+        func turn(_ status: Int, _ words: String, previous: TurnRead? = nil) async throws -> TurnRead {
+            let transport = FakeTransport { req, _ in (json(["error": words]), httpResponse(req.url, status: status)) }
+            let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4713, kind: .lan)), transport: transport, token: "tok")
+            return try await api.lastTurn(harness: "codex", session: "s1", previous: previous)
+        }
+        func fails(_ status: Int, _ words: String, previous: TurnRead? = nil, line: UInt = #line) async {
+            do { _ = try await turn(status, words, previous: previous); XCTFail("said nothing of it", line: line) }
+            catch { XCTAssertEqual(error as? APIError, .http(status: status, message: words), line: line) }
+        }
+        let none = try await turn(404, "no such session")
+        XCTAssertEqual(none, TurnRead(harness: "codex", session: "s1", items: [], cut: false))
+        let still = try await turn(404, "no such session", previous: none)
+        XCTAssertEqual(still, none, "read again, still nothing said")
+        let another = try await turn(404, "no such session", previous: TurnRead(harness: "codex", session: "s0", items: [RecordItem(id: "1", kind: .user)], cut: false))
+        XCTAssertEqual(another, none, "what was read was of the session before")
+        // Read before and gone since, and every other refusal, are said.
+        await fails(404, "no such session", previous: TurnRead(harness: "codex", session: "s1", items: [RecordItem(id: "1", kind: .user)], cut: false))
+        await fails(404, "not found")
+        await fails(500, "no such session")
+
+        // Something said to it: its turn.
+        let transport = FakeTransport { req, _ in (json(Self.page(req.url)), httpResponse(req.url)) }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4713, kind: .lan)), transport: transport, token: "tok")
+        let said = try await api.lastTurn(harness: "codex", session: "s1", previous: none, pageSize: 20)
+        XCTAssertEqual(said.items.count, 46)
+    }
+
     /// A record of one question, then 45 steps, served a page at a time as the Mac does (`limit`, `before`).
     nonisolated(unsafe) private static let items: [[String: Any]] = [["id": "0", "type": "answer", "ts": 1, "text": "before"], ["id": "1", "type": "user", "ts": 2, "text": "go"]]
         + (2...46).map { ["id": "\($0)", "type": "answer", "ts": $0 + 1, "text": "step \($0)"] }

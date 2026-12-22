@@ -220,10 +220,16 @@ public struct TurnRead: Sendable, Equatable {
 extension AgentSwitchAPI {
     /// A session's last turn: its record's last page, and the pages before it until what it was last asked is there —
     /// `RoomTurn.pages` at most. `previous`: the turn read last time; when the last page goes on from inside it, what
-    /// was read of it before is kept rather than read again.
+    /// was read of it before is kept rather than read again. A session just begun has no record until something is said
+    /// in it: an empty turn, not a fault (lead #4445); one that was read and is gone since is thrown.
     public func lastTurn(harness: String, session: String, previous: TurnRead? = nil, pageSize: Int = RoomTurn.pageSize,
                          pages: Int = RoomTurn.pages) async throws -> TurnRead {
-        var page = try await sessionRecord(harness: harness, id: session, limit: pageSize)
+        var page: SessionRecord
+        do {
+            page = try await sessionRecord(harness: harness, id: session, limit: pageSize)
+        } catch APIError.http(status: 404, message: "no such session") where previous?.isOf(harness: harness, session: session) != true || previous?.items.isEmpty == true {
+            return TurnRead(harness: harness, session: session, items: [], cut: false)
+        }
         if !page.items.contains(where: { $0.kind == .user }), let previous, previous.isOf(harness: harness, session: session),
            let first = page.items.first, let at = previous.items.firstIndex(where: { $0.id == first.id }) {
             // Kept within what one reading may hold, the card left open as long as it is (review #1225).
