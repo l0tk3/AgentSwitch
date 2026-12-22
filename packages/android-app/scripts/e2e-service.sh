@@ -28,6 +28,9 @@ BASE_ENV=(HOME="$WORK/home" USER="$USER" TMPDIR="$WORK/tmp" LANG="${LANG:-en_US.
 # SECRET_GATE_PUBLIC: an empty dir, so the CLI never finds an installed gate service's socket and works on the
 # throw-away home.
 GATE_ENV=("${BASE_ENV[@]}" PATH="$RUNTIME/python/bin:/usr/bin:/bin" SECRET_GATE_HOME="$WORK/sg-home" SECRET_GATE_PUBLIC="$WORK/no-gate-service")
+# Your own running Clash is out of its reach: the service finds the core by a path of the system's, whatever HOME is, and
+# would switch its groups.
+NO_CLASH='(version 1)(allow default)(deny file-read* file-write* network-outbound (subpath "/private/var/run/clash-verge-service"))'
 pids=()
 cleanup() {
   for pid in ${pids[@]+"${pids[@]}"}; do kill -INT "$pid" 2>/dev/null || true; done
@@ -51,13 +54,14 @@ if [ "${FAKE_AGENT:-0}" = "1" ]; then
   AGENT_ENV=(CLAUDE_BIN="$WORK/bin/claude" FAKE_HOOK_SCRIPT="$RUNTIME/daemon/dist/terminals/hookClient.js")
 fi
 
+env -i "${GATE_ENV[@]}" "$RUNTIME/python/bin/secret-gate" keygen >/dev/null
 env -i "${GATE_ENV[@]}" "$RUNTIME/python/bin/secret-gate" proxy --port "$GATE" >"$WORK/logs/gate.log" 2>&1 &
 pids+=($!)
 env -i "${BASE_ENV[@]}" PATH="/usr/bin:/bin:/usr/sbin:/sbin" ${AGENT_ENV[@]+"${AGENT_ENV[@]}"} \
   AGENTSWITCH_HOME="$WORK/as-home" AGENTSWITCH_PORT="$LOCAL" AGENTSWITCH_REMOTE=1 AGENTSWITCH_REMOTE_PORT="$REMOTE" \
   AGENTSWITCH_OPENCODE_PORT="$OPENCODE" AGENTSWITCH_EXECUTORS=echo AGENTSWITCH_ROUTER=echo AGENTSWITCH_REMOTE_NAME="${NAME:-E2E Mac}" \
   SECRET_GATE_HOME="$WORK/sg-home" SECRET_GATE_PUBLIC="$WORK/no-gate-service" SECRET_GATE_BIN="$RUNTIME/python/bin/secret-gate" SECRET_GATE_PROXY="http://127.0.0.1:$GATE" \
-  "$RUNTIME/node/bin/node" --no-warnings=ExperimentalWarning "$RUNTIME/daemon/dist/cli.js" serve >"$WORK/logs/daemon.log" 2>&1 &
+  /usr/bin/sandbox-exec -p "$NO_CLASH" "$RUNTIME/node/bin/node" --no-warnings=ExperimentalWarning "$RUNTIME/daemon/dist/cli.js" serve >"$WORK/logs/daemon.log" 2>&1 &
 pids+=($!)
 
 for _ in $(seq 1 120); do curl -sf "http://127.0.0.1:$LOCAL/healthz" >/dev/null && break; sleep 0.5; done

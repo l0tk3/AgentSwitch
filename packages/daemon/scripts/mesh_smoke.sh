@@ -10,7 +10,9 @@
 #
 # Every process here gets an environment built from nothing. A shell inside an AgentSwitch terminal carries the real
 # service's AGENTSWITCH_HOME, ports and gate settings; a `serve` that inherited them would run a second service on the
-# real state. The script stops if either service is not on
+# real state. A temporary folder of its own too: at its start the service deletes the attachments
+# ($TMPDIR/agentswitch-attach) of every terminal it does not know, and in the shared folder those are the real service's.
+# Nor may it reach the real Clash core, whose socket is found by user id, whatever HOME says. The script stops if either service is not on
 # its own throw-away state.
 set -u
 D="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,11 +22,13 @@ NODE_BIN="$(dirname "$(command -v node)")"
 # signal sent to it leaves that child running.
 RUN=("$NODE_BIN/node" --no-warnings=ExperimentalWarning --import tsx src/cli.ts)
 cd "$D"
+mkdir -p "$S/tmp" "$S/a/tmp" "$S/b/tmp"
+NO_CLASH='(version 1)(allow default)(deny file-read* file-write* network-outbound (subpath "/private/var/run/clash-verge-service"))'
 clean() {  # home local-port command…
   local home="$1" port="$2"; shift 2
-  env -i PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$S/$home" TMPDIR="${TMPDIR:-/tmp}" LANG=en_US.UTF-8 \
+  env -i PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$S/$home" TMPDIR="$S/$home/tmp" LANG=en_US.UTF-8 \
     AGENTSWITCH_HOME="$S/$home/state" AGENTSWITCH_PORT="$port" AGENTSWITCH_EXECUTORS=echo \
-    AGENTSWITCH_BROWSER_HOST=0 AGENTSWITCH_TERMINALS="${MESH_SMOKE_TERMINALS:-0}" AGENTSWITCH_SESSIONS=0 "$@"
+    AGENTSWITCH_BROWSER_HOST=0 AGENTSWITCH_TERMINALS="${MESH_SMOKE_TERMINALS:-0}" AGENTSWITCH_SESSIONS=0 /usr/bin/sandbox-exec -p "$NO_CLASH" "$@"
 }
 serve() {  # name home local-port remote-port
   mkdir -p "$S/$2"
@@ -66,7 +70,7 @@ curl -s -H "authorization: Bearer $(cat "$S/b/state/local-token")" -H "x-agentsw
 step "from Laptop: Studio's own service answers, and lists its profiles"; B --on Studio health; B --on Studio profiles 2>&1 | tail -3
 if [ -n "${MESH_SMOKE_THEN:-}" ]; then
   step "then: $MESH_SMOKE_THEN"
-  env -i PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=en_US.UTF-8 \
+  env -i PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" TMPDIR="$S/tmp" LANG=en_US.UTF-8 \
     A_HOME="$S/a/state" A_PORT=4931 B_HOME="$S/b/state" B_PORT=4941 /bin/zsh -c "$MESH_SMOKE_THEN"
 fi
 step "the local token without the nodes key does not act on a node (403)"

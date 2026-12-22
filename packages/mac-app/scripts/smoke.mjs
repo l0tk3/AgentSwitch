@@ -27,6 +27,14 @@ const RUNTIME = join(APP, "Contents/Resources/runtime");
 const HOME_AS = join(WORK, "agentswitch-home");
 const HOME_SG = join(WORK, "secret-gate-home");
 const LOGS = join(WORK, "logs");
+// A home and a temporary folder of their own: at its start the service deletes the attachments ($TMPDIR/agentswitch-attach)
+// of every terminal it does not know, and in the shared folder those are the real service's.
+const HOME_OWN = join(WORK, "home");
+const TMP_OWN = join(WORK, "tmp");
+// An empty place, so the gate never finds an installed gate service's socket and works on the throw-away home.
+const NO_GATE_SERVICE = join(WORK, "no-gate-service");
+// Nor the real Clash core: its socket is found by user id, whatever HOME says.
+const NO_CLASH = '(version 1)(allow default)(deny file-read* file-write* network-outbound (subpath "/private/var/run/clash-verge-service"))';
 const GATE_BIN = join(RUNTIME, "python/bin/secret-gate");
 
 const results = [];
@@ -107,18 +115,17 @@ function remote(method, path, { body, token, fingerprint, host = "127.0.0.1", ss
 
 function childEnv(extra) {
   return {
-    HOME: process.env.HOME, USER: process.env.USER, LOGNAME: process.env.LOGNAME, TMPDIR: process.env.TMPDIR,
-    LANG: process.env.LANG ?? "en_US.UTF-8", ...extra,
+    HOME: HOME_OWN, USER: process.env.USER, LOGNAME: process.env.LOGNAME, TMPDIR: TMP_OWN,
+    LANG: process.env.LANG ?? "en_US.UTF-8", ...(ATTACH ? {} : { SECRET_GATE_PUBLIC: NO_GATE_SERVICE }), ...extra,
   };
 }
 
 function startChildren() {
   mkdirSync(HOME_AS, { recursive: true, mode: 0o700 });
   mkdirSync(HOME_SG, { recursive: true, mode: 0o700 });
-  mkdirSync(LOGS, { recursive: true, mode: 0o700 });
+  for (const dir of [LOGS, HOME_OWN, TMP_OWN]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const gateEnv = childEnv({ PATH: `${join(RUNTIME, "python/bin")}:/usr/bin:/bin:/usr/sbin:/sbin`, SECRET_GATE_HOME: HOME_SG, PYTHONDONTWRITEBYTECODE: "1" });
-  const keys = JSON.parse(execFileSync(GATE_BIN, ["keys", "--json"], { env: gateEnv }).toString());
-  if (!keys.length) execFileSync(GATE_BIN, ["keys", "--json", "new", "default", "--use"], { env: gateEnv });
+  if (!existsSync(join(HOME_SG, "key.priv"))) execFileSync(GATE_BIN, ["keygen"], { env: gateEnv, stdio: "ignore" });
   const gate = spawn(GATE_BIN, ["proxy", "--port", String(PORTS.gate)], { env: gateEnv, stdio: ["ignore", openSync(join(LOGS, "gate.log"), "a"), openSync(join(LOGS, "gate.log"), "a")] });
   const daemonEnv = childEnv({
     PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -127,7 +134,7 @@ function startChildren() {
     AGENTSWITCH_REMOTE_NAME: "Smoke Mac", SECRET_GATE_HOME: HOME_SG, SECRET_GATE_BIN: GATE_BIN, SECRET_GATE_PROXY: `http://127.0.0.1:${PORTS.gate}`,
     PYTHONDONTWRITEBYTECODE: "1", TAILSCALE_BE_CLI: "1",
   });
-  const daemon = spawn(join(RUNTIME, "node/bin/node"), ["--no-warnings=ExperimentalWarning", join(RUNTIME, "daemon/dist/cli.js"), "serve"],
+  const daemon = spawn("/usr/bin/sandbox-exec", ["-p", NO_CLASH, join(RUNTIME, "node/bin/node"), "--no-warnings=ExperimentalWarning", join(RUNTIME, "daemon/dist/cli.js"), "serve"],
     { env: daemonEnv, cwd: join(RUNTIME, "daemon"), stdio: ["ignore", openSync(join(LOGS, "daemon.log"), "a"), openSync(join(LOGS, "daemon.log"), "a")] });
   return { gate, daemon };
 }
