@@ -179,6 +179,9 @@ export function agyRatingOnScreen(lines: readonly string[], statusLine?: string)
  *  nothing typed). On a narrow screen it goes on in the rows under. */
 const AGY_MODE_HINT = /^[A-Z][A-Za-z-]* mode: .+\(shift\+tab to cycle\)$/u;
 
+/** The rule over and under its input box. */
+const AGY_BOX_RULE = /^\s*[─━]{4,}\s*$/u;
+
 /** The input's words from `from` on `rows[i]` and the rows it goes on in (to the rule under the box), with which of
  *  their letters are faint (dim or grey). */
 function agyInputWords(rows: readonly ScreenRow[], i: number, from: number): { text: string; faint: boolean[] } {
@@ -190,7 +193,7 @@ function agyInputWords(rows: readonly ScreenRow[], i: number, from: number): { t
   take(rows[i]!, from);
   for (let j = i + 1; j < rows.length && j <= i + 3; j++) {
     const row = rows[j]!;
-    if (/^\s*[─━]{4,}\s*$/u.test(row.text) || /^\s*>(?:\s|$)/u.test(row.text)) break;
+    if (AGY_BOX_RULE.test(row.text) || /^\s*>(?:\s|$)/u.test(row.text)) break;
     text += " "; faint.push(true);
     take(row, 0);
   }
@@ -214,7 +217,11 @@ export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): 
       for (let x = lead + 1; x < words.text.length; x++) if (words.text[x]!.trim() && !words.faint[x]) bright += 1;
       if (bright === 0) return "empty";
     }
-    for (let x = m[0].length; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x]) return "draft";
+    const typed = (r: ScreenRow, start: number) => { for (let x = start; x < r.text.length; x++) if (r.text[x]!.trim() && !r.dim[x]) return true; return false; };
+    if (typed(row, m[0].length)) return "draft";
+    // A draft of more lines: the box's other rows count too, when the rule that closes it is on the screen.
+    const end = rows.findIndex((r, j) => j > i && AGY_BOX_RULE.test(r.text));
+    if (end > 0 && rows.slice(i + 1, end).some((r) => typed(r, 0))) return "draft";
     return "empty";
   }
   return "missing";

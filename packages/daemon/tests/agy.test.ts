@@ -305,6 +305,12 @@ describe("an Antigravity terminal", () => {
     expect(agyInputEmpty([row("────"), grey("> Accept-edits mode: file edits", 3), row("auto-approved (shift+tab to cycle)"), row("────")])).toBe(false);
     expect(agyInputEmpty([grey("> ab " + H.slice(2), 5)])).toBe(false);
     expect(agyInputEmpty([row("> switch to Accept-edits mode please")])).toBe(false);
+    // A line typed under a dim hint, or under an empty first line, is in the box too; what is under the box is not.
+    expect(agyInputEmpty([row("────"), row(H, 2), row("  my draft"), row("────")])).toBe(false);
+    expect(agyInputEmpty([row("────"), row(">"), row("  my draft"), row("────")])).toBe(false);
+    expect(agyInputEmpty([row("────"), row(H, 2), row("────"), row("Orchestrator (Neon)")])).toBe(true);
+    expect(agyInputEmpty([row("> Custom mode: my draft (shift+tab to cycle)")])).toBe(false);
+    expect(agyInputEmpty([row("> xyz", 3)])).toBe(false);
     expect(agyInputEmpty([row("Requesting permission for:"), row("   rm x")])).toBe(false);
   });
 });
