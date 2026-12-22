@@ -139,6 +139,35 @@ describe("clearing a room's messages (user #4555)", () => {
   });
 });
 
+describe("a question asked before another clearing (review #4633, #4639)", () => {
+  it("cleared since it was asked: refused with where it is now, and what was said after stays", async () => {
+    const { store, room, call, say } = made();
+    const path = `/rooms/${room.id}/clear`;
+    say("one", []); say("two", []);
+    expect(await call("POST", path, { after: 0 })).toMatchObject({ status: 200, body: { cleared: { seq: 2 } } });
+    say("three", []);
+    // The other device's, asked before that: and the same request sent twice.
+    expect(await call("POST", path, { after: 0 })).toMatchObject({ status: 409, body: { cleared: { seq: 2 } } });
+    expect(store.messages(room.id).map((m) => m.text)).toEqual(["three"]);
+    expect(await call("POST", path, { after: 2 })).toMatchObject({ status: 200, body: { cleared: { seq: 3 } } });
+    expect(store.messages(room.id)).toEqual([]);
+  });
+
+  it("messages that only came meanwhile do not refuse it; without the number it is as before; a wrong one clears nothing", async () => {
+    const { store, room, call, say } = made();
+    const path = `/rooms/${room.id}/clear`;
+    say("one", []);
+    for (const body of [{ after: -1 }, { after: "0" }, { before: 1 }]) expect((await call("POST", path, body)).status).toBe(400);
+    expect(await call("POST", path, { after: 5 })).toMatchObject({ status: 409 });
+    expect(store.messages(room.id)).toHaveLength(1);
+    say("two", []);
+    expect((await call("POST", path, { after: 0 })).status).toBe(200);
+    say("three", []);
+    expect((await call("POST", path)).status).toBe(200);
+    expect(store.messages(room.id)).toEqual([]);
+  });
+});
+
 describe("clearing reaches nobody by mistake (review #4588)", () => {
   it("a task's topic made anew calls none of those its words name", () => {
     const { store, room, api, ui } = made();

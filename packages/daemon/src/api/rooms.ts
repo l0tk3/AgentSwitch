@@ -171,6 +171,7 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
 const Create = z.object({ name: z.string().max(MAX_NAME * 4), topic: z.string().max(MAX_TOPIC * 4).optional(), terminals: z.array(z.string().min(1).max(100)).max(16).optional() }).strict();
 // `endsAt`: the room's lifetime (rooms/lifetime.ts, user #252) — null takes it off; a time sets it (5 minutes to 30 days on).
 const Update = z.object({ name: z.string().max(MAX_NAME * 4).optional(), topic: z.string().max(MAX_TOPIC * 4).optional(), paused: z.boolean().optional(), roundsLimit: z.number().int().min(2).max(100).optional(), endsAt: z.number().int().nullable().optional(), pinned: z.boolean().optional() }).strict();
+const ClearRoom = z.object({ after: z.number().int().min(0).optional() }).strict();
 const AddSeat = z.object({ terminal: z.string().min(1).max(100), canAdd: z.boolean().optional() }).strict();
 const SetSeat = z.object({ canAdd: z.boolean().optional(), muted: z.boolean().optional(), name: z.string().min(1).max(100).optional(), rewindSeen: z.literal(true).optional() }).strict()
   .refine((o) => o.canAdd !== undefined || o.muted !== undefined || o.name !== undefined || o.rewindSeen !== undefined, "nothing to change");
@@ -549,9 +550,20 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   });
 
   // Everything said goes, the room stays (user #4555). The user's alone: no tool of a member's does it.
-  app.post("/rooms/:id/clear", (c) => {
+  // `after`: the number it was cleared to when the user was asked. Cleared since (from another device, or this same
+  // request sent twice), what was said after that is not what they agreed to lose: refused, with where it is now.
+  app.post("/rooms/:id/clear", async (c) => {
+    const text = await c.req.text();
+    let raw: unknown = {};
+    try { if (text.trim()) raw = JSON.parse(text); } catch { return c.json({ error: "invalid JSON" }, 400); }
+    const body = ClearRoom.safeParse(raw);
+    if (!body.success) return c.json({ error: "after: a message number, 0 when never cleared" }, 400);
     try {
       const id = c.req.param("id");
+      const was = rooms.get(id).cleared;
+      if (body.data.after !== undefined && body.data.after !== (was?.seq ?? 0)) {
+        return c.json({ error: "这个群刚刚已经清空过，没有再清", ...(was ? { cleared: { at: was.at, seq: was.seq } } : {}) }, 409);
+      }
       if (deps.seatRewind?.busy(id)) throw new RoomError(409, "正在退回，等它完成再试");
       const { cleared } = rooms.clearMessages(id);
       deps.roomsChanged?.(id);
