@@ -95,4 +95,19 @@ class NavTest {
         nav.push("room:r") {}
         assertEquals(listOf("room:r"), nav.shown())
     }
+
+    @Test
+    fun theKeyboardIsLetGoBeforeAPageComesOverAndNotWhenOneGoes() {
+        val nav = Nav()
+        val seen = mutableListOf<List<String>>()
+        nav.covering = { seen += nav.shown() }
+        nav.push("room") {}
+        nav.present("members") {}
+        assertEquals(listOf(emptyList(), listOf("room")), seen, "before the new one is there, so its own box can take it")
+        // Already there: nothing comes over, the keyboard stays.
+        nav.present("members") {}
+        // Mention: the card goes and the room's box is written in.
+        nav.pop()
+        assertEquals(2, seen.size)
+    }
 }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -36,9 +37,14 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.agentswitch.android.browser.BrowserStore
+import com.agentswitch.android.design.Fonts
 import com.agentswitch.android.design.HairRule
 import com.agentswitch.android.browser.BrowserTab
 import com.agentswitch.android.files.FilesSheet
@@ -167,7 +173,19 @@ private val tabItems = listOf(
 @Composable
 private fun TabBar(current: MainTab, badges: Map<MainTab, Int>, onSelect: (MainTab) -> Unit) {
     val classic = LocalLook.current.isClassic
-    Column(Modifier.fillMaxWidth().background(Theme.base)) {
+    fun words(on: Boolean): TextStyle {
+        val weight = if (on) FontWeight.SemiBold else FontWeight.Medium
+        return if (classic) plain(11, weight) else TextStyle(fontSize = 10.sp, fontWeight = weight, fontFamily = Fonts.mono)
+    }
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(Modifier.fillMaxWidth().background(Theme.base)) {
+    // With large text the words grow as far as the bar has room for, all five alike, and are never cut ("Termi").
+    val fit = with(density) {
+        val drawn = tabItems.map { measurer.measure(it.word, words(true), maxLines = 1, softWrap = false).size }
+        TabWords.fit(drawn.maxOf { it.width }, drawn.maxOf { it.height }, (maxWidth / tabItems.size - 4.dp).toPx(), 24.dp.toPx())
+    }
+    Column(Modifier.fillMaxWidth()) {
         HairRule()
         Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).height(58.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
             for (item in tabItems) {
@@ -188,25 +206,33 @@ private fun TabBar(current: MainTab, badges: Map<MainTab, Int>, onSelect: (MainT
                                 Box(
                                     Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).size(17.dp).background(Color(0xFFFF3B30), CircleShape),
                                     contentAlignment = Alignment.Center,
-                                ) { Text(if (count > 9) "9+" else count.toString(), color = Color.White, style = plain(11, FontWeight.SemiBold)) }
+                                ) { Text(if (count > 9) "9+" else count.toString(), color = Color.White, style = plain(11, FontWeight.SemiBold).copy(fontSize = with(density) { 11.dp.toSp() })) }
                             } else {
                                 Box(
                                     Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-2).dp).size(width = 18.dp, height = 15.dp).background(Theme.failed, RectangleShape),
                                     contentAlignment = Alignment.Center,
-                                ) { Text(if (count > 9) "9+" else count.toString(), color = Color.White, style = mono(10, FontWeight.Bold)) }
+                                ) { Text(if (count > 9) "9+" else count.toString(), color = Color.White, style = mono(10, FontWeight.Bold).copy(fontSize = with(density) { 10.dp.toSp() })) }
                             }
                         }
                     }
                     Text(
                         item.word, Modifier.padding(top = 3.dp),
                         color = if (on) (if (classic) Theme.signal else Theme.ink) else Theme.secondaryInk,
-                        style = if (classic) plain(11, if (on) FontWeight.SemiBold else FontWeight.Medium) else mono(10, if (on) FontWeight.SemiBold else FontWeight.Medium),
-                        maxLines = 1,
+                        style = words(on).let { it.copy(fontSize = with(density) { (it.fontSize.toPx() * fit).toSp() }) },
+                        maxLines = 1, softWrap = false,
                     )
                 }
             }
         }
     }
+    }
+}
+
+/** How much of their own size the tab bar's words are drawn at. */
+internal object TabWords {
+    /** 1 while the widest and the tallest have room; else what makes them fit. */
+    fun fit(width: Int, height: Int, roomWide: Float, roomHigh: Float): Float =
+        if (width <= 0 || height <= 0) 1f else minOf(1f, roomWide / width, roomHigh / height)
 }
 
 

@@ -685,4 +685,35 @@ class RoomTests {
         assertEquals("""{"rewindSeen":true}""", String(transport.requests[1].body!!))
         assertEquals("""{"force":false}""", String(transport.requests[3].body!!))
     }
+
+    /** What a waiting message waits for (1.5.30 on a phone: `未读 · Sent` alone); the words are the Mac's. */
+    @Test
+    fun aMessageThatWaitsSaysWhatFor() {
+        fun room(state: String, blocked: String, receipt: String): RoomDetail = KitJson.decodeFromString(RoomDetail.serializer(), """
+            {"room":{"id":"r","name":"n"},"seats":[{"handle":"you","kind":"user","joinedAt":1},
+             {"handle":"web","kind":"session","joinedAt":1,"state":"$state","sayBlocked":$blocked}],
+             "messages":[{"seq":1,"from":"you","to":["web"],"text":"x","at":1}],"reads":{},"receipts":{"1":{"web":"$receipt"}}}
+        """.trimIndent())
+        fun line(d: RoomDetail) = d.readers(d.message(1)!!)!!.lines.single()
+
+        val held = room("idle", "\"输入框里有字\"", "sent")
+        assertEquals("@web 未读 · 打不进去：输入框里有字", line(held))
+        assertTrue(held.seat("web")!!.sayHeld)
+        assertEquals(SeatState.Mark.Amber, held.seat("web")!!.mark)
+        assertEquals("@web 未读 · 打不进去：输入框里有命令", line(room("idle", "\"输入框里有命令\"", "queued")))
+
+        // One on its way is nothing for the user.
+        val trying = room("idle", "\"正在尝试投递\"", "queued")
+        assertEquals("@web 未读 · 正在尝试投递", line(trying))
+        assertEquals(SeatState.Mark.Ready, trying.seat("web")!!.mark)
+
+        // Waiting on the user for what the service names.
+        assertEquals("@web 未读 · agy 在请你打分", line(room("waiting", "\"agy 在请你打分\"", "queued")))
+
+        // At work, nothing said, given already, or ended: as before.
+        assertEquals("@web 未读 · Queued", line(room("busy", "\"输入框里有字\"", "queued")))
+        for (none in listOf("null", "\"\"")) assertEquals("@web 未读 · Sent", line(room("idle", none, "sent")))
+        assertEquals("@web 未读 · Delivered", line(room("idle", "\"输入框里有字\"", "delivered")))
+        assertEquals("@web 未读 · Ended", line(room("exited", "\"输入框里有字\"", "ended")))
+    }
 }

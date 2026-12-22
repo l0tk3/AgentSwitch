@@ -208,10 +208,10 @@ object RoomAvatarArt {
  * beside it.
  */
 @Composable
-fun SeatStateMark(state: SeatState?, modifier: Modifier = Modifier) {
+fun SeatStateMark(state: SeatState?, modifier: Modifier = Modifier, mark: SeatState.Mark? = state?.mark) {
     val classic = LocalLook.current.isClassic
     Box(modifier, contentAlignment = Alignment.Center) {
-        when (state?.mark) {
+        when (mark) {
             SeatState.Mark.Spinner -> BrailleSpinner(color = if (state == SeatState.Reconnecting) Theme.secondaryInk else Theme.busy)
             SeatState.Mark.Amber -> if (classic) ClassicWaitingDot() else WaitingSquare()
             SeatState.Mark.Ready -> PixelSprite(PixelArt.square, pixel = 2.dp, color = Theme.done)

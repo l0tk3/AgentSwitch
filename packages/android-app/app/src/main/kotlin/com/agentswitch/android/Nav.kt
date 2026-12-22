@@ -23,15 +23,24 @@ class Nav {
 
     val stack = mutableStateListOf<Entry>()
 
+    /**
+     * Before a page or sheet comes over what is there: the box being written in lets go of the keyboard, or it would
+     * stand over the new page (a member's card opened while writing in the room). Before, not after: a page that has a
+     * box of its own to write in takes the keyboard as it comes.
+     */
+    var covering: () -> Unit = {}
+
     /** A page of one thing, pushed over what is there. A page with the same key already on top is left as it is. */
     fun push(key: String, stays: Boolean = false, content: @Composable () -> Unit) {
         if (stack.lastOrNull()?.let { it.key == key && it.visible.targetState } == true) return
+        covering()
         stack.add(Entry(key, sheet = false, stays, content))
     }
 
     /** A sheet, risen over what is there. */
     fun present(key: String, stays: Boolean = false, content: @Composable () -> Unit) {
         if (stack.any { it.key == key && it.visible.targetState }) return
+        covering()
         stack.add(Entry(key, sheet = true, stays, content))
     }
 

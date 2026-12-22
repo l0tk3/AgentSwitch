@@ -163,6 +163,11 @@ data class RoomSeat(
     val failed: Failed? = null,
     /** It waits to try its service again: whatever the Mac says of it, given and not null ([retrying]). */
     @SerialName("retrying") val retryingSaid: JsonElement? = null,
+    /**
+     * A room message cannot be typed into it now, though it rests (the service's `sayBlocked`): why — `输入框里有字`,
+     * `屏幕上有选项列表` … — never what is typed in its box. Null: nothing in the way.
+     */
+    val sayBlocked: String? = null,
 ) {
     /**
      * How its last turn failed: when, in milliseconds (which failure it is), the error's line, and the session it failed
@@ -192,6 +197,26 @@ data class RoomSeat(
     /** It waits to try its service again (the iPhone's `retrying`). */
     val retrying: Boolean get() = retryingSaid != null && retryingSaid !is JsonNull
 
+    /** At rest and a message cannot be typed in: the user's to see to, drawn as what waits on the user (the Mac's `sayHeld`). */
+    val sayHeld: Boolean get() = state == SeatState.Idle && !sayBlocked.isNullOrEmpty() && sayBlocked != sayTrying
+
+    /**
+     * Why it cannot take a message now, as the Mac says it: `打不进去：输入框里有字` at rest, `正在尝试投递` while one is on its
+     * way, what it waits on the user for when the service names it (agy asking to be rated). Null in any other state.
+     */
+    val blockedSays: String?
+        get() {
+            val why = sayBlocked?.takeIf { it.isNotEmpty() } ?: return null
+            return when (state) {
+                SeatState.Idle -> if (why == sayTrying) why else "打不进去：$why"
+                SeatState.Waiting -> why
+                else -> null
+            }
+        }
+
+    /** How its mark is drawn: as what waits on the user while it is held at rest, else as its state. */
+    val mark: SeatState.Mark? get() = if (sayHeld) SeatState.Mark.Amber else state?.mark
+
     /** How a member was taken back (the iPhone's `RoomSeat.Rewound`). */
     @Serializable
     data class Rewound(val at: Long = 0, val why: String = "recall", val seq: Int = 0, val marked: Boolean = false) {
@@ -219,6 +244,9 @@ data class RoomSeat(
 
         /** Everyone in the room; only the user may write it. */
         const val all = "all"
+
+        /** The service giving it a message right now: in the way a moment, nothing for the user. */
+        const val sayTrying = "正在尝试投递"
     }
 }
 
@@ -489,7 +517,8 @@ data class RoomDetail(
         val asked = message.to.filter { it in here && it != message.from }
         if (asked.isEmpty()) return null
         val read = reads[message.seq.toString()]?.toSet() ?: emptySet()
-        return RoomReaders(asked.filter { it in read }, asked.filter { it !in read }, receipts[message.seq] ?: emptyMap())
+        return RoomReaders(asked.filter { it in read }, asked.filter { it !in read }, receipts[message.seq] ?: emptyMap(),
+            asked.mapNotNull { h -> seat(h)?.blockedSays?.let { h to it } }.toMap())
     }
 
     /** The task list as the drawer has it: being done, blocked, to do — by number — then the ones done. */
@@ -582,8 +611,11 @@ data class RoomList(val rooms: List<RoomSummary> = emptyList()) {
     val attention: Int get() = rooms.sumOf { it.attention }
 }
 
-/** Who of those a message was for has read it: `2/3 已读`; `open`: where it is for those it has not reached. */
-data class RoomReaders(val read: List<String>, val unread: List<String>, val open: Map<String, RoomReceipt> = emptyMap()) {
+/**
+ * Who of those a message was for has read it: `2/3 已读`; `open`: where it is for those it has not reached; `why`: what
+ * keeps it from one of them now ([RoomSeat.blockedSays]).
+ */
+data class RoomReaders(val read: List<String>, val unread: List<String>, val open: Map<String, RoomReceipt> = emptyMap(), val why: Map<String, String> = emptyMap()) {
     val total: Int get() = read.size + unread.size
 
     /** `2/3 已读`; `已读` when everyone has. */
@@ -592,9 +624,13 @@ data class RoomReaders(val read: List<String>, val unread: List<String>, val ope
     /** One that can not be handed over. */
     val failed: Boolean get() = open.values.any { it == RoomReceipt.Ended }
 
-    /** Each one by name, in a line: `@api 已读`, `@ios 未读 · Queued`. */
+    /** Each one by name, in a line: `@api 已读`, `@ios 未读 · Queued`; one that still waits says what for: `@web 未读 · 打不进去：输入框里有字`. */
     val lines: List<String>
-        get() = read.map { "@$it 已读" } + unread.map { h -> "@$h 未读" + (open[h]?.let { " · ${it.word}" } ?: "") }
+        get() = read.map { "@$it 已读" } + unread.map { h ->
+            val at = open[h]
+            val waits = at == RoomReceipt.Sent || at == RoomReceipt.Queued
+            "@$h 未读" + (at?.let { " · ${why[h]?.takeIf { waits } ?: it.word}" } ?: "")
+        }
 }
 
 /** One thing in a room that waits on the user's hand (`GET /rooms/attention`, 等你处理). */

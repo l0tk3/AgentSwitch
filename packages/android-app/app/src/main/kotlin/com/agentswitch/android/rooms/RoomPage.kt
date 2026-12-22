@@ -1010,12 +1010,12 @@ private fun MentionPicker(offers: List<String>, seats: List<RoomSeat>, pick: (St
                 Modifier.fillMaxWidth().clickable(role = Role.Button) { pick(handle) }.padding(horizontal = 10.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (handle == RoomSeat.all) Spacer(Modifier.size(10.dp)) else SeatStateMark(seat?.state, Modifier.width(10.dp))
+                if (handle == RoomSeat.all) Spacer(Modifier.size(10.dp)) else SeatStateMark(seat?.state, Modifier.width(10.dp), mark = seat?.mark)
                 if (handle == RoomSeat.all) Spacer(Modifier.size(18.dp)) else RoomAvatarView(seat, handle = handle, side = 18.dp)
                 Text("@$handle", color = Theme.ink, style = if (classic) plain(14, FontWeight.SemiBold) else mono(14, FontWeight.SemiBold), maxLines = 1)
                 Text(
                     if (handle == RoomSeat.all) "全体，只有你能用"
-                    else listOfNotNull(seat?.card?.let { RoomArt.agentName(it.agent) }, seat?.state?.word(LocalLook.current), if (seat?.muted == true) "已禁言" else null).joinToString(" · "),
+                    else listOfNotNull(seat?.card?.let { RoomArt.agentName(it.agent) }, seat?.state?.word(LocalLook.current), seat?.blockedSays, if (seat?.muted == true) "已禁言" else null).joinToString(" · "),
                     Modifier.weight(1f), color = Theme.secondaryInk, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 seat?.card?.color?.let { ProfileDot(it) }

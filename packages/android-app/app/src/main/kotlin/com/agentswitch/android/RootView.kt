@@ -51,6 +51,11 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 @Composable
 fun RootView(model: AppModel, settings: AppSettings) {
     val nav = remember { Nav() }
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    DisposableEffect(nav, focus) {
+        nav.covering = { focus.clearFocus() }
+        onDispose { nav.covering = {} }
+    }
     DisposableEffect(model, nav) {
         val stop = model.onReset { nav.anotherMac() }
         onDispose { stop() }
