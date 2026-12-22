@@ -9,17 +9,21 @@ final class RoomClearTests: XCTestCase {
     }
 
     private func refusal(_ status: Int, _ body: String) async -> String? {
-        do { try await client(status, body).0.clearRoom("r1"); return nil } catch { return RoomClear.why(error) }
+        do { try await client(status, body).0.clearRoom("r1", after: nil); return nil } catch { return RoomClear.why(error) }
     }
 
     func testAsksTheRoomsOwnRoute() async throws {
         let (api, t) = client(200, #"{"ok":true,"cleared":{"at":1766406000000,"seq":40}}"#)
-        let upTo = try await api.clearRoom("r 1")
+        let upTo = try await api.clearRoom("r 1", after: 12)
         XCTAssertEqual(upTo, RoomCleared(at: 1_766_406_000_000, seq: 40))
-        let nothing = try await client(200, #"{"ok":true}"#).0.clearRoom("r1")
+        let nothing = try await client(200, #"{"ok":true}"#).0.clearRoom("r1", after: nil)
         XCTAssertNil(nothing)
         XCTAssertEqual(t.requests.map(\.httpMethod), ["POST"])
         XCTAssertEqual(t.requests.first?.url?.absoluteString, "http://127.0.0.1:4711/rooms/r%201/clear")
+        XCTAssertEqual(t.requests.first?.httpBody.map { String(decoding: $0, as: UTF8.self) }, #"{"after":12}"#)
+        let (never, sent) = client(200, #"{"ok":true}"#)
+        try await never.clearRoom("r1", after: nil)
+        XCTAssertEqual(sent.requests.first?.httpBody.map { String(decoding: $0, as: UTF8.self) }, #"{"after":0}"#)
     }
 
     func testAnOlderServiceIsSaidToBeUpdatedFirst() async {

@@ -1929,11 +1929,14 @@ final class RoomsModel {
     func clearMessages(_ asked: Clearing) {
         clearing = nil
         guard selected == asked.at.room, clearings.upTo(asked.at.room) == asked.upTo else { return }
-        once(asked.at, by: asked.api) { try await $0.clearRoom(asked.at.room) } done: { [self] answer in
+        once(asked.at, by: asked.api) { try await $0.clearRoom(asked.at.room, after: asked.upTo) } done: { [self] answer in
             switch answer {
             // Emptied by the answer itself: the room read again may not come.
             case .success(let upTo): cleared(upTo?.seq, in: asked.at.room); return nil
-            case .failure(let error): return RoomClear.why(error)
+            case .failure(let error):
+                // Cleared from another device first: what that one took goes here too, and it is not asked again.
+                if let already = error as? RoomClear.Already { cleared(already.cleared.seq, in: asked.at.room) }
+                return RoomClear.why(error)
             }
         }
     }

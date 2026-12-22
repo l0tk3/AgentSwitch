@@ -11,8 +11,14 @@ public enum RoomClear {
     public static func question(_ name: String) -> String { "清空“\(name)”的消息？" }
     public static let says = "群里的消息和话题都会删掉，找不回来；还没送到成员手里的消息也不再送。成员、任务、笔记和共享文件都留着。成员看过的内容，它们自己的会话里还记得。\n\n想留一份，先点 Export First… 导出。"
 
+    /// Refused: the room was cleared since the question was asked, from another device. How far, and the service's words.
+    public struct Already: Error, Decodable {
+        public let cleared: RoomCleared
+        public let error: String
+    }
+
     /// Why it was not done. A service without the route answers 404, one reached through another node "not found".
-    public static func why(_ error: Error) -> String { why(error, not: "没有清空", tooOld: tooOld, unsure: unsure) }
+    public static func why(_ error: Error) -> String { (error as? Already)?.error ?? why(error, not: "没有清空", tooOld: tooOld, unsure: unsure) }
 
     static func why(_ error: Error, not: String, tooOld: String, unsure: String) -> String {
         switch error as? DaemonError {
@@ -59,10 +65,13 @@ public struct RoomClearings: Sendable {
 }
 
 public extension DaemonClient {
-    /// Up to where it is cleared now; nil: there was nothing to clear.
+    /// Up to where it is cleared now; nil: there was nothing to clear. `after`: how far it was cleared as the user was
+    /// asked (nil: never). Cleared further since, it is refused (`RoomClear.Already`): what is there now was said after.
     @discardableResult
-    func clearRoom(_ id: String) async throws -> RoomCleared? {
+    func clearRoom(_ id: String, after: Int?) async throws -> RoomCleared? {
         struct Answer: Decodable { let cleared: RoomCleared? }
-        return try decode(Answer.self, try await call("POST", "/rooms/\(DaemonClient.segment(id))/clear", timeout: 30)).cleared
+        let data = try await call("POST", "/rooms/\(DaemonClient.segment(id))/clear", body: try JSONEncoder().encode(["after": after ?? 0]), timeout: 30,
+                                  refused: { status, data in status == 409 ? try? JSONDecoder().decode(RoomClear.Already.self, from: data) : nil })
+        return try decode(Answer.self, data).cleared
     }
 }

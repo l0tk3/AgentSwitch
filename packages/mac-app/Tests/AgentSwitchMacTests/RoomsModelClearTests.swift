@@ -369,4 +369,22 @@ final class RoomsModelClearTests: XCTestCase {
         XCTAssertEqual(m.replyTo, 1)
         XCTAssertEqual(m.draft, "draft")
     }
+
+    /// Cleared from another device while the request was on its way: refused by the service, what that one took goes, what
+    /// was said since stays, and it is sent once (lead #4640).
+    func testAClearingAnotherDeviceWasFirstInIsTakenAsThatOne() async throws {
+        let service = Service()
+        await service.answer(Self.clear, 409, #"{"error":"这个群刚刚已经清空过，没有再清","cleared":{"at":2,"seq":1}}"#)
+        let m = try model(service)
+        m.askClear(m.room!.room)
+        m.clearMessages(try XCTUnwrap(m.clearing))
+        try await until("refused") { m.problem != nil }
+        try await settle()
+        XCTAssertEqual(m.problem, "这个群刚刚已经清空过，没有再清")
+        XCTAssertEqual(m.room?.messages.map(\.seq), [2])
+        XCTAssertNil(m.replyTo)
+        XCTAssertNil(m.clearing)
+        let sent = await service.asked.filter { $0 == Self.clear }.count
+        XCTAssertEqual(sent, 1)
+    }
 }

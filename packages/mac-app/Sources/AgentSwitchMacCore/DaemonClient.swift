@@ -225,8 +225,8 @@ public struct DaemonClient: Sendable {
     }
 
     /// `timeout`: for a call the service answers only after work of its own (a subscription fetched, nodes tried);
-    /// otherwise the session's short one.
-    func call(_ method: String, _ path: String, body: Data? = nil, timeout: TimeInterval? = nil) async throws -> Data {
+    /// otherwise the session's short one. `refused`: what a refusal with more in it than words is thrown as.
+    func call(_ method: String, _ path: String, body: Data? = nil, timeout: TimeInterval? = nil, refused: ((Int, Data) -> Error?)? = nil) async throws -> Data {
         guard URL(string: baseURL.absoluteString + path) != nil else { throw DaemonError.unreachable("无效路径 \(path)") }
         var request = request(method, path)
         if let timeout { request.timeoutInterval = isRemote ? max(timeout, Self.remoteTimeout) : timeout }
@@ -235,6 +235,7 @@ public struct DaemonClient: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await answer(to: request)
+        if let error = refused?(response.statusCode, data) { throw error }
         return try DaemonClient.body(data, response, of: "\(method) \(path)")
     }
 
