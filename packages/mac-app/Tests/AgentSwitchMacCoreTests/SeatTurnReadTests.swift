@@ -23,6 +23,27 @@ final class SeatTurnReadTests: XCTestCase {
         await read(&turn, 404, gone)
         XCTAssertEqual(turn.record?.rev, "r1")
         XCTAssertFalse(turn.nothingYet)
+        XCTAssertNil(turn.problem)
+        XCTAssertEqual(turn.stale, "刷新失败，显示的是上次读到的：服务返回 404：no such session")
+        // Its terminal gone is said beside what was read too, and a read that succeeds takes the words away.
+        turn.failed(DaemonError.http(status: 500, message: "broken"), reading: false)
+        XCTAssertEqual(turn.stale, "刷新失败，显示的是上次读到的：服务返回 500：broken")
+        await read(&turn, 200, said)
+        XCTAssertNil(turn.stale)
+    }
+
+    func testAnotherSessionInItsTerminalLeavesTheOthersTurn() async {
+        var turn = SeatTurnRead()
+        turn.turn(to: "s1")
+        await read(&turn, 200, said)
+        turn.turn(to: "s1")
+        XCTAssertEqual(turn.record?.rev, "r1")
+        // A /clear: the new session has nothing said in it, which is no failed refresh of the old one.
+        turn.turn(to: "s2")
+        XCTAssertNil(turn.record)
+        await read(&turn, 404, gone)
+        XCTAssertTrue(turn.nothingYet)
+        XCTAssertNil(turn.stale)
     }
 
     func testAnyOtherRefusalIsSaid() async {

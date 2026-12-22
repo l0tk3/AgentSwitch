@@ -44,6 +44,7 @@ struct RoomThinkingSheet: View {
                         if let problem = read.problem { Text(problem).font(.system(size: 12.5)).foregroundStyle(Color.failed) }
                         else if record == nil && !read.nothingYet && Self.demoItems == nil { BrailleSpinner().frame(maxWidth: .infinity) }
                         else if turn.isEmpty { Text("它还没有做过什么。").font(.system(size: 12.5)).foregroundStyle(Look.faint) }
+                        if let stale = read.stale { Text(stale).font(.system(size: 12)).foregroundStyle(Color.waiting).fixedSize(horizontal: false, vertical: true) }
                         ForEach(turn) { item in itemView(item) }
                         now.id("end")
                     }
@@ -128,6 +129,7 @@ struct RoomThinkingSheet: View {
             do {
                 let now = try await model.client().terminal(id: id)
                 info = now
+                read.turn(to: now.agentSessionId)
                 if let session = now.agentSessionId {
                     reading = true
                     read.took(try await model.client().sessionRecord(harness: now.harness, id: session, limit: 40))
