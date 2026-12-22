@@ -157,6 +157,9 @@ class AppModel(
     /** Chat Room's rooms on the Mac shown (docs/chatroom-v0.md). */
     val rooms = com.agentswitch.android.rooms.RoomsStore(scope) { api }
 
+    /** A room being made from an archive, past the tab. */
+    val roomImport = com.agentswitch.android.rooms.RoomImport(scope)
+
     /** The rooms' settings on the Mac shown (Settings › Rooms on Mac; lead #2291, #4153), kept past the page. */
     val roomSettings = com.agentswitch.android.settings.RoomSettingsHolder(scope) { session }
 
@@ -250,7 +253,7 @@ class AppModel(
     var demoFiles: com.agentswitch.kit.api.MacFileSource? = null
     val fileSource: com.agentswitch.kit.api.MacFileSource? get() = api?.asMacFileSource() ?: demoFiles
 
-    init { onReset { files.reset(); browser.reset(); rooms.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null } }
+    init { onReset { files.reset(); browser.reset(); rooms.reset(); roomImport.reset(); linkedPage = null; openBrowserRequest = null; openRoomRequest = null } }
 
     val isPaired: Boolean get() = !macs.isEmpty
     val deviceName: String get() = services?.deviceName ?: "Android"

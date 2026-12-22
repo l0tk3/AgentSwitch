@@ -177,6 +177,16 @@ private fun DrawScope.drawSymbol(name: String, frame: Rect, color: Color) {
             }
             drawPath(tray, color, style = stroke)
         }
+        "square.and.arrow.down" -> {
+            val tray = Path().apply {
+                moveTo(p(0.34f, 0.42f).x, p(0.34f, 0.42f).y); lineTo(p(0.22f, 0.42f).x, p(0.22f, 0.42f).y)
+                lineTo(p(0.22f, 0.9f).x, p(0.22f, 0.9f).y); lineTo(p(0.78f, 0.9f).x, p(0.78f, 0.9f).y)
+                lineTo(p(0.78f, 0.42f).x, p(0.78f, 0.42f).y); lineTo(p(0.66f, 0.42f).x, p(0.66f, 0.42f).y)
+                moveTo(p(0.5f, 0.08f).x, p(0.5f, 0.08f).y); lineTo(p(0.5f, 0.68f).x, p(0.5f, 0.68f).y)
+                moveTo(p(0.34f, 0.52f).x, p(0.34f, 0.52f).y); lineTo(p(0.5f, 0.68f).x, p(0.5f, 0.68f).y); lineTo(p(0.66f, 0.52f).x, p(0.66f, 0.52f).y)
+            }
+            drawPath(tray, color, style = stroke)
+        }
         "trash" -> {
             val bin = Path().apply {
                 moveTo(p(0.14f, 0.26f).x, p(0.14f, 0.26f).y); lineTo(p(0.86f, 0.26f).x, p(0.86f, 0.26f).y)

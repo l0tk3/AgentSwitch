@@ -131,7 +131,9 @@ fun PixelBoxHost(modifier: Modifier = Modifier, content: @Composable () -> Unit)
         CompositionLocalProvider(LocalPixelBox provides state) { content() }
         if (shown != null) PixelBoxLayer(shown.box, shown.close)
     }
-    BackHandler(enabled = shown != null) { shown?.close?.invoke() }
+    // Made as the box comes, not kept disabled: the handler made last is asked first, and the pages' own (RootView) is
+    // made after this host — with a menu open, back left the page under it.
+    if (shown != null) BackHandler { shown.close() }
 }
 
 /**

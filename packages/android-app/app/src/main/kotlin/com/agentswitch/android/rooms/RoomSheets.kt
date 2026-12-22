@@ -1,5 +1,7 @@
 package com.agentswitch.android.rooms
 
+import com.agentswitch.kit.api.setSeatAvatar
+import com.agentswitch.kit.api.AvatarChoice
 import com.agentswitch.kit.api.putRewindFiles
 import com.agentswitch.kit.api.rewindSeen
 import com.agentswitch.kit.api.rewindFiles
@@ -170,8 +172,15 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
     var busy by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     var confirmEnd by remember { mutableStateOf(false) }
+    var confirmResetAvatar by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<String?>(null) }
     fun act(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit) { scope.launch { busy = true; model.run(app.api, work); busy = false } }
+    PixelBoxEffect(confirmResetAvatar, { confirmResetAvatar = false }) {
+        PixelBox(
+            "把 @$handle 的头像恢复成默认？", PixelBox.Tone.Red, "像素风格回到它的方块脸，Classic 风格回到名字的首字母。",
+            actions = listOf(PixelBox.Action("Reset", PixelBox.Action.Role.Destructive) { act { it.setSeatAvatar(model.id, handle, AvatarChoice.Reset, AvatarChoice.Reset) } }),
+        )
+    }
     fun end(now: Boolean, delete: Boolean = false) {
         scope.launch {
             busy = true
@@ -296,6 +305,10 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
                     Text("Avatar", Modifier.weight(1f), color = Theme.ink, style = plain(16))
                     RoomAvatarView(seat, side = 22.dp)
                     Text("›", color = Theme.inkDim, style = plain(18))
+                }
+                // Both looks at once; one look's alone is in the sheet.
+                if (seat.terminal != null && seat.avatar.let { it?.pixel != null || it?.classic != null }) FormRow(dim, onClick = if (busy) null else ({ confirmResetAvatar = true })) {
+                    Text("Reset Avatar", color = Theme.failed, style = plain(16))
                 }
                 val terminal = seat.terminal
                 if (terminal != null && seat.state != SeatState.Exited && app.terminals.terminals.any { it.id == terminal }) {

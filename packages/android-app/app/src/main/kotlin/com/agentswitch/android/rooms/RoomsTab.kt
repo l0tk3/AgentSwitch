@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -57,9 +58,17 @@ import com.agentswitch.android.design.Scanlines
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
+import com.agentswitch.android.files.MoreGlyph
 import com.agentswitch.android.onboarding.MacTabSubtitle
 import com.agentswitch.android.terminals.ConnectionBanner
 import com.agentswitch.kit.api.RoomSummary
+import com.agentswitch.kit.api.importRoom
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.agentswitch.kit.api.RoomFollowedWords
 import com.agentswitch.kit.api.RoomTopicWords
 import androidx.compose.ui.semantics.contentDescription
@@ -114,19 +123,68 @@ fun RoomsTab() {
         }
     }
 
+    // A room exported from a node, made a new room on this one; the Mac is the one shown as the picker was opened.
+    val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    val import = model.roomImport
+    var pickedOn by remember { mutableStateOf<Int?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val api = model.api
+        if (uri != null && api != null) import.start(
+            from = pickedOn ?: import.turn, name = com.agentswitch.android.terminals.nameAndSize(context, uri).first ?: "这个文件",
+            read = { withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw java.io.IOException("读不了这个文件") } },
+            send = { api.importRoom(it) }, refresh = { store.refresh(api) },
+        )
+        pickedOn = null
+    }
+    // Some apps hand a zip out under a type of their own; what is no room's archive the Mac refuses.
+    fun importRoom() { pickedOn = import.turn; picker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }
+    LaunchedEffect(import.done) { import.done?.room?.let { open(it) } }
+    PixelBoxEffect(import.done, { import.seen() }) { done ->
+        PixelBox(if (done.room != null) "Imported" else "Import", if (done.room != null) PixelBox.Tone.Plain else PixelBox.Tone.Red, done.words, cancel = "OK", actions = emptyList())
+    }
+    var moreBounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    var more by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+
+    val can = store.list != null && !store.unsupported
+    PixelBoxEffect(more, { more = null }) { anchor ->
+        PixelBox(cancel = null, anchor = anchor, actions = listOfNotNull(
+            PixelBox.Action("New") { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } },
+            if (import.busy) null else PixelBox.Action("Import Channel…") { importRoom() },
+        ))
+    }
+
+    // Narrow, or the text large: `Import` and `New` in `⋯`, so the title and the Mac's name stay whole.
+    val moreMark: @Composable () -> Unit = {
+        Box(
+            Modifier.onGloballyPositioned { moreBounds = it.boundsInRoot() }.heightIn(min = 44.dp).width(44.dp).semantics { contentDescription = "More" }
+                .clickable(can, role = Role.Button, onClickLabel = "More") { more = moreBounds },
+            contentAlignment = Alignment.Center,
+        ) { if (import.busy) com.agentswitch.android.design.BrailleSpinner(color = Theme.secondaryInk) else MoreGlyph(if (classic) Theme.signal else Theme.ink) }
+    }
+    val large = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f
+
     Column(Modifier.fillMaxSize().background(Theme.base)) {
         NavBar(
             "Rooms",
             subtitle = { MacTabSubtitle() },
+            narrowTrailing = { moreMark() },
             trailing = {
-                val can = store.list != null && !store.unsupported
-                if (classic) {
-                    Box(
-                        Modifier.clickable(can, role = Role.Button, onClickLabel = "New") { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } }.padding(horizontal = 12.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center,
-                    ) { Text("+", color = if (can) Theme.signal else Theme.inkDim, style = plain(26, FontWeight.Light)) }
-                } else {
-                    BarWord("New", { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } }, enabled = can)
+                if (large && !classic) moreMark() else {
+                    if (import.busy) com.agentswitch.android.design.BrailleSpinner(Modifier.padding(horizontal = 10.dp), color = Theme.secondaryInk)
+                    else if (classic) {
+                        Box(
+                            Modifier.heightIn(min = 44.dp).width(40.dp).semantics { contentDescription = "Import Channel" }.clickable(can, role = Role.Button, onClickLabel = "Import Channel") { importRoom() },
+                            contentAlignment = Alignment.Center,
+                        ) { ClassicIcon(ClassicIconKind.Symbol("square.and.arrow.down"), 21.dp, 21.dp, if (can) Theme.signal else Theme.inkDim) }
+                    } else BarWord("Import", { importRoom() }, enabled = can)
+                    if (classic) {
+                        Box(
+                            Modifier.clickable(can, role = Role.Button, onClickLabel = "New") { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } }.padding(horizontal = 12.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { Text("+", color = if (can) Theme.signal else Theme.inkDim, style = plain(26, FontWeight.Light)) }
+                    } else {
+                        BarWord("New", { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } }, enabled = can)
+                    }
                 }
             },
         )
@@ -217,9 +275,11 @@ private class RoomFolds(private val settings: com.agentswitch.android.AppSetting
 
 /** A row of `Mentions`: what waits on the user in a channel (an item of 等你处理), or a channel with a message for the
  *  user and nothing else waiting there. */
-private data class Mention(val id: String, val room: String, val roomName: String, val line: String, val urgent: Boolean, val item: com.agentswitch.kit.api.RoomAttentionItem?)
+internal data class Mention(val id: String, val room: String, val roomName: String, val line: String, val urgent: Boolean, val item: com.agentswitch.kit.api.RoomAttentionItem?)
 
-private fun mentionsOf(attention: List<com.agentswitch.kit.api.RoomAttentionItem>, rooms: List<RoomSummary>): List<Mention> {
+internal fun mentionsOf(all: List<com.agentswitch.kit.api.RoomAttentionItem>, rooms: List<RoomSummary>): List<Mention> {
+    // The sessions talking among themselves is no word to the user (as the iPhone's and the Mac's).
+    val attention = all.filter { it.kind != "rounds" }
     val waiting = attention.map { Mention("${it.room}:${it.kind}:${it.handle}:${it.task}:${it.seq}", it.room, it.roomName.ifEmpty { it.room }, it.line, it.urgent, it) }
     val held = attention.map { it.room }.toSet()
     val said = rooms.filter { it.forYou && it.unread > 0 && it.id !in held }.map { Mention("said|${it.id}", it.id, it.name, it.lastLine, false, null) }
@@ -288,9 +348,11 @@ private fun RoomListRow(room: RoomSummary, index: Int, last: Boolean, modifier: 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (room.desk) DeskMark()
                 else if (!classic) Text("%02d".format(index + 1), color = Theme.inkDim, style = mono(14))
-                Text(room.name, Modifier.weight(1f, fill = false), color = Theme.ink, style = plain(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (room.pinned) PinMark()
-                Spacer(Modifier.weight(1f))
+                // The name and its pin take all that is left, so what follows stands at the row's end.
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(room.name, Modifier.weight(1f, fill = false), color = Theme.ink, style = plain(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (room.pinned) PinMark()
+                }
                 // The sessions have been talking among themselves (§7): told, not stopped. Amber: it is for the user to look.
                 if (room.paused) Text("Paused", color = Theme.inkDim, style = mono(11), maxLines = 1)
                 // Dissolves by itself (dispatch-rooms/phones.md §2): a small hourglass; the time is on its page.
@@ -299,6 +361,7 @@ private fun RoomListRow(room: RoomSummary, index: Int, last: Boolean, modifier: 
                     else com.agentswitch.android.design.PixelIconView(com.agentswitch.kit.design.PixelIcon.clock, tier = com.agentswitch.kit.design.PixelIcon.Tier.Micro, color = Theme.secondaryInk)
                 }
                 if (room.desk && room.name != "调度台") DeskBadge()
+                if (room.attention > 0) AttentionCount(room.attention)
                 if (room.unread > 0) UnreadCount(room.unread, room.forYou)
             }
             // Its words as Markdown, as the room shows them (no backticks left bare).
@@ -327,6 +390,17 @@ private fun DeskBadge() {
             .then(if (classic) Modifier else Modifier.border(1.dp, Theme.line)).padding(horizontal = 5.dp, vertical = 1.dp),
         color = if (classic) Theme.signal else Theme.secondaryInk, style = plain(11, FontWeight.Medium), maxLines = 1,
     )
+}
+
+/** How many things in it wait on the user's hand (等你处理). */
+@Composable
+private fun AttentionCount(count: Int) {
+    val words = Modifier.semantics(mergeDescendants = true) { contentDescription = "$count 件事等你处理" }
+    if (LocalLook.current.isClassic) Text("⚠\uFE0E $count", words, color = Theme.waiting, style = mono(11), maxLines = 1)
+    else Row(words, horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+        com.agentswitch.android.design.PixelIconView(com.agentswitch.kit.design.PixelIcon.warning, tier = com.agentswitch.kit.design.PixelIcon.Tier.Micro, color = Theme.waiting)
+        Text("$count", color = Theme.waiting, style = mono(11), maxLines = 1)
+    }
 }
 
 /** How many are not seen yet: amber when one of them names the user (amber is what waits for you), quiet otherwise. */

@@ -325,8 +325,8 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
                 else PixelBox.Action("Pause") { act { it.updateRoom(id, paused = true) } },
                 PixelBox.Action("Add Sessions…") { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add(id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { act { } }) } },
                 PixelBox.Action("Rename…") { nav.present("roomedit:$id") { RoomEditSheet(model) } },
-                PixelBox.Action("Notes…") { nav.present("roomnotes:$id") { RoomNotesSheet(model) } },
-                PixelBox.Action("Board…") { board() },
+                PixelBox.Action(if (d.notes == null) "Notes…" else "Notes ·") { nav.present("roomnotes:$id") { RoomNotesSheet(model) } },
+                PixelBox.Action(if (d.openTasks.isEmpty()) "Board…" else "Board · ${d.openTasks.size}") { board() },
                 PixelBox.Action("Files…") { nav.present("roomfiles:$id") { RoomFilesSheet(model) } },
                 // Pinned to the top of the list (the Mac's, user #371); the desk is always first and is not pinned.
                 if (d.room.desk) null
