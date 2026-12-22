@@ -9,6 +9,7 @@ import { mountSettings } from "../src/api/settings.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import { markRemote } from "../src/core/caller.js";
 import { allowInBypass, asksOnPurpose, readCommand, TerminalSettings } from "../src/terminals/bypassAsk.js";
+import { readShell } from "../src/terminals/shellRead.js";
 
 const dir = () => mkdtempSync(join(tmpdir(), "as-bypass-"));
 
@@ -41,6 +42,30 @@ describe("what a command is, as far as reading it tells", () => {
     "echo `date`", "$'\\x6c\\x73' a", "ls *(e:'./a':)", "case a in a) ls;; esac", "diff <(ls) <(ls)", "echo ${X//a/b}", "echo ${X:0:1}", "echo ${(e)X}", "echo ${(P)X}", "echo ${!X}", "echo $x[1]", "cat <<X\n$(./a)\nX", "cat <<'X'\nnever ends", "echo 'open", "echo \"open", "(ls", "ls)", "ls # one; ./a", "[[ a =~ b ]]", "echo $((a[1]))", "ls; }x",
     "", "   ", "echo a\u200bb", "echo a\rls", `echo ${"a".repeat(20_001)}`,
   ])("not sure: %j", (command) => expect(readCommand(command)).toBe("unsure"));
+});
+
+describe("the shell is read as bash and zsh read it (review #4689)", () => {
+  const words = (command: string) => readShell(command)?.commands.map((c) => c.words.map((w) => w.text)) ?? null;
+  const cont = "\\\n";
+  it("a line continued: joined outside single quotes only", () => {
+    expect(words(`printf red${cont}blue ${cont} a`)).toEqual([["printf", "redblue", "a"]]);
+    expect(words(`printf 'red${cont}blue'`)).toEqual([["printf", `red${cont}blue`]]);
+    expect(words(`printf "red${cont}blue"`)).toEqual([["printf", "redblue"]]);
+    expect(words(`printf "red\\${cont}blue"`)).toEqual([["printf", "red\\\nblue"]]);
+  });
+  it.each(["if true; then echo a", "for a in b; do echo a", "echo a |", "echo a &&", "echo a ||", "&& ls", "| ls", "; ls", "ls;; ls", "ls & & ls", "if then ls; fi", "if true; then fi", "if true; fi", "if true; then ls; else fi", "then ls", "done", "fi", "do ls; done", "while true; ls; done", "for a in b; ls; do ls; done",
+    "if true; then ls; done", "{ ls", "{ ls }", "ls; }", "()", "echo $()", "! ", "!\nls", "time", "if true; then ls; elif ls; fi", "(ls) ls", "{ ls; } ls", "ls |& cat", "echo } a", "echo {", "X=a & ls", "cat =ls", "echo \"$(cat <<'X'\nit's\nX\n)\"", "echo $(cat <<X\na ) b\nX\n)"])("not whole: %j", (command) => expect(readShell(command)).toBeNull());
+  it.each(["if true; then ls; elif false; then ls; else ls; fi", "while true; do\n  break\ndone | cat", "for a in b\ndo ls; done && ls", "ls &&\n\nls", "ls |\nwc -l", "! ls", "(ls; ls) | wc -l & wait", "\n\nls\n", "{ ls; }; { ls\n}", "git commit -m \"$(cat <<'X'\nfeat: one\n\nby <a@b.c>\nX\n)\"", "cat <<'X'\nit's (one)\nX", "ls &"])("whole: %j", (command) => expect(readShell(command)).not.toBeNull());
+
+  it.each([
+    // The value comes from before, after, or only perhaps: not known.
+    "find $X", "find $X; X=/a", "X=/a | ls; find $X", "false && X=/a; find $X", "if false; then X=/a; fi; find $X", "(X=/a); find $X", "X=/a & find $X", "ls && X=/a & find $X", "echo $(X=/a; ls); find $X", "for X in /a; do ls; done; find $X", "X=/a ls; find $X", "X+=/a; find $X", "while false; do X=/a; done; find $X", "if ls; then X=/a; else find $X; fi", "ls || X=/a && find $X", "X=/a || find $X", "if ls || X=/a; then find $X; fi",
+    // One of its values is none that is plain.
+    "X=/a; while ls; do find $X; X=-exec; done", "X='/a b'; find $X", "X=/a; X=$(ls); find $X",
+    // Bash makes two words of it; nothing says it is zsh.
+    "X=$(ls); git show abc:$X", "echo ${(f)X} | cat; git show abc:$Y", "echo \"$(echo ${(f)X})\"; git show abc:$Y", "ls && echo ${(f)X}; git show abc:$Y",
+  ])("a variable not known where it is used: %j", (command) => expect(readCommand(command)).toBe("unsure"));
+  it.each(["X=/a; find $X", "X=/a && find \"$X/b\" -name c", "X=/a; if ls; then find $X; fi", "X=/a; (find $X)", "X=/a; echo \"$(find $X)\"", "for X in /a /b; do find $X; done", "X=$(ls); git show \"abc:$X\"", "echo ${(f)X}; git show abc:$Y"])("known: %j", (command) => expect(readCommand(command)).toBe("harmless"));
 });
 
 describe("who may switch it on", () => {

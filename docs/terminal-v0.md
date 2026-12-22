@@ -357,10 +357,10 @@ AgentSwitch 启动的会话，hook 通过**会话自己的配置**注入（命�
   - **设置** `bypassAllow`（`terminal-settings.json`，默认关）：`GET /settings/terminals`，`PUT /settings/terminals {bypassAllow}`；手机只能读。一个节点一份，改了马上生效，开着的终端不用重启。
   - **打开后**：Claude Code 终端里 `permission_mode` 是 `bypassPermissions`（子代理看它自己的）的 `Bash` 请求，能看清楚没有删除的（见下），hook 直接回 `allow`，不出卡片；审计记一行 `permission`，`via: "service"`、`detail.bypass: true`，不含命令。其余照旧问。
   - **怎么看命令**：三种结果，只有第一种自动允许。
-    - 没有删除：整条都读得懂（`terminals/shellRead.ts`，只认 bash 和 zsh 读法一样的部分，加上 zsh 的 `${(f)x}` 这类拆分），运行的每个程序都在名单上、用法也在名单说的范围里。名单是只读的（`ls`、`grep`、`git log`、`gh run view`…）和构建、测试（`npx vitest`、`npx tsc`、`swift build`…），另有 `git add`、`git commit`、`mkdir`、`touch`。
+    - 没有删除：整条都读得懂（`terminals/shellRead.ts`，只认 bash 和 zsh 读法一样的部分，加上 zsh 的 `${(f)x}` 这类拆分；结构不完整就算读不懂；变量只认同一条命令里、用它之前一定赋过的值），运行的每个程序都在名单上、用法也在名单说的范围里。名单是只读的（`ls`、`grep`、`git log`、`gh run view`…）和构建、测试（`npx vitest`、`npx tsc`、`swift build`…），另有 `git add`、`git commit`、`mkdir`、`touch`。
     - 有删除：只认字，引号里、搜索的词也算：`rm`、`unlink`、`--delete`、`clean`、清空文件（`> f`）等。
     - 看不准：读不懂，程序不在名单上（自己的脚本、`npm test` 和 `make`（真正运行的命令写在项目里，这里看不到）、`python3 -c`、`curl`、`cp`…），用法不在范围里，或者有变量可能变成选项。照旧问。
-    - 它不是用来防恶意命令的，Bypass 本来也不防。构建和测试会做什么由项目决定，`命令 > 文件` 会盖掉旧文件，这两样 Bypass 平时就不问，这里也不问。
+    - 它只看命令本身，不保证什么都不会被删，也不是用来防恶意命令的。两个明确的例外：名单上的构建和测试会运行项目自己的代码，那些代码可能删文件（比如清理临时目录）；`命令 > 文件` 会盖掉旧文件。这两样 Bypass 平时就不问，这里也不问。
   - **故意要问的不替用户答**：用户、配置档案、项目（含上级文件夹）或公司的设置文件里，有管到 `Bash` 的 `ask` 规则，或开了 `blockReadsOutsideWorkingDirectories`，一律照旧问；读不了、读不懂的设置文件也当作有。用户设置在哪个文件夹（`CLAUDE_CONFIG_DIR` 或 `~/.claude`）在终端启动时记下，服务重启后沿用；没记下的（旧版本开的终端）照旧问，重开一次就好。看不到的两种：用户自己的 hook 回的 `ask`，公司从服务器下发的设置。
   - 提问（`AskUserQuestion`）、`ExitPlanMode`、`Monitor` 和别的工具不受影响。没有用 `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`：它连删除也不问了。
 - **选择题**（2026-10-01，用户：如果 agent 给一个选择题也会出这个 allow deny，这样不太对吧？能不能 hook 的更精细，直接用这个框来选 agent 给的选项）：Claude Code 的 `AskUserQuestion`（输入 `{questions:[{question, header, multiSelect, options:[{label, description}]}]}`，1–4 题，每题 2–4 个选项，“Other” 由界面自己加）同样经 `PermissionRequest` hook，原先每个画面都给它出通用的权限卡片（`AskUserQuestion` + 原始 JSON + allow / deny），而且点 allow 什么也没答上（见下）。现在：

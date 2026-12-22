@@ -9,8 +9,8 @@
  *  - it is read whole (shellRead.ts), and all it runs is on the list below, used as the list says: allowed;
  *  - anything else — not read, a program not on the list, an option not known when it is read: the user's to answer.
  *
- *  Not a guard against someone out to deceive it: bypass mode is none either. A build or a test does what the project
- *  has it do, and `>` writes over a file, as both do in bypass mode without being asked about.
+ *  It looks at the command alone, and promises no more: it is no guard against someone out to deceive it (bypass mode
+ *  is none either), a build or a test on the list runs the project's own code, which may delete, and `>` writes over a file, as both do in bypass mode without being asked about.
  *
  *  Two more things ask in bypass because the user set them so: an `ask` rule and
  *  `blockReadsOutsideWorkingDirectories`. With either in a settings file, nothing is answered here. (Not seen: a
@@ -34,9 +34,10 @@ const DELETES: readonly RegExp[] = [
 ];
 
 type Args = readonly Word[];
-/** An argument that can not turn out to be an option: it says so itself. */
+/** An argument known as it stands; and one that can not turn out to be an option, whatever is in it: it begins as none,
+ *  and stays one word. */
 const settled = (w: Word): boolean => !w.text.includes("\0") && !(w.glob && /^[-*?[{]/.test(w.text));
-const operand = (w: Word): boolean => /^[^-\0*?[{]/.test(w.text);
+const operand = (w: Word): boolean => !w.splits && /^[^-\0*?[{]/.test(w.text);
 const none = (args: Args, bad: RegExp): boolean => args.every((w) => (settled(w) || operand(w)) && !bad.test(w.text));
 
 /** Programs that only read or say something, whatever they are given. */
@@ -48,7 +49,7 @@ const GIT = new Set("status log show diff ls-files ls-tree rev-parse grep blame 
  *  written where it is not seen here, and may delete; review #4685.) */
 const ONLY: Readonly<Record<string, (args: Args) => boolean>> = {
   sort: (a) => none(a, /^-\w*o|^--(?:o|c)/),
-  uniq: (a) => none(a, /^$/) && a.filter((w) => !w.text.startsWith("-")).length <= 1,
+  uniq: (a) => a.every((w) => settled(w) && w.text.startsWith("-")),
   date: (a) => a.every((w) => settled(w) && /^(?:\+|-u$)/.test(w.text)),
   find: (a) => none(a, /^-(?:exec|ok|fprint|fls|delete)/),
   rg: (a) => none(a, /^--(?:pre|hostname-bin|search-zip)|^-\w*z/),
@@ -93,20 +94,19 @@ const runs = (words: Args): boolean => {
   return Object.hasOwn(ONLY, name) && ONLY[name]!(args);
 };
 
-/** The words with what this same command gives a variable put in its place, where that is one plain value throughout
- *  (`S=/tmp/x`, `for n in 1 2`): the value itself, so that an option in one is seen. */
-function resolved(read: Read): Read | null {
+/** The words with what this same command gives a variable put in its place, where it was given one before, whatever
+ *  happened, and only plain values throughout (`S=/tmp/x`, `for n in 1 2`): the value itself, so that an option in one is
+ *  seen. A plain value has no space in it and begins with no dash. */
+function resolved(read: Read): Read {
   const given = new Map<string, Word[]>();
   for (const { name, values } of [...read.commands.flatMap((c) => c.assigns), ...read.loops]) given.set(name, [...(given.get(name) ?? []), ...values]);
   const plain = new Set([...given].filter(([, values]) => values.length > 0 && values.every((v) => v.fixed && !v.glob && !v.names.length && /^[\w./~:@%+=,][\w./~:@%+=,-]*$/.test(v.text))).map(([name]) => name));
-  // One that starts with such a value starts with a letter, not with a dash.
   const put = (w: Word): Word => {
-    if (!w.names.length) return w;
-    let k = 0;
-    const all = w.fixed && w.names.every((n) => plain.has(n));
+    if (!w.names.length || !w.fixed || !w.set || !w.names.every((n) => plain.has(n))) return w;
     // (Of several values, not which: no option is made of one.)
-    if (all && /^-/.test(w.text) && w.names.some((n) => given.get(n)!.length > 1)) return w;
-    return all ? { ...w, text: w.text.replace(/\0/g, () => (given.get(w.names[k++]!)!.length === 1 ? given.get(w.names[k - 1]!)![0]!.text : "x")) } : w;
+    if (w.text.startsWith("-") && w.names.some((n) => given.get(n)!.length > 1)) return w;
+    let k = 0;
+    return { ...w, splits: false, text: w.text.replace(/\0/g, () => { const values = given.get(w.names[k++]!)!; return values.length === 1 ? values[0]!.text : "x"; }) };
   };
   return { loops: read.loops, commands: read.commands.map((c) => ({ assigns: c.assigns, words: c.words.map(put) })) };
 }
