@@ -10,6 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { isProgramNote, isProgramTurn, pastProgramWords } from "../util/programWords.js";
 import { appendLine, readLines, writeLines } from "../util/lines.js";
 
 type Json = Record<string, unknown>;
@@ -26,10 +27,9 @@ const envelopes = (room: string): RegExp => new RegExp(`\\[Room ${escape(room)} 
  *  first, with its sender on the next line), once what it may come wrapped in is put aside — the agent's own words for
  *  an Esc (戳一下 types it in after one), a paste's wrapper, a notification's tag (delivery.ts `userTyped`). One
  *  anywhere further on, in a message's words or under what the user typed, is not (review #2294, #2300). */
-const WRAPPED = /^\s*(?:\[Request interrupted[^\]\n]*\]\s*|<pasted_content[^>]*>\s*|<task-notification>\s*)*/;
 const HEADER = /^\[Room (.+?) · #(\d+)\]\nFrom: @/;
 export function delivered(text: string): { readonly room: string; readonly seq: number } | null {
-  const m = HEADER.exec(text.replace(WRAPPED, ""));
+  const m = HEADER.exec(pastProgramWords(text).replace(/^(?:<task-notification>\s*)+/, ""));
   return m ? { room: m[1]!, seq: Number(m[2]) } : null;
 }
 
@@ -256,7 +256,7 @@ export function cutBeforeRefused(lines: readonly string[], room: string, refused
     // What Claude Code says itself (its retry after a safeguard's stop, "continuing once with that noted"; a
     // notification, a reminder it opens with) is not a prompt the user typed; one that only names a room's message, or
     // has such a tag in its words, is (review #2312).
-    if (e.type === "user" && e.isMeta !== true && !/^\s*(?:\[Request interrupted[^\]\n]*\]\s*)*<(?:task-notification|system-reminder)>/.test(text)) return fromRead();
+    if (e.type === "user" && e.isMeta !== true && !isProgramTurn(text)) return fromRead();
   }
   return fromRead();
 }
@@ -576,7 +576,7 @@ export function pointOf(id: string, text: string, at: number | null): RewindPoin
     return { id, kind: "room", room, seqs, text: clip(body), at };
   }
   const t = text.trim();
-  if (!t || /^(<|\[Request interrupted|Caveat:|Stop hook|\[SYSTEM NOTIFICATION|# AGENTS\.md|<environment_context)/.test(t)) return null;
+  if (!t || t.startsWith("<") || isProgramNote(t) || isProgramTurn(t)) return null;
   return { id, kind: "you", text: clip(t), at };
 }
 

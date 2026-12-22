@@ -1,6 +1,7 @@
 /** Reading the start and the end of a transcript without loading it: Claude Code's run to tens of megabytes. */
 
 import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { isProgramNote } from "../util/programWords.js";
 
 export const HEAD_BYTES = 256 * 1024;
 export const TAIL_BYTES = 512 * 1024;
@@ -61,5 +62,5 @@ export function unwrapPastes(text: string): string {
 /** Text a user typed, not what a tool or the harness put in the user turn (reminders, command echoes, contexts). */
 export function isTypedText(text: string): boolean {
   const t = text.trim();
-  return !!t && !/^(<[a-z_-]+[\s>]|Caveat:|\[Request interrupted|# AGENTS\.md|<environment_context|<user_instructions)/i.test(t);
+  return !!t && !isProgramNote(t) && !/^<[a-z_-]+[\s>]/i.test(t);
 }
