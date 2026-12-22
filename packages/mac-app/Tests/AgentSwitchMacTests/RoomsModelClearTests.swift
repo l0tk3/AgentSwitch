@@ -5,6 +5,7 @@ import XCTest
 /// A made-up service: answers by method and path; a path held answers when it is let go. All else: 503.
 private actor Service: HTTPTransport {
     private(set) var asked: [String] = []
+    private(set) var clearBodies: [Data] = []
     private var answers: [String: (Int, String)] = [:]
     private var held: Set<String> = []
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
@@ -18,6 +19,7 @@ private actor Service: HTTPTransport {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let what = "\(request.httpMethod ?? "GET") \(request.url!.path)"
         asked.append(what)
+        if what.hasSuffix("/clear") { clearBodies.append(request.httpBody ?? Data()) }
         // As it was when it was asked: held, it is the late answer.
         let (status, body) = answers[what] ?? (503, "{}")
         if held.contains(what) { await withCheckedContinuation { waiting[what, default: []].append($0) } }
@@ -386,5 +388,49 @@ final class RoomsModelClearTests: XCTestCase {
         XCTAssertNil(m.clearing)
         let sent = await service.asked.filter { $0 == Self.clear }.count
         XCTAssertEqual(sent, 1)
+    }
+
+    // the auditor's (review #4646)
+
+    func testAClearingRefusedTakesWhatIsGoneThoughNothingIsReadAgain() async throws {
+        let service = Service(), m = try model(service)
+        await service.answer(Self.clear, 409, #"{"error":"这个群刚刚已经清空过，没有再清","cleared":{"seq":2,"at":3}}"#)
+        m.askClear(m.room!.room)
+        m.clearMessages(try XCTUnwrap(m.clearing))
+        try await until("sent") { await service.asked.contains(Self.clear) }
+        try await settle()
+        let bodies = await service.clearBodies
+        XCTAssertEqual(bodies.count, 1)
+        XCTAssertEqual(bodies.compactMap { try? JSONDecoder().decode([String: Int].self, from: $0)["after"] }, [0])
+        XCTAssertNil(m.clearing)
+        XCTAssertEqual(m.room?.room.clearedSeq, 2)
+        XCTAssertTrue(m.rows.isEmpty)
+        XCTAssertNil(m.replyTo)
+        XCTAssertEqual(m.draft, "draft")
+    }
+
+    func testAClearingSaysHowFarItWasClearedAsItWasAsked() async throws {
+        let service = Service(), m = try model(service)
+        m.askClear(m.room!.room)
+        let old = try XCTUnwrap(m.clearing)
+        await service.answer("GET /rooms", Self.list)
+        await m.loadList()
+        XCTAssertNil(m.clearing)
+        m.clearMessages(old)
+        try await settle()
+        let sent = await service.asked
+        XCTAssertFalse(sent.contains(Self.clear))
+        m.askClear(m.room!.room)
+        let fresh = try XCTUnwrap(m.clearing)
+        let newer = #"{"room":{"id":"r","name":"room","topic":"","paused":false,"lastSeq":3,"readSeq":3,"cleared":{"at":2,"seq":2}},"messages":[{"seq":3,"from":"you","to":[],"text":"new","at":3}],"seats":[]}"#
+        await service.answer("GET /rooms/r", newer)
+        await m.loadRoom()
+        XCTAssertEqual(m.room?.messages.map(\.seq), [3])
+        XCTAssertNotNil(m.clearing)
+        m.clearMessages(fresh)
+        try await until("sent") { await service.asked.contains(Self.clear) }
+        let bodies = await service.clearBodies
+        XCTAssertEqual(bodies.count, 1)
+        XCTAssertEqual(bodies.compactMap { try? JSONDecoder().decode([String: Int].self, from: $0)["after"] }, [2])
     }
 }
