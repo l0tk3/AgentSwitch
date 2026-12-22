@@ -530,7 +530,7 @@ AgentSwitch 启动的会话，hook 通过**会话自己的配置**注入（命�
 - 改开关不重启服务，下次启动才生效：现在就重启去打开它，会把正开着的终端一起结束。开关下面写着还没生效时会怎样。
 - 服务带着 hold 起来之后又关掉开关：退出 App 和换版前，App 先调 `POST /terminals/held/end`（只给本机，`TerminalHost.endHeldAndWait`，等每个程序结束）再停服务，和没开 hold 时一样结束；重启服务时，以及没来得及结束的，由下一个不 hold 的服务启动时结束（`endLeftHeld`）。
 - `Leftovers.swift` 只收 pid 文件里记的服务和网关本身，碰不到持有进程。hook、取 key、浏览器桥的命令写的是 App 包里的路径，换版后同一路径是新版本。服务停着的那几秒（旧服务停了、新服务还没起来）hook 程序还在，`PreToolUse` 按“服务不在”拒绝，agent 只是这一次工具调用被拒。
-- **已知限制（2026-12-22，lead #4125，先不修）：** 换包是两次改名（`AppUpdate.swapIn`：旧包挪成 previous，新包挪到原位），两次之间那几毫秒里 App 包的路径不存在，hook 程序根本起不来。Claude Code 对退出码不是 2 的 hook 只当出错、不拦，所以正好落在这个窗口里的工具调用不经检查就放行；用 API key 的配置，这一刻的 `apiKeyHelper` 取 key 也失败一次。窗口只有两次改名之间，平常是毫秒级，但没有上限保证（macOS 挡住改名时会更长）。以后让 hook、取 key、浏览器桥走包外一个能原子切换的 `current` 路径（像 Linux 的 `AGENTSWITCH_RUNTIME_LINK`）时一起解决。
+- **已知限制（2026-12-22，lead #4125，先不修；审查 #4140 补全）：** 换版时 App 包的路径会短暂不存在，有三处：权限预检（`AppUpdate.folderAccessProblem`：服务还在跑时，把当前包挪到 `.probe-…` 再挪回）、正式换包（`AppUpdate.swapIn`：旧包挪成 previous，新包挪到原位）、新版没起来时的回滚（`AppUpdate.swapBack`：先移走新包，再放回旧包）。每处平常是两次改名之间的毫秒级，但没有上限保证（macOS 挡住改名时会更长）；回滚本身失败时，路径会一直缺到手动把包放回去。这段时间里 hook 程序起不来，Claude Code 对退出码不是 2 的 hook 只当出错、不拦，所以 AgentSwitch 的 hook 检查（`PreToolUse` 的受保护路径、待批卡片）可能缺失，正好落在里面的工具调用不经这层检查就放行；agent 自己的权限规则仍按各自的配置执行。用 API key 的配置，这时的 `apiKeyHelper` 取 key 也会失败。以后让 hook、取 key、浏览器桥走包外一个能原子切换的 `current` 路径（像 Linux 的 `AGENTSWITCH_RUNTIME_LINK`）时一起解决。
 - 验证：真的 `serve`（临时 HOME、假 agent、不调模型）开 hold，SIGINT 后再起：同一 id、同一 pid、屏幕还在、输入可达；开关关掉后的退出调了结束接口，程序和持有进程都没了；开着退出程序留着，下次不 hold 的服务启动时结束它。没在装好的 App 里走过真的换版。
 
 ## 11. 遗留进程：终端结束后它起的东西
