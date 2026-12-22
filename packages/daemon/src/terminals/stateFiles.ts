@@ -106,7 +106,10 @@ export class AttachmentClaims {
   prune(root: string): void {
     let ids: string[];
     try { ids = readdirSync(this.dir).filter((n) => TERMINAL_ID.test(n)); } catch { return; }
-    for (const id of ids) if (!this.owns(join(root, id))) rmSync(join(this.dir, id), { force: true });
+    for (const id of ids) {
+      if (this.owns(join(root, id))) continue;
+      try { rmSync(join(this.dir, id), { force: true }); } catch { /* not one of ours (a folder), or not to be removed now */ }
+    }
   }
   private file(folder: string): string | null {
     const id = basename(folder);
@@ -129,7 +132,8 @@ export function sweepAttachments(dir: string, live: ReadonlySet<string>, o: { re
   for (const id of names) {
     if (!o.owns(join(dir, id)) || live.has(id) || o.held?.(id)) continue;
     // A picture there that should have been kept and could not be: the folder stays for the next time.
-    if (!attachmentsMayGo(join(dir, id), o.keep)) continue;
+    // Asked again whose it is: copying took a while, and another folder may stand there by now (review #4371).
+    if (!attachmentsMayGo(join(dir, id), o.keep) || !o.owns(join(dir, id))) continue;
     try { rmSync(join(dir, id), { recursive: true, force: true }); removed += 1; } catch { /* left for the next start */ }
   }
   return removed;

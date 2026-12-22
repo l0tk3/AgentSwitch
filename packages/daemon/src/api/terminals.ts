@@ -1455,7 +1455,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       // (docs/simple-view-v0.md §4). Claude Code keeps the picture in its own record. A picture that could not be
       // kept: the folder stays, for the sweep at the next start or Settings › Storage to try again (review #1129).
       const sessions = deps.sessions;
-      if (claims?.owns(attachDir(id)) && (info.harness !== "codex" || attachmentsMayGo(attachDir(id), sessions ? (folder) => sessions.keepPicturesIn(folder) : undefined))) rmSync(attachDir(id), { recursive: true, force: true });
+      const folder = attachDir(id), ours = () => claims?.owns(folder) ?? false;
+      const mayGo = ours() && (info.harness !== "codex" || attachmentsMayGo(folder, sessions ? (f) => sessions.keepPicturesIn(f) : undefined));
+      if (mayGo && ours()) rmSync(folder, { recursive: true, force: true });   // asked again: copying took a while (review #4371)
       const removed = own ? deleteTranscript(info.harness, own) : [];
       audit.record({ terminal: id, action: "delete", via: via(c), detail: { transcript: removed.length } });
       return c.json({ ok: true, transcriptFiles: removed.length });

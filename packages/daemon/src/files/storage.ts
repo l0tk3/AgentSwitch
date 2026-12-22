@@ -106,11 +106,13 @@ async function measureAll(paths: readonly string[]): Promise<Measured> {
   return { bytes, items: paths.length };
 }
 
-/** Each removed whole, a link as itself; what went (one that could not be is not counted). */
-function removeAll(paths: readonly string[]): Measured {
+/** Each removed whole, a link as itself; what went (one that could not be is not counted). `still`: asked of each right
+ *  before it goes, after the time measuring took. */
+function removeAll(paths: readonly string[], still: (path: string) => boolean = () => true): Measured {
   let bytes = 0, items = 0;
   for (const p of paths) {
     const size = sizeOfNow(p);
+    if (!still(p)) continue;
     try { rmSync(p, { recursive: true, force: true }); bytes += size; items += 1; } catch { /* left */ }
   }
   return { bytes, items };
@@ -207,7 +209,8 @@ export function storagePlaces(d: StorageDeps): StoragePlace[] {
         for (const folder of found.going) {
           if (d.terminalRules.attachmentsMayGo(folder)) going.push(folder); else unkept += 1;
         }
-        const done = removeAll(going);
+        // Its pictures copied first, which takes a while: another folder may stand there by now (review #4371).
+        const done = removeAll(going, (folder) => d.terminalRules.ownsAttachments(folder));
         const why = d.keepPicturesIn
           ? `${unkept} 个终端的附件里有图片没能留副本，先没删`
           : `${unkept} 个终端的附件里有图片，这台节点不保存会话图片的副本，删了旧会话里就看不到这些图片，先没删`;
