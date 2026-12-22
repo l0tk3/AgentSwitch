@@ -384,6 +384,9 @@ class AppModel(
     /** Clears what was fetched from the current Mac, before switching or removing it. */
     private fun resetSession() {
         session += 1
+        // What was said of the last one, or of a link that would not pair, is over (review #4248); what saving the next
+        // one says comes after.
+        banner = null
         connection = ConnectionState.Idle
         connectionProgress = ConnectionProgress()
         connectionSignals = LinkSignals()

@@ -220,8 +220,8 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
     /** A message of it to bring into sight, once it is among [messages]. */
     var focus: Int? by mutableStateOf(at?.takeIf { it != n })
 
-    /** One asked for that is not in it, to be said. */
-    var missing: Int? by mutableStateOf(null)
+    /** Why the message it was opened at is not shown, to be said. */
+    var told: String? by mutableStateOf(null)
 
     /** Of a long topic, the part with this message is what the page has; null: its latest. */
     private var around: Int? = focus
@@ -229,14 +229,22 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
     /** Counts the messages asked for here and the replies sent: what was read for one before another is let go. */
     private var asks = 0
 
+    /** Counts the messages asked for here alone: a read that went out before one neither replaces nor fails what it brought. */
+    private var jumps = 0
+
     /** What asking for a message here came to. */
-    enum class Brought { Here, Elsewhere, Failed, Late }
+    enum class Brought { Here, Deleted, Elsewhere, Failed, Late }
 
     /** Message `seq` brought into sight when it is of this topic, the part of it with that message read if need be. */
     suspend fun bring(api: AgentSwitchAPI?, seq: Int): Brought {
         asks += 1
+        jumps += 1
         val ask = asks
-        if (messages?.any { it.seq == seq } == true) { focus = seq; return Brought.Here }
+        messages?.firstOrNull { it.seq == seq }?.let { m ->
+            if (m.deleted) return Brought.Deleted
+            focus = seq
+            return Brought.Here
+        }
         if (api == null) return Brought.Elsewhere
         val part = try {
             part(api, seq)
@@ -247,6 +255,8 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
         }
         if (ask != asks) return Brought.Late
         if (part == null) return Brought.Elsewhere
+        // Nothing to show there: the page stays where it is.
+        if (part.any { it.seq == seq && it.deleted }) return Brought.Deleted
         focus = seq
         around = seq
         messages = part
@@ -266,13 +276,18 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
         // Read again when its topic has a new reply, or the room a new answer to it (user #724: both are in it).
         val last = maxOf(info?.last?.seq ?: 0, room.allMessages.lastOrNull { it.replyTo == n }?.seq ?: 0)
         if (force || messages == null || last != readAt) {
+            val ask = asks
+            val jump = jumps
             try {
-                val ask = asks
                 val at = around
                 if (at != null) {
                     val part = part(api, at)
-                    if (ask != asks) return
-                    if (part != null) {
+                    // Another asked for, or a reply sent, meanwhile: read again at the next turn.
+                    if (ask != asks) { readAt = -1; return }
+                    val deleted = part?.any { it.seq == at && it.deleted } == true
+                    // Deleted while it is read around: the page stays; opened at one deleted, there is nothing to go to.
+                    if (deleted) focus = null
+                    if (part != null && !(deleted && messages == null)) {
                         messages = part
                         readAt = last
                         error = null
@@ -281,16 +296,21 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
                     // Not of this topic, or gone: its latest, and said so.
                     around = null
                     focus = null
-                    missing = at
+                    told = if (deleted) "#$at 已删除" else "话题里找不到 #$at"
                 }
                 val asked = tookTurns
                 val read = api.topicMessages(room.id, n)
-                // The part with a message asked for meanwhile is what the page has now.
-                if (ask != asks && around != null) return
+                // A message asked for meanwhile: what the page has for it stays (review #4247), read again at the next turn.
+                if (jump != jumps) { readAt = -1; return }
                 // Taken before this read went out: it says what they are. Taken meanwhile: not in it yet, so put in.
                 tookHere.removeAll { it.first <= asked }
                 val meanwhile = tookHere.map { it.second }.filter { m -> read.none { it.seq == m.seq } }
-                messages = if (meanwhile.isEmpty()) read else (read + meanwhile).sortedBy { it.seq }
+                // The Mac gives the last of a long topic: what the page had above them, joined on to them, stays, as one
+                // brought into sight there would go with each new reply.
+                val first = read.firstOrNull { it.seq != n }?.seq
+                val had = messages.orEmpty().filter { it.seq != n }
+                val above = if (first != null && had.any { it.seq == first }) had.filter { it.seq < first } else emptyList()
+                messages = if (meanwhile.isEmpty() && above.isEmpty()) read else (read + above + meanwhile).sortedBy { it.seq }
                 readAt = last
                 error = null
                 // One still Sending… that the Mac had all along (its answer lost): it is the message now.
@@ -298,7 +318,8 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = e.message ?: e.javaClass.simpleName
+                // Of the page as it was before another message was asked for: not said over that one.
+                if (jump != jumps) readAt = -1 else error = e.message ?: e.javaClass.simpleName
                 return
             }
         }
@@ -431,9 +452,9 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
         topic.focus = null
     }
 
-    LaunchedEffect(topic.missing) {
-        topic.missing?.let { app.banner = "话题里找不到 #$it" }
-        topic.missing = null
+    LaunchedEffect(topic.told) {
+        topic.told?.let { app.banner = it }
+        topic.told = null
     }
 
     /** A `#n` or a quote tapped: here when it is this topic's, else by the room's page. */
@@ -442,6 +463,7 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
         scope.launch {
             when (topic.bring(api, seq)) {
                 RoomTopicModel.Brought.Elsewhere -> model.following = seq
+                RoomTopicModel.Brought.Deleted -> app.banner = "#$seq 已删除"
                 RoomTopicModel.Brought.Failed -> app.banner = "没能读到 #$seq，稍后再试"
                 RoomTopicModel.Brought.Here, RoomTopicModel.Brought.Late -> Unit
             }

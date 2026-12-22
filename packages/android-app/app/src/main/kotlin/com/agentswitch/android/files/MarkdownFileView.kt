@@ -45,8 +45,8 @@ fun markdownOther(rendered: Boolean): String = if (rendered) "Source" else "Rend
 
 /**
  * A Markdown file rendered (user #1764, lead #4183; the Files pages' preview, a room's file): its blocks as anywhere, a
- * web link opened as any other; one to another Markdown file within its folder, `open` with that one's path; any other
- * file's is told why not (lead #1809). Pictures are not drawn, their words show. A row to a block: a long one is laid
+ * web link opened as any other; one to another Markdown file within its folder, `open` with that one's path; one
+ * to a part of this same file opens nothing; any other file's is told why not (lead #1809). Pictures are not drawn, their words show. A row to a block: a long one is laid
  * out as it is scrolled to, and read apart from the screen.
  */
 @Composable
@@ -63,7 +63,7 @@ fun MarkdownFileBody(text: String, path: String, open: (String) -> Unit) {
         LocalMarkdownFileLinks provides true,
         LocalOpenLink provides { link ->
             if (Markdown.isWebLink(link)) web(link)
-            else MarkdownFile.target(link, path)?.let(open) ?: run { app.banner = MarkdownFile.onlyBeside }
+            else MarkdownFile.target(link, path)?.let { if (it != path) open(it) } ?: run { app.banner = MarkdownFile.onlyBeside }
         },
     ) {
         SelectionContainer {

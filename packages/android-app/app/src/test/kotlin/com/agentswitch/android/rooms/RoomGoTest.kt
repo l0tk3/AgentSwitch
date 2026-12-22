@@ -25,14 +25,15 @@ import kotlinx.coroutines.yield
 class RoomGoTest {
     /**
      * A room of 600 messages, the page having the last 100; topic 10's replies are 501…560 but 550, and the Mac gives
-     * 20 of a topic at once. 300 is deleted.
+     * 20 of a topic at once ([atOnce]). 300, 507 and 556 are deleted.
      */
     private class Mac : HTTPTransport {
         val gates = HashMap<Int, CompletableDeferred<Unit>>()
         var lost = false
+        var atOnce = 20
         val api = AgentSwitchAPI(endpoints = FixedEndpoint(APIEndpoint(host = "192.0.2.1", port = 4713, kind = EndpointKind.Lan)), transport = this, token = "fake")
         private fun reply(n: Int) = n in 501..560 && n != 550
-        private fun message(n: Int) = """{"seq":$n,"from":"web","text":"m$n","at":$n${if (reply(n)) ""","topic":10""" else ""}${if (n == 300) ""","deleted":{"at":1,"by":"you"}""" else ""}}"""
+        private fun message(n: Int) = """{"seq":$n,"from":"web","text":"m$n","at":$n${if (reply(n)) ""","topic":10""" else ""}${if (n in setOf(300, 507, 556)) ""","deleted":{"at":1,"by":"you"}""" else ""}}"""
         override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
             val uri = java.net.URI(request.url)
             val query = uri.query.orEmpty().split("&").associate { it.substringBefore("=") to it.substringAfter("=") }
@@ -42,8 +43,9 @@ class RoomGoTest {
                 "topic" in query -> {
                     val at = query.getValue("topic").toInt()
                     gates[at]?.await()
+                    if (lost) throw APIError.Transport("lost")
                     val replies = (501..560).filter(::reply)
-                    if (at == 10) listOf(10) + replies.takeLast(20) else if (reply(at)) replies.filter { it in at - 10..at + 10 } else listOf(at)
+                    if (at == 10) listOf(10) + replies.takeLast(atOnce) else if (reply(at)) replies.filter { it in at - 10..at + 10 } else listOf(at)
                 }
                 "before" in query -> {
                     val before = query.getValue("before").toInt()
@@ -116,7 +118,7 @@ class RoomGoTest {
         // One that is not in it: its latest, and said so.
         val other = RoomTopicModel(room, 10, at = 20)
         other.load(mac.api)
-        assertEquals(20, other.missing)
+        assertEquals("话题里找不到 #20", other.told)
         assertNull(other.focus)
         assertEquals(560, other.messages?.last()?.seq)
         // Read for one asked before another: let go.
@@ -127,5 +129,55 @@ class RoomGoTest {
         slow.complete(Unit)
         assertEquals(Brought.Late, first.await())
         assertEquals(555, other.focus)
+    }
+
+    /** A read of the topic that was on its way when another message was asked for (review #4247). */
+    @Test
+    fun aReadFromBeforeNeitherTakesAwayNorFailsTheOneAskedFor() = scene { mac, room ->
+        val topic = RoomTopicModel(room, 10)
+        topic.load(mac.api)
+        val target = topic.messages!![1].seq
+        // The Mac's next answer no longer holds the oldest of them.
+        mac.atOnce = 5
+        var slow = CompletableDeferred<Unit>().also { mac.gates[10] = it }
+        var poll = async { topic.load(mac.api, force = true) }
+        repeat(5) { yield() }
+        assertEquals(Brought.Here, topic.bring(mac.api, target))
+        slow.complete(Unit)
+        poll.await()
+        assertEquals(target, topic.messages!![1].seq)
+        // Nor does the read after it: what the page had above stays, once each.
+        topic.load(mac.api)
+        assertEquals(target, topic.messages!![1].seq)
+        assertEquals(topic.messages!!.map { it.seq }.distinct().sorted(), topic.messages!!.map { it.seq })
+        assertEquals(560, topic.messages!!.last().seq)
+        // One that fails after the page went to another part says nothing over it.
+        slow = CompletableDeferred<Unit>().also { mac.gates[10] = it }
+        poll = async { topic.load(mac.api, force = true) }
+        repeat(5) { yield() }
+        assertEquals(Brought.Here, topic.bring(mac.api, 505))
+        mac.lost = true
+        slow.complete(Unit)
+        poll.await()
+        assertEquals(505, topic.focus)
+        assertNull(topic.error)
+    }
+
+    /** One deleted is said so: nothing is brought into sight, the page stays where it is (review #4247). */
+    @Test
+    fun oneDeletedInATopicIsSaidSo() = scene { mac, room ->
+        val topic = RoomTopicModel(room, 10)
+        topic.load(mac.api)
+        val before = topic.messages
+        assertEquals(Brought.Deleted, topic.bring(mac.api, 556))
+        assertEquals(Brought.Deleted, topic.bring(mac.api, 507))
+        assertNull(topic.focus)
+        assertEquals(before, topic.messages)
+        // Opened at it: its latest.
+        val opened = RoomTopicModel(room, 10, at = 507)
+        opened.load(mac.api)
+        assertNull(opened.focus)
+        assertEquals("#507 已删除", opened.told)
+        assertEquals(560, opened.messages?.last()?.seq)
     }
 }

@@ -4,6 +4,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -90,5 +94,21 @@ class LockedLifecycleTest {
             activity.registry.currentState = state
             assertEquals(state, pages.lifecycle.currentState)
         }
+    }
+
+    /** What goes after a moment of being seen (the banner, a lit message): the moment starts again after the lock (review #4248). */
+    @Test
+    fun aMomentSeenIsCountedAnewAfterTheLock() = runBlocking {
+        val activity = Activity().apply { registry.currentState = Lifecycle.State.RESUMED }
+        val pages = LockedLifecycle(activity, mainThread = false)
+        val seen = launch(start = CoroutineStart.UNDISPATCHED) { seenFor(pages.lifecycle, 400) }
+        delay(50)
+        pages.lock(true)
+        delay(600)
+        assertEquals(true, seen.isActive)
+        val again = System.nanoTime()
+        pages.lock(false)
+        seen.join()
+        assertEquals(true, System.nanoTime() - again >= 390_000_000L)
     }
 }

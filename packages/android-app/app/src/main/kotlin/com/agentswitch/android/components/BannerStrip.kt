@@ -27,31 +27,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentswitch.android.design.DitherShadow
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.floatingShadow
 import com.agentswitch.android.design.plain
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
+import com.agentswitch.android.platform.seenFor
 
 /** How long what the app says in passing stays. */
 private const val BANNER_MS = 4_000L
 
 /**
  * What the app says in passing (`AppModel.banner`), over the pages and the sheets and under a box and the lock (iOS
- * `BannerWindow`, lead #3507, #4183): away when tapped or after a few seconds of being seen — not counted under the
- * lock or behind. Only the strip takes a touch, the page under it the rest, and it takes no focus from the keyboard.
+ * `BannerWindow`, lead #3507, #4183): away when tapped or after a few seconds of being seen — counted anew
+ * once it is seen again after the lock or being behind (review #4248). Only the strip takes a touch, the page under it the rest, and it takes no focus from the keyboard.
  */
 @Composable
 fun BannerStrip(text: String, modifier: Modifier = Modifier, close: () -> Unit) {
     val closeNow by rememberUpdatedState(close)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(text) {
-        lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
-        delay(BANNER_MS)
+        seenFor(lifecycle, BANNER_MS)
         closeNow()
     }
     val classic = LocalLook.current.isClassic

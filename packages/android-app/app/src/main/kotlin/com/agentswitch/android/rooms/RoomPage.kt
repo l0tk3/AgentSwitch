@@ -591,11 +591,7 @@ private fun Timeline(
     // (review #3030).
     LaunchedEffect(model.lit) {
         val seq = model.lit ?: return@LaunchedEffect
-        while (true) {
-            lifecycle.currentStateFlow.first { it.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) }
-            val hidden = kotlinx.coroutines.withTimeoutOrNull(1800) { lifecycle.currentStateFlow.first { !it.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) } }
-            if (hidden == null) break
-        }
+        com.agentswitch.android.platform.seenFor(lifecycle, 1800)
         if (model.lit == seq) model.lit = null
     }
     Box(Modifier.fillMaxSize()) {
