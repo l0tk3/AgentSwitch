@@ -225,13 +225,15 @@ export class RoomDelivery {
     const asked = await this.o.aside!(seat.terminal!, this.asideQuestion(room, message));
     const answer = asked.ok ? (asked.answer ?? "").trim() : "";
     if (!answer) return;
-    const tail = `\n\n原消息 #${message.seq} 已排队：这一轮结束后主线会看到。`;
+    // Cleared while it was asked: there is nothing to quote, and nothing waits for it (review #4588).
+    const gone = message.seq <= (this.o.store.get(room.id).cleared?.seq ?? 0);
+    const tail = gone ? "" : `\n\n原消息 #${message.seq} 已排队：这一轮结束后主线会看到。`;
     const head = "〔快速回答 · /btw〕";
     const space = MAX_SESSION_TEXT - [...tail].length - [...head].length - 1;
     const body = [...answer];
     const text = head + body.slice(0, space).join("") + (body.length > space ? "…" : "") + tail;
     this.o.store.post(room.id, {
-      from: seat.handle, to: [YOU], replyTo: message.seq, expects: "none", aside: true, text,
+      from: seat.handle, to: [YOU], ...(gone ? {} : { replyTo: message.seq }), expects: "none", aside: true, text,
       ...(message.task === undefined ? {} : { task: message.task }),
     });
   }

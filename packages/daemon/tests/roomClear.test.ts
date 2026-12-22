@@ -139,6 +139,56 @@ describe("clearing a room's messages (user #4555)", () => {
   });
 });
 
+describe("clearing reaches nobody by mistake (review #4588)", () => {
+  it("a task's topic made anew calls none of those its words name", () => {
+    const { store, room, api, ui } = made();
+    const task = store.addTask(room.id, "you", { title: `ask @${api}`, detail: `@${ui} test` });
+    for (const h of [api, ui]) store.setReceipt(room.id, task.topic!, h, null);
+    store.clearMessages(room.id);
+    expect(store.get(room.id).tasks[0]!.topic).toBeGreaterThan(task.topic!);
+    expect(store.get(room.id).receipts).toEqual({});
+    expect(store.last(room.id)!.to).toEqual([]);
+  });
+
+  it("a late answer to a message that went is refused, not given to the room's admin", async () => {
+    const { store, room, api, ui, call } = made();
+    store.setCanAdd(room.id, ui, true);
+    const asked = store.post(room.id, { from: api, text: "ready?", to: ["you"] });
+    const sent = await call("POST", `/rooms/${room.id}/messages`, { text: "yes", replyTo: asked.seq }, "phone-key-0002");
+    store.clearMessages(room.id);
+    expect(await call("POST", `/rooms/${room.id}/messages`, { text: "go", replyTo: asked.seq })).toMatchObject({ status: 409, body: { error: expect.stringContaining("清空") } });
+    expect(store.messages(room.id)).toEqual([]);
+    // One already said, sent again: still the one said.
+    expect(await call("POST", `/rooms/${room.id}/messages`, { text: "yes", replyTo: asked.seq }, "phone-key-0002")).toMatchObject({ status: 200, body: { repeated: true, message: { seq: sent.body.message.seq } } });
+  });
+
+  it("an answer beside the turn that comes after is said, without quoting or promising what went", async () => {
+    const { store, room, api } = made();
+    const seat = (): SeatLive => ({ state: "busy", card: { ...was, mode: "default", node: null } });
+    const delivery = new RoomDelivery({ store, seat, aside: async () => ({ ok: true, answer: "half way" }) });
+    const { seq } = store.post(room.id, { from: "you", text: "how far?", to: [api], expects: "answer" });
+    const answered = delivery.quickAnswer(room.id, seq);
+    store.clearMessages(room.id);
+    await answered;
+    expect(store.last(room.id)).toMatchObject({ from: api, text: "〔快速回答 · /btw〕half way" });
+    expect(store.last(room.id)!.replyTo).toBeUndefined();
+  });
+
+  it("a done task taken up again has a topic at once; one only edited stays without, also over a restart", () => {
+    const { home, store, room } = made();
+    const [a, b] = ["work", "past"].map((title) => store.addTask(room.id, "you", { title }));
+    for (const t of [a!, b!]) store.setTask(room.id, "you", t.n, { state: "done" });
+    store.clearMessages(room.id);
+    store.setTask(room.id, "you", b!.n, { note: "see plan.md" });
+    const again = store.setTask(room.id, "you", a!.n, { state: "doing" });
+    expect(again.topic).toBeGreaterThan(b!.topic!);
+    expect(store.messages(room.id, { after: again.topic! }).every((m) => m.topic === again.topic)).toBe(true);
+    const later = new RoomStore(home);
+    expect(later.giveTopics()).toBe(0);
+    expect(later.get(room.id).tasks.map((t) => t.topic)).toEqual([again.topic, undefined]);
+  });
+});
+
 describe("several messages at once (user #4561)", () => {
   it("deleted: all of them or none, withdrawn where on their way, told in one line about those that had arrived", async () => {
     const { store, room, api, ui, call, say } = made();

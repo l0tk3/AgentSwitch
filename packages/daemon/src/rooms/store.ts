@@ -1171,11 +1171,11 @@ export class RoomStore {
     {
       const room = this.get(id);
       // Done before the user cleared the messages: its topic went with them, and is not to come back.
-      for (const task of room.tasks.filter((t) => t.topic === undefined && !(t.state === "done" && t.updatedAt <= (room.cleared?.at ?? -1)))) {
+      for (const task of room.tasks.filter((t) => t.topic === undefined && !(t.state === "done" && t.createdAt <= (room.cleared?.at ?? -1)))) {
         const text = `${task.title}${task.detail ? `\n\n${task.detail}` : ""}`;
         const by = [...text].length <= MAX_SESSION_TEXT && room.seats.find((s) => s.handle === task.by && s.left === undefined && !s.muted) ? task.by : YOU;
         try {
-          const root = this.post(room.id, { from: by, text, expects: "none", task: task.n, quiet: true });
+          const root = this.post(room.id, { from: by, text, expects: "none", task: task.n, quiet: true, nobody: true });
           const now = this.get(room.id);
           this.save({ ...now, tasks: now.tasks.map((t) => (t.n === task.n ? { ...t, topic: root.seq } : t)) });
           if (task.state === "done") this.closeTopic(room.id, root.seq, by, task.note ?? "完成");
@@ -1228,9 +1228,11 @@ export class RoomStore {
     const detail = o.detail === undefined ? task.detail : o.detail.replace(/\r\n?/g, "\n").trim().slice(0, MAX_DETAIL) || undefined;
     const note = o.note === undefined ? task.note : o.note.replace(/\r\n?/g, "\n").trim().slice(0, MAX_NOTE) || undefined;
     if (state === "blocked" && task.state !== "blocked" && !note) throw new RoomError(400, `Say why ${task.topic === undefined ? `T${n}` : `#${task.topic}`} is blocked: give a note (what it waits for).`);
-    const next: Task = { n: task.n, title, ...(detail ? { detail } : {}), state, ...(owner ? { owner } : {}), by: task.by, createdAt: task.createdAt, updatedAt: this.now(), ...(task.after ? { after: task.after } : {}), ...(note ? { note } : {}), ...(task.topic === undefined ? {} : { topic: task.topic }) };
+    let next: Task = { n: task.n, title, ...(detail ? { detail } : {}), state, ...(owner ? { owner } : {}), by: task.by, createdAt: task.createdAt, updatedAt: this.now(), ...(task.after ? { after: task.after } : {}), ...(note ? { note } : {}), ...(task.topic === undefined ? {} : { topic: task.topic }) };
     const tasks = room.tasks.map((t) => (t === task ? next : t));
     this.save({ ...room, tasks });
+    // Done as the messages were cleared, and work again: it has a topic to go on in now, not once the service restarts.
+    if (next.topic === undefined && next.state !== "done" && room.cleared) { this.topicsFor(id); next = this.taskOf(this.get(id), n); }
     const given = next.owner !== undefined && next.owner !== task.owner && next.owner !== seat.handle;
     if (next.owner && next.owner !== task.owner) this.tell(id, seat.handle, [next.owner], `交给你：${next.title}`, next.n);
     // What else changed, in its topic: who took it or gave it up, its state (blocked and done say more below).
@@ -1407,7 +1409,7 @@ export class RoomStore {
     return this.save({ ...room, notes: clean ? { text: clean, at: this.now(), by: seat.handle } : null });
   }
 
-  post(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly cid?: string }): Message {
+  post(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly nobody?: true; readonly cid?: string }): Message {
     const room = this.get(id);
     const from = this.seatOf(room, o.from);
     if (from.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
@@ -1420,6 +1422,8 @@ export class RoomStore {
     // goes into the shared folder, and the message names the file. The user writes as long as the user likes.
     if (from.kind === "session" && [...text].length > MAX_SESSION_TEXT) throw new RoomError(400, `Too long for a message (${[...text].length} characters; at most ${MAX_SESSION_TEXT}). Write the full text into a file in the room's shared folder (${this.folder(id)}), then post the conclusion in a few lines and the file's path (\`files\`).`);
     if (o.replyTo !== undefined && !(Number.isInteger(o.replyTo) && o.replyTo >= 1 && o.replyTo <= room.lastSeq)) throw new RoomError(400, `没有 #${o.replyTo} 这条消息`);
+    // Whom it answered went with it: guessed at, a phone's late "go" went to another member (review #4588).
+    if (o.replyTo !== undefined && o.replyTo <= (room.cleared?.seq ?? 0)) throw new RoomError(409, from.kind === "user" ? `你回复的 #${o.replyTo} 已随群消息一起清空。请去掉引用，写明 @谁 再发。` : `The user cleared the room's messages, #${o.replyTo} with them: post without reply_to, and name whom it is for.`);
     const files = [...new Set((o.files ?? []).map((f) => f.trim()).filter(Boolean))];
     if (files.length > MAX_FILES) throw new RoomError(400, `一条消息最多带 ${MAX_FILES} 个文件`);
     if (files.some((f) => !f.startsWith("/") || f.length > 4096 || /[\n\r\0]/.test(f))) throw new RoomError(400, "文件要写它在这个节点上的完整路径");
@@ -1464,7 +1468,8 @@ export class RoomStore {
     // session says there naming nobody, as in the room, calls nobody.
     const people = topic === undefined ? null : this.topicPeople(id, topic);
     // `quiet`: a line of the task list's own, for whoever reads it, waking nobody it does not name.
-    const to = o.quiet && named.length === 0 ? []
+    // `nobody`: said again for the record, whoever its words name was called when it was said first (review #4588).
+    const to = o.nobody || (o.quiet && named.length === 0) ? []
       : (named.includes(ALL) || (room.desk && named.length === 0)) && from.kind === "user"
       ? here.filter((s) => s.kind === "session").map((s) => s.handle)
       : (named.length === 0 || ownAnswer) && from.kind === "user"
