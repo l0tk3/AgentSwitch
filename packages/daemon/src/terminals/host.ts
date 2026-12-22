@@ -733,7 +733,18 @@ export function modeOnScreen(lines: readonly string[]): ClaudeMode {
 }
 
 /** One row of a screen for `suggestionOnScreen`: its text, and for each character whether it is drawn dim. */
-export type ScreenRow = { readonly text: string; readonly dim: readonly boolean[] };
+export type ScreenRow = { readonly text: string; readonly dim: readonly boolean[];
+  /** Which of its characters are drawn in a grey (a palette grey, or an RGB one): an agent's hint in its empty input
+   *  may be grey without being dim (Antigravity 1.5.31, user #4120). Absent: not read. */
+  readonly grey?: readonly boolean[] };
+
+/** A cell drawn in a grey: the palette's bright black or one of its greys (232–255 but the brightest), or an RGB
+ *  colour whose three parts are within a few steps of each other and not near white. */
+function greyCell(cell: import("@xterm/headless").IBufferCell): boolean {
+  if (cell.isFgPalette()) { const c = cell.getFgColor(); return c === 8 || (c >= 232 && c <= 250); }
+  if (cell.isFgRGB()) { const c = cell.getFgColor(), r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255; return Math.max(r, g, b) - Math.min(r, g, b) <= 24 && Math.max(r, g, b) <= 200; }
+  return false;
+}
 
 /** Claude Code's own line while it compacts its context, as its screen draws it: at the row's start one of the
  *  glyphs its spinner turns through, the words, and soon a clock — `✻ Compacting conversation… (1m 5s · ↓ 3.3k tokens)`
@@ -1114,16 +1125,16 @@ export function screenAllRows(term: Parameters<typeof screenRows>[0]): ScreenRow
 /** One row's text, its trailing blanks cut, and which of its characters are dim. */
 function lineRow(line: import("@xterm/headless").IBufferLine, cols: number): ScreenRow {
   let text = "";
-  const dim: boolean[] = [];
+  const dim: boolean[] = [], grey: boolean[] = [];
   for (let x = 0; x < cols; x++) {
     const cell = line.getCell(x);
     if (!cell) break;
     const chars = cell.getChars();
     if (!chars && cell.getWidth() === 0) continue;   // the second half of a wide character
-    for (const ch of chars || " ") { text += ch; dim.push(!!cell.isDim()); }
+    for (const ch of chars || " ") { text += ch; dim.push(!!cell.isDim()); grey.push(greyCell(cell)); }
   }
   text = text.replace(/\s+$/, "");
-  return { text: text.trim() ? text : "", dim: dim.slice(0, text.length) };
+  return { text: text.trim() ? text : "", dim: dim.slice(0, text.length), grey: grey.slice(0, text.length) };
 }
 
 export function permissionTarget(tool: string, input: unknown): string {

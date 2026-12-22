@@ -287,14 +287,24 @@ describe("an Antigravity terminal", () => {
     expect(agyInputEmpty([row("  done"), row("──────"), row(">"), row("──────")])).toBe(true);
     expect(agyInputEmpty([row("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", 2)])).toBe(true);
     expect(agyInputEmpty([row("> half a thought")])).toBe(false);
-    // Its permission mode's words in a grey that is not dim, the cursor over their first letter (user #4120, 1.5.31).
-    expect(agyInputEmpty([row("────"), row("> Accept-edits mode: file edits auto-approved (shift+tab to cycle)"), row("────")])).toBe(true);
-    expect(agyInputEmpty([row("> Accept-edits mode: file edits auto-approved (shift+tab to cycle)", 3)])).toBe(true);
-    expect(agyInputEmpty([row("> Plan mode: read-only (shift+tab to cycle)")])).toBe(true);
-    // Words typed are a draft all the same, one letter too, and typed words that merely mention the mode.
-    expect(agyInputEmpty([row("> x")])).toBe(false);
+    // Its permission mode's words in a grey that is not dim, the cursor (reversed, not grey) over their first letter
+    // (user #4120, Antigravity 1.5.31); on a narrow screen they go on in the next row.
+    const H = "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)";
+    const grey = (text: string, from: number, to = Infinity) => ({ text, dim: [...text].map(() => false), grey: [...text].map((_, i) => i >= from && i < to) });
+    expect(agyInputEmpty([row("────"), grey(H, 3), row("────")])).toBe(true);
+    expect(agyInputEmpty([grey(H, 2)])).toBe(true);
+    expect(agyInputEmpty([grey("> Plan mode: read-only (shift+tab to cycle)", 3)])).toBe(true);
+    expect(agyInputEmpty([row("────"), grey("> Accept-edits mode: file edits", 3), grey("auto-approved (shift+tab to cycle)", 0), row("────")])).toBe(true);
+    // Words typed are a draft all the same: one letter (the cursor's place is no reason to pass it), the mode's own
+    // words typed in bright, the hint with something typed after it or before it, and typed words that mention the mode.
+    expect(agyInputEmpty([row("> A")])).toBe(false);
+    expect(agyInputEmpty([grey("> A", 3)])).toBe(false);
+    expect(agyInputEmpty([row(H)])).toBe(false);
+    expect(agyInputEmpty([grey(H, 3, H.length - 1)])).toBe(false);
+    expect(agyInputEmpty([grey(H + " x", 3, H.length)])).toBe(false);
+    expect(agyInputEmpty([row("────"), grey("> Accept-edits mode: file edits", 3), row("auto-approved (shift+tab to cycle)"), row("────")])).toBe(false);
+    expect(agyInputEmpty([grey("> ab " + H.slice(2), 5)])).toBe(false);
     expect(agyInputEmpty([row("> switch to Accept-edits mode please")])).toBe(false);
-    expect(agyInputEmpty([row("> ab Accept-edits mode: file edits auto-approved (shift+tab to cycle)", 5)])).toBe(false);
     expect(agyInputEmpty([row("Requesting permission for:"), row("   rm x")])).toBe(false);
   });
 });

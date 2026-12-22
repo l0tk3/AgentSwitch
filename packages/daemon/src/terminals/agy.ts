@@ -174,10 +174,28 @@ export function agyRatingOnScreen(lines: readonly string[], statusLine?: string)
 }
 
 /** What Antigravity shows in its empty input for the permission mode it is in — `Accept-edits mode: file edits
- *  auto-approved (shift+tab to cycle)`, `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)` — in grey
- *  that is not always the terminal's dim, and with the cursor over its first letter (1.5.31; user #4120: a seat held
- *  back as 输入框里有字 with nothing typed). */
+ *  auto-approved (shift+tab to cycle)`, `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)` — drawn
+ *  faint: dim, or a grey that is not the terminal's dim (1.5.31; user #4120: a seat held back as 输入框里有字 with
+ *  nothing typed). On a narrow screen it goes on in the rows under. */
 const AGY_MODE_HINT = /^[A-Z][A-Za-z-]* mode: .+\(shift\+tab to cycle\)$/u;
+
+/** The input's words from `from` on `rows[i]` and the rows it goes on in (to the rule under the box), with which of
+ *  their letters are faint (dim or grey). */
+function agyInputWords(rows: readonly ScreenRow[], i: number, from: number): { text: string; faint: boolean[] } {
+  let text = "";
+  const faint: boolean[] = [];
+  const take = (row: ScreenRow, start: number) => {
+    for (let x = start; x < row.text.length; x++) { text += row.text[x]; faint.push(Boolean(row.dim[x] || row.grey?.[x])); }
+  };
+  take(rows[i]!, from);
+  for (let j = i + 1; j < rows.length && j <= i + 3; j++) {
+    const row = rows[j]!;
+    if (/^\s*[─━]{4,}\s*$/u.test(row.text) || /^\s*>(?:\s|$)/u.test(row.text)) break;
+    text += " "; faint.push(true);
+    take(row, 0);
+  }
+  return { text, faint };
+}
 
 /** Whether Antigravity's input line (`>`) is on screen and empty, has non-dim text typed in it, or is not visible. */
 export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): InputState {
@@ -187,14 +205,17 @@ export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): 
     const row = rows[i]!;
     const m = /^\s*>(?:\s|$)/u.exec(row.text);
     if (!m) continue;
-    const rest = row.text.slice(m[0].length);
-    if (AGY_MODE_HINT.test(rest.trim())) return "empty";
-    const lit: number[] = [];
-    for (let x = m[0].length; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x]) lit.push(x);
-    // The cursor over the first letter of its dim words (drawn reversed, not dim): nothing typed.
-    const first = row.text.slice(m[0].length).search(/\S/u) + m[0].length;
-    if (lit.length === 1 && lit[0] === first && row.dim.slice(first + 1).some(Boolean)) return "empty";
-    return lit.length ? "draft" : "empty";
+    // Its mode's hint, faint all but at most its first letter (where the cursor stands, drawn reversed): nothing typed.
+    // The same words typed in (not faint) are a draft.
+    const words = agyInputWords(rows, i, m[0].length);
+    const lead = words.text.search(/\S/u);
+    if (lead >= 0 && AGY_MODE_HINT.test(words.text.replace(/\s+/gu, " ").trim())) {
+      let bright = 0;
+      for (let x = lead + 1; x < words.text.length; x++) if (words.text[x]!.trim() && !words.faint[x]) bright += 1;
+      if (bright === 0) return "empty";
+    }
+    for (let x = m[0].length; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x]) return "draft";
+    return "empty";
   }
   return "missing";
 }
