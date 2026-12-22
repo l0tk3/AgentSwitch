@@ -56,10 +56,19 @@ jobs:
             echo "no valid Developer ID Application identity in MAC_CERT_P12 ($(security find-identity -p codesigning "$kc" | grep -c 'Developer ID Application' || true) found, not valid)" >&2
             exit 1
           fi
+          # codesign looks for the identity in the search list even with --keychain: put the keychain on it.
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           echo "SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: build-app.sh (Developer ID, hardened runtime)
-        run: mkdir -p "$HOME" && scripts/build-app.sh
+        # The home of its own has its own keychain search list (the second try, 2026-12-22: "no identity found" with
+        # --keychain): the signing keychain is put on it as well.
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME"
+          security list-keychains -d user -s "$SIGN_KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning | grep -c 'Developer ID Application' || true
+          scripts/build-app.sh
         env:
           HOME: ${{ runner.temp }}/home
       - name: notarize.sh
