@@ -380,6 +380,24 @@ class RoomClearTest {
         assertEquals(5, store.clearedUpTo("r")); assertTrue("正在退回" in store.deeds.of("r")!!.says!!)
     }
 
+    /** Review #4651: only a clearing's own 409 says that the room was cleared. */
+    @Test
+    fun anotherErrorIsNotTakenForAClearing() = runBlocking {
+        val mac = Mac(); val api = api(mac)
+        val store = RoomsStore(this) { api }
+        val model = RoomPageModel("r", clearedElsewhere = { store.clearedUpTo("r") })
+        model.refresh(api)
+        mac.reply = """{"error":"x","cleared":{"at":9,"seq":5}}"""
+        for ((status, kind) in listOf(500 to RoomDeedKind.Clear, 400 to RoomDeedKind.Clear, 409 to RoomDeedKind.Delete)) {
+            mac.status = status
+            model.yes(store.deeds, api, kind, 2, 3)
+            while (store.deeds.running("r")) kotlinx.coroutines.delay(1)
+            assertNull(store.clearedUpTo("r"), "$status $kind")
+            assertTrue(store.deeds.of("r")!!.says != "x")
+            assertEquals(5, model.allMessages.size)
+        }
+    }
+
     /** Review #4633: a picture asked for before is of before, in that room only; and a notification is of its own Mac. */
     @Test
     fun picturesAndNotificationsGoWithTheirOwnRoomOnly() {

@@ -2,7 +2,6 @@ package com.agentswitch.android.rooms
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateMapOf
-import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RoomCleared
 import com.agentswitch.kit.api.RoomDeedKind
@@ -61,7 +60,7 @@ class RoomDeeds(private val scope: () -> CoroutineScope, private val cleared: (r
                 throw e
             } catch (e: Exception) {
                 // Not cleared again: it was, elsewhere, since the user was asked. What went then goes here too.
-                (e as? APIError.Http)?.cleared?.let { if (states[room]?.n == deed.n) cleared(room, it) }
+                kind.clearedSince(e)?.let { if (states[room]?.n == deed.n) cleared(room, it) }
                 deed.copy(running = false, says = kind.why(e))
             }
             // Another Mac's by now: not of this one's room of the same number.

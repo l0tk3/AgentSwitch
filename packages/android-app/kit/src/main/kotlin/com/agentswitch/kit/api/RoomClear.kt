@@ -93,12 +93,19 @@ enum class RoomDeedKind {
     }
 
     /**
+     * How far the room was cleared by another since the user was asked: a clearing's own 409 says so (lead #4640), and
+     * nothing else is taken for it — what goes by it does not come back (review #4651).
+     */
+    fun clearedSince(error: Exception): RoomCleared? =
+        (error as? APIError.Http)?.takeIf { this == Clear && it.status == 409 }?.cleared
+
+    /**
      * Why it was not done. A service without the route answers 404 with nothing or `not found`. No answer to one that
      * left the phone is not said to have failed: the Mac may have done it, or be doing it.
      */
     fun why(error: Exception): String = when {
         // Cleared already, by another: what the service says of it is all there is to say.
-        error is APIError.Http && error.cleared != null -> error.message.orEmpty()
+        clearedSince(error) != null -> error.message.orEmpty()
         error is APIError.Http && error.status == 404 && (error.detail.isBlank() || error.detail.equals("not found", ignoreCase = true)) ->
             "$undone：这个群所在那台 Mac 的服务版本较旧，请先更新"
         error is APIError.Http && (error.status < 500 || error.status == 503) -> "$undone：${error.message}"
