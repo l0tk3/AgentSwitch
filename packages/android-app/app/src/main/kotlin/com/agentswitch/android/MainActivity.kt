@@ -20,6 +20,7 @@ import com.agentswitch.android.demo.LocalDemoScroll
 import com.agentswitch.android.demo.TerminalScreenDemo
 import com.agentswitch.android.design.AgentSwitchTheme
 import com.agentswitch.android.platform.PhoneScreen
+import com.agentswitch.kit.design.AppTheme
 import com.agentswitch.kit.design.InterfaceLook
 import com.agentswitch.kit.pairing.PairingLink
 
@@ -64,7 +65,10 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        if (BuildConfig.DEBUG) intent.getStringExtra(InterfaceLook.key)?.let { app.settings.chooseLook(InterfaceLook.load(it)) }
+        if (BuildConfig.DEBUG) {
+            intent.getStringExtra(InterfaceLook.key)?.let { app.settings.chooseLook(InterfaceLook.load(it)) }
+            intent.getStringExtra(AppTheme.key)?.let { app.settings.chooseTheme(AppTheme.load(it)) }
+        }
         // Debug builds: `--ez pinChannelsWidget true` asks the launcher to put a Channels widget on the home screen
         // (its own "Add to home screen" prompt), so one can be placed from a computer.
         if (BuildConfig.DEBUG && intent.getBooleanExtra("pinChannelsWidget", false)) {

@@ -31,6 +31,23 @@ enum class InterfaceLook(val rawValue: String) {
     }
 }
 
+/** App-wide colour scheme preference (`Theme: System / Light / Dark` in Settings › Appearance). */
+enum class AppTheme(val rawValue: String) {
+    System("system"), Light("light"), Dark("dark");
+
+    val label: String
+        get() = when (this) {
+            System -> "System"
+            Light -> "Light"
+            Dark -> "Dark"
+        }
+
+    companion object {
+        const val key = "appTheme"
+        fun load(raw: String?): AppTheme = entries.firstOrNull { it.rawValue == raw } ?: System
+    }
+}
+
 /**
  * The classic look's short words where they are not the pixel look's (§8, the user: 英文 — the concept page's
  * "经典 · English" column). Everything else is the same word in both looks, without `[ ]` and `//`.

@@ -89,7 +89,7 @@ class Palette(
         )
         val classicLight = Palette(
             dark = false, signal = rgb(0x007AFF), busy = rgb(0x007AFF), waiting = rgb(0xFF9500), done = rgb(0x34C759), failed = rgb(0xFF3B30),
-            base = rgb(0xF2F2F7), ink = rgb(0x1D1D1F), inkDim = rgb(0xA6A6AB), secondaryInk = rgb(0x6E6E73), line = rgb(0xDCDCE0),
+            base = rgb(0xF2F2F7), ink = rgb(0x1D1D1F), inkDim = rgb(0x6E6E73), secondaryInk = rgb(0x4A4A4F), line = rgb(0xDCDCE0),
             raised = rgb(0xE9E9EB), panel = rgb(0xFFFFFF), pixelShadow = rgb(0xCFC9BC), deck = rgb(0xFFFFFF), top = rgb(0x8E5CF7), topDeep = rgb(0x2F3DC8),
             fill = rgb(0x007AFF), onFill = rgb(0xFFFFFF),
         )
@@ -162,7 +162,7 @@ fun AgentSwitchTheme(look: InterfaceLook, dark: Boolean = isSystemInDarkTheme(),
     val palette = Palette.of(look, dark)
     val scheme = if (dark) {
         darkColorScheme(
-            primary = palette.signal, onPrimary = Color.Black, secondary = palette.ink, onSecondary = palette.base,
+            primary = palette.signal, onPrimary = palette.onFill, secondary = palette.ink, onSecondary = palette.base,
             background = palette.base, onBackground = palette.ink, surface = palette.base, onSurface = palette.ink,
             surfaceVariant = palette.raised, onSurfaceVariant = palette.secondaryInk, outline = palette.line, outlineVariant = palette.line,
             error = palette.failed, surfaceContainer = palette.raised, surfaceContainerHigh = palette.raised, surfaceContainerHighest = palette.raised,

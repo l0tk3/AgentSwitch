@@ -1,5 +1,6 @@
 package com.agentswitch.kit
 
+import com.agentswitch.kit.design.AppTheme
 import com.agentswitch.kit.design.ClassicWords
 import com.agentswitch.kit.design.InterfaceLook
 import com.agentswitch.kit.design.PixelArt
@@ -28,6 +29,19 @@ class InterfaceLookTests {
         assertEquals(listOf("pixel", "classic"), InterfaceLook.entries.map { it.rawValue })
         assertTrue(InterfaceLook.Classic.isClassic)
         assertFalse(InterfaceLook.Pixel.isClassic)
+    }
+
+    @Test
+    fun testAppThemeDefaultsToSystemAndLoadsAllModes() {
+        assertEquals(AppTheme.System, AppTheme.load(null))
+        assertEquals(AppTheme.System, AppTheme.load(""))
+        assertEquals(AppTheme.System, AppTheme.load("Dark"))
+        assertEquals(AppTheme.System, AppTheme.load("system"))
+        assertEquals(AppTheme.Light, AppTheme.load("light"))
+        assertEquals(AppTheme.Dark, AppTheme.load("dark"))
+        assertEquals("appTheme", AppTheme.key)
+        assertEquals(listOf("System", "Light", "Dark"), AppTheme.entries.map { it.label })
+        assertEquals(listOf("system", "light", "dark"), AppTheme.entries.map { it.rawValue })
     }
 
     @Test

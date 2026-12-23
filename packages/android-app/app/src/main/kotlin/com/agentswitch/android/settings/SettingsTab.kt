@@ -48,6 +48,7 @@ import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.RecordTextSize
 import com.agentswitch.kit.connection.ConnectionPhase
 import com.agentswitch.kit.connection.ConnectionState
+import com.agentswitch.kit.design.AppTheme
 import com.agentswitch.kit.design.InterfaceLook
 import com.agentswitch.kit.design.PixelArt
 import com.agentswitch.kit.design.PixelIcon
@@ -172,6 +173,7 @@ fun SettingsTab() {
 private fun AppearanceSection() {
     val settings = LocalSettings.current
     val looks = InterfaceLook.entries
+    val themes = AppTheme.entries
     // The conversation's text (2026-10-08, user: 手机上没有调整字体大小的地方). Kept as the terminal page reads it.
     var step by remember { mutableIntStateOf(settings.float(RecordTextSize.key, 0f).toInt().coerceIn(RecordTextSize.steps)) }
     fun set(next: Int) { step = next.coerceIn(RecordTextSize.steps); settings.putFloat(RecordTextSize.key, step.toFloat()) }
@@ -180,6 +182,9 @@ private fun AppearanceSection() {
     ) {
         FormRow(first = true) {
             Segmented(looks.map { it.label }, looks.indexOf(settings.look), { settings.chooseLook(looks[it]) })
+        }
+        FormRow {
+            Segmented(themes.map { it.label }, themes.indexOf(settings.theme), { settings.chooseTheme(themes[it]) })
         }
         FormRow {
             val classic = LocalLook.current.isClassic

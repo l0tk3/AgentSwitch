@@ -149,7 +149,18 @@ fun MainTabs() {
                 }
             }
         }
-        TabBar(model.tab, badges = mapOf(MainTab.Terminals to model.terminals.waiting, MainTab.Rooms to model.rooms.unread, MainTab.Browser to model.browser.waiting)) { model.tab = it }
+        if (!barHidden.value) {
+            val dispatchBadge = model.rooms.rooms.firstOrNull { it.desk }?.let { if (it.forYou) maxOf(it.unread, 1) else 0 } ?: 0
+            TabBar(
+                model.tab,
+                badges = mapOf(
+                    MainTab.Terminals to model.terminals.waiting,
+                    MainTab.Dispatch to dispatchBadge,
+                    MainTab.Rooms to model.rooms.unread,
+                    MainTab.Browser to model.browser.waiting,
+                ),
+            ) { model.tab = it }
+        }
     }
     }
 }
@@ -204,7 +215,7 @@ private fun TabBar(current: MainTab, badges: Map<MainTab, Int>, onSelect: (MainT
                         if (count > 0) {
                             if (classic) {
                                 Box(
-                                    Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).size(17.dp).background(Color(0xFFFF3B30), CircleShape),
+                                    Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).size(17.dp).background(Theme.failed, CircleShape),
                                     contentAlignment = Alignment.Center,
                                 ) { Text(if (count > 9) "9+" else count.toString(), color = Color.White, style = plain(11, FontWeight.SemiBold).copy(fontSize = with(density) { 11.dp.toSp() })) }
                             } else {

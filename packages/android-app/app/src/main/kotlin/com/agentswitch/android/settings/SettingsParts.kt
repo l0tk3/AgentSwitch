@@ -165,11 +165,12 @@ internal fun Segmented(labels: List<String>, selected: Int, onSelect: (Int) -> U
         PixelSegmentedSwitch(labels, selected, onSelect, modifier)
         return
     }
+    val pill = if (Theme.isDark) Theme.raised else Theme.panel
     Row(modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).background(Theme.base).padding(2.dp)) {
         for ((i, label) in labels.withIndex()) {
             Box(
                 Modifier.weight(1f).height(32.dp).clip(RoundedCornerShape(7.dp))
-                    .background(if (i == selected) Theme.line else androidx.compose.ui.graphics.Color.Transparent)
+                    .background(if (i == selected) pill else androidx.compose.ui.graphics.Color.Transparent)
                     .clickable(role = Role.RadioButton) { onSelect(i) },
                 contentAlignment = Alignment.Center,
             ) { Text(label, color = Theme.ink, style = plain(15, if (i == selected) FontWeight.SemiBold else FontWeight.Normal)) }

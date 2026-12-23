@@ -321,7 +321,7 @@ fun FormSection(label: String? = null, footer: String? = null, modifier: Modifie
         // The classic look: a grouped list's round card. The pixel look: square rows on a deck a step off the page,
         // with a frame and a hard shadow (docs/ui-v0.md §9.2, user #644).
         Column(
-            if (LocalLook.current.isClassic) Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Theme.raised)
+            if (LocalLook.current.isClassic) Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Theme.panel)
             else Modifier.fillMaxWidth().deck(),
             content = content,
         )

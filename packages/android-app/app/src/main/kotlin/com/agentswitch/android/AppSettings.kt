@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.agentswitch.kit.design.AppTheme
 import com.agentswitch.kit.design.InterfaceLook
 
 /**
@@ -25,6 +26,15 @@ class AppSettings(context: Context) {
         look = next
         prefs.edit().putString(InterfaceLook.key, next.rawValue).apply()
         if (changed) onLook?.invoke()
+    }
+
+    /** App-wide theme preference: `System`, `Light`, or `Dark`. In force at once. */
+    var theme: AppTheme by mutableStateOf(AppTheme.load(prefs.getString(AppTheme.key, null)))
+        private set
+
+    fun chooseTheme(next: AppTheme) {
+        theme = next
+        prefs.edit().putString(AppTheme.key, next.rawValue).apply()
     }
 
     /** Where the topics are found (Settings › Rooms, user #833): the rooms list's Topics, a room's bar, or both. */
