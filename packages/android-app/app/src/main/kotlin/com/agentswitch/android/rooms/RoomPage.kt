@@ -152,7 +152,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     val model = remember(id) { RoomPageModel(id, app.rooms.demoDetails[id], app.rooms.demoFiles[id], app.rooms.demoBytes, app.rooms.outbox, app.session, { app.session }, { app.rooms.clearedUpTo(id) }, { app.rooms.cleared(id, it) }) }
     // Seen while its lifecycle is started (in front, not locked): only then is the room marked read (review #3028).
     val pageLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    androidx.compose.runtime.SideEffect { model.seen = { pageLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) } }
+    androidx.compose.runtime.SideEffect { model.tell = { app.banner = it }; model.seen = { pageLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) } }
     // Retries on its members' failures that are over, as the Mac's own answer says, are let go, a card open or not
     // (review #1243, #1251); only of the Mac the room was opened on.
     val mac = remember(id) { app.profile?.fingerprint }

@@ -66,6 +66,12 @@ class RoomReads(
     /** The last message read (an answer's, or what the page kept from the last time: [known]); null: none yet. */
     private var last: Int? = null
 
+    /**
+     * How far the Mac's answers reach: up to it nothing is missing between two messages the page has. One the page put
+     * in itself (the user's own, just said) may stand after others not read yet (review #4760).
+     */
+    val reached: Int? @Synchronized get() = last
+
     /** The last whole read taken (unchanged or not), by its number; and the number after which one is wanted. */
     private var wholeTaken = 0L
     private var wholeWanted = 0L

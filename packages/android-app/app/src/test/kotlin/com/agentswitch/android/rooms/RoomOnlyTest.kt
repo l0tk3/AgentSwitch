@@ -27,7 +27,7 @@ import kotlinx.coroutines.runBlocking
 
 /** One member's messages alone, all of them chosen, and 选到这里 (user #4742). */
 class RoomOnlyTest {
-    private class Said(val seq: Int, val from: String, val topic: Int? = null, var deleted: Boolean = false)
+    private class Said(val seq: Int, var from: String, val topic: Int? = null, var deleted: Boolean = false)
 
     /** A room as the service keeps it: `web` says the even ones, #10 and #20 in topic 1. */
     private class Mac(count: Int, val old: Boolean = false) : HTTPTransport {
@@ -36,6 +36,7 @@ class RoomOnlyTest {
         var hold: CompletableDeferred<Unit>? = null
         var most = 5000
         var cleared: Int? = null
+        var seats = """[{"handle":"you","kind":"user","joinedAt":1},{"handle":"web","terminal":"t1","joinedAt":1}]"""
 
         private fun json(m: Said): String {
             val topic = m.topic?.let { ",\"topic\":$it" }.orEmpty()
@@ -51,7 +52,9 @@ class RoomOnlyTest {
                 (q["before"]?.toInt()?.let { m.seq < it } ?: true) && (q["after"]?.toInt()?.let { m.seq > it } ?: true)
             var code = 200
             val c = cleared?.let { ""","cleared":{"at":9,"seq":$it}""" }.orEmpty()
+            val another = q["joinedAt"]?.let { """"handle":"${q["from"]}"[^}]*"joinedAt":$it}""".toRegex().containsMatchIn(seats) } == false
             val body = when {
+                another && !old -> { code = 409; """{"error":"@${q["from"]} 已经不是刚才那位成员，请重新打开"}""" }
                 uri.path.endsWith("/messages/numbers") -> if (old) { code = 404; """{"error":"not found"}""" } else {
                     val all = said.filter { met(it) && !it.deleted }.map { it.seq }
                     """{"seqs":${all.takeLast(most)},"total":${all.size}}"""
@@ -63,7 +66,7 @@ class RoomOnlyTest {
                 }
                 uri.path.endsWith("/messages") -> """{"messages":[${said.filter(::met).takeLast(q["limit"]?.toInt() ?: 200).reversed().joinToString(",", transform = ::json)}]}"""
                 request.method != "GET" -> """{"ok":true}"""
-                else -> """{"room":{"id":"r","name":"dev","lastSeq":${said.last().seq}$c},"messages":[${said.filter { met(it) && it.topic == null }.takeLast(200).joinToString(",", transform = ::json)}]}"""
+                else -> """{"room":{"id":"r","name":"dev","lastSeq":${said.last().seq}$c},"seats":$seats,"messages":[${said.filter { met(it) && it.topic == null }.takeLast(200).joinToString(",", transform = ::json)}]}"""
             }
             hold?.let { hold = null; it.await() }
             return body.toByteArray() to HTTPResponse(code, mapOf("Content-Type" to "application/json", "ETag" to "E${asked.size}"))
@@ -181,7 +184,7 @@ class RoomOnlyTest {
         model.only!!.refresh(api); model.select(2)
         mac.asked.clear()
         model.selectTo(api, 1990)
-        assertEquals(listOf("GET /rooms/r/messages/numbers?from=web&after=2&before=1990"), mac.numbers)
+        assertEquals(listOf("GET /rooms/r/messages/numbers?from=web&joinedAt=1&after=2&before=1990"), mac.numbers)
         assertTrue(10 in model.chosen && 1000 in model.chosen); assertFalse(11 in model.chosen || 1500 in model.chosen)
     }
 
@@ -214,6 +217,61 @@ class RoomOnlyTest {
         // One member's can be looked at all the same.
         model.lookAt("web"); model.only!!.refresh(api)
         assertEquals(100, model.only!!.messages.size)
+    }
+
+    /** Review #4760: the user's own stands here at once, before what others said ahead of it is read. */
+    @Test
+    fun toOnesOwnJustSaidMissesNothing() = runBlocking {
+        for (old in listOf(false, true)) {
+            val mac = Mac(100, old); val api = api(mac)
+            val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api)
+            mac.said += Said(101, "web"); mac.said += Said(102, "you")
+            model.took(com.agentswitch.kit.api.RoomMessage(seq = 102, from = "you", text = "m102"))
+            model.select(100)
+            val says = model.selectTo(api, 102)
+            assertEquals(if (old) listOf(100) else listOf(100, 101, 102), model.chosen)
+            assertEquals(if (old) "中间还有消息没读到，等刷新完再试" else null, says)
+            model.refresh(api); assertNull(model.selectTo(api, 102))
+            assertEquals(listOf(100, 101, 102), model.chosen)
+        }
+    }
+
+    /** Review #4760: the name goes to another member, or the member to another name. */
+    @Test
+    fun aNameThatIsAnothersIsNotLookedAtAnyMore() = runBlocking {
+        val another = """[{"handle":"web-2","terminal":"t1","joinedAt":1},{"handle":"web","terminal":"t2","joinedAt":2}]"""
+        val renamed = """[{"handle":"web-2","terminal":"t1","joinedAt":1}]"""
+        val again = """[{"handle":"web","terminal":"t1","joinedAt":3}]"""
+        for (seats in listOf(another, renamed, again)) for (found in listOf("page", "全选", "选到这里", "newest", "older")) {
+            val mac = Mac(300); val api = api(mac)
+            val store = RoomsStore(this) { api }
+            val model = RoomPageModel("r"); val told = mutableListOf<String>(); model.tell = { told += it }
+            model.refresh(api); model.askNumbers(api); model.lookAt("web"); model.only!!.refresh(api)
+            model.select(300); model.askChosen(model.chosen, RoomDeedKind.Delete)
+            val asked = model.asking!!
+            mac.said.filter { it.from == "web" }.forEach { it.from = "web-2" }
+            mac.seats = seats; mac.said += Said(301, "web")
+            // Read by the page, or the Mac's no before the page has read it.
+            val view = model.only!!
+            when (found) {
+                "page" -> { model.readWhole(); model.refresh(api) }
+                "全选" -> assertNull(model.selectAll(api))
+                "选到这里" -> assertNull(model.selectTo(api, 290))
+                "newest" -> assertTrue(view.refresh(api))
+                else -> { assertFalse(view.atBeginning); view.older(api) }
+            }
+            assertNull(model.only); assertNull(model.picks); assertNull(model.asking); assertEquals(1, told.size)
+            assertTrue((if (found == "page") "已退出" else "请重新打开") in told.single())
+            model.begin(store.deeds, api, asked, RoomDeedKind.Delete)
+            assertEquals(emptyList(), mac.writes)
+            store.reset()
+        }
+        // Gone, and the name nobody's: what it said can still be looked at and chosen.
+        val mac = Mac(100); val api = api(mac)
+        val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); model.only!!.refresh(api)
+        mac.seats = """[{"handle":"web","terminal":"t1","left":5,"joinedAt":1}]"""; model.readWhole(); model.refresh(api)
+        model.selectAll(api)
+        assertEquals(50, model.chosen.size)
     }
 
     @Test

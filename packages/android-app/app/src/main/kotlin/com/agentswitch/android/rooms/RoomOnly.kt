@@ -6,7 +6,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RoomClear
+import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomMessage
+import com.agentswitch.kit.api.anotherNow
 import com.agentswitch.kit.api.roomMessagesOf
 import kotlinx.coroutines.CancellationException
 import java.util.TreeMap
@@ -17,6 +19,22 @@ import java.util.TreeMap
  */
 @Stable
 class RoomOnly(private val room: RoomPageModel, val from: String) {
+    /** Who that was as it was opened: a name goes on to another member once it is free (review #4760). */
+    private val seat = room.detail?.seat(from)
+
+    /** Said to the Mac with the name each time: it refuses when that is another's by then (review #4763). */
+    val joinedAt: Long? = seat?.joinedAt?.takeIf { it > 0 }
+
+    /**
+     * The name is another's in [now], or the member goes by another: these are not to be taken for its messages. One
+     * that left, its name nobody's, is still looked at.
+     */
+    fun changed(now: RoomDetail): Boolean {
+        val here = now.seat(from)
+        return if (here != null) here.joinedAt != seat?.joinedAt
+        else seat != null && now.seats.any { it.joinedAt == seat.joinedAt && it.terminal == seat.terminal }
+    }
+
     private var kept = TreeMap<Int, RoomMessage>()
 
     /** What it said, as far as it was read, oldest first. */
@@ -55,10 +73,11 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
             return true
         }
         val page = try {
-            api.roomMessagesOf(from, room.id, limit = PAGE)
+            api.roomMessagesOf(from, room.id, joinedAt, limit = PAGE)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (e.anotherNow) room.leave(this, e.message)
             if (stands) error = e.message ?: e.javaClass.simpleName
             return !stands
         }
@@ -85,7 +104,7 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         loadingOlder = true
         val asked = timeline
         try {
-            val page = api.roomMessagesOf(from, room.id, before = first, limit = PAGE)
+            val page = api.roomMessagesOf(from, room.id, joinedAt, before = first, limit = PAGE)
             if (!stands || asked != timeline) return
             val next = TreeMap(kept)
             for (m in page) if (mine(m)) next[m.seq] = m
@@ -97,16 +116,17 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (e.anotherNow) room.leave(this, e.message)
             if (stands && asked == timeline) error = e.message ?: e.javaClass.simpleName
         } finally {
             loadingOlder = false
         }
     }
 
-    /** As the room's page has them now: one deleted elsewhere is so here. */
+    /** As the room's page has them now: one deleted elsewhere is so here; one under another name now is not its. */
     fun heard(messages: List<RoomMessage>) {
         val changed = messages.filter { it.seq in kept && kept[it.seq] != it }
-        if (changed.isNotEmpty()) set(TreeMap(kept).also { for (m in changed) it[m.seq] = m })
+        if (changed.isNotEmpty()) set(TreeMap(kept).also { for (m in changed) if (m.from.equals(from, ignoreCase = true)) it[m.seq] = m else it.remove(m.seq) })
     }
 
     fun deleted(seqs: List<Int>) = heard(seqs.mapNotNull { kept[it]?.asDeleted() })

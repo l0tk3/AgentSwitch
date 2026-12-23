@@ -40,6 +40,7 @@ import com.agentswitch.kit.api.room
 import com.agentswitch.kit.api.roomAttention
 import com.agentswitch.kit.api.roomAvatars
 import com.agentswitch.kit.api.roomMessages
+import com.agentswitch.kit.api.anotherNow
 import com.agentswitch.kit.api.roomNumbers
 import com.agentswitch.kit.api.roomFiles
 import com.agentswitch.kit.api.rooms
@@ -587,7 +588,7 @@ class RoomPageModel(
     var detail: RoomDetail?
         get() = read
         // The user's name is the same in every room: whichever is read says it (user #591).
-        private set(value) { read = value; RoomWords.knowYou(value) }
+        private set(value) { read = value; RoomWords.knowYou(value); value?.let(::keepOnly) }
 
     init { RoomWords.knowYou(detail) }
 
@@ -989,6 +990,21 @@ class RoomPageModel(
         if (missed.isNotEmpty() && !past) error = missed.joinToString("\n")
     }
 
+    /** Told what the user should know that the page did by itself. */
+    var tell: (String) -> Unit = {}
+
+    /** The member looked at is another one in [now], or goes by another name. */
+    private fun keepOnly(now: RoomDetail) {
+        only?.let { if (it.changed(now)) leave(it, null) }
+    }
+
+    /** Out of [view], with what was chosen and asked in it; the Mac's words ([why]) said where it was the one to refuse. */
+    fun leave(view: RoomOnly, why: String?) {
+        if (only !== view || past) return
+        lookAt(null)
+        tell(why ?: "@${view.from} 改了名或换了人，已退出「只看 TA 的消息」")
+    }
+
     /** 只看 TA 的消息, or ([from] null) the room's talk again. What was chosen was chosen in the other view. */
     fun lookAt(from: String?) {
         if (only?.from == from) return
@@ -1105,7 +1121,7 @@ class RoomPageModel(
     /** 全选 of the member shown (user #4742): its messages by now, not those that come after. What to say; null: nothing. */
     suspend fun selectAll(api: AgentSwitchAPI?): String? {
         val view = only ?: return null
-        return gather(api, { it.roomNumbers(id, from = view.from) }) { got ->
+        return gather(api, view, { it.roomNumbers(id, from = view.from, joinedAt = view.joinedAt) }) { got ->
             val all = got.seqs.filterNot { RoomClear.gone(it, clearedUpTo) }
             if (all.isEmpty()) return@gather "没有可以选的消息"
             choose(LinkedHashSet(all))
@@ -1132,14 +1148,18 @@ class RoomPageModel(
             allOf = null
             return null
         }
-        if (shown.any { it.seq == low } && shown.any { it.seq == high }) return add(shown.map { it.seq }.filter { it in low + 1 until high })
-        return gather(api, { it.roomNumbers(id, from = view?.from, main = view == null, after = low, before = high) }) { got ->
+        // One of the user's own, just said, may stand here before others' said ahead of it (review #4760).
+        val joined = shown.any { it.seq == low } && shown.any { it.seq == high } && (view != null || high <= (reads.reached ?: -1))
+        // One member's are asked for by number wherever they can be: the Mac makes sure whose they are.
+        if (joined && (view == null || numbers == false || api == null)) return add(shown.map { it.seq }.filter { it in low + 1 until high })
+        if (numbers == false) return "中间还有消息没读到，等刷新完再试"
+        return gather(api, view, { it.roomNumbers(id, from = view?.from, joinedAt = view?.joinedAt, main = view == null, after = low, before = high) }) { got ->
             if (got.total > got.seqs.size) "一次最多选 $mostPicks 条，选到这里有 ${got.total + 2} 条" else add(got.seqs)
         }
     }
 
     /** Numbers asked for, and taken only while the choice, the view and the Mac are the ones they were asked for. */
-    private suspend fun gather(api: AgentSwitchAPI?, ask: suspend (AgentSwitchAPI) -> com.agentswitch.kit.api.RoomNumbers?, take: (com.agentswitch.kit.api.RoomNumbers) -> String?): String? {
+    private suspend fun gather(api: AgentSwitchAPI?, view: RoomOnly?, ask: suspend (AgentSwitchAPI) -> com.agentswitch.kit.api.RoomNumbers?, take: (com.agentswitch.kit.api.RoomNumbers) -> String?): String? {
         if (api == null || gathering || elsewhere()) return null
         choice += 1
         val mine = choice
@@ -1154,6 +1174,7 @@ class RoomPageModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (view != null && e.anotherNow) leave(view, e.message)
             return if (past || mine != choice) null else "没能选上：${e.message ?: e.javaClass.simpleName}"
         } finally {
             if (mine == choice) gathering = false
