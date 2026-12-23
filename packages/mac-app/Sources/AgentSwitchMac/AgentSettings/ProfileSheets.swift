@@ -669,4 +669,3 @@ enum ProfileSwatch {
         return image
     }
 }
-
