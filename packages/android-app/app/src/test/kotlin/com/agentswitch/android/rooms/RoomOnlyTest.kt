@@ -695,6 +695,27 @@ class RoomOnlyTest {
         }
     }
 
+    /** The same (#4873) as a preview is asked for: with the earlier read's answer alone it is not asked again, nor shown. */
+    @Test
+    fun anEarlierReadsAnswerDoesNotStandForTheReadBeforeAPreviewIsAskedAgain() = runBlocking {
+        for (another in listOf(true, false)) for (whole in listOf(false, true)) {
+            val mac = Mac(100); val api = api(mac); mac.seats = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
+            val model = RoomPageModel("r"); model.refresh(api); val drawn = model.round
+            if (whole) model.readWhole()
+            val poll = CompletableDeferred<Unit>(); mac.hold = poll
+            val polling = launch { model.refresh(api) }
+            while (mac.hold != null) kotlinx.coroutines.yield()
+            mac.seats = if (another) """[{"handle":"web","terminal":"t2","joinedAt":3,"member":"B"}]""" else """[{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
+            val again = CompletableDeferred<Unit>(); mac.refusal = again
+            var shown: com.agentswitch.kit.api.RewindPreview? = null
+            val look = launch { shown = model.filesBack(api, drawn, "web") }
+            while (mac.refusal != null) kotlinx.coroutines.yield()
+            poll.complete(Unit); polling.join(); again.complete(Unit); look.join()
+            assertNull(shown); assertTrue(model.error != null)
+            assertEquals(1, mac.asked.count { "/rewind/files" in it })
+        }
+    }
+
     /** Review #4851 ②: the no to a preview that comes once its card has closed is said all the same. */
     @Test
     fun aRefusedPreviewIsSaidThoughItsCardHasClosed() = runBlocking {
