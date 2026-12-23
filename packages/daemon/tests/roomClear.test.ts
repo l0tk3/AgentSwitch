@@ -290,12 +290,16 @@ describe("several messages at once (user #4561)", () => {
     expect(await both(`?member=${a.member}`)).toEqual([200, 200]);
     expect(await both("")).toEqual([200, 200]);
     // The rewind they were shown of, and no later one.
-    const rewound = (at: number) => { const db = store.get(room.id); (store as unknown as { save(r: unknown): unknown }).save({ ...db, seats: db.seats.map((s) => (s.member === a.member ? { ...s, rewound: { at, why: "recall", seq: 1, record: "/r", line: 1, marked: true } } : s)) }); };
+    const rewound = (at: number) => store.rewind(room.id, "web", null, [], { at, why: "recall", seq: 1, record: "/r", line: 1, marked: true });
     rewound(5000);
     const shown = await (await app.request(`/rooms/${room.id}/seats/web/rewind/files?member=${a.member}`)).json() as { rewound: number };
     expect(shown.rewound).toBe(5000);
     expect(await both(`?member=${a.member}&rewound=5000`)).toEqual([200, 200]);
-    rewound(6000);
+    // The same moment, or a clock set back: another one all the same.
+    rewound(5000);
+    expect(store.get(room.id).seats.find((x) => x.member === a.member)!.rewound!.at).toBe(5001);
+    rewound(10);
+    expect(store.get(room.id).seats.find((x) => x.member === a.member)!.rewound!.at).toBe(5002);
     asked.length = 0;
     expect(await both(`?member=${a.member}&rewound=5000`)).toEqual([409, 409]);
     expect(await both("?rewound=")).toEqual([400, 400]);

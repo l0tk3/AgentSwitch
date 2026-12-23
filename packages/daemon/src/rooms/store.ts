@@ -1698,9 +1698,11 @@ export class RoomStore {
 
   /** A seat's conversation was taken back (rooms/rewind.ts): what it said since `since` is marked 「已退回」, what it
    *  was handed in the stretch taken back (`again`) is on its way to it once more, and the seat remembers how. */
-  rewind(id: string, handle: string, since: number | null, again: readonly number[], rewound: SeatRewound, drop: readonly number[] = []): void {
+  rewind(id: string, handle: string, since: number | null, again: readonly number[], how: SeatRewound, drop: readonly number[] = []): void {
     const room = this.get(id);
     const seat = this.seatOf(room, handle);
+    // Its time tells it from the one before (Rewind Files… is of one of them, review #4822): never the same, whatever the clock says.
+    const rewound: SeatRewound = { ...how, at: Math.max(how.at, (seat.rewound?.at ?? 0) + 1) };
     if (since !== null) {
       for (const m of this.messages(id, { limit: 2000 })) {
         if (m.from !== seat.handle || m.deleted || m.rewound || m.at < since) continue;
