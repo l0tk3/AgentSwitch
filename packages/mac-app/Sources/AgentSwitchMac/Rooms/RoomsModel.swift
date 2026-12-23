@@ -938,14 +938,18 @@ final class RoomsModel {
     }
 
     /// The channel chosen, alone: what changed in it since it was last answered.
-    func loadRoom() async {
-        guard !demo, let id = selected else { return }
+    func loadRoom() async { _ = await readRoom() }
+
+    /// True: this very ask was answered, its answer taken, and the room is still shown. `roomSure` does not say that: an
+    /// ask from before may have set it (review #4864).
+    private func readRoom() async -> Bool {
+        guard !demo, let id = selected else { return false }
         // An answer from a node left meanwhile (even one come back to) is not kept, shown, nor said (review #1197).
         let ask = asks.ask(), opening = roomOpenings
         do {
             let answer = try await client().room(id, version: roomVersion)
             // "Nothing new" answers too: an earlier ask's answer is no newer than what it says is current.
-            guard asks.take(ask, for: id) else { return }
+            guard asks.take(ask, for: id) else { return false }
             if let answer {
                 // One read before a clearing the list has told of since: the messages gone are not shown again.
                 // Who has which name it says all the same: what was opened or chosen by the old ones goes, and the room
@@ -956,11 +960,11 @@ final class RoomsModel {
                         roomSure = false
                         roomVersion = nil
                     }
-                    return
+                    return false
                 }
                 cleared(answer.value.room.clearedSeq, in: id)
                 kept[id] = (answer.value, answer.version)
-                guard id == selected else { return }
+                guard id == selected else { return false }
                 roomVersion = answer.version
                 let renamed = room.map { $0.room.id == id && $0.isRenamed(in: answer.value) } ?? false
                 if renamed { namesChanged(in: answer.value) }
@@ -997,11 +1001,13 @@ final class RoomsModel {
             if let room, room.room.id == id, room.room.lastSeq > room.room.readSeq {
                 try? await client().markRead(room.room.lastSeq, in: id)
             }
+            return room?.room.id == id && selected == id && roomOpenings == opening
         } catch {
-            guard asks.current(ask, for: id) else { return }
+            guard asks.current(ask, for: id) else { return false }
             // A room deleted elsewhere: the list says so next time.
             self.error = Self.say(error)
             if only?.isRead == false, !roomSure { onlyFailed = Self.say(error) }
+            return false
         }
     }
 
@@ -1868,9 +1874,9 @@ final class RoomsModel {
                 // Told which rewind's, not having said whose: the service was updated under the page. Whoever has the name
                 // now, these are of. Read who that is, and asked again, once, if it is the same one (lead #4855).
                 if member == nil, found.rewound != nil {
-                    await readRoomAnew()
+                    let read = await readRoomAnew()
                     guard here() else { return }
-                    guard roomSure else { problem = error ?? Self.notRead; return }
+                    guard read else { problem = error ?? Self.notRead; return }
                     guard let seat, let now = room?.seat(handle), now.isSameSitting(as: seat) else { problem = Self.renamed; return }
                     guard now.member != nil else { problem = Self.notRead; return }
                     // Every name counts as changed as the members get their numbers: this one was just looked at.
@@ -1900,10 +1906,10 @@ final class RoomsModel {
             // An older service's, which does not look whose they are: it may have been updated since, and the name be
             // another's. Read again first.
             if asked.member == nil {
-                await readRoomAnew()
+                let read = await readRoomAnew()
                 guard still(asked.at), selected == asked.at.room else { return }
                 guard asked.naming == naming else { problem = Self.renamed; return }
-                guard roomSure else { problem = error ?? Self.notRead; return }
+                guard read else { problem = error ?? Self.notRead; return }
             }
             var said: String?, failed: Error?
             do { _ = try await asked.api.putRewindFiles(seat: asked.handle, member: asked.member, rewound: asked.rewound, in: asked.at.room, force: force) }
@@ -1919,10 +1925,11 @@ final class RoomsModel {
     private static func refusal(_ error: Error) -> String { (error as? DaemonError)?.reason ?? say(error) }
     private static let notRead = "还没读到这个群现在的样子，请再试一次"
     /// The room read whole, not only what changed: until it is, who has which name is not known.
-    private func readRoomAnew() async {
+    /// Whether that was done, by this ask itself.
+    private func readRoomAnew() async -> Bool {
         roomSure = false
         roomVersion = nil
-        await loadRoom()
+        return await readRoom()
     }
     private static let renamed = "群里有成员改了名字或换了人，请重新打开"
     /// Refused as not that member's any more, or not that rewind's (409): the room is read again before its names are gone by.

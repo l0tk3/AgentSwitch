@@ -43,6 +43,9 @@ private actor Service: HTTPTransport {
     /// Those asked from now on are answered; the ones waiting still wait.
     func pass(_ what: String) { held.remove(what) }
     func letGo(_ what: String) { held.remove(what); for w in waiting.removeValue(forKey: what) ?? [] { w.resume() } }
+    func waits(_ what: String) -> Int { waiting[what]?.count ?? 0 }
+    /// The first asked alone is answered; the rest, and those to come, wait.
+    func letGoFirst(_ what: String) { waiting[what]?.removeFirst().resume() }
     func isWaiting(_ what: String) -> Bool { !(waiting[what] ?? []).isEmpty }
 
     /// What alpha said last.
@@ -595,6 +598,47 @@ final class RoomsModelMemberTests: XCTestCase {
             XCTAssertNil(m.filesBack)
             XCTAssertNotNil(m.problem)
         }
+    }
+
+    /// A look at the room asked before the update is answered while it is read again, and that fails: what was known
+    /// before says nothing of who has the name now (review #4864).
+    private func anEarlierLookAnswers(_ service: Service, _ m: RoomsModel, _ act: () -> Void) async throws {
+        let room = "GET /rooms/r"
+        await service.hold(room)
+        let poll = Task { await m.loadRoom() }
+        try await until("the look") { await service.waits(room) == 1 }
+        await service.set(old: false)
+        await service.replaceAlpha()
+        await service.set(joined: 2, terminal: "u")
+        await service.set(down: true)
+        act()
+        try await until("read again") { await service.waits(room) == 2 }
+        await service.letGoFirst(room)
+        await poll.value
+        await service.letGo(room)
+        try await until("said") { m.problem != nil || m.filesBack != nil }
+        try await settle()
+        XCTAssertNil(m.filesBack)
+        XCTAssertNotNil(m.problem)
+    }
+
+    func testAnEarlierLookDoesNotStandForTheOneBeforeFilesArePutBack() async throws {
+        let service = Service()
+        await service.set(old: true)
+        let (m, shown) = try await looking(service)
+        try await anEarlierLookAnswers(service, m) { m.putFilesBack(shown, force: true) }
+        let asked = await fileAsks(service)
+        XCTAssertEqual(asked, [Self.files])
+    }
+
+    func testAnEarlierLookDoesNotStandForTheOneBeforeFilesAreShown() async throws {
+        let service = Service()
+        await service.set(old: true)
+        let m = try await model(service)
+        try await anEarlierLookAnswers(service, m) { m.lookAtFilesBack("alpha") }
+        XCTAssertEqual(m.problem, "服务返回 503：{}", "why it was not read")
+        let asked = await fileAsks(service)
+        XCTAssertEqual(asked, [Self.files])
     }
 
     func testARowDrawnInAnotherViewDoesNothing() async throws {
