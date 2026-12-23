@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
+import { MODEL_HOSTS } from "../src/vault/modelGate.js";
 import { ensureLocalToken, LocalAuth } from "../src/api/localAuth.js";
 import { buildDaemon, listenLocal, terminalBinaries, type DaemonConfig } from "../src/daemon.js";
 import { AGY_EFFORTS, effortArgs, effortsFor } from "../src/harness/efforts.js";
@@ -679,5 +680,11 @@ describe("the Chat Room's tools for Antigravity", () => {
     writeFileSync(file, JSON.stringify({ mcpServers: { [AGY_MCP_SERVER]: { ...agyMcpEntry("/old/node", "/s/kit.js"), timeout: 5 } } }));
     expect(ensureAgyMcp(gem, "/new/node", "/s/kit.js", {})).toBe(true);
     expect(JSON.parse(readFileSync(file, "utf8")).mcpServers[AGY_MCP_SERVER]).toEqual({ command: "/new/node", args: ["/s/kit.js", "--quiet-outside"], timeout: 5 });
+  });
+
+  it("includes enterprise AI Code and Vertex AI hosts in MODEL_HOSTS for agy redaction (#5070)", () => {
+    for (const h of ["cloudcode-pa.googleapis.com", "aicode.googleapis.com", "businessaicode.googleapis.com", "aiplatform.googleapis.com", "*.aiplatform.googleapis.com"]) {
+      expect(MODEL_HOSTS).toContain(h);
+    }
   });
 });

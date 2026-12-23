@@ -2588,6 +2588,7 @@ export class TerminalHost {
         // after a later one says nothing new.
         if (now.at && now.at < s.agyAt) return null;
         if (now.at) s.agyAt = now.at;
+        if (now.state === "idle" || now.state === "waiting" || now.state === "working") s.recoverReady = true;
         if (p.context || p.quota) this.meterIs(s, agyMeter(p, now.model || s.agyModel));
         if (now.mode) this.modeIs(s, now.mode);
         if (now.title && now.title.slice(0, MAX_TITLE) !== s.title) {
@@ -4364,9 +4365,9 @@ export class TerminalHost {
     if (!s || s.status === "exited") return false;
     if (!s.attachedBg && s.recoverReady) return true;
     if (s.acp) return false;
-    if (inputState(screenRows(s.term, s.rows)) !== "missing") return true;
+    if (this.inputStatus(s) !== "missing") return true;
     const all = this.screenAll(s);
-    return choicesOnScreen(all, s.term.cols, s.harness) !== null || setupOnScreen(all, s.harness) !== null;
+    return choicesOnScreen(all, s.term.cols, s.harness, s.agyModel) !== null || setupOnScreen(all, s.harness) !== null;
   }
 
   /** Marks a recovery-spawned terminal as confirmed alive so room `follow()` can observe it (#3682). */

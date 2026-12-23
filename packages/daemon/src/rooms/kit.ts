@@ -343,13 +343,15 @@ export class RoomKit {
 
   /** The tools a terminal's session has now: none outside every room. */
   tools(terminal: string, always = false): readonly KitTool[] {
-    // `always`: for an agent that lists its tools once, when it starts, and never again (Codex): it is seated long
-    // after, and would sit in the room with no way to speak. Outside every room a call is answered with why not.
+    // `always`: for an agent that lists its tools once, when it starts, and never again (Codex, OpenCode, Grok, agy):
+    // it may be seated or made an admin long after it starts, so include `room_admin` whenever `org` is available;
+    // every call still enforces `mayAdd(terminal)` at call time (#5070).
     const sits = this.o.store.roomsOf(terminal);
     const extra = this.o.extra?.tools() ?? [];
-    if (!sits.length) return always ? [...TOOLS, ...extra] : extra;
+    const org = this.o.org?.();
+    if (!sits.length) return always ? [...TOOLS, ...(org ? ORG_TOOLS : []), ...extra] : extra;
     const own = TOOLS;
-    return [...(this.o.store.mayAdd(terminal) && this.o.org?.() ? [...own, ...ORG_TOOLS] : own), ...extra];
+    return [...((always || this.o.store.mayAdd(terminal)) && org ? [...own, ...ORG_TOOLS] : own), ...extra];
   }
 
   /** What changes when the tools a terminal has change: a session's agent is told to list them again. */

@@ -370,4 +370,23 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
       expect(host.lastTurn(id)?.retrying).toBeUndefined();
     }
   });
+
+  it("recognizes agy PTY readiness in isRecoverReady via > prompt and AGY_STATUS_EVENT (#5070)", async () => {
+    const host = new TerminalHost({ choiceLookMs: 20, launcher: fakeLauncher() });
+    closers.push(() => host.closeAll());
+    const info = await host.spawn({ harness: "agy", cwd: tmpdir(), mode: "auto", startingRecover: true });
+    await until(() => host.get(info.id)?.title === "fake agent");
+    expect(host.isRecoverReady(info.id)).toBe(false);
+    // Fake agent draws the empty `>` prompt when told `agy-answer` (without any SessionStart hook).
+    host.write(info.id, "agy-answer\r");
+    await until(() => host.isRecoverReady(info.id));
+    expect(host.isRecoverReady(info.id)).toBe(true);
+
+    // Also ready immediately on AGY_STATUS_EVENT even before a `>` prompt is on screen.
+    const info2 = await host.spawn({ harness: "agy", cwd: tmpdir(), mode: "auto", startingRecover: true });
+    await until(() => host.get(info2.id)?.title === "fake agent");
+    expect(host.isRecoverReady(info2.id)).toBe(false);
+    await host.hook(info2.id, hookTokenOf(host, info2.id), { event: AGY_STATUS_EVENT, payload: { agent_state: "idle", at: Date.now() } });
+    expect(host.isRecoverReady(info2.id)).toBe(true);
+  });
 });

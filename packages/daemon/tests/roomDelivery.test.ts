@@ -403,6 +403,9 @@ describe("bringing sessions in (Admin)", () => {
   it("has the organizing tools only with the switch on, and refuses a call the moment it is off", async () => {
     const { kit, store, room } = org();
     expect(kit.tools("t1").map((t) => t.name)).toEqual(["room_post", "room_read", "room_topics", "room_info", "room_update"]);
+    // LISTS_ONCE agents (always = true, e.g. agy/codex) must list room_admin from start so turning Admin on later works immediately (#5070).
+    expect(kit.tools("t9", true).map((t) => t.name)).toEqual(["room_post", "room_read", "room_topics", "room_info", "room_update", "room_admin"]);
+    expect(kit.tools("t1", true).map((t) => t.name)).toEqual(["room_post", "room_read", "room_topics", "room_info", "room_update", "room_admin"]);
     expect(await kit.call("t1", "profiles", {})).toMatchObject({ isError: true, text: expect.stringContaining("is not an admin of the room") });
     store.setCanAdd(room.id, "daemon", true);
     expect(kit.tools("t1").map((t) => t.name)).toEqual(["room_post", "room_read", "room_topics", "room_info", "room_update", "room_admin"]);
