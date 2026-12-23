@@ -770,6 +770,31 @@ describe("Clash Integration over HTTP", () => {
     expect(await call("POST", "/clash/manual", { node: "nope" })).toMatchObject({ status: 400, json: { error: "Manual 分组里没有这个节点" } });
   });
 
+  it("exposes live Selector groups outside managed service groups and switches any via POST /clash/group (#5045)", async () => {
+    const { call, calls, state } = await served();
+    await call("POST", "/clash/source", { verge: "Lbw7BJYzpand" });
+    state.groups = [...new Set([...state.groups, "Manual", "Media", "GLOBAL"])];
+    // With ownRules off, Manual is not in `manual`, so both subscription Selector groups (`Manual` and `Media`) appear in `groups`, while per-service groups and GLOBAL are excluded.
+    const offView = (await call("PUT", "/clash/settings", chosen)).json;
+    expect(offView.manual).toBeNull();
+    expect(offView.groups.map((g: { name: string }) => g.name)).toEqual(expect.arrayContaining(["Manual", "Media"]));
+    expect(offView.groups.map((g: { name: string }) => g.name)).not.toContain("Claude");
+    expect(offView.groups.map((g: { name: string }) => g.name)).not.toContain("GLOBAL");
+    // Remote phone caller can switch any live Selector group (including subscription `Manual` when ownRules is off).
+    const switched = await call("POST", "/clash/group", { group: "Manual", choice: "🇺🇸 美国-01" }, markRemote({}, { deviceId: "phone" }));
+    expect(switched.status).toBe(200);
+    expect(switched.json.groups.find((g: { name: string }) => g.name === "Manual").now).toBe("🇺🇸 美国-01");
+    expect(calls).toContain('PUT /proxies/Manual {"name":"🇺🇸 美国-01"}');
+    // Invalid group or member returns 400.
+    expect((await call("POST", "/clash/group", { group: "NoSuchGroup", choice: "🇺🇸 美国-01" })).status).toBe(400);
+    expect((await call("POST", "/clash/group", { group: "Media", choice: "NoSuchNode" })).status).toBe(400);
+    // With ownRules on, Manual is shown via `manual` and excluded from `groups`, while `Media` stays in `groups`.
+    const onView = (await call("PUT", "/clash/settings", { ...chosen, ownRules: true })).json;
+    expect(onView.manual).not.toBeNull();
+    expect(onView.groups.map((g: { name: string }) => g.name)).not.toContain("Manual");
+    expect(onView.groups.map((g: { name: string }) => g.name)).toContain("Media");
+  });
+
   it("fetches the subscription again when asked and when its interval has passed, and tells the core", async () => {
     const { call, calls, clash, asked, upstream, clock } = await served();
     await call("POST", "/clash/source", { link: LINK });

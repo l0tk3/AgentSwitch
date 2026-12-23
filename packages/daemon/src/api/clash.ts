@@ -129,6 +129,12 @@ export function mountClash(app: Hono<any>, deps: ApiDeps): void {
     return body.ok ? page(c, () => clash.selectManual(body.data.node)) : c.json({ error: body.error }, 400);
   });
 
+  // Any live `Selector` group in Clash (subscription-defined groups & Manual when `ownRules` is off; #5045).
+  app.post("/clash/group", async (c) => {
+    const body = await parseBody(c, z.object({ group: z.string().min(1).max(200), choice: z.string().min(1).max(200) }).strict());
+    return body.ok ? page(c, () => clash.selectGroup(body.data.group, body.data.choice)) : c.json({ error: body.error }, 400);
+  });
+
   app.post("/clash/delays", async (c) => {
     const body = await parseBody(c, Delays);
     return body.ok ? said(c, async () => ({ delays: await clash.delays(body.data.service, body.data.scope) })) : c.json({ error: body.error }, 400);

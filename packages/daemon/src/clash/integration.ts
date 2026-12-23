@@ -51,6 +51,9 @@ export type ClashView = {
    *  (user #300, 2026-12-09): what it uses now (a node, or `自动选择`), what `自动选择` uses, and what it can use, in
    *  its order. `live`: the core has it. Null while the subscription's own groups are used. */
   readonly manual: { readonly live: boolean; readonly now: string | null; readonly autoNow: string | null; readonly auto: string; readonly members: readonly string[] } | null;
+  /** Live `Selector` proxy groups from the running core outside AgentSwitch's own per-service groups and `Manual`
+   *  (when `manual` is shown): lets Mac and mobile switch subscription-defined selector groups too (#5045). */
+  readonly groups: readonly { readonly name: string; readonly now: string | null; readonly members: readonly string[] }[];
   /** The DNS template: on or off, whether its text is the user's own; and whether Clash Verge has its own DNS
    *  settings on, which the core then takes instead. */
   readonly dns: { readonly on: boolean; readonly custom: boolean; readonly overridden: boolean };
@@ -315,6 +318,17 @@ export class ClashIntegration {
     return this.view();
   }
 
+  /** Picks a member of any live `Selector` group in the running core (#5045). */
+  async selectGroup(group: string, choice: string): Promise<ClashView> {
+    const status = await this.status();
+    const controller = this.controller();
+    const found = status?.groups.find((g) => g.name === group && g.type === "Selector");
+    if (!controller || !found) throw new ClashRefused("Clash Verge 中没有可切换的这个分组");
+    if (!found.members.includes(choice)) throw new ClashRefused("这个分组里没有这个节点");
+    await controller.select(group, choice).catch(() => { throw new ClashRefused("这个分组里没有这个节点"); });
+    return this.view();
+  }
+
   async select(service: ClashService, node: string | null): Promise<ClashView> {
     const status = await this.status();
     const view = this.shown(status).services[service];
@@ -523,6 +537,10 @@ export class ClashIntegration {
     const link = (address: string): string => `http://${address.includes(":") ? `[${address}]` : address}:${reach.port}/clash/phone.yaml?k=${this.o.store.phoneToken()}`;
     const phone: ClashView["phone"] = { on: phoneOn, listening: phoneOn && reach.port !== null, problem: phoneOn ? reach.problem : null,
       links: phoneOn && reach.port !== null ? [...reach.lan.map((a) => ({ kind: "lan" as const, url: link(a) })), ...reach.tailnet.map((a) => ({ kind: "tailnet" as const, url: link(a) }))] : [] };
+    const services = Object.fromEntries(CLASH_SERVICES.map((s) => [s, service(s)])) as Record<ClashService, ClashServiceView>;
+    const manual = settings.ownRules ? manualOf(status, state.active) : null;
+    const managed = new Set<string>(["GLOBAL", ...CLASH_SERVICES.map((s) => services[s].group), ...(manual ? [DEFAULT_GROUP] : [])]);
+    const groups = status ? status.groups.filter((g) => g.type === "Selector" && g.members.length > 0 && !managed.has(g.name)).map((g) => ({ name: g.name, now: g.now, members: g.members })) : [];
     return {
       phone,
       found: profiles !== null, running: status !== null,
@@ -533,10 +551,11 @@ export class ClashIntegration {
       table: this.o.source.rows(), together: this.o.source.several(),
       profiles: (profiles?.profiles ?? []).filter((p) => p.from !== base),
       // As kept: with several subscriptions `together` says the rules are AgentSwitch's, whatever `ownRules` is.
-      settings: this.o.store.settings(), services: Object.fromEntries(CLASH_SERVICES.map((s) => [s, service(s)])) as Record<ClashService, ClashServiceView>,
+      settings: this.o.store.settings(), services,
       templates: Object.fromEntries(CLASH_TEMPLATES.map((t) => [t, { on: templateOn(t, settings), custom: settings.templates[t].rules !== null, count: templateRules(t, settings).length }])) as ClashView["templates"],
       defaultGroup: info ? defaultGroup(document, settings) : null,
-      manual: settings.ownRules ? manualOf(status, state.active) : null,
+      manual,
+      groups,
       dns: { on: settings.dns.on, custom: settings.dns.text !== null, overridden: vergeOwnDns(this.o.dir) },
       active: state.active, upToDate: state.current, install, fetchedAt: served?.at ?? null,
       applyProblem: settings.applyNow && made && this.refused?.hash === made.hash ? this.refused.text : null,
