@@ -53,6 +53,7 @@ final class RoomsModel {
             guard selected != oldValue else { return }
             roomOpenings += 1
             roomSure = false
+            deletedHeard = []
             naming += 1
             // A preview still on its way belongs to the room left, even if it is come back to (review #1181).
             previewRound += 1
@@ -815,6 +816,7 @@ final class RoomsModel {
         clearing = nil
         clearings = RoomClearings()
         roomSure = false
+        deletedHeard = []
         naming += 1
         deletingMessage = nil
         only = nil
@@ -903,8 +905,7 @@ final class RoomsModel {
         card = nil
         selection = nil
         deletingMessage = nil
-        // A page of the topic on its way is not taken; it is asked for again with the room (`loadRoom`).
-        topicLoads += 1
+        // Asked for again with the room (`loadRoom`); a page of it on its way is not taken then.
         topicThread = []
         if searching {
             found = []
@@ -943,6 +944,7 @@ final class RoomsModel {
                 you.read(answer.value, fresh: true)
                 rows = RoomRow.rows(answer.value, task: taskFilter, byLatestReply: byLatestReply)
                 seen(answer.value)
+                heard(answer.value.messages)
                 if selection?.follow(answer.value) == false { selection = nil }
                 typed()
                 // The topic open at the side, read again when something was said in it.
@@ -1534,14 +1536,20 @@ final class RoomsModel {
 
     /// A message chosen, or not any more; the first begins the choosing.
     func select(_ message: RoomMessage) {
-        guard !isRecalling else { return }
+        guard !isRecalling, !deletedHeard.contains(message.seq) else { return }
+        // One gone from the member's list since it was drawn: deleted, as the numbers had it.
+        if let only, only.isRead, !only.messages.contains(where: { $0.seq == message.seq }) { return }
         if selection == nil { selection = RoomSelection(message) } else { selection?.toggle(message, most: most) }
         if numbersThere == nil { Task { await lookForNumbers(message.seq) } }
     }
 
+    /// The room's messages read as deleted since it was opened: none of them is chosen, by a click on its way as little as
+    /// by numbers asked for before (lead #4811).
+    @ObservationIgnored private var deletedHeard: Set<Int> = []
     /// Read, wherever: those of them deleted are not chosen any more, for good — the page may move on past them.
     private func heard(_ messages: [RoomMessage]) {
         let deleted = Set(messages.filter(\.deleted).map(\.seq))
+        deletedHeard.formUnion(deleted)
         guard var chosen = selection, chosen.seqs.contains(where: deleted.contains) else { return }
         chosen.leave(deleted.contains)
         selection = chosen.count > 0 ? chosen : nil
@@ -1591,7 +1599,7 @@ final class RoomsModel {
             case .success(nil): numbersThere = false; problem = Self.noNumbers
             case .success(let found?):
                 guard found.isWhole else { problem = Self.tooMany(found.total); return }
-                let gone = clearings.upTo(id), seqs = found.seqs.filter { !RoomClear.gone($0, gone) }
+                let gone = clearings.upTo(id), seqs = found.seqs.filter { !RoomClear.gone($0, gone) && !deletedHeard.contains($0) }
                 // The one it runs from was deleted elsewhere, past the page: it is no start, nor chosen (lead #4778).
                 guard seqs.contains(anchor) else {
                     selection?.leave { $0 == anchor }
@@ -1652,7 +1660,8 @@ final class RoomsModel {
     private func leftOnly(_ error: Error) -> Bool {
         guard only != nil, case DaemonError.http(status: 409, let message) = error else { return false }
         leaveOnly(message)
-        // Who has the name now is not known here yet: opened again, it is that one.
+        // Who has the name now is not known here yet: opened again, it waits to be, and is that one.
+        roomSure = false
         Task { await loadRoom() }
         return true
     }
@@ -1731,7 +1740,7 @@ final class RoomsModel {
             case .failure(let error): if !leftOnly(error) { problem = "没有选上：\(Self.say(error))" }
             case .success(nil): numbersThere = false; problem = Self.noNumbers
             case .success(let found?):
-                let gone = clearings.upTo(id), seqs = found.seqs.filter { !RoomClear.gone($0, gone) }
+                let gone = clearings.upTo(id), seqs = found.seqs.filter { !RoomClear.gone($0, gone) && !deletedHeard.contains($0) }
                 guard !seqs.isEmpty, !isRecalling, let only else { return }
                 selection = RoomSelection(all: seqs, total: found.isWhole ? seqs.count : found.total, known: only.messages)
             }

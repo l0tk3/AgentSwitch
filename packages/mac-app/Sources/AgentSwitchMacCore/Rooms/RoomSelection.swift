@@ -16,7 +16,8 @@ public struct RoomSelection: Equatable, Sendable {
     /// In the order they were chosen: `Select to Here` runs from the first. Those taken in by it, from where it ran to
     /// its other end; all of a member's, the oldest first (lead #4802).
     private var picked: [Int] = []
-    /// All of a member's were asked for, and there are more than are taken at once: how many.
+    /// All of a member's were asked for, and there are more than are taken at once: how many. Only while it is that
+    /// choice untouched: with one more or less, which are left out is not said (lead #4811).
     public private(set) var outOf: Int?
     public init() {}
     public init(_ first: RoomMessage) { toggle(first) }
@@ -40,6 +41,7 @@ public struct RoomSelection: Equatable, Sendable {
     public mutating func toggle(_ m: RoomMessage, most: Int = RoomSelection.limit) {
         if numbers.contains(m.seq) { leave { $0 == m.seq }; return }
         guard !m.deleted, count < most else { return }
+        outOf = nil
         numbers.insert(m.seq)
         messages[m.seq] = m
         picked.append(m.seq)
@@ -50,6 +52,7 @@ public struct RoomSelection: Equatable, Sendable {
         let all = numbers.union(seqs)
         guard all.count <= most else { return all.count }
         let more = all.subtracting(numbers).sorted()
+        if !more.isEmpty { outOf = nil }
         picked += anchor.map { a in (more.first ?? a) < a } ?? false ? more.reversed() : more
         numbers = all
         for m in known where numbers.contains(m.seq) { messages[m.seq] = m }
@@ -58,7 +61,9 @@ public struct RoomSelection: Equatable, Sendable {
 
     /// Those of which it is so are not chosen any more.
     public mutating func leave(_ gone: (Int) -> Bool) {
+        let had = numbers.count
         numbers = numbers.filter { !gone($0) }
+        if numbers.count != had { outOf = nil }
         messages = messages.filter { !gone($0.key) }
         picked.removeAll(where: gone)
     }
@@ -110,7 +115,7 @@ public struct RoomSelection: Equatable, Sendable {
 
     /// What the question says of a way, in this room as it is now.
     public func says(_ way: Way, in room: Room) -> String {
-        let part = outOf.map { "一共有 \($0) 条，一次最多删 \(Self.most) 条，这次只删最新的这些。" } ?? ""
+        let part = outOf.map { "一共有 \($0) 条，一次最多删 \(Self.most) 条，更早的 \($0 - count) 条没有选上，这次不会删。" } ?? ""
         let gone = part + "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到。"
         func names(_ of: [String]) -> String { of.map { "@" + $0 }.joined(separator: " ") }
         switch way {
