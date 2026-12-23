@@ -28,6 +28,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,6 +45,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
@@ -85,6 +88,7 @@ import com.agentswitch.android.design.SquareIconButton
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.framed
 import com.agentswitch.android.design.grounded
+import com.agentswitch.android.design.lookShape
 import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
@@ -1190,7 +1194,7 @@ private fun RoomWriter(model: RoomPageModel, detail: RoomDetail, focus: FocusReq
             Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = 10.dp, vertical = Theme.Space.s),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (offers.isNotEmpty()) MentionPicker(offers.takeLast(6), seats) { model.draft = RoomMention.complete(model.draft, it) }
+            if (offers.isNotEmpty()) MentionPicker(offers, seats) { model.draft = RoomMention.complete(model.draft, it) }
             model.replyTo?.let { n ->
                 Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (classic) ClassicIcon(ClassicIconKind.Symbol("arrowshape.turn.up.left"), 14.dp, 13.dp, Theme.secondaryInk)
@@ -1237,42 +1241,49 @@ internal fun roomFilesStart(seats: List<RoomSeat>): String? {
         .firstNotNullOfOrNull { t -> app.terminals.terminals.firstOrNull { it.id == t }?.workdir }
 }
 
-/** The members the `@name` being typed may become, the newest-seated last, then `all`; the rule said on top. */
+/** The members the `@name` being typed may become, in seat order then `all`; the rule stays on top while long lists scroll (user #4995). */
 @Composable
-private fun MentionPicker(offers: List<String>, seats: List<RoomSeat>, pick: (String) -> Unit) {
+internal fun MentionPicker(offers: List<String>, seats: List<RoomSeat>, pick: (String) -> Unit) {
     val classic = LocalLook.current.isClassic
-    Column(Modifier.fillMaxWidth().grounded(Theme.panel, 12.dp).framed(if (classic) Theme.line else Theme.ink, 12.dp)) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(offers) { scroll.scrollTo(0) }
+    Column(
+        Modifier.fillMaxWidth().clip(lookShape(12.dp))
+            .grounded(Theme.panel, 12.dp).framed(if (classic) Theme.line else Theme.ink, 12.dp),
+    ) {
         Text("只有 @ 到的成员会被唤醒。", Modifier.padding(horizontal = 10.dp, vertical = 6.dp), color = Theme.inkDim, style = plain(11))
         HairRule()
-        offers.forEachIndexed { i, handle ->
-            val seat = seats.firstOrNull { it.handle == handle }
-            Row(
-                Modifier.fillMaxWidth().clickable(role = Role.Button) { pick(handle) }.padding(horizontal = 10.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (handle == RoomSeat.all) Spacer(Modifier.size(10.dp)) else SeatStateMark(seat?.state, Modifier.width(10.dp), mark = seat?.mark)
-                if (handle == RoomSeat.all) Spacer(Modifier.size(18.dp)) else RoomAvatarView(seat, handle = handle, side = 18.dp)
-                Text("@$handle", color = Theme.ink, style = if (classic) plain(14, FontWeight.SemiBold) else mono(14, FontWeight.SemiBold), maxLines = 1)
-                Text(
-                    androidx.compose.ui.text.buildAnnotatedString {
-                        if (handle == RoomSeat.all) { append("全体，只有你能用"); return@buildAnnotatedString }
-                        // What it waits on the user for comes first, in amber: the line is one, its end is what is cut.
-                        val waits = seat?.waitingSays
-                        if (waits != null) {
-                            pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting)); append(waits); pop()
-                        }
-                        val rest = listOfNotNull(
-                            seat?.card?.let { RoomArt.agentName(it.agent) }, if (waits == null) seat?.state?.word(LocalLook.current) else null,
-                            if (waits == null) seat?.blockedSays else null, if (seat?.muted == true) "已禁言" else null,
-                        ).joinToString(" · ")
-                        if (waits != null && rest.isNotEmpty()) append(" · ")
-                        append(rest)
-                    },
-                    Modifier.weight(1f), color = Theme.secondaryInk, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                seat?.card?.color?.let { ProfileDot(it) }
+        Column(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(scroll)) {
+            offers.forEachIndexed { i, handle ->
+                val seat = seats.firstOrNull { it.handle == handle }
+                Row(
+                    Modifier.fillMaxWidth().clickable(role = Role.Button) { pick(handle) }.padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (handle == RoomSeat.all) Spacer(Modifier.size(10.dp)) else SeatStateMark(seat?.state, Modifier.width(10.dp), mark = seat?.mark)
+                    if (handle == RoomSeat.all) Spacer(Modifier.size(18.dp)) else RoomAvatarView(seat, handle = handle, side = 18.dp)
+                    Text("@$handle", color = Theme.ink, style = if (classic) plain(14, FontWeight.SemiBold) else mono(14, FontWeight.SemiBold), maxLines = 1)
+                    Text(
+                        androidx.compose.ui.text.buildAnnotatedString {
+                            if (handle == RoomSeat.all) { append("全体，只有你能用"); return@buildAnnotatedString }
+                            // What it waits on the user for comes first, in amber: the line is one, its end is what is cut.
+                            val waits = seat?.waitingSays
+                            if (waits != null) {
+                                pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting)); append(waits); pop()
+                            }
+                            val rest = listOfNotNull(
+                                seat?.card?.let { RoomArt.agentName(it.agent) }, if (waits == null) seat?.state?.word(LocalLook.current) else null,
+                                if (waits == null) seat?.blockedSays else null, if (seat?.muted == true) "已禁言" else null,
+                            ).joinToString(" · ")
+                            if (waits != null && rest.isNotEmpty()) append(" · ")
+                            append(rest)
+                        },
+                        Modifier.weight(1f), color = Theme.secondaryInk, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    seat?.card?.color?.let { ProfileDot(it) }
+                }
+                if (i != offers.size - 1) HairRule()
             }
-            if (i != offers.size - 1) HairRule()
         }
     }
 }

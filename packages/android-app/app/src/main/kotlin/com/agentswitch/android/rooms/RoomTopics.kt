@@ -75,6 +75,7 @@ import com.agentswitch.kit.api.RoomOutgoing
 import com.agentswitch.kit.api.RoomRefs
 import com.agentswitch.kit.api.RoomRow
 import com.agentswitch.kit.api.RoomSeat
+import com.agentswitch.kit.api.RoomMention
 import com.agentswitch.kit.api.RoomMentions
 import com.agentswitch.kit.api.RoomText
 import com.agentswitch.kit.api.RoomTopicInfo
@@ -580,6 +581,9 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
             HairRule()
         }
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val seats = detail?.seats.orEmpty()
+            val offers = RoomMention.query(topic.draft)?.let { RoomMention.offers(it, seats) } ?: emptyList()
+            if (offers.isNotEmpty()) MentionPicker(offers, seats) { topic.draft = RoomMention.complete(topic.draft, it) }
             // Pictures and files, as the room's box takes them (user #3113): `+`, a picture pasted, the strip above.
             RoomAttachmentStrip(topic)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
