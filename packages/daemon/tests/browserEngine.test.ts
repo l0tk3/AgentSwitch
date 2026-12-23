@@ -1,6 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { EngineStore } from "../src/browser/engine/store.js";
@@ -629,7 +629,7 @@ describe("the engine as the service has it (GET /browser/engine, POST /browser/e
 
 // ---- archives: fetched and unpacked with the system's tools ----
 import { execFileSync } from "node:child_process";
-import { camoufoxExecutable, downloadArchive, fitPlaywrightToCamoufox, unpackArchive } from "../src/browser/engine/files.js";
+import { camoufoxExecutable, downloadArchive, unpackArchive } from "../src/browser/engine/files.js";
 import { playwrightIn } from "../src/browser/engine/loader.js";
 
 describe("the engine looks after itself as browsers start (docs/browser-v0.md §7.2 第 6 条, 2026-11-11)", () => {
@@ -800,76 +800,18 @@ describe("an engine archive", () => {
     expect(playwrightIn(join(dir, "nowhere"))).toBeNull();
   });
 
-  it("a Playwright 1.65 is unpacked fit for Camoufox: no legacyInterceptor unless asked for (user #483)", async () => {
+  it("unpacks playwright-core without rewriting third-party source (#1368 step 4, audit #1069 §8)", async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-archive-")));
     mkdirSync(join(dir, "src", "package", "lib"), { recursive: true });
-    writeFileSync(join(dir, "src", "package", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.65.2", main: "lib/coreBundle.js" }));
-    writeFileSync(join(dir, "src", "package", "lib", "coreBundle.js"),
-      "module.exports = () => ({ behavior: 'cancel', downloadsDir: 'd',\n  legacyInterceptor: !!process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS\n});");
+    const body = "module.exports = () => ({ behavior: 'cancel', downloadsDir: 'd', legacyInterceptor: !!process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS });";
+    writeFileSync(join(dir, "src", "package", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.64.2", main: "lib/coreBundle.js" }));
+    writeFileSync(join(dir, "src", "package", "lib", "coreBundle.js"), body);
     execFileSync("tar", ["-czf", join(dir, "archive"), "-C", join(dir, "src"), "package"]);
     const into = join(dir, "into");
     mkdirSync(into);
     await unpackArchive("playwright", join(dir, "archive"), into, new AbortController().signal);
-    const options = playwrightIn(into)!.require("playwright-core") as () => Record<string, unknown>;
-    delete process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS;
-    expect(options()).toEqual({ behavior: "cancel", downloadsDir: "d" });
-    process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS = "1";
-    try { expect(options()).toEqual({ behavior: "cancel", downloadsDir: "d", legacyInterceptor: true }); } finally { delete process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS; }
-    expect(fitPlaywrightToCamoufox(join(into, "node_modules", "playwright-core"))).toBe(0);
-    expect(JSON.parse(readFileSync(join(into, "node_modules", "playwright-core", "agentswitch-fit.json"), "utf8")))
-      .toMatchObject({ version: "1.65.2", files: [{ file: "lib/coreBundle.js", before: expect.stringMatching(/^sha256:/), after: expect.stringMatching(/^sha256:/) }] });
-  });
-
-  it("rewrites only a layout it was checked against, and refuses any other, rewriting nothing (review #1069 §8)", () => {
-    const line = "legacyInterceptor: !!process.env.PLAYWRIGHT_FIREFOX_LEGACY_DOWNLOADS";
-    const pkg = (version: string, files: Record<string, string>): string => {
-      const dir = join(realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-fit-"))), "playwright-core");
-      mkdirSync(join(dir, "lib", "server"), { recursive: true });
-      writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "playwright-core", version }));
-      for (const [file, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, file)), { recursive: true }); writeFileSync(join(dir, file), text); }
-      return dir;
-    };
-    // Older than the text: nothing to do. Newer than checked, without it: nothing to do either.
-    expect(fitPlaywrightToCamoufox(pkg("1.64.1", { "lib/coreBundle.js": "x" }))).toBe(0);
-    expect(fitPlaywrightToCamoufox(pkg("1.67.0", { "lib/coreBundle.js": "x" }))).toBe(0);
-    // Not as checked: refused, and the file is as it was.
-    const cases: [string, Record<string, string>][] = [
-      ["1.66.0", { "lib/coreBundle.js": "nothing of it" }],
-      ["1.66.0", { "lib/coreBundle.js": `${line}; ${line}` }],
-      ["1.66.0", { "lib/coreBundle.js": line, "lib/server/other.js": line }],
-      ["1.66.0", { "lib/coreBundle.js": line.replace(": ", ":") }],
-      ["1.67.0", { "lib/coreBundle.js": line }],
-      ["1.64.1", { "lib/coreBundle.js": line }],
-      // Anywhere in the package, in any of its module kinds, a folder with a dot in its name included (review #1218).
-      ["1.66.0", { "lib/coreBundle.js": line, "lib/sub.v2/other.js": line }],
-      ["1.66.0", { "lib/coreBundle.js": line, "lib/other.mjs": line }],
-      ["1.66.0", { "lib/coreBundle.js": line, "lib/other.cjs": line }],
-      ["1.66.0", { "lib/coreBundle.js": line, "index.js": line }],
-      ["1.66.0", { "lib/coreBundle.js": line, "lib/noextension/inner.js": line }],
-      // A pre-release is not a version any fit was checked on.
-      ["1.65.0-beta.1", { "lib/coreBundle.js": line }],
-      ["1.66.0-next.2", { "lib/coreBundle.js": line }],
-      ["", { "lib/coreBundle.js": line }],
-    ];
-    for (const [version, files] of cases) {
-      const dir = pkg(version, files);
-      expect(() => fitPlaywrightToCamoufox(dir), `${version} ${Object.keys(files)}`).toThrow("核对过的不同");
-      for (const [file, text] of Object.entries(files)) expect(readFileSync(join(dir, file), "utf8")).toBe(text);
-      expect(existsSync(join(dir, "agentswitch-fit.json"))).toBe(false);
-    }
-    // A package that cannot all be read, or that links elsewhere: refused, the file as it was.
-    const linked = pkg("1.66.0", { "lib/coreBundle.js": line });
-    symlinkSync("coreBundle.js", join(linked, "lib", "again.js"));
-    expect(() => fitPlaywrightToCamoufox(linked)).toThrow("是链接");
-    expect(readFileSync(join(linked, "lib", "coreBundle.js"), "utf8")).toBe(line);
-    if (process.getuid?.() !== 0) {
-      const shut = pkg("1.66.0", { "lib/coreBundle.js": line, "lib/server/x.js": "x" });
-      chmodSync(join(shut, "lib", "server"), 0o000);
-      try {
-        expect(() => fitPlaywrightToCamoufox(shut)).toThrow("读不了 lib/server");
-        expect(readFileSync(join(shut, "lib", "coreBundle.js"), "utf8")).toBe(line);
-      } finally { chmodSync(join(shut, "lib", "server"), 0o755); }
-    }
+    expect(readFileSync(join(into, "node_modules", "playwright-core", "lib", "coreBundle.js"), "utf8")).toBe(body);
+    expect(existsSync(join(into, "node_modules", "playwright-core", "agentswitch-fit.json"))).toBe(false);
   });
 
   it("Camoufox's zip is unpacked as the app it holds; what is not an archive is refused", async () => {
@@ -943,8 +885,8 @@ describe("the version table (GET /browser/engine/versions)", () => {
       // Camoufox's older line, named alpha: not in the table.
       { tag_name: "g", prerelease: false, published_at: "2026-06-01T00:00:00Z", assets: [asset(`${M - 6}.0.2-alpha.25`, 311_000_000)] },
     ];
-    // Newest first: 1.67.0 → M+3 (its tarball cannot be fetched once), 1.66.1 → M+3, 1.66.0 → M+2, 1.65.0 → M+1, 1.64.0 → M.
-    const drives: Record<string, number> = { "1.67.0": M + 3, "1.66.1": M + 3, "1.66.0": M + 2, "1.65.0": M + 1, "1.64.0": M };
+    // Newest first: 1.66.0 → M+3 (needs Camoufox support, unselectable), 1.64.2 → M+2 (tarball fails once), 1.64.1 → M+2, 1.63.0 → M+1, 1.62.0 → M.
+    const drives: Record<string, number> = { "1.66.0": M + 3, "1.64.2": M + 2, "1.64.1": M + 2, "1.63.0": M + 1, "1.62.0": M };
     const registry = { versions: Object.fromEntries([...Object.keys(drives), "1.68.0-alpha-1"].map((v) => [v, { dist: { tarball: `https://registry.test/playwright-core-${v}.tgz`, integrity: `sha512-${v}`, unpackedSize: 10_000_000 + Number(v.split(".")[2]) } }])) };
     const fetched: string[] = [];
     const cache = over.cache ?? join(root(), "..", "playwright-firefox.json");
@@ -959,7 +901,7 @@ describe("the version table (GET /browser/engine/versions)", () => {
       fetchBytes: async (url) => {
         fetched.push(url);
         const v = /playwright-core-(.+)\.tgz$/.exec(url)![1]!;
-        if (v === "1.67.0" && broken) { broken = false; throw new Error("HTTP 500"); }
+        if (v === "1.64.2" && broken) { broken = false; throw new Error("HTTP 500"); }
         return tarball({ "package/package.json": "{}", "package/browsers.json": browsersFor(`${drives[v]}.0`) });
       },
       download: async () => {}, unpack: async () => {}, selfCheck: async () => ({ ok: true }),
@@ -967,35 +909,39 @@ describe("the version table (GET /browser/engine/versions)", () => {
     return { kit: k, fetched, cache, M };
   }
 
-  it("lists every build this service works with, newest first, each with the Playwright it goes with", async () => {
+  it("lists every build this service works with, newest first, marking Playwright >= 1.65 as waiting for Camoufox support (#1368 step 4)", async () => {
     const { kit: k, fetched, M } = table();
     const v = await k.versions();
     expect(v.playwright).toMatchObject({ active: "bundled", firefox: FIREFOX });
-    expect(v.rows.map((r) => [r.version, r.firefox, r.prerelease, r.playwright])).toEqual([
-      [`${M + 3}.0-beta.44`, M + 3, true, "1.66.1"],
-      [`${M + 9}.0-beta.50`, M + 9, false, null],
-      [`${M + 3}.0-beta.43`, M + 3, false, "1.66.1"],
-      [`${M + 2}.0.1-beta.41`, M + 2, false, "1.66.0"],
-      [`${M}.0.1-beta.39`, M, true, "current"],
+    expect(v.rows.map((r) => [r.version, r.firefox, r.prerelease, r.playwright, r.reason ?? null])).toEqual([
+      [`${M + 3}.0-beta.44`, M + 3, true, null, "等 Camoufox 支持"],
+      [`${M + 9}.0-beta.50`, M + 9, false, null, null],
+      [`${M + 3}.0-beta.43`, M + 3, false, null, "等 Camoufox 支持"],
+      [`${M + 2}.0.1-beta.41`, M + 2, false, "1.64.1", null],
+      [`${M}.0.1-beta.39`, M, true, "current", null],
       // beta.36 is older than the least this service works with, and an alpha of the older line: not listed.
     ]);
-    expect(v.rows[0]).toMatchObject({ bytes: 1_400_000_000, installed: false, playwrightBytes: 10_000_001, publishedAt: Date.parse("2026-12-07T00:00:00Z") });
+    expect(v.rows[3]).toMatchObject({ bytes: 1_350_000_000, installed: false, playwrightBytes: 10_000_001, publishedAt: Date.parse("2026-11-30T00:00:00Z") });
     expect(v.rows[4]!.playwrightBytes).toBeUndefined();
-    // The one tarball that could not be read is said, and the next one down stood in for it.
-    expect(v.problem).toBe("无法读取 playwright-core 1.67.0：HTTP 500");
-    // Stopped once a Playwright drove an older Firefox than any wanted: 1.64.0 never fetched.
-    expect(fetched.map((u) => u.split("-core-")[1])).toEqual(["1.67.0.tgz", "1.66.1.tgz", "1.66.0.tgz", "1.65.0.tgz"]);
+    // The one tarball that could not be read is said, and the next compatible one down stood in for it.
+    expect(v.problem).toBe("无法读取 playwright-core 1.64.2：HTTP 500");
+    // Stopped once a Playwright drove an older Firefox than any wanted: 1.62.0 never fetched.
+    expect(fetched.map((u) => u.split("-core-")[1])).toEqual(["1.66.0.tgz", "1.64.2.tgz", "1.64.1.tgz", "1.63.0.tgz"]);
+    // Direct update requests for Playwright >= 1.65 are refused cleanly.
+    expect(await k.update({ camoufox: `${M + 3}.0-beta.44`, playwright: "1.66.0" })).toEqual({
+      ok: false, status: 400, error: "playwright-core 1.66.0 需要等 Camoufox 支持，暂不能安装。",
+    });
   });
 
   it("keeps which Firefox each version drives: asked once, not again", async () => {
     const first = table();
     await first.kit.versions();
-    expect(JSON.parse(readFileSync(first.cache, "utf8"))).toEqual({ "1.66.1": `${first.M + 3}.0`, "1.66.0": `${first.M + 2}.0`, "1.65.0": `${first.M + 1}.0` });
+    expect(JSON.parse(readFileSync(first.cache, "utf8"))).toEqual({ "1.66.0": `${first.M + 3}.0`, "1.64.1": `${first.M + 2}.0`, "1.63.0": `${first.M + 1}.0` });
     const again = table({ cache: first.cache });
     const v = await again.kit.versions();
     // Only the one that failed before is fetched again.
-    expect(again.fetched.map((u) => u.split("-core-")[1])).toEqual(["1.67.0.tgz"]);
-    expect(v.rows[0]!.playwright).toBe("1.66.1");
+    expect(again.fetched.map((u) => u.split("-core-")[1])).toEqual(["1.64.2.tgz"]);
+    expect(v.rows[3]!.playwright).toBe("1.64.1");
   });
 
   it("marks the one installed", async () => {

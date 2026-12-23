@@ -378,7 +378,7 @@ Playwright MCP 是按“自己独占一个进程”写的（它往 `process` 上
   - 同一文件里起真的子进程：它在 tsx 下起来，Playwright MCP 从那里回答。
   - 自检用模拟的 playwright-core，记下加载它的进程号：成功、不合格、切回自带三种情况都不在服务进程里加载；取消和超时之后，那个进程都已不在。
   - 真机试过本机 Chrome 和已装的 Camoufox（只读着用）：开页、出帧、取预览，agent 快照、点击、新开标签；杀掉子进程后标签关掉、agent 连接收到结束，再开标签又起来；结束后没有残留的浏览器。
-- **后面三步**：
-  - 第 2 步：进程级的异常监听交给子进程，更新引擎改为重启子进程。
-  - 第 3 步：日志上限与接手期间的记录只用公开接口。
-  - 第 4 步：不再改 Playwright 的源码，只给不用改包的组合。
+- **第 2–4 步（2026-12-23 完成，方案 A）**：
+  - **第 2 步（§4）**：删除 `agentMcp.ts` 对 `process.on("newListener")` 与 `_pendingUnhandledRejections` 的猴补丁，改为由 browser worker 进程入口（`worker/main.ts`）直接处理 `unhandledRejection`（Playwright 自身错误记日志保活，其他未知错误记栈并退出子进程由主进程按需拉起）；引擎切换 `aroundSwitch` 在所有 host 停稳后、`active.json` 翻转前调用 `BrowserWorker.recycle()` 重启子进程，确保新进程只加载切换后的 Playwright。
+  - **第 3 步（§7）**：删除 `tabLimits.ts` 与 `heldTraffic.ts` 对 Playwright MCP `Tab` 私有字段的 `Object.assign` 猴补丁，改由公开 `Page` 事件做带上限（100 请求 / 200 控制台与异常）且过滤接管窗口与宽限期的独立记录；交还过宽限后调用公开 `page.clearConsoleMessages()` 与 `page.clearPageErrors()` 并触发 MCP 连接回收；三个日志工具由桥层直答（经 `scrubbed` 脱敏，不再转发给 Playwright MCP）；内层 Playwright MCP server 闲置（默认 5 分钟）或交还后自动关闭释放缓冲，下次调用透明重开；补齐针对真实 `playwright-core` 的契约测试 `browserContract.test.ts`。
+  - **第 4 步（§8，方案 A）**：删除 `files.ts` 的 `fitPlaywrightToCamoufox` 源码改写；版本表与更新接口在 Camoufox 支持 `legacyInterceptor` 前将 Playwright `>= 1.65.0` 标为 `等 Camoufox 支持` 且拒绝安装，仅提供无需改包的组合。

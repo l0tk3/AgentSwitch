@@ -48,7 +48,22 @@ export type EngineVersionRow = {
   readonly playwright: "current" | string | null;
   /** The size of that playwright-core, when one comes with it. */
   readonly playwrightBytes?: number;
+  /** Why a row cannot be selected yet (e.g. Playwright >= 1.65 requires Camoufox `legacyInterceptor` support; #1368 step 4). */
+  readonly reason?: string;
 };
+
+/** Playwright 1.65+ sends `legacyInterceptor` in `Browser.setDownloadOptions`, which Camoufox's Juggler does not yet
+ *  accept; under Option A (#1365, #1368 step 4) we no longer patch playwright-core and instead wait for Camoufox support. */
+export const PLAYWRIGHT_WAITING_FOR_CAMOUFOX = "1.65.0";
+export const WAITING_FOR_CAMOUFOX_REASON = "等 Camoufox 支持";
+
+export function playwrightNeedsCamoufoxSupport(version: string): boolean {
+  const parts = version.match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+  if (!parts || parts.length < 3) return false;
+  const floor = PLAYWRIGHT_WAITING_FOR_CAMOUFOX.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (parts[i]! !== floor[i]!) return parts[i]! > floor[i]!;
+  return true;
+}
 
 export type EngineVersions = {
   readonly rows: readonly EngineVersionRow[];
@@ -352,14 +367,15 @@ export class EngineKit {
     const wanted = [...new Set(list.map((r) => major(r.version)).filter((m) => m !== mine))];
     let problem: string | undefined;
     const pairs = new Map<number, { version: string; bytes: number }>();
+    const waiting = new Set<number>();
     if (wanted.length > 0) {
       try {
         const registry = await this.fetchJson(PLAYWRIGHT_REGISTRY_URL);
         const known = this.readFirefoxCache();
         let learned = false;
         const least = Math.min(...wanted);
-        // Newest first: the first that drives a Firefox is the newest for it. Playwright moves to a newer Firefox as
-        // it goes, so once one drives an older Firefox than any wanted, none after it will.
+        // Newest first: the first compatible Playwright (< 1.65) that drives a Firefox is the newest usable for it.
+        // Versions >= 1.65 are noted as waiting for Camoufox support and left unselectable (#1368 step 4).
         for (const version of stablePlaywrights(registry, PLAYWRIGHTS_LOOKED_AT)) {
           let drives: string | null | undefined = known[version];
           if (drives === undefined) {
@@ -376,7 +392,10 @@ export class EngineKit {
             learned = true;
           }
           const m = major(drives);
-          if (wanted.includes(m) && !pairs.has(m)) pairs.set(m, { version, bytes: playwrightRelease(registry, version)?.bytes ?? 0 });
+          if (wanted.includes(m) && !pairs.has(m)) {
+            if (playwrightNeedsCamoufoxSupport(version)) waiting.add(m);
+            else pairs.set(m, { version, bytes: playwrightRelease(registry, version)?.bytes ?? 0 });
+          }
           if (m < least || pairs.size === wanted.length) break;
         }
         if (learned) this.writeFirefoxCache(known);
@@ -387,9 +406,11 @@ export class EngineKit {
     const installed = this.store.installed("camoufox")?.version;
     const rows = list.map((r): EngineVersionRow => {
       const m = major(r.version);
-      const pair = m === mine && mine > 0 ? null : pairs.get(m);
+      const isCurrent = m === mine && mine > 0;
+      const pair = isCurrent ? null : pairs.get(m);
+      const waitReason = !isCurrent && !pair && waiting.has(m) ? WAITING_FOR_CAMOUFOX_REASON : undefined;
       return { version: r.version, firefox: m, prerelease: r.prerelease, publishedAt: r.publishedAt, bytes: r.bytes, installed: r.version === installed,
-        playwright: m === mine && mine > 0 ? "current" : pair?.version ?? null, ...(pair ? { playwrightBytes: pair.bytes } : {}) };
+        playwright: isCurrent ? "current" : pair?.version ?? null, ...(pair ? { playwrightBytes: pair.bytes } : {}), ...(waitReason ? { reason: waitReason } : {}) };
     });
     return { ...head, rows, ...(problem ? { problem } : {}) };
   }
@@ -433,6 +454,9 @@ export class EngineKit {
     const sources: EngineSource[] = [];
     try {
       if (req.playwright) {
+        if (playwrightNeedsCamoufoxSupport(req.playwright)) {
+          return refuse(`playwright-core ${req.playwright} 需要${WAITING_FOR_CAMOUFOX_REASON}，暂不能安装。`);
+        }
         // Which Firefox a new Playwright drives is known only once it is unpacked: the build is named outright then,
         // and the pair's own check decides whether they go together.
         if (req.camoufox === "latest") return refuse("同时更新 Playwright 时请指定 Camoufox 的版本。");
