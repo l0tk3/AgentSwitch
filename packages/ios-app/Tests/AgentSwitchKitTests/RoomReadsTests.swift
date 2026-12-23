@@ -46,6 +46,22 @@ final class RoomReadsTests: XCTestCase {
         XCTAssertNil(more.etag, "another after: the version of the one before is not its")
     }
 
+    /// Review #4895: "unchanged" to one asked without a version says nothing of the room; to one with, that it is as it was.
+    func testUnchangedCountsOnlyAgainstAVersion() {
+        var reads = RoomReads()
+        let page = shown(reads.took(reads.next(now: at(0)), (Self.room(1...5), "\"w1\""), before: nil, now: at(0)), before: nil)
+        reads.again()
+        let versioned = reads.next(now: at(1))
+        XCTAssertEqual(versioned.etag, "\"w1\"")
+        guard case .same = reads.took(versioned, nil, before: page, now: at(1)) else { return XCTFail("as it was") }
+        reads.again()
+        reads.forget()
+        let whole = reads.next(now: at(2))
+        XCTAssertNil(whole.etag)
+        guard case .late = reads.took(whole, nil, before: page, now: at(2)) else { return XCTFail("nothing was said") }
+        XCTAssertNil(reads.next(now: at(3)).after, "still to be read whole")
+    }
+
     /// Review #2754: the room keeps its last 200; every one that came goes to the page, and what falls off the top
     /// stays in the timeline.
     func testEveryOneThatCameIsThePagesThoughTheRoomKeepsItsLast() {

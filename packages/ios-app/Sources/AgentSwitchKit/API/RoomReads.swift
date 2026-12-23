@@ -96,6 +96,9 @@ public struct RoomReads: Sendable {
     /// is late, whatever it brings (lead #4780).
     public mutating func took(_ ask: Ask, _ answer: (detail: RoomDetail, etag: String?)?, before: RoomDetail?,
                               now: ContinuousClock.Instant = .now) -> Take {
+        // "Unchanged" to one asked without a version: overtaken each time by others' reads (`exchange`), it brought
+        // nothing — the Mac has not said that the room is as it was (review #4895). Not taken: the next asks again.
+        guard answer != nil || ask.etag != nil else { return .late }
         let take = put(ask, answer, before: before, now: now)
         // Looked at first, however much came and whatever becomes of it (review #4808).
         let now: [RoomSeat], came: [RoomMessage]
