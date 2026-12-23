@@ -2155,12 +2155,22 @@ private struct RoomSheet: View {
                               trust: NewSessionTrust.request(trustBox, ticked: trustTicked))
     }
 
-    /// The model picked for the agent, while the agent still lists it.
-    private var chosenModel: String? { modelOf[agent].flatMap { id in model.models[agent]?.contains { $0.id == id } == true ? id : nil } }
+    /// The effective profile id for model lookup (including a lone `Default` configured with an API key, #5081).
+    private var effectiveProfile: String { chosenProfile ?? model.profiles[agent]?.current ?? "default" }
 
-    /// The levels the model picked takes (the agent's default model's where none is picked).
+    /// The models offered for the selected agent and profile (`profileModels` when the profile pays by key).
+    private var offeredModels: [TerminalModelOption] {
+        model.profileModels[agent]?[effectiveProfile]?.models ?? model.models[agent] ?? []
+    }
+
+    /// The model picked for the agent, while the agent/profile still lists it.
+    private var chosenModel: String? { modelOf[agent].flatMap { id in offeredModels.contains { $0.id == id } ? id : nil } }
+
+    /// The levels the model picked takes (the agent/profile's default model's where none is picked).
     private var levels: [String] {
-        if let id = chosenModel { return model.models[agent]?.first { $0.id == id }?.efforts ?? [] }
+        if let id = chosenModel { return offeredModels.first { $0.id == id }?.efforts ?? [] }
+        if let keyDefault = model.profileModels[agent]?[effectiveProfile]?.default,
+           let own = offeredModels.first(where: { $0.id == keyDefault })?.efforts { return own }
         return model.efforts[agent] ?? []
     }
 
@@ -2222,10 +2232,10 @@ private struct RoomSheet: View {
             }
             // The model and how hard it thinks on a row of their own: four menus and a button did not fit one.
             HStack(spacing: 8) {
-                if let list = model.models[agent], !list.isEmpty {
+                if !offeredModels.isEmpty {
                     Picker("", selection: Binding(get: { chosenModel ?? "" }, set: { modelOf[agent] = $0.isEmpty ? nil : $0 })) {
                         Text("Default Model").tag("")
-                        ForEach(list) { Text($0.name).tag($0.id) }
+                        ForEach(offeredModels) { Text($0.name).tag($0.id) }
                     }
                     .labelsHidden().fixedSize()
                 }

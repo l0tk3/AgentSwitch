@@ -830,13 +830,15 @@ private struct RecordDock: View {
         let raw = RecordDisplay.modeNow(now: record.modeNow ?? info?.modeNow, record: record.mode, started: info?.mode)
         let mode = RecordDisplay.mode(raw) ?? raw?.capitalized
         let current = RecordDisplay.model(now: record.modelNow, record: record.usage?.model, started: info?.model)
-        let levels = TerminalEffort.levels(models: model.models, any: model.efforts, harness: harness, current: current)
+        let profileId = info?.profileId ?? "default"
+        let baseModels = model.profileModels[harness]?[profileId]?.models ?? model.models[harness] ?? []
+        let levels = TerminalEffort.levels(models: [harness: baseModels], any: model.efforts, harness: harness, current: current)
         let effort = TerminalEffort.level(asked: record.effortAsked, record: record.usage?.effort, started: info?.effort)
         // What cannot be changed from here now is said as plain words, not as something to press (2026-10-07, user:
         // 不能切换的话就让他点不动); resting the pointer on it says why.
         // Codex's Daybreak switch, where this terminal has one: its models are the ones that run as it stands.
         let daybreak = record.daybreakNow ?? info?.daybreak
-        let options = TerminalDaybreak.offered(model.models[harness] ?? [], on: daybreak)
+        let options = TerminalDaybreak.offered(baseModels, on: daybreak)
         let clashes = daybreakClash(info, record) != nil
         // Codex takes its command while it works too (it holds from the next turn); not while it waits for an answer.
         let daybreakLock = RecordDisplay.locked(harness: harness, status: info?.status, waiting: waiting, whileWorking: true, sets: true)

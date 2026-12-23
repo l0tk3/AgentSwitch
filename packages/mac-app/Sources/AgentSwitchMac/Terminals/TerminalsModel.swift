@@ -600,8 +600,11 @@ final class TerminalsModel {
     /// The models a new terminal of the agent picked can start on: under a profile that pays by a key, the ones its
     /// address listed (user #839: a relay serves models the agent itself does not name); else the agent's own.
     var offeredModels: [TerminalModelOption] { keyModels?.models ?? models[pickedAgent] ?? [] }
-    /// The picked profile's own list, when it pays by a key and its address listed any.
-    var keyModels: TerminalList.ProfileModelList? { pickedProfile.flatMap { profileModels[pickedAgent]?[$0.id] } }
+    /// The picked profile's own list, when it pays by a key and its address listed any — including a lone `Default` (#5081).
+    var keyModels: TerminalList.ProfileModelList? {
+        let id = pickedProfile?.id ?? profiles[pickedAgent]?.current ?? "default"
+        return profileModels[pickedAgent]?[id]
+    }
     /// What `Default` starts on: the model the key profile names, else the agent's own default.
     var offeredDefault: String? { keyModels.map { $0.default } ?? modelDefaults[pickedAgent] }
 

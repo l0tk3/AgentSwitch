@@ -328,6 +328,12 @@ extension TerminalsModel {
                         return select(terminal.id)
                     case .elsewhere(let app, _):
                         let app = app ?? "其他程序"
+                        if ["agy", "opencode"].contains(session.harness) {
+                            _ = await ask(TerminalSheet(title: "「\(name)」正在 \(app) 中运行",
+                                                        body: "同一会话同时只能由一个程序写入，否则记录会分叉。请先在 \(app) 中退出该会话后再继续。",
+                                                        confirm: "OK", told: true))
+                            return left()
+                        }
                         let answer = await ask(TerminalSheet(title: "「\(name)」正在 \(app) 中运行",
                                                              body: "同一会话同时只能由一个程序写入，否则记录会分叉。请先在 \(app) 中退出该会话后再继续，或创建分支：新会话包含全部历史，原会话保持不变。",
                                                              confirm: "Fork"))

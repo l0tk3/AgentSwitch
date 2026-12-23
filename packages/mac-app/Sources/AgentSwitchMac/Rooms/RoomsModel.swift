@@ -2476,6 +2476,7 @@ final class RoomsModel {
                 terminals = list.terminals.filter { $0.status != "exited" }
                 models = list.models
                 efforts = list.efforts
+                profileModels = list.profileModels
             }
             if let all = try? await client().profiles() { profiles = all }
         }
@@ -2488,6 +2489,8 @@ final class RoomsModel {
     /// Each agent's models, and the thinking levels of its default one, for the same sheet (user #506).
     private(set) var models: [String: [TerminalModelOption]] = [:]
     private(set) var efforts: [String: [String]] = [:]
+    /// Per-profile models for key-paid profiles (TerminalList.profileModels, #5081).
+    private(set) var profileModels: [String: [String: TerminalList.ProfileModelList]] = [:]
 
     /// A session to start and seat with the channel: where, which agent, under which profile.
     struct NewSession: Identifiable, Equatable {
