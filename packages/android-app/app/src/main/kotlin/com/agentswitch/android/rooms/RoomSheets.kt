@@ -312,8 +312,8 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
             }
         }
         if (!gone) {
-            FormSection(footer = if (seat.byAgent) "由别的会话拉起来的会话不能再拉人。" else null) {
-                val can = !seat.byAgent && !busy
+            FormSection {
+                val can = !busy
                 fun set(on: Boolean) { scope.launch { busy = true; run { it.setSeat(handle, model.id, on) }; busy = false } }
                 FormRow(Modifier.alpha(if (can) 1f else 0.4f), first = true, onClick = if (can) ({ set(!seat.canAdd) }) else null) {
                     Text("Admin", Modifier.weight(1f), color = Theme.ink, style = plain(16))
