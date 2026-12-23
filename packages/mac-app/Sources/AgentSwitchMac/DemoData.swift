@@ -262,6 +262,11 @@ struct DemoTransport: HTTPTransport {
         case ("GET", "/dispatch/desk"):
             body = ["settings": ["on": false, "agent": "claude-code", "profile": NSNull(), "model": NSNull(), "mode": "bypass", "maxStarted": 8] as [String: Any],
                     "folder": "~/Library/Application Support/AgentSwitch/dispatch", "instructions": "", "room": NSNull(), "terminal": NSNull(), "problem": NSNull(), "replacing": false] as [String: Any]
+        case ("GET", let p) where p.hasPrefix("/nodes/") && p.hasSuffix("/dispatch/desk"):
+            body = ["settings": ["on": true, "agent": "codex", "profile": NSNull(), "model": NSNull(), "mode": "auto", "maxStarted": 6] as [String: Any],
+                    "folder": "/Users/studio/AgentSwitch/Dispatch", "instructions": "/Users/studio/AgentSwitch/Dispatch/AGENTS.md", "room": "r-desk", "terminal": ["id": "t-desk", "status": "idle", "model": NSNull()] as [String: Any], "problem": NSNull(), "replacing": false] as [String: Any]
+        case ("GET", let p) where p.hasPrefix("/nodes/") && p.hasSuffix("/settings/workdir"):
+            body = ["path": "/Users/studio/AgentSwitch", "default": "/Users/studio/AgentSwitch", "problem": NSNull()] as [String: Any]
         default: body = [:] as [String: Any]
         }
         let data = try JSONSerialization.data(withJSONObject: body)

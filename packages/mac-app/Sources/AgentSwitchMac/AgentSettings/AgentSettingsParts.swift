@@ -1,22 +1,33 @@
 import AgentSwitchMacCore
 import SwiftUI
 
-/// The node whose agents are shown: a menu in the header, there when there is another node to pick.
-struct AgentsNodePicker: View {
+/// Node switcher in a settings header/toolbar, shown when paired nodes exist or a remote node is selected.
+struct SettingsNodePicker: View {
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
-    let state: AgentSettingsState
+    @Binding var node: String?
 
     var body: some View {
-        let choice = Binding(get: { state.node ?? "" }, set: { state.pick($0.isEmpty ? nil : $0) })
-        let options = [("This Mac", "")] + model.nodes.nodes.map { ($0.name + ($0.state == .online ? "" : " · Offline"), $0.id) }
-        if options.count > 1 || state.node != nil {
+        let choice = Binding(get: { node ?? "" }, set: { node = $0.isEmpty ? nil : $0 })
+        let listed = model.nodes.nodes.map { ($0.name + ($0.state == .online ? "" : " · Offline"), $0.id) }
+        let extra = node.flatMap { id in listed.contains(where: { $0.1 == id }) ? nil : (id, id) }
+        let options = [("This Mac", "")] + listed + (extra.map { [$0] } ?? [])
+        if options.count > 1 || node != nil {
             if look.isClassic {
                 Picker("Node", selection: choice) { ForEach(options, id: \.1) { Text($0.0).tag($0.1) } }.pickerStyle(.menu).fixedSize().help("Node")
             } else {
                 PixelDropdownMenu(options: options.map { (title: $0.0, value: $0.1) }, selection: choice, minWidth: 130).help("Node")
             }
         }
+    }
+}
+
+/// The node whose agents are shown: a menu in the header, there when there is another node to pick.
+struct AgentsNodePicker: View {
+    let state: AgentSettingsState
+
+    var body: some View {
+        SettingsNodePicker(node: Binding(get: { state.node }, set: { state.pick($0) }))
     }
 }
 

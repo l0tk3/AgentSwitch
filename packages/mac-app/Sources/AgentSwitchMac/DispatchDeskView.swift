@@ -7,14 +7,22 @@ import SwiftUI
 /// working instructions, and a new one in its place. Saved, it runs: started, or the same conversation resumed.
 struct DispatchDeskView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SettingsNavigation.self) private var navigation
     @Environment(\.interfaceLook) private var look
+    @Environment(\.onScreen) private var onScreen
     @State private var desk: DispatchDesk?
     @State private var draft: DispatchDesk.Settings?
     @State private var models: RoomModels?
+    /// The remote node's user home folder (derived from `GET /settings/workdir` when `/dispatch/desk` omits `home`).
+    @State private var remoteHome: String?
     @State private var problem: String?
     @State private var saving = false
     @State private var editing = false
 
+    private struct Moment: Hashable { let node: String?, ready: Bool, onScreen: Bool }
+
+    private var node: String? { navigation.deskNode }
+    private var nodeName: String? { node.flatMap { id in model.nodes.node(id)?.name ?? id } }
     private static let agents: [(String, String)] = [("claude-code", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("pi", "pi"), ("grok", "Grok"), ("agy", "Antigravity")]
 
     var body: some View {
@@ -97,10 +105,13 @@ struct DispatchDeskView: View {
                     Footer("权限模式同时用于调度自己和它开的会话，它开出来、还在房间里的会话不超过这个数，哪些模型能用，在聊天室的 Models 里按配置管")
                 }
                 Section {
-                    LabeledContent("Folder") { Text(model.shortPath(desk.folder)).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(desk.folder) }
+                    let folder = desk.shortFolder(nodeHome: node == nil ? model.paths.userHome.path : remoteHome)
+                    LabeledContent("Folder") { Text(folder).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(desk.folder) }
                     HStack {
                         Button("Edit Instructions…") { editing = true }
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: desk.instructions)]) }
+                        if node == nil {
+                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: desk.instructions)]) }
+                        }
                         Spacer()
                         Button("Replace…") { replace() }.disabled(!desk.settings.on || desk.replacing || saving)
                             .help("旧调度先把交接写进 handoff.md，再按现在的设置开一个新的调度，从交接开始")
@@ -128,14 +139,33 @@ struct DispatchDeskView: View {
             }
         }
         .settingsForm()
-        .task(id: model.daemonReady) {
-            guard model.daemonReady else { return }
-            while !Task.isCancelled {
-                await load()
+        .toolbar {
+            if look.isClassic {
+                ToolbarItem(placement: .primaryAction) { SettingsNodePicker(node: Bindable(navigation).deskNode) }
+            }
+        }
+        .task { await model.nodes.refresh(model) }
+        .onChange(of: navigation.deskNode) {
+            desk = nil
+            draft = nil
+            models = nil
+            remoteHome = nil
+            problem = nil
+            saving = false
+            editing = false
+        }
+        .onChange(of: model.nodes.nodes.map(\.id)) { _, listed in
+            if let current = navigation.deskNode, !listed.contains(current) { navigation.deskNode = nil }
+        }
+        .task(id: Moment(node: node, ready: model.daemonReady, onScreen: onScreen)) {
+            guard model.daemonReady, onScreen else { return }
+            let target = node
+            while !Task.isCancelled, node == target {
+                await load(on: target)
                 try? await Task.sleep(for: .seconds(3))
             }
         }
-        .sheet(isPresented: $editing) { DispatchInstructionsSheet() }
+        .sheet(isPresented: $editing) { DispatchInstructionsSheet(node: node, nodeName: nodeName) }
     }
 
     private var profiles: [RoomModels.Profile] { models?.agents[draft?.agent ?? ""]?.profiles ?? [] }
@@ -156,66 +186,110 @@ struct DispatchDeskView: View {
         draft = next
     }
 
-    private func load() async {
+    private func load(on target: String?) async {
+        let client = model.client(on: target)
         do {
-            let now = try await model.client.dispatchDesk()
+            let now = try await client.dispatchDesk()
+            guard node == target else { return }
             // What the user is changing stays as it is while the page is read again.
             if draft == nil || draft == desk?.settings { draft = now.settings }
             desk = now
-            if models == nil { models = try? await model.client.roomModels() }
+            if models == nil {
+                if let got = try? await client.roomModels(), node == target { models = got }
+            }
+            if target != nil, now.home == nil, remoteHome == nil {
+                if let wd = try? await client.workDir(), node == target {
+                    remoteHome = DispatchDesk.home(fromDefaultWorkdir: wd.defaultPath)
+                }
+            }
             if problem != nil, !saving { problem = nil }
         } catch {
-            problem = (error as? DaemonError)?.reason ?? error.localizedDescription
+            guard node == target, !Task.isCancelled else { return }
+            problem = Self.why(error, remote: target != nil)
         }
     }
 
     private func save() {
-        guard let draft else { return }
+        guard let body = draft else { return }
+        let target = node
+        let client = model.client(on: target)
         saving = true
         Task {
-            defer { saving = false }
-            do { desk = try await model.client.setDispatchDesk(draft); self.draft = desk?.settings; problem = nil }
-            catch { problem = (error as? DaemonError)?.reason ?? error.localizedDescription }
+            defer { if node == target { saving = false } }
+            do {
+                let updated = try await client.setDispatchDesk(body)
+                guard node == target else { return }
+                desk = updated
+                draft = updated.settings
+                problem = nil
+            } catch {
+                guard node == target else { return }
+                problem = Self.why(error, remote: target != nil)
+            }
         }
     }
 
     private func replace() {
+        let target = node
+        let client = model.client(on: target)
         Task {
-            do { try await model.client.replaceDispatch(); await load() }
-            catch { problem = (error as? DaemonError)?.reason ?? error.localizedDescription }
+            do {
+                try await client.replaceDispatch()
+                guard node == target else { return }
+                await load(on: target)
+            } catch {
+                guard node == target else { return }
+                problem = Self.why(error, remote: target != nil)
+            }
         }
+    }
+
+    fileprivate static func why(_ error: Error, remote: Bool) -> String {
+        if remote, case DaemonError.http(status: 404, _) = error {
+            return "这台节点的服务版本较旧，更新后才能在这里配置调度"
+        }
+        return (error as? DaemonError)?.reason ?? error.localizedDescription
     }
 }
 
 /// The dispatch's working instructions (`AGENTS.md` in its folder), edited in place.
 private struct DispatchInstructionsSheet: View {
+    let node: String?
+    let nodeName: String?
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var loaded = false
+    @State private var saving = false
     @State private var problem: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Dispatch Instructions").font(.headline)
-            TextEditor(text: $text).font(.system(size: 12.5, design: .monospaced)).frame(minWidth: 620, minHeight: 420).disabled(!loaded)
+            Text(nodeName.map { "Dispatch Instructions · \($0)" } ?? "Dispatch Instructions").font(.headline)
+            TextEditor(text: $text).font(.system(size: 12.5, design: .monospaced)).frame(minWidth: 620, minHeight: 420).disabled(!loaded || saving)
             if let problem { Text(problem).foregroundStyle(.red) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
+                    saving = true
+                    let target = node
+                    let client = model.client(on: target)
                     Task {
-                        do { try await model.client.setDispatchInstructions(text); dismiss() }
-                        catch { problem = (error as? DaemonError)?.reason ?? error.localizedDescription }
+                        defer { saving = false }
+                        do { try await client.setDispatchInstructions(text); dismiss() }
+                        catch { problem = DispatchDeskView.why(error, remote: target != nil) }
                     }
                 }
-                .keyboardShortcut(.defaultAction).disabled(!loaded)
+                .keyboardShortcut(.defaultAction).disabled(!loaded || saving)
             }
         }
         .padding(18)
         .task {
-            do { text = try await model.client.dispatchInstructions(); loaded = true }
-            catch { problem = (error as? DaemonError)?.reason ?? error.localizedDescription }
+            let target = node
+            let client = model.client(on: target)
+            do { text = try await client.dispatchInstructions(); loaded = true }
+            catch { problem = DispatchDeskView.why(error, remote: target != nil) }
         }
     }
 }

@@ -343,6 +343,20 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (main window, Live Activity) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "desk" {
+                    model.loadDemoNodes()
+                    let remote = model.nodes.nodes.first?.id
+                    for (suffix, appearance) in [("", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
+                        try await renderSettings(.desk, model: model, appearance: NSAppearance(named: appearance), height: 760,
+                                                 to: directory.appendingPathComponent("settings-desk-local\(suffix).png"))
+                        if let remote {
+                            try await renderSettings(.desk, deskNode: remote, model: model, appearance: NSAppearance(named: appearance), height: 760,
+                                                     to: directory.appendingPathComponent("settings-desk-remote\(suffix).png"))
+                        }
+                    }
+                    FileHandle.standardError.write(Data("design preview (Dispatch) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "agents" {
                     for (suffix, appearance) in [("", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
                         try await renderAgents(model: model, appearance: NSAppearance(named: appearance), suffix: suffix, into: directory)
@@ -540,11 +554,12 @@ enum DesignPreview {
     private static var tall: Bool { UserDefaults.standard.bool(forKey: "designPreviewTall") }
 
     /// One page in the settings window.
-    private static func renderSettings(_ tab: SettingsTab, place: AgentPlace = .list, health: [String: ProfileHealth] = [:], model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
+    private static func renderSettings(_ tab: SettingsTab, place: AgentPlace = .list, deskNode: String? = nil, health: [String: ProfileHealth] = [:], model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
                                        height: CGFloat? = nil, to file: URL) async throws {
         let navigation = SettingsNavigation(wizardStore: SetupWizardStore(defaults: nil))
         navigation.tab = tab
         navigation.agents.go(place)
+        navigation.deskNode = deskNode
         let window = SettingsWindowController.makeWindow(model: model, navigation: navigation, windowClass: PreviewWindow.self,
                                                          appearance: appearance)
         if let height { window.setContentSize(NSSize(width: SettingsWindowController.contentSize.width, height: height)) }

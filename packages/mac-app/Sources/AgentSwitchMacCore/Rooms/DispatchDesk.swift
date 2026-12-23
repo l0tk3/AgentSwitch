@@ -29,10 +29,27 @@ public struct DispatchDesk: Decodable, Equatable, Sendable {
     public let settings: Settings
     public let folder: String
     public let instructions: String
+    /// The node's user home folder when reported by the service; nil on older daemons.
+    public let home: String?
     public let room: String?
     public let terminal: Terminal?
     public let problem: String?
     public let replacing: Bool
+
+    /// Shortens `folder` against the node's own home folder (`home` from the service, else `nodeHome`).
+    /// Never substitutes this Mac's home onto a remote node's path when the remote home is unknown.
+    public func shortFolder(nodeHome: String?) -> String {
+        DisplayPath.short(folder, home: home ?? nodeHome ?? "")
+    }
+
+    /// Derives a node's user home folder from `GET /settings/workdir`'s `defaultPath` (`<home>/AgentSwitch`).
+    public static func home(fromDefaultWorkdir defaultPath: String?) -> String? {
+        guard let raw = defaultPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let trimmed = raw.hasSuffix("/") && raw.count > 1 ? String(raw.dropLast()) : raw
+        guard trimmed.hasPrefix("/") else { return nil }
+        let parent = (trimmed as NSString).deletingLastPathComponent
+        return parent.isEmpty || parent == "/" ? nil : parent
+    }
 
     /// How it stands, in a few words.
     public var state: String {

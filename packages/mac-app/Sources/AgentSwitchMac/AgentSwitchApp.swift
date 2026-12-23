@@ -175,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindows.openSettings = { [weak self] in self?.settings.show(nil) }
         mainWindows.openNodes = { [weak self] in self?.settings.show(.nodes) }
         SettingsOpener.show = { [weak self] tab in self?.settings.show(tab) }
+        SettingsOpener.showDesk = { [weak self] node in self?.settings.showDesk(node: node) }
         passwords.onVisibilityChange = { [weak self] open in self?.windowVisibility("passwords", open) }
         PasswordsOpener.show = { [weak self] node in self?.passwords.show(node: node) }
         PasswordsOpener.showRoom = { [weak self] node, id, name in self?.passwords.show(node: node, room: .init(id: id, name: name)) }

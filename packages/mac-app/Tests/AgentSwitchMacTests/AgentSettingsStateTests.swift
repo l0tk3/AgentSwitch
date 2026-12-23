@@ -125,4 +125,16 @@ final class AgentSettingsStateTests: XCTestCase {
         navigation.select(.general)
         XCTAssertEqual(navigation.title, "General")
     }
+
+    func testOpenDeskSelectsDeskTabAndTargetNode() {
+        let navigation = SettingsNavigation(wizardStore: SetupWizardStore(defaults: nil))
+        XCTAssertNil(navigation.deskNode)
+        navigation.openDesk(node: "n2")
+        XCTAssertEqual(navigation.tab, .desk)
+        XCTAssertEqual(navigation.deskNode, "n2")
+        XCTAssertEqual(navigation.title, "Dispatch")
+        navigation.openDesk(node: nil)
+        XCTAssertEqual(navigation.tab, .desk)
+        XCTAssertNil(navigation.deskNode)
+    }
 }

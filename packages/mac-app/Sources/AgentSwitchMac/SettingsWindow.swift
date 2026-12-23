@@ -5,6 +5,8 @@ import SwiftUI
 /// Opens the settings window on a page, from anywhere in the app.
 @MainActor enum SettingsOpener {
     static var show: (SettingsTab) -> Void = { _ in }
+    /// Opens Settings › Dispatch on a specific node (`nil`: this Mac).
+    static var showDesk: (String?) -> Void = { _ in }
 }
 
 /// The settings window's pages; the raw value is what `-openSettings <page>` takes.
@@ -95,6 +97,8 @@ final class SettingsNavigation {
     var tab: SettingsTab = .pairing
     /// Where in Agents one is, and of which node.
     let agents = AgentSettingsState()
+    /// Which node Settings › Dispatch is showing (`nil`: this Mac).
+    var deskNode: String?
     /// The first-run wizard's current step while it is open over the window (docs/control-v0.md §6).
     var wizardStep: SetupStep?
     @ObservationIgnored let wizardStore: SetupWizardStore
@@ -114,6 +118,12 @@ final class SettingsNavigation {
         agents.pick(nil)
         agents.go(.agent(id))
         tab = .agents
+    }
+
+    /// Settings › Dispatch for `node` (`nil`: this Mac).
+    func openDesk(node: String?) {
+        deskNode = node
+        select(.desk)
     }
 
     /// The header's words: the page's name, or where in Agents one is.
@@ -166,6 +176,12 @@ final class SettingsWindowController {
         onVisibilityChange(true)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Opens Settings › Dispatch pre-selected to `node` (`nil`: this Mac).
+    func showDesk(node: String?) {
+        navigation.openDesk(node: node)
+        show(nil)
     }
 
     /// Opens the settings window on `tab` from a view that has no hold of the controller.
@@ -320,6 +336,9 @@ struct SettingsView: View {
                         if navigation.tab == .agents {
                             if navigation.agents.showsNode { AgentsNodePicker(state: navigation.agents) }
                             if navigation.agents.place == .list { AgentsCheckButton(state: navigation.agents).buttonStyle(PixelSettingsButtonStyle()) }
+                        }
+                        if navigation.tab == .desk {
+                            SettingsNodePicker(node: Bindable(navigation).deskNode)
                         }
                         if let action = pixelBar.refreshAction {
                             PixelSettingsRefreshButton(action: action)

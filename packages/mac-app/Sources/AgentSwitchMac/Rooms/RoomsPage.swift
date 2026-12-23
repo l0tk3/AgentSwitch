@@ -26,7 +26,7 @@ struct RoomsPage: View {
     var body: some View {
         Group {
             if desk && model.pinned == nil && demo == nil {
-                DeskOff(dispatch: dispatch, error: dispatchError, turningOn: turningOn, onThisMac: state.nodeId == nil, turnOn: turnOn)
+                DeskOff(dispatch: dispatch, error: dispatchError, turningOn: turningOn, nodeId: state.nodeId, turnOn: turnOn)
             } else {
                 RoomsColumns(model: model, state: state, home: app.paths.userHome.path, list: !desk)
             }
@@ -127,7 +127,7 @@ private struct DeskOff: View {
     let dispatch: DispatchDesk?
     let error: String?
     let turningOn: Bool
-    let onThisMac: Bool
+    let nodeId: String?
     let turnOn: () -> Void
 
     var body: some View {
@@ -139,9 +139,7 @@ private struct DeskOff: View {
                 HStack(spacing: 10) {
                     Button(action: turnOn) { BracketLabel(word: turningOn ? "Turning On…" : "Turn On") }
                         .buttonStyle(BracketButtonStyle(role: .primary)).disabled(turningOn)
-                    if onThisMac {
-                        Button { SettingsOpener.show(.desk) } label: { BracketLabel(word: "Settings…") }.buttonStyle(BracketButtonStyle())
-                    }
+                    Button { SettingsOpener.showDesk(nodeId) } label: { BracketLabel(word: "Settings…") }.buttonStyle(BracketButtonStyle())
                 }
             } else if error == nil {
                 BrailleSpinner()
