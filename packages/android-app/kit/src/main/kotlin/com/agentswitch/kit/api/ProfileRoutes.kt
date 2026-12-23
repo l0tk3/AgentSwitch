@@ -16,6 +16,8 @@ private val stringMap = MapSerializer(String.serializer(), String.serializer())
 @Serializable private class NewApi(val key: String, val baseUrl: String? = null, val model: String? = null)
 @Serializable private class NewProfileBody(val agent: String, val name: String, val kind: String, val api: NewApi? = null, val copyCodex: List<String>? = null)
 @Serializable private class ApiBody(val key: String? = null, val baseUrl: String? = null, val model: String? = null)
+@Serializable private class OffBody(val off: Boolean = true)
+@Serializable private class ProbeModelsBody(val agent: String, val key: String? = null, val baseUrl: String? = null, val profile: String? = null)
 @Serializable private class IsolateBody(val carry: List<String>, val endTerminals: Boolean)
 @Serializable private class CopyOptionsReply(val items: List<String>)
 @Serializable private class HealthReply(val health: Map<String, ProfileHealth>)
@@ -47,6 +49,14 @@ suspend fun AgentSwitchAPI.setProfileColor(agent: String, id: String, color: Pro
 /** Where a key profile sends its key and the model it starts on; [key]: a new key's ciphertext, null keeps the one it has. */
 suspend fun AgentSwitchAPI.setProfileApi(agent: String, id: String, key: String?, baseUrl: String?, model: String?): Map<String, ProfileChoices> =
     send("PUT", listOf("profiles", agent, id, "api"), ApiBody(key, baseUrl, model), ApiBody.serializer(), ProfilesReply.serializer(), timeout = 60.seconds).agents
+
+/** Switch `Default` back from an API key to the agent's own sign-in (removing the saved key). */
+suspend fun AgentSwitchAPI.clearDefaultProfileApi(agent: String): Map<String, ProfileChoices> =
+    send("PUT", listOf("profiles", agent, "default", "api"), OffBody(true), OffBody.serializer(), ProfilesReply.serializer(), timeout = 60.seconds).agents
+
+/** Ask the Mac to probe models for [agent] with a sealed [key] or the stored key of [profile] at [baseUrl]. */
+suspend fun AgentSwitchAPI.probeProfileModels(agent: String, key: String? = null, baseUrl: String? = null, profile: String? = null): ModelProbe =
+    send("POST", listOf("profiles", "models"), ProbeModelsBody(agent, key, baseUrl, profile), ProbeModelsBody.serializer(), ModelProbe.serializer(), timeout = 30.seconds)
 
 suspend fun AgentSwitchAPI.deleteProfile(agent: String, id: String): Map<String, ProfileChoices> =
     perform("DELETE", listOf("profiles", agent, id), emptyList(), null, ProfilesReply.serializer()).agents
@@ -128,4 +138,32 @@ data class ProfileAddons(val agent: String, val kinds: List<String>, val profile
 /** How a change went under one profile. */
 @Serializable
 data class AddonResult(val profile: String, val ok: Boolean, val said: String)
+
+/** What `POST /profiles/models` answered about a key and address (daemon `profiles/apiKeys.ts`). */
+@Serializable
+data class ModelProbe(
+    val models: List<String> = emptyList(),
+    val unlisted: Boolean = false,
+    val baseUrl: String? = null,
+    val refused: Int? = null,
+    val status: Int? = null,
+    val unreachable: String? = null,
+    val page: Boolean = false,
+) {
+    /** Whether the probe encountered an error rather than returning usable models. */
+    val isProblem: Boolean get() = refused != null || page || unreachable != null || status != null
+
+    /** One-line note when the address did not return a normal model list; null when models came back cleanly. */
+    val note: String?
+        get() = when {
+            refused != null -> "Key 被拒绝（HTTP $refused），请检查 API Key"
+            page -> "地址返回了网页而不是 API，请检查 Base URL"
+            unreachable != null -> "连不上这个地址：$unreachable"
+            status != null -> "地址返回 HTTP $status"
+            unlisted && models.isEmpty() -> "这个地址不提供模型列表，可以手动填模型 ID"
+            unlisted -> "地址未返回列表，以下为可尝试的模型 ID"
+            models.isEmpty() -> "没有查到可用模型，可以手动填模型 ID"
+            else -> null
+        }
+}
 

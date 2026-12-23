@@ -1,12 +1,17 @@
 package com.agentswitch.android.settings
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
@@ -36,12 +41,14 @@ import com.agentswitch.android.design.PixelBox
 import com.agentswitch.android.design.PixelBoxEffect
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.code
+import com.agentswitch.android.design.lookShape
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AddonResult
 import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.ModelProbe
 import com.agentswitch.kit.api.ProfileAddon
 import com.agentswitch.kit.api.ProfileAddons
 import com.agentswitch.kit.api.ProfileChoice
@@ -49,10 +56,12 @@ import com.agentswitch.kit.api.ProfileChoices
 import com.agentswitch.kit.api.ProfileColor
 import com.agentswitch.kit.api.ProfileHealth
 import com.agentswitch.kit.api.checkProfileHealth
+import com.agentswitch.kit.api.clearDefaultProfileApi
 import com.agentswitch.kit.api.codexCopyOptions
 import com.agentswitch.kit.api.createProfile
 import com.agentswitch.kit.api.deleteProfile
 import com.agentswitch.kit.api.isolateCodexProfile
+import com.agentswitch.kit.api.probeProfileModels
 import com.agentswitch.kit.api.profileAddons
 import com.agentswitch.kit.api.profileHealth
 import com.agentswitch.kit.api.profiles
@@ -93,7 +102,11 @@ private val demoProfiles: Map<String, ProfileChoices> = mapOf(
         ProfileChoice("default", "Default", account = "me@example.com"),
         ProfileChoice("c0dex00001", "relay", color = ProfileColor.Sand, paysByKey = true, isolated = true, baseUrl = "https://relay.example/v1", model = "gpt-daybreak-blue-latest"),
         ProfileChoice("c0dex00002", "team", account = "team@example.com", color = ProfileColor.Orchid),
-    ), creatable = true, kinds = listOf("subscription", "api")),
+    ), creatable = true, kinds = listOf("subscription", "api"), defaultKey = true),
+    "agy" to ProfileChoices("default", listOf(
+        ProfileChoice("default", "Default", account = "me@example.com"),
+        ProfileChoice("a9y0000001", "gemini-key", color = ProfileColor.Mint, paysByKey = true, model = "gemini-2.5-pro"),
+    ), creatable = true, kinds = listOf("api"), defaultKey = true),
 )
 
 /** One call to the Mac, said to be under way meanwhile, what went wrong said through `setError`. */
@@ -194,9 +207,12 @@ fun ProfileDetailView(agent: String, id: String) {
     var baseUrl by remember { mutableStateOf("") }
     var modelName by remember { mutableStateOf("") }
     var key by remember { mutableStateOf("") }
+    var useKey by remember { mutableStateOf(false) }
+    var probe by remember { mutableStateOf<ModelProbe?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmClearKey by remember { mutableStateOf(false) }
     val run = rememberRun(busy, { busy = it }, { error = it })
 
     val list = all[agent]
@@ -208,6 +224,7 @@ fun ProfileDetailView(agent: String, id: String) {
         name = p.name
         baseUrl = p.baseUrl ?: ""
         modelName = p.model ?: ""
+        useKey = p.paysByKey
     }
 
     suspend fun load() {
@@ -232,6 +249,15 @@ fun ProfileDetailView(agent: String, id: String) {
                 val leave = nav.leaveLater { model.isCurrent(asked) }
                 run { api -> show(api.deleteProfile(agent, id)); leave() }
             }))
+    }
+    PixelBoxEffect(confirmClearKey, { confirmClearKey = false }) {
+        PixelBox(
+            head = "切回账号登录？", tone = PixelBox.Tone.Amber,
+            message = "切回账号登录后，Default 上已保存的 API Key 与自定义地址将被删除。",
+            actions = listOf(PixelBox.Action("Switch to Account", PixelBox.Action.Role.Destructive) {
+                run { api -> show(api.clearDefaultProfileApi(agent)); key = ""; probe = null }
+            }),
+        )
     }
 
     ProxyPage(profile?.name ?: "Profile", back = "Profiles", trailing = { if (busy) BrailleSpinner() }) {
@@ -269,26 +295,49 @@ fun ProfileDetailView(agent: String, id: String) {
                 }
             }
         }
-        if (profile.paysByKey) {
-            FormSection("API Key") {
+        if (profile.isDefault && list.defaultKey) {
+            FormSection("Sign-In") {
+                FormRow(first = true) {
+                    Segmented(listOf("Account", "API Key"), if (useKey) 1 else 0, { idx ->
+                        if (idx == 1) useKey = true
+                        else if (profile.paysByKey) confirmClearKey = true
+                        else { useKey = false; key = ""; probe = null }
+                    })
+                }
+            }
+        }
+        val showApi = profile.paysByKey || (profile.isDefault && list.defaultKey && useKey)
+        if (showApi) {
+            val canSave = !busy && (profile.paysByKey || key.isNotBlank())
+            val canProbe = !busy && (profile.paysByKey || key.isNotBlank())
+            FormSection("API Key", footer = apiKeyFooter(agent)) {
                 FormRow(first = true) {
                     Text("Base URL", color = Theme.ink, style = plain(16))
                     Spacer(Modifier.width(8.dp))
-                    RightField(baseUrl, { baseUrl = it }, "Vendor’s Own", Modifier.weight(1f), style = code(13),
+                    RightField(baseUrl, { baseUrl = it }, apiBasePlaceholder(agent), Modifier.weight(1f), style = code(13),
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri))
                 }
                 FormRow {
                     Text("Model", color = Theme.ink, style = plain(16))
                     Spacer(Modifier.width(8.dp))
-                    RightField(modelName, { modelName = it }, "Default", Modifier.weight(1f), style = code(13),
+                    RightField(modelName, { modelName = it }, apiModelPlaceholder(agent), Modifier.weight(1f), style = code(13),
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
                 }
                 FormRow {
                     Text("API Key", color = Theme.ink, style = plain(16))
                     Spacer(Modifier.width(8.dp))
-                    RightField(key, { key = it }, "Kept", Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    RightField(key, { key = it }, if (profile.paysByKey) "Kept" else "Required", Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         visualTransformation = PasswordVisualTransformation())
                 }
+                FormButton("List Models", {
+                    val typedKey = key.trim(); val base = baseUrl.trim()
+                    run { api ->
+                        val sealed = if (typedKey.isEmpty()) null else api.vaultSeal(typedKey)
+                        val stored = if (profile.paysByKey && typedKey.isEmpty()) id else null
+                        probe = api.probeProfileModels(agent, sealed, base.ifEmpty { null }, stored)
+                    }
+                }, enabled = canProbe)
+                probe?.let { ModelProbeRows(it, selected = modelName, onPick = { modelName = it }) }
                 FormButton("Save", {
                     val typedKey = key.trim(); val base = baseUrl.trim(); val chosen = modelName.trim()
                     run { api ->
@@ -297,12 +346,12 @@ fun ProfileDetailView(agent: String, id: String) {
                         key = ""
                         show(api.setProfileApi(agent, id, sealed, base.ifEmpty { null }, chosen.ifEmpty { null }))
                     }
-                }, enabled = !busy)
+                }, enabled = canSave)
             }
         }
         FormSection {
             var first = true
-            if (!profile.isDefault) {
+            if (profile.canHaveProxy(agent)) {
                 NavRow({ nav.openProxy(ProxyTarget.Profile(agent, profile)) }, first = true) {
                     Text("Proxy", color = Theme.ink, style = plain(16))
                     Spacer(Modifier.weight(1f))
@@ -326,6 +375,44 @@ fun ProfileDetailView(agent: String, id: String) {
 /** A tap with no ripple (a colour swatch). */
 private fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier = clickable(interactionSource = null, indication = null, onClick = onClick)
 
+private fun apiBasePlaceholder(agent: String): String = if (agent == "agy") "Google’s Own" else "Vendor’s Own"
+
+private fun apiModelPlaceholder(agent: String): String = if (agent == "agy") "Antigravity Model ID" else "Default"
+
+private fun apiKeyFooter(agent: String): String? =
+    if (agent == "agy") "Base URL 留空即 Google 官方 Gemini 接口；Model 填 Antigravity 在 Key 模式下认的模型 ID，可点 List Models 探测。" else null
+
+/** Probed models from `POST /profiles/models`, as selectable chips plus any status note. */
+@Composable
+private fun ModelProbeRows(probe: ModelProbe, selected: String, onPick: (String) -> Unit) {
+    probe.note?.let { FormNote(it, color = if (probe.isProblem) Theme.failed else Theme.secondaryInk) }
+    if (probe.models.isNotEmpty()) {
+        FormRow {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (id in probe.models) {
+                    val on = selected.trim() == id
+                    val shape = lookShape(8.dp)
+                    Text(
+                        id,
+                        Modifier
+                            .background(if (on) Theme.signal.copy(alpha = 0.16f) else Theme.raised, shape)
+                            .border(1.dp, if (on) Theme.signal else Theme.line, shape)
+                            .clickable(role = Role.Button) { onPick(id) }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        color = if (on) Theme.signal else Theme.ink,
+                        style = code(12),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
 // MARK: - A new profile
 
 /** A new profile: its name and how it signs in. One that pays by a key is given the key here (sealed by the Mac). */
@@ -338,6 +425,7 @@ fun NewProfileView(agent: String, kinds: List<String>) {
     var key by remember { mutableStateOf("") }
     var baseUrl by remember { mutableStateOf("") }
     var modelName by remember { mutableStateOf("") }
+    var probe by remember { mutableStateOf<ModelProbe?>(null) }
     var copyOptions by remember { mutableStateOf<List<String>>(emptyList()) }
     var copies by remember { mutableStateOf<Set<String>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
@@ -370,24 +458,32 @@ fun NewProfileView(agent: String, kinds: List<String>) {
             if (kinds.size > 1) FormRow { Segmented(listOf("Account", "API Key"), if (byKey) 1 else 0, { kind = if (it == 1) "api" else "subscription" }) }
         }
         if (byKey) {
-            FormSection("API Key") {
+            FormSection("API Key", footer = apiKeyFooter(agent)) {
                 FormRow(first = true) {
                     Text("API Key", color = Theme.ink, style = plain(16))
                     Spacer(Modifier.width(8.dp))
-                    RightField(key, { key = it }, "", Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), visualTransformation = PasswordVisualTransformation())
+                    RightField(key, { key = it }, "Required", Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), visualTransformation = PasswordVisualTransformation())
                 }
                 FormRow {
                     Text("Base URL", color = Theme.ink, style = plain(16))
                     Spacer(Modifier.width(8.dp))
-                    RightField(baseUrl, { baseUrl = it }, "Vendor’s Own", Modifier.weight(1f), style = code(13),
+                    RightField(baseUrl, { baseUrl = it }, apiBasePlaceholder(agent), Modifier.weight(1f), style = code(13),
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri))
                 }
                 FormRow {
                     Text("Model", color = Theme.ink, style = plain(16))
                     Spacer(Modifier.width(8.dp))
-                    RightField(modelName, { modelName = it }, "Default", Modifier.weight(1f), style = code(13),
+                    RightField(modelName, { modelName = it }, apiModelPlaceholder(agent), Modifier.weight(1f), style = code(13),
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
                 }
+                FormButton("List Models", {
+                    val typedKey = key.trim(); val base = baseUrl.trim()
+                    run { api ->
+                        val sealed = api.vaultSeal(typedKey)
+                        probe = api.probeProfileModels(agent, sealed, base.ifEmpty { null })
+                    }
+                }, enabled = !busy && key.isNotBlank())
+                probe?.let { ModelProbeRows(it, selected = modelName, onPick = { modelName = it }) }
             }
         }
         if (agent == "codex" && copyOptions.isNotEmpty()) {

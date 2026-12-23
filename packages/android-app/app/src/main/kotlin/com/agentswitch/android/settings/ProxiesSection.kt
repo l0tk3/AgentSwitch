@@ -57,19 +57,20 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import com.agentswitch.kit.api.vaultSeal
+import com.agentswitch.kit.feed.ModelName
 
 /** Whose proxy a form sets, as a place to go to from Settings. */
 sealed class ProxyTarget {
     /** The browser everything shares. */
     data object Browser : ProxyTarget()
 
-    /** One of an agent's profiles (never the Mac's own, which has no proxy of its own). */
+    /** One of an agent's profiles that supports an independent proxy (non-Default, or Default on Claude Code / Codex / Antigravity). */
     data class Profile(val agent: String, val profile: ProfileChoice) : ProxyTarget()
 
     val title: String
         get() = when (this) {
             Browser -> "Browser"
-            is Profile -> profile.name
+            is Profile -> if (profile.isDefault) "${ModelName.harness(agent)} · ${profile.name}" else profile.name
         }
 
     /** The page's key in the `Nav` stack. */
@@ -94,9 +95,9 @@ data class ProxiesOverview(
         val id: String get() = "$agent.${profile.id}"
     }
 
-    /** Every profile that is not the Mac's own, agents in a fixed order. */
+    /** Every profile that supports an independent proxy, agents in a fixed order. */
     val owned: List<Owned>
-        get() = profiles.keys.sorted().flatMap { agent -> (profiles[agent]?.profiles ?: emptyList()).filter { !it.isDefault }.map { Owned(agent, it) } }
+        get() = profiles.keys.sorted().flatMap { agent -> (profiles[agent]?.profiles ?: emptyList()).filter { it.canHaveProxy(agent) }.map { Owned(agent, it) } }
 
     val isEmpty: Boolean get() = clash == null && browser == null && owned.isEmpty()
 
@@ -170,7 +171,7 @@ fun ProxiesSection() {
         for (item in overview.owned) {
             NavRow({ nav.openProxy(ProxyTarget.Profile(item.agent, item.profile)) }, first = first) {
                 item.profile.color?.let { ProfileDot(it) }
-                Text(item.profile.name, color = Theme.ink, style = plain(16), maxLines = 1)
+                Text(if (item.profile.isDefault) "${ModelName.harness(item.agent)} · ${item.profile.name}" else item.profile.name, color = Theme.ink, style = plain(16), maxLines = 1)
                 Text(item.profile.way, Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             first = false
