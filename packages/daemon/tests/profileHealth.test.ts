@@ -1,4 +1,9 @@
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { parseAgyUsageWindows, subscriptionHealth } from "../src/profileHealthProviders.js";
+import type { ExitPool } from "../src/browser/exits.js";
 import { ProfileHealthChecks } from "../src/profiles/health.js";
 import type { ProfileStore } from "../src/profiles/store.js";
 import type { ApiKeys, ModelProbe } from "../src/profiles/apiKeys.js";
@@ -66,5 +71,77 @@ describe("per-profile health", () => {
     expect(response.status).toBe(200);
     expect((await response.json()).windows).toHaveLength(1);
     expect((await app.request("/profiles/claude-code/missing/health", { method: "POST" })).status).toBe(404);
+  });
+
+  it("parses agy usage --json windows and checks agy Default subscription health (#5070)", async () => {
+    const sample = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.9313, reset_time: "2026-12-30T12:17:48Z" },
+                { id: "gemini-5h", window: "5h", remaining_fraction: 0.8984, reset_time: "2026-12-23T22:17:48Z" },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+                { id: "3p-5h", window: "5h", remaining_fraction: 0.5 },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    expect(parseAgyUsageWindows(sample)).toEqual([
+      { label: "5h", usedPercent: 10, resetsAt: Math.floor(Date.parse("2026-12-23T22:17:48Z") / 1000) },
+      { label: "7d", usedPercent: 7, resetsAt: Math.floor(Date.parse("2026-12-30T12:17:48Z") / 1000) },
+      { label: "5h 3P", usedPercent: 50, resetsAt: null },
+      { label: "7d 3P", usedPercent: 0, resetsAt: null },
+    ]);
+    expect(parseAgyUsageWindows("not json")).toBeNull();
+    expect(parseAgyUsageWindows(JSON.stringify({ status: "ERROR" }))).toBeNull();
+
+    const dir = mkdtempSync(join(tmpdir(), "agentswitch-agy-health-"));
+    try {
+      const bin = join(dir, "fake-agy");
+      const modeFile = join(dir, "mode");
+      writeFileSync(bin, `#!/bin/sh
+mode=$(cat "${modeFile}")
+if [ "$mode" = "ok" ]; then
+  printf '%s' '${sample.replace(/'/g, "'\\''")}'
+elif [ "$mode" = "exhausted" ]; then
+  printf '%s' '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0}]}]}}}'
+else
+  echo "not authenticated" >&2
+  exit 1
+fi
+`);
+      chmodSync(bin, 0o755);
+      const fakeStore = { homeOf: () => null, proxyOf: () => null } as unknown as ProfileStore;
+      const check = subscriptionHealth(fakeStore, {} as ExitPool, { agy: bin });
+
+      writeFileSync(modeFile, "ok");
+      const ok = await check("agy", "default", new AbortController().signal);
+      expect(ok.status).toBe("healthy");
+      expect(ok.windows).toHaveLength(4);
+
+      writeFileSync(modeFile, "exhausted");
+      const warn = await check("agy", "default", new AbortController().signal);
+      expect(warn.status).toBe("warning");
+      expect(warn.windows).toEqual([{ label: "5h", usedPercent: 100, resetsAt: null }]);
+
+      writeFileSync(modeFile, "fail");
+      const bad = await check("agy", "default", new AbortController().signal);
+      expect(bad.status).toBe("unhealthy");
+      expect(bad.windows).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
