@@ -73,7 +73,7 @@ fi
 # profiles — the runtime's ink, react and yoga load — and Q leaves it.
 if command -v script >/dev/null; then
   screen="$( (sleep 4; printf q) | timeout 30 script -qfec "'$R/node/bin/node' --no-warnings=ExperimentalWarning '$R/daemon/dist/cli.js' config --lang en" /dev/null 2>&1 || true)"
-  if ! echo "$screen" | grep -q 'Default only, for now'; then
+  if ! echo "$screen" | grep -q "This machine's own sign-in"; then
     echo "error: agentswitch config did not draw its first screen:" >&2
     echo "$screen" | tail -20 >&2
     exit 1

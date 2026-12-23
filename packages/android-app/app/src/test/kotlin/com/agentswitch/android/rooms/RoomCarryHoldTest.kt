@@ -21,9 +21,16 @@ class RoomCarryHoldTest {
         val scope=CoroutineScope(queue + SupervisorJob())
         var exported = false
         try {
-            val job = scope.launch(start=CoroutineStart.UNDISPATCHED) {
-                carryRoom(dir, "synthetic", "B", {exported = true}, {error("must not send")})
-            }
+            // The file made before this thread came to wait for it: nothing is handed over, and the whole Move has run
+            // (once in some 20,000; CI of 1.5.31). Not what is looked at here: begun again.
+            var job: Job
+            var tries = 0
+            do {
+                exported = false
+                job = scope.launch(start=CoroutineStart.UNDISPATCHED) {
+                    carryRoom(dir, "synthetic", "B", {exported = true}, {error("must not send")})
+                }
+            } while (job.isCompleted && ++tries < 100)
             val handoff = assertNotNull(tasks.poll(5, TimeUnit.SECONDS))
             assertTrue(dir.exists())
             job.cancel()
