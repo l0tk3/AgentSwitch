@@ -114,6 +114,8 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         if (over) { timeline += 1; atBeginning = ended; oldest = low } else {
             // Read on past what it had, to the first or not; else where it had come to stands.
             if (ended) atBeginning = true else if (!read) atBeginning = false
+            // Reached earlier than the old first (many deleted elsewhere): an older page still on its way is stale.
+            if (low != null && oldest?.let { low < it } == true) timeline += 1
             oldest = listOfNotNull(oldest, low).minOrNull()
         }
         newest = high

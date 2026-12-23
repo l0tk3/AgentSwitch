@@ -906,6 +906,66 @@ class RoomOnlyTest {
         page.only!!.check(oldApi); assertEquals(emptyList(), before.numbers); assertEquals(50, page.only!!.messages.size)
     }
 
+    /** Review #4944: many deleted elsewhere while the page is open (including with an older page in flight). */
+    @Test
+    fun manyDeletedElsewhereBringEarlierOnesAndDropAStaleOlderPage() = runBlocking {
+        // Fewer than a page left: the earlier surviving ones join and the page knows it reached the start.
+        run {
+            val mac = Mac(500); val api = api(mac)
+            val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); val only = model.only!!
+            only.refresh(api); assertFalse(only.atBeginning)
+            for (m in mac.said) if (m.from == "web" && m.seq > 54) m.deleted = true
+            only.refresh(api)
+            assertEquals((2..54 step 2).toList(), only.messages.map { it.seq }); assertTrue(only.atBeginning)
+        }
+        // A middle page already loaded, many newer ones deleted, >= PAGE surviving: earlier ones fill in with no gap.
+        run {
+            val mac = Mac(800); val api = api(mac)
+            val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); val only = model.only!!
+            only.refresh(api); only.older(api)
+            assertEquals((402..800 step 2).toList(), only.messages.map { it.seq })
+            for (m in mac.said) if (m.from == "web" && m.seq > 402) m.deleted = true
+            only.refresh(api)
+            assertEquals((204..402 step 2).toList(), only.messages.map { it.seq }); assertFalse(only.atBeginning)
+            while (!only.atBeginning) only.older(api)
+            assertEquals((2..402 step 2).toList(), only.messages.map { it.seq })
+        }
+        // older() in flight when >= PAGE survive after heavy deletions: refresh moves oldest earlier (low < oldest),
+        // so the stale older() response is dropped without resurrecting deleted messages or regressing oldest.
+        run {
+            val mac = Mac(800); val api = api(mac)
+            val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); val only = model.only!!
+            only.refresh(api)
+            assertEquals((602..800 step 2).toList(), only.messages.map { it.seq })
+            val hold = CompletableDeferred<Unit>(); mac.hold = hold
+            val late = launch { only.older(api) }
+            while (mac.hold != null) kotlinx.coroutines.yield()
+            // Snapshot #402..#600 is already in flight; delete #502..#800 (150 msgs) leaving 250 (>= PAGE).
+            for (m in mac.said) if (m.from == "web" && m.seq >= 502) m.deleted = true
+            only.refresh(api)
+            assertEquals((302..500 step 2).toList(), only.messages.map { it.seq }); assertFalse(only.atBeginning)
+            hold.complete(Unit); late.join()
+            assertEquals((302..500 step 2).toList(), only.messages.map { it.seq }); assertFalse(only.atBeginning)
+            mac.asked.clear()
+            while (!only.atBeginning) only.older(api)
+            assertEquals(302, Regex("before=(\\d+)").find(mac.asked.first())?.groupValues?.get(1)?.toInt())
+            assertEquals((2..500 step 2).toList(), only.messages.map { it.seq })
+        }
+        // Normal refresh (low >= oldest) does not cancel an in-flight older() page.
+        run {
+            val mac = Mac(800); val api = api(mac)
+            val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); val only = model.only!!
+            only.refresh(api)
+            val hold = CompletableDeferred<Unit>(); mac.hold = hold
+            val going = launch { only.older(api) }
+            while (mac.hold != null) kotlinx.coroutines.yield()
+            mac.said += Said(802, "web")
+            only.refresh(api)
+            hold.complete(Unit); going.join()
+            assertEquals((402..802 step 2).toList(), only.messages.map { it.seq })
+        }
+    }
+
     /** An older service gives nothing of a name that was changed: its messages stand all the same. */
     @Test
     fun aChangedNameOfAnOlderServiceDeletesNothing() = runBlocking {
