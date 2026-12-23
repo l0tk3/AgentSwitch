@@ -155,6 +155,11 @@ data class RoomSeat(
     val from: String? = null,
     /** The user's seat only: the name the user goes by, the same in every room (user #591); null: "You". */
     val name: String? = null,
+    /**
+     * Its own from when it sat down until it sits down anew, whatever it is called: a name goes on to others, and two
+     * brought in together have one [joinedAt] (lead #4772). Null: a service from before it.
+     */
+    val member: String? = null,
     /** Its work now is for another room, or for the user in its terminal (the Mac's #636): not answering here. */
     val elsewhere: Boolean = false,
     /** Its agent is compacting its context now (the Mac's #344). */

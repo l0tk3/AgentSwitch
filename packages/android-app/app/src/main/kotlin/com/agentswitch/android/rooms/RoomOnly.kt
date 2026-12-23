@@ -19,20 +19,28 @@ import java.util.TreeMap
  */
 @Stable
 class RoomOnly(private val room: RoomPageModel, val from: String) {
-    /** Who that was as it was opened: a name goes on to another member once it is free (review #4760). */
-    private val seat = room.detail?.seat(from)
+    /** Who that is, by the last the room said: a name goes on to another member once it is free (review #4760). */
+    private var seat = room.detail?.seat(from)
 
-    /** Said to the Mac with the name each time: it refuses when that is another's by then (review #4763). */
-    val joinedAt: Long? = seat?.joinedAt?.takeIf { it > 0 }
+    /** Said to the Mac with the name each time: it refuses when that is another's by then (lead #4772). */
+    val member: String? get() = seat?.member
 
     /**
-     * The name is another's in [now], or the member goes by another: these are not to be taken for its messages. One
-     * that left, its name nobody's, is still looked at.
+     * The name is still that member's in [now]. One that left, its name nobody's, is still looked at; one that goes by
+     * another name is not, and one that came back is another. A service from before [RoomSeat.member]: by when it came
+     * and its terminal, as two brought in together came at one time (review #4769).
      */
-    fun changed(now: RoomDetail): Boolean {
+    fun still(now: RoomDetail): Boolean {
         val here = now.seat(from)
-        return if (here != null) here.joinedAt != seat?.joinedAt
-        else seat != null && now.seats.any { it.joinedAt == seat.joinedAt && it.terminal == seat.terminal }
+        val was = seat ?: return here == null
+        val told = was.member != null && now.seats.any { it.member != null }
+        val elsewhere = now.seats.any {
+            it !== here && if (told) it.member == was.member else it.joinedAt == was.joinedAt && it.terminal == was.terminal
+        }
+        if (elsewhere || (here != null && if (told) here.member != was.member else here.joinedAt != was.joinedAt)) return false
+        // Its terminal may be a new one by now, and the Mac one that gives the number.
+        if (here != null) seat = here
+        return true
     }
 
     private var kept = TreeMap<Int, RoomMessage>()
@@ -73,7 +81,7 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
             return true
         }
         val page = try {
-            api.roomMessagesOf(from, room.id, joinedAt, limit = PAGE)
+            api.roomMessagesOf(from, room.id, member, limit = PAGE)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -104,7 +112,7 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         loadingOlder = true
         val asked = timeline
         try {
-            val page = api.roomMessagesOf(from, room.id, joinedAt, before = first, limit = PAGE)
+            val page = api.roomMessagesOf(from, room.id, member, before = first, limit = PAGE)
             if (!stands || asked != timeline) return
             val next = TreeMap(kept)
             for (m in page) if (mine(m)) next[m.seq] = m

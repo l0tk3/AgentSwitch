@@ -226,13 +226,13 @@ suspend fun AgentSwitchAPI.deleteRoomMessages(room: String, seqs: List<Int>, tel
 
 /**
  * The numbers alone, to choose what is not on the phone (user #4742): one member's ([from]), or the room's own talk
- * ([main]), between [after] and [before], neither among them. Null: a service from before it. [joinedAt]: which member
- * is meant by [from], as its seat has it; [anotherNow] when the name is not that one's any more (review #4763).
+ * ([main]), between [after] and [before], neither among them. Null: a service from before it. [member]: which one is
+ * meant by [from] ([RoomSeat.member]); [anotherNow] when the name is not that one's any more (review #4763).
  */
-suspend fun AgentSwitchAPI.roomNumbers(room: String, from: String? = null, joinedAt: Long? = null, main: Boolean = false, after: Int? = null, before: Int? = null): RoomNumbers? = try {
+suspend fun AgentSwitchAPI.roomNumbers(room: String, from: String? = null, member: String? = null, main: Boolean = false, after: Int? = null, before: Int? = null): RoomNumbers? = try {
     get(listOf("rooms", room, "messages", "numbers"), RoomNumbers.serializer(), listOfNotNull(
         from?.let { URLQueryItem("from", it) },
-        joinedAt?.let { URLQueryItem("joinedAt", it.toString()) },
+        member?.let { URLQueryItem("member", it) },
         if (main) URLQueryItem("main", "1") else null,
         after?.let { URLQueryItem("after", it.toString()) },
         before?.let { URLQueryItem("before", it.toString()) },
@@ -246,11 +246,11 @@ val Exception.anotherNow: Boolean get() = this is APIError.Http && status == 409
 
 /**
  * One member's messages (user #4742), said in topics too: the newest [limit], or those before [before]; oldest first.
- * [joinedAt] as in [roomNumbers]; a service from before it does not look at it.
+ * [member] as in [roomNumbers]; a service from before it does not look at it.
  */
-suspend fun AgentSwitchAPI.roomMessagesOf(from: String, room: String, joinedAt: Long? = null, before: Int? = null, limit: Int): List<RoomMessage> =
+suspend fun AgentSwitchAPI.roomMessagesOf(from: String, room: String, member: String? = null, before: Int? = null, limit: Int): List<RoomMessage> =
     get(listOf("rooms", room, "messages"), RoomMessagePage.serializer(), listOfNotNull(
-        URLQueryItem("from", from), joinedAt?.let { URLQueryItem("joinedAt", it.toString()) }, before?.let { URLQueryItem("before", it.toString()) }, URLQueryItem("limit", limit.toString()),
+        URLQueryItem("from", from), member?.let { URLQueryItem("member", it) }, before?.let { URLQueryItem("before", it.toString()) }, URLQueryItem("limit", limit.toString()),
     ), alone = true).messages.sortedBy { it.seq }
 
 @Serializable private class ClearBody(val after: Int)

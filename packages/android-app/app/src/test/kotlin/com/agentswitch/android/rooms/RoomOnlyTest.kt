@@ -36,7 +36,7 @@ class RoomOnlyTest {
         var hold: CompletableDeferred<Unit>? = null
         var most = 5000
         var cleared: Int? = null
-        var seats = """[{"handle":"you","kind":"user","joinedAt":1},{"handle":"web","terminal":"t1","joinedAt":1}]"""
+        var seats = """[{"handle":"you","kind":"user","joinedAt":1},{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
 
         private fun json(m: Said): String {
             val topic = m.topic?.let { ",\"topic\":$it" }.orEmpty()
@@ -52,7 +52,7 @@ class RoomOnlyTest {
                 (q["before"]?.toInt()?.let { m.seq < it } ?: true) && (q["after"]?.toInt()?.let { m.seq > it } ?: true)
             var code = 200
             val c = cleared?.let { ""","cleared":{"at":9,"seq":$it}""" }.orEmpty()
-            val another = q["joinedAt"]?.let { """"handle":"${q["from"]}"[^}]*"joinedAt":$it}""".toRegex().containsMatchIn(seats) } == false
+            val another = q["member"]?.let { """"handle":"${q["from"]}"[^}]*"member":"$it"}""".toRegex().containsMatchIn(seats) } == false
             val body = when {
                 another && !old -> { code = 409; """{"error":"@${q["from"]} 已经不是刚才那位成员，请重新打开"}""" }
                 uri.path.endsWith("/messages/numbers") -> if (old) { code = 404; """{"error":"not found"}""" } else {
@@ -184,7 +184,7 @@ class RoomOnlyTest {
         model.only!!.refresh(api); model.select(2)
         mac.asked.clear()
         model.selectTo(api, 1990)
-        assertEquals(listOf("GET /rooms/r/messages/numbers?from=web&joinedAt=1&after=2&before=1990"), mac.numbers)
+        assertEquals(listOf("GET /rooms/r/messages/numbers?from=web&member=A&after=2&before=1990"), mac.numbers)
         assertTrue(10 in model.chosen && 1000 in model.chosen); assertFalse(11 in model.chosen || 1500 in model.chosen)
     }
 
@@ -239,9 +239,9 @@ class RoomOnlyTest {
     /** Review #4760: the name goes to another member, or the member to another name. */
     @Test
     fun aNameThatIsAnothersIsNotLookedAtAnyMore() = runBlocking {
-        val another = """[{"handle":"web-2","terminal":"t1","joinedAt":1},{"handle":"web","terminal":"t2","joinedAt":2}]"""
-        val renamed = """[{"handle":"web-2","terminal":"t1","joinedAt":1}]"""
-        val again = """[{"handle":"web","terminal":"t1","joinedAt":3}]"""
+        val another = """[{"handle":"web-2","terminal":"t1","joinedAt":1,"member":"A"},{"handle":"web","terminal":"t2","joinedAt":1,"member":"B"}]"""
+        val renamed = """[{"handle":"web-2","terminal":"t1","joinedAt":1,"member":"A"}]"""
+        val again = """[{"handle":"web","terminal":"t1","joinedAt":3,"member":"C"}]"""
         for (seats in listOf(another, renamed, again)) for (found in listOf("page", "全选", "选到这里", "newest", "older")) {
             val mac = Mac(300); val api = api(mac)
             val store = RoomsStore(this) { api }
@@ -269,9 +269,39 @@ class RoomOnlyTest {
         // Gone, and the name nobody's: what it said can still be looked at and chosen.
         val mac = Mac(100); val api = api(mac)
         val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); model.only!!.refresh(api)
-        mac.seats = """[{"handle":"web","terminal":"t1","left":5,"joinedAt":1}]"""; model.readWhole(); model.refresh(api)
+        mac.seats = """[{"handle":"web","terminal":"t1","left":5,"joinedAt":1,"member":"A"}]"""; model.readWhole(); model.refresh(api)
         model.selectAll(api)
         assertEquals(50, model.chosen.size)
+    }
+
+    /** A service from before a member's own number: none is sent, and the room's detail tells it (review #4769, lead #4775). */
+    @Test
+    fun withoutTheMembersNumberTheRoomTellsWhoItIs() = runBlocking {
+        val before = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
+        suspend fun opened(mac: Mac, api: AgentSwitchAPI): RoomPageModel {
+            mac.seats = before
+            return RoomPageModel("r").also { it.refresh(api); it.lookAt("web"); it.only!!.refresh(api); it.select(100) }
+        }
+        suspend fun RoomPageModel.reads(mac: Mac, api: AgentSwitchAPI, seats: String) { mac.seats = seats; readWhole(); refresh(api) }
+        for (another in listOf(
+            // Both came at one time.
+            """[{"handle":"web-2","terminal":"t1","joinedAt":1},{"handle":"web","terminal":"t2","joinedAt":1}]""",
+            """[{"handle":"web-2","terminal":"t1","joinedAt":1}]""",
+            """[{"handle":"web","terminal":"t1","joinedAt":2}]""",
+        )) {
+            val mac = Mac(100, old = true); val api = api(mac); val model = opened(mac, api)
+            assertTrue(mac.asked.none { "member=" in it })
+            model.reads(mac, api, another)
+            assertNull(model.only); assertNull(model.picks)
+        }
+        // Taken back into a new terminal it is the same one; the Mac updated meanwhile, its number goes along from then.
+        val mac = Mac(100); val api = api(mac); val model = opened(mac, api)
+        model.reads(mac, api, """[{"handle":"web","terminal":"t9","joinedAt":1}]""")
+        assertEquals(listOf(100), model.chosen)
+        model.reads(mac, api, """[{"handle":"web","terminal":"t9","joinedAt":1,"member":"A"}]""")
+        model.selectAll(api)
+        assertEquals(50, model.chosen.size)
+        assertTrue(mac.numbers.last().endsWith("numbers?from=web&member=A"))
     }
 
     @Test

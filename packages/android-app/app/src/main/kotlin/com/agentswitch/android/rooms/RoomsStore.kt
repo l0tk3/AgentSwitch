@@ -995,7 +995,7 @@ class RoomPageModel(
 
     /** The member looked at is another one in [now], or goes by another name. */
     private fun keepOnly(now: RoomDetail) {
-        only?.let { if (it.changed(now)) leave(it, null) }
+        only?.let { if (!it.still(now)) leave(it, null) }
     }
 
     /** Out of [view], with what was chosen and asked in it; the Mac's words ([why]) said where it was the one to refuse. */
@@ -1121,7 +1121,7 @@ class RoomPageModel(
     /** 全选 of the member shown (user #4742): its messages by now, not those that come after. What to say; null: nothing. */
     suspend fun selectAll(api: AgentSwitchAPI?): String? {
         val view = only ?: return null
-        return gather(api, view, { it.roomNumbers(id, from = view.from, joinedAt = view.joinedAt) }) { got ->
+        return gather(api, view, { it.roomNumbers(id, from = view.from, member = view.member) }) { got ->
             val all = got.seqs.filterNot { RoomClear.gone(it, clearedUpTo) }
             if (all.isEmpty()) return@gather "没有可以选的消息"
             choose(LinkedHashSet(all))
@@ -1153,7 +1153,7 @@ class RoomPageModel(
         // One member's are asked for by number wherever they can be: the Mac makes sure whose they are.
         if (joined && (view == null || numbers == false || api == null)) return add(shown.map { it.seq }.filter { it in low + 1 until high })
         if (numbers == false) return "中间还有消息没读到，等刷新完再试"
-        return gather(api, view, { it.roomNumbers(id, from = view?.from, joinedAt = view?.joinedAt, main = view == null, after = low, before = high) }) { got ->
+        return gather(api, view, { it.roomNumbers(id, from = view?.from, member = view?.member, main = view == null, after = low, before = high) }) { got ->
             if (got.total > got.seqs.size) "一次最多选 $mostPicks 条，选到这里有 ${got.total + 2} 条" else add(got.seqs)
         }
     }
