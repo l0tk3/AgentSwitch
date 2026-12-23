@@ -413,7 +413,7 @@ struct TerminalsTab: View {
                             } else if t.isRunning && t.outdated {
                                 Button("Restart on New Version", systemImage: "arrow.clockwise") { if live(call) { restartAsk = RestartAsk(ids: [t.id], call: call) } }
                             }
-                            if ["claude-code", "codex"].contains(t.harness), t.agentSessionId != nil,
+                            if ["claude-code", "codex", "agy"].contains(t.harness), t.agentSessionId != nil,
                                let choices = model.terminals.profiles[t.harness], choices.several {
                                 Menu("Continue As") {
                                     ForEach(choices.profiles.filter { $0.id != (t.profile?.id ?? "default") }) { p in
