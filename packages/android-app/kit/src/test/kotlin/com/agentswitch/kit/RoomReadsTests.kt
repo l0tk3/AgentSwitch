@@ -201,4 +201,41 @@ class RoomReadsTests {
         val near = RoomReads(now = { 0 }).also { it.known(range(1, RoomReads.whole).messages) }
         assertFalse((near.took(near.next(), range(150, RoomReads.whole) to "W", null) as RoomReads.Take.Room).startOver)
     }
+
+    /** Names are other members' now (lead #4780): nothing read or on its way counts, the next is whole with no version. */
+    @Test
+    fun anewNothingOnItsWayIsTakenAndTheNextIsWhole() {
+        val reads = RoomReads(now = { 0 })
+        val shown = (reads.took(reads.next(), room(1, 2, 3) to "W", null) as RoomReads.Take.Room).detail
+        val whole = reads.next(); val fails = reads.next()
+        reads.anew()
+        assertNull(reads.reached)
+        assertEquals(RoomReads.Take.Late, reads.took(whole, room(1, 2, 3, 4) to "X", shown))
+        assertEquals(RoomReads.Take.Late, reads.took(whole, null, shown))
+        assertFalse(reads.failed(fails))
+        val next = reads.next()
+        assertNull(next.after); assertNull(next.etag)
+        assertEquals(listOf(1, 2), (reads.took(next, room(1, 2) to "Y", shown) as RoomReads.Take.Room).detail.messages.map { it.seq })
+        assertEquals(2, reads.next().after)
+    }
+
+    @Test
+    fun aNameIsTheSameMembersByItsNumberElseByWhenItCameAndItsTerminal() {
+        fun seat(handle: String, member: String?, terminal: String? = "t", at: Long = 1, left: Long? = null) = RoomSeat(handle = handle, terminal = terminal, joinedAt = at, left = left, member = member)
+        fun same(was: List<RoomSeat>, now: List<RoomSeat>) = RoomDetail(room = info, seats = now).sameNames(RoomDetail(room = info, seats = was))
+        val web = seat("web", "A")
+        assertTrue(same(listOf(web), listOf(web, seat("new", "N"))))
+        assertTrue(same(listOf(web), listOf(seat("web", "A", terminal = "t9", left = 5))))
+        assertFalse(same(listOf(web), listOf(seat("web", "B"))), "taken back, or another of the same time")
+        assertFalse(same(listOf(web), listOf(seat("bo", "A"))), "renamed")
+        // A service without numbers, and one updated meanwhile.
+        val old = seat("web", null)
+        assertTrue(same(listOf(old), listOf(seat("web", null, terminal = "t9"))))
+        assertTrue(same(listOf(old), listOf(web)))
+        assertFalse(same(listOf(old), listOf(seat("web", null, at = 2))))
+        assertFalse(same(listOf(old), listOf(seat("bo", null), seat("web", null, terminal = "t2"))))
+        // Brought with a room, neither has a terminal, both of one time: nothing changed.
+        val brought = listOf(seat("a", null, terminal = null), seat("b", null, terminal = null))
+        assertTrue(same(brought, brought))
+    }
 }

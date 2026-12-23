@@ -61,10 +61,11 @@ import kotlinx.coroutines.launch
 /**
  * A member's avatar, picked by the user (2026-11-24): two tabs, one for each look — Pixel (the system's faces, then the
  * pixel characters) and Classic (an emoji, and the colour of its ground). `Save` sets what was picked, for the session
- * in every room it sits in; `Reset` puts the tab's look back to the seat's own (its face; its initials).
+ * in every room it sits in; `Reset` puts the tab's look back to the seat's own (its face; its initials). [drawn]: the
+ * names as they were as it was opened for a member ([RoomPageModel.round]); null: the user's own, whose name stays.
  */
 @Composable
-fun RoomAvatarSheet(model: RoomPageModel, handle: String) {
+fun RoomAvatarSheet(model: RoomPageModel, handle: String, drawn: Int? = null) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
@@ -94,6 +95,7 @@ fun RoomAvatarSheet(model: RoomPageModel, handle: String) {
             if (done) name = model.detail?.seat(RoomSeat.you)?.name.orEmpty() else nameProblem = model.error
         }
     }
+    LaunchedEffect(model.round) { if (drawn != null && model.round != drawn) nav.dismiss("roomavatar:${model.id}:$handle") }
     LaunchedEffect(app.api) { app.rooms.loadAvatars(app.api)?.let { problem = it } }
     val library = app.rooms.avatars
 
@@ -102,6 +104,7 @@ fun RoomAvatarSheet(model: RoomPageModel, handle: String) {
 
     fun save(pixelChoice: AvatarChoice?, classicChoice: AvatarChoice?) {
         if (pixelChoice == null && classicChoice == null) { nav.pop(); return }
+        if (drawn != null && drawn != model.round) return
         scope.launch {
             busy = true
             val done = model.run(app.api) { it.setSeatAvatar(model.id, handle, pixelChoice, classicChoice) }

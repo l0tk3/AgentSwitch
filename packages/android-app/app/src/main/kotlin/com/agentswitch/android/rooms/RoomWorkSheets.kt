@@ -225,8 +225,9 @@ private fun TaskPage(model: RoomPageModel, n: Int, back: () -> Unit, openTopic: 
             }
         }
         FormSection("负责") {
+            val drawn = model.round
             OwnerRows(detail, task.owner, enabled = !busy) { handle ->
-                act { if (handle == null) it.setRoomTask(model.id, n, clearOwner = true) else it.setRoomTask(model.id, n, owner = handle) }
+                model.pressed(drawn) { act { if (handle == null) it.setRoomTask(model.id, n, clearOwner = true) else it.setRoomTask(model.id, n, owner = handle) } }
             }
         }
         // Its topic (c3827f79, #837): what was said of it and how it changed.
@@ -267,20 +268,22 @@ private fun NewTaskPage(model: RoomPageModel, back: () -> Unit) {
     val scope = rememberCoroutineScope()
     var title by remember { mutableStateOf("") }
     var detail by remember { mutableStateOf("") }
-    var owner by remember { mutableStateOf<String?>(null) }
+    // Chosen by name: not once that may be another's (RoomPageModel.round).
+    val drawn = model.round
+    var owner by remember(drawn) { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
     FormPage(
         "新话题",
         leading = { BarWord("Cancel", back, color = agentInk) },
         trailing = {
-            BarWord("Add", {
+            BarWord("Add", { model.pressed(drawn) {
                 scope.launch {
                     working = true
                     val done = model.run(app.api) { it.addRoomTask(model.id, title.trim(), detail.trim(), owner) }
                     working = false
                     if (done) back()
                 }
-            }, enabled = !working && title.isNotBlank(), color = agentInk)
+            } }, enabled = !working && title.isNotBlank(), color = agentInk)
         },
     ) {
         FormSection(footer = "开一个话题，状态是待办；它的第一条消息就是这个标题。") {
@@ -288,7 +291,7 @@ private fun NewTaskPage(model: RoomPageModel, back: () -> Unit) {
             FormRow { PlainField(detail, { detail = it }, Modifier.weight(1f).heightIn(min = 80.dp, max = 200.dp), placeholder = "细节：要做成什么样、相关文件…（可不填）", style = plain(15), singleLine = false) }
         }
         FormSection("负责") {
-            OwnerRows(model.detail, owner, enabled = !working) { owner = it }
+            OwnerRows(model.detail, owner, enabled = !working) { model.pressed(drawn) { owner = it } }
         }
         model.error?.let { Text(it, Modifier.padding(horizontal = Theme.Space.l, vertical = Theme.Space.m), color = Theme.failed, style = plain(13)) }
     }

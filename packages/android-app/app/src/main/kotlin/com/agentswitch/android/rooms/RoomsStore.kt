@@ -588,9 +588,20 @@ class RoomPageModel(
     var detail: RoomDetail?
         get() = read
         // The user's name is the same in every room: whichever is read says it (user #591).
-        private set(value) { read = value; RoomWords.knowYou(value); value?.let(::keepOnly) }
+        private set(value) { read = value; RoomWords.knowYou(value) }
 
     init { RoomWords.knowYou(detail) }
+
+    /**
+     * Counts the times a name in the room went to another member, or a member to another name (lead #4778, #4780). What
+     * is drawn has names in it (rows, a menu, a card, a box that asks): what was pressed there does nothing once this
+     * has changed ([pressed]), or it would be done to whoever has the name now.
+     */
+    var round: Int by mutableIntStateOf(0)
+        private set
+
+    /** What a press on something drawn in [drawn] ([round] as it was drawn) does; nothing when that is over. */
+    fun pressed(drawn: Int, act: () -> Unit) { if (drawn == round) act() }
 
     /** The room was deleted (here or elsewhere): the page closes. */
     var gone: Boolean by mutableStateOf(false)
@@ -839,7 +850,7 @@ class RoomPageModel(
             reads.known(it.first.messages)
         }
         // Only what is new, now and then whole (batch2-item5.md); exactly as many new as come at most: whole at once.
-        for (round in 0..1) {
+        for (turn in 0..2) {
             val ask = reads.next()
             val askedAt = System.nanoTime()
             val fresh = try {
@@ -878,6 +889,12 @@ class RoomPageModel(
                     if (upTo != null && upTo > (clearedUpTo ?: -1)) { cleared(upTo); tellCleared(upTo) }
                     val room = take.detail.current()
                     if (seenAtOpen == null) seenAtOpen = room.room.readSeq
+                    if (renamed(room)) {
+                        // A whole answer is the room as it is; what came after the last has nothing to stand on.
+                        anew(room, if (ask.after == null && fresh != null) take.messages else emptyList())
+                        outbox?.seen(id, take.messages)
+                        continue
+                    }
                     if (take.startOver) startOver()
                     detail = room
                     // Every message that came, not only the last 200 the room stands with (review #2754).
@@ -993,16 +1010,39 @@ class RoomPageModel(
     /** Told what the user should know that the page did by itself. */
     var tell: (String) -> Unit = {}
 
-    /** The member looked at is another one in [now], or goes by another name. */
-    private fun keepOnly(now: RoomDetail) {
-        only?.let { if (!it.still(now)) leave(it, null) }
+    /** A name goes by another member in [now] than in what the page shows, or one new there has messages here. */
+    private fun renamed(now: RoomDetail): Boolean {
+        val was = detail ?: return false
+        if (!now.sameNames(was)) return true
+        val new = now.seats.map { it.handle }.filter { was.seat(it) == null }
+        return new.any { n -> only?.from == n || kept.values.any { it.from == n } }
     }
 
-    /** Out of [view], with what was chosen and asked in it; the Mac's words ([why]) said where it was the one to refuse. */
+    /**
+     * Names go by other members in [now]: what was drawn, chosen and asked is over, then what was read before, and what
+     * of it is still on its way; the room is read again from its newest ([messages]: those that came whole with [now]).
+     */
+    private fun anew(now: RoomDetail, messages: List<RoomMessage>) {
+        round += 1
+        val view = only != null
+        val chose = picks != null || asking != null
+        only = null
+        select(null)
+        asking = null
+        reads.anew()
+        startOver()
+        detail = now.copy(messages = messages)
+        keep(messages)
+        if (view) tell("群里有成员换了人或改了名，已退出「只看 TA 的消息」") else if (chose) tell("群里有成员换了人或改了名，请重新选择")
+    }
+
+    /** The Mac's no ([why]) to what [view] asked: its name is another's there. Out of it; the next read tells the rest. */
     fun leave(view: RoomOnly, why: String?) {
         if (only !== view || past) return
         lookAt(null)
-        tell(why ?: "@${view.from} 改了名或换了人，已退出「只看 TA 的消息」")
+        reads.again()
+        reads.forget()
+        why?.let(tell)
     }
 
     /** 只看 TA 的消息, or ([from] null) the room's talk again. What was chosen was chosen in the other view. */
@@ -1023,6 +1063,7 @@ class RoomPageModel(
         val messages: List<RoomMessage>, val kind: RoomDeedKind?, /** The members a recall takes back. */ val back: List<String>,
         val upTo: Int?, /** What a yes is to, all of it. */ val seqs: List<Int> = messages.map { it.seq },
         /** How many there are to choose, when 全选 could not take them all. */ val total: Int? = null,
+        /** [RoomPageModel.round] as it was asked. */ val round: Int = 0,
     )
 
     /** One message's `删除消息…` (its kind chosen in the box), or what was pressed under several chosen; null: nothing. */
@@ -1033,7 +1074,7 @@ class RoomPageModel(
         if (kind != null) return askChosen(messages.map { it.seq }, kind)
         cleared(clearedElsewhere())
         if (messages.isEmpty() || messages.any { !there(it.seq) }) return
-        asking = Asking(messages, null, detail?.let { RoomPicks.takenBack(it, messages) }.orEmpty(), clearedUpTo)
+        asking = Asking(messages, null, detail?.let { RoomPicks.takenBack(it, messages) }.orEmpty(), clearedUpTo, round = round)
     }
 
     /**
@@ -1044,7 +1085,7 @@ class RoomPageModel(
         cleared(clearedElsewhere())
         if (drawn.isEmpty() || drawn != chosen || (kind == RoomDeedKind.Recall && drawn.size > RoomPicks.most)) return
         val here = picked
-        asking = Asking(here, kind, detail?.let { RoomPicks.takenBack(it, here) }.orEmpty(), clearedUpTo, drawn, allOf)
+        asking = Asking(here, kind, detail?.let { RoomPicks.takenBack(it, here) }.orEmpty(), clearedUpTo, drawn, allOf, round)
     }
 
     private fun there(seq: Int): Boolean = message(seq)?.let(RoomPicks::can) == true
@@ -1059,7 +1100,7 @@ class RoomPageModel(
     /** `Clear Messages…`: the box that asks. */
     fun askClear() {
         cleared(clearedElsewhere())
-        asking = Asking(emptyList(), RoomDeedKind.Clear, emptyList(), clearedUpTo)
+        asking = Asking(emptyList(), RoomDeedKind.Clear, emptyList(), clearedUpTo, round = round)
     }
 
     /**
@@ -1070,13 +1111,16 @@ class RoomPageModel(
         private set
 
     /** The chosen that can still be, oldest first: one known to be deleted meanwhile is not among them. */
-    val chosen: List<Int> get() = picks.orEmpty().filter { message(it)?.let(RoomPicks::can) != false }.sorted()
+    val chosen: List<Int> get() = live.sorted()
 
     /** Those of them the phone has. */
     val picked: List<RoomMessage> get() = chosen.mapNotNull(::message)
 
-    /** The first chosen: 选到这里 goes from it. */
-    val firstPick: Int? get() = picks?.firstOrNull()
+    /** The first chosen that can still be: 选到这里 goes from it, not from one deleted since (review #4777). */
+    val firstPick: Int? get() = live.firstOrNull()
+
+    /** The chosen that can still be, in the order they were chosen. */
+    private val live: List<Int> get() = picks.orEmpty().filter { message(it)?.let(RoomPicks::can) != false }
 
     /** The service gives numbers alone ([roomNumbers]), and deletes as many at once; null: not known yet. */
     var numbers: Boolean? by mutableStateOf(null)
@@ -1104,9 +1148,9 @@ class RoomPageModel(
         val now = picks ?: return true
         if (seq in now) { choose(now - seq); return true }
         // Those gone since are not counted.
-        val live = chosen.toSet().let { l -> now.filterTo(LinkedHashSet()) { it in l } }
+        val live = live
         if (live.size >= mostPicks) return false
-        choose(live + seq)
+        choose(LinkedHashSet(live) + seq)
         return true
     }
 
@@ -1135,8 +1179,9 @@ class RoomPageModel(
      * between and is not on the phone by its number. What to say; null: nothing.
      */
     suspend fun selectTo(api: AgentSwitchAPI?, to: Int): String? {
-        val now = picks ?: return null
-        val first = firstPick ?: return null
+        // Those deleted since are neither gone from nor counted.
+        val now = live
+        val first = now.firstOrNull() ?: return null
         val view = only
         val shown = view?.messages ?: allMessages
         val low = minOf(first, to); val high = maxOf(first, to)
@@ -1190,7 +1235,7 @@ class RoomPageModel(
         asking = null
         if (api == null || elsewhere()) return
         cleared(clearedElsewhere())
-        if (asked.upTo != clearedUpTo || !stands(asked)) return
+        if (asked.round != round || asked.upTo != clearedUpTo || !stands(asked)) return
         deeds.start(api, id, kind, asked.seqs, after = asked.upTo ?: 0)
     }
 

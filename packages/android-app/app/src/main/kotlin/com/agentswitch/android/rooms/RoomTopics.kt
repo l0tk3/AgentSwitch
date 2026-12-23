@@ -81,6 +81,7 @@ import com.agentswitch.kit.api.RoomTopicInfo
 import com.agentswitch.kit.api.RoomTopicWords
 import com.agentswitch.kit.api.markTopic
 import com.agentswitch.kit.api.say
+import com.agentswitch.kit.api.roomMessages
 import com.agentswitch.kit.api.topicMessages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -173,9 +174,14 @@ internal fun TopicFromLine(n: Int, root: RoomMessage?, open: () -> Unit) {
 /** One topic's page: its messages as the Mac gives them, the box to answer in it, and what the user does to it. */
 @Stable
 class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : RoomWriting {
-    /** The message it hangs from first, then its replies; null before the first read. */
-    var messages: List<RoomMessage>? by mutableStateOf(null)
-        private set
+    /**
+     * The message it hangs from first, then its replies; null before the first read, and again once names in the room go
+     * by other members ([RoomPageModel.round]): those read before have the names of then.
+     */
+    var messages: List<RoomMessage>?
+        get() = had?.takeIf { it.first == room.round }?.second
+        private set(value) { had = value?.let { room.round to it } }
+    private var had: Pair<Int, List<RoomMessage>>? by mutableStateOf(null)
     override var error: String? by mutableStateOf(null)
     override val roomId: String get() = room.id
 
@@ -240,6 +246,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
         asks += 1
         jumps += 1
         val ask = asks
+        val round = room.round
         messages?.firstOrNull { it.seq == seq }?.let { m ->
             if (m.deleted) return Brought.Deleted
             focus = seq
@@ -253,7 +260,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
         } catch (e: Exception) {
             return if (ask == asks) Brought.Failed else Brought.Late
         }
-        if (ask != asks || room.past || room.goneNow(n)) return Brought.Late
+        if (ask != asks || round != room.round || room.past || room.goneNow(n)) return Brought.Late
         if (part == null) return Brought.Elsewhere
         // Nothing to show there: the page stays where it is.
         if (part.any { it.seq == seq && it.deleted }) return Brought.Deleted
@@ -267,7 +274,9 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
     private suspend fun part(api: AgentSwitchAPI, seq: Int): List<RoomMessage>? {
         val read = api.topicMessages(room.id, n, around = seq)
         if (read.none { it.seq == seq }) return null
-        val root = if (read.none { it.seq == n }) messages?.firstOrNull { it.seq == n } ?: room.message(n) else null
+        val root = if (read.none { it.seq == n }) messages?.firstOrNull { it.seq == n } ?: room.message(n)
+            // Further up than the room's page has read.
+            ?: api.roomMessages(room.id, before = n + 1, limit = 1).messages.firstOrNull { it.seq == n } else null
         return listOfNotNull(root) + read
     }
 
@@ -279,13 +288,14 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
         if (force || messages == null || last != readAt) {
             val ask = asks
             val jump = jumps
+            val round = room.round
             try {
                 val at = around
                 if (at != null) {
                     val part = part(api, at)
                     if (room.past || room.goneNow(n)) return
                     // Another asked for, or a reply sent, meanwhile: read again at the next turn.
-                    if (ask != asks) { readAt = -1; return }
+                    if (ask != asks || round != room.round) { readAt = -1; return }
                     val deleted = part?.any { it.seq == at && it.deleted } == true
                     // Deleted while it is read around: the page stays; opened at one deleted, there is nothing to go to.
                     if (deleted) focus = null
@@ -305,7 +315,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
                 // Another Mac by now, whose sent messages these say nothing of (review #4613); or cleared meanwhile.
                 if (room.past || room.goneNow(n)) return
                 // A message asked for meanwhile: what the page has for it stays (review #4247), read again at the next turn.
-                if (jump != jumps) { readAt = -1; return }
+                if (jump != jumps || round != room.round) { readAt = -1; return }
                 // Taken before this read went out: it says what they are. Taken meanwhile: not in it yet, so put in.
                 tookHere.removeAll { it.first <= asked }
                 val meanwhile = tookHere.map { it.second }.filter { m -> read.none { it.seq == m.seq } }
@@ -323,7 +333,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
                 throw e
             } catch (e: Exception) {
                 // Of the page as it was before another message was asked for: not said over that one.
-                if (jump != jumps) readAt = -1 else error = e.message ?: e.javaClass.simpleName
+                if (jump != jumps || round != room.round) readAt = -1 else error = e.message ?: e.javaClass.simpleName
                 return
             }
         }
@@ -415,15 +425,16 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
      */
     fun openCard(handle: String) {
         if (handle == RoomSeat.you) nav.present("roomavatar:${model.id}:you") { RoomAvatarSheet(model, RoomSeat.you) }
-        else nav.present("roommembers:${model.id}") {
-            RoomMembersSheet(model, handle, add = {
+        else model.round.let { drawn -> nav.present("roommembers:${model.id}") {
+            RoomMembersSheet(model, handle, drawn, add = {
                 nav.present("roomadd:${model.id}") {
                     RoomSessionsSheet(RoomSessionsPurpose.Add(model.id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { scope.launch { model.refresh(app.api) } })
                 }
             }, mention = ::mention)
-        }
+        } }
     }
 
+    LaunchedEffect(model.round) { menu = null }
     val clearedHere = app.rooms.clearedUpTo(model.id)
     LaunchedEffect(clearedHere) { if (!model.past) model.cleared(clearedHere) }
     // Gone with the room's messages (Clear Messages), here or on another device: so is its page, and what is over it.

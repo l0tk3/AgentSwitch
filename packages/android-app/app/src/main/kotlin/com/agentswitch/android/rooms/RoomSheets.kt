@@ -93,18 +93,20 @@ internal val agentInk @Composable get() = if (LocalLook.current.isClassic) Theme
 /**
  * The members, by the node they run on: face with the state at its corner, `@name`, the state's word, the agent's
  * mark, the profile's dot. A tap opens the card. `Add` brings in sessions that run on the Mac. `opening`: a member
- * whose card is shown first (a tap on a face or a name in the timeline).
+ * whose card is shown first (a tap on a face or a name in the timeline), as the names were then ([drawn]).
  */
 @Composable
-fun RoomMembersSheet(model: RoomPageModel, opening: String?, add: () -> Unit, mention: (String) -> Unit) {
+fun RoomMembersSheet(model: RoomPageModel, opening: String?, drawn: Int, add: () -> Unit, mention: (String) -> Unit) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
     val classic = LocalLook.current.isClassic
-    var card by remember { mutableStateOf(opening) }
+    // A card goes as its name may be another's (RoomPageModel.round): what is done there is done by name.
+    val round = model.round
+    var card by remember(round) { mutableStateOf(opening.takeIf { round == drawn }) }
     val shown = card
     if (shown != null) {
         PageBackHandler { card = null }
-        SeatCardPage(model, shown, back = { card = null }, mention = { nav.pop(); mention(it) }, close = { nav.pop() })
+        SeatCardPage(model, shown, round, back = { card = null }, mention = { nav.pop(); mention(it) }, close = { nav.pop() })
         return
     }
     val seats = model.detail?.sessions ?: emptyList()
@@ -121,7 +123,7 @@ fun RoomMembersSheet(model: RoomPageModel, opening: String?, add: () -> Unit, me
         if (seats.isEmpty()) Text("房间里还没有会话。点 Add 把正在运行的会话拉进来。", Modifier.padding(Theme.Space.l), color = Theme.secondaryInk, style = plain(15))
         for ((node, of) in nodes) {
             FormSection(node.ifEmpty { app.profile?.name ?: "Mac" }) {
-                of.forEachIndexed { i, seat -> FormRow(first = i == 0, onClick = { card = seat.handle }) { MemberRow(seat, model.detail?.claim(seat.handle)) } }
+                of.forEachIndexed { i, seat -> FormRow(first = i == 0, onClick = { model.pressed(round) { card = seat.handle } }) { MemberRow(seat, model.detail?.claim(seat.handle)) } }
             }
         }
     }
@@ -164,7 +166,7 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
  * Chatroom Kit's one switch (§6), off for good for a session another session started; and what can be done with it.
  */
 @Composable
-private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit, mention: (String) -> Unit, close: () -> Unit) {
+private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back: () -> Unit, mention: (String) -> Unit, close: () -> Unit) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
     val look = LocalLook.current
@@ -176,7 +178,9 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
     var confirmEnd by remember { mutableStateOf(false) }
     var confirmResetAvatar by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<String?>(null) }
-    fun act(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit) { scope.launch { busy = true; model.run(app.api, work); busy = false } }
+    // By its name: not once that may be another's.
+    suspend fun run(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit): Boolean = model.round == drawn && model.run(app.api, work)
+    fun act(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit) { scope.launch { busy = true; run(work); busy = false } }
     PixelBoxEffect(confirmResetAvatar, { confirmResetAvatar = false }) {
         PixelBox(
             "把 @$handle 的头像恢复成默认？", PixelBox.Tone.Red, "像素风格回到它的方块脸，Classic 风格回到名字的首字母。",
@@ -187,7 +191,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
         scope.launch {
             busy = true
             var handing = false
-            val done = model.run(app.api) { handing = it.endSeat(handle, model.id, now = now, delete = delete).handingOver }
+            val done = run { handing = it.endSeat(handle, model.id, now = now, delete = delete).handingOver }
             busy = false
             if (!done) return@launch
             // One with unfinished tasks writes its handover note first, then ends by itself.
@@ -197,7 +201,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
     FormPage("@$handle", leading = { BarBack(back, "Members") }) {
         // What it said alone (user #4742); one that left, too.
         @Composable fun only() = FormSection {
-            FormRow(first = true, onClick = { close(); model.lookAt(handle) }) {
+            FormRow(first = true, onClick = { model.pressed(drawn) { close(); model.lookAt(handle) } }) {
                 Text("只看 TA 的消息", Modifier.weight(1f), color = Theme.ink, style = plain(16))
                 Text("›", color = Theme.inkDim, style = plain(18))
             }
@@ -273,9 +277,9 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
                     scope.launch {
                         busy = true
                         var files: List<com.agentswitch.kit.api.RewindFile>? = null
-                        model.run(app.api) { files = it.rewindFiles(handle, model.id) }
+                        run { files = it.rewindFiles(handle, model.id) }
                         busy = false
-                        files?.let { list -> nav.present("rewindfiles:${model.id}:$handle") { FilesBackPage(model, handle, list) } }
+                        files?.let { list -> nav.present("rewindfiles:${model.id}:$handle") { FilesBackPage(model, handle, drawn, list) } }
                     }
                 })) {
                     Text("Rewind Files…", Modifier.weight(1f), color = Theme.ink, style = plain(16))
@@ -305,7 +309,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
         if (!gone) {
             FormSection(footer = if (seat.byAgent) "由别的会话拉起来的会话不能再拉人。" else null) {
                 val can = !seat.byAgent && !busy
-                fun set(on: Boolean) { scope.launch { busy = true; model.run(app.api) { it.setSeat(handle, model.id, on) }; busy = false } }
+                fun set(on: Boolean) { scope.launch { busy = true; run { it.setSeat(handle, model.id, on) }; busy = false } }
                 FormRow(Modifier.alpha(if (can) 1f else 0.4f), first = true, onClick = if (can) ({ set(!seat.canAdd) }) else null) {
                     Text("Admin", Modifier.weight(1f), color = Theme.ink, style = plain(16))
                     com.agentswitch.android.design.LookSwitch(checked = seat.canAdd, onCheckedChange = if (can) ({ on: Boolean -> set(on) }) else null, enabled = can)
@@ -314,9 +318,9 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
             // What goes on with it: mention, its terminal, its name here, back from an end, its voice.
             val dim = Modifier.alpha(if (busy) 0.4f else 1f)
             FormSection(footer = if (seat.muted) "已禁言（@${seat.mutedBy ?: "?"}）：还能读、还能工作，但不能发消息、不能写置顶笔记。" else null) {
-                FormRow(first = true, onClick = { mention(handle) }) { Text("Mention", color = Theme.ink, style = plain(16)) }
+                FormRow(first = true, onClick = { model.pressed(drawn) { mention(handle) } }) { Text("Mention", color = Theme.ink, style = plain(16)) }
                 // Its avatar, one for each look, the same in every room (RoomAvatarSheet).
-                if (seat.terminal != null) FormRow(onClick = { nav.present("roomavatar:${model.id}:$handle") { RoomAvatarSheet(model, handle) } }) {
+                if (seat.terminal != null) FormRow(onClick = { model.pressed(drawn) { nav.present("roomavatar:${model.id}:$handle") { RoomAvatarSheet(model, handle, drawn) } } }) {
                     Text("Avatar", Modifier.weight(1f), color = Theme.ink, style = plain(16))
                     RoomAvatarView(seat, side = 22.dp)
                     Text("›", color = Theme.inkDim, style = plain(18))
@@ -327,7 +331,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
                 }
                 val terminal = seat.terminal
                 if (terminal != null && seat.state != SeatState.Exited && app.terminals.terminals.any { it.id == terminal }) {
-                    FormRow(onClick = { close(); nav.popToRoot(); app.openTerminal(terminal) }) { Text("Open Terminal", color = Theme.ink, style = plain(16)) }
+                    FormRow(onClick = { model.pressed(drawn) { close(); nav.popToRoot(); app.openTerminal(terminal) } }) { Text("Open Terminal", color = Theme.ink, style = plain(16)) }
                 }
                 if (!brought && (seat.state == SeatState.Exited || seat.noKit)) {
                     FormRow(dim, onClick = if (busy) null else ({ act { it.resumeSeat(handle, model.id) } })) {
@@ -349,7 +353,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
                             scope.launch {
                                 busy = true
                                 var now: String? = null
-                                val done = model.run(app.api) { now = it.renameSeat(handle, model.id, next).handle }
+                                val done = run { now = it.renameSeat(handle, model.id, next).handle }
                                 busy = false
                                 if (done) { renaming = null; if (now != null && now != handle) back() }
                             }
@@ -381,7 +385,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
             actions = listOf(PixelBox.Action("Kick", PixelBox.Action.Role.Destructive) {
                 scope.launch {
                     busy = true
-                    val done = model.run(app.api) { it.unseat(handle, model.id) }
+                    val done = run { it.unseat(handle, model.id) }
                     busy = false
                     if (done) back()
                 }
@@ -620,19 +624,21 @@ fun RoomNotesSheet(model: RoomPageModel) {
  * the user chooses to put back all (the Mac's `FilesBackSheet`).
  */
 @Composable
-fun FilesBackPage(model: RoomPageModel, handle: String, files: List<com.agentswitch.kit.api.RewindFile>) {
+fun FilesBackPage(model: RoomPageModel, handle: String, drawn: Int, files: List<com.agentswitch.kit.api.RewindFile>) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     val key = "rewindfiles:${model.id}:$handle"
+    // Of the member it was opened for: the name may be another's now.
+    LaunchedEffect(model.round) { if (model.round != drawn) nav.dismiss(key) }
     fun put(force: Boolean) {
-        scope.launch {
+        model.pressed(drawn) { scope.launch {
             busy = true
             val done = model.run(app.api) { it.putRewindFiles(handle, model.id, force) }
             busy = false
             if (done) nav.dismiss(key)
-        }
+        } }
     }
     val canPut = !busy && files.any { !it.changed && it.unknown != true }
     FormPage(

@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RoomClear
-import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomMessage
 import com.agentswitch.kit.api.anotherNow
 import com.agentswitch.kit.api.roomMessagesOf
@@ -19,29 +18,11 @@ import java.util.TreeMap
  */
 @Stable
 class RoomOnly(private val room: RoomPageModel, val from: String) {
-    /** Who that is, by the last the room said: a name goes on to another member once it is free (review #4760). */
-    private var seat = room.detail?.seat(from)
-
-    /** Said to the Mac with the name each time: it refuses when that is another's by then (lead #4772). */
-    val member: String? get() = seat?.member
-
     /**
-     * The name is still that member's in [now]. One that left, its name nobody's, is still looked at; one that goes by
-     * another name is not, and one that came back is another. A service from before [RoomSeat.member]: by when it came
-     * and its terminal, as two brought in together came at one time (review #4769).
+     * Said to the Mac with the name each time: it refuses when that is another's by then (lead #4772). The one the
+     * room's detail gives: with the name another's there, this view is left ([RoomPageModel.round]).
      */
-    fun still(now: RoomDetail): Boolean {
-        val here = now.seat(from)
-        val was = seat ?: return here == null
-        val told = was.member != null && now.seats.any { it.member != null }
-        val elsewhere = now.seats.any {
-            it !== here && if (told) it.member == was.member else it.joinedAt == was.joinedAt && it.terminal == was.terminal
-        }
-        if (elsewhere || (here != null && if (told) here.member != was.member else here.joinedAt != was.joinedAt)) return false
-        // Its terminal may be a new one by now, and the Mac one that gives the number.
-        if (here != null) seat = here
-        return true
-    }
+    val member: String? get() = room.detail?.seat(from)?.member
 
     private var kept = TreeMap<Int, RoomMessage>()
 

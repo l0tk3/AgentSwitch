@@ -172,6 +172,18 @@ class RoomReads(
         afterSeen = null
     }
 
+    /**
+     * Nothing read so far, nor still on its way, is to be taken: names go by other members now (lead #4780). The next
+     * read is whole, with no version.
+     */
+    @Synchronized
+    fun anew() {
+        taken = ++tickets
+        wholeWanted = tickets
+        last = null
+        forget()
+    }
+
     private fun maxOf(a: Int?, b: Int?): Int? = if (a == null) b else if (b == null) a else kotlin.math.max(a, b)
 
     companion object {

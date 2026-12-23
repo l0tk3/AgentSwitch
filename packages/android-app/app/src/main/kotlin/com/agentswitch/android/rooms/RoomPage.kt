@@ -199,6 +199,8 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     }
     // Cleared: a menu open on a message that is gone goes with it.
     LaunchedEffect(model.clearedUpTo) { if (model.clearedUpTo != null) menu = null }
+    // Nor is one of a member whose name is another's now ([RoomPageModel.round]).
+    LaunchedEffect(model.round) { menu = null }
     // Told by the answer to the clearing itself, or by the list: at once, not at the page's next read.
     val clearedHere = app.rooms.clearedUpTo(id)
     LaunchedEffect(clearedHere) { if (!model.past) model.cleared(clearedHere) }
@@ -233,9 +235,9 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         runCatching { focus.requestFocus() }
     }
 
-    fun members(card: String? = null) = nav.present("roommembers:$id") {
-        RoomMembersSheet(model, card, add = { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add(id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { act { } }) } }, mention = ::mention)
-    }
+    fun members(card: String? = null) = model.round.let { drawn -> nav.present("roommembers:$id") {
+        RoomMembersSheet(model, card, drawn, add = { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add(id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { act { } }) } }, mention = ::mention)
+    } }
 
     /** The board (user #837): the topics with a status, by status. */
     fun board(opening: Int? = null, adding: Boolean = false) = nav.present("roomtasks:$id") { RoomTasksSheet(model, opening = opening, adding = adding) }
@@ -446,7 +448,8 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         // Members brought with the room from another node: no session here yet; their cards give them one.
         val brought = detail?.let { RoomCarry.broughtSays(it) }
         if (detail != null && brought != null) {
-            BroughtBanner(brought) { members(RoomCarry.brought(detail).firstOrNull()?.handle) }
+            val drawn = model.round
+            BroughtBanner(brought) { model.pressed(drawn) { members(RoomCarry.brought(detail).firstOrNull()?.handle) } }
         }
         carrying?.let { c -> CarryBanner(c) { carrying = null } }
         // What is being done to its messages, then what it came to, until it is put away.
@@ -455,7 +458,10 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             else d.says?.let { CarryBanner(Carrying(it, failed = d.failed)) { app.rooms.deeds.putAway(id) } }
         }
         ErrorText(model.error, { model.error = null }, Modifier.padding(horizontal = Theme.Space.l, vertical = 6.dp))
-        if (only != null) OnlyBanner(model, only, all = { scope.launch { model.selectAll(app.api)?.let { app.banner = it } } }) { model.lookAt(null) }
+        if (only != null) {
+            val drawn = model.round
+            OnlyBanner(model, only, all = { model.pressed(drawn) { scope.launch { model.selectAll(app.api)?.let { app.banner = it } } } }) { model.pressed(drawn) { model.lookAt(null) } }
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (!classic) Scanlines(Modifier.fillMaxSize())
             // `#1572` in what is said, a link to it (lead #4183).
@@ -532,6 +538,7 @@ private fun PickBar(model: RoomPageModel, deed: RoomDeed?) {
     val unread = chosen.size - picked.size
     val back = model.detail?.let { RoomPicks.takenBack(it, picked) }.orEmpty()
     val running = deed?.takeIf { it.running }
+    val drawn = model.round
     Column(Modifier.fillMaxWidth().background(Theme.base)) {
         HairRule()
         Column(
@@ -547,7 +554,7 @@ private fun PickBar(model: RoomPageModel, deed: RoomDeed?) {
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (kind in listOf(RoomDeedKind.Delete, RoomDeedKind.Tell, RoomDeedKind.Recall)) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (running?.kind == kind) BrailleSpinner(color = Theme.secondaryInk)
-                    SquareButton(kind.word, { model.askChosen(chosen, kind) }, destructive = true, expand = false, enabled = running == null && RoomPicks.offers(kind, picked, back, unread))
+                    SquareButton(kind.word, { model.pressed(drawn) { model.askChosen(chosen, kind) } }, destructive = true, expand = false, enabled = running == null && RoomPicks.offers(kind, picked, back, unread))
                 }
             }
             if (chosen.size > RoomPicks.most) Text(RoomPicks.tooManyToRecall, color = Theme.secondaryInk, style = plain(12))
@@ -694,6 +701,7 @@ private fun Timeline(
 ) {
     val app = LocalAppModel.current
     val shown = only?.messages ?: model.shown
+    val drawn = model.round
     val rows = remember(shown, model.allMessages, detail.topics) {
         val made = RoomRow.rows(shown, topics = detail.topics).map { r -> if (r.quoted == null && r.message.replyTo != null) r.copy(quoted = model.message(r.message.replyTo!!)) else r }
         // A message after a closed topic's one line, or one sent from a topic, starts with its own head (user #568).
@@ -786,7 +794,7 @@ private fun Timeline(
                     openTopic = openTopic, among = shown, only = only != null,
                 ) }
                 val picks = model.picks
-                if (picks == null) one() else PickRow(row.message, row.message.seq in picks, { if (!model.toggle(row.message.seq)) app.banner = "一次最多选 ${model.mostPicks} 条" }, one)
+                if (picks == null) one() else PickRow(row.message, row.message.seq in picks, { model.pressed(drawn) { if (!model.toggle(row.message.seq)) app.banner = "一次最多选 ${model.mostPicks} 条" } }, one)
             }
             items(pending, key = { "out:" + it.cid }) { PendingRow(it, detail, handles, edit = { o -> model.edit(app.rooms, o) }, showMenu) }
             item("end") { Spacer(Modifier.height(10.dp)) }
@@ -809,7 +817,7 @@ private fun Timeline(
                 // At the side: the button for older messages is in the middle at the top.
                 Modifier.align(if (to.up) Alignment.TopEnd else Alignment.BottomCenter).padding(10.dp)
                     .grounded(Theme.panel, 20.dp).framed(Theme.signal, 20.dp)
-                    .clickable(enabled = !model.gathering, role = Role.Button) { scope.launch { model.selectTo(app.api, to.seq)?.let { app.banner = it } } }
+                    .clickable(enabled = !model.gathering, role = Role.Button) { model.pressed(drawn) { scope.launch { model.selectTo(app.api, to.seq)?.let { app.banner = it } } } }
                     .padding(horizontal = 18.dp).heightIn(min = 44.dp),
                 contentAlignment = Alignment.Center,
             ) { Text(if (to.up) "↑ 选到这里" else "↓ 选到这里", color = Theme.signal, style = plain(14, FontWeight.SemiBold), maxLines = 1) }
@@ -902,6 +910,8 @@ internal fun MessageRow(
     val clipboard = LocalClipboardManager.current
     var bounds by remember { mutableStateOf(Rect.Zero) }
     val lit = model.lit == m.seq
+    // The names in it are those of now: pressed once they are others', nothing is done (lead #4780).
+    val drawn = model.round
     val api = LocalAppModel.current.api
     val deeds = LocalAppModel.current.rooms.deeds
     val scope = rememberCoroutineScope()
@@ -936,7 +946,7 @@ internal fun MessageRow(
                     onLongClick = {
                         // A long press: answer it, name who said it, take its words, delete it (asks first). A deleted
                         // one has nothing left to do.
-                        if (!m.deleted) showMenu(PixelBox(anchor = bounds, cancel = null, width = if (inTopic) PixelBox.menuWidth else 200.dp, actions = listOfNotNull(
+                        if (!m.deleted) model.pressed(drawn) { showMenu(PixelBox(anchor = bounds, cancel = null, width = if (inTopic) PixelBox.menuWidth else 200.dp, actions = listOfNotNull(
                             if (inTopic || (m.topic != null && !m.alsoRoom)) null else PixelBox.Action("Reply") { reply() },
                             // Answered in its topic (phones.md §5); one sent from a topic opens that topic.
                             if (inTopic) null else PixelBox.Action("在话题里回复") { openTopic(m.topic ?: RoomTopicWords.root(m.seq, detail.topics) { n -> model.message(n) }) },
@@ -947,7 +957,7 @@ internal fun MessageRow(
                             // Several to delete or recall together (user #4561); neither while that is being done.
                             if (inTopic || deeds.running(model.id)) null else PixelBox.Action("Select") { model.select(m.seq) },
                             if (inTopic || deeds.running(model.id)) null else PixelBox.Action("删除消息…", PixelBox.Action.Role.Destructive, icon = "trash") { model.ask(listOf(m)) },
-                        )))
+                        ).map { a -> a.copy(run = { model.pressed(drawn, a.run) }) })) }
                     },
                     onClick = { },
                 ),
@@ -968,7 +978,7 @@ internal fun MessageRow(
                     // Named as the one who said it (review #3305: a button without a name on the topic's page too).
                     else RoomAvatarView(
                         seat, handle = m.from, you = m.from == RoomSeat.you, side = faceSide,
-                        modifier = Modifier.padding(top = 2.dp).semantics { contentDescription = RoomWords.who(m.from) }.clickable(role = Role.Button) { openCard(m.from) },
+                        modifier = Modifier.padding(top = 2.dp).semantics { contentDescription = RoomWords.who(m.from) }.clickable(role = Role.Button) { model.pressed(drawn) { openCard(m.from) } },
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         // Who and when, nothing more (2026-11-22, user: 聊天中的信息展示能不能精简一些): the agent is the picture
@@ -976,7 +986,7 @@ internal fun MessageRow(
                         if (!row.continues) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                 Text(
-                                    RoomWords.who(m.from), Modifier.weight(1f, fill = false).clickable(role = Role.Button) { openCard(m.from) },
+                                    RoomWords.who(m.from), Modifier.weight(1f, fill = false).clickable(role = Role.Button) { model.pressed(drawn) { openCard(m.from) } },
                                     color = Theme.ink, style = if (classic) plain(15, FontWeight.SemiBold) else mono(14, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 )
                                 seat?.card?.agent?.takeIf { it.isNotEmpty() }?.let { RoomAgentMark(it) }

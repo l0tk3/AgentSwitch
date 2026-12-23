@@ -33,6 +33,8 @@ class RoomOnlyTest {
     private class Mac(count: Int, val old: Boolean = false) : HTTPTransport {
         val said = (1..count).map { Said(it, if (it % 2 == 0) "web" else "you", if (it == 10 || it == 20) 1 else null) }.toMutableList()
         val asked = mutableListOf<String>()
+        /** The versions those came with. */
+        val versions = mutableListOf<String?>()
         var hold: CompletableDeferred<Unit>? = null
         var most = 5000
         var cleared: Int? = null
@@ -48,8 +50,9 @@ class RoomOnlyTest {
             val uri = java.net.URI(request.url)
             val q = uri.rawQuery.orEmpty().split('&').filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
             asked += request.method + " " + uri.path + (if (uri.rawQuery == null) "" else "?" + uri.rawQuery) + (request.body?.let { " " + String(it) } ?: "")
+            versions += request.headers.entries.firstOrNull { it.key.equals("If-None-Match", ignoreCase = true) }?.value
             fun met(m: Said) = m.seq > (cleared ?: 0) && (q["from"]?.let { it == m.from } ?: true) && (q["main"] != "1" || m.topic == null) &&
-                (q["before"]?.toInt()?.let { m.seq < it } ?: true) && (q["after"]?.toInt()?.let { m.seq > it } ?: true)
+                (q["before"]?.toInt()?.let { m.seq < it } ?: true) && (q["after"]?.toInt()?.let { m.seq > it } ?: true) && (q["topic"]?.toInt()?.let { m.topic == it || m.seq == it } ?: true)
             var code = 200
             val c = cleared?.let { ""","cleared":{"at":9,"seq":$it}""" }.orEmpty()
             val another = q["member"]?.let { """"handle":"${q["from"]}"[^}]*"member":"$it"}""".toRegex().containsMatchIn(seats) } == false
@@ -269,9 +272,110 @@ class RoomOnlyTest {
         // Gone, and the name nobody's: what it said can still be looked at and chosen.
         val mac = Mac(100); val api = api(mac)
         val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); model.only!!.refresh(api)
-        mac.seats = """[{"handle":"web","terminal":"t1","left":5,"joinedAt":1,"member":"A"}]"""; model.readWhole(); model.refresh(api)
+        mac.seats = """[{"handle":"you","kind":"user","joinedAt":1},{"handle":"web","terminal":"t1","left":5,"joinedAt":1,"member":"A"}]"""; model.readWhole(); model.refresh(api)
         model.selectAll(api)
         assertEquals(50, model.chosen.size)
+    }
+
+    private val swapped = """[{"handle":"you","kind":"user","joinedAt":1,"member":"Y"},{"handle":"web-2","terminal":"t1","joinedAt":1,"member":"A"},{"handle":"web","terminal":"t2","joinedAt":1,"member":"B"}]"""
+
+    private fun Mac.swap(says: Boolean) {
+        said.filter { it.from == "web" }.forEach { it.from = "web-2" }
+        seats = swapped
+        if (says) said += Said(said.last().seq + 1, "web")
+    }
+
+    /** Review #4777, #4779: what was drawn with the old names, pressed once they are others', does nothing. */
+    @Test
+    fun whatWasDrawnWithTheOldNamesDoesNothingOnceTheyAreOthers() = runBlocking {
+        val mac = Mac(500); val api = api(mac)
+        val store = RoomsStore(this) { api }
+        val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api); model.loadOlder(api)
+        val row = model.message(150)!!; val drawn = model.round
+        assertEquals("web", row.from)
+        val look = { model.pressed(drawn) { model.lookAt(row.from) } }
+        val choose = { model.pressed(drawn) { model.select(row.seq) } }
+        look(); assertEquals("web", model.only!!.from); model.lookAt(null)
+        model.ask(listOf(row)); val asked = model.asking!!
+        mac.swap(says = true); model.refresh(api)
+        assertEquals(drawn + 1, model.round)
+        // The old page is gone; what is shown has the names of now.
+        assertNull(model.message(150)); assertEquals("web-2", model.message(400)!!.from); assertNull(model.asking)
+        look(); choose(); assertNull(model.only); assertNull(model.picks)
+        model.begin(store.deeds, api, asked, RoomDeedKind.Delete)
+        assertEquals(emptyList(), mac.writes)
+        // Drawn again, the row is the one's that said it.
+        model.loadOlder(api)
+        model.lookAt(model.message(150)!!.from); model.only!!.refresh(api); model.selectAll(api)
+        assertTrue(150 in model.chosen); assertFalse(501 in model.chosen)
+        store.reset()
+    }
+
+    /** Lead #4780: a rename alone, nothing said, seen by a read of only what is new. */
+    @Test
+    fun aRenameAloneHasTheRoomReadWholeAndWhatWasOnItsWayIsLetGo() = runBlocking {
+        val mac = Mac(700); val api = api(mac)
+        val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api); model.loadOlder(api)
+        val late = ArrayList<Job>(); val holds = ArrayList<CompletableDeferred<Unit>>()
+        suspend fun held(work: suspend () -> Unit) {
+            val hold = CompletableDeferred<Unit>(); holds += hold; mac.hold = hold
+            late += launch { work() }; while (mac.hold != null) kotlinx.coroutines.yield()
+        }
+        // A page above, numbers, and the room itself, answered with the names of before.
+        held { model.loadOlder(api) }
+        model.select(690); held { model.selectTo(api, 100) }
+        held { model.refresh(api) }
+        mac.said.filter { it.from == "web" }.forEach { it.from = "web-2" }
+        mac.seats = """[{"handle":"you","kind":"user","joinedAt":1,"member":"Y"},{"handle":"web-2","terminal":"t1","joinedAt":1,"member":"A"}]"""
+        val n = mac.asked.size
+        model.refresh(api)
+        val reads = (n until mac.asked.size).filter { mac.asked[it].startsWith("GET /rooms/r?") }
+        assertEquals(listOf("GET /rooms/r?main=1&after=700", "GET /rooms/r?main=1"), reads.map { mac.asked[it] })
+        assertNull(mac.versions[reads.last()])
+        assertEquals(1, model.round); assertNull(model.picks); assertFalse(model.gathering)
+        holds.forEach { it.complete(Unit) }; late.forEach { it.join() }
+        assertEquals((501..700).toList(), model.allMessages.map { it.seq })
+        assertTrue(model.allMessages.none { it.from == "web" }); assertTrue(model.detail!!.messages.none { it.from == "web" })
+        assertEquals(1, model.round); assertNull(model.picks)
+        // The next is of what is new again; nothing goes round.
+        model.refresh(api); assertEquals("GET /rooms/r?main=1&after=700", mac.asked.last { "/rooms/r?" in it })
+        // One that only leaves, or another that comes: as it was.
+        mac.seats = """[{"handle":"you","kind":"user","joinedAt":1,"member":"Y"},{"handle":"web-2","terminal":"t1","joinedAt":1,"left":9,"member":"A"},{"handle":"new","terminal":"t5","joinedAt":9,"member":"N"}]"""
+        mac.said += Said(701, "new"); model.refresh(api)
+        assertEquals(1, model.round); assertEquals(201, model.allMessages.size)
+    }
+
+    /** The topic's page too has the names of then: read again, an answer from before let go. */
+    @Test
+    fun aTopicsPageIsReadAgainOnceNamesAreOthers() = runBlocking {
+        val mac = Mac(40); val api = api(mac)
+        val model = RoomPageModel("r"); model.refresh(api)
+        val topic = RoomTopicModel(model, 1); topic.load(api)
+        assertEquals(listOf(1 to "you", 10 to "web", 20 to "web"), topic.messages!!.sortedBy { it.seq }.map { it.seq to it.from })
+        val hold = CompletableDeferred<Unit>(); mac.hold = hold
+        val late = launch { topic.load(api, force = true) }
+        while (mac.hold != null) kotlinx.coroutines.yield()
+        mac.swap(says = false); model.refresh(api)
+        assertNull(topic.messages)
+        hold.complete(Unit); late.join()
+        assertNull(topic.messages); assertNull(topic.error)
+        topic.load(api)
+        assertEquals(listOf("web-2", "web-2"), topic.messages!!.filter { it.seq > 1 }.map { it.from })
+    }
+
+    /** Review #4777: the first chosen was deleted elsewhere: from the next that is there, the deleted not counted. */
+    @Test
+    fun toHereGoesFromTheFirstChosenThatIsThere() = runBlocking {
+        val mac = Mac(200); val api = api(mac)
+        val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api)
+        model.select(2); model.toggle(80)
+        mac.said.first { it.seq == 2 }.deleted = true
+        model.readWhole(); model.refresh(api)
+        assertEquals(listOf(80), model.chosen); assertEquals(80, model.firstPick)
+        assertNull(model.selectTo(api, 90))
+        assertEquals((80..90).toList(), model.chosen); assertEquals(80, model.firstPick)
+        // None of them is there any more: nothing to go from.
+        model.select(2); assertNull(model.firstPick); assertNull(model.selectTo(api, 90)); assertEquals(emptyList(), model.chosen)
     }
 
     /** A service from before a member's own number: none is sent, and the room's detail tells it (review #4769, lead #4775). */
