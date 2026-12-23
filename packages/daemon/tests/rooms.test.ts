@@ -5,9 +5,10 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mountRooms, seatState, sessionOf } from "../src/api/rooms.js";
 import type { ApiDeps } from "../src/api/shared.js";
+import { RoomDb } from "../src/rooms/db.js";
 import { apart, faceOf, MIN_APART } from "../src/rooms/face.js";
 import { freeHandle, handleFrom, mentions } from "../src/rooms/names.js";
 import { RoomError, RoomStore } from "../src/rooms/store.js";
@@ -428,5 +429,31 @@ describe("rooms for the screens", () => {
     expect((await call("GET", `/rooms/${id}`)).body.seats[1].left).not.toBeNull();
     expect((await call("DELETE", `/rooms/${id}`)).status).toBe(200);
     expect((await call("GET", `/rooms/${id}`)).status).toBe(404);
+  });
+
+  it("logs when persisting a seat member migration fails instead of swallowing it (review #4773)", () => {
+    const dir = home();
+    try {
+      const seed = new RoomStore(dir);
+      const made = seed.create({ name: "old" });
+      const db = new RoomDb(join(dir, "rooms.db"));
+      const raw = JSON.parse(db.rooms()[0]!) as { seats: Record<string, unknown>[] };
+      for (const s of raw.seats) delete s.member;
+      db.putRoom(made.id, JSON.stringify(raw));
+      db.close();
+      const putSpy = vi.spyOn(RoomDb.prototype, "putRoom").mockImplementationOnce(() => { throw new Error("disk full"); });
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        const store = new RoomStore(dir);
+        const room = store.get(made.id);
+        expect(room.seats[0]?.member).toBeTruthy();
+        expect(errSpy).toHaveBeenCalledWith(expect.stringContaining(`failed to persist member migration for room ${made.id}: disk full`));
+      } finally {
+        putSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

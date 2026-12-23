@@ -7,11 +7,13 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
+import { sessionOf } from "../src/api/rooms.js";
 import { AppServerClient } from "../src/harness/appserver.js";
 import { spawnOwned } from "../src/harness/processes.js";
 import { connectWsLines } from "../src/harness/wsLines.js";
 import { CODEX_REMOTE_TOKEN_ENV, CodexCompanion, splitCodexArgs, type CodexServer } from "../src/terminals/codexTerminal.js";
 import { codexHookArgs } from "../src/terminals/codexHooks.js";
+import { TerminalHost } from "../src/terminals/host.js";
 
 const closers: (() => void)[] = [];
 afterEach(() => { for (const c of closers.splice(0)) c(); });
@@ -292,5 +294,40 @@ describe("Codex terminal companion", () => {
   it("a server that does not start leaves the TUI to run on its own", async () => {
     const c = new CodexCompanion({ binary: "/bin/codex", cwd: tmpdir(), env: {}, args: ["-m", "x"], dir: tmpdir(), serve: async () => { throw new Error("no such binary"); }, log: () => undefined });
     expect(await c.start()).toBeNull();
+  });
+
+  it("an in-flight model change started before the first hook accepts the first session, and drops if it later switches to another (review #4601, #4602)", async () => {
+    async function trial(early: boolean, change: boolean) {
+      const plan = { file: process.execPath, args: ["-e", "setInterval(()=>{},5000)"], env: {}, hooks: true };
+      let token = "", answer = () => {};
+      const wait = new Promise<void>((r) => { answer = r; });
+      const host = new TerminalHost({ launcher: (req) => {
+        token = req.hookToken;
+        return { ...plan, companion: {
+          reportsStatus: false, start: async () => plan, stop: () => {}, attach: () => {},
+          setModel: async () => { await wait; return { model: "chosen-A", variant: "high" }; },
+        } };
+      } });
+      try {
+        const { id } = await host.spawn({ harness: "codex", cwd: tmpdir(), model: "launch", effort: "low" });
+        const start = async (s: string) => host.hook(id, token, { event: "SessionStart", payload: { session_id: s, model: `start-${s}`, source: "startup" } });
+        if (!early) await start("A");
+        const before = host.get(id)!;
+        const changing = host.askModel(id, "chosen-A");
+        if (early) await start("A");
+        if (change) await start("B");
+        answer();
+        await changing;
+        return { before: before.effort, after: sessionOf(host.get(id)!) };
+      } finally { host.closeAll(); }
+    }
+    expect(await trial(false, false)).toMatchObject({ before: "low", after: { id: "A", model: "chosen-A", effort: "high" } });
+    expect(await trial(true, false)).toMatchObject({ before: "low", after: { id: "A", model: "chosen-A", effort: "high" } });
+    const knownSwitch = await trial(false, true);
+    expect(knownSwitch.after).toMatchObject({ id: "B", model: "start-B" });
+    expect(knownSwitch.after?.effort).toBeUndefined();
+    const earlySwitch = await trial(true, true);
+    expect(earlySwitch.after).toMatchObject({ id: "B", model: "start-B" });
+    expect(earlySwitch.after?.effort).toBeUndefined();
   });
 });

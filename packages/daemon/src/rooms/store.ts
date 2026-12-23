@@ -1794,7 +1794,13 @@ export class RoomStore {
         if (!room) continue;
         rooms.set(room.id, room);
         // Kept by a version before `member`: given one now, and kept, or it were another after each start.
-        if (was.seats?.some((s) => !str(s?.member) || !s.member)) this.db.putRoom(room.id, JSON.stringify(room));
+        if (was.seats?.some((s) => !str(s?.member) || !s.member)) {
+          try {
+            this.db.putRoom(room.id, JSON.stringify(room));
+          } catch (err) {
+            console.error(`rooms: failed to persist member migration for room ${room.id}: ${(err as Error)?.message ?? err}`);
+          }
+        }
       } catch { /* not a room */ }
     }
     return (this.rooms = rooms);

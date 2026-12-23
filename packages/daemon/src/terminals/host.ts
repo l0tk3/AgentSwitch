@@ -1426,6 +1426,9 @@ class Session {
   saidName: string | null = null;
   exitCode: number | null = null;
   agentSessionId: string | null = null;
+  /** Counts real session switches (`A` → `B`, not the first `null` → `A`), so an in-flight model change started before
+   *  the first hook never stamps the old session's model onto a later one (review #4601, #4602). */
+  sessionSwitch = 0;
   /** Where its hooks said the session is written (`transcript_path`); null when they did not, or for another session. */
   recordFile: string | null = null;
   /** A hook call of the agent's has named its session (Codex's turn-end notice names a thread, which may be a helper's). */
@@ -2136,10 +2139,10 @@ export class TerminalHost {
     if (s.status === "exited") throw new TerminalError("exited", `terminal ${s.id} has ended`);
     if (s.status !== "idle" || s.pending.size) throw new TerminalError("busy", "the agent is at work or waits for an answer");
     let now: { model: string; variant: string | null };
-    const session = s.agentSessionId;
+    const session = s.agentSessionId, switchedAt = s.sessionSwitch;
     try { now = await s.companion!.setModel!({ ...want, session }); } catch (err) { throw new TerminalError("invalid", (err as Error).message); }
-    // The terminal went to another session meanwhile: this is the one before's (review #4600).
-    if (session && s.agentSessionId !== session) return;
+    // The terminal went to another session meanwhile: this is the one before's (review #4600, #4602).
+    if ((session && s.agentSessionId !== session) || s.sessionSwitch !== switchedAt) return;
     s.effort = now.variant;
     this.onModel(s, now.model);
     this.persist(s);
@@ -2690,6 +2693,7 @@ export class TerminalHost {
       s.recordFile = null;
       // What its screen said to commands belongs with the record it was said beside, not a new one (`/clear`).
       if (s.agentSessionId) {
+        s.sessionSwitch += 1;
         // Codex's hooks name the new one's model, never its level: the one before's is not it (review #4600).
         if (s.harness === "codex") s.effort = null;
         this.stopRelay(s, true);
