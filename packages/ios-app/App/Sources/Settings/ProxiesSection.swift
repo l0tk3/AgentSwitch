@@ -39,6 +39,13 @@ struct ProxiesOverview: Equatable {
 
     var isEmpty: Bool { clash == nil && browser == nil && owned.isEmpty }
 
+    /// Compact summary shown on the Settings › This Mac › Proxies row.
+    var summary: String {
+        if let clash { return clash.word }
+        if browser != nil || !owned.isEmpty { return "\(owned.count + (browser == nil ? 0 : 1))" }
+        return ""
+    }
+
     /// Read again; what does not answer keeps what was last read.
     static func load(_ api: AgentSwitchAPI, keeping last: ProxiesOverview) async -> ProxiesOverview {
         async let clash = try? api.clash()

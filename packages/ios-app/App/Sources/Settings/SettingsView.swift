@@ -6,7 +6,8 @@ import SwiftUI
 enum SettingsRoute: Hashable {
     case mac, sessions
     case session(SessionSummary)
-    /// Proxies: the Clash page, and a proxy's form (the shared browser's or a profile's).
+    /// Proxies: overview page, the Clash page, and a proxy's form (the shared browser's or a profile's).
+    case proxies
     case clash
     case proxy(ProxyTarget)
     /// Profiles (user #888): the list, a profile's page, what it has installed.
@@ -16,10 +17,19 @@ enum SettingsRoute: Hashable {
     /// The password book (phone-passwords/brief.md): the list, an entry.
     case passwords
     case password(PasswordEntry)
+    /// Rooms on Mac (Safeguard Rewind + Wait for Unsent Text) and Mac App version/updates.
+    case roomsOnMac
+    case macApp
+    /// Phone-local rooms & topics display settings, and alerts & voice settings.
+    case roomsAndTopics
+    case alertsAndVoice
     /// What this phone keeps, and clearing it (user #1032).
     case storage
     /// A room's files on the Mac of `ticket` (`RoomsStore.turn`).
     case storageRoom(StorageReport.Room, ticket: Int)
+    /// App version and open-source licenses.
+    case about
+    case licenses
     /// When a member Claude's safeguard flagged goes back (user #2286), set on the Mac.
     case safeguardRewind
 }
@@ -50,7 +60,7 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollViewReader { reader in form(reader) }
+            form
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: SettingsRoute.self) { route in destination(route) }
@@ -71,53 +81,62 @@ struct SettingsView: View {
                 if let mac = model.profile?.fingerprint { roomSettings.show(mac) }
             }
             .onChange(of: path) { old, new in
-                if new.isEmpty, !old.isEmpty { Task { await loadProxies() } }
+                if new.count < old.count, new.isEmpty || new.last == .proxies { Task { await loadProxies() } }
             }
         }
     }
 
-    /// The settings' list; `reader` brings a sample screen's section into view. Apart from the page's modifiers, which the
-    /// compiler checked too slowly as one expression (lead #1604).
-    private func form(_ reader: ScrollViewProxy) -> some View {
+    /// The settings' list (Batch 1C, aligned with Android): Current Mac → This Mac → Appearance → This Phone → Storage & About → Remove.
+    private var form: some View {
         LookForm {
             macs
-            AppearanceSection()
             if connected {
                 Section {
-                    NavigationLink("Profiles", value: SettingsRoute.profiles)
                     NavigationLink("Passwords", value: SettingsRoute.passwords)
+                    NavigationLink("Profiles", value: SettingsRoute.profiles)
+                    if !proxies.isEmpty {
+                        NavigationLink(value: SettingsRoute.proxies) {
+                            LabeledContent("Proxies") {
+                                Text(proxies.summary).mono(13)
+                                    .foregroundStyle(proxies.clash?.todo.isEmpty == false ? Theme.waiting : Theme.secondaryInk)
+                            }
+                        }
+                    }
+                    if !roomSettings.unsupported, roomSettings.settings != nil || roomSettings.problem != nil {
+                        NavigationLink("Rooms on Mac", value: SettingsRoute.roomsOnMac)
+                    }
+                    NavigationLink("Mac App", value: SettingsRoute.macApp)
+                } header: {
+                    SectionLabel("This Mac")
                 }
             }
-            if connected, !proxies.isEmpty { ProxiesSection(overview: proxies).id("proxies") }
-            FeedbackSection()
-            TopicsSection().id("topics")
-            if connected { RoomsSettingsSection(holder: roomSettings).id("rooms") }
-            Section { NavigationLink("Storage", value: SettingsRoute.storage) }
-            if connected { MacAppSection() }
+            AppearanceSection()
             Section {
+                NavigationLink("Rooms & Topics", value: SettingsRoute.roomsAndTopics)
+                NavigationLink(value: SettingsRoute.alertsAndVoice) {
+                    LabeledContent("Alerts & Voice") {
+                        Text(model.feedback.settings.sound || model.feedback.settings.voiceMode ? "On" : "Muted")
+                            .mono(13).foregroundStyle(Theme.secondaryInk)
+                    }
+                }
                 Toggle("Unlock with \(lock.biometryName)", isOn: Binding(get: { lock.enabled },
                                                                     set: { on in Task { await lock.setEnabled(on) } }))
                 if let error = lock.lastError { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
             } header: {
-                SectionLabel("Security")
+                SectionLabel("This Phone")
             }
             Section {
-                Button("Remove This Mac", role: .destructive) { confirmForget = true }
+                NavigationLink("Storage", value: SettingsRoute.storage)
+                NavigationLink("About", value: SettingsRoute.about)
+            } header: {
+                SectionLabel("Storage & About")
+            }
+            if model.profile != nil {
+                Section {
+                    Button("Remove This Mac", role: .destructive) { confirmForget = true }
+                }
             }
         }
-        #if DEBUG
-        .onAppear {
-            if UserDefaults.standard.string(forKey: "uiDemoScreen") == "settingstopics" {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { reader.scrollTo("topics", anchor: .center) }
-            }
-            if UserDefaults.standard.string(forKey: "uiDemoScreen") == "settingsrooms" {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { reader.scrollTo("rooms", anchor: .center) }
-            }
-        }
-        .onChange(of: proxies) {
-            if UserDefaults.standard.string(forKey: "uiDemoScreen") == "proxies" { reader.scrollTo("proxies", anchor: .center) }
-        }
-        #endif
     }
 
     /// This Mac, the others paired to switch to, and adding one.
@@ -143,6 +162,7 @@ struct SettingsView: View {
             if let profile = model.profile { MacDetailsView(profile: profile) }
         case .sessions: SessionsView()
         case .session(let session): SessionTranscriptView(session: session)
+        case .proxies: ProxiesPage(overview: proxies, refresh: { await loadProxies() })
         case .clash: ClashScreen()
         case .proxy(let target): ProxyFormView(target: target)
         case .profiles: ProfilesView()
@@ -150,8 +170,14 @@ struct SettingsView: View {
         case .addons(let agent, let id): ProfileAddonsView(agent: agent, id: id)
         case .passwords: PasswordsView()
         case .password(let entry): PasswordDetailView(entry: entry)
+        case .roomsOnMac: RoomsOnMacPage(holder: roomSettings)
+        case .macApp: MacAppPage()
+        case .roomsAndTopics: RoomsAndTopicsPage()
+        case .alertsAndVoice: AlertsAndVoicePage()
         case .storage: StorageView()
         case .storageRoom(let room, let ticket): RoomStorageView(room: room, ticket: ticket)
+        case .about: AboutView()
+        case .licenses: OpenSourceLicensesView()
         case .safeguardRewind: SafeguardRewindPage(holder: roomSettings)
         }
     }
@@ -327,5 +353,119 @@ private struct FeedbackSection: View {
             SectionLabel("Alerts & Voice")
         }
         .onAppear { liveOn = model.live.enabled }
+    }
+}
+
+// MARK: - settings subpages (Batch 1C)
+
+private struct ProxiesPage: View {
+    let overview: ProxiesOverview
+    let refresh: () async -> Void
+
+    var body: some View {
+        LookForm {
+            ProxiesSection(overview: overview)
+        }
+        .refreshable { await refresh() }
+        .navigationTitle("Proxies")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct RoomsOnMacPage: View {
+    let holder: RoomSettingsHolder
+
+    var body: some View {
+        LookForm {
+            RoomsSettingsSection(holder: holder)
+        }
+        .navigationTitle("Rooms on Mac")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct MacAppPage: View {
+    var body: some View {
+        LookForm {
+            MacAppSection()
+        }
+        .navigationTitle("Mac App")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct RoomsAndTopicsPage: View {
+    var body: some View {
+        LookForm {
+            TopicsSection()
+        }
+        .navigationTitle("Rooms & Topics")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct AlertsAndVoicePage: View {
+    var body: some View {
+        LookForm {
+            FeedbackSection()
+        }
+        .navigationTitle("Alerts & Voice")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct AboutView: View {
+    private var versionString: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return build.isEmpty ? short : "\(short) (\(build))"
+    }
+
+    var body: some View {
+        LookForm {
+            Section {
+                LabeledContent("Version") {
+                    Text(versionString).mono(13).foregroundStyle(Theme.secondaryInk)
+                }
+                NavigationLink("Open Source Licenses", value: SettingsRoute.licenses)
+            } header: {
+                SectionLabel("About")
+            }
+        }
+        .navigationTitle("About")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct OpenSourceLicensesView: View {
+    private static let swiftTermLicense = """
+    MIT License
+
+    Copyright (c) 2019-2025 Miguel de Icaza
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+    """
+
+    var body: some View {
+        LookForm {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("SwiftTerm 1.18.0").font(.headline)
+                    Text(Self.swiftTermLicense)
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 4)
+            } header: {
+                SectionLabel("MIT License")
+            }
+        }
+        .navigationTitle("Open Source Licenses")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

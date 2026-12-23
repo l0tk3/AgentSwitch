@@ -411,6 +411,10 @@ enum DemoData {
     /// Where 设置 opens for a demo screen.
     static func settingsPath(_ screen: String?) -> [SettingsRoute] {
         switch screen {
+        case "proxies": return [.proxies]
+        case "settingstopics": return [.roomsAndTopics]
+        case "settingsrooms": return [.roomsOnMac]
+        case "about": return [.about]
         case "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes": return [.clash]
         case "proxybrowser": return [.proxy(.browser)]
         case "proxyprofile": return proxies.owned.first.map { [.proxy(.profile(agent: $0.agent, profile: $0.profile))] } ?? []
