@@ -360,37 +360,53 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
 
     fun moreMenu() {
         val d = model.detail ?: return
+        val actions = mutableListOf<PixelBox.Action>()
+        fun addGroup(items: List<PixelBox.Action?>) {
+            val present = items.filterNotNull()
+            if (present.isEmpty()) return
+            val separate = actions.isNotEmpty()
+            present.forEachIndexed { i, item ->
+                actions += if (i == 0 && separate) item.copy(dividerBefore = true) else item
+            }
+        }
+        // Group 1: channel state & shared artifacts (Notes, Board, Files, Passwords).
+        addGroup(listOf(
+            if (d.room.paused) PixelBox.Action("Resume") { act { it.updateRoom(id, paused = false) } }
+            else PixelBox.Action("Pause") { act { it.updateRoom(id, paused = true) } },
+            PixelBox.Action(if (d.notes == null) "Notes…" else "Notes ·") { nav.present("roomnotes:$id") { RoomNotesSheet(model) } },
+            PixelBox.Action(if (d.openTasks.isEmpty()) "Board…" else "Board · ${d.openTasks.size}") { board() },
+            PixelBox.Action("Files…") { nav.present("roomfiles:$id") { RoomFilesSheet(model) } },
+            PixelBox.Action("Passwords") { nav.openPasswords(room = id, roomName = d.room.name, back = d.room.name) },
+        ))
+        // Group 2: members, naming, pinning.
+        addGroup(listOf(
+            PixelBox.Action("Add Sessions…") { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add(id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { act { } }) } },
+            PixelBox.Action("Rename…") { nav.present("roomedit:$id") { RoomEditSheet(model) } },
+            if (d.room.desk) null
+            else if ((d.room.pinnedAt ?: app.rooms.rooms.firstOrNull { it.id == id }?.pinnedAt) != null) PixelBox.Action("Unpin Channel") { act { it.updateRoom(id, pinned = false); app.rooms.refresh(it) } }
+            else PixelBox.Action("Pin Channel to Top") { act { it.updateRoom(id, pinned = true); app.rooms.refresh(it) } },
+        ))
+        // Group 3: transfer & lifecycle.
+        addGroup(listOf(
+            if (app.macs.servers.size > 1 && carrying?.busy != true) PixelBox.Action("Move to Node…") { moving = true } else null,
+            if (carrying?.busy != true) PixelBox.Action("Export…") { export() } else null,
+            if (d.room.endsAt != null) PixelBox.Action("Cancel Auto-Dissolve") { act { it.cancelDissolve(id) } } else null,
+        ))
+        // Group 4: destructive actions.
+        addGroup(listOf(
+            if (app.rooms.deeds.running(id)) null else PixelBox.Action("Clear Messages…", PixelBox.Action.Role.Destructive, icon = "trash") { model.askClear() },
+            if (d.room.desk) null else PixelBox.Action("Dissolve Room…", PixelBox.Action.Role.Destructive, icon = "trash") { confirmDelete = true },
+        ))
         menu = PixelBox(
             anchor = moreBounds, cancel = null,
             // `Cancel Auto-Dissolve` and `Pin Channel to Top` are wider than the menu's other words.
             width = if (d.room.endsAt != null || !d.room.desk) 236.dp else PixelBox.menuWidth,
-            actions = listOfNotNull(
-                if (d.room.paused) PixelBox.Action("Resume") { act { it.updateRoom(id, paused = false) } }
-                else PixelBox.Action("Pause") { act { it.updateRoom(id, paused = true) } },
-                PixelBox.Action("Add Sessions…") { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add(id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { act { } }) } },
-                PixelBox.Action("Rename…") { nav.present("roomedit:$id") { RoomEditSheet(model) } },
-                PixelBox.Action(if (d.notes == null) "Notes…" else "Notes ·") { nav.present("roomnotes:$id") { RoomNotesSheet(model) } },
-                PixelBox.Action(if (d.openTasks.isEmpty()) "Board…" else "Board · ${d.openTasks.size}") { board() },
-                PixelBox.Action("Files…") { nav.present("roomfiles:$id") { RoomFilesSheet(model) } },
-                PixelBox.Action("Passwords") { nav.openPasswords(room = id, roomName = d.room.name, back = d.room.name) },
-                // Pinned to the top of the list (the Mac's, user #371); the desk is always first and is not pinned.
-                if (d.room.desk) null
-                else if ((d.room.pinnedAt ?: app.rooms.rooms.firstOrNull { it.id == id }?.pinnedAt) != null) PixelBox.Action("Unpin Channel") { act { it.updateRoom(id, pinned = false); app.rooms.refresh(it) } }
-                else PixelBox.Action("Pin Channel to Top") { act { it.updateRoom(id, pinned = true); app.rooms.refresh(it) } },
-                // Carried to another node (user #328): the phone's other paired Macs; the room here stays as it is.
-                if (app.macs.servers.size > 1 && carrying?.busy != true) PixelBox.Action("Move to Node…") { moving = true } else null,
-                if (carrying?.busy != true) PixelBox.Action("Export…") { export() } else null,
-                // Dissolving by itself (dispatch-rooms/phones.md §2): the user may stop it; setting it is the dispatch's.
-                if (d.room.endsAt != null) PixelBox.Action("Cancel Auto-Dissolve") { act { it.cancelDissolve(id) } } else null,
-                // All that was said, the room kept (user #4555); not while messages of it are being deleted or recalled.
-                if (app.rooms.deeds.running(id)) null else PixelBox.Action("Clear Messages…", PixelBox.Action.Role.Destructive, icon = "trash") { model.askClear() },
-                // 解散 (user #230); not the 调度台, which goes with the dispatch turned off on the Mac.
-                if (d.room.desk) null else PixelBox.Action("Dissolve Room…", PixelBox.Action.Role.Destructive, icon = "trash") { confirmDelete = true },
-            ),
+            actions = actions,
         )
     }
 
     Column(Modifier.fillMaxSize().background(Theme.base).imePadding()) {
+        val showBarTopics = detail != null && !desk && detail.topics.isNotEmpty() && LocalSettings.current.topicEntry.inBar
         NavBar(
             if (desk) "Dispatch" else detail?.room?.name ?: "Room",
             subtitle = {
@@ -408,8 +424,37 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             // Where the line under the name would lose its time, back is its arrow alone (lead #3400).
             narrowLeading = { if (!desk) BarBack({ nav.pop(); scope.launch { app.rooms.refresh(app.api) } }, "Rooms", showWord = false) },
             trailing = {
+                if (showBarTopics && detail != null) {
+                    val open = RoomTopicList.open(detail)
+                    val news = RoomTopicList.news(detail)
+                    Box(
+                        Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp)
+                            .clickable(role = Role.Button, onClickLabel = "话题") { topicList() }
+                            .semantics { contentDescription = "话题 $open" + if (news) "，有新回复" else "" }
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (classic) 3.dp else 4.dp)) {
+                            if (classic) ClassicIcon(ClassicIconKind.Symbol("bubble.left"), 18.dp, 18.dp, Theme.signal)
+                            else PixelIconView(PixelIcon.topics, tier = PixelIcon.Tier.Nav, color = Theme.ink)
+                            if (open > 0) {
+                                Text(
+                                    "$open",
+                                    color = if (classic) Theme.signal else Theme.ink,
+                                    style = if (classic) plain(13, FontWeight.SemiBold) else mono(12),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        if (news) {
+                            Box(Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 2.dp)) {
+                                com.agentswitch.android.design.PixelDot(Theme.signal)
+                            }
+                        }
+                    }
+                }
                 Box(
-                    Modifier.heightIn(min = 44.dp).width(34.dp)
+                    Modifier.heightIn(min = 44.dp).width(44.dp)
                         .clickable(detail != null, role = Role.Button, onClickLabel = "搜索") { search() }
                         .semantics { contentDescription = "搜索" },
                     contentAlignment = Alignment.Center,
@@ -418,16 +463,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
                     else PixelIconView(PixelIcon.search, tier = PixelIcon.Tier.Nav, color = Theme.ink)
                 }
                 Box(
-                    Modifier.heightIn(min = 44.dp).width(34.dp)
-                        .clickable(detail != null, role = Role.Button, onClickLabel = "Members") { members() }
-                        .semantics { contentDescription = "Members" },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (classic) ClassicIcon(ClassicIconKind.Symbol("person.2"), 22.dp, 20.dp, Theme.signal)
-                    else PixelIconView(PixelIcon.people, tier = PixelIcon.Tier.Nav, color = Theme.ink)
-                }
-                Box(
-                    Modifier.onGloballyPositioned { moreBounds = it.boundsInRoot() }.heightIn(min = 44.dp).width(34.dp)
+                    Modifier.onGloballyPositioned { moreBounds = it.boundsInRoot() }.heightIn(min = 44.dp).width(44.dp)
                         .clickable(detail != null, role = Role.Button, onClickLabel = "More") { moreMenu() }
                         .semantics { contentDescription = "More" },
                     contentAlignment = Alignment.Center,
@@ -436,11 +472,6 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         )
         // The connection, under the title as on the lists (user #2488): once it has not been well for a second.
         if (app.showsConnectionLine) ConnectionBanner(Modifier.padding(horizontal = Theme.Space.l, vertical = Theme.Space.xs))
-        // `话题 N` (user #833: the Mac's in its bar; on the phone a line under it, the bar's title kept clear): the room's
-        // topics, listed — while it has any, and not when Settings keeps them to the list's Topics.
-        if (detail != null && !desk && detail.topics.isNotEmpty() && LocalSettings.current.topicEntry.inBar) {
-            TopicsBarButton(RoomTopicList.open(detail), RoomTopicList.news(detail), enabled = true) { topicList() }
-        }
         if (detail != null && detail.room.paused) PausedBanner { act { it.updateRoom(id, paused = false) } }
         // Members whose sessions have ended (the Mac's `needs`): all brought back at once, each failure said.
         val ended = detail?.let { RoomLife.endedSays(it) }
@@ -954,7 +985,7 @@ internal fun MessageRow(
         // A closed topic is one line in the room's talk, with what it came to (phones.md §3, README C).
         val topic = if (inTopic) null else detail.topic(m.seq)
         if (topic?.closed != null && !only) {
-            TopicClosedLine(topic) { openTopic(m.seq) }
+            TopicClosedLine(root = m, info = topic, detail = detail) { openTopic(m.seq) }
             return@Column
         }
         Box(
@@ -1059,9 +1090,8 @@ internal fun MessageRow(
                         if (!inTopic && (row.answers > 0 || (topic?.replies ?: 0) > 0)) {
                             val answers = remember(model.allMessages, m.seq, row.answers) { if (row.answers == 0) emptyList() else model.allMessages.filter { it.replyTo == m.seq && it.topic != m.seq } }
                             RoomTopicWords.foot(topic, answers)?.let {
-                                // Its topic's last two replies above it (user #782).
-                                topic?.recent?.takeIf { r -> r.isNotEmpty() && topic.replies > 0 }?.let { r -> TopicRecent(r, detail) { openTopic(m.seq) } }
-                                TopicFoot(it, detail, new = topic?.unseenFollowed == true) { openTopic(m.seq) }
+                                val recent = topic?.recent?.takeIf { r -> r.isNotEmpty() && topic.replies > 0 } ?: emptyList()
+                                TopicFoot(it, detail, new = topic?.unseenFollowed == true, recent = recent) { openTopic(m.seq) }
                             }
                         }
                         val readers = detail.readers(m)

@@ -87,7 +87,14 @@ data class PixelBox(
     enum class Tone { Plain, Amber, Red, Signal }
 
     /** `icon`: a menu row's picture, by the name the iPhone's menu gives the system's symbol (`camera`, `folder`). */
-    data class Action(val label: String, val role: Role = Role.Normal, val icon: String? = null, val run: () -> Unit) {
+    data class Action(
+        val label: String,
+        val role: Role = Role.Normal,
+        val icon: String? = null,
+        val enabled: Boolean = true,
+        val dividerBefore: Boolean = false,
+        val run: () -> Unit,
+    ) {
         enum class Role { Normal, Primary, Destructive }
     }
 
@@ -328,22 +335,33 @@ private fun MenuRows(box: PixelBox, close: () -> Unit) {
             )
         }
         // More of them than the screen holds scroll, under the first line (review #4195).
-        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { for (a in box.actions) MenuRow(a, close) }
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+            box.actions.forEachIndexed { i, a ->
+                if (a.dividerBefore && i > 0) HairRule(Modifier.padding(vertical = 2.dp))
+                MenuRow(a, close)
+            }
+        }
     }
 }
 
 @Composable
 private fun MenuRow(a: PixelBox.Action, close: () -> Unit) {
     val source = remember { MutableInteractionSource() }
-    val pressed = source.collectIsPressedAsState().value
+    val pressed = a.enabled && source.collectIsPressedAsState().value
     val destructive = a.role == PixelBox.Action.Role.Destructive
     val classic = LocalLook.current.isClassic
-    val ink = if (classic) (if (destructive) Theme.failed else Theme.ink) else (if (pressed) Theme.base else if (destructive) Theme.failed else Theme.ink)
+    val ink = when {
+        !a.enabled -> Theme.secondaryInk
+        classic -> if (destructive) Theme.failed else Theme.ink
+        pressed -> Theme.base
+        destructive -> Theme.failed
+        else -> Theme.ink
+    }
     val fill = if (!pressed) Color.Transparent else if (classic) Theme.raised else Theme.ink
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = menuRow.dp).background(fill).clickable(source, null, role = SemanticsRole.Button) { close(); a.run() }.padding(horizontal = 12.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    val rowMod = Modifier.fillMaxWidth().heightIn(min = menuRow.dp).background(fill).then(
+        if (a.enabled) Modifier.clickable(source, null, role = SemanticsRole.Button) { close(); a.run() } else Modifier,
+    ).padding(horizontal = 12.dp, vertical = 4.dp)
+    Row(rowMod, verticalAlignment = Alignment.CenterVertically) {
         Text(a.label, Modifier.weight(1f), color = ink, style = if (classic) plain(15) else mono(14))
         if (a.icon != null) {
             val flat = if (!classic) com.agentswitch.kit.design.PixelIcon.forSymbol(a.icon) else null

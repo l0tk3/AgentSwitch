@@ -1,6 +1,7 @@
 package com.agentswitch.android.rooms
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +20,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
@@ -66,6 +69,8 @@ import com.agentswitch.android.design.grounded
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.files.MoreGlyph
+import com.agentswitch.android.terminals.LookGlyph
+import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.kit.design.PixelIcon
 import com.agentswitch.android.WhileStarted
 import com.agentswitch.kit.api.AgentSwitchAPI
@@ -93,72 +98,99 @@ import kotlinx.coroutines.launch
 // under it in the room, its page with the message first and the replies under it, answered there and sent to the room
 // too only when asked; followed, closed with what it came to (then one line in the room) and opened again.
 
-/** Under a message with replies in its topic: who is in it, `N 条回复`, `新` when another's reply is unread, the last. */
+/**
+ * Under a message with replies in its topic: optional recent replies and the topic summary inside one card
+ * (aligned with iOS `RoomTopicFoot`): who is in it, `N 条回复`, `新` when unread, the last reply time.
+ */
 @Composable
-internal fun TopicFoot(info: RoomTopicInfo, detail: RoomDetail, new: Boolean = info.unseenFollowed, open: () -> Unit) {
+internal fun TopicFoot(
+    info: RoomTopicInfo,
+    detail: RoomDetail,
+    new: Boolean = info.unseenFollowed,
+    recent: List<RoomTopicInfo.Reply> = emptyList(),
+    open: () -> Unit,
+) {
     val classic = LocalLook.current.isClassic
-    Row(
-        Modifier.padding(top = 4.dp).grounded(if (classic) Theme.panel else Color.Transparent, 8.dp).framed(Theme.line, if (classic) 8.dp else 0.dp)
+    val handles = remember(detail.seats) { RoomText.handles(detail.seats) }
+    val others = info.people.filter { it != RoomSeat.you }
+    val faces = (if (others.isEmpty()) info.people else others).take(4)
+    val cardMod = if (classic) {
+        Modifier.padding(top = 4.dp)
+            .background(Theme.raised.copy(alpha = 0.7f), RoundedCornerShape(9.dp))
+    } else {
+        Modifier.padding(top = 4.dp)
+            .background(Theme.raised)
+            .border(1.dp, Theme.line)
+    }
+    Column(
+        cardMod
             .clickable(role = Role.Button, onClickLabel = "打开话题", onClick = open)
-            .padding(horizontal = 8.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 9.dp, vertical = 6.dp)
+            .semantics { contentDescription = "话题，${RoomTopicWords.replies(info.replies)}" + if (new) "，有新回复" else "" },
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy((-4).dp)) {
-            for (h in info.people.take(3)) RoomAvatarView(detail.seat(h), handle = h, you = h == RoomSeat.you, side = 16.dp)
+        for (r in recent.takeLast(2)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                RoomAvatarView(detail.seat(r.from), handle = r.from, you = r.from == RoomSeat.you, side = 16.dp)
+                Text(RoomWords.who(r.from), color = Theme.secondaryInk, style = plain(12, FontWeight.SemiBold), maxLines = 1)
+                val words = RoomTopicWords.recent(r)
+                Text(
+                    if (r.deleted || r.text.isBlank()) androidx.compose.ui.text.AnnotatedString(words)
+                    else RoomWords.text(words, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code),
+                    Modifier.weight(1f, fill = false),
+                    color = if (r.deleted) Theme.inkDim else Theme.ink, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-        Text(RoomTopicWords.replies(info.replies), color = Theme.signal, style = plain(13, FontWeight.SemiBold), maxLines = 1)
-        if (new) Text(
-            "新", Modifier.background(Theme.signal, androidx.compose.foundation.shape.RoundedCornerShape(if (classic) 8.dp else 0.dp)).padding(horizontal = 5.dp),
-            color = Color.White, style = plain(11, FontWeight.SemiBold), maxLines = 1,
-        )
-        RoomTopicWords.last(info, RoomWords::time)?.let {
-            Text(it, Modifier.weight(1f, fill = false), color = Theme.inkDim, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy((-5).dp)) {
+                for (h in faces) {
+                    Box(if (classic) Modifier.border(1.5.dp, Theme.panel, CircleShape) else Modifier) {
+                        RoomAvatarView(detail.seat(h), handle = h, you = h == RoomSeat.you, side = 18.dp)
+                    }
+                }
+            }
+            Text(RoomTopicWords.replies(info.replies), color = Theme.signal, style = plain(13, FontWeight.SemiBold), maxLines = 1)
+            if (new) Text(
+                "新",
+                Modifier.background(Theme.signal, if (classic) CircleShape else RoundedCornerShape(0.dp)).padding(horizontal = 5.dp, vertical = 1.dp),
+                color = Color.White, style = plain(11, FontWeight.Bold), maxLines = 1,
+            )
+            RoomTopicWords.last(info, RoomWords::time)?.let {
+                Text(it, Modifier.weight(1f, fill = false), color = Theme.inkDim, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (classic) Text("›", color = Theme.inkDim, style = plain(15))
+            else PixelIconView(PixelIcon.chevronRight, tier = PixelIcon.Tier.Micro, color = Theme.inkDim)
         }
-        if (classic) Text("›", color = Theme.inkDim, style = plain(15))
-        else PixelIconView(PixelIcon.chevronRight, tier = PixelIcon.Tier.Micro, color = Theme.inkDim)
     }
 }
 
 /**
- * Above a message's foot, its topic's last replies (user #782): a line each — a small face, who, the words in one line
- * (`[文件]`, `（已删除）`); a tap on any opens the topic.
+ * A closed topic folded into one green-tinted line of the room's talk (aligned with iOS `RoomTopicClosedLine`):
+ * green `✓`, root author's avatar, conclusion, `N 条回复 · 已结`, chevron; a tap opens it.
  */
 @Composable
-internal fun TopicRecent(replies: List<RoomTopicInfo.Reply>, detail: RoomDetail, open: () -> Unit) {
+internal fun TopicClosedLine(root: RoomMessage, info: RoomTopicInfo, detail: RoomDetail, open: () -> Unit) {
     val classic = LocalLook.current.isClassic
-    val handles = remember(detail.seats) { RoomText.handles(detail.seats) }
-    Column(Modifier.padding(top = 4.dp).clickable(role = Role.Button, onClickLabel = "打开话题", onClick = open), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        for (r in replies.takeLast(2)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                RoomAvatarView(detail.seat(r.from), handle = r.from, you = r.from == RoomSeat.you, side = 16.dp)
-                Text(RoomWords.who(r.from), color = Theme.ink, style = plain(12, FontWeight.SemiBold), maxLines = 1)
-                // Its words as Markdown, as the quote above a reply has them (the Mac's, iOS's).
-                val words = RoomTopicWords.recent(r)
-                Text(
-                    if (r.deleted || r.text.isBlank()) androidx.compose.ui.text.AnnotatedString(words)
-                    else RoomWords.text(words, handles, classic, Theme.secondaryInk, Theme.base, Theme.signal, Theme.code),
-                    Modifier.weight(1f, fill = false),
-                    color = if (r.deleted) Theme.inkDim else Theme.secondaryInk, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-/** A closed topic folded into one line of the room's talk (README C): `✓ 结论 · 6 条回复 · 已结`; a tap opens it. */
-@Composable
-internal fun TopicClosedLine(info: RoomTopicInfo, open: () -> Unit) {
-    val classic = LocalLook.current.isClassic
+    val conclusion = info.closed?.text?.trim().orEmpty().ifEmpty { RoomRow.quoteLine(root.text, 40) }
+    val tail = listOfNotNull(if (info.replies > 0) RoomTopicWords.replies(info.replies) else null, "已结").joinToString(" · ")
+    val tint = Theme.done.copy(alpha = if (classic) 0.08f else 0.10f)
+    val bg = if (classic) Modifier.background(tint, RoundedCornerShape(9.dp)) else Modifier.background(tint)
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-            .grounded(if (classic) Theme.panel else Color.Transparent, 8.dp).framed(Theme.line, if (classic) 8.dp else 0.dp)
+        Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 2.dp)
+            .then(bg)
             .clickable(role = Role.Button, onClickLabel = "打开话题", onClick = open)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .semantics { contentDescription = "已结的话题：$conclusion，${RoomTopicWords.replies(info.replies)}" },
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Text(RoomTopicWords.closedLine(info), Modifier.weight(1f), color = Theme.secondaryInk, style = plain(13), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (classic) Text("›", Modifier.padding(start = 6.dp), color = Theme.inkDim, style = plain(15))
-        else PixelIconView(PixelIcon.chevronRight, Modifier.padding(start = 6.dp), tier = PixelIcon.Tier.Micro, color = Theme.inkDim)
+        LookGlyph("✓", LookSymbol.CheckCircleFill, color = Theme.done, size = 13)
+        RoomAvatarView(detail.seat(root.from), handle = root.from, you = root.from == RoomSeat.you, side = 16.dp)
+        Text(conclusion, Modifier.weight(1f), color = Theme.ink, style = plain(13), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(tail, color = Theme.inkDim, style = plain(12), maxLines = 1)
+        if (classic) Text("›", color = Theme.inkDim, style = plain(15))
+        else PixelIconView(PixelIcon.chevronRight, tier = PixelIcon.Tier.Micro, color = Theme.inkDim)
     }
 }
 

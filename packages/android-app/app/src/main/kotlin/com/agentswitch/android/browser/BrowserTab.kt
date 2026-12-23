@@ -242,7 +242,7 @@ fun BrowserTab() {
         NavBar(
             "Browser",
             subtitle = { MacTabSubtitle() },
-            mark = { PixelSprite(PixelArt.globe, pixel = 1.dp, color = Theme.ink, strength = 1f, shadow = false, cell = 1.0) },
+            mark = if (classic) null else ({ PixelSprite(PixelArt.globe, pixel = 1.dp, color = Theme.ink, strength = 1f, shadow = false, cell = 1.0) }),
             trailing = {
                 val enabled = model.api != null && !store.unsupported
                 if (classic) PlusButton(enabled) { state.newTab() } else BarWord("New", { state.newTab() }, enabled = enabled)

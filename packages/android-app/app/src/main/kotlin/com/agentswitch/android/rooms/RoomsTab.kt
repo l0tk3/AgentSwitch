@@ -144,51 +144,39 @@ fun RoomsTab() {
     PixelBoxEffect(import.done, { import.seen() }) { done ->
         PixelBox(if (done.room != null) "Imported" else "Import", if (done.room != null) PixelBox.Tone.Plain else PixelBox.Tone.Red, done.words, cancel = "OK", actions = emptyList())
     }
-    var moreBounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
-    var more by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    var plusBounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    var plusMenu by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
 
     val can = store.list != null && !store.unsupported
-    PixelBoxEffect(more, { more = null }) { anchor ->
-        PixelBox(cancel = null, anchor = anchor, actions = listOfNotNull(
-            PixelBox.Action("New") { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } },
-            if (import.busy) null else PixelBox.Action("Import Channel…") { importRoom() },
+    PixelBoxEffect(plusMenu, { plusMenu = null }) { anchor ->
+        PixelBox(cancel = null, anchor = anchor, width = 210.dp, actions = listOfNotNull(
+            PixelBox.Action("New Channel", icon = "bubble.left") { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } },
+            if (import.busy) null else PixelBox.Action("Import Archive…", icon = "square.and.arrow.down") { importRoom() },
         ))
     }
 
-    // Narrow, or the text large: `Import` and `New` in `⋯`, so the title and the Mac's name stay whole.
-    val moreMark: @Composable () -> Unit = {
-        Box(
-            Modifier.onGloballyPositioned { moreBounds = it.boundsInRoot() }.heightIn(min = 44.dp).width(44.dp).semantics { contentDescription = "More" }
-                .clickable(can, role = Role.Button, onClickLabel = "More") { more = moreBounds },
-            contentAlignment = Alignment.Center,
-        ) { if (import.busy) com.agentswitch.android.design.BrailleSpinner(color = Theme.secondaryInk) else MoreGlyph(if (classic) Theme.signal else Theme.ink) }
+    // Single `+` / `New` action menu holding New Channel and low-frequency Import Archive… (aligned with iOS).
+    val addButton: @Composable () -> Unit = {
+        if (import.busy) com.agentswitch.android.design.BrailleSpinner(Modifier.padding(horizontal = 10.dp), color = Theme.secondaryInk)
+        if (classic) {
+            Box(
+                Modifier.onGloballyPositioned { plusBounds = it.boundsInRoot() }.heightIn(min = 44.dp).width(44.dp)
+                    .semantics { contentDescription = "New" }
+                    .clickable(can, role = Role.Button, onClickLabel = "New") { plusMenu = plusBounds },
+                contentAlignment = Alignment.Center,
+            ) { Text("+", color = if (can) Theme.signal else Theme.inkDim, style = plain(26, FontWeight.Light)) }
+        } else {
+            Box(Modifier.onGloballyPositioned { plusBounds = it.boundsInRoot() }) {
+                BarWord("New", { plusMenu = plusBounds }, enabled = can)
+            }
+        }
     }
-    val large = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f
 
     Column(Modifier.fillMaxSize().background(Theme.base)) {
         NavBar(
             "Rooms",
             subtitle = { MacTabSubtitle() },
-            narrowTrailing = { moreMark() },
-            trailing = {
-                if (large && !classic) moreMark() else {
-                    if (import.busy) com.agentswitch.android.design.BrailleSpinner(Modifier.padding(horizontal = 10.dp), color = Theme.secondaryInk)
-                    else if (classic) {
-                        Box(
-                            Modifier.heightIn(min = 44.dp).width(40.dp).semantics { contentDescription = "Import Channel" }.clickable(can, role = Role.Button, onClickLabel = "Import Channel") { importRoom() },
-                            contentAlignment = Alignment.Center,
-                        ) { ClassicIcon(ClassicIconKind.Symbol("square.and.arrow.down"), 21.dp, 21.dp, if (can) Theme.signal else Theme.inkDim) }
-                    } else BarWord("Import", { importRoom() }, enabled = can)
-                    if (classic) {
-                        Box(
-                            Modifier.clickable(can, role = Role.Button, onClickLabel = "New") { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } }.padding(horizontal = 12.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) { Text("+", color = if (can) Theme.signal else Theme.inkDim, style = plain(26, FontWeight.Light)) }
-                    } else {
-                        BarWord("New", { nav.present("roomnew") { RoomSessionsSheet(RoomSessionsPurpose.Create) } }, enabled = can)
-                    }
-                }
-            },
+            trailing = { addButton() },
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             Scanlines(Modifier.fillMaxSize())

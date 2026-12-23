@@ -451,10 +451,10 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
         focusReply()
     }
 
-    /** `+` › Files on Mac: the Files browser as a sheet at the terminal's folder (`FilesSession.Mode.Sheet`). */
-    fun presentMacFiles() {
+    /** `+` › Files on Mac / `Show in Files` / file links: the Files browser as an in-page sheet over the terminal. */
+    fun presentMacFiles(start: String? = workdir, file: String? = null) {
         nav.present("filessheet") {
-            MacFilesSheet(terminal = id, start = workdir, onPick = { picks -> nav.dismiss("filessheet"); takeMacFiles(picks) }, onClose = { nav.dismiss("filessheet") })
+            MacFilesSheet(terminal = id, start = start, file = file, onPick = { picks -> nav.dismiss("filessheet"); takeMacFiles(picks) }, onClose = { nav.dismiss("filessheet") })
         }
     }
 
@@ -508,11 +508,10 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
 
     // MARK: links
 
-    /** A path on the screen, in the Files tab at where it is (the Files browser over this page is not written yet). */
+    /** A path on the screen: opened in-page with [MacFilesSheet] without popping the terminal. */
     fun showInFiles(hit: ScreenLink) {
         val first = (listOf(hit.link) + hit.alternates).firstNotNullOfOrNull { (it as? TappedLink.File)?.path } ?: return
-        model.showInFiles(first)
-        nav.pop()
+        presentMacFiles(start = com.agentswitch.kit.api.MacPath.parent(first) ?: workdir, file = first)
     }
 
     fun openOnPhone(address: String) {
@@ -609,7 +608,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
         val word = EffortDisplay.word(page.harness)
         val wide = 320.dp
         menu = when (offer) {
-            TerminalModelMenu.Ended -> PageMenu(null, anchor, wide, listOf(PixelBox.Action("终端已结束") {}))
+            TerminalModelMenu.Ended -> PageMenu(null, anchor, wide, listOf(PixelBox.Action("终端已结束", enabled = false) {}))
             is TerminalModelMenu.Models -> {
                 val head = when (page.harness) {
                     "claude-code" -> "Model · Claude Code 会把它记成新会话的默认模型"
@@ -624,7 +623,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
                     }))
                 PageMenu(head, anchor, 264.dp, rows)
             }
-            TerminalModelMenu.Busy -> PageMenu("Model", anchor, wide, listOf(PixelBox.Action("它正在工作或等待回答，结束后再切换") {}))
+            TerminalModelMenu.Busy -> PageMenu("Model", anchor, wide, listOf(PixelBox.Action("它正在工作或等待回答，结束后再切换", enabled = false) {}))
             TerminalModelMenu.Picker -> {
                 val rows = ArrayList<PixelBox.Action>()
                 rows += PixelBox.Action(if (page.harness == "codex") "Model and Reasoning in Terminal…" else "Choose in Terminal…") {
@@ -648,7 +647,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
 
     fun openDaybreakMenu(anchor: Rect) {
         val on = daybreak ?: return
-        val rows = if (answering) listOf(PixelBox.Action("它正在等待回答，回答后再调整") {})
+        val rows = if (answering) listOf(PixelBox.Action("它正在等待回答，回答后再调整", enabled = false) {})
         else listOf(true, false).map { want ->
             PixelBox.Action((if (want == on) "✓ " else "") + (if (want) "On" else "Off")) { scope.launch { page.setDaybreak(want) } }
         }
@@ -681,8 +680,8 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
             if (listed.restartPending) rows += PixelBox.Action("Cancel Restart") { restarts.cancel(page.id) }
             else if (listed.outdated) rows += PixelBox.Action(RestartWords.one) { restarts.ask(listOf(page.id), RestartWords.one) }
         }
-        // Its folder, where the agent works now (docs/files-v0.md §12.4.1): in the Files tab.
-        rows += PixelBox.Action("Show in Files") { model.showInFiles(workdir); nav.pop() }
+        // Its folder, where the agent works now (docs/files-v0.md §12.4.1): opened in-page over the terminal.
+        rows += PixelBox.Action("Show in Files") { hideKeyboard(); presentMacFiles(start = workdir) }
         rows += PixelBox.Action("Rename") { renaming = true }
         rows += PixelBox.Action("Close", PixelBox.Action.Role.Destructive) {
             if (page.status == TerminalStatus.Exited && !canDeleteRecord) close() else confirmClose = true
@@ -798,7 +797,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (simple) {
                 RecordTextSized(textStep) {
-                    androidx.compose.runtime.CompositionLocalProvider(LocalOpenMacFile provides { file -> model.showInFiles(file.folder); nav.pop(); Unit }) {
+                    androidx.compose.runtime.CompositionLocalProvider(LocalOpenMacFile provides { file -> hideKeyboard(); presentMacFiles(start = file.folder, file = file.path) }) {
                         TerminalRecordView(
                             page, record, listed, model.terminals.git[workdir]?.said, verbose, openTerminal = { show(TerminalViewMode.Terminal) },
                             modifier = Modifier.fillMaxSize(),
