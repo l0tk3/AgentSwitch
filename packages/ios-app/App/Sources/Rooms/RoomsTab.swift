@@ -57,19 +57,16 @@ struct RoomsTab: View {
             .toolbar {
                 ToolbarItem(placement: .principal) { MacTabTitle(title: "Rooms") }
                 ToolbarItem(placement: .primaryAction) {
-                    Button { creating = true } label: {
+                    Menu {
+                        Button("New Channel", systemImage: "plus") { creating = true }
+                        // A room exported from a node (`.agentswitch-room.zip`), made a new room on this one (chatroom-v0 §13.5).
+                        Button("Import Archive…", systemImage: "square.and.arrow.down") { importing = true }
+                            .disabled(importedSays == "")
+                    } label: {
                         if look.isClassic { Image(systemName: "plus") } else { Text("New").mono(15, weight: .medium) }
                     }
                     .accessibilityLabel("New")
                     .disabled(store.list == nil || store.unsupported)
-                }
-                // A room exported from a node (`.agentswitch-room.zip`), made a new room on this one (chatroom-v0 §13.5).
-                ToolbarItem(placement: .primaryAction) {
-                    Button { importing = true } label: {
-                        if look.isClassic { Image(systemName: "square.and.arrow.down") } else { Text("Import").mono(15, weight: .medium) }
-                    }
-                    .accessibilityLabel("Import Channel")
-                    .disabled(store.list == nil || store.unsupported || importedSays == "")
                 }
             }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.zip]) { result in

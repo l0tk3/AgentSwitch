@@ -25,6 +25,7 @@ struct NewTerminalSheet: View {
     @State private var starting = false
     @State private var error: String?
     @State private var confirmBypass = false
+    @State private var showUninstalled = false
     @State private var trust = FolderTrust()
     @FocusState private var typingFolder: Bool
     @Environment(\.interfaceLook) private var look
@@ -41,63 +42,11 @@ struct NewTerminalSheet: View {
         let models = TerminalDaybreak.offered(store.list?.offeredModels(for: agent, profile: effectiveProfile) ?? [], on: store.list?.daybreak[agent])
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.xl) {
-                    Wordmark(reveal: true)
-                    VStack(alignment: .leading, spacing: Theme.Space.s) {
-                        SectionLabel("Agent")
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            ForEach(Self.agents, id: \.id) { a in
-                                agentTile(a.id, a.name, installed: installed.contains(a.id))
-                            }
-                        }
-                    }
+                VStack(alignment: .leading, spacing: Theme.Space.l) {
+                    agentSection(installed: installed)
                     // Whose sign-in it runs under, where the agent has more than the Mac's own (docs/profiles-v0.md §3.3).
-                    if let choices = store.profiles[agent], choices.several {
-                        let picked = choices.profiles.first { $0.id == profileId } ?? choices.offered
-                        VStack(alignment: .leading, spacing: Theme.Space.s) {
-                            SectionLabel("Profile")
-                            Menu {
-                                Picker("Profile", selection: Binding(get: { picked?.id ?? "default" }, set: { profileId = $0 })) {
-                                    ForEach(choices.profiles) { p in Text("\(p.name) — \(p.who)").tag(p.id) }
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    if let color = picked?.color { ProfileDot(color: color) }
-                                    Text(picked?.name ?? "Default").mono(14)
-                                    Text(picked?.who ?? "").mono(12).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                                    Spacer()
-                                    LookGlyph(glyph: "▾", symbol: "chevron.down").foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 12).padding(.vertical, 10)
-                                .grounded(look.isClassic ? Theme.panel : Color.clear, radius: 10)
-                                .framed(look.isClassic ? Color.clear : Theme.line, radius: 10)
-                            }
-                            .tint(Theme.ink)
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: Theme.Space.s) {
-                        SectionLabel("Model")
-                        // The agent's own list: its current models, then those a newer one superseded under `Older`.
-                        Menu {
-                            Button(defaultLabel) { modelId = "" }
-                            ForEach(models.filter { !$0.older }) { m in Button(m.name) { modelId = m.id } }
-                            let older = models.filter(\.older)
-                            if !older.isEmpty {
-                                Menu("Older", systemImage: "clock") { ForEach(older) { m in Button(m.name) { modelId = m.id } } }
-                            }
-                        } label: {
-                            HStack {
-                                Text(models.first { $0.id == modelId }?.name ?? defaultLabel).mono(14)
-                                Spacer()
-                                LookGlyph(glyph: "▾", symbol: "chevron.down").foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 10)
-                            .grounded(look.isClassic ? Theme.panel : Color.clear, radius: 10)
-                            .framed(look.isClassic ? Color.clear : Theme.line, radius: 10)
-                        }
-                        .tint(Theme.ink)
-                        .disabled(models.isEmpty)
-                    }
+                    if let choices = store.profiles[agent], choices.several { profileSection(choices) }
+                    modelSection(models)
                     // How hard it thinks, under the agent's own word for it and with the levels the chosen model takes
                     // (terminal-v0 §1 思考强度). Not shown where there is nothing to choose: a model with no levels, or
                     // OpenCode before a model is chosen (a variant is a model's).
@@ -108,89 +57,12 @@ struct NewTerminalSheet: View {
                                      fallback: EffortDisplay.defaultLevel(model.terminals.list, harness: agent, model: modelId, profile: effectiveProfile),
                                      choose: { effortId = $0 }, reset: { effortId = "" }) { SectionLabel(EffortDisplay.word(agent)) }
                     }
-                    VStack(alignment: .leading, spacing: Theme.Space.s) {
-                        SectionLabel("Folder")
-                        HStack(spacing: 8) {
-                            if look.isClassic {
-                                Image(systemName: "folder").font(.system(size: 14)).foregroundStyle(Theme.inkDim)
-                            } else {
-                                Text("❯").mono(14).foregroundStyle(Theme.signal)
-                            }
-                            // A folder is a path: code in both looks.
-                            TextField("~/project", text: $folder)
-                                .code(14)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                                .focused($typingFolder)
-                                // The prompt's block caret after the text while it is not being typed in (the system's
-                                // caret then takes over).
-                                .overlay(alignment: .leading) {
-                                    if !typingFolder && !look.isClassic {
-                                        HStack(spacing: 1) {
-                                            Text(folder.isEmpty ? "" : folder).code(14).hidden()
-                                            BlockCaret(width: 8, height: 17)
-                                        }
-                                        .allowsHitTesting(false)
-                                    }
-                                }
-                                .clipped()
-                        }
-                        .padding(.vertical, look.isClassic ? 10 : 8)
-                        .padding(.horizontal, look.isClassic ? 12 : 0)
-                        // A prompt line with a rule under it; a round field in the classic look.
-                        .grounded(look.isClassic ? Theme.panel : Color.clear, radius: 10)
-                        .overlay(alignment: .bottom) { if !look.isClassic { Theme.line.frame(height: 1) } }
-                        // The folders it may go on into, as zsh offers them (path-completion/brief.md).
-                        FolderSuggestions(text: $folder, active: typingFolder)
-                        TrustLine(trust: $trust, asked: asked, call: call)
-                        ForEach(store.recentFolders.map(MacPath.tilde), id: \.self) { f in
-                            Button { folder = f } label: {
-                                Text(f).code(12).foregroundStyle(folder == f ? Theme.ink : .secondary).lineLimit(1).truncationMode(.middle)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: Theme.Space.s) {
-                        SectionLabel("Permissions")
-                        // One of three: `< >` / `<x>`; a segmented control's look in the classic one.
-                        HStack(spacing: look.isClassic ? 0 : Theme.Space.l) {
-                            ForEach(Self.modes, id: \.id) { m in
-                                Button { if m.id == "bypass" && mode != "bypass" { confirmBypass = true } else { mode = m.id } } label: {
-                                    if look.isClassic {
-                                        Text(m.name).font(.system(size: 14, weight: mode == m.id ? .semibold : .regular))
-                                            .foregroundStyle(mode == m.id ? Theme.ink : .secondary)
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 7)
-                                            .background(mode == m.id ? Theme.panel : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    } else {
-                                        Text("\(mode == m.id ? "<x>" : "< >") \(m.name)").mono(14)
-                                            .foregroundStyle(mode == m.id ? Theme.ink : .secondary)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(look.isClassic ? 2 : 0)
-                        .grounded(look.isClassic ? Theme.raised : Color.clear, radius: 10)
-                        if mode == "bypass" {
-                            Text("agent 的任何操作都不再询问你；禁区和凭据网关仍然生效。").font(.footnote).foregroundStyle(Theme.waiting)
-                        }
-                    }
-                    if let error { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
-                    Button(action: start) {
-                        if starting && look.isClassic {
-                            HStack(spacing: 6) { Text("Starting"); BrailleSpinner(color: Theme.onFill) }
-                        } else if starting {
-                            HStack(spacing: 6) { Text("[ Starting"); BrailleSpinner(color: Theme.base); Text("]") }
-                        } else {
-                            ButtonWord("Start")
-                        }
-                    }
-                        .buttonStyle(SquareButtonStyle(prominent: true))
-                        .disabled(starting || !installed.contains(agent) || folder.trimmingCharacters(in: .whitespaces).isEmpty || model.api == nil || trust.blocks(asked))
+                    folderSection(recents: store.recentFolders.map(MacPath.tilde))
+                    permissionsSection
                 }
                 .padding(Theme.Space.l)
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) { startBar(installed: installed) }
             .background(Theme.base)
             .navigationTitle("New Terminal")
             .navigationBarTitleDisplayMode(.inline)
@@ -224,6 +96,214 @@ struct NewTerminalSheet: View {
                          actions: [.init(label: "Use Bypass", role: .primary) { mode = "bypass" }])
             }
         }
+    }
+
+    private func agentSection(installed: Set<String>) -> some View {
+        let installedAgents = Self.agents.filter { installed.contains($0.id) }
+        let uninstalledAgents = Self.agents.filter { !installed.contains($0.id) }
+        let primaryAgents = installedAgents.isEmpty ? Self.agents : installedAgents
+        return VStack(alignment: .leading, spacing: Theme.Space.s) {
+            SectionLabel("Agent")
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                ForEach(primaryAgents, id: \.id) { a in
+                    agentTile(a.id, a.name, installed: installed.contains(a.id))
+                }
+            }
+            if !installedAgents.isEmpty && !uninstalledAgents.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showUninstalled.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        LookGlyph(glyph: showUninstalled ? "▾" : "▸", symbol: showUninstalled ? "chevron.down" : "chevron.right", size: 11)
+                        Text("Not Installed (\(uninstalledAgents.count))").mono(12)
+                    }
+                    .foregroundStyle(.secondary)
+                    .frame(minHeight: 36, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if showUninstalled {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                        ForEach(uninstalledAgents, id: \.id) { a in
+                            agentTile(a.id, a.name, installed: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func profileSection(_ choices: ProfileChoices) -> some View {
+        let picked = choices.profiles.first { $0.id == profileId } ?? choices.offered
+        return VStack(alignment: .leading, spacing: Theme.Space.s) {
+            SectionLabel("Profile")
+            Menu {
+                Picker("Profile", selection: Binding(get: { picked?.id ?? "default" }, set: { profileId = $0 })) {
+                    ForEach(choices.profiles) { p in Text("\(p.name) — \(p.who)").tag(p.id) }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if let color = picked?.color { ProfileDot(color: color) }
+                    Text(picked?.name ?? "Default").mono(14)
+                    Text(picked?.who ?? "").mono(12).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    LookGlyph(glyph: "▾", symbol: "chevron.down").foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .grounded(look.isClassic ? Theme.panel : Color.clear, radius: 10)
+                .framed(look.isClassic ? Color.clear : Theme.line, radius: 10)
+            }
+            .tint(Theme.ink)
+        }
+    }
+
+    private func modelSection(_ models: [TerminalModelOption]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            SectionLabel("Model")
+            // The agent's own list: its current models, then those a newer one superseded under `Older`.
+            Menu {
+                Button(defaultLabel) { modelId = "" }
+                ForEach(models.filter { !$0.older }) { m in Button(m.name) { modelId = m.id } }
+                let older = models.filter(\.older)
+                if !older.isEmpty {
+                    Menu("Older", systemImage: "clock") { ForEach(older) { m in Button(m.name) { modelId = m.id } } }
+                }
+            } label: {
+                HStack {
+                    Text(models.first { $0.id == modelId }?.name ?? defaultLabel).mono(14)
+                    Spacer()
+                    LookGlyph(glyph: "▾", symbol: "chevron.down").foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .grounded(look.isClassic ? Theme.panel : Color.clear, radius: 10)
+                .framed(look.isClassic ? Color.clear : Theme.line, radius: 10)
+            }
+            .tint(Theme.ink)
+            .disabled(models.isEmpty)
+        }
+    }
+
+    private func folderSection(recents: [String]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            SectionLabel("Folder")
+            HStack(spacing: 8) {
+                if look.isClassic {
+                    Image(systemName: "folder").font(.system(size: 14)).foregroundStyle(Theme.inkDim)
+                } else {
+                    Text("❯").mono(14).foregroundStyle(Theme.signal)
+                }
+                // A folder is a path: code in both looks.
+                TextField("~/project", text: $folder)
+                    .code(14)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .focused($typingFolder)
+                    // The prompt's block caret after the text while it is not being typed in (the system's
+                    // caret then takes over).
+                    .overlay(alignment: .leading) {
+                        if !typingFolder && !look.isClassic {
+                            HStack(spacing: 1) {
+                                Text(folder.isEmpty ? "" : folder).code(14).hidden()
+                                BlockCaret(width: 8, height: 17)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .clipped()
+            }
+            .padding(.vertical, look.isClassic ? 10 : 8)
+            .padding(.horizontal, look.isClassic ? 12 : 0)
+            // A prompt line with a rule under it; a round field in the classic look.
+            .grounded(look.isClassic ? Theme.panel : Color.clear, radius: 10)
+            .overlay(alignment: .bottom) { if !look.isClassic { Theme.line.frame(height: 1) } }
+            // The folders it may go on into, as zsh offers them (path-completion/brief.md).
+            FolderSuggestions(text: $folder, active: typingFolder)
+            TrustLine(trust: $trust, asked: asked, call: call)
+            if !recents.isEmpty { recentFoldersList(recents) }
+        }
+    }
+
+    private func recentFoldersList(_ recents: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(recents.enumerated()), id: \.element) { index, f in
+                let picked = folder == f
+                Button { folder = f } label: {
+                    HStack(spacing: 8) {
+                        if look.isClassic {
+                            Image(systemName: picked ? "checkmark" : "clock")
+                                .font(.system(size: 12, weight: picked ? .semibold : .regular))
+                                .foregroundStyle(picked ? Theme.signal : .secondary)
+                                .frame(width: 16)
+                        } else {
+                            Text(picked ? "▸" : "·").mono(13).foregroundStyle(picked ? Theme.signal : .secondary).frame(width: 14)
+                        }
+                        Text(f).code(13).foregroundStyle(picked ? Theme.ink : .secondary).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, look.isClassic ? 10 : 4)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .background(picked && look.isClassic ? Theme.panel : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if !look.isClassic && index < recents.count - 1 {
+                    Theme.line.opacity(0.45).frame(height: 1)
+                }
+            }
+        }
+    }
+
+    private var permissionsSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            SectionLabel("Permissions")
+            // One of three: `< >` / `<x>`; a segmented control's look in the classic one.
+            HStack(spacing: look.isClassic ? 0 : Theme.Space.l) {
+                ForEach(Self.modes, id: \.id) { m in
+                    Button { if m.id == "bypass" && mode != "bypass" { confirmBypass = true } else { mode = m.id } } label: {
+                        if look.isClassic {
+                            Text(m.name).font(.system(size: 14, weight: mode == m.id ? .semibold : .regular))
+                                .foregroundStyle(mode == m.id ? Theme.ink : .secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(mode == m.id ? Theme.panel : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        } else {
+                            Text("\(mode == m.id ? "<x>" : "< >") \(m.name)").mono(14)
+                                .foregroundStyle(mode == m.id ? Theme.ink : .secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(look.isClassic ? 2 : 0)
+            .grounded(look.isClassic ? Theme.raised : Color.clear, radius: 10)
+            if mode == "bypass" {
+                Text("agent 的任何操作都不再询问你；禁区和凭据网关仍然生效。").font(.footnote).foregroundStyle(Theme.waiting)
+            }
+        }
+    }
+
+    private func startBar(installed: Set<String>) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            HairRule()
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                if let error { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
+                Button(action: start) {
+                    if starting && look.isClassic {
+                        HStack(spacing: 6) { Text("Starting"); BrailleSpinner(color: Theme.onFill) }
+                    } else if starting {
+                        HStack(spacing: 6) { Text("[ Starting"); BrailleSpinner(color: Theme.base); Text("]") }
+                    } else {
+                        ButtonWord("Start")
+                    }
+                }
+                .buttonStyle(SquareButtonStyle(prominent: true))
+                .disabled(starting || !installed.contains(agent) || folder.trimmingCharacters(in: .whitespaces).isEmpty || model.api == nil || trust.blocks(asked))
+            }
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.top, Theme.Space.m)
+            .padding(.bottom, Theme.Space.m)
+        }
+        .background(Theme.base)
     }
 
     /// `Default`, and what it is today when the Mac knows (`Default · Opus 5.5`).

@@ -69,10 +69,10 @@ struct BrowserTab: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    MacTabTitle(title: "Browser") {
-                        if look.isClassic {
-                            PixelSprite(rows: PixelArt.globe, pixel: 1, color: Theme.ink, strength: 1, shadow: false, cell: 0.7)
-                        } else {
+                    if look.isClassic {
+                        MacTabTitle(title: "Browser")
+                    } else {
+                        MacTabTitle(title: "Browser") {
                             PixelIconView(icon: .globe, tier: .inline, color: Theme.ink)
                         }
                     }

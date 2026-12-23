@@ -101,6 +101,17 @@ struct TerminalPage: View {
         page.show(screen: mode == .terminal)
     }
 
+    /// Steps text size from the `⋯` menu (aligns with Android's menu for one-handed use without pinch).
+    private func stepTextSize(by delta: Int) {
+        if simple {
+            textStep = min(max(textStep + delta, RecordTextSize.steps.lowerBound), RecordTextSize.steps.upperBound)
+        } else {
+            let next = min(max(CGFloat(fontSize) + CGFloat(delta), TerminalScreenController.fontRange.lowerBound), TerminalScreenController.fontRange.upperBound)
+            fontSize = Double(next)
+            page.screen.setFontSize(next)
+        }
+    }
+
     var body: some View { chrome(bars) }
 
     /// The page with its bar, its sheet, and the record read while it shows.
@@ -182,6 +193,10 @@ struct TerminalPage: View {
                         Button("Changes", systemImage: "plusminus") { lastTurnChanges = true }
                     }
                 }
+                Button("Larger Text", systemImage: "textformat.size.larger") { stepTextSize(by: 1) }
+                    .disabled(simple ? textStep >= RecordTextSize.steps.upperBound : CGFloat(fontSize) >= TerminalScreenController.fontRange.upperBound)
+                Button("Smaller Text", systemImage: "textformat.size.smaller") { stepTextSize(by: -1) }
+                    .disabled(simple ? textStep <= RecordTextSize.steps.lowerBound : CGFloat(fontSize) <= TerminalScreenController.fontRange.lowerBound)
                 Divider()
                 // Its folder, over this page, where the agent works now; `Done` back (docs/files-v0.md §12.4.1): the
                 // `+` › Files on Mac sheet, what is picked there landing in this reply box.
