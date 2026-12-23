@@ -251,6 +251,28 @@ describe("several messages at once (user #4561)", () => {
     expect((await numbers("")).seqs).toEqual([mine]);
   });
 
+  it("asked for as one member's, a name another has by now is refused; one that left and kept its name is not (review #4763)", async () => {
+    const { store, room, api, call } = made();
+    const { joinedAt } = store.get(room.id).seats.find((s) => s.handle === api)!;
+    const old = store.post(room.id, { from: api, text: "old", to: [], expects: "none" }).seq;
+    const ask = (path: string, q: string) => call("GET", `/rooms/${room.id}/${path}?${q}`);
+    const mine = `from=${api}&joinedAt=${joinedAt}`;
+    store.unseat(room.id, api);
+    expect((await ask("messages/numbers", mine)).body).toEqual({ seqs: [old], total: 1 });
+    expect((await ask("messages", mine)).status).toBe(200);
+    const next = store.seat(room.id, { terminal: "t-new", was: { ...was, name: api } });
+    expect(next.handle).toBe(api);
+    const seat = store.get(room.id).seats.find((s) => s.handle === api)!;
+    expect(seat.joinedAt).not.toBe(joinedAt);
+    for (const p of ["messages/numbers", "messages"]) expect((await ask(p, mine)).status, p).toBe(409);
+    store.rename(room.id, "you", api, "backend");
+    expect((await ask("messages/numbers", `from=${api}&joinedAt=${seat.joinedAt}`)).status).toBe(409);
+    store.rename(room.id, "you", "backend", api);
+    // What the one before said went with its name.
+    expect((await ask("messages/numbers", `from=${api}&joinedAt=${seat.joinedAt}`)).body).toEqual({ seqs: [], total: 0 });
+    for (const q of [`from=${api}&joinedAt=`, `from=${api}&joinedAt=x`, `joinedAt=${joinedAt}`]) expect((await ask("messages/numbers", q)).status, q).toBe(400);
+  });
+
   it("a topic's numbers are those its page shows: said in it, and the room's chain of replies (review #4748)", async () => {
     const { store, room, api, call } = made();
     const post = (o: object) => store.post(room.id, { from: api, text: "x", to: [], expects: "none", ...o }).seq;
