@@ -289,6 +289,17 @@ describe("several messages at once (user #4561)", () => {
     const a = store.seat(room.id, { terminal: "t1", was: { ...was, name: "web" } });
     expect(await both(`?member=${a.member}`)).toEqual([200, 200]);
     expect(await both("")).toEqual([200, 200]);
+    // The rewind they were shown of, and no later one.
+    const rewound = (at: number) => { const db = store.get(room.id); (store as unknown as { save(r: unknown): unknown }).save({ ...db, seats: db.seats.map((s) => (s.member === a.member ? { ...s, rewound: { at, why: "recall", seq: 1, record: "/r", line: 1, marked: true } } : s)) }); };
+    rewound(5000);
+    const shown = await (await app.request(`/rooms/${room.id}/seats/web/rewind/files?member=${a.member}`)).json() as { rewound: number };
+    expect(shown.rewound).toBe(5000);
+    expect(await both(`?member=${a.member}&rewound=5000`)).toEqual([200, 200]);
+    rewound(6000);
+    asked.length = 0;
+    expect(await both(`?member=${a.member}&rewound=5000`)).toEqual([409, 409]);
+    expect(await both("?rewound=")).toEqual([400, 400]);
+    expect(asked).toEqual([]);
     asked.length = 0;
     store.unseat(room.id, "web");
     const b = store.seat(room.id, { terminal: "t2", was: { ...was, name: "web" } });

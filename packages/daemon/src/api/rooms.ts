@@ -769,18 +769,23 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
 
   // Its files as they were before its last rewind (user #290: 要退代码时我再单独点一下): what that would do, then do it.
   // Only what its own edits did; one changed since by anyone else is left unless `force`. `?member=`: whose files were
-  // shown; the name another's by now, nothing is shown or put back (review #4816). In the address: an older service
-  // passes over it there, and refuses a body with a word it does not know.
+  // shown; the name another's by now, nothing is shown or put back (review #4816). `?rewound=`: which rewind's, as given
+  // with the files; taken back again since, others would be put back (review #4817). In the address: an older service
+  // passes over them there, and refuses a body with a word it does not know.
   const filesOfWhom = (c: Context): { readonly id: string; readonly handle: string } => {
     const id = c.req.param("id")!, handle = c.req.param("handle")!.replace(/^@/, "").toLowerCase();
-    stillThatMember(rooms.get(id), handle, c.req.query("member"));
+    const room = rooms.get(id), rewound = c.req.query("rewound");
+    stillThatMember(room, handle, c.req.query("member"));
+    if (rewound !== undefined && !/^\d{1,15}$/.test(rewound)) throw new RoomError(400, "rewound: as given with the files");
+    if (rewound !== undefined && room.seats.find((s) => s.handle === handle)?.rewound?.at !== Number(rewound)) throw new RoomError(409, `@${handle} 又退回过一次，请重新预览`);
     return { id, handle };
   };
   app.get("/rooms/:id/seats/:handle/rewind/files", (c) => {
     try {
       if (!deps.seatRewind) throw new RoomError(503, "这个服务不能退回会话。");
       const { id, handle } = filesOfWhom(c);
-      return c.json({ files: deps.seatRewind.filesOf(id, handle) });
+      const files = deps.seatRewind.filesOf(id, handle);
+      return c.json({ files, rewound: rooms.get(id).seats.find((s) => s.handle === handle)?.rewound?.at ?? null });
     } catch (err) { return refused(c, err); }
   });
   app.post("/rooms/:id/seats/:handle/rewind/files", async (c) => {
