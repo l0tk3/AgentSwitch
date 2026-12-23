@@ -172,7 +172,7 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
     await host.hook(agy.id, hookTokenOf(host, agy.id), { event: AGY_STATUS_EVENT, payload: { agent_state: "idle", at: Date.now() } });
     host.write(agy.id, "agy-rating\r");
     // Daemon automatically sends `0`, closing the rating box and returning to idle without human clicks.
-    await until(() => host.get(agy.id)!.status === "idle" && host.get(agy.id)!.choices === null && outText(agyEvents).includes("[0] Skip"));
+    await until(() => host.get(agy.id)!.status === "idle" && host.get(agy.id)!.choices === null && host.sayBlocked(agy.id) === null && outText(agyEvents).includes("[0] Skip"));
     expect(host.sayBlocked(agy.id)).toBeNull();
 
     await kit.call(lead.id, "room_post", { text: "@agy 自动跳过后立刻送达" });
@@ -205,7 +205,7 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
     // Rating prompt appears DURING the agyErrorLookMs hold window.
     host.write(agy.id, "agy-rating\r");
     // Once agyHolding expires, daemon must re-run choiceLooks, send `0`, and return to idle with no rating box.
-    await until(() => host.get(agy.id)!.status === "idle" && host.get(agy.id)!.choices === null && outText(agyEvents).includes("[0] Skip"), 3000);
+    await until(() => host.get(agy.id)!.status === "idle" && host.get(agy.id)!.choices === null && host.sayBlocked(agy.id) === null && outText(agyEvents).includes("[0] Skip"), 3000);
     expect(host.sayBlocked(agy.id)).toBeNull();
   });
 
