@@ -356,6 +356,7 @@ class RemoteConnection implements EngineConnection {
   box(target: string): Promise<MeasuredBox | null> { return this.link.peer.callWithin(ENGINE_ASK_MS, "engine.box", this.id, target); }
   settle(): Promise<readonly string[]> { return this.link.peer.callWithin(ENGINE_ASK_MS, "engine.settle", this.id); }
   bodiless(tab: string): Promise<string | null> { return this.link.peer.callWithin(ENGINE_ASK_MS, "engine.bodiless", this.id, tab); }
+  logs(tool: string, tab: string, args: Record<string, unknown>): Promise<string | null> { return this.link.peer.callWithin(ENGINE_ASK_MS, "engine.logs", this.id, tool, tab, args); }
 
   async close(): Promise<void> {
     this.over = true;

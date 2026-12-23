@@ -10,7 +10,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AgentContext, type McpContext, type McpTab } from "../src/browser/agentMcp.js";
 import { HeldTraffic } from "../src/browser/heldTraffic.js";
 import { BrowserHost } from "../src/browser/host.js";
-import { TAB_EVENTS } from "../src/browser/tabLimits.js";
 import { YOU, type TabOwner } from "../src/browser/types.js";
 import { FakeDriver, type FakePage } from "./fakeBrowser.js";
 
@@ -163,39 +162,18 @@ describe("an agent's context", () => {
     context.dispose();
   });
 
-  it("guards each tab Playwright MCP makes; after a hold, waits out the grace and names the tabs it could not guard", async () => {
+  it("waits out the hold grace in settle() without patching Playwright MCP tab internals (#1368 step 3)", async () => {
     const { host } = setup();
     const traffic = new HeldTraffic(host, { graceMs: 40, log: () => undefined });
     const own = await host.open(CODEX, "https://own.example/");
-    const guarded: unknown[] = [];
-    const spy = traffic.guardTab.bind(traffic);
-    traffic.guardTab = (tab: unknown, page: unknown) => { guarded.push(page); return spy(tab, page); };
     const context = new AgentContext(host, CODEX, tabOf, traffic);
-    new FakeMcp(context);   // its tabs are not Playwright MCP's own: they cannot be guarded
-    expect(guarded).toEqual(context.pages());
-    expect(await context.settle()).toEqual([]);   // never held: nothing to keep out
+    new FakeMcp(context);
+    expect(await context.settle()).toEqual([]);   // never held
     host.take(own.id, "phone-1");
     host.release(own.id, "phone-1");
     const started = Date.now();
-    expect(await context.settle()).toEqual([own.id]);
+    expect(await context.settle()).toEqual([]);   // public-API store guards all tabs; no unguarded fallback
     expect(Date.now() - started).toBeGreaterThanOrEqual(30);   // the grace after the hand-back
-    const second = await context.newPage();
-    expect(guarded.at(-1)).toBe(second);
-    context.dispose();
-  });
-
-  it("limits what each tab Playwright MCP makes keeps of its page, with no holds to follow too (tabLimits.ts)", async () => {
-    const { host } = setup();
-    await host.open(CODEX, "https://own.example/");
-    const context = new AgentContext(host, CODEX, tabOf);
-    const mcp = new FakeMcp(context);
-    await context.newPage();
-    expect(mcp.made).toHaveLength(2);
-    for (const tab of mcp.made) {
-      const t = tab as unknown as { _recentEventEntries: object[]; _requests: object[]; _addLogEntry(entry: object): void };
-      for (let i = 0; i < 1_000; i++) t._addLogEntry({ type: "console" });
-      expect(t._recentEventEntries).toHaveLength(TAB_EVENTS);
-    }
     context.dispose();
   });
 });

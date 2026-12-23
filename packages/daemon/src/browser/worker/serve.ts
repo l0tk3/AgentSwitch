@@ -228,6 +228,7 @@ export function serveBrowser(peer: Peer, deps: BrowserProcessDeps): { readonly s
   peer.handle("engine.box", (id: number, target: string) => connection(id).box(target));
   peer.handle("engine.settle", async (id: number) => (await connection(id).settle?.()) ?? []);
   peer.handle("engine.bodiless", async (id: number, tab: string) => (await connection(id).bodiless?.(tab)) ?? null);
+  peer.handle("engine.logs", async (id: number, tool: string, tab: string, args: Record<string, unknown>) => (await connection(id).logs?.(tool, tab, args)) ?? null);
   peer.handle("engine.close", async (id: number): Promise<void> => {
     const conn = connections.get(id);
     connections.delete(id);

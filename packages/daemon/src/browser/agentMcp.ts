@@ -11,10 +11,10 @@
  *  Everything that acts on the whole context (routes, init scripts, cookies, storage, permissions, CDP) throws, so a
  *  newer Playwright MCP that reaches for more fails rather than touches the user's tabs.
  *
- *  Each Playwright MCP tab of an agent's page is guarded as it is made, before any call uses it (heldTraffic.ts): what
- *  a person did in the tab while holding it stays out of its network and console logs, for a reconnecting bridge too.
- *  It is limited in what it keeps of its page between two of the agent's calls (tabLimits.ts): a page left open that
- *  logs as it runs otherwise grows the service without end.
+ *  Each agent tab's network and console records are collected from public Playwright page events with bounded caps and
+ *  hold filtering (heldTraffic.ts), and answered directly by the bridge without patching Playwright MCP's `Tab`. After
+ *  an idle window or a human hand-back, the inner Playwright MCP server is closed and transparently reopened on the next
+ *  call so Playwright MCP's own `Tab` buffers are released (docs/browser-v0.md §10, #1368 step 3).
  *
  *  Each connection talks MCP over an in-memory transport; its workspace root and output folder are the private folder
  *  agents.ts gives it. Unhandled rejections belong to the browser's own process (worker/main.ts): Playwright's own
@@ -28,7 +28,7 @@ import type { AgentEngine, EngineConnection, JsonRpcMessage } from "./agents.js"
 import type { DriverPage } from "./driver.js";
 import { HeldTraffic } from "./heldTraffic.js";
 import type { HostEvent } from "./host.js";
-import { limitTab, releaseConsoleArgs } from "./tabLimits.js";
+import { IDLE_RECYCLE_MS, releaseConsoleArgs } from "./tabLimits.js";
 import type { MeasuredBox } from "./actionBox.js";
 import type { Box, TabOwner } from "./types.js";
 
@@ -106,8 +106,6 @@ export class AgentContext extends EventEmitter {
   private readonly byTab = new Map<string, unknown>();
   /** Playwright MCP's context object of this connection, once it made a tab of one of these pages. */
   private mcp: McpContext | null = null;
-  /** Pages whose Playwright MCP tab could not be guarded (heldTraffic.ts): their logs are refused after a hold. */
-  private readonly unguarded = new WeakSet<object>();
   private readonly stopWatching: () => void;
   /** Read by Playwright MCP's responses (is a debugger paused?): never here; nothing else of the real one is offered. */
   readonly debugger = { pausedDetails: (): null => null };
@@ -140,7 +138,7 @@ export class AgentContext extends EventEmitter {
    *  are guarded before any call uses them. */
   override on(event: string | symbol, listener: (...args: unknown[]) => void): this {
     super.on(event, listener);
-    if (event === "page") for (const page of this.byTab.values()) { this.learn(page); this.guard(page); }
+    if (event === "page") for (const page of this.byTab.values()) this.learn(page);
     return this;
   }
 
@@ -186,13 +184,12 @@ export class AgentContext extends EventEmitter {
     return [...this.byTab.keys()][index] ?? null;
   }
 
-  /** Before a call: the grace after a hand-back has passed (heldTraffic.ts). Returns the tabs, held before, whose logs
-   *  could not be guarded. */
+  /** Before a call: the grace after a hand-back has passed (heldTraffic.ts). */
   async settle(): Promise<readonly string[]> {
     if (!this.traffic) return [];
     const traffic = this.traffic;
     await Promise.all([...this.byTab.values()].map((page) => traffic.settled(page)));
-    return [...this.byTab].filter(([, page]) => this.unguarded.has(page as object) && traffic.everHeld(page)).map(([id]) => id);
+    return [];
   }
 
   /** Where `target` is on the current tab (Playwright MCP's own resolution of a ref or selector), in CSS pixels, and
@@ -245,23 +242,11 @@ export class AgentContext extends EventEmitter {
     if (this.listenerCount("page") === 0) return;
     this.emit("page", page);
     this.learn(page);
-    this.guard(page);
   }
 
   private learn(page: unknown): void {
     if (this.mcp || this.listenerCount("page") === 0) return;
     this.mcp = this.tabOf(page)?.context ?? null;
-  }
-
-  /** This connection's Playwright MCP tab of `page`, limited in what it keeps (tabLimits.ts) and guarded against what a
-   *  hold left behind. */
-  private guard(page: unknown): void {
-    if (!page || typeof page !== "object") return;
-    const tab = this.tabOf(page);
-    // Only this connection's own tab (the newest tagger); another connection guards its own.
-    if (!tab || (this.mcp && tab.context !== this.mcp)) return;
-    limitTab(tab);
-    if (this.traffic && !this.traffic.guardTab(tab, page)) this.unguarded.add(page);
   }
 
   private idOf(page: unknown): string | null {
@@ -323,30 +308,163 @@ export function handleWorkerRejection(reason: unknown, log: (line: string) => vo
   onFatal();
 }
 
-/** The engine agents.ts runs each agent connection on. Holds are followed from now on, for every agent tab, whether
- *  or not an agent is connected (heldTraffic.ts). */
-export function playwrightEngine(host: AgentContextHost, log: (line: string) => void = console.error, traffic: HeldTraffic = new HeldTraffic(host, { log })): AgentEngine {
+export type PlaywrightEngineOptions = {
+  /** Close the inner Playwright MCP server after this many ms of inactivity to free Tab buffers (default `IDLE_RECYCLE_MS`). */
+  readonly idleMs?: number;
+  /** Test hook: called whenever the inner Playwright MCP server is opened or recycled. */
+  readonly onServer?: (event: "opened" | "recycled") => void;
+};
+
+/** The engine agents.ts runs each agent connection on. Holds and bounded logs are tracked via public page events
+ *  (heldTraffic.ts), and the inner Playwright MCP server is recycled on idle or after a hand-back (#1368 step 3). */
+export function playwrightEngine(host: AgentContextHost, log: (line: string) => void = console.error, traffic: HeldTraffic = new HeldTraffic(host, { log }), opts: PlaywrightEngineOptions = {}): AgentEngine {
+  const idleMs = opts.idleMs ?? IDLE_RECYCLE_MS;
   return async ({ owner, outputDir, send }): Promise<EngineConnection> => {
     const mcp = mcpTools();
-    const context = new AgentContext(host, owner, (page) => mcp.Tab.forPage(page), traffic);
-    let server: McpServer;
-    const transport = new MemoryTransport(send);
-    try {
-      server = await mcp.createConnection({ outputDir }, async () => context);
-      await server.connect(transport);
-    } catch (err) {
-      context.dispose();
-      throw err;
-    }
+    type Inner = { readonly context: AgentContext; readonly server: McpServer; readonly transport: MemoryTransport };
+    let inner: Inner | null = null;
+    let initRequest: JsonRpcMessage | null = null;
+    let initializedNote: JsonRpcMessage | null = null;
+    let closed = false;
+    let idleTimer: NodeJS.Timeout | null = null;
+    let chain: Promise<void> = Promise.resolve();
+    const inFlight = new Set<string | number>();
+
+    const clearIdle = (): void => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    };
+    const armIdle = (): void => {
+      clearIdle();
+      if (closed || !inner || inFlight.size > 0 || idleMs <= 0) return;
+      idleTimer = setTimeout(() => { idleTimer = null; void scheduleRecycle(); }, idleMs);
+      idleTimer.unref?.();
+    };
+
+    const closeInner = async (reason: "recycle" | "close"): Promise<void> => {
+      clearIdle();
+      const cur = inner;
+      if (!cur) return;
+      inner = null;
+      try { await cur.server.close(); } catch { /* closing */ } finally { cur.context.dispose(); }
+      if (reason === "recycle") opts.onServer?.("recycled");
+    };
+
+    const openInner = async (replayInit: boolean): Promise<Inner> => {
+      const context = new AgentContext(host, owner, (page) => mcp.Tab.forPage(page), traffic);
+      let suppressInitId: string | number | undefined;
+      let initDone: (() => void) | null = null;
+      const transport = new MemoryTransport((message) => {
+        if (suppressInitId !== undefined && message.id === suppressInitId) {
+          suppressInitId = undefined;
+          initDone?.();
+          initDone = null;
+          return;
+        }
+        if (message.id !== undefined && ("result" in message || "error" in message)) {
+          inFlight.delete(message.id);
+          armIdle();
+        }
+        send(message);
+      });
+      let server: McpServer;
+      try {
+        server = await mcp.createConnection({ outputDir }, async () => context);
+        await server.connect(transport);
+      } catch (err) {
+        context.dispose();
+        throw err;
+      }
+      const made: Inner = { context, server, transport };
+      inner = made;
+      opts.onServer?.("opened");
+      if (replayInit && initRequest) {
+        suppressInitId = initRequest.id;
+        await new Promise<void>((resolve) => {
+          initDone = resolve;
+          made.transport.deliver(initRequest!);
+          setTimeout(resolve, 2_000).unref?.();
+        });
+        if (initializedNote) made.transport.deliver(initializedNote);
+      }
+      return made;
+    };
+
+    const scheduleRecycle = (): Promise<void> => {
+      const next = chain.then(async () => {
+        if (closed || !inner || inFlight.size > 0) return;
+        await closeInner("recycle");
+      });
+      chain = next.catch(() => undefined);
+      return next;
+    };
+
+    const unsubHandBack = traffic.onHandBack((tabId) => {
+      if (host.tabsOf(owner).some((t) => t.id === tabId)) void scheduleRecycle();
+    });
+
+    await openInner(false);
+
+    const ensure = async (): Promise<Inner> => {
+      if (closed) throw new Error("the agent's connection is closed");
+      return inner ?? await openInner(true);
+    };
+
     return {
-      receive: (message) => transport.deliver(message),
-      currentTab: async () => context.currentTabId(),
-      tabAt: async (index) => context.tabIdAt(index),
-      box: (target) => context.box(target),
-      settle: () => context.settle(),
-      bodiless: (tab) => context.bodiless(tab),
+      receive: (message) => {
+        if (closed) return;
+        if (message.method === "initialize" && message.id !== undefined) initRequest = message;
+        else if (message.method === "notifications/initialized") initializedNote = message;
+        else if (message.method === "notifications/cancelled") {
+          const reqId = (message.params as { requestId?: string | number } | undefined)?.requestId;
+          if (reqId !== undefined) inFlight.delete(reqId);
+        }
+        clearIdle();
+        if (message.id !== undefined && message.method) inFlight.add(message.id);
+        chain = chain.then(async () => {
+          if (closed) return;
+          const live = await ensure();
+          live.transport.deliver(message);
+          if (inFlight.size === 0) armIdle();
+        }).catch((err: unknown) => {
+          if (message.id !== undefined) inFlight.delete(message.id);
+          log(`browser: agent MCP deliver failed: ${String((err as Error)?.message ?? err).split("\n")[0]}`);
+        });
+      },
+      currentTab: async () => {
+        await chain;
+        if (inner) return inner.context.currentTabId();
+        return host.tabsOf(owner)[0]?.id ?? null;
+      },
+      tabAt: async (index) => {
+        await chain;
+        if (inner) return inner.context.tabIdAt(index);
+        return host.tabsOf(owner)[index]?.id ?? null;
+      },
+      box: async (target) => {
+        await chain;
+        return inner ? inner.context.box(target) : null;
+      },
+      settle: async () => {
+        const tabs = host.tabsOf(owner);
+        await Promise.all(tabs.map((t) => traffic.settledTab(t.id)));
+        await chain;
+        return [];
+      },
+      bodiless: async (tab) => {
+        await chain;
+        if (inner) return inner.context.bodiless(tab);
+        const page = host.page(tab)?.playwright?.() as Page | undefined;
+        if (!page || typeof page.evaluate !== "function") return null;
+        const asked = page.evaluate<string | null>(BODILESS_TYPE).catch(() => null);
+        return Promise.race([asked, new Promise<null>((resolve) => setTimeout(() => resolve(null), KIND_TIMEOUT_MS))]);
+      },
+      logs: (tool, tab, args) => traffic.query(tool, tab, args),
       close: async () => {
-        try { await server.close(); } finally { context.dispose(); }
+        closed = true;
+        unsubHandBack();
+        clearIdle();
+        await chain;
+        await closeInner("close");
       },
     };
   };

@@ -1,56 +1,66 @@
-/** What a person does in an agent's tab while holding it stays out of the agent's logs (src/browser/heldTraffic.ts;
- *  docs/browser-v0.md §6). Pinned on Playwright MCP's own `Tab` class (playwright-core's bundle, as the daemon loads it)
- *  over a stand-in for the Playwright page: the login POST a person sent while holding the tab is not in the tab's request
- *  list, before or after the hand-back, nor in a tab a reconnecting bridge builds from the page's own records; the hold's
- *  console messages are neither listed, counted nor written to the console log file; page errors go after the grace. */
+/** Public-API network/console log store and hold guard (src/browser/heldTraffic.ts, #1368 step 3):
+ *  - Collects requests, responses, failures, console messages, and page errors strictly from public `Page` events.
+ *  - Bounds storage to `TAB_REQUESTS` (100) and `TAB_EVENTS` (200), resetting requests on main-frame navigation.
+ *  - Drops everything occurring during a human hold or within `HOLD_GRACE_MS` after hand-back.
+ *  - Calls public `clearConsoleMessages()` and `clearPageErrors()` and fires `onHandBack` once grace expires.
+ *  - Answers `browser_network_requests`, `browser_network_request`, and `browser_console_messages` directly. */
 
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HeldTraffic, type TrafficHost } from "../src/browser/heldTraffic.js";
 import type { HostEvent } from "../src/browser/host.js";
+import { TAB_EVENTS, TAB_REQUESTS } from "../src/browser/tabLimits.js";
 import type { TabInfo, TabOwner } from "../src/browser/types.js";
-
-type TabClass = new (context: object, page: object, onPageClose: (tab: unknown) => void) => Record<string, (...args: unknown[]) => Promise<unknown>>;
-const { Tab } = (createRequire(import.meta.url)("playwright-core/lib/coreBundle") as { tools: { Tab: TabClass } }).tools;
 
 const CODEX: TabOwner = { kind: "terminal", id: "t1", label: "codex · AgentSwitch" };
 const SECRET = "hunter2-typed-by-hand";
 const GRACE = 60;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** A Playwright request as Playwright MCP reads it. */
-function request(url: string, startTime: number, body: string | null = null) {
-  return { url: () => url, method: () => (body ? "POST" : "GET"), postData: () => body, timing: () => ({ startTime }), existingResponse: () => ({ status: () => 200 }), failure: () => null, isNavigationRequest: () => false, resourceType: () => "fetch" };
+function makeRequest(url: string, startTime: number, opts: { body?: string | null; resourceType?: string; headers?: Record<string, string> } = {}) {
+  return {
+    url: () => url,
+    method: () => (opts.body ? "POST" : "GET"),
+    postData: () => opts.body ?? null,
+    resourceType: () => opts.resourceType ?? "fetch",
+    headers: () => opts.headers ?? { accept: "*/*" },
+    timing: () => ({ startTime }),
+    failure: () => null as { errorText?: string } | null,
+  };
 }
 
-/** A console message as Playwright hands it on. */
-function message(text: string, at: number, type = "log") {
-  return { type: () => type, text: () => text, timestamp: () => at, location: () => ({ url: "https://login.example/", lineNumber: 1 }) };
+function makeResponse(req: ReturnType<typeof makeRequest>, status = 200, statusText = "OK", body = "ok-body", headers: Record<string, string> = { "content-type": "text/plain" }) {
+  return {
+    request: () => req,
+    status: () => status,
+    statusText: () => statusText,
+    headers: () => headers,
+    text: async () => body,
+  };
 }
 
-/** The Playwright page behind an agent's tab: its own records (`requests()`, `consoleMessages()`, `pageErrors()`) and
- *  the events Playwright MCP's tab listens to. */
-class PwPage extends EventEmitter {
-  readonly sent: ReturnType<typeof request>[] = [];
-  readonly logged: ReturnType<typeof message>[] = [];
-  errors: Error[] = [];
-  async requests() { return [...this.sent]; }
-  async consoleMessages() { return [...this.logged]; }
-  async pageErrors() { return [...this.errors]; }
-  async clearPageErrors() { this.errors = []; }
-  async clearConsoleMessages() { this.logged.length = 0; }
-  send(r: ReturnType<typeof request>) { this.sent.push(r); this.emit("request", r); }
-  log(m: ReturnType<typeof message>) { this.logged.push(m); this.emit("console", m); }
+function makeConsole(text: string, at: number, type = "log") {
+  return { type: () => type, text: () => text, timestamp: () => at, location: () => ({ url: "https://login.example/", lineNumber: 7 }) };
+}
+
+class FakePwPage extends EventEmitter {
+  readonly main = { id: "main" };
+  clearedConsole = 0;
+  clearedErrors = 0;
+  mainFrame() { return this.main; }
+  async clearConsoleMessages() { this.clearedConsole += 1; }
+  async clearPageErrors() { this.clearedErrors += 1; }
+  send(req: ReturnType<typeof makeRequest>, res?: ReturnType<typeof makeResponse>) {
+    this.emit("request", req);
+    if (res) this.emit("response", res);
+  }
+  log(msg: ReturnType<typeof makeConsole>) { this.emit("console", msg); }
+  pageError(err: Error) { this.emit("pageerror", err); }
+  navigate(frame: unknown = this.main) { this.emit("framenavigated", frame); }
 }
 
 function setup() {
   const clock = { now: 1_000_000 };
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-held-traffic-")));
-  const page = new PwPage();
+  const page = new FakePwPage();
   const watchers: ((ev: HostEvent) => void)[] = [];
   const info = { id: "tab1", owner: CODEX } as TabInfo;
   const host: TrafficHost = {
@@ -60,79 +70,95 @@ function setup() {
   };
   const traffic = new HeldTraffic(host, { graceMs: GRACE, now: () => clock.now, log: () => undefined });
   const announce = (ev: HostEvent) => { for (const w of watchers) w(ev); };
-  // Playwright MCP's per-connection context, as far as its tab uses it: config, the output folder, redaction.
-  const context = (name: string) => ({ config: {}, redactSecrets: (t: string) => t, outputFile: async (t: { prefix: string; ext: string }) => join(dir, `${name}-${t.prefix}.${t.ext}`) });
-  const tab = async (name: string) => {
-    const t = new Tab(context(name), page, () => undefined);
-    expect(traffic.guardTab(t, page)).toBe(true);
-    await t.waitForInitialized!();
-    return t;
-  };
-  /** The clock moves on `ms`, then it is read (a request's start, a message's time). */
   const at = (ms: number) => (clock.now += ms);
-  return { dir, page, traffic, at, take: () => announce({ type: "held", id: "tab1", heldBy: "phone-1" }), handBack: () => announce({ type: "held", id: "tab1", heldBy: null }), tab };
+  return {
+    page, traffic, at,
+    take: () => announce({ type: "held", id: "tab1", heldBy: "phone-1" }),
+    handBack: () => announce({ type: "held", id: "tab1", heldBy: null }),
+    close: () => announce({ type: "closed", id: "tab1" }),
+  };
 }
 
-const urls = async (t: Record<string, (...a: unknown[]) => Promise<unknown>>) => ((await t.requests!()) as ReturnType<typeof request>[]).map((r) => r.url());
-const texts = async (t: Record<string, (...a: unknown[]) => Promise<unknown>>) => ((await t.consoleMessages!("debug", true)) as { text: string }[]).map((m) => m.text);
+describe("public-API HeldTraffic log store", () => {
+  it("drops requests, console messages, and page errors during a hold and grace, clears page buffers, and fires onHandBack", async () => {
+    const { page, traffic, at, take, handBack } = setup();
+    const handBacks = vi.fn();
+    traffic.onHandBack(handBacks);
 
-describe("a hold's traffic in Playwright MCP's tab", () => {
-  it("the person's requests and console messages are not listed, counted or logged; the agent's are", async () => {
-    const { dir, page, traffic, at, take, handBack, tab } = setup();
-    const live = await tab("live");
-    page.send(request("https://login.example/start", at(1)));
-    page.log(message("agent was here", at(1)));
+    const r1 = makeRequest("https://login.example/start", at(1));
+    page.send(r1, makeResponse(r1, 200, "OK", "hello-start"));
+    page.log(makeConsole("agent was here", at(1), "log"));
+
     at(10);
     take();
-    page.send(request("https://login.example/session", at(5_000), `user=me&password=${SECRET}`));
-    page.log(message(`typed ${SECRET}`, at(1)));
-    page.errors.push(new Error(`page error with ${SECRET}`));
+    const rHeld = makeRequest("https://login.example/session", at(5_000), { body: `user=me&password=${SECRET}` });
+    page.send(rHeld, makeResponse(rHeld, 200, "OK", `token=${SECRET}`));
+    page.log(makeConsole(`typed ${SECRET}`, at(1), "error"));
+    page.pageError(new Error(`page error with ${SECRET}`));
+
     at(1_000);
     handBack();
-    page.send(request("https://login.example/late", at(GRACE - 10), `password=${SECRET}`));   // reaches Playwright just after
+    const rLate = makeRequest("https://login.example/late", at(GRACE - 10), { body: `password=${SECRET}` });
+    page.send(rLate, makeResponse(rLate, 200));
+
     expect(traffic.everHeld(page)).toBe(true);
     await traffic.settled(page);
+    expect(page.clearedConsole).toBe(1);
+    expect(page.clearedErrors).toBe(1);
+    expect(handBacks).toHaveBeenCalledWith("tab1");
+
     at(GRACE);
-    page.send(request("https://login.example/next", at(1)));
-    page.log(message("agent again", at(1)));
-    expect(await urls(live)).toEqual(["https://login.example/start", "https://login.example/next"]);
-    expect(await texts(live)).toEqual(["agent was here", "agent again"]);
-    expect(await live.consoleMessageCount!()).toEqual({ total: 2, errors: 0, warnings: 0 });
-    expect(page.errors).toEqual([]);   // cleared once the grace passed
-    await sleep(20);   // the console log file's writes
-    for (const file of readdirSync(dir)) expect(readFileSync(join(dir, file), "utf8")).not.toContain(SECRET);
+    const r2 = makeRequest("https://login.example/next", at(1));
+    page.send(r2, makeResponse(r2, 201, "Created", "after-hold"));
+    page.log(makeConsole("agent again", at(1), "warning"));
+
+    const reqList = await traffic.query("browser_network_requests", "tab1", { static: false });
+    expect(reqList).toContain("https://login.example/start");
+    expect(reqList).toContain("https://login.example/next");
+    expect(reqList).not.toContain(SECRET);
+    expect(reqList).not.toContain("/session");
+    expect(reqList).not.toContain("/late");
+
+    const reqDetail = await traffic.query("browser_network_request", "tab1", { index: 2, part: "response-body" });
+    expect(reqDetail).toBe("after-hold");
+
+    const consoleOut = await traffic.query("browser_console_messages", "tab1", { level: "debug", all: true });
+    expect(consoleOut).toContain("agent was here");
+    expect(consoleOut).toContain("agent again");
+    expect(consoleOut).not.toContain(SECRET);
   });
 
-  it("a tab made after the hold from the page's own records (a reconnecting bridge) leaves them out too", async () => {
-    const { page, traffic, at, take, handBack, tab } = setup();
-    page.send(request("https://login.example/start", at(1)));
-    at(10);
-    take();
-    const sent = at(3_000);
-    page.send(request("https://login.example/session", sent, `password=${SECRET}`));
-    page.log(message(`typed ${SECRET}`, at(1)));
-    at(500);
-    handBack();
-    await traffic.settled(page);
-    at(GRACE + 1);
-    // The same request as a new object (Playwright made it again for the page's list): told by its start time.
-    page.sent.push(request("https://login.example/session-again", sent, `password=${SECRET}`));
-    const later = await tab("later");
-    expect(await urls(later)).toEqual(["https://login.example/start"]);
-    expect(await texts(later)).toEqual([]);
-  });
+  it("caps requests and console messages at TAB_REQUESTS and TAB_EVENTS, filters static/regex/level, and resets on navigation", async () => {
+    const { page, traffic, at } = setup();
+    for (let i = 0; i < TAB_REQUESTS + 50; i++) {
+      const r = makeRequest(`https://app.example/api/${i}`, at(1), { resourceType: i === TAB_REQUESTS + 49 ? "image" : "fetch" });
+      page.send(r, makeResponse(r, 200));
+    }
+    for (let i = 0; i < TAB_EVENTS + 40; i++) {
+      page.log(makeConsole(`msg-${i}`, at(1), i % 2 === 0 ? "debug" : "error"));
+    }
 
-  it("while the hold lasts, a tab made then records nothing new", async () => {
-    const { page, at, take, tab } = setup();
-    take();
-    const during = await tab("during");
-    page.send(request("https://login.example/session", at(100), `password=${SECRET}`));
-    expect(await urls(during)).toEqual([]);
-  });
+    const withStatic = (await traffic.query("browser_network_requests", "tab1", { static: true }))!.split("\n");
+    expect(withStatic).toHaveLength(TAB_REQUESTS);
+    expect(withStatic[0]).toContain(`/api/${50}`);
+    expect(withStatic.at(-1)).toContain(`/api/${TAB_REQUESTS + 49}`);
 
-  it("a tab that is not Playwright MCP's as expected is reported, not guarded", () => {
-    const { page, traffic } = setup();
-    expect(traffic.guardTab({ requests: async () => [] }, page)).toBe(false);
-    expect(traffic.guardTab(null, page)).toBe(false);
+    const noStatic = await traffic.query("browser_network_requests", "tab1", { static: false });
+    expect(noStatic).not.toContain(`/api/${TAB_REQUESTS + 49}`);
+    const filtered = await traffic.query("browser_network_requests", "tab1", { static: true, filter: "/api/14[0-9]$" });
+    expect(filtered!.split("\n")).toHaveLength(10);
+
+    const allDebug = (await traffic.query("browser_console_messages", "tab1", { level: "debug", all: true }))!.split("\n");
+    expect(allDebug).toHaveLength(TAB_EVENTS);
+    const errorsOnly = (await traffic.query("browser_console_messages", "tab1", { level: "error", all: true }))!.split("\n");
+    expect(errorsOnly).toHaveLength(TAB_EVENTS / 2);
+
+    // Subframe navigation does NOT reset requests; main-frame navigation does.
+    page.navigate({ id: "subframe" });
+    expect((await traffic.query("browser_network_requests", "tab1", { static: true }))!.split("\n")).toHaveLength(TAB_REQUESTS);
+    page.navigate(page.main);
+    expect(await traffic.query("browser_network_requests", "tab1", { static: true })).toBe("No matching network requests.");
+    expect(await traffic.query("browser_console_messages", "tab1", { level: "debug", all: false })).toBe("No matching console messages.");
+    expect((await traffic.query("browser_console_messages", "tab1", { level: "debug", all: true }))!.split("\n")).toHaveLength(TAB_EVENTS);
   });
 });

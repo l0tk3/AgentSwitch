@@ -115,6 +115,9 @@ export interface EngineConnection {
   /** The content type of a tab's document that has no body of its own (an SVG file opened as a page): there is
    *  nothing to snapshot, and the answer says so. Null for an HTML page. */
   bodiless?(tab: string): Promise<string | null>;
+  /** Answers `browser_network_requests`, `browser_network_request`, and `browser_console_messages` directly from our
+   *  public-event store (heldTraffic.ts, #1368 step 3) without forwarding to Playwright MCP. */
+  logs?(tool: string, tab: string, args: Record<string, unknown>): Promise<string | null>;
   close(): Promise<void>;
 }
 
@@ -556,10 +559,15 @@ export class BrowserAgents {
       // Handed over: a cancel now goes to the engine's pending call.
       conn.queued.delete(id);
       let answer: JsonRpcMessage | null;
-      try {
-        answer = await this.forward(conn, handed);
-      } finally {
-        if (acting) { acting = false; this.quietly(() => this.opts.host.agentDone(owner)); }
+      if (LOG_TOOLS.has(tool) && engine.logs) {
+        const text = target ? await this.asked(engine.logs(tool, target, args)) : "No open tab.";
+        answer = text === null ? await this.forward(conn, handed) : { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } };
+      } else {
+        try {
+          answer = await this.forward(conn, handed);
+        } finally {
+          if (acting) { acting = false; this.quietly(() => this.opts.host.agentDone(owner)); }
+        }
       }
       const after = conn.closed ? null : await this.asked(engine.currentTab()).catch(() => null);
       // Playwright MCP brings the tab it selects to the front of Chrome's window.
