@@ -149,6 +149,16 @@ struct RoomPage: View {
 
     var body: some View {
         let detail = model.detail
+        pageWithSecondarySheets(
+            pageWithPrimarySheets(
+                pageWithLifecycle(pageWithChrome(detail)),
+                detail: detail),
+            detail: detail)
+    }
+
+    /// Chrome around `page(_:)`: bar measurement, toolbar, move dialog and export sheet. Split from `body` so
+    /// GitHub's Xcode 26.6 type-checks `RoomPage` within budget (CI run 51266646695, lead #4941).
+    private func pageWithChrome(_ detail: RoomDetail?) -> some View {
         page(detail)
         .background { Color.clear.ignoresSafeArea().onGeometryChange(for: TitleBar.self) { TitleBar($0) } action: { bar = $0 } }
         .toolbar {
@@ -197,6 +207,10 @@ struct RoomPage: View {
         .sheet(isPresented: Binding(get: { exported != nil }, set: { if !$0 { endExport() } })) {
             if let exported { ActivitySheet(items: [exported]) { endExport() } }
         }
+    }
+
+    private func pageWithLifecycle<V: View>(_ content: V) -> some View {
+        content
         .task(id: app.connection.endpoint) {
             // What the room's reads hold of the user's is off the outbox.
             model.read = { [weak rooms = app.rooms] room, messages in rooms?.outbox.seen(room, messages) }
@@ -253,6 +267,10 @@ struct RoomPage: View {
         }
         // One member's alone: what the others say is still told of.
         .onAppear { if only == nil { app.viewedRoom = model.id }; OpenClock.mark(model.detail == nil ? "page appears, empty" : "page appears") }
+    }
+
+    private func pageWithPrimarySheets<V: View>(_ content: V, detail: RoomDetail?) -> some View {
+        content
         // The user's own avatar, one for every room (user #495).
         .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: model, handle: RoomSeat.you).followsLook() }
         .sheet(item: $members) { asked in
@@ -271,6 +289,10 @@ struct RoomPage: View {
             }
             .followsLook()
         }
+    }
+
+    private func pageWithSecondarySheets<V: View>(_ content: V, detail: RoomDetail?) -> some View {
+        content
         .sheet(isPresented: $notes) {
             RoomNotesSheet(notes: detail?.notes) { text in
                 await model.run(app.api) { try await $0.setRoomNotes(model.id, text: text) }
@@ -805,193 +827,227 @@ struct RoomPage: View {
         // Then the first row's foot is kept: the page above come, its day or its name may go, the one before it there.
         let footRow = hidden == 0 && readsAbove ? rows.first?.id : nil
         return ScrollViewReader { proxy in
-            ScrollView {
-                // Not lazy (2026-11-24, user: 白屏bug): a lazy stack guesses the heights of rows it has not drawn,
-                // and a jump to its end as the keyboard came up landed past what was drawn — an empty screen
-                // until it was dragged. What is drawn is laid out whole, the end where it is; but only the last
-                // ones at first, more as the top comes near, or a message jumped to and those around it (`RoomDrawn`).
-                VStack(alignment: .leading, spacing: 0) {
-                    if hidden > 0 || readsAbove {
-                        // Scrolled near the top of what is drawn: the rows above it (all drawn: the page above read
-                        // first, `readAbove`), the row that was first put back where it was on screen once they are
-                        // laid out (`keepReading`; its top is this one's bottom).
-                        // Not the row that was first scrolled to the top (#3406, review #3404, #3408): that moved the
-                        // screen by up to `nearTop`, and, done before the rows were laid out, let the next batch come
-                        // at once and land a hundred rows on. Not the end (review #3418, #3419): a message come at it
-                        // meanwhile moved what was read by its height, and the screen, at the end on the way, followed
-                        // it there.
-                        // Near: the batches put back so far, so that one more, the top still near, is another change;
-                        // not near before the page has settled at its end (review #3402: at the top within its first
-                        // moments, the page stayed at 40, nothing changing once it settled), nor while one is put back.
-                        // Not drawn under the user's finger (iOS 18): put back then, the drag's own place came back a
-                        // moment later; asked again once it is lifted. Nor while a message jumped to is brought to
-                        // the middle: put back, the jump was undone.
-                        // Measured off the main actor (review #3438): only what is seen, and what the page had when
-                        // drawn, taken by value; whether to draw is asked in `action`, on the main actor.
-                        Color.clear.frame(height: 1)
-                            .onGeometryChange(for: TopNear.self) { [batches, settled, nearTop = Self.nearTop] g in
-                                let y = g.frame(in: .named("roomTimeline")).maxY
-                                return TopNear(y: y > -nearTop ? y : nil, batches: batches, settled: settled)
-                            } action: { near in
-                                marks.near = near.y != nil
-                                guard let y = near.y else { if aboveFailed { aboveFailed = false }; return }
-                                guard settled, marks.drawsNow, let first = rows.first?.id else { return }
-                                guard hidden > 0 else { return readAbove(count: rows.count, first: first) }
-                                guard !marks.held else { marks.waits = true; return }
-                                keepPlace(first, y, foot: false)
-                                drawn.above()
-                            }
-                    } else if atStart, only == nil {
-                        RoomOpening(detail: detail)
-                    }
-                    if rows.isEmpty { if let talk = model.only { RoomOnlyEmpty(talk: talk, failed: model.error != nil) { await model.refresh(app.api) } } else { empty(detail) } }
-                    ForEach(rows) { row in
-                        let m = row.message
-                        if m.topic == nil, let info = topics[m.seq], let closed = info.closed {
-                            // Closed (user #573 C): the message and its replies one line, what it came to; a tap opens it.
-                            VStack(alignment: .leading, spacing: 0) {
-                                if row.newDay { RoomDayLine(date: m.date) }
-                                RoomTopicClosedLine(root: m, info: info, conclusion: closed.text, detail: detail) { openTopic = m.seq }
-                            }
-                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { if stands() { pick(m.seq) } })
-                            .background { keptMark(row.id, foot: row.id == footRow, proxy: proxy) }
-                            .id(row.id)
-                        } else {
-                        let waitingOne = outgoing[row.id]
-                        RoomMessageRow(row: row, detail: detail, handles: handles,
-                                       quoted: row.message.replyTo.flatMap { model.message($0) },
-                                       forMe: row.message.to.contains(RoomSeat.you) && row.message.seq > (model.seenAtOpen ?? .max) && !seenForMe.contains(m.seq),
-                                       flashing: flash == row.id,
-                                       openCard: { if stands() { openCard($0) } },
-                                       reply: waitingOne != nil || picks != nil || only != nil ? nil : { guard stands() else { return }; model.replyTo = row.message.seq; writing = true },
-                                       mention: { if stands() { mention($0) } },
-                                       openFile: { showFile($0) },
-                                       jump: { seq in if let leaveTo { leaveTo(seq); return }; Task { if let said = await model.reveal(seq, api: app.api) { app.banner = said } } },
-                                       poke: { handles in Task { if stands() { await model.poke(handles, api: app.api) } } },
-                                       delete: busy ? nil : { guard stands() else { return }; putKeyboardAway(); model.ask([$0.seq], call: app.macCall) },
-                                       select: busy ? nil : { guard stands() else { return }; model.choice.begin($0.seq, call: app.macCall); putKeyboardAway() },
-                                       only: only == nil ? { if stands() { showOnly(RoomMember($0, in: detail)) } } : nil,
-                                       topic: threads[m.seq],
-                                       fromTopic: m.alsoRoom || only != nil ? m.topic.map { n in RoomTopicWords.title(model.message(n), n: n, detail: detail) } : nil,
-                                       openTopic: { openTopic = $0 },
-                                       topicOf: { topicRoot(of: $0, detail: detail) },
-                                       viewPicture: { openRoomPictures(RoomPictureSet.of(messages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
-                                       seen: { withAnimation(.easeOut(duration: 0.8)) { _ = seenForMe.insert(m.seq) } },
-                                       outgoing: waitingOne, rooms: app.rooms, edit: { model.edit($0, in: app.rooms); writing = true })
-                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { if stands() { pick(m.seq) } })
-                            .opacity(flight?.row.id == row.id ? 0 : 1)
-                            .background {
-                                if flight?.row.id == row.id {
-                                    Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .named("roomPage")) } action: { flight?.lands = $0 }
-                                }
-                                keptMark(row.id, foot: row.id == footRow, proxy: proxy)
-                            }
-                            .id(row.id)
+            timelineOverlays(
+                timelineEvents(
+                    timelineScroll(detail: detail, messages: messages, all: all, rows: rows, hidden: hidden, below: below,
+                                   readsAbove: readsAbove, atStart: atStart, outgoing: outgoing, topics: topics,
+                                   threads: threads, handles: handles, picks: picks, stands: stands, busy: busy,
+                                   footRow: footRow, proxy: proxy),
+                    detail: detail, all: all, below: below, picks: picks, proxy: proxy),
+                rows: rows, picks: picks, proxy: proxy)
+        }
+    }
+
+    private func timelineScroll(detail: RoomDetail, messages: [RoomMessage], all: [RoomRow], rows: [RoomRow], hidden: Int,
+                                below: Int, readsAbove: Bool, atStart: Bool, outgoing: [Int: RoomOutgoing],
+                                topics: [Int: RoomTopicInfo], threads: [Int: RoomThread], handles: Set<String>,
+                                picks: RoomPicks?, stands: @escaping () -> Bool, busy: Bool, footRow: Int?,
+                                proxy: ScrollViewProxy) -> some View {
+        ScrollView {
+            // Not lazy (2026-11-24, user: 白屏bug): a lazy stack guesses the heights of rows it has not drawn,
+            // and a jump to its end as the keyboard came up landed past what was drawn — an empty screen
+            // until it was dragged. What is drawn is laid out whole, the end where it is; but only the last
+            // ones at first, more as the top comes near, or a message jumped to and those around it (`RoomDrawn`).
+            VStack(alignment: .leading, spacing: 0) {
+                if hidden > 0 || readsAbove {
+                    // Scrolled near the top of what is drawn: the rows above it (all drawn: the page above read
+                    // first, `readAbove`), the row that was first put back where it was on screen once they are
+                    // laid out (`keepReading`; its top is this one's bottom).
+                    // Not the row that was first scrolled to the top (#3406, review #3404, #3408): that moved the
+                    // screen by up to `nearTop`, and, done before the rows were laid out, let the next batch come
+                    // at once and land a hundred rows on. Not the end (review #3418, #3419): a message come at it
+                    // meanwhile moved what was read by its height, and the screen, at the end on the way, followed
+                    // it there.
+                    // Near: the batches put back so far, so that one more, the top still near, is another change;
+                    // not near before the page has settled at its end (review #3402: at the top within its first
+                    // moments, the page stayed at 40, nothing changing once it settled), nor while one is put back.
+                    // Not drawn under the user's finger (iOS 18): put back then, the drag's own place came back a
+                    // moment later; asked again once it is lifted. Nor while a message jumped to is brought to
+                    // the middle: put back, the jump was undone.
+                    // Measured off the main actor (review #3438): only what is seen, and what the page had when
+                    // drawn, taken by value; whether to draw is asked in `action`, on the main actor.
+                    Color.clear.frame(height: 1)
+                        .onGeometryChange(for: TopNear.self) { [batches, settled, nearTop = Self.nearTop] g in
+                            let y = g.frame(in: .named("roomTimeline")).maxY
+                            return TopNear(y: y > -nearTop ? y : nil, batches: batches, settled: settled)
+                        } action: { near in
+                            marks.near = near.y != nil
+                            guard let y = near.y else { if aboveFailed { aboveFailed = false }; return }
+                            guard settled, marks.drawsNow, let first = rows.first?.id else { return }
+                            guard hidden > 0 else { return readAbove(count: rows.count, first: first) }
+                            guard !marks.held else { marks.waits = true; return }
+                            keepPlace(first, y, foot: false)
+                            drawn.above()
                         }
-                    }
-                    // Those answering now (#1045, the Mac's #543).
-                    if below == 0 {
-                        if only == nil { RoomTypingRows(seats: detail.typing) { if stands() { openCard($0) } } }
-                    } else {
-                        // The bottom of what is drawn come near: those after it. Under what is read, which stays.
-                        Color.clear.frame(height: 1)
-                            .onGeometryChange(for: TopNear.self) { [batches, settled, reach = visibleHeight + Self.nearBottom] g in
-                                let y = g.frame(in: .named("roomTimeline")).minY
-                                return TopNear(y: y < reach ? y : nil, batches: batches, settled: settled)
-                            } action: { near in
-                                guard near.y != nil, settled, marks.drawsNow else { return }
-                                drawn.below(in: all)
-                            }
-                    }
-                    Color.clear.frame(height: 8).id("end").reportsListEnd(in: "roomTimeline")
-                        .onAppear {
-                            OpenClock.mark("timeline laid out")
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { settled = true }
-                            DispatchQueue.main.async { OpenClock.mark("timeline on screen") }
+                } else if atStart, only == nil {
+                    RoomOpening(detail: detail)
+                }
+                if rows.isEmpty { if let talk = model.only { RoomOnlyEmpty(talk: talk, failed: model.error != nil) { await model.refresh(app.api) } } else { empty(detail) } }
+                ForEach(rows) { row in
+                    timelineRow(row, detail: detail, messages: messages, outgoing: outgoing, topics: topics,
+                                threads: threads, handles: handles, picks: picks, stands: stands, busy: busy,
+                                footRow: footRow, proxy: proxy)
+                }
+                // Those answering now (#1045, the Mac's #543).
+                if below == 0 {
+                    if only == nil { RoomTypingRows(seats: detail.typing) { if stands() { openCard($0) } } }
+                } else {
+                    // The bottom of what is drawn come near: those after it. Under what is read, which stays.
+                    Color.clear.frame(height: 1)
+                        .onGeometryChange(for: TopNear.self) { [batches, settled, reach = visibleHeight + Self.nearBottom] g in
+                            let y = g.frame(in: .named("roomTimeline")).minY
+                            return TopNear(y: y < reach ? y : nil, batches: batches, settled: settled)
+                        } action: { near in
+                            guard near.y != nil, settled, marks.drawsNow else { return }
+                            drawn.below(in: all)
                         }
                 }
-            }
-            .coordinateSpace(name: "roomTimeline")
-            .modifier(FingerOnScroll { held in
-                marks.held = held
-                // Put back under the finger, the drag undid it: asked again once it is lifted.
-                if held, marks.keep != nil { marks.keep = nil; marks.waits = true }
-                if !held, marks.waits { marks.waits = false; batches += 1 }
-            })
-            .environment(\.roomTimelineHeight, visibleHeight)
-            .background(GeometryReader { g in Color.clear.onAppear { visibleHeight = g.size.height }.onChange(of: g.size.height) { _, h in visibleHeight = h } })
-            .onPreferenceChange(ListEndY.self) { endY in
-                // Where the end is on the way to a row put back, not where the user is (review #3418).
-                guard marks.keep == nil else { return }
-                // The end of what is drawn is not the timeline's while there is more below it.
-                let now = below == 0 && (visibleHeight == 0 || endY <= visibleHeight + 40)
-                if now != atEnd {
-                    withAnimation(.easeOut(duration: 0.15)) { atEnd = now }
-                    if now, drawn != RoomDrawn() { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { restAtEnd(proxy) } }
-                }
-                if now { unseen = false }
-            }
-            .modifier(TimelineAnchor(newest: below == 0))
-            .scrollDismissesKeyboard(.interactively)
-            // A message at the end — the user's own waiting row too: in view.
-            .onChange(of: all.last?.id) { had, _ in
-                // The first to come, the page laid out without them (one member's): at the newest once they are too.
-                if had == nil, Date() >= marks.quietUntil { openAtNewest(proxy) }
-                else if below > 0, all.last?.message.from == RoomSeat.you { toNewest(proxy) }
-                else if atEnd || all.last?.message.from == RoomSeat.you { marks.keep = nil; withAnimation(nil) { proxy.scrollTo("end", anchor: .bottom) } } else { unseen = true }
-                land(all)
-            }
-            // Started over: at the newest, as the page opens.
-            .onChange(of: model.restarts) {
-                flash = nil
-                aboveFailed = false
-                openAtNewest(proxy)
-            }
-            // The Mac's answer after the room had it, or with another's message after it (review #1078): by its seq.
-            .onChange(of: model.sent) { land(all) }
-            .onChange(of: model.focus) { _, seq in
-                guard let seq else { return }
-                marks.keep = nil
-                marks.quietUntil = .now + 0.8
-                // Landed near the top, it is drawn above once the jump is in: nothing else moves then (review #3489).
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { batches += 1 }
-                // With those around it, if it is not drawn or too near an edge of what is.
-                drawn.bring(seq, in: all)
-                if drawn.last != nil { atEnd = false }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(seq, anchor: .center) }
-                    flash = seq
-                    model.focus = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { withAnimation(.easeOut(duration: 0.4)) { if flash == seq { flash = nil } } }
-                }
-            }
-            // One more answering at the end, the end in sight: it stays there. The box taking the keyboard: the end
-            // kept above it (at the end when it came up: the keyboard itself takes the end out of sight). Neither while
-            // a message jumped to lands (#3112: the search closed, the box took its focus back with the page still at
-            // its end, and the hit was scrolled back off).
-            .onChange(of: detail.typing.map(\.handle)) { _, now in
-                if atEnd, !now.isEmpty { DispatchQueue.main.async { followEnd(proxy, animated: true) } }
-            }
-            // The bar under those being chosen, in the box's place: the end kept in sight too.
-            .onChange(of: picks != nil) { if atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { followEnd(proxy, animated: false) } } }
-            .onChange(of: writing) { _, on in if on && atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { followEnd(proxy, animated: false) } } }
-            // Over the timeline, not in it: in it, its height moved what is read.
-            .overlay(alignment: .top) {
-                VStack(spacing: 8) {
-                    if model.readingAbove || aboveFailed { ReadingAbove(failed: aboveFailed) }
-                    if picks != nil { RoomSelectToHere(model: model, sight: sight, up: true) }
-                }
-                .padding(.top, 8)
-            }
-            .overlay(alignment: .bottom) { if picks != nil { RoomSelectToHere(model: model, sight: sight, up: false).padding(.bottom, 8) } }
-            .overlay(alignment: .bottomTrailing) {
-                if !atEnd && !rows.isEmpty {
-                    LatestButton(unseen: unseen) {
-                        unseen = false
-                        if drawn == RoomDrawn() { marks.keep = nil; withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } } else { toNewest(proxy) }
+                Color.clear.frame(height: 8).id("end").reportsListEnd(in: "roomTimeline")
+                    .onAppear {
+                        OpenClock.mark("timeline laid out")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { settled = true }
+                        DispatchQueue.main.async { OpenClock.mark("timeline on screen") }
                     }
-                        .padding(.trailing, Theme.Space.l)
+            }
+        }
+        .coordinateSpace(name: "roomTimeline")
+        .modifier(FingerOnScroll { held in
+            marks.held = held
+            // Put back under the finger, the drag undid it: asked again once it is lifted.
+            if held, marks.keep != nil { marks.keep = nil; marks.waits = true }
+            if !held, marks.waits { marks.waits = false; batches += 1 }
+        })
+        .environment(\.roomTimelineHeight, visibleHeight)
+        .background(GeometryReader { g in Color.clear.onAppear { visibleHeight = g.size.height }.onChange(of: g.size.height) { _, h in visibleHeight = h } })
+    }
+
+    @ViewBuilder
+    private func timelineRow(_ row: RoomRow, detail: RoomDetail, messages: [RoomMessage], outgoing: [Int: RoomOutgoing],
+                             topics: [Int: RoomTopicInfo], threads: [Int: RoomThread], handles: Set<String>,
+                             picks: RoomPicks?, stands: @escaping () -> Bool, busy: Bool, footRow: Int?,
+                             proxy: ScrollViewProxy) -> some View {
+        let m = row.message
+        if m.topic == nil, let info = topics[m.seq], let closed = info.closed {
+            // Closed (user #573 C): the message and its replies one line, what it came to; a tap opens it.
+            VStack(alignment: .leading, spacing: 0) {
+                if row.newDay { RoomDayLine(date: m.date) }
+                RoomTopicClosedLine(root: m, info: info, conclusion: closed.text, detail: detail) { openTopic = m.seq }
+            }
+            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { if stands() { pick(m.seq) } })
+            .background { keptMark(row.id, foot: row.id == footRow, proxy: proxy) }
+            .id(row.id)
+        } else {
+            let waitingOne = outgoing[row.id]
+            RoomMessageRow(row: row, detail: detail, handles: handles,
+                           quoted: row.message.replyTo.flatMap { model.message($0) },
+                           forMe: row.message.to.contains(RoomSeat.you) && row.message.seq > (model.seenAtOpen ?? .max) && !seenForMe.contains(m.seq),
+                           flashing: flash == row.id,
+                           openCard: { if stands() { openCard($0) } },
+                           reply: waitingOne != nil || picks != nil || only != nil ? nil : { guard stands() else { return }; model.replyTo = row.message.seq; writing = true },
+                           mention: { if stands() { mention($0) } },
+                           openFile: { showFile($0) },
+                           jump: { seq in if let leaveTo { leaveTo(seq); return }; Task { if let said = await model.reveal(seq, api: app.api) { app.banner = said } } },
+                           poke: { handles in Task { if stands() { await model.poke(handles, api: app.api) } } },
+                           delete: busy ? nil : { guard stands() else { return }; putKeyboardAway(); model.ask([$0.seq], call: app.macCall) },
+                           select: busy ? nil : { guard stands() else { return }; model.choice.begin($0.seq, call: app.macCall); putKeyboardAway() },
+                           only: only == nil ? { if stands() { showOnly(RoomMember($0, in: detail)) } } : nil,
+                           topic: threads[m.seq],
+                           fromTopic: m.alsoRoom || only != nil ? m.topic.map { n in RoomTopicWords.title(model.message(n), n: n, detail: detail) } : nil,
+                           openTopic: { openTopic = $0 },
+                           topicOf: { topicRoot(of: $0, detail: detail) },
+                           viewPicture: { openRoomPictures(RoomPictureSet.of(messages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
+                           seen: { withAnimation(.easeOut(duration: 0.8)) { _ = seenForMe.insert(m.seq) } },
+                           outgoing: waitingOne, rooms: app.rooms, edit: { model.edit($0, in: app.rooms); writing = true })
+                .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { if stands() { pick(m.seq) } })
+                .opacity(flight?.row.id == row.id ? 0 : 1)
+                .background {
+                    if flight?.row.id == row.id {
+                        Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .named("roomPage")) } action: { flight?.lands = $0 }
+                    }
+                    keptMark(row.id, foot: row.id == footRow, proxy: proxy)
                 }
+                .id(row.id)
+        }
+    }
+
+    private func timelineEvents<V: View>(_ content: V, detail: RoomDetail, all: [RoomRow], below: Int,
+                                         picks: RoomPicks?, proxy: ScrollViewProxy) -> some View {
+        content
+        .onPreferenceChange(ListEndY.self) { endY in
+            // Where the end is on the way to a row put back, not where the user is (review #3418).
+            guard marks.keep == nil else { return }
+            // The end of what is drawn is not the timeline's while there is more below it.
+            let now = below == 0 && (visibleHeight == 0 || endY <= visibleHeight + 40)
+            if now != atEnd {
+                withAnimation(.easeOut(duration: 0.15)) { atEnd = now }
+                if now, drawn != RoomDrawn() { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { restAtEnd(proxy) } }
+            }
+            if now { unseen = false }
+        }
+        .modifier(TimelineAnchor(newest: below == 0))
+        .scrollDismissesKeyboard(.interactively)
+        // A message at the end — the user's own waiting row too: in view.
+        .onChange(of: all.last?.id) { had, _ in
+            // The first to come, the page laid out without them (one member's): at the newest once they are too.
+            if had == nil, Date() >= marks.quietUntil { openAtNewest(proxy) }
+            else if below > 0, all.last?.message.from == RoomSeat.you { toNewest(proxy) }
+            else if atEnd || all.last?.message.from == RoomSeat.you { marks.keep = nil; withAnimation(nil) { proxy.scrollTo("end", anchor: .bottom) } } else { unseen = true }
+            land(all)
+        }
+        // Started over: at the newest, as the page opens.
+        .onChange(of: model.restarts) {
+            flash = nil
+            aboveFailed = false
+            openAtNewest(proxy)
+        }
+        // The Mac's answer after the room had it, or with another's message after it (review #1078): by its seq.
+        .onChange(of: model.sent) { land(all) }
+        .onChange(of: model.focus) { _, seq in
+            guard let seq else { return }
+            marks.keep = nil
+            marks.quietUntil = .now + 0.8
+            // Landed near the top, it is drawn above once the jump is in: nothing else moves then (review #3489).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { batches += 1 }
+            // With those around it, if it is not drawn or too near an edge of what is.
+            drawn.bring(seq, in: all)
+            if drawn.last != nil { atEnd = false }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(seq, anchor: .center) }
+                flash = seq
+                model.focus = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { withAnimation(.easeOut(duration: 0.4)) { if flash == seq { flash = nil } } }
+            }
+        }
+        // One more answering at the end, the end in sight: it stays there. The box taking the keyboard: the end
+        // kept above it (at the end when it came up: the keyboard itself takes the end out of sight). Neither while
+        // a message jumped to lands (#3112: the search closed, the box took its focus back with the page still at
+        // its end, and the hit was scrolled back off).
+        .onChange(of: detail.typing.map(\.handle)) { _, now in
+            if atEnd, !now.isEmpty { DispatchQueue.main.async { followEnd(proxy, animated: true) } }
+        }
+        // The bar under those being chosen, in the box's place: the end kept in sight too.
+        .onChange(of: picks != nil) { if atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { followEnd(proxy, animated: false) } } }
+        .onChange(of: writing) { _, on in if on && atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { followEnd(proxy, animated: false) } } }
+    }
+
+    private func timelineOverlays<V: View>(_ content: V, rows: [RoomRow], picks: RoomPicks?, proxy: ScrollViewProxy) -> some View {
+        content
+        // Over the timeline, not in it: in it, its height moved what is read.
+        .overlay(alignment: .top) {
+            VStack(spacing: 8) {
+                if model.readingAbove || aboveFailed { ReadingAbove(failed: aboveFailed) }
+                if picks != nil { RoomSelectToHere(model: model, sight: sight, up: true) }
+            }
+            .padding(.top, 8)
+        }
+        .overlay(alignment: .bottom) { if picks != nil { RoomSelectToHere(model: model, sight: sight, up: false).padding(.bottom, 8) } }
+        .overlay(alignment: .bottomTrailing) {
+            if !atEnd && !rows.isEmpty {
+                LatestButton(unseen: unseen) {
+                    unseen = false
+                    if drawn == RoomDrawn() { marks.keep = nil; withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } } else { toNewest(proxy) }
+                }
+                    .padding(.trailing, Theme.Space.l)
             }
         }
     }
