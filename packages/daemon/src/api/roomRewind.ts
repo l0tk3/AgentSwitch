@@ -51,8 +51,18 @@ export type RewindDeps = {
 
 export type Recalled = { readonly reached: string[]; readonly withdrawn: string[]; readonly rewound: Rewound[]; readonly told?: number };
 
+/** How many runs of numbers that line names. */
+const RECALLED_RUNS = 60;
+
 /** What a member that has deleted messages in its conversation is told. */
-export const recalledLine = (seqs: readonly number[]): string => `〔撤回〕${[...seqs].sort((a, b) => a - b).map((n) => `#${n}`).join("、")} 已被删除，请忽略${seqs.length > 1 ? "它们" : "它"}说的内容。`;
+export const recalledLine = (seqs: readonly number[]): string => {
+  // Three and more in a row as one (`#3–#9`); of very many only the latest are named, or the line fills a context.
+  const runs: [number, number][] = [];
+  for (const n of [...seqs].sort((a, b) => a - b)) { const last = runs.at(-1); if (last && n === last[1] + 1) last[1] = n; else runs.push([n, n]); }
+  const said = runs.slice(-RECALLED_RUNS), left = runs.slice(0, -RECALLED_RUNS).reduce((sum, [a, b]) => sum + b - a + 1, 0);
+  const names = said.flatMap(([a, b]) => (b - a >= 2 ? [`#${a}–#${b}`] : a === b ? [`#${a}`] : [`#${a}`, `#${b}`])).join("、");
+  return `〔撤回〕${names}${left ? `，还有更早的 ${left} 条，` : " "}已被删除，请忽略${seqs.length > 1 ? "它们" : "它"}说的内容。`;
+};
 
 export type Rewound = { readonly handle: string; readonly ok: true; readonly terminal: string; readonly again: readonly number[] } | { readonly handle: string; readonly ok: false; readonly error: string };
 

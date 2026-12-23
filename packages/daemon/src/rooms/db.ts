@@ -209,6 +209,13 @@ export class RoomDb {
     return oldest ? rows : rows.reverse();
   }
 
+  /** The numbers of those that meet a filter and are not deleted: the newest `n`, oldest first; and how many in all. */
+  numbers(room: string, f: MessageFilter, n: number): { readonly seqs: number[]; readonly total: number } {
+    const [where, args] = this.filter(room, f), of = `FROM messages m WHERE ${where} AND json_extract(m.body, '$.deleted') IS NULL`;
+    const seqs = (this.db.prepare(`SELECT m.seq AS seq ${of} ORDER BY m.seq DESC LIMIT ?`).all(...args, n) as { seq: number }[]).map((r) => r.seq).reverse();
+    return { seqs, total: seqs.length < n ? seqs.length : (this.db.prepare(`SELECT COUNT(*) AS n ${of}`).get(...args) as { n: number }).n };
+  }
+
   /** How many messages meet a filter, all of them (past a page). */
   howMany(room: string, f: MessageFilter): number {
     const [where, args] = this.filter(room, f);

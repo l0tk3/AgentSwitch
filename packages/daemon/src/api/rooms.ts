@@ -181,8 +181,12 @@ const CID = /^[A-Za-z0-9_-]{8,64}$/;
 /** A topic closed (`closed`: what it came to; null: open again), followed or not, read this far (user #568). */
 const TopicMark = z.object({ closed: z.string().max(1000).nullable().optional(), follow: z.boolean().optional(), seen: z.number().int().nonnegative().optional() }).strict();
 const WriteNotes = z.object({ text: z.string().max(100_000) }).strict();
+/** The most deleted in one go, and the most numbers `messages/numbers` gives (all of a member's, user #4742); with
+ *  `rewind` fewer: each is looked for in the members' records. */
+const DELETE_MOST = 5000, REWIND_MOST = 200;
 /** Several messages deleted at once (user #4561): as one is, by `tell` or `rewind`. */
-const DeleteMany = z.object({ seqs: z.array(z.number().int().positive()).min(1).max(200), tell: z.boolean().optional(), rewind: z.boolean().optional() }).strict();
+const DeleteMany = z.object({ seqs: z.array(z.number().int().positive()).min(1).max(DELETE_MOST), tell: z.boolean().optional(), rewind: z.boolean().optional() }).strict()
+  .refine((b) => !b.rewind || new Set(b.seqs).size <= REWIND_MOST, { message: `一次最多撤回 ${REWIND_MOST} 条，再多只能删除` });
 const Read = z.object({ seq: z.number().int().nonnegative() }).strict();
 const TakeSeat = z.object({ terminal: z.string().min(1).max(100) }).strict();
 const StagePut = z.object({ kind: z.enum(["tab", "terminal", "file"]), handle: z.string().min(1).max(100).optional(), tab: z.string().max(500).optional(), path: z.string().max(4096).optional() }).strict();
@@ -433,12 +437,28 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         return c.json({ ...(known ? { root: page.root } : {}), messages: page.messages, more: page.more, byTask: Object.fromEntries(rooms.countByTask(room.id, int("since") ?? 0)) });
       }
       const messages = main && !q && !narrowed && task === undefined ? rooms.find(room.id, { main: true, beforeSeq: before }, limit).messages
-        : narrowed ? rooms.find(room.id, { words: q || undefined, from, since, until: till, task, replyTo: replies, beforeSeq: before }, limit).messages.reverse()
+        : narrowed ? rooms.find(room.id, { words: q || undefined, from, since, until: till, task, replyTo: replies, beforeSeq: before, main }, limit).messages.reverse()
         : q ? rooms.search(room.id, q, limit).filter((m) => task === undefined || m.task === task)
         : task !== undefined ? rooms.messagesOfTask(room.id, task, limit)
         : before !== undefined ? rooms.messagesBefore(room.id, before, limit)
         : rooms.messages(room.id, { limit });
       return c.json({ messages, byTask: Object.fromEntries(rooms.countByTask(room.id, int("since") ?? 0)) });
+    } catch (err) { return refused(c, err); }
+  });
+
+  // The numbers alone, to select what is not loaded (user #4742): one member's (`from`), the room's own talk (`main`) or
+  // one topic's replies (`topic`), between `after` and `before` (numbers, neither among them). Not the deleted ones.
+  // `total` more than there are `seqs`: the newest are given, the rest is for another time.
+  app.get("/rooms/:id/messages/numbers", (c) => {
+    try {
+      const int = (name: string): number | undefined => {
+        const v = c.req.query(name);
+        if (v === undefined) return undefined;
+        if (!/^\d{1,15}$/.test(v)) throw new RoomError(400, `${name}: a message number`);
+        return Number(v);
+      };
+      const from = c.req.query("from")?.trim().replace(/^@/, "").toLowerCase() || undefined;
+      return c.json(rooms.numbers(rooms.get(c.req.param("id")).id, { from, main: c.req.query("main") === "1", topic: int("topic"), afterSeq: int("after"), beforeSeq: int("before") }, DELETE_MOST));
     } catch (err) { return refused(c, err); }
   });
 

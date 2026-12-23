@@ -203,6 +203,7 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["DELETE", "/rooms/:id/stage/:sid"],
   ["GET", "/rooms/:id/stage/:sid/screen"],
   ["GET", "/rooms/:id/messages"],
+  ["GET", "/rooms/:id/messages/numbers"],
   ["GET", "/rooms/:id/files"],
   ["GET", "/rooms/:id/files/content"],
   ["PUT", "/rooms/:id/files/content"],

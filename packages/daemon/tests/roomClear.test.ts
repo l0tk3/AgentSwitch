@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
-import { SeatRewind } from "../src/api/roomRewind.js";
+import { recalledLine, SeatRewind } from "../src/api/roomRewind.js";
 import { mountRooms } from "../src/api/rooms.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import { RoomDelivery } from "../src/rooms/delivery.js";
@@ -228,6 +228,35 @@ describe("several messages at once (user #4561)", () => {
     expect(res.body).toMatchObject({ ok: true, reached: [api], withdrawn: [ui], told: 4 });
     expect(store.messages(room.id).filter((m) => m.deleted).map((m) => m.seq)).toEqual([a, b, c]);
     expect(store.last(room.id)).toMatchObject({ to: [api], text: `〔撤回〕#${a} 已被删除，请忽略它说的内容。` });
+  });
+
+  it("one member's, by their numbers, also what is not loaded; the room's own talk; between two; never the deleted (user #4742)", async () => {
+    const { store, room, api, call, say } = made();
+    const mine = say("mine", []), first = store.post(room.id, { from: api, text: "a", to: [], expects: "none" }).seq;
+    for (let i = 0; i < 250; i++) store.post(room.id, { from: api, text: `n${i}`, to: [], expects: "none" });
+    const topic = store.post(room.id, { from: api, text: "in it", to: [], expects: "none", topic: mine }).seq;
+    const numbers = async (q: string) => (await call("GET", `/rooms/${room.id}/messages/numbers?${q}`)).body as unknown as { seqs: number[]; total: number };
+    const all = await numbers(`from=${api}`);
+    expect(all).toMatchObject({ total: 252 });
+    expect(all.seqs).toEqual(Array.from({ length: 252 }, (_, i) => first + i));
+    expect((await numbers("main=1")).seqs).toEqual([mine, ...all.seqs.filter((n) => n !== topic)]);
+    expect((await numbers(`topic=${mine}`)).seqs).toEqual([topic]);
+    expect((await numbers(`after=${first}&before=${first + 4}`)).seqs).toEqual([first + 1, first + 2, first + 3]);
+    expect((await call("GET", `/rooms/${room.id}/messages/numbers?after=x`)).status).toBe(400);
+    const shown = (await call("GET", `/rooms/${room.id}/messages?from=${api}&main=1&limit=5`)).body as unknown as { messages: { seq: number }[] };
+    expect(shown.messages.map((m) => m.seq)).toEqual([topic - 1, topic - 2, topic - 3, topic - 4, topic - 5]);
+    expect((await call("POST", `/rooms/${room.id}/messages/delete`, { seqs: all.seqs, rewind: true })).status).toBe(400);
+    expect((await call("POST", `/rooms/${room.id}/messages/delete`, { seqs: all.seqs })).status).toBe(200);
+    expect(await numbers(`from=${api}`)).toEqual({ seqs: [], total: 0 });
+    expect((await numbers("")).seqs).toEqual([mine]);
+  });
+
+  it("the line about very many stays short", () => {
+    expect(recalledLine([9, 3, 4, 5, 7, 8])).toBe("〔撤回〕#3–#5、#7–#9 已被删除，请忽略它们说的内容。");
+    expect(recalledLine([2, 1])).toBe("〔撤回〕#1、#2 已被删除，请忽略它们说的内容。");
+    const many = recalledLine(Array.from({ length: 2500 }, (_, i) => 2 * i + 1));
+    expect(many).toContain("#4999，还有更早的 2440 条，已被删除");
+    expect(many.length).toBeLessThan(800);
   });
 
   it("recalled: a member goes back once, to before the first it came by in its own record, and none of them is given it again", async () => {
