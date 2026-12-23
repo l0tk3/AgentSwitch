@@ -934,19 +934,18 @@ struct RoomPage: View {
             .modifier(TimelineAnchor(newest: below == 0))
             .scrollDismissesKeyboard(.interactively)
             // A message at the end — the user's own waiting row too: in view.
-            .onChange(of: all.last?.id) {
-                if below > 0, all.last?.message.from == RoomSeat.you { toNewest(proxy) }
+            .onChange(of: all.last?.id) { had, _ in
+                // The first to come, the page laid out without them (one member's): at the newest once they are too.
+                if had == nil, Date() >= marks.quietUntil { openAtNewest(proxy) }
+                else if below > 0, all.last?.message.from == RoomSeat.you { toNewest(proxy) }
                 else if atEnd || all.last?.message.from == RoomSeat.you { marks.keep = nil; withAnimation(nil) { proxy.scrollTo("end", anchor: .bottom) } } else { unseen = true }
                 land(all)
             }
-            // Started over: at the newest, as the page opens; once more when all of it is laid out.
+            // Started over: at the newest, as the page opens.
             .onChange(of: model.restarts) {
                 flash = nil
                 aboveFailed = false
-                atEnd = true
-                unseen = false
-                toNewest(proxy)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { if atEnd { followEnd(proxy, animated: false) } }
+                openAtNewest(proxy)
             }
             // The Mac's answer after the room had it, or with another's message after it (review #1078): by its seq.
             .onChange(of: model.sent) { land(all) }
@@ -1008,6 +1007,14 @@ struct RoomPage: View {
         drawn.newest()
         // Once they are laid out.
         DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) }
+    }
+
+    /// As the page opens; once more when all of it is laid out.
+    private func openAtNewest(_ proxy: ScrollViewProxy) {
+        atEnd = true
+        unseen = false
+        toNewest(proxy)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { if !marks.held { followEnd(proxy, animated: false) } }
     }
 
     /// Scrolled down to the end and resting there: what was drawn on the way is let go of.
