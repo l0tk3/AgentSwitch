@@ -674,6 +674,7 @@ export class RoomKit {
       case "delete": {
         // Only what a session brought up: the user's own sessions are the user's to close.
         if (!target.byAgent) throw new RoomError(403, `@${target.handle} was started by the user, not by a session: only the user closes it. You can kick it out of the room.`);
+        if (target.canAdd) throw new RoomError(403, "Only the user may end or delete an admin.");
         if (!target.terminal) throw new RoomError(409, `@${target.handle} has no terminal.`);
         const live = this.o.seat(target.terminal);
         const how = await closeSeat({ store: this.o.store, stop: (t, transcript) => org.stop(t, transcript), changed: (r) => this.o.changed?.(r), look: () => this.o.delivery.look(), ...(this.o.now ? { now: this.o.now } : {}) },

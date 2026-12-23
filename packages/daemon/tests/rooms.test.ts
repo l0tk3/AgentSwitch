@@ -70,13 +70,20 @@ describe("rooms as kept", () => {
     expect(() => store.unseat(room.id, "you")).toThrow(RoomError);
   });
 
-  it("keeps the switch off for a session another session started", () => {
+  it("starts a session another session started with Admin off, and lets the user toggle it manually", () => {
     const store = new RoomStore(home());
     const room = store.create({ name: "r" });
     store.seat(room.id, { terminal: "t1", was: was("lead"), canAdd: true });
     const child = store.seat(room.id, { terminal: "t2", was: was("helper"), byAgent: true, canAdd: true, by: "lead" });
     expect(child.canAdd).toBe(false);
-    expect(() => store.setCanAdd(room.id, "helper", true)).toThrow(/不能再拉会话/);
+    expect(store.setCanAdd(room.id, "helper", true).canAdd).toBe(true);
+    expect(store.setCanAdd(room.id, "helper", false).canAdd).toBe(false);
+    expect(store.setCanAdd(room.id, "helper", true).canAdd).toBe(true);
+    // Kicked and brought back: an agent still cannot re-seat it as Admin, while the user keeps or sets it.
+    store.unseat(room.id, "helper", "you");
+    expect(store.seat(room.id, { terminal: "t2", was: was("helper"), by: "lead" }).canAdd).toBe(false);
+    store.unseat(room.id, "helper", "lead");
+    expect(store.seat(room.id, { terminal: "t2", was: was("helper"), canAdd: true }).canAdd).toBe(true);
     expect(store.setCanAdd(room.id, "lead", false).canAdd).toBe(false);
   });
 
@@ -411,7 +418,7 @@ describe("rooms for the screens", () => {
   });
 
   it("seats, switches, pauses, and refuses what a room can not have", async () => {
-    const { call } = made();
+    const { call, store } = made();
     const id = (await call("POST", "/rooms", { name: "r" })).body.room.id as string;
     expect((await call("POST", "/rooms", { name: "   " })).status).toBe(400);
     expect((await call("POST", `/rooms/${id}/seats`, { terminal: "t3" })).status).toBe(409);
@@ -420,6 +427,9 @@ describe("rooms for the screens", () => {
     expect((await call("POST", `/rooms/${id}/seats`, { terminal: "t1" })).status).toBe(409);
     expect((await call("PATCH", `/rooms/${id}/seats/daemon`, { canAdd: false })).body.seat.canAdd).toBe(false);
     expect((await call("PATCH", `/rooms/${id}/seats/you`, { canAdd: false })).status).toBe(400);
+    store.seat(id, { terminal: "t2", was: was("helper"), by: "daemon", byAgent: true, starter: "t1" });
+    expect((await call("PATCH", `/rooms/${id}/seats/helper`, { canAdd: true })).body.seat).toMatchObject({ handle: "helper", byAgent: true, canAdd: true });
+    expect((await call("PATCH", `/rooms/${id}/seats/helper`, { canAdd: false })).body.seat).toMatchObject({ handle: "helper", byAgent: true, canAdd: false });
     expect((await call("PATCH", `/rooms/${id}`, { paused: true, topic: "新的" })).body.room).toMatchObject({ paused: true, topic: "新的" });
     expect((await call("POST", `/rooms/${id}/messages`, { text: "" })).status).toBe(400);
     expect((await call("POST", `/rooms/${id}/messages`, { text: "x", from: "daemon" })).status).toBe(400);

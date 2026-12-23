@@ -431,9 +431,13 @@ describe("bringing sessions in (Admin)", () => {
     expect(started).toEqual([{ agent: "codex", cwd: "/w/x", model: "gpt", mode: "bypass", resume: "sess-1" }]);
     const child = store.get(room.id).seats.find((s) => s.handle === "new1")!;
     expect(child).toMatchObject({ byAgent: true, starter: "t1", canAdd: false, addedBy: "daemon" });
-    // One level: the session it started has no organizing tools, and its switch can not be turned on.
+    // Starts off: the session it started has no organizing tools until the user manually turns Admin on.
     expect(kit.tools("new1").map((t) => t.name)).toEqual(["room_post", "room_read", "room_topics", "room_info", "room_update"]);
-    expect(() => store.setCanAdd(room.id, "new1", true)).toThrow();
+    expect(store.setCanAdd(room.id, "new1", true).canAdd).toBe(true);
+    expect(kit.tools("new1").map((t) => t.name)).toEqual(["room_post", "room_read", "room_topics", "room_info", "room_update", "room_admin"]);
+    expect((await kit.call("new1", "rooms", {})).text).toContain("\"重构登录模块\"");
+    expect(store.setCanAdd(room.id, "new1", false).canAdd).toBe(false);
+    expect(await kit.call("new1", "rooms", {})).toMatchObject({ isError: true });
     for (let i = 0; i < 3; i++) expect((await kit.call("t1", "room_add", { agent: "codex", cwd: "/w" })).isError).toBeUndefined();
     expect(await kit.call("t1", "room_add", { agent: "codex", cwd: "/w" })).toMatchObject({ isError: true, text: expect.stringContaining("the most you may") });
     // A mode given is kept; bypass needs no bypass of the caller's own.

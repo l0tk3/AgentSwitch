@@ -875,7 +875,7 @@ export class RoomStore {
     const byAgent = o.byAgent ?? old?.byAgent ?? false;
     if (old) {
       const { left: _left, ...rest } = old;
-      const back: Seat = { ...rest, member: newMember(), joinedAt: this.now(), addedBy: o.by ?? YOU, was: o.was, byAgent, canAdd: byAgent ? false : (o.canAdd ?? old.canAdd), ...(o.starter ? { starter: o.starter } : {}) };
+      const back: Seat = { ...rest, member: newMember(), joinedAt: this.now(), addedBy: o.by ?? YOU, was: o.was, byAgent, canAdd: byAgent && o.by !== undefined && o.by !== YOU ? false : (o.canAdd ?? old.canAdd), ...(o.starter ? { starter: o.starter } : {}) };
       this.save({ ...room, seats: room.seats.map((s) => (s === old ? back : s)) });
       return back;
     }
@@ -1393,7 +1393,6 @@ export class RoomStore {
     const room = this.get(id);
     const seat = this.seatOf(room, handle);
     if (seat.kind === "user") throw new RoomError(400, "你自己一直可以");
-    if (on && seat.byAgent) throw new RoomError(403, "被别的会话拉起来的会话不能再拉会话");
     const next = { ...seat, canAdd: on };
     this.save({ ...room, seats: room.seats.map((s) => (s === seat ? next : s)) });
     return next;

@@ -617,6 +617,16 @@ describe("ending a helper (§6.2)", () => {
     const second = store.seat(room.id, { terminal: "gone", was: { agent: "claude-code", name: "second", cwd: "/w", model: null, profile: null }, by: "api", byAgent: true, starter: "api" });
     store.unseat(room.id, second.handle, "api");
     expect((await say("api", "room_manage", { action: "end", handle: second.handle })).text).toContain("was not there to close any more");
+    // Once the user promotes a session-started helper to Admin, another admin cannot end or delete it (seated or kicked).
+    const promoted = store.seat(room.id, { terminal: "h2", was: { agent: "claude-code", name: "promoted", cwd: "/w", model: null, profile: null }, by: "api", byAgent: true, starter: "api" });
+    store.setCanAdd(room.id, promoted.handle, true);
+    store.addTask(room.id, "you", { title: "Work", owner: promoted.handle });
+    store.setTask(room.id, promoted.handle, 1, { state: "doing" });
+    expect(await say("api", "room_manage", { action: "end", handle: promoted.handle })).toMatchObject({ isError: true, text: expect.stringContaining("Only the user may end or delete an admin") });
+    expect(await say("api", "room_manage", { action: "delete", handle: promoted.handle })).toMatchObject({ isError: true, text: expect.stringContaining("Only the user may end or delete an admin") });
+    store.unseat(room.id, promoted.handle, "you");
+    expect(await say("api", "room_manage", { action: "end", handle: promoted.handle })).toMatchObject({ isError: true, text: expect.stringContaining("Only the user may end or delete an admin") });
+    expect(stopped).toEqual(["h1", "h1+record", "gone"]);
   });
 });
 
