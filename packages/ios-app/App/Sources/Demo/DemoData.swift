@@ -292,12 +292,18 @@ enum DemoData {
          "settings": ["claude": ["nodes": ["🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇺🇸 美国家宽-01"]], "openai": ["nodes": ["🇺🇸 美国家宽-01", "🇸🇬 新加坡-01"]],
                       "grok": ["nodes": ["🇺🇸 美国-02"]], "agy": ["nodes": ["🇯🇵 日本-03"]],
                       "direct": ["5.102.107.254"], "autoUpdateHours": 24,
-                      "templates": ["domestic": ["on": true, "rules": NSNull()], "block": ["on": false, "rules": NSNull()]], "renameDefault": false, "dns": ["on": false, "text": NSNull()]],
+                      "templates": ["domestic": ["on": true, "rules": NSNull()], "block": ["on": false, "rules": NSNull()]], "renameDefault": false, "dns": ["on": false, "text": NSNull()], "applyNow": true],
          "services": ["claude": ["group": "Claude", "auto": "Claude自动选择", "live": true, "now": "Claude自动选择", "autoNow": "🇯🇵 日本家宽-01", "missing": []],
                       "openai": ["group": "OpenAI", "auto": "OpenAI自动选择", "live": true, "now": "🇸🇬 新加坡-01", "autoNow": "🇺🇸 美国家宽-01", "missing": []],
                       "grok": ["group": "Grok", "auto": "Grok自动选择", "live": true, "now": "Grok自动选择", "autoNow": "🇺🇸 美国-02", "missing": []],
                       "agy": ["group": "Antigravity", "auto": "Antigravity自动选择", "live": true, "now": "Antigravity自动选择", "autoNow": "🇯🇵 日本-03", "missing": []]],
          "templates": ["domestic": ["on": true, "custom": false, "count": 169], "block": ["on": false, "custom": false, "count": 27]],
+         "manual": ["live": true, "now": "自动选择", "autoNow": "🇯🇵 日本家宽-01", "auto": "自动选择",
+                    "members": ["自动选择", "🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇯🇵 日本-03", "🇺🇸 美国家宽-01", "🇺🇸 美国-02", "🇸🇬 新加坡-01", "🇸🇬 新加坡-02", "🇬🇧 英国-01", "🇩🇪 德国-01", "🇰🇷 韩国-01"]],
+         "groups": [["name": "流媒体", "now": "🇯🇵 日本家宽-02", "members": ["自动选择", "🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇺🇸 美国家宽-01", "🇸🇬 新加坡-01"]]],
+         "phone": ["on": true, "listening": true, "problem": NSNull(),
+                   "links": [["kind": "lan", "url": "http://192.168.1.20:4714/clash/phone.yaml?k=demo"],
+                             ["kind": "tailnet", "url": "http://100.64.0.2:4714/clash/phone.yaml?k=demo"]]],
          "defaultGroup": "节点选择", "dns": ["on": false, "custom": false, "overridden": false], "active": true, "upToDate": true, "install": "", "fetchedAt": ago(1800)]
     }
 
@@ -307,6 +313,35 @@ enum DemoData {
     static func clash(with settings: ClashSettings) -> ClashView {
         var object = clashObject
         if let data = try? JSONEncoder().encode(settings), let kept = try? JSONSerialization.jsonObject(with: data) { object["settings"] = kept }
+        return decode(ClashView.self, object)
+    }
+
+    static func clash(manualNow: String?) -> ClashView {
+        var object = clashObject
+        if var manual = object["manual"] as? [String: Any] {
+            manual["now"] = manualNow ?? (manual["auto"] as? String ?? "自动选择")
+            object["manual"] = manual
+        }
+        return decode(ClashView.self, object)
+    }
+
+    static func clash(group name: String, choice: String) -> ClashView {
+        var object = clashObject
+        if var groups = object["groups"] as? [[String: Any]] {
+            for i in groups.indices where groups[i]["name"] as? String == name { groups[i]["now"] = choice }
+            object["groups"] = groups
+        }
+        return decode(ClashView.self, object)
+    }
+
+    static func clash(phoneOn: Bool) -> ClashView {
+        var object = clashObject
+        if var phone = object["phone"] as? [String: Any] {
+            phone["on"] = phoneOn
+            phone["listening"] = phoneOn
+            if !phoneOn { phone["links"] = [] }
+            object["phone"] = phone
+        }
         return decode(ClashView.self, object)
     }
 

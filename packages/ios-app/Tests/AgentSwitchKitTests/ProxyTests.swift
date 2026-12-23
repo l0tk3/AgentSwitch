@@ -69,12 +69,15 @@ final class ProxyTests: XCTestCase {
         XCTAssertTrue(templates["block"]?["rules"] is NSNull)
         XCTAssertTrue((sent["dns"] as? [String: Any])?["text"] is NSNull)
         XCTAssertEqual(sent["autoUpdateHours"] as? Int, 24)
-        // Only My Rules (§7.11): off when a Mac from before says nothing of it, sent either way.
+        // Only My Rules (§7.11) and Apply Changes at Once (§7.12): off when a Mac from before says nothing of them, sent either way.
         XCTAssertFalse(settings.ownRules)
+        XCTAssertFalse(settings.applyNow)
         XCTAssertEqual(sent["ownRules"] as? Bool, false)
+        XCTAssertEqual(sent["applyNow"] as? Bool, false)
         settings.ownRules = true
+        settings.applyNow = true
         let again = try JSONDecoder().decode(ClashSettings.self, from: JSONEncoder().encode(settings))
-        XCTAssertTrue(again.ownRules)
+        XCTAssertTrue(again.ownRules && again.applyNow)
 
         // Grok and Agy go back with the rest; a Mac from before them says nothing of them, which is none.
         XCTAssertEqual((sent["grok"] as? [String: [String]])?["nodes"], ["🇺🇸 美国-01"])
@@ -167,6 +170,51 @@ final class ProxyTests: XCTestCase {
         XCTAssertTrue(try body(3)["node"] is NSNull)
         XCTAssertEqual(try body(4) as? [String: String], ["link": "https://sub.example/a?token=s"])
         XCTAssertEqual(try body(8) as? [String: String], ["service": "claude", "scope": "all"])
+    }
+
+    /// Manual group, live Selector groups (#5045), `applyProblem`, and Phones toggle/renew (`POST /clash/phone`).
+    func testClashManualGroupsApplyProblemAndPhoneRoutes() async throws {
+        // Backward compatibility: older daemon omits `manual`, `groups`, `applyProblem`, `applyNow`, `phone`.
+        let older = try JSONDecoder().decode(ClashView.self, from: Data(Self.clash.utf8))
+        XCTAssertNil(older.manual)
+        XCTAssertTrue(older.groups.isEmpty)
+        XCTAssertNil(older.applyProblem)
+        XCTAssertFalse(older.settings.applyNow)
+
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Self.clash.utf8)) as? [String: Any])
+        object["applyProblem"] = "proxy not found"
+        object["manual"] = ["live": true, "now": "自动选择", "autoNow": "🇯🇵 日本家宽-01", "auto": "自动选择", "members": ["自动选择", "🇯🇵 日本家宽-01", "🇺🇸 美国-01"]]
+        object["groups"] = [["name": "流媒体", "now": "🇯🇵 日本家宽-01", "members": ["自动选择", "🇯🇵 日本家宽-01", "🇺🇸 美国-01"]]]
+        object["phone"] = ["on": true, "listening": true, "problem": NSNull(), "links": [["kind": "lan", "url": "http://192.168.1.20:4714/clash/phone.yaml?k=abc"]]]
+        let payload = try JSONSerialization.data(withJSONObject: object)
+        let view = try JSONDecoder().decode(ClashView.self, from: payload)
+
+        XCTAssertTrue(view.todo.first?.contains("proxy not found") == true, "applyProblem surfaces in todo when !upToDate")
+        XCTAssertFalse(view.todo.contains { $0.contains("。") }, "iOS todo copy has no trailing Chinese full stop")
+        let manual = try XCTUnwrap(view.manual)
+        XCTAssertTrue(manual.automatic)
+        XCTAssertEqual(manual.nodes, ["🇯🇵 日本家宽-01", "🇺🇸 美国-01"])
+        XCTAssertEqual(view.groups, [ClashGroup(name: "流媒体", now: "🇯🇵 日本家宽-01", members: ["自动选择", "🇯🇵 日本家宽-01", "🇺🇸 美国-01"])])
+        XCTAssertEqual(view.phone?.links.first?.host, "192.168.1.20")
+
+        let transport = FakeTransport { req, _ in (payload, httpResponse(req.url)) }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        _ = try await api.selectClashManual(node: nil)
+        _ = try await api.selectClashManual(node: "🇺🇸 美国-01")
+        _ = try await api.selectClashGroup("流媒体", choice: "🇺🇸 美国-01")
+        _ = try await api.setClashPhone(on: false)
+        _ = try await api.setClashPhone(renew: true)
+
+        XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "")" },
+                       ["POST /clash/manual", "POST /clash/manual", "POST /clash/group", "POST /clash/phone", "POST /clash/phone"])
+        func body(_ n: Int) throws -> [String: Any] { try XCTUnwrap(transport.requests[n].httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }) }
+        XCTAssertTrue(try body(0)["node"] is NSNull)
+        XCTAssertEqual(try body(1)["node"] as? String, "🇺🇸 美国-01")
+        XCTAssertEqual(try body(2) as? [String: String], ["group": "流媒体", "choice": "🇺🇸 美国-01"])
+        XCTAssertEqual(Set(try body(3).keys), ["on"])
+        XCTAssertEqual(try body(3)["on"] as? Bool, false)
+        XCTAssertEqual(Set(try body(4).keys), ["renew"])
+        XCTAssertEqual(try body(4)["renew"] as? Bool, true)
     }
 
     func testAMacThatKeepsProxiesToItselfShowsNothing() async throws {

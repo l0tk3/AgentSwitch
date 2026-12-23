@@ -99,6 +99,38 @@ final class ClashModel {
 
     func select(_ service: ClashService, node: String?) { run { try await $0.selectClash(service, node: node) } }
 
+    func selectManual(node: String?) {
+        guard call != nil else {
+            #if DEBUG
+            view = DemoData.clash(manualNow: node)
+            #endif
+            return
+        }
+        run { try await $0.selectClashManual(node: node) }
+    }
+
+    func selectGroup(_ group: String, choice: String) {
+        guard call != nil else {
+            #if DEBUG
+            view = DemoData.clash(group: group, choice: choice)
+            #endif
+            return
+        }
+        run { try await $0.selectClashGroup(group, choice: choice) }
+    }
+
+    func setPhone(on: Bool) {
+        guard call != nil else {
+            #if DEBUG
+            view = DemoData.clash(phoneOn: on)
+            #endif
+            return
+        }
+        run { try await $0.setClashPhone(on: on) }
+    }
+
+    func renewPhone() { run { try await $0.setClashPhone(renew: true) } }
+
     func test(_ service: ClashService, all: Bool) {
         guard let call, !testing.contains(service) else { return }
         testing.insert(service)
@@ -174,6 +206,7 @@ struct ClashScreen: View {
     @State private var clash = ClashModel()
     @State private var adding = false
     @State private var confirmRemove = false
+    @State private var confirmRenewPhone = false
     @State private var newDirect = ""
     #if DEBUG
     @State private var demoNodes = false
@@ -191,11 +224,14 @@ struct ClashScreen: View {
                 // A Mac that keeps several subscriptions (§10) lists them; one that does not has its one, as before.
                 if view.keepsSeveral { subscriptions(view) } else { subscription(view) }
                 if view.source != nil {
+                    delivery(view)
+                    if let manual = view.manual { ClashManualSection(clash: clash, view: view, manual: manual) }
+                    if !view.groups.isEmpty { selectorGroups(view) }
                     ForEach(ClashService.allCases, id: \.self) { ClashServiceSection(clash: clash, view: view, service: $0) }
                     rules(view)
                     direct(view)
                     routing(view)
-                    if let phone = view.phone, phone.on { onPhone(phone) }
+                    if let phone = view.phone { onPhone(phone) }
                 }
             } else if clash.loaded {
                 Section { Text("这台 Mac 上的 AgentSwitch 还不能从手机管理 Clash：在 Mac 上更新 AgentSwitch").foregroundStyle(.secondary) }
@@ -225,6 +261,11 @@ struct ClashScreen: View {
             Button("Remove", role: .destructive) { clash.run { try await $0.removeClashSource() } }
         } message: {
             Text("Clash Verge 会继续用它上次取到的那一份，直到你在那里切走或删掉 AgentSwitch 订阅")
+        }
+        .confirmationDialog("New Link", isPresented: $confirmRenewPhone, titleVisibility: .visible) {
+            Button("New Link", role: .destructive) { clash.renewPhone() }
+        } message: {
+            Text("原来的链接立即失效，已导入的手机需要重新导入")
         }
     }
 
@@ -293,17 +334,66 @@ struct ClashScreen: View {
         }
     }
 
-    /// The subscription for this phone's own Stash or Clash (§12): handed to the app at the Mac's address at home, or
-    /// its Tailscale one.
-    private func onPhone(_ phone: ClashPhone) -> some View {
+    /// How what is made of the subscriptions reaches Clash Verge (docs/clash-v0.md §7.12): when it last fetched it
+    /// and whether AgentSwitch loads a change into the running core itself.
+    private func delivery(_ view: ClashView) -> some View {
         Section {
-            if let problem = phone.problem { Text(problem).font(.footnote).foregroundStyle(Theme.waiting) }
-            ForEach(phone.links) { link in
-                Button("Add to Stash · \(link.title)") { if let url = link.install { UIApplication.shared.open(url) } }
-                    .contextMenu { Button("Copy Link") { UIPasteboard.general.string = link.url } }
+            if let fetched = view.fetchedAt {
+                LabeledContent("Last Fetched") { Text(Date(timeIntervalSince1970: fetched / 1000).relative).mono(13) }
+            }
+            Toggle("Apply Changes at Once", isOn: Binding(get: { view.settings.applyNow }, set: { on in clash.change { $0.applyNow = on } }))
+            if let problem = view.applyProblem {
+                Text("内核没有接受新的订阅：\(problem)").font(.footnote).foregroundStyle(Theme.waiting)
             }
         } header: {
-            SectionLabel("This iPhone")
+            SectionLabel("Clash Core")
+        } footer: {
+            Text("订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash Verge 每小时来取")
+        }
+    }
+
+    /// Any live `Selector` proxy groups from the subscription outside AgentSwitch's own per-service groups and `Manual`
+    /// (#5045): tap to pick the active node, search, and test delays.
+    private func selectorGroups(_ view: ClashView) -> some View {
+        Section {
+            ForEach(view.groups) { group in
+                NavigationLink { ClashGroupScreen(clash: clash, name: group.name) } label: {
+                    LabeledContent(group.name) {
+                        Text(group.now ?? "").mono(13).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            }
+        } header: {
+            SectionLabel("Proxy Groups")
+        } footer: {
+            Text("订阅里可手动切换的分组，点进去选择节点")
+        }
+    }
+
+    /// The subscription for phones' own Stash or Clash (§12): switched on or off, handed to the app at the Mac's
+    /// address at home or its Tailscale one, or rotated to a new link.
+    private func onPhone(_ phone: ClashPhone) -> some View {
+        Section {
+            Toggle("Serve to Stash and Clash", isOn: Binding(get: { phone.on }, set: { clash.setPhone(on: $0) }))
+            if let problem = phone.problem { Text(problem).font(.footnote).foregroundStyle(Theme.waiting) }
+            ForEach(phone.links) { link in
+                Button {
+                    if let url = link.install { UIApplication.shared.open(url) }
+                } label: {
+                    LabeledContent("Add to Stash · \(link.title)") {
+                        if !link.host.isEmpty { Text(link.host).mono(12).foregroundStyle(.secondary).lineLimit(1) }
+                    }
+                }
+                .foregroundStyle(Theme.ink)
+                .contextMenu { Button("Copy Link") { UIPasteboard.general.string = link.url } }
+            }
+            if phone.on, phone.listening {
+                Button("New Link…") { confirmRenewPhone = true }
+            }
+        } header: {
+            SectionLabel("Phones")
+        } footer: {
+            Text(phone.on ? "点一行直接导入到本机 Stash，长按可复制订阅链接" : "打开后可把这份订阅提供给手机上的 Stash 或 Clash 使用")
         }
     }
 
@@ -499,9 +589,157 @@ private struct ClashServiceSection: View {
     private var footer: String {
         guard let state else { return "" }
         if nodes.isEmpty { return "没有选节点：\(service.title) 的流量照订阅里原有的规则走，在 Nodes 里选几个" }
-        if nodes.allSatisfy(state.missing.contains) { return "选的节点在现在这个订阅里一个都没有（标着 Gone）：\(service.title) 的流量照订阅里原有的规则走，在 Nodes 里重新选几个；用不着的向左滑拿掉" }
+        if nodes.allSatisfy(state.missing.contains) { return "选的节点在现在这个订阅里都没有了（标着 Gone）：\(service.title) 的流量将被拒绝，请在 Nodes 里重新选几个；用不着的向左滑拿掉" }
         let groups = "Clash 里是两组：\(state.auto) 按从上到下的顺序用第一个连得上的节点；\(state.group) 决定 \(service.title) 的流量走哪里"
         return live ? groups + "，点一行就改用那一个" : groups + "，Clash Verge 用上 AgentSwitch 订阅之后，可以在这里点选用哪一个"
+    }
+}
+
+/// Shared radio choice row for Clash service, `Manual`, and live `Selector` groups.
+private struct ClashRadioRow: View {
+    let title: String
+    let detail: String
+    let chosen: Bool
+    let disabled: Bool
+    let pick: () -> Void
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        Button(action: pick) {
+            HStack(spacing: Theme.Space.s) {
+                if look.isClassic {
+                    Image(systemName: chosen ? "largecircle.fill.circle" : "circle").font(.system(size: 17)).foregroundStyle(chosen ? Theme.signal : Color.secondary)
+                } else {
+                    Text(chosen ? "<x>" : "< >").mono(13).foregroundStyle(chosen ? Theme.ink : Color.secondary)
+                }
+                Text(title).lineLimit(1).foregroundStyle(Theme.ink)
+                Spacer(minLength: Theme.Space.s)
+                Text(detail).mono(12).foregroundStyle(detail == "Timeout" ? Theme.waiting : Color.secondary).lineLimit(1)
+            }
+        }
+        .disabled(disabled)
+    }
+}
+
+/// AgentSwitch's own `Manual` group (only its rules; user #300): quick Automatic toggle, active node, and link to
+/// search and pick from every node with delay testing.
+private struct ClashManualSection: View {
+    let clash: ClashModel
+    let view: ClashView
+    let manual: ClashManual
+
+    var body: some View {
+        Section {
+            if !manual.live {
+                Text(view.running ? "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选" : "Clash Verge 没有在运行")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ClashRadioRow(title: "Automatic", detail: manual.autoNow.map { "→ \($0)" } ?? "", chosen: manual.automatic, disabled: false) {
+                    clash.selectManual(node: nil)
+                }
+                if !manual.automatic, let now = manual.now {
+                    ClashRadioRow(title: now, detail: ClashText.delay(clash.allDelays[now]), chosen: true, disabled: false) {
+                        clash.selectManual(node: now)
+                    }
+                }
+                NavigationLink { ClashManualScreen(clash: clash) } label: {
+                    LabeledContent("Choose Node") { Text(ClashText.nodes(manual.nodes.count)).mono(13) }
+                }
+                HStack {
+                    Button("Test All") { clash.testAll() }.disabled(clash.testingAll || !view.running)
+                    Spacer()
+                    if clash.testingAll { ProgressView() }
+                }
+            }
+        } header: {
+            SectionLabel("Manual")
+        } footer: {
+            Text("其余流量走的 Manual 分组，可切到 Automatic 或指定节点")
+        }
+    }
+}
+
+/// Full picker for AgentSwitch's `Manual` group: Automatic + searchable list of all nodes + delay testing.
+private struct ClashManualScreen: View {
+    let clash: ClashModel
+    @State private var query = ""
+
+    private var manual: ClashManual? { clash.view?.manual }
+    private var shown: [String] {
+        let nodes = manual?.nodes ?? []
+        let asked = query.trimmingCharacters(in: .whitespaces)
+        return asked.isEmpty ? nodes : nodes.filter { $0.localizedCaseInsensitiveContains(asked) }
+    }
+
+    var body: some View {
+        LookForm {
+            if let manual {
+                Section {
+                    ClashRadioRow(title: "Automatic", detail: manual.autoNow.map { "→ \($0)" } ?? "", chosen: manual.automatic, disabled: !manual.live) {
+                        clash.selectManual(node: nil)
+                    }
+                }
+                Section {
+                    ForEach(shown, id: \.self) { node in
+                        ClashRadioRow(title: node, detail: ClashText.delay(clash.allDelays[node]), chosen: manual.now == node, disabled: !manual.live) {
+                            clash.selectManual(node: node)
+                        }
+                    }
+                } header: {
+                    SectionLabel(ClashText.nodes(shown.count))
+                }
+            }
+        }
+        .searchable(text: $query, prompt: "Search")
+        .navigationTitle("Manual")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if clash.testingAll { ProgressView() } else {
+                    Button("Test All") { clash.testAll() }.disabled(clash.view?.running != true)
+                }
+            }
+        }
+    }
+}
+
+/// Picker for any live `Selector` group in Clash (`POST /clash/group`; #5045): searchable members + delay testing.
+private struct ClashGroupScreen: View {
+    let clash: ClashModel
+    let name: String
+    @State private var query = ""
+
+    private var group: ClashGroup? { clash.view?.groups.first { $0.name == name } }
+    private var shown: [String] {
+        let members = group?.members ?? []
+        let asked = query.trimmingCharacters(in: .whitespaces)
+        return asked.isEmpty ? members : members.filter { $0.localizedCaseInsensitiveContains(asked) }
+    }
+
+    var body: some View {
+        LookForm {
+            if let group {
+                Section {
+                    ForEach(shown, id: \.self) { member in
+                        ClashRadioRow(title: member, detail: ClashText.delay(clash.allDelays[member]), chosen: group.now == member, disabled: clash.view?.running != true) {
+                            clash.selectGroup(name, choice: member)
+                        }
+                    }
+                } header: {
+                    SectionLabel(ClashText.nodes(shown.count))
+                }
+            }
+        }
+        .searchable(text: $query, prompt: "Search")
+        .navigationTitle(name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if clash.testingAll { ProgressView() } else {
+                    Button("Test All") { clash.testAll() }.disabled(clash.view?.running != true)
+                }
+            }
+        }
     }
 }
 

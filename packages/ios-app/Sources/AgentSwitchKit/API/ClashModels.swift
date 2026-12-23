@@ -123,13 +123,16 @@ public struct ClashSettings: Codable, Equatable, Sendable {
     /// What Clash Verge is handed keeps the subscription's nodes alone: AgentSwitch's groups and rules are all there is,
     /// and the domestic template is on while this is (docs/clash-v0.md §7.11).
     public var ownRules: Bool
+    /// A change to the subscription's text is loaded into the running core by AgentSwitch itself, without waiting for
+    /// Clash Verge to fetch it (docs/clash-v0.md §7.12).
+    public var applyNow: Bool
 
     /// The intervals offered (the service takes no other).
     public static let updateHours = [0, 1, 6, 12, 24]
 
     public init(claude: ClashServiceNodes = .init(), openai: ClashServiceNodes = .init(), grok: ClashServiceNodes = .init(), agy: ClashServiceNodes = .init(),
                 direct: [String] = [], autoUpdateHours: Int = 24,
-                templates: ClashTemplates = .init(), renameDefault: Bool = false, dns: ClashDNSSetting = .init(), ownRules: Bool = false) {
+                templates: ClashTemplates = .init(), renameDefault: Bool = false, dns: ClashDNSSetting = .init(), ownRules: Bool = false, applyNow: Bool = false) {
         self.claude = claude
         self.openai = openai
         self.grok = grok
@@ -140,11 +143,13 @@ public struct ClashSettings: Codable, Equatable, Sendable {
         self.renameDefault = renameDefault
         self.dns = dns
         self.ownRules = ownRules
+        self.applyNow = applyNow
     }
 
-    private enum CodingKeys: String, CodingKey { case claude, openai, grok, agy, direct, autoUpdateHours, templates, renameDefault, dns, ownRules }
+    private enum CodingKeys: String, CodingKey { case claude, openai, grok, agy, direct, autoUpdateHours, templates, renameDefault, dns, ownRules, applyNow }
 
-    /// A Mac from before §7.11 says nothing of `ownRules`: off; one from before `grok` and `agy` nothing of them: none.
+    /// A Mac from before §7.11 says nothing of `ownRules`: off; one from before §7.12 nothing of `applyNow`: off;
+    /// one from before `grok` and `agy` nothing of them: none.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(claude: try c.decode(ClashServiceNodes.self, forKey: .claude), openai: try c.decode(ClashServiceNodes.self, forKey: .openai),
@@ -152,7 +157,8 @@ public struct ClashSettings: Codable, Equatable, Sendable {
                   grok: try c.decodeIfPresent(ClashServiceNodes.self, forKey: .grok) ?? .init(), agy: try c.decodeIfPresent(ClashServiceNodes.self, forKey: .agy) ?? .init(),
                   direct: try c.decode([String].self, forKey: .direct), autoUpdateHours: try c.decode(Int.self, forKey: .autoUpdateHours),
                   templates: try c.decode(ClashTemplates.self, forKey: .templates), renameDefault: try c.decode(Bool.self, forKey: .renameDefault),
-                  dns: try c.decode(ClashDNSSetting.self, forKey: .dns), ownRules: try c.decodeIfPresent(Bool.self, forKey: .ownRules) ?? false)
+                  dns: try c.decode(ClashDNSSetting.self, forKey: .dns), ownRules: try c.decodeIfPresent(Bool.self, forKey: .ownRules) ?? false,
+                  applyNow: try c.decodeIfPresent(Bool.self, forKey: .applyNow) ?? false)
     }
 
     public subscript(service: ClashService) -> ClashServiceNodes {
@@ -339,6 +345,8 @@ public struct ClashPhone: Decodable, Equatable, Sendable {
         public let kind: String
         public let url: String
         public var id: String { url }
+        /// The Mac's address in it (`192.168.1.20`), for telling the links apart.
+        public var host: String { URLComponents(string: url)?.host ?? "" }
         public var title: String { kind == "tailnet" ? "Tailscale" : "Wi-Fi" }
         /// What opens Stash (or another Clash) with the address to take the subscription from.
         public var install: URL? {
@@ -385,8 +393,48 @@ public struct ClashView: Decodable, Equatable, Sendable {
     public let upToDate: Bool
     /// When Clash Verge last fetched it (ms); nil: not since the service started.
     public let fetchedAt: Double?
+    /// With `applyNow` on: what the core said of the subscription it would not load; nil: it took it, or there was
+    /// nothing to load (and a Mac from before §7.12 says nothing).
+    public let applyProblem: String?
     /// nil from a Mac from before §12.
     public let phone: ClashPhone?
+    /// With only AgentSwitch's rules, its `Manual` group to pick a node of (user #300); nil otherwise, and from a
+    /// Mac from before it.
+    public let manual: ClashManual?
+    /// Live `Selector` proxy groups from the running core outside AgentSwitch's per-service groups and `Manual`
+    /// (when `manual` is shown); empty from a Mac before #5045.
+    public let groups: [ClashGroup]
+
+    private enum CodingKeys: String, CodingKey {
+        case found, running, version, tun, source, nodes, subscriptions, table, together, profiles, settings, services,
+             templates, defaultGroup, dns, active, upToDate, fetchedAt, applyProblem, phone, manual, groups
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        found = try c.decode(Bool.self, forKey: .found)
+        running = try c.decode(Bool.self, forKey: .running)
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        tun = try c.decodeIfPresent(Bool.self, forKey: .tun)
+        source = try c.decodeIfPresent(ClashSource.self, forKey: .source)
+        nodes = try c.decode([String].self, forKey: .nodes)
+        subscriptions = try c.decodeIfPresent([ClashSubscription].self, forKey: .subscriptions)
+        table = try c.decodeIfPresent([ClashNode].self, forKey: .table)
+        together = try c.decodeIfPresent(Bool.self, forKey: .together)
+        profiles = try c.decode([ClashProfile].self, forKey: .profiles)
+        settings = try c.decode(ClashSettings.self, forKey: .settings)
+        services = try c.decode([String: ClashServiceState].self, forKey: .services)
+        templates = try c.decode([String: ClashTemplateState].self, forKey: .templates)
+        defaultGroup = try c.decodeIfPresent(String.self, forKey: .defaultGroup)
+        dns = try c.decode(ClashDNSState.self, forKey: .dns)
+        active = try c.decode(Bool.self, forKey: .active)
+        upToDate = try c.decode(Bool.self, forKey: .upToDate)
+        fetchedAt = try c.decodeIfPresent(Double.self, forKey: .fetchedAt)
+        applyProblem = try c.decodeIfPresent(String.self, forKey: .applyProblem)
+        phone = try c.decodeIfPresent(ClashPhone.self, forKey: .phone)
+        manual = try c.decodeIfPresent(ClashManual.self, forKey: .manual)
+        groups = try c.decodeIfPresent([ClashGroup].self, forKey: .groups) ?? []
+    }
 
     public func state(_ service: ClashService) -> ClashServiceState? { services[service.rawValue] }
 
@@ -400,13 +448,46 @@ public struct ClashView: Decodable, Equatable, Sendable {
         var steps: [String] = []
         if source == nil { steps.append("先在下面添加一份订阅：一条链接、一个文件，或者从 Clash Verge 导入") }
         else if !active { steps.append("在 Mac 的 Clash Verge 里添加并切换到 AgentSwitch 订阅（Mac 上 AgentSwitch 的 Clash 页有一键添加）") }
-        else if !upToDate { steps.append("订阅的正文变了（分组、规则集或 DNS）：在 Mac 的 Clash Verge 里更新一次 AgentSwitch 订阅，或者等它自己来取（每小时一次）") }
+        else if !upToDate {
+            if let applyProblem { steps.append("内核没有接受新的订阅：\(applyProblem)") }
+            else { steps.append("订阅的正文变了（分组、规则集或 DNS）：在 Mac 的 Clash Verge 里更新一次 AgentSwitch 订阅，或者等它自己来取（每小时一次）") }
+        }
         if tun == false { steps.append("打开 Mac 上 Clash Verge 的 TUN 模式") }
         return steps
     }
 
     /// The state in a word: `Not Found`, `Not Running`, `Set Up` while something is still to do, else `Running`.
     public var word: String { !found ? "Not Found" : !running ? "Not Running" : todo.isEmpty ? "Running" : "Set Up" }
+}
+
+/// AgentSwitch's own `Manual` group, where everything else goes with only its rules: what it uses now (a node, or
+/// `auto`), what `auto` uses, and what it can use. `live`: the core has it, so it can be picked in from here.
+public struct ClashManual: Decodable, Equatable, Sendable {
+    public let live: Bool
+    public let now: String?
+    public let autoNow: String?
+    public let auto: String
+    public let members: [String]
+
+    public init(live: Bool, now: String?, autoNow: String?, auto: String, members: [String]) {
+        self.live = live; self.now = now; self.autoNow = autoNow; self.auto = auto; self.members = members
+    }
+
+    /// The nodes it can use, without its automatic choice (offered on a line of its own).
+    public var nodes: [String] { members.filter { $0 != auto } }
+    public var automatic: Bool { now == auto }
+}
+
+/// Any live `Selector` group in the running Clash core outside AgentSwitch's per-service groups and `Manual` (#5045).
+public struct ClashGroup: Decodable, Equatable, Sendable, Identifiable {
+    public let name: String
+    public let now: String?
+    public let members: [String]
+    public var id: String { name }
+
+    public init(name: String, now: String?, members: [String]) {
+        self.name = name; self.now = now; self.members = members
+    }
 }
 
 /// The page's short words (docs/ui-v0.md §7.2.7: a unit that starts with a digit is written as it is).

@@ -47,6 +47,21 @@ extension AgentSwitchAPI {
         try await send("POST", ["clash", "select"], body: ClashSelection(service: service.rawValue, node: node), timeout: 20)
     }
 
+    /// AgentSwitch's own `Manual` group uses `node` from now on; nil: its automatic group (`自动选择`).
+    public func selectClashManual(node: String?) async throws -> ClashView {
+        try await send("POST", ["clash", "manual"], body: ClashManualSelection(node: node), timeout: 20)
+    }
+
+    /// Any live `Selector` group in the running core uses `choice` from now on (#5045).
+    public func selectClashGroup(_ group: String, choice: String) async throws -> ClashView {
+        try await send("POST", ["clash", "group"], body: ClashGroupSelection(group: group, choice: choice), timeout: 20)
+    }
+
+    /// The subscription served to phones (docs/clash-v0.md §12): switched on or off, or its link made anew.
+    public func setClashPhone(on: Bool? = nil, renew: Bool? = nil) async throws -> ClashView {
+        try await send("POST", ["clash", "phone"], body: ClashPhoneChange(on: on, renew: renew), timeout: 20)
+    }
+
     /// How long each node takes to reach the service, in ms (nil: no answer): the chosen ones, or every node.
     public func clashDelays(_ service: ClashService, all: Bool) async throws -> [String: Int?] {
         struct Answer: Decodable { let delays: [String: Int?] }
@@ -167,6 +182,27 @@ struct ClashSelection: Encodable {
         try c.encode(service, forKey: .service)
         try c.encode(node, forKey: .node)   // null is said, not left out
     }
+}
+
+struct ClashManualSelection: Encodable {
+    let node: String?
+
+    private enum CodingKeys: String, CodingKey { case node }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(node, forKey: .node)   // null is said: automatic
+    }
+}
+
+struct ClashGroupSelection: Encodable {
+    let group: String
+    let choice: String
+}
+
+struct ClashPhoneChange: Encodable {
+    let on: Bool?
+    let renew: Bool?
 }
 
 struct NoProxy: Encodable {
