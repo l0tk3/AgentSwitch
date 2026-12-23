@@ -54,6 +54,8 @@ public struct RoomMember: Sendable, Hashable {
 
     /// Said when it is not: as the service says it.
     public var changed: String { "@\(handle) 已经不是刚才那位成员，请重新打开" }
+    /// Said when it is not known which of them it was.
+    public static let someMoved = "群里有成员改名或换了人，请重新打开"
 
     /// Its messages, or their numbers, are asked for as this one's: the service refuses when the name is another's by
     /// then (review #4763). One from before that looks at the name alone.

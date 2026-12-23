@@ -1222,8 +1222,7 @@ final class RoomTests: XCTestCase {
         let recalled = try await api.recallRoomMessage(room: "r", seq: 4)
         XCTAssertEqual(recalled, RoomRecalled(back: ["api"], missed: [RoomRecallMiss(handle: "web", why: "没有记录")]))
         try await api.rewindSeen("api", in: "r")
-        let web = RoomMember("api", in: nil)
-        let shown = try await api.rewindFiles(web, in: "r"), files = shown.files
+        let shown = try await api.rewindFiles("api", as: nil, in: "r"), files = shown.files
         XCTAssertEqual(files.map(\.path), ["/w/a.ts", "/w/b.ts"])
         XCTAssertEqual(files[1].changed, true)
         let restored = try await api.putRewindFiles(shown, in: "r", force: false)
@@ -1242,11 +1241,33 @@ final class RoomTests: XCTestCase {
             return (Data(#"{"error":"@api 又退回过一次，请重新预览"}"#.utf8), httpResponse(req.url, status: 409))
         }
         let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
-        let shown = try await api.rewindFiles(RoomMember("api", in: detail), in: "r")
+        let shown = try await api.rewindFiles("api", as: detail, in: "r")
         do { _ = try await api.putRewindFiles(shown, in: "r", force: true); XCTFail("refused") }
         catch { XCTAssertEqual(error.localizedDescription, "@api 又退回过一次，请重新预览") }
         XCTAssertEqual(transport.requests.map { $0.url?.query ?? "" }, ["member=m1", "member=m1&rewound=170"])
         XCTAssertEqual(String(data: transport.requests[1].httpBody ?? Data(), encoding: .utf8), #"{"force":true}"#)
+        // Asked of a room read before members were told apart, by a service that does: whoever has the name (review #4850).
+        let anyones = try await api.rewindFiles("api", as: nil, in: "r")
+        XCTAssertTrue(anyones.unsure)
+        XCTAssertFalse(shown.unsure)
+        do { _ = try await api.putRewindFiles(anyones, in: "r", force: false); XCTFail("refused") }
+        catch { XCTAssertEqual(error.localizedDescription, RewindFiles.notYet) }
+    }
+
+    /// Lead #4871: shown by an older service, they are still those only while the member is as it was.
+    func testFilesAnOlderServiceShowedAreOfTheMemberAsItWas() async throws {
+        func room(_ joined: Int = 1, _ terminal: String = "t1", _ at: Int = 7, _ member: String = "") throws -> RoomDetail {
+            try JSONDecoder().decode(RoomDetail.self, from: Data(#"{"room":{"id":"r"},"seats":[{"handle":"api","kind":"session","joinedAt":\#(joined),"terminal":"\#(terminal)","rewound":{"at":\#(at),"why":"recall","seq":2,"marked":true}\#(member)}]}"#.utf8))
+        }
+        let transport = FakeTransport { req, _ in (Data(#"{"files":[]}"#.utf8), httpResponse(req.url)) }
+        let shown = try await AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok").rewindFiles("api", as: room(), in: "r")
+        XCTAssertTrue(shown.byNameAlone)
+        XCTAssertTrue(shown.isStill(in: try room()))
+        XCTAssertFalse(shown.isStill(in: try room(2)))
+        XCTAssertFalse(shown.isStill(in: try room(1, "t2")))
+        XCTAssertFalse(shown.isStill(in: try room(1, "t1", 8)), "taken back again")
+        XCTAssertFalse(shown.isStill(in: try room(1, "t1", 7, #","member":"m1""#)), "updated since")
+        XCTAssertFalse(shown.isStill(in: nil))
     }
 
     func testThePictureViewerPagesThroughTheRoomsPicturesAsTheMacs() {

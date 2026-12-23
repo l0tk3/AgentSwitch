@@ -29,6 +29,29 @@ public struct RewindFiles: Sendable, Equatable {
     public let files: [RewindFile]
     public let member: RoomMember
     let rewound: Int64?
+    /// As it was known before they were asked for: an older service puts back whatever the last time is by then.
+    let seat: Seat
+
+    struct Seat: Sendable, Equatable {
+        let joinedAt: Int64?, terminal: String?, rewoundAt: Int64?
+        init(_ seat: RoomSeat?) { joinedAt = seat?.joinedAt; terminal = seat?.terminal; rewoundAt = seat?.rewound?.at }
+    }
+
+    /// Shown by an older service: before they are put back the room is read again, and they are still those only if
+    /// nothing about the member changed, and the service is still such a one (lead #4871).
+    public var byNameAlone: Bool { member.member == nil }
+    public func isStill(in detail: RoomDetail?) -> Bool {
+        guard let now = detail?.seat(member.handle), now.member == nil else { return false }
+        return seat == Seat(now)
+    }
+    /// Said when they are not.
+    public var changed: String { "@\(member.handle) 有了变化，请重新预览" }
+
+    /// Said by a service that tells members apart, asked without: of whoever has the name (review #4853). Not to be shown.
+    public var unsure: Bool { member.member == nil && rewound != nil }
+
+    /// Whose they are is not known: the room is not read from the Mac yet, or was before it told its members apart.
+    public static let notYet = "还没从 Mac 读到最新的成员，请稍后再试"
 }
 private struct RestoredReply: Decodable { let restored: [String]? }
 private struct RecallReply: Decodable {
@@ -422,16 +445,18 @@ extension AgentSwitchAPI {
     }
 
     /// 退代码 (user #290): what putting a member's own edits back to the moment it was taken back to would do.
-    /// 409: the name is another's by then.
-    public func rewindFiles(_ member: RoomMember, in room: String) async throws -> RewindFiles {
+    /// `detail`: the room as it is known now. 409: the name is another's by then.
+    public func rewindFiles(_ handle: String, as detail: RoomDetail?, in room: String) async throws -> RewindFiles {
+        let member = RoomMember(handle, in: detail)
         let got: RewindFilesReply = try await perform("GET", ["rooms", room, "seats", member.handle, "rewind", "files"], query: member.asked, body: nil, timeout: 20)
-        return RewindFiles(files: got.files, member: member, rewound: got.rewound)
+        return RewindFiles(files: got.files, member: member, rewound: got.rewound, seat: .init(detail?.seat(handle)))
     }
 
     /// Puts them back; `force`: also those changed since by someone else. The ones put back.
     @discardableResult
     /// 409: the name is another's, or it was taken back again since they were shown; nothing is touched.
     public func putRewindFiles(_ shown: RewindFiles, in room: String, force: Bool) async throws -> [String] {
+        guard !shown.unsure else { throw APIError.http(status: 409, message: RewindFiles.notYet) }
         let query = shown.member.asked + (shown.rewound.map { [URLQueryItem(name: "rewound", value: String($0))] } ?? [])
         let body = try JSONEncoder().encode(ForceBody(force: force))
         return (try await perform("POST", ["rooms", room, "seats", shown.member.handle, "rewind", "files"], query: query, body: body, timeout: 30) as RestoredReply).restored ?? []

@@ -311,14 +311,7 @@ private struct SeatCardPage: View {
             if let shown = filesBack {
                 FilesBackPage(handle: handle, files: shown.files, put: { force in
                     filesBack = nil
-                    Task {
-                        var why: String?
-                        await act { api in
-                            do { try await api.putRewindFiles(shown, in: model.id, force: force) } catch { why = error.localizedDescription }
-                        }
-                        // The name another's by now: this card has closed.
-                        if stands { filesRefused = why } else if let why { app.banner = why }
-                    }
+                    Task { await putFilesBack(shown, force: force) }
                 }, cancel: { filesBack = nil })
                 .followsLook()
             }
@@ -360,15 +353,55 @@ private struct SeatCardPage: View {
         }
     }
 
-    /// What putting its files back would do, read before anything is done.
+    /// What putting its files back would do, read before anything is done. Whose they are is as the Mac says it now, not a
+    /// copy kept on the phone: that may be of one before, and from before `member` (review #4850). The Mac updated while
+    /// the page was open: the room read whole, then asked once more, of that same one (lead #4855).
     private func lookAtFilesBack() async {
-        guard stands, let api = model.here(app.api) else { return }
-        let member = RoomMember(handle, in: model.detail)
+        guard stands, model.here(app.api) != nil else { return }
         busy = true
         defer { busy = false }
         filesRefused = nil
-        do { let files = try await api.rewindFiles(member, in: model.id); if stands { filesBack = files } }
-        catch { filesRefused = error.localizedDescription }
+        for turn in 0..<2 {
+            if turn > 0 || model.confirmedAt == nil {
+                let read = await model.readAllAnew(app.api)
+                guard stands else { return filesSay(RoomMember.someMoved) }
+                guard read, turn == 0 || RoomMember(handle, in: model.detail).member != nil else { return filesSay(RewindFiles.notYet) }
+            }
+            guard let api = model.here(app.api) else { return }
+            do {
+                let files = try await api.rewindFiles(handle, as: model.detail, in: model.id)
+                guard stands else { return filesSay(RoomMember.someMoved) }
+                if !files.unsure { return filesBack = files }
+            } catch { return filesSay(error.localizedDescription) }
+        }
+        filesSay(RewindFiles.notYet)
+    }
+
+    /// Puts back what was shown. Shown by an older service, which goes by the name alone: the room is read whole first, and
+    /// nothing is sent unless that very reading came and says the member is as it was (lead #4860, #4871).
+    private func putFilesBack(_ shown: RewindFiles, force: Bool) async {
+        guard model.here(app.api) != nil else { return }
+        guard stands else { return filesSay(RoomMember.someMoved) }
+        busy = true
+        defer { busy = false }
+        filesRefused = nil
+        if shown.byNameAlone {
+            let read = await model.readAllAnew(app.api)
+            guard stands else { return filesSay(RoomMember.someMoved) }
+            guard read else { return filesSay(RewindFiles.notYet) }
+            guard shown.isStill(in: model.detail) else { return filesSay(shown.changed) }
+        }
+        var why: String?
+        await run { api in
+            do { try await api.putRewindFiles(shown, in: model.id, force: force) } catch { why = error.localizedDescription }
+        }
+        if let why { filesSay(why) }
+    }
+
+    /// Why not: under the button; the name another's by now, this card has closed, and it is said over the page.
+    private func filesSay(_ why: String) {
+        guard model.here(app.api) != nil else { return }
+        if stands { filesRefused = why } else { app.banner = why }
     }
 
     @discardableResult

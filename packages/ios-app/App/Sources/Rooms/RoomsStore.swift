@@ -431,8 +431,10 @@ final class RoomPageModel {
         items.allSatisfy({ $0.thumbnail != nil }) ? wordsForPictures(items.count) : items.count == 1 ? "[文件]" : "[文件 × \(items.count)]"
     }
 
-    func refresh(_ api: AgentSwitchAPI?) async {
-        guard let api = here(api), !gone else { return }
+    /// True: this very reading was answered, and its answer taken — not one sent before it (review #4864).
+    @discardableResult
+    func refresh(_ api: AgentSwitchAPI?) async -> Bool {
+        guard let api = here(api), !gone else { return false }
         cleared(clearedElsewhere?())
         // The room as it was last time, while this read is on its way (ResponseCache).
         let first = detail == nil
@@ -446,6 +448,7 @@ final class RoomPageModel {
             }
         }
         // Only what is new, now and then whole (RoomReads); exactly as many new as come at most: whole at once.
+        var taken = false
         for _ in 0..<3 {
             let ask = reads.next()
             let startedAt = ContinuousClock.now
@@ -456,19 +459,19 @@ final class RoomPageModel {
             } catch APIError.http(let status, _) where status == 404 {
                 // Another Mac chosen while it was on its way: neither its answer nor its failure is this room's any
                 // more (lead #4614).
-                guard here(api) != nil else { return }
+                guard here(api) != nil else { return false }
                 // Late, after a later reading was taken: not this room's state now — no closing the page on it, no
                 // stale error over what is shown (review #1276, #2760). Taken, it stands for this reading in the order.
-                guard reads.failed(ask) else { return }
+                guard reads.failed(ask) else { return false }
                 gone = true
-                return
+                return false
             } catch {
-                guard here(api) != nil, reads.failed(ask) else { return }
+                guard here(api) != nil, reads.failed(ask) else { return false }
                 self.error = error.localizedDescription
-                return
+                return false
             }
             // Before it touches what the Mac now in use has: its outbox, its clearings.
-            guard here(api) != nil else { return }
+            guard here(api) != nil else { return false }
             // The clearing as known now, not as it was when this was asked (lead #4614).
             cleared(clearedElsewhere?())
             // And as this answer says it, before it is known what becomes of its messages (lead #4830).
@@ -481,7 +484,7 @@ final class RoomPageModel {
             switch took {
             // One asked later has been taken already: this answer is older than what is shown — even "unchanged",
             // which was against the version it was asked with. Nothing, not even the error cleared nor the room read.
-            case .late: return
+            case .late: return false
             case .same: break
             case .again(let came):
                 restarting = true
@@ -501,14 +504,16 @@ final class RoomPageModel {
             }
             // What is shown is the Mac's as of when this was asked, not a copy kept from before.
             confirmedAt = startedAt
+            taken = true
             if first { OpenClock.mark("room read from the Mac in \(OpenClock.ms(since: asking))ms") }
             break
         }
         error = nil
         // One member's alone on the page: the others' are not seen by it.
-        guard only == nil else { return await readOnly(api) }
+        guard only == nil else { await readOnly(api); return taken }
         await markRead(api)
         if first { OpenClock.mark("marked read") }
+        return taken
     }
 
     /// The member's messages, read after the room: when something was said in it since, or done to them.
@@ -549,7 +554,7 @@ final class RoomPageModel {
         membersMoved += 1
         choice.moved()
         guard let only, movedOn == nil else { return }
-        movedOn = now.map(only.member.isStill) == false ? only.member.changed : "群里有成员改名或换了人，请重新打开"
+        movedOn = now.map(only.member.isStill) == false ? only.member.changed : RoomMember.someMoved
     }
 
     /// `member` is still who has that name; else what is to be said.
@@ -736,11 +741,12 @@ final class RoomPageModel {
         await refresh(api)
     }
 
-    /// Something the user did to the room: it is read whole, as it is now (what was done may be to an older message).
-    private func readAfterDoing(_ api: AgentSwitchAPI) async {
+    /// The room whole, as it is now: something the user did to it may be to an older message.
+    @discardableResult
+    func readAllAnew(_ api: AgentSwitchAPI?) async -> Bool {
         reads.again()
         reads.forget()
-        await refresh(api)
+        return await refresh(api)
     }
 
     /// While the room is on screen, what is in it is seen — not under the lock (review #2969): asked as the answer is
@@ -800,7 +806,7 @@ final class RoomPageModel {
         guard let api = here(api) else { return false }
         do {
             try await work(api)
-            await readAfterDoing(api)
+            await readAllAnew(api)
             return true
         } catch {
             self.error = error.localizedDescription
@@ -822,7 +828,7 @@ final class RoomPageModel {
         } catch {
             missed.append(error.localizedDescription)
         }
-        await readAfterDoing(api)
+        await readAllAnew(api)
         if !missed.isEmpty { self.error = missed.joined(separator: "\n") }
     }
 
@@ -870,7 +876,7 @@ final class RoomPageModel {
         }
         only?.again()
         countOnly = only != nil
-        await readAfterDoing(api)
+        await readAllAnew(api)
     }
 
     /// The room's messages up to this were cleared (Clear Messages, user #4555), as far as the page knows; nil: never.
