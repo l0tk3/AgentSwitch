@@ -119,6 +119,19 @@ private struct ClashButton: View {
     }
 }
 
+/// System spinner in Classic; monospaced Braille spinner in Pixel.
+private struct ClashSpinner: View {
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        if look.isClassic {
+            ProgressView().controlSize(.small)
+        } else {
+            BrailleSpinner().foregroundStyle(Look.ink2)
+        }
+    }
+}
+
 /// A state's sign: a dot (a square in the pixel look) in its colour.
 private struct ClashMark: View {
     let color: Color
@@ -201,6 +214,7 @@ struct ClashSubscriptionCard: View {
     @State private var removing = false
     @State private var renaming = false
     @State private var name = ""
+    @Environment(\.interfaceLook) private var look
 
     var body: some View {
         ClashCard(title: subscription.name) {
@@ -211,7 +225,7 @@ struct ClashSubscriptionCard: View {
             HStack(spacing: 10) {
                 Text("Updated")
                 Spacer(minLength: 8)
-                if fetching { ProgressView().controlSize(.small) }
+                if fetching { ClashSpinner() }
                 Text(TimeText.moment(Date(timeIntervalSince1970: subscription.updatedAt / 1000))).foregroundStyle(Look.ink2)
                 ClashButton("Update Now") { actions.update(subscription.id) }.disabled(fetching)
             }
@@ -223,12 +237,18 @@ struct ClashSubscriptionCard: View {
             HStack {
                 Text("Auto Update")
                 Spacer(minLength: 8)
-                Picker("", selection: Binding(get: { subscription.hours }, set: { actions.setHours(subscription.id, $0) })) {
-                    ForEach(ClashSettings.updateHours, id: \.self) { hours in Text(ClashText.interval(hours: hours)).tag(hours) }
+                let hoursChoice = Binding(get: { subscription.hours }, set: { actions.setHours(subscription.id, $0) })
+                if look.isClassic {
+                    Picker("", selection: hoursChoice) {
+                        ForEach(ClashSettings.updateHours, id: \.self) { hours in Text(ClashText.interval(hours: hours)).tag(hours) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                } else {
+                    PixelDropdownMenu(options: ClashSettings.updateHours.map { (title: ClashText.interval(hours: $0), value: $0) },
+                                      selection: hoursChoice, minWidth: 74)
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .fixedSize()
             }
             .clashRow()
             HStack(spacing: 14) {
@@ -269,7 +289,7 @@ struct ClashAddCard: View {
 
     var body: some View {
         ClashCard(title: first ? nil : (view.keepsSeveral ? "Add Subscription" : "Replace Subscription")) {
-            if fetching { ProgressView().controlSize(.small) }
+            if fetching { ClashSpinner() }
         } content: {
             HStack(spacing: 10) {
                 ClashField(prompt: "Subscription Link", text: $link, submit: use)
@@ -286,7 +306,7 @@ struct ClashAddCard: View {
                 .fixedSize()
                 .disabled(view.profiles.isEmpty)
                 Spacer()
-                if fetching && first { ProgressView().controlSize(.small) }
+                if fetching && first { ClashSpinner() }
             }
             .disabled(fetching)
             .clashRow()
@@ -395,6 +415,7 @@ struct ClashNodesCard: View {
     /// The subscription shown alone; "": all of them.
     @State private var only = ""
     @State private var search = ""
+    @Environment(\.interfaceLook) private var look
 
     private var table: [ClashNode] { view.table ?? [] }
     private var names: [String: String] { Dictionary(uniqueKeysWithValues: view.listed.map { ($0.id, $0.name) }) }
@@ -405,17 +426,22 @@ struct ClashNodesCard: View {
         ClashCard {
             HStack(spacing: 10) {
                 if several {
-                    Picker("", selection: $only) {
-                        Text("All Subscriptions").tag("")
-                        ForEach(view.listed) { Text($0.name).tag($0.id) }
+                    if look.isClassic {
+                        Picker("", selection: $only) {
+                            Text("All Subscriptions").tag("")
+                            ForEach(view.listed) { Text($0.name).tag($0.id) }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .fixedSize()
+                    } else {
+                        PixelDropdownMenu(options: [(title: "All Subscriptions", value: "")] + view.listed.map { (title: $0.name, value: $0.id) },
+                                          selection: $only, minWidth: 148)
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .fixedSize()
                 }
                 ClashField(prompt: "Search", text: $search, submit: {})
                 Text(ClashText.nodeCount(shown: shown.count, off: table.filter(\.off).count)).font(.system(size: 12)).monospacedDigit().foregroundStyle(Look.ink2).fixedSize()
-                if testing { ProgressView().controlSize(.small) }
+                if testing { ClashSpinner() }
                 ClashButton("Test All", action: actions.testAll).disabled(testing || !view.running)
             }
             .clashRow()
@@ -530,7 +556,7 @@ struct ClashServiceCard: View {
                                            testing: testing, testAll: { actions.test(service, true) }) { picked in change { $0.append(contentsOf: picked) } }
                     }
                 Spacer()
-                if testing { ProgressView().controlSize(.small) }
+                if testing { ClashSpinner() }
                 ClashButton("Test") { actions.test(service, false) }.disabled(testing || nodes.isEmpty || !view.running)
             }
             .clashRow()
@@ -613,7 +639,7 @@ struct ClashAddNodesSheet: View {
             HStack(spacing: 8) {
                 TextField("Search", text: $search).textFieldStyle(.roundedBorder)
                 Button("Test All Nodes", action: testAll).disabled(testing)
-                if testing { ProgressView().controlSize(.small) }
+                if testing { ClashSpinner() }
             }
             HStack {
                 Button(shown.allSatisfy { picked.contains($0) } && !shown.isEmpty ? "Deselect All" : "Select All") {
@@ -702,7 +728,7 @@ struct ClashManualCard: View {
                 HStack(spacing: 14) {
                     ClashButton("Test All Nodes") { actions.testAll() }.disabled(testing)
                     Spacer()
-                    if testing { ProgressView().controlSize(.small) }
+                    if testing { ClashSpinner() }
                 }
                 .clashRow()
             }
@@ -772,7 +798,7 @@ struct ClashSelectorGroupCard: View {
                     HStack(spacing: 14) {
                         ClashButton("Test All Nodes") { actions.testAll() }.disabled(testing)
                         Spacer()
-                        if testing { ProgressView().controlSize(.small) }
+                        if testing { ClashSpinner() }
                     }
                     .clashRow()
                 }
@@ -923,7 +949,7 @@ struct ClashCheckCard: View {
             }
             HStack(spacing: 10) {
                 ClashButton(rows == nil ? "Check Routing" : "Check Again", action: actions.check).disabled(checking)
-                if checking { ProgressView().controlSize(.small) }
+                if checking { ClashSpinner() }
                 Spacer()
             }
             .clashRow()

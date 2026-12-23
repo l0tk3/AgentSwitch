@@ -27,8 +27,10 @@ struct AgentsSettingsView: View {
                     EmptyPage(title: "Profile: Unavailable", symbol: "exclamationmark.triangle", message: SettingsSaid(problem).text) {
                         Button("Retry") { Task { await state.loadProfiles(model.client(on: state.node)) } }
                     }
-                } else {
+                } else if look.isClassic {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    BrailleSpinner().foregroundStyle(Look.ink2).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -149,6 +151,7 @@ private struct AgentOverviewRow: View {
     let board: AgentsBoard
     let open: () -> Void
     let update: (AgentsAction) -> Void
+    @Environment(\.interfaceLook) private var look
 
     /// What is being done with it, and whether that stopped.
     private var job: (says: String, failed: Bool)? {
@@ -166,7 +169,10 @@ private struct AgentOverviewRow: View {
                     Spacer(minLength: 12)
                     if let job {
                         Text(job.says).mono(12).foregroundStyle(job.failed ? Color.failed : Color.secondary)
-                        if !job.failed { ProgressView().controlSize(.small) }
+                        if !job.failed {
+                            if look.isClassic { ProgressView().controlSize(.small) }
+                            else { BrailleSpinner().foregroundStyle(Look.ink2) }
+                        }
                     } else if row.update == nil, let word = row.signIn {
                         Text(word).mono(12).foregroundStyle(.secondary)
                     }
