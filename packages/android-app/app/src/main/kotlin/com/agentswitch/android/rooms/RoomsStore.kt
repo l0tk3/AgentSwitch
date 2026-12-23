@@ -908,7 +908,9 @@ class RoomPageModel(
                     // Not late: what came holds the user's own too, Sending… until said.
                     outbox?.seen(id, take.messages)
                     heardOf(take.messages)
-                    // Whose the names are, before the whole read, which may fail (review #4808).
+                    // How far it was cleared and whose the names are, before the whole read, which may fail (review
+                    // #4808, #4829).
+                    clearedBy(take.detail)
                     val room = take.detail.current()
                     if (renamed(room)) anew(room, emptyList()) else startOver()
                     continue
@@ -923,7 +925,7 @@ class RoomPageModel(
                         reads.again(); reads.forget()
                         return
                     }
-                    if (upTo != null && upTo > (clearedUpTo ?: -1)) { cleared(upTo); tellCleared(upTo) }
+                    clearedBy(take.detail)
                     val room = take.detail.current()
                     if (seenAtOpen == null) seenAtOpen = room.room.readSeq
                     if (renamed(room)) {
@@ -946,6 +948,12 @@ class RoomPageModel(
         }
         error = null
         markRead(api)
+    }
+
+    /** A clearing first heard of in what was read of the room: taken here, and told to the list. */
+    private fun clearedBy(read: RoomDetail) {
+        val upTo = read.room.cleared?.seq ?: return
+        if (upTo > (clearedUpTo ?: -1)) { cleared(upTo); tellCleared(upTo) }
     }
 
     /** Without what was cleared: a read of only what is new stands on the messages the page had. */
@@ -1181,7 +1189,10 @@ class RoomPageModel(
     /** The chosen that can still be, in the order they were chosen. */
     private val live: List<Int> get() = picks.orEmpty().filter(::pickable)
 
-    private fun pickable(seq: Int): Boolean = seq !in deleted && message(seq)?.let(RoomPicks::can) != false
+    private fun pickable(seq: Int): Boolean = !over(seq) && message(seq)?.let(RoomPicks::can) != false
+
+    /** Known to be deleted, or cleared: the page may not have it any more (review #4829). */
+    private fun over(seq: Int): Boolean = seq in deleted || RoomClear.gone(seq, clearedUpTo)
 
     /**
      * Read in the room, one member's view, a topic or for a jump: one chosen that is deleted now is chosen no more, and
@@ -1218,12 +1229,12 @@ class RoomPageModel(
     /** Counts the changes of the choice: numbers asked for before one are not added to what was chosen since. */
     private var choice = 0
 
-    /** The one way into [picks]: none known to be deleted is taken (review #4810). */
+    /** The one way into [picks]: none known to be deleted or cleared is taken (review #4810, #4829). */
     private fun choose(next: Set<Int>?) {
         choice += 1
         gathering = false
         leftOut = 0
-        picks = next?.filterTo(LinkedHashSet()) { it !in deleted }
+        picks = next?.filterNotTo(LinkedHashSet(), ::over)
     }
 
     fun select(first: Int?) = choose(first?.takeIf(::pickable)?.let { setOf(it) })
@@ -1254,10 +1265,11 @@ class RoomPageModel(
         val view = only ?: return null
         if (!view.read || view.member == null) return "群成员的信息还没读到，等刷新完再试"
         return gather(api, view, { it.roomNumbers(id, from = view.from, member = view.member) }) { got ->
-            val all = got.seqs.filter { !RoomClear.gone(it, clearedUpTo) && pickable(it) }
+            val all = got.seqs.filter(::pickable)
             if (all.isEmpty()) return@gather "没有可以选的消息"
             choose(LinkedHashSet(all))
-            leftOut = maxOf(0, got.total - got.seqs.size)
+            // Not all that was given is chosen (one deleted meanwhile): nothing is said of the others (review #4829).
+            leftOut = if (all.size == got.seqs.size) maxOf(0, got.total - all.size) else 0
             null
         }
     }
@@ -1276,7 +1288,7 @@ class RoomPageModel(
         val low = minOf(first, to); val high = maxOf(first, to)
         fun add(between: List<Int>): String? {
             val next = LinkedHashSet(now)
-            next += (listOf(low) + between + high).let { if (to < first) it.reversed() else it }.filter { !RoomClear.gone(it, clearedUpTo) && pickable(it) }
+            next += (listOf(low) + between + high).let { if (to < first) it.reversed() else it }.filter(::pickable)
             if (next.size > mostPicks) return "一次最多选 $mostPicks 条，选到这里有 ${next.size} 条"
             choose(next)
             return null

@@ -470,6 +470,38 @@ class RoomOnlyTest {
         model.select(2); assertNull(model.picks)
     }
 
+    /** Review #4829 ①: a clearing told of with a thousand new ones is taken, though the room can not be read again after. */
+    @Test
+    fun aClearingToldOfWithAThousandNewIsTakenThoughTheNextReadFails() = runBlocking {
+        val mac = Mac(400); val api = api(mac); val told = mutableListOf<Int>()
+        val model = RoomPageModel("r", tellCleared = { told += it }); model.refresh(api); model.askNumbers(api)
+        model.lookAt("web"); model.only!!.refresh(api); model.select(400); model.askChosen(model.chosen, RoomDeedKind.Delete)
+        mac.cleared = 400
+        for (n in 401..1400) mac.said += Said(n, "web")
+        mac.answers = 1; model.refresh(api)
+        assertEquals(listOf(400), told); assertEquals(400, model.clearedUpTo)
+        assertNull(model.picks); assertNull(model.asking); assertNull(model.only!!.message(400))
+    }
+
+    /** Review #4829 ② ③: a press from before a clearing chooses nothing; 全选 that comes back less one speaks of no others. */
+    @Test
+    fun whatIsClearedOrDeletedMeanwhileIsNotChosen() = runBlocking {
+        val mac = Mac(140).apply { most = 5 }; val api = api(mac)
+        val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api)
+        val drawn = model.round
+        model.cleared(100)
+        model.pressed(drawn) { model.select(80) }; assertNull(model.picks)
+        model.select(120); model.toggle(80); assertEquals(setOf(120), model.picks)
+        mac.cleared = 100; model.lookAt("web"); model.only!!.refresh(api)
+        val hold = CompletableDeferred<Unit>(); mac.hold = hold
+        val all = launch { assertNull(model.selectAll(api)) }
+        while (mac.hold != null) kotlinx.coroutines.yield()
+        mac.said.first { it.seq == 140 }.deleted = true; model.only!!.refresh(api)
+        hold.complete(Unit); all.join()
+        assertEquals(listOf(132, 134, 136, 138), model.chosen)
+        model.askChosen(model.chosen, RoomDeedKind.Delete); assertEquals(0, model.asking!!.left)
+    }
+
     /** The topic's page too has the names of then: read again, an answer from before let go. */
     @Test
     fun aTopicsPageIsReadAgainOnceNamesAreOthers() = runBlocking {
