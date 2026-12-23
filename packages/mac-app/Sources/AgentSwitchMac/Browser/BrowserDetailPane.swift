@@ -55,8 +55,22 @@ struct BrowserDetailPane: View {
     private func address(_ tab: BrowserTab) -> some View {
         let place = BrowserTabText.place(tab)
         let rest = tab.url.range(of: place).map { String(tab.url[$0.upperBound...]) } ?? ""
-        return (Text(tab.url.hasPrefix("https:") ? "■ " : "□ ").foregroundColor(Look.ink2) + Text(place).foregroundColor(Look.ink) + Text(rest).foregroundColor(Look.ink2))
-            .mono(12).lineLimit(1).truncationMode(.middle).help(tab.url)
+        let secure = tab.url.hasPrefix("https:")
+        return Group {
+            if look.isClassic {
+                HStack(spacing: 5) {
+                    Image(systemName: secure ? "lock.fill" : "globe")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Look.ink2)
+                    (Text(place).foregroundColor(Look.ink) + Text(rest).foregroundColor(Look.ink2))
+                        .mono(12).lineLimit(1).truncationMode(.middle)
+                }
+            } else {
+                (Text(secure ? "■ " : "□ ").foregroundColor(Look.ink2) + Text(place).foregroundColor(Look.ink) + Text(rest).foregroundColor(Look.ink2))
+                    .mono(12).lineLimit(1).truncationMode(.middle)
+            }
+        }
+        .help(tab.url)
     }
 
     private func who(_ tab: BrowserTab) -> some View {

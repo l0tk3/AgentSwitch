@@ -138,7 +138,11 @@ struct TerminalCreatePanel: View {
                     .font(look.isClassic ? .system(size: 12) : .system(size: 11.5, design: .monospaced))
                     .foregroundStyle(Look.faint).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text("▾").font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.faint)
+                if look.isClassic {
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Look.faint)
+                } else {
+                    Text("▾").font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.faint)
+                }
             }
             .padding(.horizontal, 10)
             .frame(height: look.isClassic ? 30 : 28)
@@ -175,7 +179,11 @@ struct TerminalCreatePanel: View {
                     .font(look.isClassic ? .system(size: 13) : .system(size: 12.5, design: .monospaced))
                     .foregroundStyle(all.isEmpty ? Look.faint : Look.ink).lineLimit(1)
                 Spacer()
-                Text("▾").font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.faint)
+                if look.isClassic {
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Look.faint)
+                } else {
+                    Text("▾").font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.faint)
+                }
             }
             .padding(.horizontal, 10)
             .frame(height: look.isClassic ? 30 : 28)
@@ -210,7 +218,11 @@ struct TerminalCreatePanel: View {
     private var folder: some View {
         @Bindable var model = model
         return HStack(spacing: 10) {
-            Text("❯").font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Color.signal)
+            if look.isClassic {
+                Image(systemName: "folder").font(.system(size: 12.5)).foregroundStyle(Color.signal)
+            } else {
+                Text("❯").font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Color.signal)
+            }
             PlainField(text: $model.folderText, placeholder: "~/Folder",
                        font: .monospacedSystemFont(ofSize: 12.5, weight: .regular), focusRequests: model.folderFocus,
                        onSubmit: model.start, onCancel: model.cancelCreate, completion: completion)
@@ -219,7 +231,14 @@ struct TerminalCreatePanel: View {
                 Menu {
                     ForEach(model.knownFolders, id: \.self) { path in Button(path) { model.folderText = path } }
                 } label: {
-                    Text("▾").font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.ink2).frame(width: 20, height: 20).contentShape(Rectangle())
+                    Group {
+                        if look.isClassic {
+                            Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                        } else {
+                            Text("▾").font(.system(size: 12, design: .monospaced))
+                        }
+                    }
+                    .foregroundStyle(Look.ink2).frame(width: 20, height: 20).contentShape(Rectangle())
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 .help("Folders in the List")

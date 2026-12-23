@@ -176,8 +176,12 @@ private struct BrowserChoiceRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            // The one on the page, a filled square; the others hollow.
-            Text(selected ? "■" : "□").mono(11).foregroundStyle(selected ? Color.signal : Look.faint).frame(width: 12)
+            // The one on the page: radio mark in classic, filled/hollow square in pixel.
+            if look.isClassic {
+                LookChoice(on: selected, multi: false, size: 11.5).foregroundStyle(selected ? Color.signal : Look.faint).frame(width: 12)
+            } else {
+                Text(selected ? "■" : "□").mono(11).foregroundStyle(selected ? Color.signal : Look.faint).frame(width: 12)
+            }
             Text(choice.name).font(.system(size: 12.5, weight: selected ? .semibold : .regular)).foregroundStyle(selected ? Look.ink : Look.ink2).lineLimit(1)
             Spacer(minLength: 0)
             // Where a profile's browser leaves this Mac from.

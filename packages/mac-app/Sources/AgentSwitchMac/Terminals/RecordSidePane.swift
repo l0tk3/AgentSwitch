@@ -115,8 +115,15 @@ struct RecordPlanRows: View {
     var body: some View {
         ForEach(Array(plan.enumerated()), id: \.offset) { _, entry in
             HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text(entry.state == .done ? "[x]" : entry.state == .doing ? "[>]" : "[ ]").mono(Look.size(11, look))
-                    .foregroundStyle(entry.state == .doing ? Color.busy : entry.state == .done ? Color.ok : Look.faint)
+                if look.isClassic {
+                    Image(systemName: entry.state == .done ? "checkmark.circle.fill" : entry.state == .doing ? "play.circle.fill" : "circle")
+                        .font(.system(size: Look.size(12, look)))
+                        .foregroundStyle(entry.state == .doing ? Color.busy : entry.state == .done ? Color.ok : Look.faint)
+                        .frame(width: 14)
+                } else {
+                    Text(entry.state == .done ? "[x]" : entry.state == .doing ? "[>]" : "[ ]").mono(Look.size(11, look))
+                        .foregroundStyle(entry.state == .doing ? Color.busy : entry.state == .done ? Color.ok : Look.faint)
+                }
                 Text(entry.text).font(.system(size: size)).foregroundStyle(entry.state == .done ? Look.ink2 : Look.ink)
                     .strikethrough(entry.state == .done, color: Look.ink2)
                     .fixedSize(horizontal: false, vertical: true)
