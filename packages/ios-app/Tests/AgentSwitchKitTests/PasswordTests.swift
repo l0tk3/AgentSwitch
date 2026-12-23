@@ -131,4 +131,65 @@ final class PasswordTests: XCTestCase {
         u.forget()
         XCTAssertFalse(u.isValid(at: t.addingTimeInterval(1)))
     }
+
+    /// #5045: room-scoped `?room=<id>`, CSV & encrypted export/import, and Passphrase rules.
+    func testRoomScopedBookExportImportAndPassphrase() async throws {
+        XCTAssertNotNil(Passphrase.problem("", again: nil))
+        XCTAssertNotNil(Passphrase.problem("short7!", again: nil))
+        XCTAssertNil(Passphrase.problem("longenough8", again: nil))
+        XCTAssertNotNil(Passphrase.problem("longenough8", again: ""))
+        XCTAssertNotNil(Passphrase.problem("longenough8", again: "different99"))
+        XCTAssertNil(Passphrase.problem("longenough8", again: "longenough8"))
+
+        let rawSealed = Data([0x41, 0x53, 0x50, 0x57, 0x01, 0x02])
+        let rawCsv = Data("name,url,username,password\nA,https://a.test,u,p\n".utf8)
+        let transport = FakeTransport { req, _ in
+            switch (req.httpMethod ?? "", req.url?.path ?? "") {
+            case ("GET", "/passwords"):
+                return (json(["entries": [Self.entry]]), httpResponse(req.url))
+            case ("POST", "/passwords"):
+                return (json(["entry": Self.entry]), httpResponse(req.url, status: 201))
+            case ("POST", "/passwords/export"):
+                let b = try? JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+                if b?["format"] as? String == "sealed" {
+                    return (json(["name": "AgentSwitch Passwords 2026-12-24.agentswitch-passwords", "data": rawSealed.base64EncodedString(), "count": 2]), httpResponse(req.url))
+                }
+                return (json(["name": "AgentSwitch Passwords 2026-12-24.csv", "data": rawCsv.base64EncodedString(), "count": 1]), httpResponse(req.url))
+            case ("POST", "/passwords/import"):
+                return (json(["added": 1, "replaced": 0, "skipped": 0]), httpResponse(req.url))
+            default:
+                return (json(["error": "unexpected"]), httpResponse(req.url, status: 404))
+            }
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        _ = try await api.passwords(room: "r42")
+        var d = PasswordDraft(); d.name = "RoomKey"; d.password = "secret-123"
+        _ = try await api.addPassword(d.change, room: "r42")
+        let csvOut = try await api.exportPasswords(sealed: false, room: "r42")
+        XCTAssertEqual(csvOut, PasswordExport(name: "AgentSwitch Passwords 2026-12-24.csv", data: rawCsv, count: 1))
+        let sealedOut = try await api.exportPasswords(sealed: true, passphrase: "longenough8", room: "r42")
+        XCTAssertEqual(sealedOut, PasswordExport(name: "AgentSwitch Passwords 2026-12-24.agentswitch-passwords", data: rawSealed, count: 2))
+        _ = try await api.importPasswords(csv: "name,url,username,password\nA,https://a.test,u,p\n", room: "r42")
+        let imported = try await api.importPasswords(sealed: rawSealed, passphrase: "longenough8", room: "r42")
+        XCTAssertEqual(imported, PasswordImport(added: 1, replaced: 0, skipped: 0))
+
+        let r = transport.requests
+        XCTAssertEqual(r.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "")?\($0.url?.query ?? "")" }, [
+            "GET /passwords?room=r42",
+            "POST /passwords?room=r42",
+            "POST /passwords/export?room=r42",
+            "POST /passwords/export?room=r42",
+            "POST /passwords/import?room=r42",
+            "POST /passwords/import?room=r42",
+        ])
+        let csvReq = try body(r[2])
+        XCTAssertEqual(csvReq["format"] as? String, "csv")
+        XCTAssertNil(csvReq["passphrase"])
+        let sealedReq = try body(r[3])
+        XCTAssertEqual(sealedReq["format"] as? String, "sealed")
+        XCTAssertEqual(sealedReq["passphrase"] as? String, "longenough8")
+        let sealedImp = try body(r[5])
+        XCTAssertEqual(sealedImp["sealed"] as? String, rawSealed.base64EncodedString())
+        XCTAssertEqual(sealedImp["passphrase"] as? String, "longenough8")
+    }
 }

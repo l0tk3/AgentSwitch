@@ -23,6 +23,7 @@ struct TerminalsTab: View {
     @Environment(\.interfaceLook) private var look
     @State private var path = NavigationPath()
     @State private var creating = false
+    @State private var passwords = false
     @State private var elsewhere: Elsewhere?
     @State private var opening: String?
     /// Folded folders and parents, by path, one per line.
@@ -129,8 +130,14 @@ struct TerminalsTab: View {
                     }
                 }
             }
-            // The Mac's files, up from the foot (docs/chatroom-v0.md §10, 2026-11-22: Files left the tab bar).
+            // Passwords & the Mac's files, up from the foot (plan-1.5.33 §2; docs/chatroom-v0.md §10).
             if !selecting {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { passwords = true } label: {
+                        if look.isClassic { Image(systemName: "key.fill") } else { PixelIconView(icon: .passwords, tier: .bar, color: Theme.ink) }
+                    }
+                    .accessibilityLabel("Passwords")
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button { model.filesShown = true } label: {
                         if look.isClassic { Image(systemName: "folder") } else { PixelIconView(icon: .folder, tier: .bar, color: Theme.ink) }
@@ -216,6 +223,9 @@ struct TerminalsTab: View {
                 unfold(terminal.cwd)
                 path.append(TerminalRoute.terminal(terminal))
             }
+        }
+        .sheet(isPresented: $passwords) {
+            PasswordsSheet().followsLook()
         }
     }
 

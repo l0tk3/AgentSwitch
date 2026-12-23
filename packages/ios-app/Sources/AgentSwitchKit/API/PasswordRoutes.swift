@@ -42,6 +42,43 @@ public struct PasswordImport: Decodable, Equatable, Sendable {
     public let skipped: Int
 }
 
+/// An exported book from `POST /passwords/export`: suggested filename, raw file bytes (decoded from base64), and entry count.
+public struct PasswordExport: Decodable, Equatable, Sendable {
+    public static let sealedExtension = "agentswitch-passwords"
+    public let name: String
+    public let data: Data
+    public let count: Int
+
+    private enum CodingKeys: String, CodingKey { case name, data, count }
+
+    public init(name: String, data: Data, count: Int) {
+        self.name = name; self.data = data; self.count = count
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        let b64 = try c.decode(String.self, forKey: .data)
+        guard let decoded = Data(base64Encoded: b64) else {
+            throw DecodingError.dataCorruptedError(forKey: .data, in: c, debugDescription: "invalid base64 export data")
+        }
+        data = decoded
+        count = try c.decode(Int.self, forKey: .count)
+    }
+}
+
+/// Passphrase rules for encrypted password book export/import (aligned with Mac `Passphrase`, #5045).
+public enum Passphrase {
+    public static let minimum = 8
+
+    public static func problem(_ value: String, again: String?) -> String? {
+        if value.isEmpty { return "请输入口令" }
+        if value.count < minimum { return "口令至少 \(minimum) 个字符，刚才输入的只有 \(value.count) 个" }
+        if let again, again != value { return again.isEmpty ? "请在第二个框里再输一遍同样的口令" : "两次输入的口令不一样，请重新输入" }
+        return nil
+    }
+}
+
 /// What a save sends: a field left nil is not sent, so the Mac keeps it as it is.
 public struct PasswordChange: Encodable, Equatable, Sendable {
     public var name: String?
@@ -157,17 +194,22 @@ extension AgentSwitchAPI {
     /// A Mac from before the book answers 404: said so, in place of `not found`.
     public static let passwordsTooOld = "这台 Mac 的 AgentSwitch 还没有密码本：先把它更新到新版"
 
-    public func passwords() async throws -> [PasswordEntry] {
+    private static func roomQuery(_ room: String?) -> [URLQueryItem] {
+        guard let room, !room.isEmpty else { return [] }
+        return [URLQueryItem(name: "room", value: room)]
+    }
+
+    public func passwords(room: String? = nil) async throws -> [PasswordEntry] {
         struct Answer: Decodable { let entries: [PasswordEntry] }
-        do { return (try await get(["passwords"]) as Answer).entries }
+        do { return (try await get(["passwords"], query: Self.roomQuery(room)) as Answer).entries }
         catch APIError.http(404, let message) where message.isEmpty || message == "not found" {
             throw APIError.http(status: 404, message: Self.passwordsTooOld)
         }
     }
 
-    public func addPassword(_ change: PasswordChange) async throws -> PasswordEntry {
+    public func addPassword(_ change: PasswordChange, room: String? = nil) async throws -> PasswordEntry {
         struct Answer: Decodable { let entry: PasswordEntry }
-        return (try await send("POST", ["passwords"], body: change) as Answer).entry
+        return (try await send("POST", ["passwords"], query: Self.roomQuery(room), body: change) as Answer).entry
     }
 
     public func updatePassword(_ id: String, _ change: PasswordChange) async throws -> PasswordEntry {
@@ -192,7 +234,21 @@ extension AgentSwitchAPI {
     }
 
     /// A browser's or a password manager's CSV export, its text: what the book took.
-    public func importPasswords(csv: String) async throws -> PasswordImport {
-        try await send("POST", ["passwords", "import"], body: ["csv": csv], timeout: 60)
+    public func importPasswords(csv: String, room: String? = nil) async throws -> PasswordImport {
+        try await send("POST", ["passwords", "import"], query: Self.roomQuery(room), body: ["csv": csv], timeout: 60)
+    }
+
+    /// An encrypted `.agentswitch-passwords` book with its passphrase.
+    public func importPasswords(sealed: Data, passphrase: String, room: String? = nil) async throws -> PasswordImport {
+        struct Body: Encodable { let sealed: String; let passphrase: String }
+        return try await send("POST", ["passwords", "import"], query: Self.roomQuery(room),
+                              body: Body(sealed: sealed.base64EncodedString(), passphrase: passphrase), timeout: 60)
+    }
+
+    /// Export the global or room password book as plaintext CSV or passphrase-sealed `.agentswitch-passwords`.
+    public func exportPasswords(sealed: Bool, passphrase: String? = nil, room: String? = nil) async throws -> PasswordExport {
+        struct Body: Encodable { let format: String; let passphrase: String? }
+        return try await send("POST", ["passwords", "export"], query: Self.roomQuery(room),
+                              body: Body(format: sealed ? "sealed" : "csv", passphrase: sealed ? passphrase : nil), timeout: 60)
     }
 }

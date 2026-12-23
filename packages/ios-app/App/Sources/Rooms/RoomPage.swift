@@ -112,6 +112,7 @@ struct RoomPage: View {
     @State private var carried: String?
     /// The room's archive on this phone while the share sheet is up; removed when it closes.
     @State private var exported: URL?
+    @State private var passwords = false
     /// Shown as the Dispatch tab's own page (the dispatch desk), not pushed from the list: the tab bar stays, and the
     /// title is this instead of the room's name.
     private let tabTitle: String?
@@ -307,6 +308,9 @@ struct RoomPage: View {
         }
         .sheet(isPresented: $files, onDismiss: { if let (path, ticket) = fileToShow { fileToShow = nil; showFile(path, ticket) } }) {
             RoomFilesSheet(mac: model.mac, room: model.id, folder: detail?.folder ?? "") { fileToShow = ($0, app.rooms.turn.ticket) }.followsLook()
+        }
+        .sheet(isPresented: $passwords) {
+            PasswordsSheet(room: model.id, roomName: detail?.room.name).followsLook()
         }
         .sheet(isPresented: $searching) {
             RoomSearchPage(model: model, initial: Self.sampleScreen == "roomsearch" ? "接口" : "") { m in
@@ -542,6 +546,7 @@ struct RoomPage: View {
         case "roomnotes": notes = true
         case "roomboard": board = true
         case "roomfiles": files = true
+        case "roompasswords": passwords = true
         case "roomsearch": searching = true
         // A picture named in a member's words, from its folder (§9.3), brought into view.
         case "roomtextfiles": DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { model.focus = 39 }
@@ -584,6 +589,7 @@ struct RoomPage: View {
         Button(detail?.notes == nil ? "Notes" : "Notes ·", systemImage: "pin") { notes = true }
         Button(detail.map { $0.openTasks > 0 ? "Board · \($0.openTasks)" : "Board" } ?? "Board", systemImage: "square.grid.3x1.below.line.grid.1x2") { board = true }
         Button("Files", systemImage: "folder") { files = true }
+        Button("Passwords", systemImage: "key") { passwords = true }
         Button("Add Sessions…", systemImage: "plus") { adding = true }
         Button("Rename…", systemImage: "pencil") { editing = true }
         // To another paired Mac, as a new room; this one is left as it is (user #328, #330).

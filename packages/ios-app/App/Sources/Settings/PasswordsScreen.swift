@@ -10,9 +10,26 @@ import UniformTypeIdentifiers
 // copied password or code is on this iPhone's clipboard alone, and gone from it after 60 s. Nothing of the book is
 // written on the phone, logged, or shown anywhere else (no widget, no notification).
 
-/// The list: searched by name, account, site and tag; `+` for a new one or a CSV.
+/// A standalone modal sheet presenting the global or room-scoped password book (from Terminals bar or Room `⋯` menu, #5045).
+struct PasswordsSheet: View {
+    var room: String? = nil
+    var roomName: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            PasswordsView(room: room, roomName: roomName, inSheet: true)
+                .navigationDestination(for: PasswordEntry.self) { PasswordDetailView(entry: $0) }
+        }
+    }
+}
+
+/// The list: searched by name, account, site and tag; `+` for a new one, import or export.
 struct PasswordsView: View {
+    var room: String? = nil
+    var roomName: String? = nil
+    var inSheet: Bool = false
     @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
     /// The Mac this page was opened on: all it asks goes there (lead #4402).
     @State private var call: MacCall?
     @State private var entries: [PasswordEntry] = []
@@ -20,10 +37,22 @@ struct PasswordsView: View {
     @State private var query = ""
     @State private var error: String?
     @State private var said: String?
+    @State private var busy = false
     @State private var creating = false
-    @State private var picking = false
+    @State private var importKind: ImportKind?
     /// A CSV read and waiting for the user's yes: in memory only, dropped once sent or not.
     @State private var pendingCSV: PendingCSV?
+    /// An encrypted book read and waiting for its decryption passphrase: in memory only.
+    @State private var pendingSealed: PendingSealed?
+    /// Plaintext CSV export risk confirmation.
+    @State private var confirmExportCSV = false
+    /// Passphrase prompt for encrypted export.
+    @State private var askingExportPassphrase = false
+    /// Temporary exported file (with `NSFileProtectionComplete`) while the share sheet is up; removed on close.
+    @State private var exportedFile: ExportedBook?
+
+    private enum ImportKind { case csv, sealed }
+    private var pageTitle: String { roomName.map { "Passwords · \($0)" } ?? "Passwords" }
 
     var body: some View {
         LookForm {
@@ -33,14 +62,20 @@ struct PasswordsView: View {
             if !shown.isEmpty {
                 Section {
                     ForEach(shown) { e in
-                        NavigationLink(value: SettingsRoute.password(e)) { PasswordListRow(entry: e) }
+                        if inSheet {
+                            NavigationLink(value: e) { PasswordListRow(entry: e) }
+                        } else {
+                            NavigationLink(value: SettingsRoute.password(e)) { PasswordListRow(entry: e) }
+                        }
                     }
                 } header: {
                     SectionLabel(entries.count == 1 ? "1 Item" : "\(entries.count) Items")
                 }
             } else if loaded {
                 Section {
-                    Text(entries.isEmpty ? "密码本还是空的，点 + 新建一条，或导入浏览器导出的 CSV" : "没有找到「\(query)」")
+                    Text(entries.isEmpty
+                         ? (room != nil ? "这个房间的密码本还是空的，点 + 新建一条，或导入密码本" : "密码本还是空的，点 + 新建一条，或导入浏览器导出的 CSV / 加密密码本")
+                         : "没有找到「\(query)」")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
             }
@@ -48,23 +83,56 @@ struct PasswordsView: View {
         .searchable(text: $query, prompt: "Search")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .principal) { PasswordsTitle(title: "Passwords") }
+            if inSheet {
+                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+            }
+            ToolbarItem(placement: .principal) { PasswordsTitle(title: pageTitle) }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button("New Password", systemImage: "plus") { creating = true }
-                    Button("Import CSV…", systemImage: "square.and.arrow.down") { picking = true }
+                    Button("Import CSV…", systemImage: "square.and.arrow.down") { importKind = .csv }
+                    Button("Import Encrypted…", systemImage: "lock.doc") { importKind = .sealed }
+                    Section {
+                        Button("Export CSV…", systemImage: "square.and.arrow.up") { confirmExportCSV = true }.disabled(entries.isEmpty || busy)
+                        Button("Export Encrypted…", systemImage: "lock.shield") { askingExportPassphrase = true }.disabled(entries.isEmpty || busy)
+                    }
                 } label: { LookGlyph(glyph: "+", symbol: "plus", size: 17, weight: .regular, scale: 1) }
+                .disabled(busy)
                 .accessibilityLabel("Add")
             }
         }
         .task { call = call ?? model.macCall; await load() }
         .refreshable { await load() }
+        .onDisappear { endExport() }
         .sheet(isPresented: $creating) {
-            PasswordEditor(draft: PasswordDraft(), call: call, reveal: nil) { _ in Task { await load() } }
+            PasswordEditor(draft: PasswordDraft(), room: room, call: call, reveal: nil) { _ in Task { await load() } }
         }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.commaSeparatedText, .plainText]) { result in
+        .sheet(isPresented: $askingExportPassphrase) {
+            PassphraseSheet(title: "Export Encrypted",
+                            message: "给导出的密码本设一个口令，在另一个节点导入时要输入它；忘了就打不开，AgentSwitch 不保存口令",
+                            action: "Export", confirm: true) { passphrase in
+                Task { await exportBook(sealed: true, passphrase: passphrase) }
+            }
+            .followsLook()
+        }
+        .sheet(item: $pendingSealed) { sealed in
+            PassphraseSheet(title: "Import Encrypted",
+                            message: "输入口令解密「\(sealed.name)」并导入到这台 Mac 的密码本；同名同账号的会被替换",
+                            action: "Import", confirm: false) { passphrase in
+                Task { await sendSealed(sealed.data, passphrase: passphrase) }
+            }
+            .followsLook()
+        }
+        .sheet(item: $exportedFile, onDismiss: endExport) { book in
+            ActivitySheet(items: [book.file]) { endExport() }
+        }
+        .fileImporter(isPresented: Binding(get: { importKind != nil }, set: { if !$0 { importKind = nil } }),
+                      allowedContentTypes: importKind == .csv ? [.commaSeparatedText, .plainText] : [.data, .item]) { result in
+            let kind = importKind
+            importKind = nil
             switch result {
-            case .success(let url): read(url)
+            case .success(let url):
+                if kind == .sealed { readSealed(url) } else { read(url) }
             case .failure(let failure): error = failure.localizedDescription
             }
         }
@@ -75,6 +143,12 @@ struct PasswordsView: View {
         } message: {
             Text("会把文件里的密码发到这台 Mac 的密码本；同名同账号的会被替换")
         }
+        .confirmationDialog("导出为明文 CSV？", isPresented: $confirmExportCSV, titleVisibility: .visible) {
+            Button("Export CSV", role: .destructive) { Task { await exportBook(sealed: false, passphrase: nil) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("CSV 里的密码是明文，任何拿到文件的人都能直接看到，导入别处后请立刻删掉。")
+        }
     }
 
     private func load() async {
@@ -84,7 +158,8 @@ struct PasswordsView: View {
             #endif
             return
         }
-        switch await call.ask({ try await $0.passwords() }) {
+        let room = room
+        switch await call.ask({ try await $0.passwords(room: room) }) {
         case .success(let got)?: entries = got; loaded = true; error = nil
         case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
         case nil: break
@@ -106,6 +181,20 @@ struct PasswordsView: View {
         pendingCSV = PendingCSV(name: url.lastPathComponent, text: text)
     }
 
+    /// An encrypted `.agentswitch-passwords` file held in memory for its passphrase; a system copy is removed at once.
+    private func readSealed(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            if Self.isSystemCopy(url) { try? FileManager.default.removeItem(at: url) }
+        }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 20_000_000 else {
+            error = "读不了这个文件，或者它超过 20 MB"
+            return
+        }
+        pendingSealed = PendingSealed(name: url.lastPathComponent, data: data)
+    }
+
     /// A file the system copied in for this app to read (its temporary folder, or an Inbox), not one the user keeps.
     private static func isSystemCopy(_ url: URL) -> Bool {
         let path = url.resolvingSymlinksInPath().path
@@ -116,7 +205,10 @@ struct PasswordsView: View {
 
     private func send(_ csv: String) async {
         guard let call else { return }
-        switch await call.ask({ try await $0.importPasswords(csv: csv) }) {
+        busy = true
+        defer { busy = false }
+        let room = room
+        switch await call.ask({ try await $0.importPasswords(csv: csv, room: room) }) {
         case .success(let r)?:
             said = "新增 \(r.added)、替换 \(r.replaced)、跳过 \(r.skipped)"
             await load()
@@ -124,9 +216,110 @@ struct PasswordsView: View {
         case nil: break
         }
     }
+
+    private func sendSealed(_ data: Data, passphrase: String) async {
+        guard let call else { return }
+        busy = true
+        defer { busy = false }
+        let room = room
+        switch await call.ask({ try await $0.importPasswords(sealed: data, passphrase: passphrase, room: room) }) {
+        case .success(let r)?:
+            error = nil
+            said = "新增 \(r.added)、替换 \(r.replaced)、跳过 \(r.skipped)"
+            await load()
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
+        }
+    }
+
+    /// Export global or room book: ALWAYS requires fresh biometric authentication (never reuses 60s grace) and protects
+    /// the temporary file with `NSFileProtectionComplete`, deleting it as soon as sharing finishes (#5045).
+    private func exportBook(sealed: Bool, passphrase: String?) async {
+        guard let call else { return }
+        guard await PasswordProof.prove(sealed ? "导出加密的密码本" : "把密码本导出成明文 CSV") else { return }
+        busy = true
+        defer { busy = false }
+        let room = room
+        switch await call.ask({ try await $0.exportPasswords(sealed: sealed, passphrase: passphrase, room: room) }) {
+        case .success(let out)?:
+            endExport()
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("as-pw-\(UUID().uuidString)", isDirectory: true)
+            let safeName = (out.name as NSString).lastPathComponent
+            let fileURL = dir.appendingPathComponent(safeName.isEmpty ? (sealed ? "AgentSwitch Passwords.\(PasswordExport.sealedExtension)" : "AgentSwitch Passwords.csv") : safeName)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.complete])
+                try out.data.write(to: fileURL, options: [.atomic, .completeFileProtection])
+                error = nil
+                said = sealed ? "已导出 \(out.count) 条，加密保存。" : "已导出 \(out.count) 条。这个 CSV 是明文，导入别处之后把它删掉。"
+                exportedFile = ExportedBook(dir: dir, file: fileURL)
+            } catch {
+                try? FileManager.default.removeItem(at: dir)
+                self.error = error.localizedDescription
+            }
+        case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
+        case nil: break
+        }
+    }
+
+    private func endExport() {
+        if let dir = exportedFile?.dir { try? FileManager.default.removeItem(at: dir) }
+        exportedFile = nil
+    }
 }
 
 private struct PendingCSV: Equatable { let name: String; let text: String }
+private struct PendingSealed: Identifiable { let id = UUID(); let name: String; let data: Data }
+private struct ExportedBook: Identifiable { let id = UUID(); let dir: URL; let file: URL }
+
+/// Passphrase sheet for encrypted password export (confirmed twice, >=8 chars) or encrypted import (#5045).
+private struct PassphraseSheet: View {
+    let title: String
+    let message: String
+    let action: String
+    let confirm: Bool
+    let done: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var first = ""
+    @State private var second = ""
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            LookForm {
+                Section {
+                    SecureField("口令（至少 \(Passphrase.minimum) 位）", text: $first)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    if confirm {
+                        SecureField("再输一遍口令", text: $second)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    if let problem { Text(problem).font(.footnote).foregroundStyle(Theme.failed) }
+                } footer: {
+                    Text(message)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button(action) { submit() } }
+            }
+        }
+        .onChange(of: first) { problem = nil }
+        .onChange(of: second) { problem = nil }
+    }
+
+    private func submit() {
+        if let why = Passphrase.problem(first, again: confirm ? second : nil) {
+            problem = why
+            return
+        }
+        let chosen = first
+        first = ""; second = ""
+        dismiss()
+        done(chosen)
+    }
+}
 
 /// The page's title with the Mac it is of under it: a phone paired with several sees one book at a time.
 private struct PasswordsTitle: View {
@@ -355,6 +548,7 @@ struct PasswordDetailView: View {
 /// left as they are); `Generate` asks the Mac for a new password.
 private struct PasswordEditor: View {
     @State var draft: PasswordDraft
+    var room: String? = nil
     /// The Mac of the page it was opened from: what is typed here goes to that one.
     let call: MacCall?
     /// The entry's own secrets, after Face ID; nil for a new one.
@@ -437,8 +631,8 @@ private struct PasswordEditor: View {
         guard let call else { dismiss(); return }
         busy = true
         defer { busy = false }
-        let (id, change) = (draft.original?.id, draft.change)
-        switch await call.ask({ api in if let id { try await api.updatePassword(id, change) } else { try await api.addPassword(change) } }) {
+        let (id, change, room) = (draft.original?.id, draft.change, room)
+        switch await call.ask({ api in if let id { try await api.updatePassword(id, change) } else { try await api.addPassword(change, room: room) } }) {
         case .success(let entry)?: saved(entry); dismiss()
         case .failure(let failure)?: model.handle(failure, of: call); error = failure.localizedDescription
         case nil: break
