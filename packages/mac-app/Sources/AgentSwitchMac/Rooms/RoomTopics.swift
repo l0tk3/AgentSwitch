@@ -193,12 +193,14 @@ struct RoomTopicReplyLine: View {
 /// A reply given in a topic and sent to the whole room as well: which topic, above it; a click opens it.
 struct RoomFromTopicLine: View {
     let title: String
+    /// Sent to the room as well; else said in the topic alone.
+    var also = true
     var open: () -> Void = {}
     var body: some View {
         Button(action: open) {
             HStack(spacing: 5) {
                 LookGlyph(icon: .arrowTurnDownRight, symbol: "arrow.turn.down.right", size: 10)
-                Text("回复了话题「\(title)」· 同时发到群").font(.system(size: 11.5)).lineLimit(1)
+                Text(also ? "回复了话题「\(title)」· 同时发到群" : "回复了话题「\(title)」").font(.system(size: 11.5)).lineLimit(1)
             }
             .foregroundStyle(Look.faint)
         }

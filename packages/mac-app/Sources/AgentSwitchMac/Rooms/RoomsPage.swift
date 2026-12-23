@@ -678,7 +678,7 @@ private struct RoomListRow: View {
 
 // MARK: - a room
 
-private struct RoomView: View {
+struct RoomView: View {
     /// What the user is called on this page's node (audit #1069).
     @Environment(\.youWord) var youWord
     @Bindable var model: RoomsModel
@@ -822,7 +822,8 @@ private struct RoomView: View {
 
     private var talk: some View {
         VStack(spacing: 0) {
-            if model.searching { RoomSearchBar(model: model, room: room) } else { head }
+            if model.searching { RoomSearchBar(model: model, room: room) }
+            else if let only = model.only { RoomMemberTalkBar(model: model, room: room, talk: only) } else { head }
             // No lines across the content in the classic look (§8.1): the bar and the box stand on the page's ground.
             HairRule(color: look.isClassic ? .clear : Look.line)
             if room.room.paused { banner } else if let rounds = room.room.rounds { told(rounds) }
@@ -831,13 +832,14 @@ private struct RoomView: View {
             if model.isRecalling { carried("正在让成员退回，可能要几十秒…", busy: true) }
             if let carrying = model.carrying { carried(carrying.text, busy: carrying.busy) }
             VStack(spacing: 0) {
-                if model.searching { RoomSearchResults(model: model, room: room) } else { timeline }
+                if model.searching { RoomSearchResults(model: model, room: room) }
+                else if let only = model.only { RoomMemberTalkList(model: model, room: room, talk: only).id(only.handle) } else { timeline }
             }
             // Who is answering, over the timeline's foot (user #1978: 输入框上面那条“门槛”去掉 — a strip of its own under
             // the timeline, the timeline cut off over it): the timeline runs on to the box, and keeps the line's room
             // clear under its last row (`timelineFoot`), so it neither jumps nor is covered (user #702).
             .overlay(alignment: .bottom) {
-                if !model.searching {
+                if !model.searching, model.only == nil {
                     RoomTypingLine(handles: model.typing.map(\.handle)).animation(.easeOut(duration: 0.2), value: model.typing.map(\.handle))
                 }
             }
@@ -891,7 +893,7 @@ private struct RoomView: View {
                                stage: seat.terminal == nil ? nil : { model.stagePut($0, handle: handle) },
                                mention: { model.mention(handle) }, kick: { model.kick(seat: handle) }, end: { model.end(seat: handle, delete: $0) }, rename: { model.rename(seat: handle, to: $0) },
                                openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.chooseAvatar(handle) },
-                               rewindSeen: { model.rewindSeen(handle) }, filesBack: { model.card = nil; model.lookAtFilesBack(handle) },
+                               messages: { model.showOnly(handle) }, rewindSeen: { model.rewindSeen(handle) }, filesBack: { model.card = nil; model.lookAtFilesBack(handle) },
                                continueChoices: running.map { model.continueChoices($0) } ?? [],
                                continueAs: { profile in if let running { model.continueAs(seat: handle, terminal: running, profile: profile) } })
                     .padding(.top, 48).padding(.trailing, 18)
@@ -1248,6 +1250,7 @@ private struct RoomView: View {
         a.select = model.isRecalling ? nil : { model.select($0) }
         if model.isRecalling { a.delete = nil }
         a.chosen = model.selection.map { $0.has(m.seq) }
+        if model.canSelect(to: m) { a.selectTo = { model.select(to: $0) } }
         if model.openTopic == m.seq { a.lit = true }
         return a
     }
@@ -1255,7 +1258,7 @@ private struct RoomView: View {
     private func actions(_ row: RoomRow) -> RoomRowActions {
         let key = "\(room.room.id)#\(row.id)"
         return dressed(row, RoomRowActions(card: { if $0 == Room.you { model.chooseAvatar($0) } else { model.card = $0 } }, reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
-                              jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showFrom($0) },
+                              jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showOnly($0) },
                               opened: model.openedMessages.contains(key), setOpened: { open in if open { model.openedMessages.insert(key) } else { model.openedMessages.remove(key) } }).withFiles(of: model))
     }
 
@@ -1354,7 +1357,7 @@ private struct RoomView: View {
                         ForEach(shown) { row in
                             if let day = row.day { RoomDayLine(day: day) }
                             RoomMessageRow(row: row, room: room, actions: dressed(row, RoomRowActions(card: { if $0 == Room.you { model.chooseAvatar($0) } else { model.card = $0 } }, reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
-                                                                                       jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showFrom($0) }).withFiles(of: model)))
+                                                                                       jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showOnly($0) }).withFiles(of: model)))
                                 .opacity(awaited(row.id) ? 0 : 1)
                                 .id(row.id)
                         }
@@ -1487,14 +1490,24 @@ struct RoomSelectionBar: View {
     var body: some View {
         // Side by side where they fit, else one under another.
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) { count; Spacer(minLength: 8); ways; cancel }
-            VStack(alignment: .leading, spacing: 8) { HStack { count; Spacer(minLength: 8); cancel }; ways }
+            HStack(spacing: 10) { count; tooMany.fixedSize(); Spacer(minLength: 8); ways; cancel }
+            VStack(alignment: .leading, spacing: 8) { HStack { count; Spacer(minLength: 8); cancel }; tooMany; ways }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var count: some View { Text("\(selection.count) Selected").font(.system(size: 13, weight: .medium)).foregroundStyle(Look.ink).monospacedDigit().fixedSize() }
+    private var count: some View {
+        HStack(spacing: 8) {
+            Text("\(selection.count) Selected").font(.system(size: 13, weight: .medium)).foregroundStyle(Look.ink).monospacedDigit().fixedSize()
+            if model.choosingMore { BrailleSpinner() }
+        }
+    }
+
+    /// Why there is no recall among the ways (lead #4744).
+    @ViewBuilder private var tooMany: some View {
+        if selection.tooManyToRecall { Text("超过 \(RoomSelection.limit) 条不能撤回，只能删除").font(.system(size: 12)).foregroundStyle(Look.faint) }
+    }
 
     @ViewBuilder private var ways: some View {
         ForEach(selection.ways(in: room), id: \.self) { way in
@@ -1809,6 +1822,8 @@ struct RoomNamesList: View {
 // MARK: - the members
 
 private struct RoomMembers: View {
+    /// What the user is called on this page's node (audit #1069).
+    @Environment(\.youWord) private var youWord
     @Bindable var model: RoomsModel
     let room: Room
     @Environment(\.interfaceLook) private var look
@@ -1828,6 +1843,7 @@ private struct RoomMembers: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(room.sessions) { seat in
                         RoomMemberRow(seat: seat) { if seat.isUser { model.chooseAvatar(seat.handle) } else { model.card = model.card == seat.handle ? nil : seat.handle } }
+                            .contextMenu { Button("Only Messages from \(seat.isUser ? youWord : "@" + seat.handle)") { model.showOnly(seat.handle) } }
                     }
                     if room.sessions.isEmpty {
                         Text("还没有会话。").font(.system(size: 12)).foregroundStyle(Look.faint).padding(.horizontal, 12).padding(.top, 10)
@@ -2329,7 +2345,7 @@ private struct FilesBackSheet: View {
 /// `↓ Latest` (user #578, #723: 偶尔还是会白屏，得向上滑动才能解除). Seen from the scroll view's own geometry, and sent back
 /// to the last row at once.
 /// A column of rows, laid out whole (every row measured: the scroll view knows where they end) or lazily.
-private struct EagerOrLazy<Content: View>: View {
+struct EagerOrLazy<Content: View>: View {
     let eager: Bool
     @ViewBuilder let content: Content
 

@@ -69,6 +69,7 @@ final class RoomsModel {
             replyTo = nil
             files = []
             card = nil
+            only = nil
             selection = nil
             clearing = nil
             deletingMessage = nil
@@ -133,6 +134,7 @@ final class RoomsModel {
     var taskFilter: Int? {
         didSet {
             guard taskFilter != oldValue else { return }
+            only = nil
             selection = nil
             if let taskFilter { draftTask = taskFilter } else { draftTask = nil }
             if let room { rows = RoomRow.rows(room, task: taskFilter, byLatestReply: byLatestReply); seen(room) }
@@ -418,7 +420,7 @@ final class RoomsModel {
     }
 
     // searching (⌕)
-    var searching = false { didSet { if searching { selection = nil } } }
+    var searching = false { didSet { if searching { only = nil; selection = nil } } }
     var query = ""
     private(set) var found: [RoomMessage] = []
     private(set) var finding = false
@@ -441,8 +443,6 @@ final class RoomsModel {
 
     /// The search opened on what answers one message (its `N 条回复` clicked).
     func showReplies(_ seq: Int) { query = ""; searchFrom = nil; searchSpan = .any; searchReplies = seq; searching = true; Task { await runSearch() } }
-    /// The search opened on one member's words.
-    func showFrom(_ handle: String) { query = ""; searchReplies = nil; searchFrom = handle; searching = true; Task { await runSearch() } }
 
     func runSearch() async {
         guard !demo, let id = selected else { return }
@@ -554,6 +554,7 @@ final class RoomsModel {
         guard let message = room.messages.first(where: { $0.seq == seq }) else { opened = seq; return }
         if let taskFilter, message.task != taskFilter { self.taskFilter = nil }
         searching = false
+        only = nil
         jump = seq
     }
 
@@ -810,7 +811,9 @@ final class RoomsModel {
         clearing = nil
         clearings = RoomClearings()
         deletingMessage = nil
+        only = nil
         selection = nil
+        numbersThere = nil
         working.forget()
         viewing = nil
     }
@@ -895,6 +898,9 @@ final class RoomsModel {
                 rows = RoomRow.rows(answer.value, task: taskFilter, byLatestReply: byLatestReply)
                 seen(answer.value)
                 if selection?.follow(answer.value) == false { selection = nil }
+                if let only {
+                    if only.isThere(in: answer.value) { Task { await readOnly() } } else { leaveOnly("@\(only.handle) 已经不是刚才那位成员，请重新打开") }
+                }
                 typed()
                 // The topic open at the side, read again when something was said in it.
                 // Its answers said in the room are in it too (user #724), a chain of them as well (user #1493).
@@ -950,6 +956,7 @@ final class RoomsModel {
         if gone(replyTo) { unquote() }
         if gone(openTopic) || gone(topicRoot) { openTopic = nil }
         if gone(deletingMessage?.message.seq) { deletingMessage = nil }
+        only?.leave { gone($0) }
         if let room = self.room, selection?.follow(room) == false { selection = nil }
         if gone(jump) { jump = nil }
         // A search is over with what it found, one still on its way too (`runSearch` leaves out what is gone).
@@ -1357,6 +1364,8 @@ final class RoomsModel {
     func send() {
         guard canSend, let id = selected else { return }
         let text = draft, reply = replyTo, sent = files, task = draftTask
+        // What is said is seen in the talk, not among one member's messages.
+        only = nil
         // The names offered go with the press: open, they stand over the timeline, where the message flies from (review #950).
         names.close()
         sending = true
@@ -1444,13 +1453,26 @@ final class RoomsModel {
 
     // several at once (user #4561)
     /// The messages chosen, while they are being chosen (`Select`); nil: not choosing.
-    var selection: RoomSelection? { didSet { if deletingSelected != nil, selection != deletingSelected?.chosen { deletingSelected = nil } } }
+    var selection: RoomSelection? {
+        didSet {
+            if deletingSelected != nil, selection != deletingSelected?.chosen { deletingSelected = nil }
+            // The choosing over, or begun: numbers asked for before are not taken into another one.
+            if (selection == nil) != (oldValue == nil) { choosings += 1; choosingMore = false }
+        }
+    }
+    @ObservationIgnored private var choosings = 0
+    /// The numbers of messages not loaded are on their way, to be chosen too.
+    private(set) var choosingMore = false
+    /// The service of this node gives the numbers of messages (user #4742), and deletes as many at once; nil: not known yet.
+    private(set) var numbersThere: Bool?
+    /// The most chosen at once.
+    private var most: Int { numbersThere == true ? RoomSelection.most : RoomSelection.limit }
     /// The way asked about, and the messages it was asked of: these are deleted, or none.
-    struct DeletingSelected { let at: RoomAt; let way: RoomSelection.Way; let chosen: RoomSelection; let api: DaemonClient }
+    struct DeletingSelected { let at: RoomAt; let way: RoomSelection.Way; let chosen: RoomSelection; let api: DaemonClient; let view: Int }
     var deletingSelected: DeletingSelected?
     func askDeleteSelected(_ way: RoomSelection.Way) {
         guard let id = selected, let chosen = selection, chosen.count > 0 else { return }
-        deletingSelected = DeletingSelected(at: at(id), way: way, chosen: chosen, api: client())
+        deletingSelected = DeletingSelected(at: at(id), way: way, chosen: chosen, api: client(), view: onlyOpenings)
     }
 
     /// The rooms of this node being deleted from, recalled in or cleared now: one such at a time in each.
@@ -1461,8 +1483,186 @@ final class RoomsModel {
     /// A message chosen, or not any more; the first begins the choosing.
     func select(_ message: RoomMessage) {
         guard !isRecalling else { return }
-        if selection == nil { selection = RoomSelection(message) } else { selection?.toggle(message) }
+        if selection == nil { selection = RoomSelection(message) } else { selection?.toggle(message, most: most) }
+        if numbersThere == nil { Task { await lookForNumbers(message.seq) } }
     }
+
+    /// Whether the service gives numbers, asked with one message's.
+    private func lookForNumbers(_ n: Int) async {
+        guard !demo, let id = selected else { return }
+        let at = at(id)
+        // An error says nothing of whether it does.
+        do {
+            let answer = try await client().messageNumbers(in: id, from: nil, after: n - 1, before: n + 1)
+            if still(at) { numbersThere = answer != nil }
+        } catch {}
+    }
+
+    /// The messages on screen to choose among, as they stand one under another.
+    private var choosable: [RoomMessage] { only?.messages ?? rows.map(\.message) }
+
+    /// Everything between the first chosen and this one may be chosen with one press: both are on screen's list, or the
+    /// service can say what is between. Not where the list is narrowed or in another order than the numbers'.
+    func canSelect(to message: RoomMessage) -> Bool {
+        guard !isRecalling, !choosingMore, !message.deleted, let anchor = selection?.anchor, anchor != message.seq else { return false }
+        if only?.messages.contains(where: { $0.seq == anchor }) ?? rows.contains(where: { $0.id == anchor }) { return true }
+        return numbersThere == true && (only != nil || taskFilter == nil && !byLatestReply)
+    }
+
+    /// All from the first one chosen to this one (user #4742, as WeChat does).
+    func select(to message: RoomMessage) {
+        guard canSelect(to: message), let id = selected, let anchor = selection?.anchor else { return }
+        let list = choosable
+        if let a = list.firstIndex(where: { $0.seq == anchor }), let b = list.firstIndex(where: { $0.seq == message.seq }) {
+            let run = list[min(a, b)...max(a, b)].filter { !$0.deleted }
+            choose(run.map(\.seq), known: run)
+            return
+        }
+        let at = at(id), api = client(), round = choosings, view = onlyOpenings, whose = only?.handle, who = only?.member
+        let low = min(anchor, message.seq), high = max(anchor, message.seq)
+        choosingMore = true
+        Task {
+            let answer: Result<RoomSeqs?, Error>
+            do { answer = .success(try await api.messageNumbers(in: id, from: whose, member: who, after: low, before: high)) } catch { answer = .failure(error) }
+            guard still(at), selected == id, choosings == round, onlyOpenings == view else { return }
+            choosingMore = false
+            // The one it runs from was let go meanwhile: it is not what was asked.
+            guard selection?.anchor == anchor else { return }
+            switch answer {
+            case .failure(let error): if !leftOnly(error) { problem = "没有选上：\(Self.say(error))" }
+            case .success(nil): numbersThere = false; problem = Self.noNumbers
+            case .success(let found?):
+                guard found.isWhole else { problem = Self.tooMany(found.total + 2); return }
+                let gone = clearings.upTo(id)
+                choose(([low, high] + found.seqs).filter { !RoomClear.gone($0, gone) }, known: list)
+            }
+        }
+    }
+
+    private func choose(_ seqs: [Int], known: [RoomMessage]) {
+        if let over = selection?.add(seqs, known: known, most: most) { problem = tooMany(over) }
+    }
+
+    private static let noNumbers = "这个群所在那台 Mac 的服务版本较旧，不能选还没加载的消息，请先更新"
+    private static func tooMany(_ n: Int, most: Int = RoomSelection.most) -> String { "一次最多选 \(most) 条，这样会选到 \(n) 条，没有改动" }
+    private func tooMany(_ n: Int) -> String { Self.tooMany(n, most: most) }
+
+    // one member's messages alone (user #4742)
+    /// The member whose messages alone are shown, in place of the talk; nil: the talk.
+    private(set) var only: MemberTalk? {
+        didSet {
+            guard only?.handle != oldValue?.handle else { return }
+            onlyOpenings += 1
+            onlyReading = false
+            onlyFailed = nil
+            selection = nil
+            // Nothing chosen yet, there may be numbers on their way all the same (`Select All`).
+            choosings += 1
+            choosingMore = false
+        }
+    }
+    @ObservationIgnored private var onlyOpenings = 0
+    /// Counts the times its newest page was asked for: an earlier ask's answer, come later, is let go.
+    @ObservationIgnored private var onlyAsks = 0
+    /// A page of earlier ones is on its way.
+    private(set) var onlyReading = false
+    /// Why the last page asked for did not come.
+    private(set) var onlyFailed: String?
+
+    func showOnly(_ handle: String) {
+        guard selected != nil, let room else { return }
+        closeSearch()
+        card = nil
+        only = nil
+        only = MemberTalk(handle, member: room.seat(handle)?.member)
+        Task { await readOnly() }
+    }
+    func closeOnly() { only = nil }
+    /// The name is another member's by now, or nobody's: what is shown and chosen is not of who has it (review #4763).
+    private func leaveOnly(_ why: String) { only = nil; problem = why }
+    /// The service's word that it is (409); the view is left. False: another error.
+    private func leftOnly(_ error: Error) -> Bool {
+        guard only != nil, case DaemonError.http(status: 409, let message) = error else { return false }
+        leaveOnly(message)
+        // Who has the name now is not known here yet: opened again, it is that one.
+        Task { await loadRoom() }
+        return true
+    }
+
+    /// The member's newest messages, and how many there are: as it is opened, and whenever something changed in the room.
+    func readOnly() async {
+        guard !demo, let id = selected, let handle = only?.handle else { return }
+        let who = only?.member
+        onlyAsks += 1
+        let ask = onlyAsks, at = at(id), view = onlyOpenings, api = client()
+        func here() -> Bool { still(at) && selected == id && onlyOpenings == view && onlyAsks == ask }
+        do {
+            // The numbers first: what is said between the two answers is in the page, not taken for deleted.
+            var numbers: RoomSeqs?
+            do { numbers = try await api.messageNumbers(in: id, from: handle, member: who); if here() { numbersThere = numbers != nil } } catch {}
+            let page = try await api.messages(of: handle, member: who, in: id)
+            guard here() else { return }
+            only?.take(newest: page.messages, more: page.more, numbers: numbers)
+            onlyFailed = nil
+            let gone = clearings.upTo(id)
+            only?.leave { RoomClear.gone($0, gone) }
+            if let numbers, numbers.isWhole, let last = numbers.seqs.last ?? selection?.seqs.last, let count = selection?.count, count > 0 {
+                let there = Set(numbers.seqs)
+                selection?.leave { $0 <= last && !there.contains($0) }
+                if selection?.count == 0 { selection = nil }
+            }
+        } catch { if here(), !leftOnly(error) { onlyFailed = Self.say(error) } }
+        // A page whose messages were all deleted shows nothing to reach the next from.
+        if here(), only?.messages.isEmpty == true, only?.more == true { await readOnlyEarlier() }
+    }
+
+    /// The page before those read.
+    func readOnlyEarlier() async {
+        guard !demo, let id = selected, let handle = only?.handle, only?.more == true, !onlyReading else { return }
+        let at = at(id), view = onlyOpenings, api = client(), who = only?.member
+        onlyReading = true
+        defer { if onlyOpenings == view { onlyReading = false } }
+        while let before = only?.oldest, only?.more == true {
+            let had = only?.messages.count
+            do {
+                let page = try await api.messages(of: handle, member: who, before: before, in: id)
+                guard still(at), selected == id, onlyOpenings == view, only?.take(older: page.messages, before: before, more: page.more) == true else { return }
+                onlyFailed = nil
+                let gone = clearings.upTo(id)
+                only?.leave { RoomClear.gone($0, gone) }
+            } catch {
+                if still(at), selected == id, onlyOpenings == view, !leftOnly(error) { onlyFailed = Self.say(error) }
+                return
+            }
+            if only?.messages.count != had { return }
+        }
+    }
+
+    /// All the member said, loaded or not, as of now: what comes after is not among them.
+    func selectAll() {
+        guard !isRecalling, !choosingMore, numbersThere == true, let id = selected, let handle = only?.handle else { return }
+        let at = at(id), api = client(), round = choosings, view = onlyOpenings, who = only?.member
+        choosingMore = true
+        Task {
+            let answer: Result<RoomSeqs?, Error>
+            do { answer = .success(try await api.messageNumbers(in: id, from: handle, member: who)) } catch { answer = .failure(error) }
+            guard still(at), selected == id, choosings == round, onlyOpenings == view else { return }
+            choosingMore = false
+            switch answer {
+            case .failure(let error): if !leftOnly(error) { problem = "没有选上：\(Self.say(error))" }
+            case .success(nil): numbersThere = false; problem = Self.noNumbers
+            case .success(let found?):
+                let gone = clearings.upTo(id), seqs = found.seqs.filter { !RoomClear.gone($0, gone) }
+                guard !seqs.isEmpty, !isRecalling, let only else { return }
+                selection = RoomSelection(all: seqs, total: found.isWhole ? seqs.count : found.total, known: only.messages)
+            }
+        }
+    }
+
+    #if DEBUG
+    /// The design preview's: a member's messages, and those chosen, as they are.
+    func show(demoOnly talk: MemberTalk, chosen: RoomSelection?) { only = talk; numbersThere = true; selection = chosen }
+    #endif
 
     /// The messages chosen deleted in the way asked. Sent once: with no answer it is said so, never sent again.
     func deleteSelected(_ asked: DeletingSelected) {
@@ -1475,7 +1675,7 @@ final class RoomsModel {
             let said = RoomSelection.why(error, asked.way)
             // Refused, nothing done: still chosen, to try again; not those cleared meanwhile.
             var chosen = asked.chosen
-            if said.hasPrefix(RoomSelection.not), roomOpenings == opening, selection == nil, !searching, let room, chosen.follow(room) { selection = chosen }
+            if said.hasPrefix(RoomSelection.not), roomOpenings == opening, onlyOpenings == asked.view, selection == nil, !searching, let room, chosen.follow(room) { selection = chosen }
             return said
         }
         if sent { selection = nil }
@@ -1501,6 +1701,8 @@ final class RoomsModel {
             // Another room is shown by now: told whose it is, and what is said of that one is left.
             if selected == at.room { problem = said } else if let said { problem = "“\(name)”：\(said)" }
             await load()
+            // What was past the room's page may leave its answer as it was: the member's are read again.
+            await readOnly()
         }
         return true
     }

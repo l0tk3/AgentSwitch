@@ -213,13 +213,17 @@ struct RoomRowActions {
     var select: ((RoomMessage) -> Void)?
     /// Several are being chosen: whether this is one of them; nil: they are not.
     var chosen: Bool?
+    /// All from the first one chosen to this one (user #4742); nil: not from here.
+    var selectTo: ((RoomMessage) -> Void)?
+    /// It can be answered from where it stands.
+    var canReply = true
     /// The messages that answer this one (user #554), opened at the side with its topic (user #724).
     var replies: ((Int) -> Void)?
     /// Shown in the side panel of this message's talk: a reply to it is not quoted there (all of them are).
     var threadRoot: Int?
     /// In that panel, said in the room as well: marked so (user #725: 回复和话题如何区分).
     var inRoom = false
-    /// Only this member's messages, in the search.
+    /// Only this member's messages, in the talk's place.
     var onlyFrom: ((String) -> Void)?
     /// A long message opened whole, kept by the page (the table's rows are reused, and its height changes with it);
     /// nil: kept by the row itself.
@@ -229,6 +233,8 @@ struct RoomRowActions {
     var topic: RoomTopicPeek?
     /// Said in a topic and sent to the room as well: the topic's title.
     var fromTopic: String?
+    /// Said in its topic alone, not in the room as well (one member's messages show both).
+    var topicAlone = false
     var openTopic: ((Int) -> Void)?
 
     /// With what shows and opens the files a message comes with: the same in the talk, the search and a topic's panel
@@ -281,7 +287,8 @@ struct RoomMessageRow: View {
             shown.allowsHitTesting(false).padding(.leading, choiceWidth)
                 .overlay {
                     if !message.deleted {
-                        Button { actions.select?(message) } label: {
+                        // With ⇧, all from the first one chosen to this one, as in a list.
+                        Button { if NSEvent.modifierFlags.contains(.shift), let to = actions.selectTo { to(message) } else { actions.select?(message) } } label: {
                             LookChoice(on: chosen, multi: true).foregroundStyle(chosen ? Color.signal : Look.ink2)
                                 .padding(.leading, look.isClassic ? 16 : 10).padding(.top, 9)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -289,8 +296,22 @@ struct RoomMessageRow: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Select #\(message.seq)").accessibilityAddTraits(chosen ? .isSelected : [])
+                        .contextMenu {
+                            // Never empty: a right click on a button without a menu presses it.
+                            if let select = actions.select { Button(chosen ? "Deselect" : "Select") { select(message) } }
+                            if let to = actions.selectTo { Button("Select to Here") { to(message) } }
+                        }
                     }
                 }
+                .overlay(alignment: .topTrailing) {
+                    if hovering, let to = actions.selectTo {
+                        Button { to(message) } label: { BracketLabel(word: "Select to Here").fixedSize() }.buttonStyle(BracketButtonStyle(size: 12))
+                            .background(look.isClassic ? Color.clear : Look.ground)
+                            .padding(.trailing, 14).padding(.top, 5)
+                            .help("从最先选的那条到这一条，全部选上（⇧ 点击也可以）")
+                    }
+                }
+                .onHover { hovering = $0 }
         } else { shown }
     }
 
@@ -324,7 +345,7 @@ struct RoomMessageRow: View {
             VStack(alignment: .leading, spacing: classic ? 3 : 2) {
                 if let quoted, !tight { quote(quoted).padding(.bottom, classic ? 3 : 0) }
                 if !row.continues { head(seat) }
-                if let from = actions.fromTopic { RoomFromTopicLine(title: from) { actions.openTopic?(message.topic ?? message.seq) } }
+                if let from = actions.fromTopic { RoomFromTopicLine(title: from, also: !actions.topicAlone) { actions.openTopic?(message.topic ?? message.seq) } }
                 // Classic (user #487: 每个人的消息分界区分度太低): what a message says, with its files, on a round block of
                 // its own, as wide as it is — the user's own on the accent's tint.
                 HStack(alignment: .bottom, spacing: 8) {
@@ -401,16 +422,16 @@ struct RoomMessageRow: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if hovering {
+            if hovering, actions.chosen == nil {
                 HStack(spacing: look.isClassic ? 8 : 4) {
                     Text(verbatim: "#\(message.seq)").mono(11).foregroundStyle(Look.faint).monospacedDigit()
                         .padding(.trailing, look.isClassic ? 0 : 4)
-                    Button { actions.reply(message.seq) } label: {
+                    if actions.canReply { Button { actions.reply(message.seq) } label: {
                         LookGlyph(glyph: "↩", symbol: "arrowshape.turn.up.left", size: 13)
                             .frame(width: look.isClassic ? nil : 20, height: look.isClassic ? nil : 20)
                             .contentShape(Rectangle())
                     }
-                        .buttonStyle(.plain).foregroundStyle(Look.ink2).help("Reply")
+                        .buttonStyle(.plain).foregroundStyle(Look.ink2).help("Reply") }
                     // Its talk at the side, not in the room's (user #568).
                     if let openTopic = actions.openTopic, !message.deleted {
                         Button { openTopic(message.topic ?? message.seq) } label: {
@@ -428,7 +449,7 @@ struct RoomMessageRow: View {
         .onHover { hovering = $0 }
         .contextMenu {
             if !message.deleted {
-                Button("Reply") { actions.reply(message.seq) }
+                if actions.canReply { Button("Reply") { actions.reply(message.seq) } }
                 if let openTopic = actions.openTopic { Button("Reply in Topic") { openTopic(message.topic ?? message.seq) } }
                 if row.answers > 0, let replies = actions.replies { Button("Show \(row.answers) Repl\(row.answers == 1 ? "y" : "ies")") { replies(message.seq) } }
                 if let onlyFrom = actions.onlyFrom { Button("Only Messages from \(message.from == Room.you ? youWord : "@" + message.from)") { onlyFrom(message.from) } }
@@ -985,6 +1006,7 @@ struct RoomMemberCard: View {
     /// Its avatar chosen (one for each look).
     var avatar: (() -> Void)? = nil
     /// The mark of its last rewind seen; its files put back to before it (退代码, user #290).
+    var messages: (() -> Void)? = nil
     var rewindSeen: (() -> Void)? = nil
     var filesBack: (() -> Void)? = nil
     /// `Continue As` (user #503): the profiles its session could go on under, and going on under one; empty: none.
@@ -1146,6 +1168,7 @@ struct RoomMemberCard: View {
                     }
                     .padding(.top, 6)
                 }
+                if let messages { wide("Show Messages", fill: true, help: "只看这个成员在群里发的消息。", action: messages).padding(.top, 6) }
                 if renaming {
                     HStack(spacing: 6) {
                         RoomField(prompt: "New name in this room", text: $newName, submit: { if !newName.trimmingCharacters(in: .whitespaces).isEmpty { rename(newName) } })
@@ -1165,6 +1188,7 @@ struct RoomMemberCard: View {
                 .padding(.top, 10)
             } else {
                 Text("已离开房间。").font(.system(size: 12)).foregroundStyle(Look.faint)
+                if let messages { wide("Show Messages", help: "只看这个成员在群里发的消息。", action: messages).padding(.top, 8) }
             }
         }
         .padding(.horizontal, 14)

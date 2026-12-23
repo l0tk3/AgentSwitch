@@ -87,4 +87,58 @@ final class RoomSelectionTests: XCTestCase {
         XCTAssertFalse(lost.hasPrefix(RoomSelection.not))
         XCTAssertFalse(RoomSelection.unsure.hasPrefix(RoomSelection.not))
     }
+
+    // by their numbers alone (user #4742)
+
+    func testNumbersNeverLoadedCountAsHadByAll() throws {
+        let r = try room()
+        var s = chosen([1], in: r)
+        XCTAssertEqual(s.ways(in: r), [.delete])
+        XCTAssertNil(s.add([7, 8], most: 5000))
+        XCTAssertEqual(s.seqs, [1, 7, 8])
+        XCTAssertEqual(s.ways(in: r), [.delete, .tell, .rewind])
+        XCTAssertTrue(s.says(.tell, in: r).hasSuffix("会发一句，让已收到的成员忽略它们。"))
+        XCTAssertTrue(s.says(.rewind, in: r).contains("碰到过它们的成员都会退回。每个成员退到"))
+        XCTAssertEqual(s.add(100...5100, most: 5000), 5004)
+        XCTAssertEqual(s.count, 3, "nothing is changed when it would be too many")
+        s.leave { $0 > 1 }
+        XCTAssertEqual(s.ways(in: r), [.delete])
+    }
+
+    func testTheNumbersAsked() async throws {
+        let t = StubTransport { _ in (200, #"{"seqs":[2,3],"total":9}"#) }
+        let api = DaemonClient(port: 4711, transport: t)
+        let got = try await api.messageNumbers(in: "r", from: "alpha", before: 9)
+        XCTAssertEqual(got, RoomSeqs(seqs: [2, 3], total: 9))
+        XCTAssertEqual(got?.isWhole, false)
+        _ = try await api.messageNumbers(in: "r", from: nil, after: 1, before: 4)
+        XCTAssertEqual(t.requests.map { $0.url?.query }, ["from=alpha&before=9", "main=1&after=1&before=4"])
+        for body in ["404 Not Found", #"{"error":"not found"}"#] {
+            let old = DaemonClient(port: 4711, transport: StubTransport { _ in (404, body) })
+            let none = try await old.messageNumbers(in: "r", from: nil)
+            XCTAssertNil(none)
+        }
+        let dissolved = DaemonClient(port: 4711, transport: StubTransport { _ in (404, #"{"error":"没有这个房间"}"#) })
+        do { _ = try await dissolved.messageNumbers(in: "r", from: nil); XCTFail("the room is gone, the service is not old") } catch {}
+    }
+
+    func testAMembersPages() {
+        func m(_ n: Int, deleted: Bool = false) -> RoomMessage { RoomMessage(seq: n, from: "alpha", text: "x", deleted: deleted) }
+        var t = MemberTalk("alpha")
+        t.take(newest: [m(9), m(8, deleted: true), m(7)], more: true, numbers: nil)
+        XCTAssertEqual(t.messages.map(\.seq), [7, 9])
+        XCTAssertFalse(t.take(older: [m(3)], before: 8, more: true), "not the page before what is here")
+        XCTAssertTrue(t.take(older: [m(5), m(4)], before: 7, more: false))
+        // Deleted since, the numbers say; the ones before those given say nothing.
+        t.take(newest: [m(10), m(9), m(7)], more: true, numbers: RoomSeqs(seqs: [5, 7, 9, 10], total: 5))
+        XCTAssertEqual(t.messages.map(\.seq), [4, 5, 7, 9, 10])
+        t.take(newest: [m(10), m(9), m(7)], more: true, numbers: RoomSeqs(seqs: [5, 7, 9, 10], total: 4))
+        XCTAssertEqual(t.messages.map(\.seq), [5, 7, 9, 10])
+        XCTAssertFalse(t.more)
+        // More than a page said since: what is between is not here, nor is what was before it.
+        t.take(newest: [m(30), m(29)], more: true, numbers: nil)
+        XCTAssertEqual(t.messages.map(\.seq), [29, 30])
+        XCTAssertTrue(t.more)
+        XCTAssertEqual(t.oldest, 29)
+    }
 }
