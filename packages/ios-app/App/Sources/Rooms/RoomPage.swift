@@ -2165,32 +2165,57 @@ struct RoomMentionPicker: View {
     let pick: (String) -> Void
     @Environment(\.interfaceLook) private var look
 
+    /// More than five rows scrolls in a ~5.5-row window (peeking the next row) so a long room stays above the keyboard (user #4995).
+    private static let maxUnscrolledRows = 5
+    private static let maxListHeight: CGFloat = 220
+
     var body: some View {
         VStack(spacing: 0) {
             Text("只有被 @ 的成员会被唤醒").mono(11).foregroundStyle(Theme.inkDim)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.top, 7).padding(.bottom, 3)
-            ForEach(offers.suffix(6), id: \.self) { handle in
-                let seat = seats.first { $0.handle == handle }
-                Button { pick(handle) } label: {
-                    HStack(spacing: 10) {
-                        if handle == RoomSeat.all { Color.clear.frame(width: 10, height: 10) } else { SeatStateMark(state: seat?.state, mark: seat?.mark).frame(width: 10) }
-                        if handle == RoomSeat.all { Color.clear.frame(width: 20, height: 20) } else { RoomFaceView(seat: seat, handle: handle, side: 20) }
-                        Text("@\(handle)").font(.system(size: 14, weight: .semibold, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Theme.ink)
-                        about(seat, all: handle == RoomSeat.all)
-                            .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                        Spacer(minLength: 0)
-                        if let color = seat?.card?.color { ProfileDot(color: color) }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.top, 7).padding(.bottom, 5)
+            HairRule()
+            if offers.count > Self.maxUnscrolledRows {
+                ScrollView {
+                    rows
                 }
-                .buttonStyle(.plain)
-                if handle != offers.suffix(6).last { HairRule() }
+                .defaultScrollAnchor(.bottom)
+                .scrollIndicators(.visible)
+                .frame(height: Self.maxListHeight)
+            } else {
+                rows
             }
         }
         .grounded(Theme.panel, radius: Theme.Radius.card)
+        .clipShape(RoundedRectangle(cornerRadius: look.isClassic ? Theme.Radius.card : 0, style: .continuous))
         .framed(look.isClassic ? Theme.line : Theme.ink, radius: Theme.Radius.card)
+    }
+
+    private var rows: some View {
+        VStack(spacing: 0) {
+            ForEach(offers, id: \.self) { handle in
+                row(handle)
+                if handle != offers.last { HairRule() }
+            }
+        }
+    }
+
+    private func row(_ handle: String) -> some View {
+        let seat = seats.first { $0.handle == handle }
+        return Button { pick(handle) } label: {
+            HStack(spacing: 10) {
+                if handle == RoomSeat.all { Color.clear.frame(width: 10, height: 10) } else { SeatStateMark(state: seat?.state, mark: seat?.mark).frame(width: 10) }
+                if handle == RoomSeat.all { Color.clear.frame(width: 20, height: 20) } else { RoomFaceView(seat: seat, handle: handle, side: 20) }
+                Text("@\(handle)").font(.system(size: 14, weight: .semibold, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Theme.ink)
+                about(seat, all: handle == RoomSeat.all)
+                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+                if let color = seat?.card?.color { ProfileDot(color: color) }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     /// Its agent and state; before the agent, why a message would wait (its reason alone, amber where it is the user's to
