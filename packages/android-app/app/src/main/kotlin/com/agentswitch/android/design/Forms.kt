@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBars
@@ -263,6 +264,7 @@ fun BarBack(onClick: () -> Unit, word: String = "Back", showWord: Boolean = true
 }
 
 /** A page of grouped rows under a bar, scrolling, clear of the system's bars and the keyboard. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun FormPage(
     title: String,
@@ -271,14 +273,30 @@ fun FormPage(
     trailing: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val spec = rememberRowInSight()
     Column(modifier.fillMaxSize().background(Theme.base)) {
         NavBar(title, leading = leading, trailing = trailing)
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides spec) { Column(
+            // The keyboard takes from what scrolls, not from what is in it: a field under it comes up over it, the words
+            // beside it (`Save`) with it (lead #4789).
+            Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())
                 .windowInsetsPadding(WindowInsets.safeDrawing.excludeTop())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             content = content,
-        )
+        ) }
+    }
+}
+
+/** A field brought over the keyboard comes with the rest of its row under it, not by its line of text alone. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun rememberRowInSight(): androidx.compose.foundation.gestures.BringIntoViewSpec {
+    val under = with(androidx.compose.ui.platform.LocalDensity.current) { 20.dp.toPx() }
+    return androidx.compose.runtime.remember(under) {
+        object : androidx.compose.foundation.gestures.BringIntoViewSpec {
+            override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float =
+                super.calculateScrollDistance(offset, if (size + under <= containerSize) size + under else size, containerSize)
+        }
     }
 }
 
