@@ -202,6 +202,16 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     // Told by the answer to the clearing itself, or by the list: at once, not at the page's next read.
     val clearedHere = app.rooms.clearedUpTo(id)
     LaunchedEffect(clearedHere) { if (!model.past) model.cleared(clearedHere) }
+    // One member's messages (user #4742), asked for on its card, which may be over a topic's page: what is over this goes.
+    val only = model.only
+    LaunchedEffect(only) { if (only != null) { menu = null; nav.backTo("room:$id") } }
+    // Its newest read again as something is said or done in the room.
+    LaunchedEffect(only, detail?.room?.lastSeq, deed?.running, app.api) { while (only != null && !only.refresh(app.api)) delay(3_000) }
+    // Whether numbers can be asked for: known before it is offered.
+    LaunchedEffect(only != null || model.picks != null, app.api) {
+        while ((only != null || model.picks != null) && app.api != null && model.numbers == null) { model.askNumbers(app.api); if (model.numbers == null) delay(3_000) }
+    }
+    val spot = remember(id) { TimelineSpot() }
     // How large the files the messages come with are is what the shared folder's list says: read when there are such
     // files, and again when a message brings another.
     val shared = remember(detail?.messages, detail?.folder) {
@@ -218,6 +228,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
 
     /** `@name` put at the end of what is being written. */
     fun mention(handle: String) {
+        model.lookAt(null)
         model.draft = RoomMentions.added(model.draft, handle) ?: return
         runCatching { focus.requestFocus() }
     }
@@ -239,7 +250,9 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             when (val went = model.go(api, seq, app.rooms.demoTopics[id]?.values?.flatten().orEmpty())) {
                 is RoomPageModel.Went.Topic -> topic(went.n, at = seq)
                 is RoomPageModel.Went.Said -> app.banner = went.words
-                RoomPageModel.Went.Here, RoomPageModel.Went.Late -> Unit
+                // Shown in the room's talk.
+                RoomPageModel.Went.Here -> model.lookAt(null)
+                RoomPageModel.Went.Late -> Unit
             }
         }
     }
@@ -442,23 +455,26 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             else d.says?.let { CarryBanner(Carrying(it, failed = d.failed)) { app.rooms.deeds.putAway(id) } }
         }
         ErrorText(model.error, { model.error = null }, Modifier.padding(horizontal = Theme.Space.l, vertical = 6.dp))
+        if (only != null) OnlyBanner(model, only, all = { scope.launch { model.selectAll(app.api)?.let { app.banner = it } } }) { model.lookAt(null) }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (!classic) Scanlines(Modifier.fillMaxSize())
             // `#1572` in what is said, a link to it (lead #4183).
             val known = remember(detail?.room?.lastSeq, model.shown, model.clearedUpTo) { detail?.let { d -> RoomRefs.Known(d.room.lastSeq, model.shown.filter { it.deleted }.map { it.seq }.toSet(), model.clearedUpTo) } }
             if (detail != null) RoomRefTaps(known, ::jump) {
-                Timeline(
+                androidx.compose.runtime.key(only) { Timeline(
+                    only, if (only == null) spot else remember { TimelineSpot() },
                     // The user's own face opens the choice of their avatar (the Mac's, user #495); another's, its card.
-                    detail, model, openCard = { if (it == RoomSeat.you) nav.present("roomavatar:$id:you") { RoomAvatarSheet(model, RoomSeat.you) } else members(it) }, reply = { model.replyTo = it; runCatching { focus.requestFocus() } },
-                    mention = ::mention, showMenu = { menu = it }, jump = ::jump, older = { scope.launch { model.loadOlder(app.api) } },
+                    detail, model, openCard = { if (it == RoomSeat.you) nav.present("roomavatar:$id:you") { RoomAvatarSheet(model, RoomSeat.you) } else members(it) }, reply = { model.lookAt(null); model.replyTo = it; runCatching { focus.requestFocus() } },
+                    mention = ::mention, showMenu = { menu = it }, jump = ::jump, older = { scope.launch { if (only != null) only.older(app.api) else model.loadOlder(app.api) } },
                     openTopic = { topic(it) },
-                )
+                ) }
             }
         }
         if (detail != null) {
-            if (model.picks != null) PickBar(model, deed) else RoomWriter(model, detail, focus) { model.send(app.rooms, app.api) }
+            if (model.picks != null) PickBar(model, deed) else if (only == null) RoomWriter(model, detail, focus) { model.send(app.rooms, app.api) }
         }
     }
+    com.agentswitch.android.PageBackHandler(only != null) { model.lookAt(null) }
     com.agentswitch.android.PageBackHandler(model.picks != null) { model.select(null) }
     PixelBoxEffect(menu, { menu = null }) { it }
     PixelBoxEffect(moving, { moving = false }) {
@@ -490,7 +506,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         )
         if (kind != null) return@PixelBoxEffect PixelBox(
             head = kind.word, tone = PixelBox.Tone.Red, cancel = "取消",
-            message = RoomPicks.asks(kind, going.size, asking.back), actions = listOf(action(kind)),
+            message = RoomPicks.asks(kind, asking.seqs.size, asking.back, asking.total, unread = asking.seqs.size - going.size), actions = listOf(action(kind)),
         )
         val m = going.first()
         val toMembers = RoomPicks.offers(RoomDeedKind.Tell, going, asking.back)
@@ -512,6 +528,8 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
 @Composable
 private fun PickBar(model: RoomPageModel, deed: RoomDeed?) {
     val picked = model.picked
+    val chosen = model.chosen
+    val unread = chosen.size - picked.size
     val back = model.detail?.let { RoomPicks.takenBack(it, picked) }.orEmpty()
     val running = deed?.takeIf { it.running }
     Column(Modifier.fillMaxWidth().background(Theme.base)) {
@@ -521,17 +539,37 @@ private fun PickBar(model: RoomPageModel, deed: RoomDeed?) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("已选 ${picked.size} 条", Modifier.weight(1f), color = Theme.ink, style = plain(14, FontWeight.SemiBold), maxLines = 1)
+                Text("已选 ${chosen.size} 条", Modifier.weight(1f), color = Theme.ink, style = plain(14, FontWeight.SemiBold), maxLines = 1)
+                if (model.gathering) BrailleSpinner(color = Theme.secondaryInk)
                 BarWord("取消", { model.select(null) })
             }
             // One under another where the text is large: each word whole.
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (kind in listOf(RoomDeedKind.Delete, RoomDeedKind.Tell, RoomDeedKind.Recall)) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (running?.kind == kind) BrailleSpinner(color = Theme.secondaryInk)
-                    SquareButton(kind.word, { model.ask(picked, kind) }, destructive = true, expand = false, enabled = running == null && RoomPicks.offers(kind, picked, back))
+                    SquareButton(kind.word, { model.askChosen(chosen, kind) }, destructive = true, expand = false, enabled = running == null && RoomPicks.offers(kind, picked, back, unread))
                 }
             }
+            if (chosen.size > RoomPicks.most) Text(RoomPicks.tooManyToRecall, color = Theme.secondaryInk, style = plain(12))
         }
+    }
+}
+
+/** Whose messages alone are shown (user #4742), at the top while they are: 全选 of them, and out again. */
+@Composable
+private fun OnlyBanner(model: RoomPageModel, only: RoomOnly, all: () -> Unit, leave: () -> Unit) {
+    val classic = LocalLook.current.isClassic
+    Column(Modifier.fillMaxWidth().background(Theme.signal.copy(alpha = 0.12f))) {
+        Row(Modifier.fillMaxWidth().padding(start = Theme.Space.l, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (only.from == RoomSeat.you) "只看我的消息" else "只看 @${only.from} 的消息", Modifier.weight(1f),
+                color = Theme.ink, style = plain(14, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            // Not from a service that has no numbers to give (lead #4744).
+            if (model.numbers == true) BarWord("全选", all, enabled = !model.gathering && only.messages.any(RoomPicks::can), color = if (classic) Theme.signal else Theme.ink)
+            BarWord("退出", leave, color = if (classic) Theme.signal else Theme.ink)
+        }
+        HairRule()
     }
 }
 
@@ -640,33 +678,42 @@ private fun EndedBanner(text: String, word: String, failed: String?, enabled: Bo
     }
 }
 
+/** Where the room's talk was left as one member's messages were shown in its place: found there again. */
+private class TimelineSpot {
+    val list = androidx.compose.foundation.lazy.LazyListState()
+
+    /** The last message it was brought to, or left behind for. */
+    var last: Int? = null
+}
+
+/** [only]: one member's messages (user #4742) in place of the room's talk. */
 @Composable
 private fun Timeline(
-    detail: RoomDetail, model: RoomPageModel, openCard: (String) -> Unit, reply: (Int) -> Unit, mention: (String) -> Unit,
+    only: RoomOnly?, spot: TimelineSpot, detail: RoomDetail, model: RoomPageModel, openCard: (String) -> Unit, reply: (Int) -> Unit, mention: (String) -> Unit,
     showMenu: (PixelBox) -> Unit, jump: (Int) -> Unit, older: () -> Unit, openTopic: (Int) -> Unit,
 ) {
     val app = LocalAppModel.current
-    val shown = model.shown
+    val shown = only?.messages ?: model.shown
     val rows = remember(shown, model.allMessages, detail.topics) {
         val made = RoomRow.rows(shown, topics = detail.topics).map { r -> if (r.quoted == null && r.message.replyTo != null) r.copy(quoted = model.message(r.message.replyTo!!)) else r }
         // A message after a closed topic's one line, or one sent from a topic, starts with its own head (user #568).
         made.mapIndexed { i, r ->
             val after = made.getOrNull(i - 1)?.message
-            if (r.continues && (r.message.alsoRoom || (after != null && detail.topic(after.seq)?.closed != null))) r.copy(continues = false) else r
+            if (r.continues && (r.message.alsoRoom || (after != null && detail.topic(after.seq)?.closed != null) || (only != null && after?.topic != r.message.topic))) r.copy(continues = false) else r
         }
     }
     val handles = remember(detail.seats) { RoomText.handles(detail.seats) }
     // What the user sent here that the Mac has not said back yet, at the end (batch2-send.md); gone once the page has it.
     val outgoing by LocalAppModel.current.rooms.outbox.items.collectAsState()
     val had = remember(model.allMessages) { RoomOutgoing.numbers(model.allMessages) }
-    val pending = remember(outgoing, had) { outgoing.filter { it.room == model.id && it.inRoom && it.cid !in had } }
+    val pending = remember(outgoing, had) { if (only != null) emptyList() else outgoing.filter { it.room == model.id && it.inRoom && it.cid !in had } }
     val endAt = rows.size + pending.size + 1
-    val state = rememberLazyListState()
+    val state = spot.list
     val last = shown.lastOrNull()?.seq
     val scope = rememberCoroutineScope()
     // The reader is at the end (2026-11-24, user: 应该加一个回到底部的按钮): `↓ Latest` is away. `unseen`: a message
     // came while they read further up, and they were left where they were. As on a terminal's record.
-    var atEnd by remember { mutableStateOf(true) }
+    var atEnd by remember { mutableStateOf(!state.canScrollForward) }
     var unseen by remember { mutableStateOf(false) }
     LaunchedEffect(state) {
         snapshotFlow { state.isScrollInProgress to !state.canScrollForward }.collect { (moving, end) ->
@@ -675,7 +722,8 @@ private fun Timeline(
     }
     // The newest is at the bottom, and stays in sight as more come while the reader is there; the user's own always.
     LaunchedEffect(last) {
-        if (rows.isEmpty()) return@LaunchedEffect
+        if (rows.isEmpty() || spot.last == last) return@LaunchedEffect
+        spot.last = last
         if (atEnd || shown.lastOrNull()?.from == RoomSeat.you) state.scrollToItem(endAt) else unseen = true
     }
     // Less room for them (the bar under those being chosen, a line at the top, the keyboard): the end stays in sight.
@@ -721,9 +769,11 @@ private fun Timeline(
         LazyColumn(Modifier.fillMaxSize(), state = state) {
             item("begin") {
                 when {
-                    model.atBeginning -> RoomBeginning(detail)
-                    else -> Box(Modifier.fillMaxWidth().padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                        if (model.loadingOlder) BrailleSpinner(color = Theme.secondaryInk)
+                    only != null && (!only.read || only.atBeginning) -> OnlyBeginning(only)
+                    only == null && model.atBeginning -> RoomBeginning(detail)
+                    else -> Column(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        only?.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = Theme.failed, style = plain(13)) }
+                        if (only?.loadingOlder ?: model.loadingOlder) BrailleSpinner(color = Theme.secondaryInk)
                         else SquareButton("更早的消息", older, expand = false)
                     }
                 }
@@ -733,13 +783,36 @@ private fun Timeline(
                     row, detail, model, handles, showTask = true,
                     forMe = RoomSeat.you in row.message.to && row.message.seq > (model.seenAtOpen ?: Int.MAX_VALUE),
                     openCard = openCard, reply = { reply(row.message.seq) }, mention = mention, showMenu = showMenu, jump = jump,
-                    openTopic = openTopic, among = shown,
+                    openTopic = openTopic, among = shown, only = only != null,
                 ) }
                 val picks = model.picks
-                if (picks == null) one() else PickRow(row.message, row.message.seq in picks, { if (!model.toggle(row.message.seq)) app.banner = "一次最多选 ${RoomPicks.most} 条" }, one)
+                if (picks == null) one() else PickRow(row.message, row.message.seq in picks, { if (!model.toggle(row.message.seq)) app.banner = "一次最多选 ${model.mostPicks} 条" }, one)
             }
             items(pending, key = { "out:" + it.cid }) { PendingRow(it, detail, handles, edit = { o -> model.edit(app.rooms, o) }, showMenu) }
             item("end") { Spacer(Modifier.height(10.dp)) }
+        }
+        // 选到这里 (user #4742, 参照微信): once the first chosen is out of sight, at the edge away from it.
+        val can = remember(shown) { shown.filter(RoomPicks::can).mapTo(HashSet()) { it.seq } }
+        val offered by remember(state, can, model) {
+            androidx.compose.runtime.derivedStateOf {
+                val picks = model.picks ?: return@derivedStateOf null
+                val info = state.layoutInfo
+                val seen = info.visibleItemsInfo.filter { it.key is Int }
+                val whole = seen.filter { it.offset >= info.viewportStartOffset && it.offset + it.size <= info.viewportEndOffset }.map { it.key as Int }.filter { it in can }
+                val all = seen.map { it.key as Int }
+                RoomPicks.reach(model.firstPick, all, whole.ifEmpty { all.filter { it in can } }, picks)
+            }
+        }
+        offered?.let { to ->
+            // Over what is not on the phone it takes the numbers of it, which an older service does not give.
+            if (model.numbers == true || shown.any { it.seq == model.firstPick }) Box(
+                // At the side: the button for older messages is in the middle at the top.
+                Modifier.align(if (to.up) Alignment.TopEnd else Alignment.BottomCenter).padding(10.dp)
+                    .grounded(Theme.panel, 20.dp).framed(Theme.signal, 20.dp)
+                    .clickable(enabled = !model.gathering, role = Role.Button) { scope.launch { model.selectTo(app.api, to.seq)?.let { app.banner = it } } }
+                    .padding(horizontal = 18.dp).heightIn(min = 44.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text(if (to.up) "↑ 选到这里" else "↓ 选到这里", color = Theme.signal, style = plain(14, FontWeight.SemiBold), maxLines = 1) }
         }
         if (!atEnd) {
             // The round ↓ at the bottom right (the design's): the newest; amber-free, the accent when something came.
@@ -753,6 +826,19 @@ private fun Timeline(
                     .size(40.dp),
                 contentAlignment = Alignment.Center,
             ) { Text("↓", color = if (unseen) Theme.signal else Theme.ink, style = mono(16, FontWeight.Bold)) }
+        }
+    }
+}
+
+/** The top of one member's messages: being read, why not, or that there are none before. */
+@Composable
+private fun OnlyBeginning(only: RoomOnly) {
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 18.dp), contentAlignment = Alignment.Center) {
+        val why = only.error
+        when {
+            why != null -> Text(why, color = Theme.failed, style = plain(13))
+            !only.read -> BrailleSpinner(color = Theme.secondaryInk)
+            else -> Text(if (only.messages.isEmpty()) "没有消息" else "前面没有了", color = Theme.inkDim, style = plain(13))
         }
     }
 }
@@ -806,6 +892,8 @@ internal fun MessageRow(
     openTopic: (Int) -> Unit = {}, inTopic: Boolean = false, threadRoot: Int? = null, inRoom: Boolean = false,
     /** The messages on its page: their pictures are paged through from one of its. */
     among: List<RoomMessage>,
+    /** Among one member's messages alone (user #4742): each said whole, and one from a topic with which topic. */
+    only: Boolean = false,
 ) {
     val classic = LocalLook.current.isClassic
     val nav = LocalNav.current
@@ -830,7 +918,7 @@ internal fun MessageRow(
         }
         // A closed topic is one line in the room's talk, with what it came to (phones.md §3, README C).
         val topic = if (inTopic) null else detail.topic(m.seq)
-        if (topic?.closed != null) {
+        if (topic?.closed != null && !only) {
             TopicClosedLine(topic) { openTopic(m.seq) }
             return@Column
         }
@@ -849,11 +937,13 @@ internal fun MessageRow(
                         // A long press: answer it, name who said it, take its words, delete it (asks first). A deleted
                         // one has nothing left to do.
                         if (!m.deleted) showMenu(PixelBox(anchor = bounds, cancel = null, width = if (inTopic) PixelBox.menuWidth else 200.dp, actions = listOfNotNull(
-                            if (inTopic) null else PixelBox.Action("Reply") { reply() },
+                            if (inTopic || (m.topic != null && !m.alsoRoom)) null else PixelBox.Action("Reply") { reply() },
                             // Answered in its topic (phones.md §5); one sent from a topic opens that topic.
                             if (inTopic) null else PixelBox.Action("在话题里回复") { openTopic(m.topic ?: RoomTopicWords.root(m.seq, detail.topics) { n -> model.message(n) }) },
                             if (!inTopic && m.from != RoomSeat.you && seat?.here == true) PixelBox.Action("Mention") { mention(m.from) } else null,
                             PixelBox.Action("Copy", icon = "doc.on.clipboard") { clipboard.setText(AnnotatedString(m.text)) },
+                            // What this one said, alone (user #4742).
+                            if (inTopic || only) null else PixelBox.Action(if (m.from == RoomSeat.you) "只看我的消息" else "只看 TA 的消息") { model.lookAt(m.from) },
                             // Several to delete or recall together (user #4561); neither while that is being done.
                             if (inTopic || deeds.running(model.id)) null else PixelBox.Action("Select") { model.select(m.seq) },
                             if (inTopic || deeds.running(model.id)) null else PixelBox.Action("删除消息…", PixelBox.Action.Role.Destructive, icon = "trash") { model.ask(listOf(m)) },
@@ -866,7 +956,7 @@ internal fun MessageRow(
             if (forMe) Box(Modifier.matchParentSize()) { Box(Modifier.width(3.dp).fillMaxHeight().background(Theme.waiting)) }
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = if (row.continues) 1.dp else 10.dp, bottom = 3.dp)) {
                 // Sent from a topic to the room too (phones.md §4): `回复了话题「…」` above it; a tap opens the topic.
-                if (!inTopic && m.alsoRoom) m.topic?.let { n -> TopicFromLine(n, model.message(n)) { openTopic(n) } }
+                if (!inTopic && (m.alsoRoom || only)) m.topic?.let { n -> TopicFromLine(n, model.message(n)) { openTopic(n) } }
                 // The message it answers, in one line above the head (Discord's): who said it and how it began; a tap goes there.
                 // In a message's panel its answers are not quoted (user #724): all of them answer it.
                 if (m.replyTo == null || m.replyTo != threadRoot) {

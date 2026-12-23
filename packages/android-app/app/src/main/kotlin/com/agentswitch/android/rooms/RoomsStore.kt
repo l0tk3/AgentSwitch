@@ -40,6 +40,7 @@ import com.agentswitch.kit.api.room
 import com.agentswitch.kit.api.roomAttention
 import com.agentswitch.kit.api.roomAvatars
 import com.agentswitch.kit.api.roomMessages
+import com.agentswitch.kit.api.roomNumbers
 import com.agentswitch.kit.api.roomFiles
 import com.agentswitch.kit.api.rooms
 import com.agentswitch.kit.api.say
@@ -643,6 +644,15 @@ class RoomPageModel(
     var allMessages: List<RoomMessage> by mutableStateOf(emptyList())
         private set
 
+    // Before the messages a sample room opens with are kept: that reads both.
+    /** One member's messages alone, shown in place of the room's talk (user #4742); null: the room's. */
+    var only: RoomOnly? by mutableStateOf(null)
+        private set
+
+    /** Its messages up to this were cleared (Clear Messages, user #4555), as far as the page knows; null: never. */
+    var clearedUpTo: Int? by mutableStateOf(null)
+        private set
+
     init { detail?.messages?.let { keep(it) } }
 
     /** The room's first message is among them: the room's beginning is shown above it. */
@@ -659,7 +669,7 @@ class RoomPageModel(
     val shown: List<RoomMessage> get() = allMessages
 
     /** A message by its number, wherever the page has it. */
-    fun message(seq: Int): RoomMessage? = kept[seq]
+    fun message(seq: Int): RoomMessage? = kept[seq] ?: only?.message(seq)
 
     private fun keep(messages: List<RoomMessage>) {
         if (messages.isEmpty()) return
@@ -668,6 +678,7 @@ class RoomPageModel(
         for (m in messages) if ((m.topic == null || m.alsoRoom) && !RoomClear.gone(m.seq, clearedUpTo)) next[m.seq] = m
         kept = next
         allMessages = next.values.toList()
+        only?.heard(messages)
     }
 
     /** The page above the oldest the page has. */
@@ -978,34 +989,55 @@ class RoomPageModel(
         if (missed.isNotEmpty() && !past) error = missed.joinToString("\n")
     }
 
+    /** 只看 TA 的消息, or ([from] null) the room's talk again. What was chosen was chosen in the other view. */
+    fun lookAt(from: String?) {
+        if (only?.from == from) return
+        only = from?.let { RoomOnly(this, it) }
+        select(null)
+        asking = null
+    }
+
     /**
      * What the user is asked about before it is done to these messages (none: Clear Messages), as they were when it was
      * asked, and how far the room was cleared then ([upTo]): a yes is to that only. [kind]: null for one message's menu,
      * whose box has the kinds; what was pressed under the several chosen.
      */
     class Asking(
+        /** Those of [seqs] the phone has. */
         val messages: List<RoomMessage>, val kind: RoomDeedKind?, /** The members a recall takes back. */ val back: List<String>,
-        val upTo: Int?,
+        val upTo: Int?, /** What a yes is to, all of it. */ val seqs: List<Int> = messages.map { it.seq },
+        /** How many there are to choose, when 全选 could not take them all. */ val total: Int? = null,
     )
 
     /** One message's `删除消息…` (its kind chosen in the box), or what was pressed under several chosen; null: nothing. */
     var asking: Asking? by mutableStateOf(null)
 
-    /**
-     * [messages] as they were drawn when it was pressed. Under the several chosen ([kind]) they are to be the ones chosen
-     * now: chosen otherwise since and not drawn yet, nothing is asked (review #4647).
-     */
+    /** [messages] as they were drawn when it was pressed; with a [kind], the several chosen ([askChosen]). */
     fun ask(messages: List<RoomMessage>, kind: RoomDeedKind? = null) {
+        if (kind != null) return askChosen(messages.map { it.seq }, kind)
         cleared(clearedElsewhere())
-        if (messages.isEmpty() || !stands(messages, kind)) return
-        asking = Asking(messages, kind, detail?.let { RoomPicks.takenBack(it, messages) }.orEmpty(), clearedUpTo)
+        if (messages.isEmpty() || messages.any { !there(it.seq) }) return
+        asking = Asking(messages, null, detail?.let { RoomPicks.takenBack(it, messages) }.orEmpty(), clearedUpTo)
     }
 
-    /** Whether these are still what it is about: the ones chosen, or the one of the menu, there still. */
-    private fun stands(messages: List<RoomMessage>, kind: RoomDeedKind?): Boolean = when (kind) {
+    /**
+     * What was pressed under the several chosen, [drawn] as they were then. They are to be the ones chosen now: chosen
+     * otherwise since and not drawn yet, nothing is asked (review #4647).
+     */
+    fun askChosen(drawn: List<Int>, kind: RoomDeedKind) {
+        cleared(clearedElsewhere())
+        if (drawn.isEmpty() || drawn != chosen || (kind == RoomDeedKind.Recall && drawn.size > RoomPicks.most)) return
+        val here = picked
+        asking = Asking(here, kind, detail?.let { RoomPicks.takenBack(it, here) }.orEmpty(), clearedUpTo, drawn, allOf)
+    }
+
+    private fun there(seq: Int): Boolean = message(seq)?.let(RoomPicks::can) == true
+
+    /** Whether what was asked about is still what it is about: the ones chosen, or the one of the menu, there still. */
+    private fun stands(asked: Asking): Boolean = when (asked.kind) {
         RoomDeedKind.Clear -> true
-        null -> messages.all { m -> kept[m.seq]?.let(RoomPicks::can) == true }
-        else -> messages.map { it.seq } == picked.map { it.seq }
+        null -> asked.seqs.all(::there)
+        else -> asked.seqs == chosen
     }
 
     /** `Clear Messages…`: the box that asks. */
@@ -1014,24 +1046,118 @@ class RoomPageModel(
         asking = Asking(emptyList(), RoomDeedKind.Clear, emptyList(), clearedUpTo)
     }
 
-    /** The messages chosen after `Select` (user #4561), by number; null: none are being chosen. */
+    /**
+     * The messages chosen after `Select` (user #4561), by number, in the order they were chosen; null: none are being
+     * chosen. Not all of them are on the phone: 全选 and 选到这里 take numbers alone (user #4742).
+     */
     var picks: Set<Int>? by mutableStateOf(null)
         private set
 
-    /** The chosen that can still be: one deleted meanwhile, here or elsewhere, is not among them. */
-    val picked: List<RoomMessage> get() = picks.orEmpty().sorted().mapNotNull { kept[it] }.filter(RoomPicks::can)
+    /** The chosen that can still be, oldest first: one known to be deleted meanwhile is not among them. */
+    val chosen: List<Int> get() = picks.orEmpty().filter { message(it)?.let(RoomPicks::can) != false }.sorted()
 
-    fun select(first: Int?) { picks = first?.let { setOf(it) } }
+    /** Those of them the phone has. */
+    val picked: List<RoomMessage> get() = chosen.mapNotNull(::message)
+
+    /** The first chosen: 选到这里 goes from it. */
+    val firstPick: Int? get() = picks?.firstOrNull()
+
+    /** The service gives numbers alone ([roomNumbers]), and deletes as many at once; null: not known yet. */
+    var numbers: Boolean? by mutableStateOf(null)
+        private set
+
+    /** The most that can be chosen here. */
+    val mostPicks: Int get() = if (numbers == true) RoomPicks.mostDeleted else RoomPicks.most
+
+    /** How many there were at 全选, when more than were given. */
+    private var allOf: Int? = null
+
+    /** Numbers are being asked for. */
+    var gathering: Boolean by mutableStateOf(false)
+        private set
+
+    /** Counts the changes of the choice: numbers asked for before one are not added to what was chosen since. */
+    private var choice = 0
+
+    private fun choose(next: Set<Int>?) { choice += 1; gathering = false; picks = next }
+
+    fun select(first: Int?) { allOf = null; choose(first?.let { setOf(it) }) }
 
     /** Chosen or not any more; false when as many as go at once are. */
     fun toggle(seq: Int): Boolean {
         val now = picks ?: return true
-        if (seq in now) { picks = now - seq; return true }
+        if (seq in now) { choose(now - seq); return true }
         // Those gone since are not counted.
-        val live = picked.mapTo(HashSet()) { it.seq }
-        if (live.size >= RoomPicks.most) return false
-        picks = live + seq
+        val live = chosen.toSet().let { l -> now.filterTo(LinkedHashSet()) { it in l } }
+        if (live.size >= mostPicks) return false
+        choose(live + seq)
         return true
+    }
+
+    /** Asked as the choice begins, and as one member's messages are shown: what can be offered is known by then. */
+    suspend fun askNumbers(api: AgentSwitchAPI?) {
+        if (api == null || past || numbers != null) return
+        // Before #1 there is none: the answer is empty, or that there is no such thing to ask.
+        val known = try { api.roomNumbers(id, before = 1) != null } catch (e: CancellationException) { throw e } catch (_: Exception) { return }
+        if (!past && numbers == null) numbers = known
+    }
+
+    /** 全选 of the member shown (user #4742): its messages by now, not those that come after. What to say; null: nothing. */
+    suspend fun selectAll(api: AgentSwitchAPI?): String? {
+        val view = only ?: return null
+        return gather(api, { it.roomNumbers(id, from = view.from) }) { got ->
+            val all = got.seqs.filterNot { RoomClear.gone(it, clearedUpTo) }
+            if (all.isEmpty()) return@gather "没有可以选的消息"
+            choose(LinkedHashSet(all))
+            allOf = got.total.takeIf { it > got.seqs.size }
+            null
+        }
+    }
+
+    /**
+     * 选到这里 (user #4742, 参照微信): all from the first chosen to [to] in what is shown, both among them; what lies
+     * between and is not on the phone by its number. What to say; null: nothing.
+     */
+    suspend fun selectTo(api: AgentSwitchAPI?, to: Int): String? {
+        val now = picks ?: return null
+        val first = firstPick ?: return null
+        val view = only
+        val shown = view?.messages ?: allMessages
+        val low = minOf(first, to); val high = maxOf(first, to)
+        fun add(between: List<Int>): String? {
+            val next = LinkedHashSet(now)
+            next += (listOf(low) + between + high).filter { !RoomClear.gone(it, clearedUpTo) && message(it)?.let(RoomPicks::can) != false }
+            if (next.size > mostPicks) return "一次最多选 $mostPicks 条，选到这里有 ${next.size} 条"
+            choose(next)
+            allOf = null
+            return null
+        }
+        if (shown.any { it.seq == low } && shown.any { it.seq == high }) return add(shown.map { it.seq }.filter { it in low + 1 until high })
+        return gather(api, { it.roomNumbers(id, from = view?.from, main = view == null, after = low, before = high) }) { got ->
+            if (got.total > got.seqs.size) "一次最多选 $mostPicks 条，选到这里有 ${got.total + 2} 条" else add(got.seqs)
+        }
+    }
+
+    /** Numbers asked for, and taken only while the choice, the view and the Mac are the ones they were asked for. */
+    private suspend fun gather(api: AgentSwitchAPI?, ask: suspend (AgentSwitchAPI) -> com.agentswitch.kit.api.RoomNumbers?, take: (com.agentswitch.kit.api.RoomNumbers) -> String?): String? {
+        if (api == null || gathering || elsewhere()) return null
+        choice += 1
+        val mine = choice
+        gathering = true
+        try {
+            val got = ask(api)
+            if (past || mine != choice) return null
+            cleared(clearedElsewhere())
+            if (mine != choice) return null
+            if (got == null) { numbers = false; return "这个群所在那台 Mac 的服务版本较旧，请先更新" }
+            return take(got)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return if (past || mine != choice) null else "没能选上：${e.message ?: e.javaClass.simpleName}"
+        } finally {
+            if (mine == choice) gathering = false
+        }
     }
 
     /**
@@ -1043,8 +1169,8 @@ class RoomPageModel(
         asking = null
         if (api == null || elsewhere()) return
         cleared(clearedElsewhere())
-        if (asked.upTo != clearedUpTo || !stands(asked.messages, asked.kind)) return
-        deeds.start(api, id, kind, asked.messages.map { it.seq }, after = asked.upTo ?: 0)
+        if (asked.upTo != clearedUpTo || !stands(asked)) return
+        deeds.start(api, id, kind, asked.seqs, after = asked.upTo ?: 0)
     }
 
     private var deedSeen = 0L
@@ -1057,8 +1183,9 @@ class RoomPageModel(
         if (deed.running || deed.n <= deedSeen || past) return
         deedSeen = deed.n
         if (deed.done) {
-            picks = null
+            select(null)
             keep(deed.seqs.mapNotNull { kept[it]?.asDeleted() })
+            only?.deleted(deed.seqs)
         }
         reads.again()
         reads.forget()
@@ -1067,10 +1194,6 @@ class RoomPageModel(
 
     /** Whether message [n] is cleared, by the latest known here or from the list: asked as an answer comes. */
     internal fun goneNow(n: Int): Boolean { cleared(clearedElsewhere()); return RoomClear.gone(n, clearedUpTo) }
-
-    /** Its messages up to this were cleared (Clear Messages, user #4555), as far as the page knows; null: never. */
-    var clearedUpTo: Int? by mutableStateOf(null)
-        private set
 
     /**
      * The room's messages up to [upTo] were cleared, here or on another device: they go from the page at once, with what
@@ -1092,7 +1215,9 @@ class RoomPageModel(
         if (gone(following)) following = null
         // Asked of what was there before: a yes would be to something else now.
         asking = null
-        picks = picks?.filterNot { gone(it) }?.toSet()?.ifEmpty { null }
+        only?.cleared(upTo)
+        allOf = null
+        choose(picks?.filterNotTo(LinkedHashSet()) { gone(it) }?.ifEmpty { null })
         // The next read is whole: it is what is kept for the next time the room is opened (ResponseCache).
         reads.again()
         reads.forget()

@@ -129,18 +129,41 @@ data class RoomRecalled(val back: List<String> = emptyList(), val missed: List<R
 
 /** Several of a room's messages chosen (user #4561): what may be done with them, and what the user is asked first. */
 object RoomPicks {
-    /** The most the service takes at once. */
+    /** The most taken back at once; and deleted, by a service from before [roomNumbers]. */
     const val most = 200
+
+    /** The most deleted at once, and the most numbers given, by a service with [roomNumbers] (user #4742). */
+    const val mostDeleted = 5000
+
+    /** Why the button is off with more than [most] chosen. */
+    const val tooManyToRecall = "超过 $most 条不能撤回，只能删除"
 
     /** One that can be chosen: not deleted. */
     fun can(m: RoomMessage): Boolean = !m.deleted
 
-    /** [back]: who a recall of them takes back ([takenBack]): one nobody was named in may have been read all the same. */
-    fun offers(kind: RoomDeedKind, messages: List<RoomMessage>, back: List<String>): Boolean = when (kind) {
+    /**
+     * [back]: who a recall of them takes back ([takenBack]): one nobody was named in may have been read all the same.
+     * [unread]: how many more are chosen by their numbers alone, not on the phone: whom they reached is not known here.
+     */
+    fun offers(kind: RoomDeedKind, messages: List<RoomMessage>, back: List<String>, unread: Int = 0): Boolean = when (kind) {
         RoomDeedKind.Clear -> false
-        RoomDeedKind.Delete -> messages.isNotEmpty()
-        RoomDeedKind.Tell -> messages.any { m -> m.to.any { it != RoomSeat.you } }
-        RoomDeedKind.Recall -> back.isNotEmpty() || messages.any { it.recallable }
+        RoomDeedKind.Delete -> messages.size + unread > 0
+        RoomDeedKind.Tell -> unread > 0 || messages.any { m -> m.to.any { it != RoomSeat.you } }
+        RoomDeedKind.Recall -> messages.size + unread <= most && (unread > 0 || back.isNotEmpty() || messages.any { it.recallable })
+    }
+
+    /** Where `选到这里` takes the choice to: that message, and whether it is above the first chosen. */
+    data class Reach(val seq: Int, val up: Boolean)
+
+    /**
+     * `选到这里` (user #4742): offered once the first chosen ([first]) is out of sight, for the message at the far edge
+     * of what is seen. [seen]: the numbers in sight, oldest first; [whole]: those of them wholly so that can be chosen.
+     */
+    fun reach(first: Int?, seen: List<Int>, whole: List<Int>, chosen: Set<Int>): Reach? {
+        if (first == null || seen.isEmpty() || first in seen.first()..seen.last()) return null
+        val up = first > seen.last()
+        val to = (if (up) whole.firstOrNull() else whole.lastOrNull()) ?: return null
+        return if (to in chosen) null else Reach(to, up)
     }
 
     /**
@@ -164,15 +187,21 @@ object RoomPicks {
     /** Who goes back, said in the box that asks about one message too; null: nobody. */
     fun goBack(who: List<String>): String? = if (who.isEmpty()) null else "会退回：${names(who)}。"
 
-    fun asks(kind: RoomDeedKind, count: Int, who: List<String>): String {
+    /**
+     * [total]: how many there are, when more than go at once: the newest are the ones chosen. [unread]: how many of the
+     * [count] are not on the phone: whom they reached is not among [who].
+     */
+    fun asks(kind: RoomDeedKind, count: Int, who: List<String>, total: Int? = null, unread: Int = 0): String {
+        val most = total?.takeIf { it > mostDeleted }?.let { "一共有 $it 条，一次最多 $mostDeleted 条，全选只选了最新的 $mostDeleted 条。" }.orEmpty()
         val gone = "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到"
         return when (kind) {
             RoomDeedKind.Clear -> RoomClear.says
-            RoomDeedKind.Delete -> "删除选中的 $count 条？$gone；已经收到的成员看过了，删不掉它记得的内容。"
-            RoomDeedKind.Tell -> "删除选中的 $count 条？$gone；已经收到的成员会收到一句，让它忽略这些消息。"
+            RoomDeedKind.Delete -> most + "删除选中的 $count 条？$gone；已经收到的成员看过了，删不掉它记得的内容。"
+            RoomDeedKind.Tell -> most + "删除选中的 $count 条？$gone；已经收到的成员会收到一句，让它忽略这些消息。"
             RoomDeedKind.Recall -> "撤回选中的 $count 条？先全部删掉，" +
-                (if (who.isEmpty()) "没有成员需要退回。"
-                else "再让 ${names(who)} 一个一个退回：每个只退一次，退到它最早碰到其中一条之前，之后没选中的消息会重新送给它。只退对话，它改过的文件不动；退不回的，看过这些消息的会收到一句让它忽略。可能要几十秒。")
+                (if (who.isEmpty() && unread == 0) "没有成员需要退回。"
+                else "再让 ${if (who.isEmpty()) "说过或收到它们的成员" else names(who)} 一个一个退回：每个只退一次，退到它最早碰到其中一条之前，之后没选中的消息会重新送给它。只退对话，它改过的文件不动；退不回的，看过这些消息的会收到一句让它忽略。可能要几十秒。" +
+                    (if (unread > 0 && who.isNotEmpty()) "其中 $unread 条没加载到手机上，说过或收到它们的成员也会退回。" else ""))
         }
     }
 }
@@ -187,7 +216,34 @@ suspend fun AgentSwitchAPI.clearRoom(room: String, after: Int): RoomCleared? =
 
 /** Several messages deleted at once, all or none (user #4561); `tell`: those who had them are told to leave them aside. */
 suspend fun AgentSwitchAPI.deleteRoomMessages(room: String, seqs: List<Int>, tell: Boolean = false): RoomMessageDeleted =
-    post(listOf("rooms", room, "messages", "delete"), DeleteManyBody(seqs, tell = if (tell) true else null), DeleteManyBody.serializer(), RoomMessageDeleted.serializer())
+    perform("POST", listOf("rooms", room, "messages", "delete"), emptyList(),
+        com.agentswitch.kit.support.KitJson.encodeToString(DeleteManyBody.serializer(), DeleteManyBody(seqs, tell = if (tell) true else null)).toByteArray(),
+        // Thousands are written one by one there.
+        RoomMessageDeleted.serializer(), timeout = kotlin.time.Duration.parse("60s"))
+
+/** [seqs]: the numbers, oldest first, no deleted one among them; [total] more than there are of them: the newest are given. */
+@Serializable data class RoomNumbers(val seqs: List<Int> = emptyList(), val total: Int = 0)
+
+/**
+ * The numbers alone, to choose what is not on the phone (user #4742): one member's ([from]), or the room's own talk
+ * ([main]), between [after] and [before], neither among them. Null: a service from before it.
+ */
+suspend fun AgentSwitchAPI.roomNumbers(room: String, from: String? = null, main: Boolean = false, after: Int? = null, before: Int? = null): RoomNumbers? = try {
+    get(listOf("rooms", room, "messages", "numbers"), RoomNumbers.serializer(), listOfNotNull(
+        from?.let { URLQueryItem("from", it) },
+        if (main) URLQueryItem("main", "1") else null,
+        after?.let { URLQueryItem("after", it.toString()) },
+        before?.let { URLQueryItem("before", it.toString()) },
+    ), alone = true)
+} catch (e: APIError.Http) {
+    if (e.status == 403 || (e.status == 404 && (e.detail.isBlank() || e.detail.equals("not found", ignoreCase = true)))) null else throw e
+}
+
+/** One member's messages (user #4742), said in topics too: the newest [limit], or those before [before]; oldest first. */
+suspend fun AgentSwitchAPI.roomMessagesOf(from: String, room: String, before: Int? = null, limit: Int): List<RoomMessage> =
+    get(listOf("rooms", room, "messages"), RoomMessagePage.serializer(), listOfNotNull(
+        URLQueryItem("from", from), before?.let { URLQueryItem("before", it.toString()) }, URLQueryItem("limit", limit.toString()),
+    ), alone = true).messages.sortedBy { it.seq }
 
 @Serializable private class ClearBody(val after: Int)
 @Serializable private class ClearReply(val cleared: RoomCleared? = null)

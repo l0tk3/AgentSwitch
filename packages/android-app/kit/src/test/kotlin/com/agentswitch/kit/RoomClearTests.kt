@@ -119,4 +119,19 @@ class RoomClearTests {
         assertFalse(known.has(40))
         assertTrue(known.has(41))
     }
+
+    /** 选到这里 (user #4742): once the first chosen is out of sight, for the message at the edge away from it. */
+    @Test
+    fun toHereIsOfferedAwayFromTheFirstChosen() {
+        val picks = com.agentswitch.kit.api.RoomPicks
+        assertNull(picks.reach(null, listOf(1, 2), listOf(1, 2), emptySet()))
+        assertNull(picks.reach(5, listOf(4, 5, 6), listOf(4, 5, 6), setOf(5)))
+        assertEquals(com.agentswitch.kit.api.RoomPicks.Reach(2, up = true), picks.reach(9, listOf(1, 2, 3), listOf(2, 3), setOf(9)))
+        assertEquals(com.agentswitch.kit.api.RoomPicks.Reach(8, up = false), picks.reach(1, listOf(7, 8, 9), listOf(7, 8), setOf(1)))
+        assertNull(picks.reach(9, listOf(1, 2, 3), listOf(2, 3), setOf(9, 2)))
+        assertNull(picks.reach(9, listOf(1), emptyList(), setOf(9)))
+        assertTrue("一共有 6000 条" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Delete, 5000, emptyList(), total = 6000))
+        assertFalse("一共有" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Delete, 5000, emptyList(), total = 5000))
+        assertTrue("其中 3 条没加载到手机上" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Recall, 5, listOf("web"), unread = 3))
+    }
 }

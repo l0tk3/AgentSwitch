@@ -195,8 +195,16 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
         }
     }
     FormPage("@$handle", leading = { BarBack(back, "Members") }) {
+        // What it said alone (user #4742); one that left, too.
+        @Composable fun only() = FormSection {
+            FormRow(first = true, onClick = { close(); model.lookAt(handle) }) {
+                Text("只看 TA 的消息", Modifier.weight(1f), color = Theme.ink, style = plain(16))
+                Text("›", color = Theme.inkDim, style = plain(18))
+            }
+        }
         if (seat == null) {
             Text("这个成员已不在房间里。", Modifier.padding(Theme.Space.l), color = Theme.secondaryInk, style = plain(15))
+            only()
             return@FormPage
         }
         FormSection {
@@ -208,6 +216,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, back: () -> Unit,
             }
             model.error?.let { FormRow { Text(it, Modifier.weight(1f), color = Theme.failed, style = plain(13)) } }
         }
+        only()
         val gone = seat.left != null
         // Brought with the room from another node (user #328): no session here, nothing to resume; one is given below.
         val brought = seat.waitsForSession
