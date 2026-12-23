@@ -879,8 +879,11 @@ class RoomPageModel(
         allMessages = emptyList()
     }
 
-    suspend fun refresh(api: AgentSwitchAPI?) {
-        if (api == null || gone || past) return
+    suspend fun refresh(api: AgentSwitchAPI?) { read(api) }
+
+    /** [refresh]; whether this very read was answered, and taken. */
+    private suspend fun read(api: AgentSwitchAPI?): Boolean {
+        if (api == null || gone || past) return false
         cleared(clearedElsewhere())
         // The room as it was last time, while this read is on its way (ResponseCache).
         if (detail == null) api.cached(listOf("rooms", id), RoomDetail.serializer())?.let {
@@ -890,6 +893,7 @@ class RoomPageModel(
             reads.known(it.first.messages)
         }
         // Only what is new, now and then whole (batch2-item5.md); exactly as many new as come at most: whole at once.
+        var answered = false
         for (turn in 0..2) {
             val ask = reads.next()
             val askedAt = System.nanoTime()
@@ -898,23 +902,23 @@ class RoomPageModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: APIError.Http) {
-                if (past) return
+                if (past) return false
                 // A later read's answer taken already (review #2755, #2760): this one's failure is not the page's.
-                if (!reads.failed(ask)) return
+                if (!reads.failed(ask)) return false
                 if (e.status == 404) gone = true else error = e.message
-                return
+                return false
             } catch (e: Exception) {
-                if (past || !reads.failed(ask)) return
+                if (past || !reads.failed(ask)) return false
                 error = e.message ?: e.javaClass.simpleName
-                return
+                return false
             }
             // Another Mac was chosen while it was asked: what is said of clearings and sent messages by now is that one's
             // (review #4613). And a clearing the list told of meanwhile stands over this answer.
-            if (past) return
+            if (past) return false
             cleared(clearedElsewhere())
             when (val take = reads.took(ask, fresh, detail)) {
                 // Late: nothing, not even the error cleared nor the room marked read.
-                RoomReads.Take.Late -> return
+                RoomReads.Take.Late -> return false
                 RoomReads.Take.Same -> Unit
                 is RoomReads.Take.Again -> {
                     // Not late: what came holds the user's own too, Sending… until said.
@@ -935,7 +939,7 @@ class RoomPageModel(
                         val room = take.detail.current()
                         if (renamed(room)) anew(room, emptyList())
                         reads.again(); reads.forget()
-                        return
+                        return false
                     }
                     clearedBy(take.detail)
                     val room = take.detail.current()
@@ -956,10 +960,12 @@ class RoomPageModel(
                 }
             }
             detail?.let { seatsRead(it.seats, askedAt) }
+            answered = true
             break
         }
         error = null
         markRead(api)
+        return answered
     }
 
     /** A clearing first heard of in what was read of the room: taken here, and told to the list. */
@@ -1053,6 +1059,8 @@ class RoomPageModel(
             if (nobodys && drawn != round && !past) tell("群里有成员换了人或改了名，请重新打开")
             if (done != true) return null
             if (!nobodys) return shown
+            // Not read: not asked by the name alone once more.
+            if (detail?.seat(handle)?.member == null) break
         }
         error = "群成员的信息还没读到，等刷新完再试"
         return null
@@ -1060,10 +1068,21 @@ class RoomPageModel(
 
     /**
      * The yes to what was [shown]: those files, that member's, from that time it was taken back (lead #4820). True: its
-     * page is over, done or no longer so; false: it may be tried again.
+     * page is over, done or no longer so; false: it may be tried again. Shown by an older service, which says not whose
+     * they are, the room is read whole first: the Mac may be updated, and the name another's, since (lead #4860).
      */
-    suspend fun putFilesBack(api: AgentSwitchAPI?, drawn: Int, handle: String, shown: com.agentswitch.kit.api.RewindPreview, force: Boolean): Boolean =
-        ofThen(api, drawn) { it.putRewindFiles(handle, id, force, shown.member, shown.rewound) } != false
+    suspend fun putFilesBack(api: AgentSwitchAPI?, drawn: Int, handle: String, shown: com.agentswitch.kit.api.RewindPreview, force: Boolean): Boolean {
+        if (shown.member == null && drawn == round && api != null && !elsewhere()) {
+            reads.again()
+            reads.forget()
+            val answered = read(api)
+            if (past) return true
+            if (drawn != round) { tell("群里有成员换了人或改了名，请重新打开"); return true }
+            if (!answered) { tell("没能确认群成员，文件没有动，稍后再试"); return false }
+            if (detail?.seat(handle)?.member != null) { tell("这台 Mac 的服务刚更新过，文件没有动，请重新打开 Rewind Files"); return true }
+        }
+        return ofThen(api, drawn) { it.putRewindFiles(handle, id, force, shown.member, shown.rewound) } != false
+    }
 
     /** [run]; null when the Mac said that what it was of is not so any more (409): told why, and the room read again. */
     private suspend fun ofThen(api: AgentSwitchAPI?, drawn: Int, work: suspend (AgentSwitchAPI) -> Unit): Boolean? {

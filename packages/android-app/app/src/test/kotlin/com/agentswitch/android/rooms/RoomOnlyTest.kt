@@ -637,7 +637,31 @@ class RoomOnlyTest {
                 assertEquals(listOf("", "member=A"), mac.asked.filter { "/rewind/files" in it }.map { it.substringAfter('?', "") })
             } else assertNull(shown, now)
             if (now == "another") assertEquals(1, told.size)
-            if (now == "offline") assertTrue(model.error != null)
+            if (now == "offline") { assertTrue(model.error != null); assertEquals(1, mac.asked.count { "/rewind/files" in it }) }
+        }
+    }
+
+    /** Lead #4860: a card an older service opened: the room is read again before anything is put back. */
+    @Test
+    fun filesShownByAnOlderServiceGoBackOnlyOnceTheRoomIsReadAgain() = runBlocking {
+        val before = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
+        val shown = com.agentswitch.kit.api.RewindPreview(listOf(com.agentswitch.kit.api.RewindFile("m-7")))
+        for (now in listOf("old", "same", "another", "another time", "another terminal", "offline")) for (force in listOf(false, true)) {
+            val mac = Mac(100); val api = api(mac); mac.seats = before
+            val model = RoomPageModel("r"); val told = mutableListOf<String>(); model.tell = { told += it }
+            model.refresh(api); val drawn = model.round
+            when (now) {
+                "same" -> mac.seats = """[{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
+                "another" -> mac.seats = """[{"handle":"web","terminal":"t2","joinedAt":3,"member":"B"}]"""
+                "another time" -> mac.seats = """[{"handle":"web","terminal":"t1","joinedAt":3,"member":"B"}]"""
+                "another terminal" -> mac.seats = """[{"handle":"web","terminal":"t2","joinedAt":1,"member":"B"}]"""
+                "offline" -> mac.answers = 0
+            }
+            val over = model.putFilesBack(api, drawn, "web", shown, force)
+            assertEquals(if (now == "old") listOf(7L) else emptyList(), mac.back, now)
+            assertEquals(if (now == "old") 0 else 1, told.size, now)
+            // Not read: the page stays, to be tried again.
+            assertEquals(now != "offline", over, now)
         }
     }
 
