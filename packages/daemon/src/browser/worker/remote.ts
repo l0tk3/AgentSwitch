@@ -70,6 +70,15 @@ export class BrowserWorker {
   readonly engine: AgentEngine = (opts) => this.connect().engine(opts);
 
   /** Closes what runs there (for `ms` at most), then ends the process and waits for it to exit, an earlier one that
+   *  let go of its channel with it; unlike `stop`, leaves the worker ready to start a fresh process on the next launch
+   *  or agent connection (engine switch: docs/browser-v0.md §10, #1368 step 2). */
+  async recycle(ms: number = this.opts.stopMs ?? STOP_MS): Promise<void> {
+    const link = this.link;
+    this.link = null;
+    await Promise.all([link?.stop(ms), ...[...this.leaving].map((gone) => gone.peer.close())]);
+  }
+
+  /** Closes what runs there (for `ms` at most), then ends the process and waits for it to exit, an earlier one that
    *  let go of its channel with it; nothing starts it again. Every call under way there is given up (a browser still
    *  starting among them). */
   async stop(ms: number = this.opts.stopMs ?? STOP_MS): Promise<void> {

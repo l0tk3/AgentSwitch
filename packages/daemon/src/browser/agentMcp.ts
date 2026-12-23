@@ -17,9 +17,9 @@
  *  logs as it runs otherwise grows the service without end.
  *
  *  Each connection talks MCP over an in-memory transport; its workspace root and output folder are the private folder
- *  agents.ts gives it. Playwright MCP's per-connection listener for unhandled rejections (it would hand the daemon's own
- *  to the agent, and keep a real one from stopping the daemon) is taken off as it is added; rejections from Playwright's
- *  code (a refused download it tries to save) are logged instead. */
+ *  agents.ts gives it. Unhandled rejections belong to the browser's own process (worker/main.ts): Playwright's own
+ *  (a refused download it tries to save) are logged, anything else exits the worker process rather than touching the
+ *  service. */
 
 import { playwrightInUse } from "./engine/loader.js";
 import { EventEmitter } from "node:events";
@@ -289,12 +289,8 @@ class MemoryTransport {
   deliver(message: JsonRpcMessage): void { this.onmessage?.(message); }
 }
 
-// ---- unhandled rejections while agents are connected
+// ---- unhandled rejections in the browser's own process (worker/main.ts; #1368 step 2)
 
-let connections = 0;
-let logRejection: (line: string) => void = console.error;
-/** Playwright MCP's context listener (it collects every unhandled rejection of the process for its next answer). */
-const isMcpListener = (listener: unknown): boolean => typeof listener === "function" && String(listener).includes("_pendingUnhandledRejections");
 type ErrorClass = abstract new (...args: never[]) => Error;
 let playwrightError: { readonly dir: string; readonly known: ErrorClass | null } | null = null;
 /** Playwright's own error class (what a refused download's `saveAs` rejects with; its stack points at the caller). */
@@ -309,38 +305,22 @@ function playwrightErrorClass(): ErrorClass | null {
   playwrightError = { dir: copy.dir, known };
   return known;
 }
-const fromPlaywright = (reason: unknown): boolean => {
+
+export function isPlaywrightRejection(reason: unknown): boolean {
   if (!(reason instanceof Error)) return false;
   const known = playwrightErrorClass();
   return (known !== null && reason instanceof known) || /[\\/]playwright-core[\\/]/.test(reason.stack ?? "");
-};
-
-function onNewListener(event: string | symbol, listener: unknown): void {
-  // Added right after this event: taken off before any rejection is reported (that happens after the microtasks).
-  if (event === "unhandledRejection" && isMcpListener(listener)) queueMicrotask(() => process.removeListener("unhandledRejection", listener as () => void));
 }
 
-function onRejection(reason: unknown): void {
-  if (fromPlaywright(reason)) { logRejection(`browser: Playwright MCP: ${String((reason as Error).message).split("\n")[0]}`); return; }
-  // Not Playwright's: as Node does when nobody listens.
-  process.nextTick(() => { throw reason; });
-}
-
-function guardRejections(log: (line: string) => void): () => void {
-  logRejection = log;
-  if (connections++ === 0) {
-    process.on("newListener", onNewListener);
-    process.on("unhandledRejection", onRejection);
+/** Handles an unhandled rejection inside the browser worker process: Playwright's own are logged so the worker keeps
+ *  serving; anything else logs and triggers `onFatal` (exiting the worker so the service starts a fresh one next time). */
+export function handleWorkerRejection(reason: unknown, log: (line: string) => void = console.error, onFatal: () => void = () => process.exit(1)): void {
+  if (isPlaywrightRejection(reason)) {
+    log(`browser: Playwright MCP: ${String((reason as Error).message).split("\n")[0]}`);
+    return;
   }
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    if (--connections === 0) {
-      process.removeListener("newListener", onNewListener);
-      process.removeListener("unhandledRejection", onRejection);
-    }
-  };
+  log(`browser process: unhandled rejection: ${String((reason as Error)?.stack ?? reason)}`);
+  onFatal();
 }
 
 /** The engine agents.ts runs each agent connection on. Holds are followed from now on, for every agent tab, whether
@@ -348,7 +328,6 @@ function guardRejections(log: (line: string) => void): () => void {
 export function playwrightEngine(host: AgentContextHost, log: (line: string) => void = console.error, traffic: HeldTraffic = new HeldTraffic(host, { log })): AgentEngine {
   return async ({ owner, outputDir, send }): Promise<EngineConnection> => {
     const mcp = mcpTools();
-    const release = guardRejections(log);
     const context = new AgentContext(host, owner, (page) => mcp.Tab.forPage(page), traffic);
     let server: McpServer;
     const transport = new MemoryTransport(send);
@@ -357,7 +336,6 @@ export function playwrightEngine(host: AgentContextHost, log: (line: string) => 
       await server.connect(transport);
     } catch (err) {
       context.dispose();
-      release();
       throw err;
     }
     return {
@@ -368,7 +346,7 @@ export function playwrightEngine(host: AgentContextHost, log: (line: string) => 
       settle: () => context.settle(),
       bodiless: (tab) => context.bodiless(tab),
       close: async () => {
-        try { await server.close(); } finally { context.dispose(); release(); }
+        try { await server.close(); } finally { context.dispose(); }
       },
     };
   };

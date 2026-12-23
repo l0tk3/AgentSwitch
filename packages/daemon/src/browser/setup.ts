@@ -56,6 +56,9 @@ export type SharedBrowser = {
    *  then its own process (waited for until it has exited, a browser still starting given up with it), then the
    *  forwarder. About 15 s at the very most. */
   readonly shutdown: () => Promise<void>;
+  /** Restarts the browser's worker process cleanly (stopping the current one so the next launch starts a fresh process
+   *  loading only the switched Playwright copy; #1368 step 2). Absent when running on an in-process fake driver. */
+  readonly recycle?: () => Promise<void>;
   /** The fingerprint Camoufox is started with and the proxy its traffic leaves through (§7.2 第 5 条). */
   readonly identity: BrowserIdentity;
 };
@@ -184,6 +187,7 @@ export function sharedBrowser(opts: SharedBrowserOptions): SharedBrowser {
     windows: () => chosen?.engine() === "camoufox" && opts.headless === false,
     visible: () => opts.headless === false && (chosen?.engine() === "camoufox" || !!opts.own),
     shutdown: () => closing ??= shutdown(),
+    ...(worker ? { recycle: () => worker.recycle(Math.min(LATE_STOP_MS, opts.closeMs ?? CLOSE_MS)) } : {}),
     identity,
     servers: () => listLocalServers({ ports: opts.ownPorts(), pid: process.pid, home: userHome }, ...(opts.exec ? [opts.exec] : [])),
   };

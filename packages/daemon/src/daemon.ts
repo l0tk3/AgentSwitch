@@ -434,9 +434,15 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // A new engine is switched to with the browser stopped, which then comes back with its tabs (docs/browser-v0.md §7.2 第 6 条).
   // The profiles' own browsers run on the same copy: stopped with it, back with their tabs after.
   if (browser && engineKit) {
-    const hosts = () => [browser.host, ...(profileBrowsers?.keys() ?? []).flatMap((key) => { const b = profileBrowsers?.get(key); return b ? [b.host] : []; })];
-    engineKit.aroundSwitch((apply) => hosts().reduceRight<() => Promise<void>>((inner, host) => () => host.restart(inner), async () => { apply(); })());
-    engineKit.idleWhen(() => hosts().every((host) => host.list().length === 0));
+    const browsers = () => [browser, ...(profileBrowsers?.keys() ?? []).flatMap((key) => { const b = profileBrowsers?.get(key); return b ? [b] : []; })];
+    engineKit.aroundSwitch((apply) => {
+      const list = browsers();
+      return list.reduceRight<() => Promise<void>>((inner, b) => () => b.host.restart(inner), async () => {
+        await Promise.all(list.map((b) => b.recycle?.()));
+        apply();
+      })();
+    });
+    engineKit.idleWhen(() => browsers().every((b) => b.host.list().length === 0));
   }
   // The terminals' agents use it through the agent bridge (docs/terminal-v0.md §3; with no gate in front since
   // 2026-10-08, docs/profiles-v0.md §8): a session of their own per terminal, ended with the program; the terminal's

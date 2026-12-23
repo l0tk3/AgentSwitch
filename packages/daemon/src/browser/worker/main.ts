@@ -6,7 +6,7 @@
  *  Playwright is loaded here and nowhere in the service. When the service goes (its channel closes), what runs here is
  *  closed and the process ends. */
 
-import { playwrightEngine } from "../agentMcp.js";
+import { handleWorkerRejection, playwrightEngine } from "../agentMcp.js";
 import { camoufoxDriver } from "../camoufoxDriver.js";
 import type { BrowserDriver } from "../driver.js";
 import { engineSelfCheck } from "../engine/selfCheck.js";
@@ -59,6 +59,7 @@ if (process.argv[2] === "check") {
   serveCheck(peer);
   peer.onClose(leave);
 } else {
+  process.on("unhandledRejection", (reason) => handleWorkerRejection(reason, log, () => process.exit(1)));
   const served = serveBrowser(peer, { driver: driverFor, engine: (tabs) => playwrightEngine(tabs, log), log });
   peer.onClose(() => { leave(); void served.stop().finally(() => process.exit(0)); });
 }

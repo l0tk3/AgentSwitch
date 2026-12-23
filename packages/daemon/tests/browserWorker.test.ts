@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { handleWorkerRejection } from "../src/browser/agentMcp.js";
 import { BrowserAgents, type AgentEngine, type EngineConnection, type EngineOptions, type JsonRpcMessage } from "../src/browser/agents.js";
 import { bundledPlaywright, playwrightIn } from "../src/browser/engine/loader.js";
 import { BrowserHost } from "../src/browser/host.js";
@@ -632,4 +633,55 @@ describe("the real process", () => {
       .toEqual({ ok: false, reason: "自检未通过：4 秒内没有做完。" });
     await vi.waitFor(() => expect(alive(loadedBy(late))).toBe(false), { timeout: 5_000 });
   }, 60_000);
+
+  it("handles worker unhandled rejections by logging Playwright's own and failing fast on others (#1368 step 2)", () => {
+    const lines: string[] = [];
+    let fatal = 0;
+    const pwErr = new Error("Download refused\nextra line");
+    pwErr.stack = "Error: Download refused\n    at /x/node_modules/playwright-core/lib/client/download.js:12:5";
+    handleWorkerRejection(pwErr, (l) => lines.push(l), () => { fatal += 1; });
+    expect(fatal).toBe(0);
+    expect(lines).toEqual(["browser: Playwright MCP: Download refused"]);
+
+    const other = new Error("unexpected worker bug");
+    other.stack = "Error: unexpected worker bug\n    at /x/src/browser/worker/serve.ts:10:1";
+    handleWorkerRejection(other, (l) => lines.push(l), () => { fatal += 1; });
+    expect(fatal).toBe(1);
+    expect(lines[1]).toContain("browser process: unhandled rejection:");
+  });
+
+  it("recycles the browser worker process so the next use starts a fresh PID (#1368 step 2)", async () => {
+    const pids: number[] = [];
+    const worker = new BrowserWorker({
+      start: () => {
+        const ch = forkBrowserProcess("browser", { execArgv: TSX, log: () => undefined });
+        if (ch.pid) pids.push(ch.pid);
+        return ch;
+      },
+      log: () => undefined,
+    });
+    cleanups.push(() => worker.stop());
+    const ended = vi.fn();
+    const out1 = mkdtempSync(join(home, "agent-r1-"));
+    const conn1 = await worker.engine({ owner: CODEX, outputDir: out1, send: () => undefined, ended });
+    expect(pids).toHaveLength(1);
+    expect(alive(pids[0]!)).toBe(true);
+    expect(worker.running).toBe(true);
+
+    await worker.recycle();
+    expect(worker.running).toBe(false);
+    expect(alive(pids[0]!)).toBe(false);
+    expect(ended).toHaveBeenCalledTimes(1);
+
+    const sent: JsonRpcMessage[] = [];
+    const out2 = mkdtempSync(join(home, "agent-r2-"));
+    const conn2 = await worker.engine({ owner: CODEX, outputDir: out2, send: (m) => sent.push(m) });
+    expect(pids).toHaveLength(2);
+    expect(pids[1]).not.toBe(pids[0]);
+    expect(alive(pids[1]!)).toBe(true);
+    conn2.receive({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } });
+    await vi.waitFor(() => expect(sent.find((m) => m.id === 1)).toBeDefined(), { timeout: 20_000 });
+    await conn1.close();
+    await conn2.close();
+  }, 40_000);
 });
