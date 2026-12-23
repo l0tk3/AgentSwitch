@@ -587,6 +587,51 @@ class RoomOnlyTest {
         assertEquals(listOf("POST /rooms/r/seats/web/rewind/files {\"force\":false}"), before.writes)
     }
 
+    /** Review #4851 ①: a card of a room kept from before: whose the name is first, and nothing while the Mac does not say. */
+    @Test
+    fun aKeptCardDoesNothingBeforeTheMacSaidWhoseItIs() = runBlocking {
+        val before = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
+        for (another in listOf(true, false)) {
+            val dir = kotlin.io.path.createTempDirectory("kept").toFile()
+            try {
+                val mac = Mac(100); val api = api(mac); mac.seats = before
+                api.cache = com.agentswitch.kit.storage.ResponseCache(dir)
+                RoomPageModel("r").refresh(api)
+                mac.seats = if (another) """[{"handle":"web","terminal":"t2","joinedAt":3,"member":"B"}]""" else """[{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
+                val model = RoomPageModel("r"); val told = mutableListOf<String>(); model.tell = { told += it }
+                mac.answers = 0; model.refresh(api)
+                assertTrue(model.detail?.seat("web") != null); assertFalse(model.heard)
+                val drawn = model.round
+                assertNull(model.filesBack(api, drawn, "web"))
+                assertFalse(model.run(api, drawn) { it.putRewindFiles("web", "r", true) })
+                assertTrue(mac.asked.none { "/seats/" in it }); assertTrue(model.error != null)
+                // It answers: the same one's are shown, with its number; another's are not.
+                mac.answers = null
+                val shown = model.filesBack(api, drawn, "web")
+                if (another) {
+                    assertNull(shown); assertEquals(1, told.size); assertTrue(mac.asked.none { "/seats/" in it })
+                } else {
+                    assertEquals("A", shown!!.member); assertTrue(mac.asked.any { it.endsWith("/seats/web/rewind/files?member=A") }); assertEquals(emptyList(), told)
+                }
+            } finally { dir.deleteRecursively() }
+        }
+    }
+
+    /** Review #4851 ②: the no to a preview that comes once its card has closed is said all the same. */
+    @Test
+    fun aRefusedPreviewIsSaidThoughItsCardHasClosed() = runBlocking {
+        val mac = Mac(100); val api = api(mac)
+        val model = RoomPageModel("r"); val told = mutableListOf<String>(); model.tell = { told += it }
+        model.refresh(api); val drawn = model.round
+        mac.swap(says = false)
+        val hold = CompletableDeferred<Unit>(); mac.hold = hold
+        val going = launch { assertNull(model.filesBack(api, drawn, "web")) }
+        while (mac.hold != null) kotlinx.coroutines.yield()
+        model.refresh(api); assertEquals(drawn + 1, model.round); assertEquals(emptyList(), told)
+        hold.complete(Unit); going.join()
+        assertEquals(listOf("@web 已经不是刚才那位成员，请重新打开"), told); assertNull(model.error)
+    }
+
     /** Review #4793 ①: the first chosen deleted, then let go with the pages: it is not gone from again. */
     @Test
     fun aDeletedFirstChosenDoesNotComeBackOnceItsPageIsLetGo() = runBlocking {

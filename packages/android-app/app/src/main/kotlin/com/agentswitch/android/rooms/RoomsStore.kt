@@ -612,8 +612,20 @@ class RoomPageModel(
     suspend fun <T : Any> inTurn(drawn: Int, work: suspend () -> T?): T? =
         if (drawn != round) null else work().takeIf { drawn == round }
 
-    /** [run] for something named in what was drawn in [drawn]; false too when that is over ([inTurn]). */
-    suspend fun run(api: AgentSwitchAPI?, drawn: Int, work: suspend (AgentSwitchAPI) -> Unit): Boolean = inTurn(drawn) { run(api, work) } == true
+    /**
+     * [run] for something named in what was drawn in [drawn]; false too when that is over ([inTurn]). Drawn from what was
+     * kept from the last time, the Mac is asked first whose the name is; no answer, and nothing is done (review #4851).
+     */
+    suspend fun run(api: AgentSwitchAPI?, drawn: Int, work: suspend (AgentSwitchAPI) -> Unit): Boolean {
+        if (drawn != round || api == null || elsewhere()) return false
+        if (!heard) {
+            refresh(api)
+            if (past) return false
+            if (drawn != round) { tell("群里有成员换了人或改了名，请重新打开"); return false }
+            if (!heard) return false
+        }
+        return inTurn(drawn) { run(api, work) } == true
+    }
 
     /** The room was deleted (here or elsewhere): the page closes. */
     var gone: Boolean by mutableStateOf(false)
@@ -1047,8 +1059,9 @@ class RoomPageModel(
         var why: Exception? = null
         val done = run(api, drawn) { try { work(it) } catch (e: Exception) { if (e.anotherNow) why = e; throw e } }
         val no = why ?: return done
-        if (drawn == round && !past) {
-            // Said over whatever page is open: the page's own error goes with its next read.
+        if (!past) {
+            // Said over whatever page is open: the page's own error goes with its next read, and the card may have closed
+            // as the names were read to be others' (review #4851).
             error = null
             reads.again()
             reads.forget()
