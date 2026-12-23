@@ -1,19 +1,38 @@
 package com.agentswitch.kit
 
+import com.agentswitch.kit.api.APIEndpoint
+import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.EndpointKind
+import com.agentswitch.kit.api.FixedEndpoint
+import com.agentswitch.kit.api.HTTPRequest
+import com.agentswitch.kit.api.HTTPResponse
+import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.api.PasswordDraft
 import com.agentswitch.kit.api.PasswordEntry
+import com.agentswitch.kit.api.PasswordExport
 import com.agentswitch.kit.api.PasswordImport
 import com.agentswitch.kit.api.PasswordPass
+import com.agentswitch.kit.api.PasswordPassphrase
 import com.agentswitch.kit.api.PasswordSecret
 import com.agentswitch.kit.api.URLQueryItem
+import com.agentswitch.kit.api.addPassword
+import com.agentswitch.kit.api.exportPasswordsCsv
+import com.agentswitch.kit.api.exportPasswordsEncrypted
+import com.agentswitch.kit.api.importEncryptedPasswords
+import com.agentswitch.kit.api.importPasswords
+import com.agentswitch.kit.api.passwords
 import com.agentswitch.kit.storage.ResponseCache
 import com.agentswitch.kit.support.KitJson
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** The phone's password book (user #233–#235): the list, the form's changes, the owner's pass. */
@@ -96,5 +115,57 @@ class PasswordTests {
     fun anImportIsSaidAsTheIPhoneSaysIt() {
         assertEquals("新增 3、替换 1、跳过 0", PasswordImport(3, 1, 0).said)
         assertEquals("新增 0、替换 0、跳过 2", PasswordImport(0, 0, 2).said)
+    }
+
+    @Test
+    fun passphraseValidationAndRoomExportImportRoutesWork() = runTest {
+        assertEquals("请输入口令", PasswordPassphrase.problem(""))
+        assertTrue("至少 8 个字符" in (PasswordPassphrase.problem("1234567") ?: ""))
+        assertNull(PasswordPassphrase.problem("12345678"))
+        assertEquals("请在第二个框里再输一遍同样的口令", PasswordPassphrase.problem("12345678", ""))
+        assertEquals("两次输入的口令不一样，请重新输入", PasswordPassphrase.problem("12345678", "87654321"))
+        assertNull(PasswordPassphrase.problem("12345678", "12345678"))
+        assertFalse(PasswordExport("a.csv", "c2VjcmV0", 1).toString().contains("c2VjcmV0"))
+        assertContentEquals("secret".toByteArray(), PasswordExport("a.csv", "c2VjcmV0", 1).bytes())
+
+        val seen = mutableListOf<Pair<String, String>>()
+        val transport = object : HTTPTransport {
+            override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+                val uri = java.net.URI(request.url)
+                val target = request.method + " " + uri.path + (uri.rawQuery?.let { "?$it" } ?: "")
+                seen += target to (request.body?.let(::String) ?: "")
+                val reply = when {
+                    uri.path == "/passwords" && request.method == "GET" -> """{"entries":[]}"""
+                    uri.path == "/passwords" && request.method == "POST" -> """{"entry":{"id":"e1","name":"N"}}"""
+                    uri.path == "/passwords/export" -> """{"name":"AgentSwitch Passwords 2026-12-24.agentswitch-passwords","data":"QVNYUDE=","count":2}"""
+                    uri.path == "/passwords/import" -> """{"added":2,"replaced":1,"skipped":0}"""
+                    else -> """{}"""
+                }
+                return reply.toByteArray() to HTTPResponse(200, mapOf("Content-Type" to "application/json"))
+            }
+            override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T = error("unused")
+        }
+        val api = AgentSwitchAPI(FixedEndpoint(APIEndpoint("127.0.0.1", 4713, EndpointKind.Lan)), transport, "t")
+        assertEquals(emptyList(), api.passwords(room = "room_1"))
+        assertEquals("e1", api.addPassword(PasswordDraft(name = "N", password = "pw").created(), room = "room_1").id)
+        assertEquals(2, api.exportPasswordsCsv(room = "room_1").count)
+        assertEquals(2, api.exportPasswordsEncrypted("passphrase1", room = "room_1").count)
+        assertEquals(PasswordImport(2, 1, 0), api.importPasswords("name,password\nN,pw", room = "room_1"))
+        assertEquals(PasswordImport(2, 1, 0), api.importEncryptedPasswords("QVNYUDE=", "passphrase1", room = "room_1"))
+
+        assertEquals(
+            listOf(
+                "GET /passwords?room=room_1",
+                "POST /passwords?room=room_1",
+                "POST /passwords/export?room=room_1",
+                "POST /passwords/export?room=room_1",
+                "POST /passwords/import?room=room_1",
+                "POST /passwords/import?room=room_1",
+            ),
+            seen.map { it.first },
+        )
+        assertTrue("\"format\":\"csv\"" in seen[2].second)
+        assertTrue("\"format\":\"sealed\"" in seen[3].second && "\"passphrase\":\"passphrase1\"" in seen[3].second)
+        assertTrue("\"sealed\":\"QVNYUDE=\"" in seen[5].second && "\"passphrase\":\"passphrase1\"" in seen[5].second)
     }
 }

@@ -93,6 +93,7 @@ import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.files.MoreGlyph
+import com.agentswitch.android.settings.openPasswords
 import com.agentswitch.android.terminals.ConnectionBanner
 import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
@@ -371,6 +372,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
                 PixelBox.Action(if (d.notes == null) "Notes…" else "Notes ·") { nav.present("roomnotes:$id") { RoomNotesSheet(model) } },
                 PixelBox.Action(if (d.openTasks.isEmpty()) "Board…" else "Board · ${d.openTasks.size}") { board() },
                 PixelBox.Action("Files…") { nav.present("roomfiles:$id") { RoomFilesSheet(model) } },
+                PixelBox.Action("Passwords") { nav.openPasswords(room = id, roomName = d.room.name, back = d.room.name) },
                 // Pinned to the top of the list (the Mac's, user #371); the desk is always first and is not pinned.
                 if (d.room.desk) null
                 else if ((d.room.pinnedAt ?: app.rooms.rooms.firstOrNull { it.id == id }?.pinnedAt) != null) PixelBox.Action("Unpin Channel") { act { it.updateRoom(id, pinned = false); app.rooms.refresh(it) } }

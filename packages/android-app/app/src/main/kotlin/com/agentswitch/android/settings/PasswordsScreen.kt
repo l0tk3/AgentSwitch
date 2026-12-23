@@ -23,6 +23,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,20 +74,27 @@ import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.PasswordDraft
 import com.agentswitch.kit.api.PasswordEntry
+import com.agentswitch.kit.api.PasswordExport
 import com.agentswitch.kit.api.PasswordImport
 import com.agentswitch.kit.api.PasswordPass
+import com.agentswitch.kit.api.PasswordPassphrase
 import com.agentswitch.kit.api.PasswordSecret
 import com.agentswitch.kit.api.RoomFace
 import com.agentswitch.kit.api.addPassword
 import com.agentswitch.kit.api.changePassword
 import com.agentswitch.kit.api.deletePassword
+import com.agentswitch.kit.api.exportPasswordsCsv
+import com.agentswitch.kit.api.exportPasswordsEncrypted
 import com.agentswitch.kit.api.generatePassword
+import com.agentswitch.kit.api.importEncryptedPasswords
 import com.agentswitch.kit.api.importPasswords
 import com.agentswitch.kit.api.passwords
 import com.agentswitch.kit.api.revealPassword
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // 设置 › Passwords (user #233–#235: 手机上的密码本), page for page the iPhone's: the book of the Mac the phone is connected
 // to — the list with its search, an entry, a new or changed one, deleting, importing a CSV. Words as the Mac's
@@ -94,24 +102,38 @@ import kotlinx.coroutines.launch
 // good for a minute on that entry's page; it is held in memory while shown, never written or logged. A copy leaves the
 // clipboard after a minute (SecretClipboard). The window is kept out of screenshots and the app switcher while one shows.
 
-fun Nav.openPasswords() = push("passwords") { OfOneMac { PasswordsView() } }
-fun Nav.openPassword(id: String) = push("passwords/$id") { OfOneMac { PasswordDetailView(id) } }
-fun Nav.openPasswordForm(id: String?) = push("passwords/form/${id ?: "new"}") { OfOneMac { PasswordFormView(id) } }
+fun Nav.openPasswords(room: String? = null, roomName: String? = null, back: String = "Settings") =
+    push(if (room == null) "passwords" else "passwords/room/$room") { OfOneMac { PasswordsView(room = room, roomName = roomName, back = back) } }
 
-/** The list as last read, in memory only, for the Mac it is of (the list has no secrets). */
+fun Nav.openPassword(id: String, room: String? = null) =
+    push(if (room == null) "passwords/$id" else "passwords/room/$room/$id") { OfOneMac { PasswordDetailView(id, room) } }
+
+fun Nav.openPasswordForm(id: String?, room: String? = null) =
+    push(if (room == null) "passwords/form/${id ?: "new"}" else "passwords/room/$room/form/${id ?: "new"}") { OfOneMac { PasswordFormView(id, room) } }
+
+/** The list as last read, in memory only, isolated by `(mac, room)` so global and room books never mix (the list has no secrets). */
 @Stable
 internal object PasswordBook {
-    var mac by mutableStateOf<String?>(null)
-    var entries by mutableStateOf<List<PasswordEntry>?>(null)
+    private val books = mutableStateMapOf<Pair<String?, String?>, List<PasswordEntry>>()
 
-    fun of(mac: String?): List<PasswordEntry>? = if (mac == this.mac) entries else null
+    fun of(mac: String?, room: String? = null): List<PasswordEntry>? = books[mac to room]
 
-    fun keep(mac: String?, list: List<PasswordEntry>) { this.mac = mac; entries = list.sortedBy { it.name.lowercase() } }
+    fun keep(mac: String?, list: List<PasswordEntry>, room: String? = null) {
+        // Switching Macs drops other Macs' entries so only the current Mac's books stay in memory.
+        if (books.keys.any { it.first != mac }) books.keys.filter { it.first != mac }.forEach { books.remove(it) }
+        books[mac to room] = list.sortedBy { it.name.lowercase() }
+    }
 
-    /** One saved, one deleted: in the book of [mac] while that is the one held; never another's put away for it (review #4405). */
-    fun put(mac: String?, entry: PasswordEntry) { of(mac)?.let { all -> keep(mac, all.filter { it.id != entry.id } + entry) } }
+    /** One saved, one deleted: in the book of `(mac, room)` while that is the one held; never another's put away for it (review #4405). */
+    fun put(mac: String?, entry: PasswordEntry, room: String? = null) {
+        of(mac, room)?.let { all -> keep(mac, all.filter { it.id != entry.id } + entry, room) }
+    }
 
-    fun drop(mac: String?, id: String) { of(mac)?.let { all -> keep(mac, all.filter { it.id != id }) } }
+    fun drop(mac: String?, id: String, room: String? = null) {
+        of(mac, room)?.let { all -> keep(mac, all.filter { it.id != id }, room) }
+    }
+
+    fun clear() { books.clear() }
 }
 
 /** Made-up entries for the sample screens: never anything of a real book. */
@@ -155,69 +177,178 @@ private fun <T> AgentSwitchAPI?.call(model: com.agentswitch.android.AppModel, se
 
 // MARK: - The list
 
+private class PendingExport(val export: PasswordExport, val encrypted: Boolean)
+
 @Composable
-fun PasswordsView() {
+fun PasswordsView(room: String? = null, roomName: String? = null, back: String = "Settings") {
     val model = LocalAppModel.current
     val nav = LocalNav.current
     val demo = LocalDemo.current
     val context = LocalContext.current
+    val activity = rememberActivity()
     val goBack = rememberBack()
     val mac = model.profile?.fingerprint
+    val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
-    var picked by remember { mutableStateOf<Uri?>(null) }
+    var pickedCsv by remember { mutableStateOf<Uri?>(null) }
+    var confirmCsvExport by remember { mutableStateOf(false) }
+    var pendingExport by remember { mutableStateOf<PendingExport?>(null) }
+    KeepOffScreenshots(pendingExport != null)
 
     suspend fun load() {
         val api = model.api
-        if (api == null) { if (demo) PasswordBook.keep(mac, demoPasswords); return }
+        if (api == null) { if (demo) PasswordBook.keep(mac, demoPasswords, room); return }
         try {
-            val read = api.passwords()
+            val read = api.passwords(room)
             if (!model.isCurrent(api)) return
-            PasswordBook.keep(mac, read); error = null
+            PasswordBook.keep(mac, read, room); error = null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             model.handle(e, api); error = said(e, listing = true)
         }
     }
-    LaunchedEffect(model.api, mac) { load() }
+    LaunchedEffect(model.api, mac, room) { load() }
 
-    // Import: the system's picker, the file read as text, sent once the user said yes; no copy of it is kept.
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) picked = uri }
-    PixelBoxEffect(picked != null, { picked = null }) {
-        // Taken now: the box's closing clears `picked` before its action runs.
-        val chosen = picked
+    // Write exported bytes directly to the user-chosen Uri via CreateDocument (never written to app cache/temp files).
+    fun finishExport(uri: Uri?) {
+        val pending = pendingExport
+        pendingExport = null
+        if (uri == null || pending == null) return
+        busy = true
+        scope.launch {
+            try {
+                val data = pending.export.bytes()
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out -> out.write(data) }
+                        ?: throw IllegalStateException("写不了这个文件")
+                }
+                note = if (pending.encrypted) "已导出 ${pending.export.count} 条，加密保存。"
+                else "已导出 ${pending.export.count} 条。这个 CSV 是明文，导入别处之后把它删掉。"
+                error = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = said(e)
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val saveCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { finishExport(it) }
+    val saveSealed = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { finishExport(it) }
+
+    // Every export MUST re-authenticate via device biometrics/lock (never reuses the 60 s reveal pass).
+    fun freshAuth(title: String, then: () -> Unit) {
+        if (demo && model.api == null) { then(); return }
+        confirmOwner(activity, title) { ok, why -> if (ok) then() else if (why != null) error = why }
+    }
+
+    // Import CSV: the system's picker, the file read as text, sent once the user said yes; no copy of it is kept.
+    val pickCsv = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) pickedCsv = uri }
+    // Import Encrypted (.agentswitch-passwords): pick file first, then prompt for passphrase in a secure sheet.
+    val pickSealed = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        nav.present("passwords/import-sealed/${room ?: "all"}") {
+            PassphraseSheet(
+                title = "Import Encrypted",
+                heading = "输入这个密码本的口令",
+                info = "选定的 .${PasswordPassphrase.ext} 文件将在 Mac 上解密并导入，口令不会被保存。",
+                actionLabel = "Import",
+                confirm = false,
+                busy = busy,
+            ) { passphrase, onFail, dismiss ->
+                model.api.call(model, { busy = it }, { err -> if (err != null) onFail(err) }, { api ->
+                    val raw = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: throw IllegalStateException("读不了这个文件")
+                    }
+                    val b64 = java.util.Base64.getEncoder().encodeToString(raw)
+                    val done = api.importEncryptedPasswords(b64, passphrase, room)
+                    done to api.passwords(room)
+                }) { (done, all) ->
+                    note = "导入 ${done.added} 条，更新 ${done.replaced} 条。"
+                    PasswordBook.keep(mac, all, room)
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    PixelBoxEffect(pickedCsv != null, { pickedCsv = null }) {
+        val chosen = pickedCsv
         PixelBox(
             head = "导入 CSV？", tone = PixelBox.Tone.Amber,
             message = "会把文件里的密码发到这台 Mac 的密码本；同名同账号的会被替换",
             actions = listOf(PixelBox.Action("Import", PixelBox.Action.Role.Primary) {
                 val uri = chosen ?: return@Action
-                picked = null
+                pickedCsv = null
                 model.api.call(model, { busy = it }, { error = it }, { api ->
-                    val text = context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-                        ?: throw IllegalStateException("读不了这个文件")
-                    val done: PasswordImport = api.importPasswords(text)
-                    done to api.passwords()
+                    val text = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                            ?: throw IllegalStateException("读不了这个文件")
+                    }
+                    val done: PasswordImport = api.importPasswords(text, room)
+                    done to api.passwords(room)
                 }) { (done, all) ->
                     note = done.said
-                    PasswordBook.keep(mac, all)
+                    PasswordBook.keep(mac, all, room)
                 }
             }),
         )
     }
 
-    val all = PasswordBook.of(mac)
+    PixelBoxEffect(confirmCsvExport, { confirmCsvExport = false }) {
+        PixelBox(
+            head = "导出明文 CSV？", tone = PixelBox.Tone.Amber,
+            message = "CSV 里的密码是明文，用完记得删掉。",
+            actions = listOf(PixelBox.Action("Export CSV", PixelBox.Action.Role.Primary) {
+                confirmCsvExport = false
+                freshAuth("把密码本导出成明文 CSV") {
+                    model.api.call(model, { busy = it }, { error = it }, { api -> api.exportPasswordsCsv(room) }) { out ->
+                        pendingExport = PendingExport(out, encrypted = false)
+                        saveCsv.launch(out.name)
+                    }
+                }
+            }),
+        )
+    }
+
+    fun startEncryptedExport() {
+        nav.present("passwords/export-sealed/${room ?: "all"}") {
+            PassphraseSheet(
+                title = "Export Encrypted",
+                heading = "给导出的密码本设一个口令",
+                info = "在另一个节点导入时要输入这个口令。忘了就打不开，AgentSwitch 不保存它。",
+                actionLabel = "Export",
+                confirm = true,
+                busy = busy,
+            ) { passphrase, onFail, dismiss ->
+                freshAuth("导出加密的密码本") {
+                    model.api.call(model, { busy = it }, { err -> if (err != null) onFail(err) }, { api -> api.exportPasswordsEncrypted(passphrase, room) }) { out ->
+                        dismiss()
+                        pendingExport = PendingExport(out, encrypted = true)
+                        saveSealed.launch(out.name)
+                    }
+                }
+            }
+        }
+    }
+
+    val all = PasswordBook.of(mac, room)
     val shown = all?.filter { it.matches(query) }
+    val title = if (roomName != null) "Passwords · $roomName" else "Passwords"
     SettingsPage(
-        "Passwords",
+        title,
         onRefresh = { load() },
         subtitle = { MacLine() },
-        leading = { BarBack(goBack, "Settings") },
+        leading = { BarBack(goBack, back) },
         trailing = {
             if (busy) BrailleSpinner()
-            BarWord("+", { nav.openPasswordForm(null) }, enabled = model.api != null || demo)
+            BarWord("+", { nav.openPasswordForm(null, room) }, enabled = model.api != null || demo)
         },
     ) {
         PasswordSearch(query) { query = it }
@@ -225,14 +356,74 @@ fun PasswordsView() {
         note?.let { FormSection { FormRow(first = true) { Text(it, Modifier.weight(1f), color = Theme.ink, style = plain(14)) ; BarWord("OK", { note = null }) } } }
         when {
             all == null -> if (error == null) FormSection { FormRow(first = true) { BrailleSpinner() } }
-            all.isEmpty() -> FormSection { FormRow(first = true) { Text("密码本还是空的，点 + 新建一条，或导入浏览器导出的 CSV", color = Theme.secondaryInk, style = plain(15)) } }
+            all.isEmpty() -> FormSection { FormRow(first = true) { Text("密码本还是空的，点 + 新建一条，或导入密码本文件", color = Theme.secondaryInk, style = plain(15)) } }
             shown.isNullOrEmpty() -> FormSection { FormRow(first = true) { Text("没有找到「${query.trim()}」", color = Theme.secondaryInk, style = plain(15)) } }
             else -> FormSection(if (shown.size == 1) "1 Item" else "${shown.size} Items") {
-                for ((i, e) in shown.withIndex()) NavRow({ nav.openPassword(e.id) }, first = i == 0) { PasswordRowContent(e, Modifier.weight(1f)) }
+                for ((i, e) in shown.withIndex()) NavRow({ nav.openPassword(e.id, room) }, first = i == 0) { PasswordRowContent(e, Modifier.weight(1f)) }
             }
         }
-        FormSection {
-            FormButton("Import CSV…", { pick.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/vnd.ms-excel")) }, first = true, enabled = !busy && model.api != null)
+        val canTransfer = !busy && model.api != null
+        val canExport = canTransfer && !all.isNullOrEmpty()
+        FormSection("Import & Export") {
+            FormButton("Import CSV…", { pickCsv.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/vnd.ms-excel")) }, first = true, enabled = canTransfer)
+            FormButton("Import Encrypted…", { pickSealed.launch(arrayOf("*/*")) }, enabled = canTransfer)
+            FormButton("Export CSV…", { confirmCsvExport = true }, enabled = canExport)
+            FormButton("Export Encrypted…", { startEncryptedExport() }, enabled = canExport)
+        }
+    }
+}
+
+/** Secure passphrase entry sheet for encrypted export (with confirmation) and encrypted import. */
+@Composable
+private fun PassphraseSheet(
+    title: String,
+    heading: String,
+    info: String,
+    actionLabel: String,
+    confirm: Boolean,
+    busy: Boolean,
+    onSubmit: (passphrase: String, onFail: (String) -> Unit, dismiss: () -> Unit) -> Unit,
+) {
+    val goBack = rememberBack()
+    var first by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    var problem by remember { mutableStateOf<String?>(null) }
+    KeepOffScreenshots(true)
+
+    fun submit() {
+        val bad = PasswordPassphrase.problem(first, if (confirm) again else null)
+        if (bad != null) { problem = bad; return }
+        problem = null
+        val pass = first
+        onSubmit(pass, { problem = it }) {
+            first = ""; again = ""
+            goBack()
+        }
+    }
+
+    ProxyPage(
+        title,
+        back = "Cancel",
+        trailing = { if (busy) BrailleSpinner() else BarWord(actionLabel, { submit() }, enabled = !busy, color = Theme.signal) },
+    ) {
+        problem?.let { FormSection { FormRow(first = true) { ErrorText(it, { problem = null }) } } }
+        FormSection(heading, footer = info) {
+            FieldRow("Passphrase", first = true) {
+                RightField(
+                    first, { first = it; if (problem != null) problem = null }, "口令（至少 8 个字符）", Modifier.weight(1f),
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
+                    visualTransformation = PasswordVisualTransformation(),
+                )
+            }
+            if (confirm) {
+                FieldRow("Confirm") {
+                    RightField(
+                        again, { again = it; if (problem != null) problem = null }, "再输一遍", Modifier.weight(1f),
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                }
+            }
         }
     }
 }
@@ -308,7 +499,7 @@ private fun rememberOwnerPass(onBehind: () -> Unit): (String, () -> Unit, (Strin
 }
 
 @Composable
-fun PasswordDetailView(id: String) {
+fun PasswordDetailView(id: String, room: String? = null) {
     val model = LocalAppModel.current
     val nav = LocalNav.current
     val demo = LocalDemo.current
@@ -323,7 +514,7 @@ fun PasswordDetailView(id: String) {
     var confirmDelete by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val owner = rememberOwnerPass { secret = null; showing = emptySet() }
-    val entry = PasswordBook.of(mac)?.firstOrNull { it.id == id }
+    val entry = PasswordBook.of(mac, room)?.firstOrNull { it.id == id }
 
     /** The secrets, fetched once the owner passed (again after a minute). */
     fun withSecret(then: (PasswordSecret) -> Unit) {
@@ -371,16 +562,16 @@ fun PasswordDetailView(id: String) {
     PixelBoxEffect(confirmDelete, { confirmDelete = false }) {
         PixelBox(head = "删除「${entry?.name ?: ""}」？", tone = PixelBox.Tone.Red, message = "删除后无法恢复",
             actions = listOf(PixelBox.Action("Delete", PixelBox.Action.Role.Destructive) {
-                if (demo && model.api == null) { PasswordBook.drop(mac, id); nav.pop(); return@Action }
+                if (demo && model.api == null) { PasswordBook.drop(mac, id, room); nav.pop(); return@Action }
                 val asked = model.api
                 val leave = nav.leaveLater { model.isCurrent(asked) }
-                model.api.call(model, { busy = it }, { error = it }, { it.deletePassword(id) }) { PasswordBook.drop(mac, id); leave() }
+                model.api.call(model, { busy = it }, { error = it }, { it.deletePassword(id) }) { PasswordBook.drop(mac, id, room); leave() }
             }))
     }
 
     ProxyPage(entry?.name ?: "Password", back = "Passwords", subtitle = { MacLine() }, trailing = {
         if (busy) BrailleSpinner()
-        if (entry != null) BarWord("Edit", { nav.openPasswordForm(id) })
+        if (entry != null) BarWord("Edit", { nav.openPasswordForm(id, room) })
     }) {
         error?.let { FormSection { FormRow(first = true) { ErrorText(it, { error = null }) } } }
         if (entry == null) { FormSection { FormRow(first = true) { Text("这一条已不在密码本里", color = Theme.secondaryInk, style = plain(15)) } }; return@ProxyPage }
@@ -448,12 +639,12 @@ private fun Action(word: String, onClick: () -> Unit) {
 
 /** A new entry ([id] null) or one changed: a secret left empty when editing stays as it was. */
 @Composable
-fun PasswordFormView(id: String?) {
+fun PasswordFormView(id: String?, room: String? = null) {
     val model = LocalAppModel.current
     val nav = LocalNav.current
     val demo = LocalDemo.current
     val mac = model.profile?.fingerprint
-    val entry = id?.let { i -> PasswordBook.of(mac)?.firstOrNull { it.id == i } }
+    val entry = id?.let { i -> PasswordBook.of(mac, room)?.firstOrNull { it.id == i } }
     var draft by remember { mutableStateOf(entry?.let { PasswordDraft.of(it) } ?: PasswordDraft()) }
     var shown by remember { mutableStateOf<PasswordSecret?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -469,9 +660,9 @@ fun PasswordFormView(id: String?) {
         val asked = model.api
         val leave = nav.leaveLater { model.isCurrent(asked) }
         model.api.call(model, { busy = it }, { error = it }, { api ->
-            if (entry == null) api.addPassword(draft.created()) else api.changePassword(entry.id, draft.changes(entry, shown))
+            if (entry == null) api.addPassword(draft.created(), room) else api.changePassword(entry.id, draft.changes(entry, shown))
         }) { saved ->
-            PasswordBook.put(mac, saved)
+            PasswordBook.put(mac, saved, room)
             leave()
         }
     }

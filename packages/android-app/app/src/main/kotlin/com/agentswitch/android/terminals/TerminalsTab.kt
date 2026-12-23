@@ -67,6 +67,7 @@ import com.agentswitch.android.LocalNav
 import com.agentswitch.android.LocalSettings
 import com.agentswitch.android.Nav
 import com.agentswitch.android.WhileStarted
+import com.agentswitch.android.settings.openPasswords
 import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.BrailleSpinner
@@ -736,6 +737,14 @@ fun TerminalsTab() {
                 if (state.selecting) {
                     BarWord(if (chosen.isEmpty()) "Delete" else "Delete ${chosen.size}", { state.deletingMany = SessionBatch(chosen) }, enabled = chosen.isNotEmpty(), color = Theme.failed)
                 } else {
+                    // Passwords: one tap to the global password book on this Mac (#5045).
+                    Box(
+                        Modifier.heightIn(min = 44.dp).width(40.dp).semantics { contentDescription = "Passwords" }.clickable(role = Role.Button, onClickLabel = "Passwords") { state.nav.openPasswords(back = "Terminals") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (classic) ClassicIcon(ClassicIconKind.Symbol("lock"), 20.dp, 20.dp, Theme.signal)
+                        else com.agentswitch.android.design.PixelIconView(com.agentswitch.kit.design.PixelIcon.passwords, tier = com.agentswitch.kit.design.PixelIcon.Tier.Bar, color = Theme.ink)
+                    }
                     // Files (docs/chatroom-v0.md §10, 2026-11-22: it left the tab bar): a sheet from the bottom.
                     Box(
                         Modifier.heightIn(min = 44.dp).width(40.dp).semantics { contentDescription = "Files" }.clickable(role = Role.Button, onClickLabel = "Files") { model.filesShown = true },

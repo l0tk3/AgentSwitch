@@ -7,9 +7,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 // The password book of the Mac the phone is connected to (packages/daemon/src/api/passwords.ts; user #233–#235: 手机上
-// 的密码本), Settings › Passwords. The list comes without its secrets; one entry's password, note and current 2FA code
-// come from `reveal`, asked only after the phone's owner passed the screen lock. Nothing of it is written to the phone
-// (the ResponseCache keeps no `passwords` path) or to a log. Only the book of everything: never `?room=`.
+// 的密码本), Settings › Passwords, Terminals top bar, and each room's `⋯` › Passwords (`?room=<id>`). The list comes
+// without its secrets; one entry's password, note and current 2FA code come from `reveal`, asked only after the phone's
+// owner passed the screen lock. Nothing of it is written to the phone (the ResponseCache keeps no `passwords` path) or
+// to a log.
 
 /** One entry as the list shows it: no password, no 2FA key, no note — only whether it has them, and its length. */
 @Serializable
@@ -118,17 +119,50 @@ data class PasswordDraft(
     })
 }
 
+/** What an export returned: the suggested filename, base64 file bytes, and entry count. */
+@Serializable
+data class PasswordExport(val name: String, val data: String, val count: Int = 0) {
+    /** Decoded file bytes (CSV UTF-8 or `.agentswitch-passwords` binary). */
+    fun bytes(): ByteArray = java.util.Base64.getDecoder().decode(data)
+
+    override fun toString(): String = "PasswordExport($name, $count)"
+}
+
+/** Passphrase rules for `.agentswitch-passwords` encrypted export/import (matching Mac `Passwords.swift`). */
+object PasswordPassphrase {
+    const val minLength = 8
+    const val ext = "agentswitch-passwords"
+
+    /** Returns an error string when invalid; null when ready. Pass [again] non-null to require confirmation. */
+    fun problem(value: String, again: String? = null): String? = when {
+        value.isEmpty() -> "请输入口令"
+        value.length < minLength -> "口令至少 $minLength 个字符，刚才输入的只有 ${value.length} 个"
+        again != null && again.isEmpty() -> "请在第二个框里再输一遍同样的口令"
+        again != null && value != again -> "两次输入的口令不一样，请重新输入"
+        else -> null
+    }
+}
+
 @Serializable private class EntriesReply(val entries: List<PasswordEntry>)
 @Serializable private class EntryReply(val entry: PasswordEntry)
 @Serializable private class DeletedReply(val ok: Boolean = false)
 @Serializable private class GeneratedReply(val password: String) { override fun toString() = "GeneratedReply(…)" }
 @Serializable private class ImportBody(val csv: String) { override fun toString() = "ImportBody(…)" }
+@Serializable private class SealedImportBody(val sealed: String, val passphrase: String) { override fun toString() = "SealedImportBody(…)" }
+@Serializable private class ExportCsvBody(val format: String = "csv")
+@Serializable private class ExportSealedBody(val format: String = "sealed", val passphrase: String) { override fun toString() = "ExportSealedBody(…)" }
 
-suspend fun AgentSwitchAPI.passwords(): List<PasswordEntry> =
-    get(listOf("passwords"), EntriesReply.serializer()).entries
+private fun roomQuery(room: String?): List<URLQueryItem> =
+    room?.takeIf { it.isNotEmpty() }?.let { listOf(URLQueryItem("room", it)) } ?: emptyList()
 
-suspend fun AgentSwitchAPI.addPassword(body: JsonObject): PasswordEntry =
-    send("POST", listOf("passwords"), body, JsonObject.serializer(), EntryReply.serializer()).entry
+private fun <B> jsonBytes(serializer: kotlinx.serialization.KSerializer<B>, body: B): ByteArray =
+    com.agentswitch.kit.support.KitJson.encodeToString(serializer, body).toByteArray(Charsets.UTF_8)
+
+suspend fun AgentSwitchAPI.passwords(room: String? = null): List<PasswordEntry> =
+    get(listOf("passwords"), EntriesReply.serializer(), roomQuery(room)).entries
+
+suspend fun AgentSwitchAPI.addPassword(body: JsonObject, room: String? = null): PasswordEntry =
+    perform("POST", listOf("passwords"), roomQuery(room), jsonBytes(JsonObject.serializer(), body), EntryReply.serializer()).entry
 
 suspend fun AgentSwitchAPI.changePassword(id: String, body: JsonObject): PasswordEntry =
     send("PATCH", listOf("passwords", id), body, JsonObject.serializer(), EntryReply.serializer()).entry
@@ -146,9 +180,24 @@ suspend fun AgentSwitchAPI.generatePassword(length: Int = 20, symbols: Boolean =
         listOf(URLQueryItem("length", length.toString()), URLQueryItem("symbols", if (symbols) "1" else "0"))).password
 
 /** A CSV file's text (a browser's or a password manager's export) added to the book. */
-suspend fun AgentSwitchAPI.importPasswords(csv: String): PasswordImport =
-    send("POST", listOf("passwords", "import"), ImportBody(csv), ImportBody.serializer(), PasswordImport.serializer(),
-        timeout = 60.seconds)
+suspend fun AgentSwitchAPI.importPasswords(csv: String, room: String? = null): PasswordImport =
+    perform("POST", listOf("passwords", "import"), roomQuery(room), jsonBytes(ImportBody.serializer(), ImportBody(csv)),
+        PasswordImport.serializer(), timeout = 60.seconds)
+
+/** An encrypted `.agentswitch-passwords` file (base64 bytes) unlocked with [passphrase] and added to the book. */
+suspend fun AgentSwitchAPI.importEncryptedPasswords(sealedBase64: String, passphrase: String, room: String? = null): PasswordImport =
+    perform("POST", listOf("passwords", "import"), roomQuery(room), jsonBytes(SealedImportBody.serializer(), SealedImportBody(sealedBase64, passphrase)),
+        PasswordImport.serializer(), timeout = 60.seconds)
+
+/** Export the book as plaintext CSV. Caller MUST enforce fresh biometric/lock auth before calling. */
+suspend fun AgentSwitchAPI.exportPasswordsCsv(room: String? = null): PasswordExport =
+    perform("POST", listOf("passwords", "export"), roomQuery(room), jsonBytes(ExportCsvBody.serializer(), ExportCsvBody()),
+        PasswordExport.serializer(), timeout = 60.seconds)
+
+/** Export the book encrypted with [passphrase] (≥8 chars, `.agentswitch-passwords`). Caller MUST enforce fresh biometric/lock auth. */
+suspend fun AgentSwitchAPI.exportPasswordsEncrypted(passphrase: String, room: String? = null): PasswordExport =
+    perform("POST", listOf("passwords", "export"), roomQuery(room), jsonBytes(ExportSealedBody.serializer(), ExportSealedBody(passphrase = passphrase)),
+        PasswordExport.serializer(), timeout = 60.seconds)
 
 /**
  * The owner's pass on one entry's page: once passed, showing and copying need no new one for [windowMs]; leaving the
