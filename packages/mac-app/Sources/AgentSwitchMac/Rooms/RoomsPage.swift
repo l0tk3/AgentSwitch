@@ -297,7 +297,12 @@ private struct RoomsColumns: View {
     var body: some View {
         HStack(spacing: 0) {
             if list {
-                RoomsList(model: model).frame(width: listShown + Look.panelGap)
+                // Constrain and clip inside `sideCard` (as `BrowserPage` does) so narrowing the list never overflows
+                // past `listShown` over the rail on the left or into the chat column under `RoomTypingLine` on the right (#5054).
+                RoomsList(model: model)
+                    .frame(width: listShown)
+                    .clipped()
+                    .sideCard(trailing: Look.panelGap)
                     .overlay(alignment: .trailing) { RoomsListEdge(width: $listWidth, shown: listShown) }
                 // The classic look's place kept as it was (a clear point); the pixel look's columns are decks now.
                 if look.isClassic { HairRule(color: .clear, vertical: true) }
@@ -456,12 +461,12 @@ private struct RoomsList: View {
         VStack(spacing: 0) {
             // The pixel look's brackets at 11 and closer together: at 12 the label and both buttons ran into each other
             // in the column (user #620: 太挤).
-            HStack(spacing: look.isClassic ? 8 : 4) {
-                PartLabel("Channels").lineLimit(1).fixedSize()
-                Spacer(minLength: 12)
-                Button { model.open(.models) } label: { BracketLabel(word: "Models") }.buttonStyle(BracketButtonStyle(size: look.isClassic ? 12 : 11))
+            HStack(spacing: look.isClassic ? 6 : 4) {
+                PartLabel("Channels").lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 4)
+                Button { model.open(.models) } label: { BracketLabel(word: "Models") }.buttonStyle(BracketButtonStyle(size: look.isClassic ? 12 : 11)).fixedSize()
                     .help("管理员会话拉人时，每个配置下哪些模型能用。")
-                Button { model.open(.new) } label: { BracketLabel(word: "New") }.buttonStyle(BracketButtonStyle(size: look.isClassic ? 12 : 11)).help("New Channel")
+                Button { model.open(.new) } label: { BracketLabel(word: "New") }.buttonStyle(BracketButtonStyle(size: look.isClassic ? 12 : 11)).fixedSize().help("New Channel")
             }
             .padding(.horizontal, look.isClassic ? 12 : 10)
             .frame(height: 40)
@@ -493,7 +498,6 @@ private struct RoomsList: View {
                 .padding(.bottom, 8)
             }
         }
-        .sideCard(trailing: Look.panelGap)
         .task(id: model.attentionCount) { await model.loadAttention() }
     }
 
