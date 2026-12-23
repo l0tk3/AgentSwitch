@@ -748,7 +748,7 @@ struct ToolbarPixelButton: View {
                     .foregroundStyle(!enabled ? Look.line : lit ? Color.signal : hovering ? Color.primary : Color.secondary)
                     .frame(width: 26, height: 22)
                     .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous)
-                        .fill(lit ? Color.signal.opacity(0.2) : Color(white: 0.5).opacity(enabled && hovering ? 0.16 : 0)).padding(.horizontal, 1))
+                        .fill(lit ? Color.signal.opacity(0.18) : Look.hover.opacity(enabled && hovering ? 1 : 0)).padding(.horizontal, 1))
                     .contentShape(Rectangle())
             } else {
                 // The shaded picture on 1 pt cells, the size the classic look's icons are in this bar: on 1.5 pt cells

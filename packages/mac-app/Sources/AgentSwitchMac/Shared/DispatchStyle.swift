@@ -399,7 +399,7 @@ private struct BracketButtonBody: View {
     }
 
     private func classic(_ lit: Bool, pressed: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous)
         let ground: Color = switch role {
         case .primary: Color.signal.opacity(pressed ? 0.75 : lit ? 0.88 : 1)
         case .destructive: lit ? Color.failed.opacity(0.16) : Look.raised.opacity(0.6)

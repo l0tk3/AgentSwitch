@@ -70,7 +70,7 @@ struct RailToggle: View {
             }
             .foregroundStyle(hovering ? Look.ink : Look.ink2)
             .frame(width: look.isClassic ? 26 : 28, height: 22)
-            .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0).fill(Color(white: 0.5).opacity(hovering ? 0.16 : 0)))
+            .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous).fill(Look.hover.opacity(hovering ? 1 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -323,7 +323,7 @@ private extension RailButton {
             .overlay(alignment: .topTrailing) { RailMark(mark: mark).offset(x: 8, y: -5) }
             .frame(maxWidth: .infinity)
             .frame(height: 30)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(current ? Look.raised : hovering ? Look.hover : Color.clear))
+            .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(current ? Look.raised : hovering ? Look.hover : Color.clear))
             .padding(.vertical, 3)
             .contentShape(Rectangle())
     }

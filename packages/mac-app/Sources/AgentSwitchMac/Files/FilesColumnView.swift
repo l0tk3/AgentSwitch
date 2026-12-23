@@ -19,7 +19,7 @@ struct FilesColumnView: View {
             VStack(spacing: 0) {
                 FilesHead(files: files)
                 FilesCrumbs(files: files)
-                Rectangle().fill(Look.line).frame(height: 1)
+                if !look.isClassic { HairRule(color: Look.line) }
                 body(height: proxy.size.height)
             }
         }
@@ -48,7 +48,7 @@ struct FilesColumnView: View {
         } else {
             FilesList(files: files).frame(maxHeight: .infinity)
             if let said = files.said { FilesSaidLine(text: said, files: files.saidFiles) }
-            Rectangle().fill(Look.line).frame(height: 1)
+            if !look.isClassic { HairRule(color: Look.line) }
             if picked { FilesSelectionLine(files: files) } else { FilesFoot(files: files) }
         }
     }
@@ -75,7 +75,7 @@ private struct FilesChrome: ViewModifier {
             // Beside the page it is a card as the page's own list is (§8.1; the pixel look's deck, §9.2).
             content.clipped().sideCard(leading: Look.panelGap, trailing: Look.panelGap)
         } else if look.isClassic {
-            let shape = UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12, style: .continuous)
+            let shape = UnevenRoundedRectangle(topLeadingRadius: Look.panelRadius, bottomLeadingRadius: Look.panelRadius, style: .continuous)
             content.clipShape(shape)
                 .overlay(shape.strokeBorder(Look.ring, lineWidth: 0.5))
                 .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.12), radius: scheme == .dark ? 20 : 14, x: scheme == .dark ? -8 : -4)
@@ -139,7 +139,7 @@ struct FilesHeadButton: View {
                 Image(systemName: symbol).font(.system(size: 12, weight: .regular))
                     .foregroundStyle(hovering ? Look.ink : Look.ink2)
                     .frame(width: 24, height: 22)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Look.raised.opacity(hovering ? 1 : 0)))
+                    .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Look.raised.opacity(hovering ? 1 : 0)))
             } else {
                 let resolved = PixelIcon.forGlyph(glyph, symbol: symbol) ?? (glyph == "▁" ? .preview : nil)
                 Group {
@@ -248,7 +248,7 @@ private struct FilesCrumbs: View {
                     .onAppear { completion.client = files.client }
                     .padding(.horizontal, 4)
                     .frame(height: 20)
-                    .overlay(RoundedRectangle(cornerRadius: look.isClassic ? 5 : 0).strokeBorder(Color.signal, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous).strokeBorder(Color.signal, lineWidth: 1))
             } else if let root = files.root {
                 crumbs(root)
             }
@@ -314,7 +314,7 @@ private struct FilesCrumb: View {
                         if level.path != "/" { Text(level.name).font(.system(size: 12, weight: current ? .semibold : .regular)).foregroundStyle(current ? Look.ink : Look.ink2) }
                     }
                     .padding(.horizontal, 4).padding(.vertical, 1)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Look.raised.opacity(hovering ? 1 : 0)))
+                    .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Look.raised.opacity(hovering ? 1 : 0)))
                 } else {
                     Text(level.name).font(.system(size: 12, weight: current ? .bold : .regular, design: .monospaced))
                         .foregroundStyle(hovering ? Look.ground : current ? Look.ink : Look.ink2)
@@ -425,9 +425,10 @@ private struct FilesSplitEdge: View {
     let files: FilesColumn
     let height: CGFloat
     @State private var start: CGFloat?
+    @Environment(\.interfaceLook) private var look
 
     var body: some View {
-        Rectangle().fill(Look.line).frame(height: 1)
+        HairRule(color: look.isClassic ? Look.ring : Look.line)
             .overlay(Color.clear.frame(height: 7).contentShape(Rectangle())
                 .onHover { inside in if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() } }
                 .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)

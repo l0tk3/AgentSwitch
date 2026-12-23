@@ -104,7 +104,7 @@ struct RoomSettingsView: View {
                             .padding(.horizontal, 12).padding(.vertical, 9)
                             .background {
                                 if look.isClassic {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Look.panel)
+                                    RoundedRectangle(cornerRadius: Look.cardRadius, style: .continuous).fill(Look.panel)
                                 } else {
                                     Rectangle().fill(Look.ground).overlay(Rectangle().strokeBorder(Look.line, lineWidth: 1))
                                 }

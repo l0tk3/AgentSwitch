@@ -188,7 +188,7 @@ struct RoomPictureViewer: View {
     private func picture(_ path: String) -> some View {
         if let image = model.onThisMac ? NSImage(contentsOfFile: path) : model.largePicture(path) {
             Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .clipShape(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous))
                 .shadow(color: .black.opacity(0.4), radius: 18, y: 6)
                 .onTapGesture {}   // a click on the picture keeps it open
         } else {

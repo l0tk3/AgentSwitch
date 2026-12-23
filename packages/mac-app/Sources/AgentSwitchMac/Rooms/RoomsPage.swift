@@ -435,7 +435,7 @@ private struct NoticeBand: ViewModifier {
             content
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.waiting.opacity(0.14)))
+                .background(RoundedRectangle(cornerRadius: Look.cardRadius, style: .continuous).fill(Color.waiting.opacity(0.14)))
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
         } else {
@@ -663,7 +663,7 @@ private struct RoomListRow: View {
             .padding(.vertical, look.isClassic ? 6 : 7)
             // The room open is plain to see (user #301: 好像没有选中效果？): in the classic look tinted in the signal colour, as
             // the terminals' list marks its own; a row under the pointer only a light wash.
-            .background(RoundedRectangle(cornerRadius: look.isClassic ? 8 : 0).fill(current ? (look.isClassic ? Color.signal.opacity(0.2) : Look.raised) : hovering ? Look.hover : Color.clear))
+            .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous).fill(current ? (look.isClassic ? Color.signal.opacity(0.18) : Look.raised) : hovering ? Look.hover : Color.clear))
             .overlay(alignment: .leading) { if current, !look.isClassic { Rectangle().fill(Color.signal).frame(width: 3) } }
             .padding(.horizontal, look.isClassic ? 8 : 0)
             .contentShape(Rectangle())
@@ -944,7 +944,7 @@ struct RoomView: View {
             // too narrow for both (lead #2926), the rest of the talk dimmed under what puts it away.
             if stageOut {
                 RoomScrim(help: "收起舞台") { model.stageShown = false }.transition(.opacity)
-                Rectangle().fill(Look.line).frame(width: 1)
+                HairRule(color: look.isClassic ? Look.ring : Look.line, vertical: true)
                 RoomStagePanel(model: model, room: room, over: stageOver)
                     .background { if stageOver { RoomScrim.lift } }
                     .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -1187,7 +1187,7 @@ struct RoomView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-        .overlay(alignment: .bottom) { HairRule(color: Look.line) }
+        .overlay(alignment: .bottom) { HairRule(color: look.isClassic ? .clear : Look.line) }
     }
 
     private func problem(_ text: String) -> some View {
@@ -1202,7 +1202,7 @@ struct RoomView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-        .overlay(alignment: .bottom) { HairRule(color: Look.line) }
+        .overlay(alignment: .bottom) { HairRule(color: look.isClassic ? .clear : Look.line) }
     }
 
     @ViewBuilder
@@ -1894,7 +1894,7 @@ struct RoomNamesList: View {
                     .foregroundStyle(on && !look.isClassic ? Look.ground : Look.ink)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: look.isClassic ? 7 : 0).fill(on ? (look.isClassic ? Look.raised : Look.ink) : Color.clear))
+                    .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous).fill(on ? (look.isClassic ? Look.raised : Look.ink) : Color.clear))
                     .padding(.horizontal, look.isClassic ? 4 : 0)
                     .contentShape(Rectangle())
                 }
@@ -1932,7 +1932,7 @@ private struct RoomMembers: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 40)
-            HairRule(color: Look.line)
+            HairRule(color: look.isClassic ? .clear : Look.line)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(room.sessions) { seat in
@@ -2340,8 +2340,8 @@ private struct RoomSheet: View {
         }
         .padding(.horizontal, look.isClassic ? 8 : 6)
         .frame(height: look.isClassic ? 28 : 26)
-        .background(RoundedRectangle(cornerRadius: look.isClassic ? 7 : 0).fill(look.isClassic ? Look.ink.opacity(0.07) : Color.clear))
-        .overlay(RoundedRectangle(cornerRadius: look.isClassic ? 7 : 0).strokeBorder(look.isClassic ? Color.clear : Look.line, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous).fill(look.isClassic ? Look.ink.opacity(0.07) : Color.clear))
+        .overlay(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous).strokeBorder(look.isClassic ? Color.clear : Look.line, lineWidth: 1))
         .task(id: query) { await searchSaid(query) }
     }
 

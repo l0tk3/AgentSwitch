@@ -151,7 +151,7 @@ struct TerminalStatusItems: View {
                     }
                 }
                 .frame(width: look.isClassic ? 26 : 28, height: 22)
-                .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0).fill(Color(white: 0.5).opacity(context.running && hovering ? 0.16 : 0)))
+                .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous).fill(Look.hover.opacity(context.running && hovering ? 1 : 0)))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

@@ -75,7 +75,7 @@ struct PairingCodeView: View {
         HStack(alignment: .center, spacing: 24) {
             ZStack {
                 if look.isClassic {
-                    RoundedRectangle(cornerRadius: 12).fill(.white)
+                    RoundedRectangle(cornerRadius: Look.cardRadius, style: .continuous).fill(.white)
                 } else {
                     Rectangle().fill(.white)
                 }
@@ -88,7 +88,7 @@ struct PairingCodeView: View {
             .frame(width: 184, height: 184)
             .overlay {
                 if look.isClassic {
-                    RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.08))
+                    RoundedRectangle(cornerRadius: Look.cardRadius, style: .continuous).strokeBorder(Look.ring)
                 } else {
                     Rectangle().strokeBorder(Look.line, lineWidth: 1)
                 }

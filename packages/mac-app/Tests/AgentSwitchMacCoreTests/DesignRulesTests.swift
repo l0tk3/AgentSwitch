@@ -47,8 +47,8 @@ final class DesignRulesTests: XCTestCase {
         XCTAssertLessThanOrEqual(found.total, Self.footers, "a small explanation under a group; say it in the docs instead (docs/design-rules.md §5): \(found.where)")
     }
 
-    // What stood on 2026-11-26 (the footers on 2026-12-23). Lower these as the old ones are cleaned up; never raise them without the rules.
-    private static let rawColours = 36
-    private static let rawCorners = 32
+    // What stood on 2026-11-26 (the footers on 2026-12-23; tightened in UI Phase 2 on 2026-12-24). Lower these as the old ones are cleaned up; never raise them without the rules.
+    private static let rawColours = 32
+    private static let rawCorners = 20
     private static let footers = 33
 }

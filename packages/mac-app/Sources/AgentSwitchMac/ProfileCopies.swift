@@ -66,8 +66,8 @@ struct ProfileCopyChoices: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(height: min(CGFloat(rows) * Self.row + 12, 252))
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor)))
+        .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).strokeBorder(Color(nsColor: .separatorColor)))
     }
 
     private func binding(_ kind: Kind, _ name: String) -> Binding<Bool> {

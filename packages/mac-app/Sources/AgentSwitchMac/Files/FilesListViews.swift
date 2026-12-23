@@ -372,7 +372,7 @@ private struct ClassicFolderRow: View {
         .lineLimit(1)
         .padding(.horizontal, 8)
         .frame(height: column == nil ? 30 : 26)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(selected && !renaming ? Color.signal : leads ? Look.raised : hovering ? ListLook.hover : Color.clear))
+        .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(selected && !renaming ? Color.signal : leads ? Look.raised : hovering ? ListLook.hover : Color.clear))
         .padding(.horizontal, 6)
         .filesRow(files, path, entry: entry)
         .onTapGesture {
@@ -418,7 +418,7 @@ private struct ClassicTreeRow: View {
         .lineLimit(1)
         .padding(.leading, 8 + CGFloat(row.depth) * 16).padding(.trailing, 8)
         .frame(height: 26)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(selected ? Color.signal : hovering ? ListLook.hover : Color.clear))
+        .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(selected ? Color.signal : hovering ? ListLook.hover : Color.clear))
         .padding(.horizontal, 6)
         .filesRow(files, row.path, entry: entry)
         .onTapGesture { clicked(files, row.path, classic: true) }
