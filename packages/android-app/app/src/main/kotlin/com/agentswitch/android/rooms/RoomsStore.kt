@@ -661,6 +661,16 @@ class RoomPageModel(
     var only: RoomOnly? by mutableStateOf(null)
         private set
 
+    /**
+     * The messages chosen after `Select` (user #4561), by number, in the order they were chosen; null: none are being
+     * chosen. Not all of them are on the phone: 全选 and 选到这里 take numbers alone (user #4742).
+     */
+    var picks: Set<Int>? by mutableStateOf(null)
+        private set
+
+    /** Those read to be deleted, whichever read said so; the page may have let go of the message since. */
+    private val deleted = HashSet<Int>()
+
     /** Its messages up to this were cleared (Clear Messages, user #4555), as far as the page knows; null: never. */
     var clearedUpTo: Int? by mutableStateOf(null)
         private set
@@ -685,6 +695,7 @@ class RoomPageModel(
 
     private fun keep(messages: List<RoomMessage>) {
         if (messages.isEmpty()) return
+        heardOf(messages)
         val next = java.util.TreeMap(kept)
         // The room's own talk (user #568): a topic's replies are read in the topic, but for those sent to the room too.
         for (m in messages) if ((m.topic == null || m.alsoRoom) && !RoomClear.gone(m.seq, clearedUpTo)) next[m.seq] = m
@@ -751,6 +762,7 @@ class RoomPageModel(
             return if (jump == jumps) failed else Went.Late
         }
         if (jump != jumps || past) return Went.Late
+        found?.let { heardOf(listOf(it)) }
         cleared(clearedElsewhere())
         if (RoomClear.gone(seq, clearedUpTo)) return cleared
         if (found == null) return Went.Said("没有 #$seq 这条消息")
@@ -879,6 +891,7 @@ class RoomPageModel(
                 is RoomReads.Take.Again -> {
                     // Not late: what came holds the user's own too, Sending… until said.
                     outbox?.seen(id, take.messages)
+                    heardOf(take.messages)
                     startOver()
                     continue
                 }
@@ -1101,13 +1114,6 @@ class RoomPageModel(
         asking = Asking(emptyList(), RoomDeedKind.Clear, emptyList(), clearedUpTo, round = round)
     }
 
-    /**
-     * The messages chosen after `Select` (user #4561), by number, in the order they were chosen; null: none are being
-     * chosen. Not all of them are on the phone: 全选 and 选到这里 take numbers alone (user #4742).
-     */
-    var picks: Set<Int>? by mutableStateOf(null)
-        private set
-
     /** The chosen that can still be, oldest first: one known to be deleted meanwhile is not among them. */
     val chosen: List<Int> get() = live.sorted()
 
@@ -1118,7 +1124,22 @@ class RoomPageModel(
     val firstPick: Int? get() = live.firstOrNull()
 
     /** The chosen that can still be, in the order they were chosen. */
-    private val live: List<Int> get() = picks.orEmpty().filter { message(it)?.let(RoomPicks::can) != false }
+    private val live: List<Int> get() = picks.orEmpty().filter(::pickable)
+
+    private fun pickable(seq: Int): Boolean = seq !in deleted && message(seq)?.let(RoomPicks::can) != false
+
+    /**
+     * Read in the room, one member's view, a topic or for a jump: one chosen that is deleted now is chosen no more, and
+     * numbers being asked for from what was chosen are not taken (lead #4794). None left: nothing is being chosen.
+     */
+    internal fun heardOf(messages: List<RoomMessage>) {
+        for (m in messages) if (m.deleted) deleted += m.seq
+        val now = picks ?: return
+        val left = now.filterNotTo(LinkedHashSet()) { it in deleted }
+        if (left.size == now.size) return
+        allOf = allOf?.minus(now.size - left.size)
+        choose(left.ifEmpty { null })
+    }
 
     /** The service gives numbers alone ([roomNumbers]), and deletes as many at once; null: not known yet. */
     var numbers: Boolean? by mutableStateOf(null)
@@ -1145,7 +1166,7 @@ class RoomPageModel(
 
     private fun choose(next: Set<Int>?) { choice += 1; gathering = false; picks = next }
 
-    fun select(first: Int?) { allOf = null; choose(first?.let { setOf(it) }) }
+    fun select(first: Int?) { allOf = null; choose(first?.takeIf { it !in deleted }?.let { setOf(it) }) }
 
     /** Chosen or not any more; false when as many as go at once are. */
     fun toggle(seq: Int): Boolean {
@@ -1171,7 +1192,7 @@ class RoomPageModel(
         val view = only ?: return null
         if (view.member == null) return "群成员的信息还没读到，等刷新完再试"
         return gather(api, view, { it.roomNumbers(id, from = view.from, member = view.member) }) { got ->
-            val all = got.seqs.filterNot { RoomClear.gone(it, clearedUpTo) }
+            val all = got.seqs.filter { !RoomClear.gone(it, clearedUpTo) && pickable(it) }
             if (all.isEmpty()) return@gather "没有可以选的消息"
             choose(LinkedHashSet(all))
             allOf = got.total.takeIf { it > got.seqs.size }
@@ -1192,7 +1213,7 @@ class RoomPageModel(
         val low = minOf(first, to); val high = maxOf(first, to)
         fun add(between: List<Int>): String? {
             val next = LinkedHashSet(now)
-            next += (listOf(low) + between + high).filter { !RoomClear.gone(it, clearedUpTo) && message(it)?.let(RoomPicks::can) != false }
+            next += (listOf(low) + between + high).filter { !RoomClear.gone(it, clearedUpTo) && pickable(it) }
             if (next.size > mostPicks) return "一次最多选 $mostPicks 条，选到这里有 ${next.size} 条"
             choose(next)
             allOf = null

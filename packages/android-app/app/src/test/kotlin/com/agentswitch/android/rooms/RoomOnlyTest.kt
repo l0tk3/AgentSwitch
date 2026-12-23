@@ -413,7 +413,52 @@ class RoomOnlyTest {
         assertNull(model.selectTo(api, 90))
         assertEquals((80..90).toList(), model.chosen); assertEquals(80, model.firstPick)
         // None of them is there any more: nothing to go from.
-        model.select(2); assertNull(model.firstPick); assertNull(model.selectTo(api, 90)); assertEquals(emptyList(), model.chosen)
+        model.select(2); assertNull(model.picks); assertNull(model.selectTo(api, 90)); assertNull(model.picks)
+    }
+
+    /** Review #4793 ①: the first chosen deleted, then let go with the pages: it is not gone from again. */
+    @Test
+    fun aDeletedFirstChosenDoesNotComeBackOnceItsPageIsLetGo() = runBlocking {
+        val mac = Mac(100); val api = api(mac)
+        val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api)
+        model.select(2); model.toggle(80)
+        mac.said.first { it.seq == 2 }.deleted = true
+        model.readWhole(); model.refresh(api)
+        assertEquals(setOf(80), model.picks)
+        for (n in 101..400) mac.said += Said(n, "web")
+        model.readWhole(); model.refresh(api)
+        assertNull(model.message(2)); assertEquals(80, model.firstPick)
+        assertNull(model.selectTo(api, 390))
+        assertEquals("GET /rooms/r/messages/numbers?main=1&after=80&before=390", mac.numbers.last())
+        assertEquals((80..390).toList(), model.chosen)
+    }
+
+    /** Review #4793 ②, lead #4794: whichever read says one chosen is deleted, numbers on their way are not taken. */
+    @Test
+    fun oneChosenIsDeletedWhileNumbersAreAskedFor() = runBlocking {
+        for (read in listOf("room", "view", "topic")) for (all in listOf(false, true)) {
+            val mac = Mac(100); val api = api(mac)
+            val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api)
+            model.lookAt("web"); model.only!!.refresh(api); model.select(10); model.toggle(80)
+            val hold = CompletableDeferred<Unit>(); mac.hold = hold
+            val going = launch { assertNull(if (all) model.selectAll(api) else model.selectTo(api, 90)) }
+            while (mac.hold != null) kotlinx.coroutines.yield()
+            // #10 is in topic 1: the room's own talk does not have it.
+            val gone = if (read == "room") 80 else 10
+            mac.said.first { it.seq == gone }.deleted = true
+            when (read) {
+                "room" -> { model.readWhole(); model.refresh(api) }
+                "view" -> model.only!!.refresh(api)
+                else -> RoomTopicModel(model, 1).load(api)
+            }
+            assertFalse(model.gathering)
+            hold.complete(Unit); going.join()
+            assertEquals(setOf(10, 80) - gone, model.picks, "$read $all")
+            // The last of them too: nothing is being chosen.
+            mac.said.first { it.seq == 90 - gone }.deleted = true
+            model.only!!.refresh(api)
+            assertNull(model.picks)
+        }
     }
 
     /** A service from before a member's own number: none is sent, and the room's detail tells it (review #4769, lead #4775). */

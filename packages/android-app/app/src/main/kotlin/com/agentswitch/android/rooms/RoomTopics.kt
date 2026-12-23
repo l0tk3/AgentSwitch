@@ -262,6 +262,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
         }
         if (ask != asks || round != room.round || room.past || room.goneNow(n)) return Brought.Late
         if (part == null) return Brought.Elsewhere
+        room.heardOf(part)
         // Nothing to show there: the page stays where it is.
         if (part.any { it.seq == seq && it.deleted }) return Brought.Deleted
         focus = seq
@@ -294,6 +295,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
                 if (at != null) {
                     val part = part(api, at)
                     if (room.past || room.goneNow(n)) return
+                    part?.let(room::heardOf)
                     // Another asked for, or a reply sent, meanwhile: read again at the next turn.
                     if (ask != asks || round != room.round) { readAt = -1; return }
                     val deleted = part?.any { it.seq == at && it.deleted } == true
@@ -314,6 +316,7 @@ class RoomTopicModel(val room: RoomPageModel, val n: Int, at: Int? = null) : Roo
                 val read = api.topicMessages(room.id, n)
                 // Another Mac by now, whose sent messages these say nothing of (review #4613); or cleared meanwhile.
                 if (room.past || room.goneNow(n)) return
+                room.heardOf(read)
                 // A message asked for meanwhile: what the page has for it stays (review #4247), read again at the next turn.
                 if (jump != jumps || round != room.round) { readAt = -1; return }
                 // Taken before this read went out: it says what they are. Taken meanwhile: not in it yet, so put in.

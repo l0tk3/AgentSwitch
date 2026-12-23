@@ -71,6 +71,7 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
             return !stands
         }
         if (!stands) return true
+        room.heardOf(page)
         // A clearing told of meanwhile first: what is kept from before is then without what went.
         room.goneNow(0)
         val whole = page.size < PAGE
@@ -94,7 +95,9 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         val asked = timeline
         try {
             val page = api.roomMessagesOf(from, room.id, member, before = first, limit = PAGE)
-            if (!stands || asked != timeline) return
+            if (!stands) return
+            room.heardOf(page)
+            if (asked != timeline) return
             val next = TreeMap(kept)
             for (m in page) if (mine(m)) next[m.seq] = m
             // A clearing told of just now has begun it again.
