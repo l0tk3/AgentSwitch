@@ -617,6 +617,30 @@ class RoomOnlyTest {
         }
     }
 
+    /** Review #4853: the Mac updated while the page is open: what was asked by the name alone is not shown. */
+    @Test
+    fun aPreviewByTheNameAloneOfAnUpdatedMacIsNotShown() = runBlocking {
+        val before = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
+        for (now in listOf("same", "another", "offline")) {
+            val mac = Mac(100); val api = api(mac); mac.seats = before
+            val model = RoomPageModel("r"); val told = mutableListOf<String>(); model.tell = { told += it }
+            model.refresh(api); val drawn = model.round
+            assertTrue(model.heard); assertNull(model.detail?.seat("web")?.member)
+            when (now) {
+                "same" -> mac.seats = """[{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
+                "another" -> mac.seats = """[{"handle":"web","terminal":"t2","joinedAt":3,"member":"B"}]"""
+                else -> mac.answers = 0
+            }
+            val shown = model.filesBack(api, drawn, "web")
+            if (now == "same") {
+                assertEquals("A", shown!!.member); assertEquals(7L, shown.rewound); assertEquals(emptyList(), told)
+                assertEquals(listOf("", "member=A"), mac.asked.filter { "/rewind/files" in it }.map { it.substringAfter('?', "") })
+            } else assertNull(shown, now)
+            if (now == "another") assertEquals(1, told.size)
+            if (now == "offline") assertTrue(model.error != null)
+        }
+    }
+
     /** Review #4851 ②: the no to a preview that comes once its card has closed is said all the same. */
     @Test
     fun aRefusedPreviewIsSaidThoughItsCardHasClosed() = runBlocking {

@@ -1040,11 +1040,22 @@ class RoomPageModel(
         }
     }
 
-    /** 退代码 (user #290): what putting [handle]'s files back would do, of the one the name was in [drawn]; null: not to be shown. */
+    /**
+     * 退代码 (user #290): what putting [handle]'s files back would do, of the one the name was in [drawn]; null: not to be shown.
+     * The Mac updated while the page was open says which time it was taken back, asked without whose it is: not shown, but
+     * asked again with the number the room, read since, has for it (review #4853).
+     */
     suspend fun filesBack(api: AgentSwitchAPI?, drawn: Int, handle: String): com.agentswitch.kit.api.RewindPreview? {
-        var shown: com.agentswitch.kit.api.RewindPreview? = null
-        val done = ofThen(api, drawn) { shown = it.rewindFiles(handle, id, detail?.seat(handle)?.member) }
-        return shown.takeIf { done == true }
+        for (turn in 0..1) {
+            var shown: com.agentswitch.kit.api.RewindPreview? = null
+            val done = ofThen(api, drawn) { shown = it.rewindFiles(handle, id, detail?.seat(handle)?.member) }
+            val nobodys = shown?.let { it.rewound != null && it.member == null } == true
+            if (nobodys && drawn != round && !past) tell("群里有成员换了人或改了名，请重新打开")
+            if (done != true) return null
+            if (!nobodys) return shown
+        }
+        error = "群成员的信息还没读到，等刷新完再试"
+        return null
     }
 
     /**

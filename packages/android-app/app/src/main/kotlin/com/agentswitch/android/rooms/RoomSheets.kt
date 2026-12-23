@@ -269,17 +269,25 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
         // Taken back to before a message (user #288; on the phone #888): what happened; its own edits put back to that
         // moment, asked first (Claude Code's: the others keep no record of them); the mark seen.
         seat.rewound?.let { r ->
+            // The room may be read first, whose the name is (review #4851): that it waits, and that it may be tried again.
+            var looking by remember { mutableStateOf(false) }
+            var missed by remember { mutableStateOf(false) }
             FormSection("Rewound") {
                 FormRow(first = true) { Text(r.says, Modifier.weight(1f), color = if (r.marked) Theme.waiting else Theme.secondaryInk, style = plain(14)) }
                 if (seat.card?.agent == "claude-code") FormRow(Modifier.alpha(if (busy) 0.4f else 1f), onClick = if (busy) null else ({
                     scope.launch {
                         busy = true
+                        looking = true
                         val shown = model.filesBack(app.api, drawn, handle)
                         busy = false
+                        looking = false
+                        missed = shown == null
                         if (shown != null) nav.present("rewindfiles:${model.id}:$handle") { FilesBackPage(model, handle, drawn, shown) }
                     }
                 })) {
                     Text("Rewind Files…", Modifier.weight(1f), color = Theme.ink, style = plain(16))
+                    if (looking) Text("正在读取", color = Theme.secondaryInk, style = plain(14))
+                    else if (missed) Text("没读到，点这里重试", color = Theme.failed, style = plain(14))
                     Text("›", color = Theme.inkDim, style = plain(18))
                 }
                 if (r.marked) FormRow(Modifier.alpha(if (busy) 0.4f else 1f), onClick = if (busy) null else ({ act { it.rewindSeen(handle, model.id) } })) {
