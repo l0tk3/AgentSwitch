@@ -348,8 +348,9 @@ private struct OldVersionRow: View {
                     .padding(.trailing, ListLook.ch)
             }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { mark(busy).fixedSize(); Spacer(minLength: 0); if !busy { button.fixedSize() } }
-                HStack(spacing: 0) { if hovering, !busy { button } else { mark(busy) }; Spacer(minLength: 0) }
+                HStack(spacing: 6) { mark(busy).fixedSize(); Spacer(minLength: 0); if !busy { button(short: false).fixedSize() } }
+                HStack(spacing: 6) { mark(busy).fixedSize(); Spacer(minLength: 0); if !busy { button(short: true).fixedSize() } }
+                HStack(spacing: 0) { if hovering, !busy { button(short: true) } else { mark(busy) }; Spacer(minLength: 0) }
             }
         }
         .lineLimit(1)
@@ -366,11 +367,13 @@ private struct OldVersionRow: View {
             .foregroundStyle(busy || terminal.restartPending ? Look.ink2 : Color.waiting)
     }
 
-    @ViewBuilder private var button: some View {
+    @ViewBuilder private func button(short: Bool) -> some View {
         if terminal.restartPending {
             RowButton(word: "Cancel") { model.cancelRestart(terminal) }.help(RestartWords.cancel)
         } else {
-            RowButton(word: RestartWords.one) { model.restart([terminal]) }.disabled(!model.restarting.isEmpty)
+            RowButton(word: short ? RestartWords.short : RestartWords.one) { model.restart([terminal]) }
+                .help(short ? RestartWords.one : "")
+                .disabled(!model.restarting.isEmpty)
         }
     }
 }

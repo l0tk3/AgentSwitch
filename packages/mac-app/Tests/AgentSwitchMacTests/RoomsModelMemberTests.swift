@@ -662,6 +662,28 @@ final class RoomsModelMemberTests: XCTestCase {
         }
     }
 
+    // lead #4889, review #4890: polling sees an in-place service upgrade (`member` appears on the same sitting and
+    // rewind) while the preview is open — closes the preview and says the service updated instead of blaming a rename.
+    func testServiceUpgradeWhilePreviewOpenSaysServiceUpdated() async throws {
+        let service = Service()
+        await service.set(old: true)
+        let (m, _) = try await looking(service)
+        await service.set(old: false)
+        await m.loadRoom()
+        XCTAssertNil(m.filesBack)
+        XCTAssertEqual(m.problem, "服务刚更新过，请重新打开")
+
+        // Updated AND rewound again: not merely an upgrade.
+        let service2 = Service()
+        await service2.set(old: true)
+        let (m2, _) = try await looking(service2)
+        await service2.set(old: false)
+        await service2.rewindAgain()
+        await m2.loadRoom()
+        XCTAssertNil(m2.filesBack)
+        XCTAssertEqual(m2.problem, "群里有成员改了名字或换了人，请重新打开")
+    }
+
     func testRewoundAgainWhileAnOlderServicesFilesWereOnTheirWay() async throws {
         // As the room had it when they were asked for: once more looked at, rather than the wrong ones put back.
         let service = Service()

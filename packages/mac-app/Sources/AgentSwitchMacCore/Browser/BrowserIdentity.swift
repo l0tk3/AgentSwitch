@@ -309,14 +309,16 @@ public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
         public let installed: Bool
         public let playwright: Pair
         public let playwrightBytes: Int64?
+        /// Why this build cannot be installed yet (e.g. `等 Camoufox 支持`, #1368 step 4); nil when installable or no special reason.
+        public let reason: String?
         public var id: String { version }
 
-        private enum Key: String, CodingKey { case version, firefox, prerelease, publishedAt, bytes, installed, playwright, playwrightBytes }
+        private enum Key: String, CodingKey { case version, firefox, prerelease, publishedAt, bytes, installed, playwright, playwrightBytes, reason }
 
         public init(version: String, firefox: Int, prerelease: Bool = false, publishedAt: Double = 0, bytes: Int64 = 0, installed: Bool = false,
-                    playwright: Pair = .current, playwrightBytes: Int64? = nil) {
+                    playwright: Pair = .current, playwrightBytes: Int64? = nil, reason: String? = nil) {
             self.version = version; self.firefox = firefox; self.prerelease = prerelease; self.publishedAt = publishedAt
-            self.bytes = bytes; self.installed = installed; self.playwright = playwright; self.playwrightBytes = playwrightBytes
+            self.bytes = bytes; self.installed = installed; self.playwright = playwright; self.playwrightBytes = playwrightBytes; self.reason = reason
         }
 
         public init(from decoder: Decoder) throws {
@@ -333,6 +335,8 @@ public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
             default: playwright = .none
             }
             playwrightBytes = (try? c.decodeIfPresent(Int64.self, forKey: .playwrightBytes)).flatMap { $0 }
+            let rawReason = (try? c.decodeIfPresent(String.self, forKey: .reason)).flatMap { $0 }?.trimmingCharacters(in: .whitespacesAndNewlines)
+            reason = rawReason?.isEmpty == false ? rawReason : nil
         }
 
         /// It can be installed from the table: a Playwright goes with it, and it is not the one there.
@@ -363,12 +367,12 @@ public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
 }
 
 public enum BrowserEngineVersionsText {
-    /// The `Playwright` column: `自带` (the bundled one in use), `当前` (one installed earlier, in use), a version, or `—`.
+    /// The `Playwright` column: `自带` (the bundled one in use), `当前` (one installed earlier, in use), a version, a reason (`等 Camoufox 支持`), or `—`.
     public static func playwright(_ row: BrowserEngineVersions.Row, bundled: Bool) -> String {
         switch row.playwright {
         case .current: return bundled ? "自带" : "当前"
         case .version(let v): return v
-        case .none: return "—"
+        case .none: return row.reason ?? "—"
         }
     }
 
@@ -385,7 +389,10 @@ public enum BrowserEngineVersionsText {
     /// Why a row cannot be installed; nil when it can.
     public static func refusal(_ row: BrowserEngineVersions.Row) -> String? {
         if row.installed { return "这是当前安装的版本" }
-        if row.playwright == .none { return "没有能驱动 Firefox \(row.firefox) 的 Playwright 正式版，无法安装" }
+        if row.playwright == .none {
+            if let reason = row.reason { return "\(reason)，暂不能安装" }
+            return "没有能驱动 Firefox \(row.firefox) 的 Playwright 正式版，无法安装"
+        }
         return nil
     }
 

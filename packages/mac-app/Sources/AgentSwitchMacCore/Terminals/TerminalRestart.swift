@@ -56,6 +56,7 @@ public struct RestartResult: Decodable, Equatable, Sendable {
 
 public enum RestartWords {
     public static let one = "Restart on New Version"
+    public static let short = "Restart"
     public static let all = "Restart All on New Version"
     public static let outdated = "Old Version"
     public static let pending = "Restarts when idle"

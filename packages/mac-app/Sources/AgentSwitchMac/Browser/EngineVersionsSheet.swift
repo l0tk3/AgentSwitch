@@ -87,9 +87,9 @@ struct EngineVersionsSheet: View {
             TableColumn("Playwright") { row in
                 Text(BrowserEngineVersionsText.playwright(row, bundled: bundled)).mono(12)
                     .foregroundStyle(row.playwright == .none ? Look.ink2 : Look.ink)
-                    .help(row.playwright == .none ? "没有能驱动 Firefox \(row.firefox) 的 Playwright 正式版" : "")
+                    .help(row.playwright == .none ? (row.reason ?? "没有能驱动 Firefox \(row.firefox) 的 Playwright 正式版") : "")
             }
-            .width(min: 70, ideal: 84)
+            .width(min: 92, ideal: 118)
         }
         .overlay {
             if model.versions == nil, model.loadingVersions { BrailleSpinner() }

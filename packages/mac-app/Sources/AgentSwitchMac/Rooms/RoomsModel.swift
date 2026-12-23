@@ -915,7 +915,14 @@ final class RoomsModel {
         let chosen = selection != nil
         if let only {
             leaveOnly(only.isThere(in: now) ? "群里有成员改了名字或换了人，请重新打开" : "@\(only.handle) 已经不是刚才那位成员，请重新打开")
-        } else if chosen { problem = "群里有成员改了名字或换了人，请重新选" } else if filesBack != nil { problem = Self.renamed }
+        } else if chosen { problem = "群里有成员改了名字或换了人，请重新选" } else if let filesBack {
+            if filesBack.member == nil, let was = filesBack.seat, let seat = now.seat(filesBack.handle),
+               seat.isSameSitting(as: was), seat.rewound?.at == was.rewound?.at, seat.member != nil {
+                problem = Self.upgraded
+            } else {
+                problem = Self.renamed
+            }
+        }
         card = nil
         filesBack = nil
         selection = nil
@@ -1912,7 +1919,7 @@ final class RoomsModel {
                 guard still(asked.at), selected == asked.at.room else { return }
                 guard read else { problem = error ?? Self.notRead; return }
                 guard let was = asked.seat, let now = room?.seat(asked.handle), now.isSameSitting(as: was) else { problem = Self.renamed; return }
-                guard now.member == nil else { problem = "服务刚更新过，请重新打开"; return }
+                guard now.member == nil else { problem = Self.upgraded; return }
                 guard now.rewound?.at == was.rewound?.at else { problem = "@\(asked.handle) 又退回过一次，请重新预览"; return }
                 guard asked.naming == naming else { problem = Self.renamed; return }
             }
@@ -1937,6 +1944,7 @@ final class RoomsModel {
         return await readRoom()
     }
     private static let renamed = "群里有成员改了名字或换了人，请重新打开"
+    private static let upgraded = "服务刚更新过，请重新打开"
     /// Refused as not that member's any more, or not that rewind's (409): the room is read again before its names are gone by.
     private func readNames(after error: Error) async {
         guard case DaemonError.http(status: 409, _) = error else { return }

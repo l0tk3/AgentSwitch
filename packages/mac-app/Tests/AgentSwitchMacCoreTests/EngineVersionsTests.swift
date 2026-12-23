@@ -37,6 +37,24 @@ final class EngineVersionsTests: XCTestCase {
         XCTAssertEqual(BrowserEngineVersionsText.refusal(v.rows[2]), "这是当前安装的版本")
     }
 
+    func testWaitingReasonFromServiceIsShownAndStaysUninstallable() throws {
+        let json = #"""
+        {"rows":[
+          {"version":"159.0-beta.44","firefox":159,"prerelease":true,"publishedAt":1796601600000,"bytes":1400000000,"installed":false,"playwright":null,"reason":"等 Camoufox 支持"},
+          {"version":"165.0-beta.50","firefox":165,"prerelease":false,"publishedAt":1796515200000,"bytes":1500000000,"installed":false,"playwright":null,"reason":"  "}],
+         "playwright":{"version":"1.64.0","active":"bundled","firefox":"156.0"}}
+        """#
+        let v = try JSONDecoder().decode(BrowserEngineVersions.self, from: Data(json.utf8))
+        XCTAssertEqual(v.rows[0].playwright, .none)
+        XCTAssertEqual(v.rows[0].reason, "等 Camoufox 支持")
+        XCTAssertFalse(v.rows[0].installable)
+        XCTAssertEqual(BrowserEngineVersionsText.playwright(v.rows[0], bundled: true), "等 Camoufox 支持")
+        XCTAssertEqual(BrowserEngineVersionsText.refusal(v.rows[0]), "等 Camoufox 支持，暂不能安装")
+        XCTAssertNil(v.rows[1].reason)
+        XCTAssertEqual(BrowserEngineVersionsText.playwright(v.rows[1], bundled: true), "—")
+        XCTAssertEqual(BrowserEngineVersionsText.refusal(v.rows[1]), "没有能驱动 Firefox 165 的 Playwright 正式版，无法安装")
+    }
+
     func testTheConfirmationSaysWhatComes() {
         let with = BrowserEngineVersions.Row(version: "159.0-beta.43", firefox: 159, bytes: 1_390_000_000, playwright: .version("1.65.2"), playwrightBytes: 13_500_000)
         XCTAssertEqual(BrowserEngineVersionsText.confirmTitle(with), "安装 Camoufox 159.0-beta.43？")
