@@ -179,7 +179,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
     var confirmResetAvatar by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<String?>(null) }
     // By its name: not once that may be another's.
-    suspend fun run(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit): Boolean = model.round == drawn && model.run(app.api, work)
+    suspend fun run(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit): Boolean = model.run(app.api, drawn, work)
     fun act(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit) { scope.launch { busy = true; run(work); busy = false } }
     PixelBoxEffect(confirmResetAvatar, { confirmResetAvatar = false }) {
         PixelBox(
@@ -277,9 +277,9 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                     scope.launch {
                         busy = true
                         var files: List<com.agentswitch.kit.api.RewindFile>? = null
-                        run { files = it.rewindFiles(handle, model.id) }
+                        val done = run { files = it.rewindFiles(handle, model.id) }
                         busy = false
-                        files?.let { list -> nav.present("rewindfiles:${model.id}:$handle") { FilesBackPage(model, handle, drawn, list) } }
+                        if (done) files?.let { list -> nav.present("rewindfiles:${model.id}:$handle") { FilesBackPage(model, handle, drawn, list) } }
                     }
                 })) {
                     Text("Rewind Files…", Modifier.weight(1f), color = Theme.ink, style = plain(16))
@@ -633,12 +633,12 @@ fun FilesBackPage(model: RoomPageModel, handle: String, drawn: Int, files: List<
     // Of the member it was opened for: the name may be another's now.
     LaunchedEffect(model.round) { if (model.round != drawn) nav.dismiss(key) }
     fun put(force: Boolean) {
-        model.pressed(drawn) { scope.launch {
+        scope.launch {
             busy = true
-            val done = model.run(app.api) { it.putRewindFiles(handle, model.id, force) }
+            val done = model.run(app.api, drawn) { it.putRewindFiles(handle, model.id, force) }
             busy = false
             if (done) nav.dismiss(key)
-        } }
+        }
     }
     val canPut = !busy && files.any { !it.changed && it.unknown != true }
     FormPage(

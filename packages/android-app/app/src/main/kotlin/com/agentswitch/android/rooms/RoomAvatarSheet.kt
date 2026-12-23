@@ -104,10 +104,9 @@ fun RoomAvatarSheet(model: RoomPageModel, handle: String, drawn: Int? = null) {
 
     fun save(pixelChoice: AvatarChoice?, classicChoice: AvatarChoice?) {
         if (pixelChoice == null && classicChoice == null) { nav.pop(); return }
-        if (drawn != null && drawn != model.round) return
         scope.launch {
             busy = true
-            val done = model.run(app.api) { it.setSeatAvatar(model.id, handle, pixelChoice, classicChoice) }
+            val done = model.run(app.api, drawn ?: model.round) { it.setSeatAvatar(model.id, handle, pixelChoice, classicChoice) }
             busy = false
             if (done) nav.pop() else problem = model.error
         }

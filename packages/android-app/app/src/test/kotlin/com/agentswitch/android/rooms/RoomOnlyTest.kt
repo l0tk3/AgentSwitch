@@ -11,6 +11,7 @@ import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.api.RoomDeedKind
 import com.agentswitch.kit.api.RoomPicks
 import com.agentswitch.kit.api.RoomOutgoing
+import com.agentswitch.kit.api.putRewindFiles
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -414,6 +415,27 @@ class RoomOnlyTest {
         assertEquals((80..90).toList(), model.chosen); assertEquals(80, model.firstPick)
         // None of them is there any more: nothing to go from.
         model.select(2); assertNull(model.picks); assertNull(model.selectTo(api, 90)); assertNull(model.picks)
+    }
+
+    /** Review #4795: pressed, and names others' before its turn comes: nothing is sent; after its answer: not its page's. */
+    @Test
+    fun whatWaitsItsTurnIsNotDoneOnceNamesAreOthers() = runBlocking {
+        for (when_ in listOf("before", "after", "never")) {
+            val mac = Mac(100); val api = api(mac)
+            val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api)
+            val drawn = model.round
+            var done: Boolean? = null
+            val turn = CompletableDeferred<Unit>()
+            val put = launch { turn.await(); done = model.run(api, drawn) { it.putRewindFiles("web", "r", true); if (when_ == "after") mac.swap(says = false) } }
+            if (when_ == "before") { mac.swap(says = false); model.refresh(api) }
+            turn.complete(Unit); put.join()
+            assertEquals(if (when_ == "before") emptyList() else listOf("POST /rooms/r/seats/web/rewind/files {\"force\":true}"), mac.writes)
+            assertEquals(when_ == "never", done)
+            // 全选 and 选到这里 the same way.
+            val asked = mac.asked.size
+            assertEquals(if (when_ == "never") "x" else null, model.inTurn(drawn) { model.select(100); model.selectTo(api, 99); "x" })
+            if (when_ != "never") { assertEquals(asked, mac.asked.size); assertNull(model.picks) }
+        }
     }
 
     /** Review #4793 ①: the first chosen deleted, then let go with the pages: it is not gone from again. */

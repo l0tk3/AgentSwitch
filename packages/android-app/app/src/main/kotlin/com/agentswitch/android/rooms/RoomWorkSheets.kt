@@ -227,7 +227,11 @@ private fun TaskPage(model: RoomPageModel, n: Int, back: () -> Unit, openTopic: 
         FormSection("负责") {
             val drawn = model.round
             OwnerRows(detail, task.owner, enabled = !busy) { handle ->
-                model.pressed(drawn) { act { if (handle == null) it.setRoomTask(model.id, n, clearOwner = true) else it.setRoomTask(model.id, n, owner = handle) } }
+                scope.launch {
+                    busy = true
+                    model.run(app.api, drawn) { if (handle == null) it.setRoomTask(model.id, n, clearOwner = true) else it.setRoomTask(model.id, n, owner = handle) }
+                    busy = false
+                }
             }
         }
         // Its topic (c3827f79, #837): what was said of it and how it changed.
@@ -276,14 +280,16 @@ private fun NewTaskPage(model: RoomPageModel, back: () -> Unit) {
         "新话题",
         leading = { BarWord("Cancel", back, color = agentInk) },
         trailing = {
-            BarWord("Add", { model.pressed(drawn) {
+            BarWord("Add", {
                 scope.launch {
                     working = true
-                    val done = model.run(app.api) { it.addRoomTask(model.id, title.trim(), detail.trim(), owner) }
+                    // Added is added, whoever has the names by the answer: the page goes, or it would be added twice.
+                    var added = false
+                    model.run(app.api, drawn) { it.addRoomTask(model.id, title.trim(), detail.trim(), owner); added = true }
                     working = false
-                    if (done) back()
+                    if (added) back()
                 }
-            } }, enabled = !working && title.isNotBlank(), color = agentInk)
+            }, enabled = !working && title.isNotBlank(), color = agentInk)
         },
     ) {
         FormSection(footer = "开一个话题，状态是待办；它的第一条消息就是这个标题。") {

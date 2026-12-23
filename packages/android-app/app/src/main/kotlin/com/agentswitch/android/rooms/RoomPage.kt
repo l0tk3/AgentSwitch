@@ -460,7 +460,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         ErrorText(model.error, { model.error = null }, Modifier.padding(horizontal = Theme.Space.l, vertical = 6.dp))
         if (only != null) {
             val drawn = model.round
-            OnlyBanner(model, only, all = { model.pressed(drawn) { scope.launch { model.selectAll(app.api)?.let { app.banner = it } } } }) { model.pressed(drawn) { model.lookAt(null) } }
+            OnlyBanner(model, only, all = { scope.launch { model.inTurn(drawn) { model.selectAll(app.api) }?.let { app.banner = it } } }) { model.pressed(drawn) { model.lookAt(null) } }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (!classic) Scanlines(Modifier.fillMaxSize())
@@ -817,7 +817,7 @@ private fun Timeline(
                 // At the side: the button for older messages is in the middle at the top.
                 Modifier.align(if (to.up) Alignment.TopEnd else Alignment.BottomCenter).padding(10.dp)
                     .grounded(Theme.panel, 20.dp).framed(Theme.signal, 20.dp)
-                    .clickable(enabled = !model.gathering, role = Role.Button) { model.pressed(drawn) { scope.launch { model.selectTo(app.api, to.seq)?.let { app.banner = it } } } }
+                    .clickable(enabled = !model.gathering, role = Role.Button) { scope.launch { model.inTurn(drawn) { model.selectTo(app.api, to.seq) }?.let { app.banner = it } } }
                     .padding(horizontal = 18.dp).heightIn(min = 44.dp),
                 contentAlignment = Alignment.Center,
             ) { Text(if (to.up) "↑ 选到这里" else "↓ 选到这里", color = Theme.signal, style = plain(14, FontWeight.SemiBold), maxLines = 1) }

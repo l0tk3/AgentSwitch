@@ -603,6 +603,16 @@ class RoomPageModel(
     /** What a press on something drawn in [drawn] ([round] as it was drawn) does; nothing when that is over. */
     fun pressed(drawn: Int, act: () -> Unit) { if (drawn == round) act() }
 
+    /**
+     * As [pressed], for [work] that waits its turn after the press (lead #4796): looked at as it starts, before anything
+     * is asked of the Mac, and again as it ends: null when that is over, and the page is left as it is.
+     */
+    suspend fun <T : Any> inTurn(drawn: Int, work: suspend () -> T?): T? =
+        if (drawn != round) null else work().takeIf { drawn == round }
+
+    /** [run] for something named in what was drawn in [drawn]; false too when that is over ([inTurn]). */
+    suspend fun run(api: AgentSwitchAPI?, drawn: Int, work: suspend (AgentSwitchAPI) -> Unit): Boolean = inTurn(drawn) { run(api, work) } == true
+
     /** The room was deleted (here or elsewhere): the page closes. */
     var gone: Boolean by mutableStateOf(false)
         private set
