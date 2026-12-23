@@ -198,8 +198,9 @@ private struct ProfileSignInSection: View {
             VStack(alignment: .leading, spacing: 10) {
                 if profile.isDefault, list.defaultKey == true {
                     SettingsField("Use") {
+                        // Closure form (not bound method ref `set: use`): Swift 6.3.3 / Xcode 26.6 crashes in IRGen emitting the @isolated(any) reabstraction thunk for `Binding(get:set:)` (#5068).
                         SettingsSegments(name: "Use", options: [("Agent’s Own", false), ("API Key", true)],
-                                         selection: Binding(get: { byKey }, set: use))
+                                         selection: Binding(get: { byKey }, set: { use($0) }))
                             .disabled(busy)
                     }
                 }
