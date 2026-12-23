@@ -49,7 +49,7 @@ const hookTokenOf = (host: TerminalHost, id: string): string =>
   (host as unknown as { sessions: Map<string, { hookToken: string }> }).sessions.get(id)!.hookToken;
 
 function seatFor(terminal: string): Seat {
-  return { handle: "worker", kind: "session", terminal, joinedAt: 1, addedBy: "you", canAdd: false, byAgent: false, face: null };
+  return { member: "m1", handle: "worker", kind: "session", terminal, joinedAt: 1, addedBy: "you", canAdd: false, byAgent: false, face: null };
 }
 
 describe("auto-retry error classifier, Codex screen error parser, and user typing detector", () => {

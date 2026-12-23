@@ -19,7 +19,7 @@
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
-import { avatarFrom, messageFrom, MAX_NAME, MAX_ROOMS, RECORD_DIR, roomFrom, RoomError, type Message, type Room, type RoomStore, type Seat } from "./store.js";
+import { avatarFrom, messageFrom, MAX_NAME, MAX_ROOMS, newMember, RECORD_DIR, roomFrom, RoomError, type Message, type Room, type RoomStore, type Seat } from "./store.js";
 import { YOU } from "./names.js";
 import { MAX_ZIP, safeName, unzip, zip, ZipError, type ZipEntry } from "./zip.js";
 
@@ -54,7 +54,7 @@ function portable(room: Room, avatarOf: (seat: Seat) => ReturnType<RoomStore["av
   const seats = room.seats.map((s): Seat => {
     const avatar = s.kind === "session" ? avatarOf(s) : null;
     return {
-      handle: s.handle, kind: s.kind, face: s.face, joinedAt: s.joinedAt, addedBy: s.addedBy, canAdd: s.canAdd, byAgent: s.byAgent,
+      member: s.member, handle: s.handle, kind: s.kind, face: s.face, joinedAt: s.joinedAt, addedBy: s.addedBy, canAdd: s.canAdd, byAgent: s.byAgent,
       ...(s.left === undefined ? {} : { left: s.left }), ...(s.was ? { was: s.was } : {}), ...(s.muted ? { muted: s.muted } : {}),
       // Carried again: the node it first sat on is still the one it came from.
       ...(s.kind === "session" ? { imported: { node: s.imported?.node ?? "", at: s.imported?.at ?? 0, ...(avatar ? { avatar } : {}) } } : {}),
@@ -179,12 +179,12 @@ export function importRoom(store: RoomStore, archive: Uint8Array, now: number = 
   const lastSeq = Math.max(0, ...moved.map((m) => m.seq));
   const handles = new Set(was.seats.map((s) => s.handle));
   const seats = was.seats.map((s): Seat => {
-    if (s.kind === "user") return s;
+    if (s.kind === "user") return { ...s, member: newMember() };
     const { terminal: _t, starter: _s, session: _e, rewound: _r, imported, ...rest } = s;
     // No terminal here, so nothing to be woken: not an admin until a session of this node takes the seat.
-    return { ...rest, canAdd: false, imported: { node: imported?.node || node, at: now, ...(avatarFrom(imported?.avatar) ? { avatar: avatarFrom(imported?.avatar)! } : {}) } };
+    return { ...rest, member: newMember(), canAdd: false, imported: { node: imported?.node || node, at: now, ...(avatarFrom(imported?.avatar) ? { avatar: avatarFrom(imported?.avatar)! } : {}) } };
   });
-  if (!seats.some((s) => s.kind === "user")) seats.unshift({ handle: YOU, kind: "user", face: null, joinedAt: now, addedBy: YOU, canAdd: true, byAgent: false });
+  if (!seats.some((s) => s.kind === "user")) seats.unshift({ member: newMember(), handle: YOU, kind: "user", face: null, joinedAt: now, addedBy: YOU, canAdd: true, byAgent: false });
   const room: Room = {
     ...was, id, name: freeName(store, was.name), seats, paused: was.paused,
     lastSeq, readSeq: lastSeq, roundsFrom: lastSeq, readsFrom: lastSeq, reads: {}, receipts: {}, claims: [],

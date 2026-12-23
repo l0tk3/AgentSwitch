@@ -40,6 +40,8 @@ import { terminalBrowserTabs } from "./browser.js";
 import { MAX_ZIP } from "../rooms/zip.js";
 
 export type SeatView = {
+  /** Tells it from every other member, also one that has its name later (store.ts `Seat.member`). */
+  readonly member: string;
   readonly handle: string; readonly kind: "user" | "session"; readonly terminal: string | null;
   readonly face: Seat["face"]; readonly joinedAt: number; readonly addedBy: string;
   readonly canAdd: boolean; readonly byAgent: boolean; readonly left: number | null;
@@ -156,7 +158,7 @@ export function seatLive(info: TerminalInfo | null, waiter: WaiterState = "none"
 
 export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (terminal: string) => boolean, stats?: SeatStats, unread = 0, waiter: WaiterState = "none"): SeatView {
   const info = seat.terminal ? host?.get(seat.terminal) ?? null : null;
-  const base = { handle: seat.handle, kind: seat.kind, terminal: seat.terminal ?? null, face: seat.face, joinedAt: seat.joinedAt, addedBy: seat.addedBy, canAdd: seat.canAdd, byAgent: seat.byAgent, left: seat.left ?? null, muted: seat.muted !== undefined, mutedBy: seat.muted?.by ?? null,
+  const base = { member: seat.member, handle: seat.handle, kind: seat.kind, terminal: seat.terminal ?? null, face: seat.face, joinedAt: seat.joinedAt, addedBy: seat.addedBy, canAdd: seat.canAdd, byAgent: seat.byAgent, left: seat.left ?? null, muted: seat.muted !== undefined, mutedBy: seat.muted?.by ?? null,
     rewound: seat.rewound ? { at: seat.rewound.at, why: seat.rewound.why, seq: seat.rewound.seq, marked: seat.rewound.marked } : null };
   if (seat.kind === "user") return { ...base, state: null, card: null, kit: null, stats: null, asks: null, unread: null, from: null, compacting: false, failed: null, retrying: null };
   const was = info ? wasOf(info) : seat.was ?? null;
@@ -410,12 +412,12 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     } catch (err) { return refused(c, err); }
   });
 
-  /** One member's messages are asked for as those of the one the screen shows (`joinedAt`, as the room gives it): its
+  /** One member's messages are asked for as those of the one the screen shows (`member`, as the room gives it): its
    *  name may be another's by now (review #4763: 全选 of @web, who had left, chose what a new @web had said). */
-  const stillThatMember = (room: Room, from: string | undefined, joinedAt: string | undefined): void => {
-    if (joinedAt === undefined) return;
-    if (from === undefined || !/^\d{1,15}$/.test(joinedAt)) throw new RoomError(400, "joinedAt: with from, as the room gives it");
-    if (!room.seats.some((s) => s.handle === from && s.joinedAt === Number(joinedAt))) throw new RoomError(409, `@${from} 已经不是刚才那位成员，请重新打开`);
+  const stillThatMember = (room: Room, from: string | undefined, member: string | undefined): void => {
+    if (member === undefined) return;
+    if (from === undefined || !member) throw new RoomError(400, "member: with from, as the room gives it");
+    if (!room.seats.some((s) => s.handle === from && s.member === member)) throw new RoomError(409, `@${from} 已经不是刚才那位成员，请重新打开`);
   };
 
   // Some of what was said (2026-11-24): the page above `before`, one task's (`task`), or those whose words contain
@@ -429,7 +431,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       // Narrowed further (user #554): one member's (`from`), within a time (`after`/`until`, ms or as room_read takes
       // them), those answering one message (`replies`). Any of them together, newest first like a search.
       const from = c.req.query("from")?.trim().replace(/^@/, "").toLowerCase() || undefined, replies = int("replies");
-      stillThatMember(room, from, c.req.query("joinedAt"));
+      stillThatMember(room, from, c.req.query("member"));
       const after = c.req.query("after"), until = c.req.query("until");
       const since = after === undefined ? undefined : when(after), till = until === undefined ? undefined : when(until, Date.now(), true);
       if ((after !== undefined && since === undefined) || (until !== undefined && till === undefined)) throw new RoomError(400, "时间写法不对");
@@ -469,13 +471,13 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         return Number(v);
       };
       for (const [k, v] of Object.entries(c.req.queries())) {
-        if (!["from", "joinedAt", "main", "topic", "after", "before"].includes(k) || v.length !== 1) throw new RoomError(400, `${k}: not known here, or given twice`);
+        if (!["from", "member", "main", "topic", "after", "before"].includes(k) || v.length !== 1) throw new RoomError(400, `${k}: not known here, or given twice`);
       }
       const from = c.req.query("from")?.trim().replace(/^@/, "").toLowerCase(), main = c.req.query("main"), topic = int("topic");
       if (from === "") throw new RoomError(400, "from: a member's name");
       if (main !== undefined && main !== "1") throw new RoomError(400, "main: 1, or left out");
       const room = rooms.get(c.req.param("id")), { id } = room;
-      stillThatMember(room, from, c.req.query("joinedAt"));
+      stillThatMember(room, from, c.req.query("member"));
       return c.json(rooms.numbers(id, { from, main: main === "1", conversation: topic === undefined ? undefined : rooms.rootOf(id, topic), afterSeq: int("after"), beforeSeq: int("before") }, DELETE_MOST));
     } catch (err) { return refused(c, err); }
   });

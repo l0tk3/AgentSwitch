@@ -81,7 +81,13 @@ export type SeatWas = {
  *  there, not where the agent has since gone. */
 export type SeatSession = { readonly id: string; readonly cwd: string; readonly mode?: string; readonly model?: string; readonly effort?: string; readonly profile?: string };
 
+/** What tells one member from every other, whatever it is called and whenever it came (`Seat.member`). */
+export const newMember = (): string => randomBytes(9).toString("base64url");
+
 export type Seat = {
+  /** Its own from when it sat down until it sits down anew; a rename and a new terminal leave it. Not its name, which
+   *  another may have by now, nor `joinedAt`: two brought in together have the same (review #4769). */
+  readonly member: string;
   /** What others write after `@`; never changes, never reused in this room. */
   readonly handle: string;
   readonly kind: "user" | "session";
@@ -779,7 +785,7 @@ export class RoomStore {
     let id = randomBytes(5).toString("hex");
     while (this.all().has(id)) id = randomBytes(5).toString("hex");
     const at = this.now();
-    const you: Seat = { handle: YOU, kind: "user", face: null, joinedAt: at, addedBy: YOU, canAdd: true, byAgent: false };
+    const you: Seat = { member: newMember(), handle: YOU, kind: "user", face: null, joinedAt: at, addedBy: YOU, canAdd: true, byAgent: false };
     const room: Room = { id, name, topic: clean(o.topic ?? "", MAX_TOPIC), createdAt: at, createdBy: o.by ?? YOU, paused: false, ...(o.desk ? { desk: true as const } : {}), ...(o.byDesk ? { byDesk: true as const } : {}), ...(o.endsAt !== undefined && !o.desk ? { endsAt: o.endsAt } : {}), seats: [you], lastSeq: 0, readSeq: 0, roundsLimit: ROUNDS_LIMIT, roundsFrom: 0, notes: null, tasks: [], lastTask: 0, claims: [], stats: {}, taskStats: {}, reads: {}, readsFrom: 0, renames: {}, topics: {}, receipts: {} };
     this.save(room);
     return room;
@@ -869,7 +875,7 @@ export class RoomStore {
     const byAgent = o.byAgent ?? old?.byAgent ?? false;
     if (old) {
       const { left: _left, ...rest } = old;
-      const back: Seat = { ...rest, joinedAt: this.now(), addedBy: o.by ?? YOU, was: o.was, byAgent, canAdd: byAgent ? false : (o.canAdd ?? old.canAdd), ...(o.starter ? { starter: o.starter } : {}) };
+      const back: Seat = { ...rest, member: newMember(), joinedAt: this.now(), addedBy: o.by ?? YOU, was: o.was, byAgent, canAdd: byAgent ? false : (o.canAdd ?? old.canAdd), ...(o.starter ? { starter: o.starter } : {}) };
       this.save({ ...room, seats: room.seats.map((s) => (s === old ? back : s)) });
       return back;
     }
@@ -885,7 +891,7 @@ export class RoomStore {
   private seatNew(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly starter?: string }, handle: string, byAgent: boolean): Seat {
     const room = this.get(id);
     const face = faceOf(handle, room.seats.flatMap((s) => (s.face && s.left === undefined ? [s.face] : [])));
-    const seat: Seat = { handle, kind: "session", terminal: o.terminal, face, joinedAt: this.now(), addedBy: o.by ?? YOU, canAdd: byAgent ? false : (o.canAdd ?? false), byAgent, was: o.was, ...(o.starter ? { starter: o.starter } : {}) };
+    const seat: Seat = { member: newMember(), handle, kind: "session", terminal: o.terminal, face, joinedAt: this.now(), addedBy: o.by ?? YOU, canAdd: byAgent ? false : (o.canAdd ?? false), byAgent, was: o.was, ...(o.starter ? { starter: o.starter } : {}) };
     this.save({ ...room, seats: [...room.seats, seat] });
     return seat;
   }
@@ -1781,7 +1787,13 @@ export class RoomStore {
     if (!this.db.rooms().length) importFiles(this.db, this.dir, { room: roomFrom, message: messageFrom });
     const rooms = new Map<string, Room>();
     for (const state of this.db.rooms()) {
-      try { const room = roomFrom(JSON.parse(state)); if (room) rooms.set(room.id, room); } catch { /* not a room */ }
+      try {
+        const was = JSON.parse(state) as { seats?: { member?: unknown }[] }, room = roomFrom(was);
+        if (!room) continue;
+        rooms.set(room.id, room);
+        // Kept by a version before `member`: given one now, and kept, or it were another after each start.
+        if (was.seats?.some((s) => !str(s?.member) || !s.member)) this.db.putRoom(room.id, JSON.stringify(room));
+      } catch { /* not a room */ }
     }
     return (this.rooms = rooms);
   }
@@ -1915,6 +1927,7 @@ function seatFrom(v: unknown): Seat | null {
   const i = o.imported as Record<string, unknown> | undefined;
   const imported = i && str(i.node) && num(i.at) ? { node: i.node, at: i.at, ...(avatarFrom(i.avatar) ? { avatar: avatarFrom(i.avatar)! } : {}) } : undefined;
   return {
+    member: str(o.member) && o.member ? o.member : newMember(),
     handle: o.handle, kind: o.kind, ...(str(o.terminal) ? { terminal: o.terminal } : {}), face, joinedAt: o.joinedAt,
     addedBy: str(o.addedBy) ? o.addedBy : YOU, canAdd: o.canAdd === true, byAgent: o.byAgent === true,
     ...(num(o.left) ? { left: o.left } : {}), ...(was ? { was } : {}), ...(str(o.starter) ? { starter: o.starter } : {}),

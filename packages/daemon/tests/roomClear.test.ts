@@ -251,26 +251,42 @@ describe("several messages at once (user #4561)", () => {
     expect((await numbers("")).seqs).toEqual([mine]);
   });
 
-  it("asked for as one member's, a name another has by now is refused; one that left and kept its name is not (review #4763)", async () => {
-    const { store, room, api, call } = made();
-    const { joinedAt } = store.get(room.id).seats.find((s) => s.handle === api)!;
-    const old = store.post(room.id, { from: api, text: "old", to: [], expects: "none" }).seq;
-    const ask = (path: string, q: string) => call("GET", `/rooms/${room.id}/${path}?${q}`);
-    const mine = `from=${api}&joinedAt=${joinedAt}`;
-    store.unseat(room.id, api);
-    expect((await ask("messages/numbers", mine)).body).toEqual({ seqs: [old], total: 1 });
-    expect((await ask("messages", mine)).status).toBe(200);
-    const next = store.seat(room.id, { terminal: "t-new", was: { ...was, name: api } });
-    expect(next.handle).toBe(api);
-    const seat = store.get(room.id).seats.find((s) => s.handle === api)!;
-    expect(seat.joinedAt).not.toBe(joinedAt);
-    for (const p of ["messages/numbers", "messages"]) expect((await ask(p, mine)).status, p).toBe(409);
-    store.rename(room.id, "you", api, "backend");
-    expect((await ask("messages/numbers", `from=${api}&joinedAt=${seat.joinedAt}`)).status).toBe(409);
-    store.rename(room.id, "you", "backend", api);
-    // What the one before said went with its name.
-    expect((await ask("messages/numbers", `from=${api}&joinedAt=${seat.joinedAt}`)).body).toEqual({ seqs: [], total: 0 });
-    for (const q of [`from=${api}&joinedAt=`, `from=${api}&joinedAt=x`, `joinedAt=${joinedAt}`]) expect((await ask("messages/numbers", q)).status, q).toBe(400);
+  it("asked for as one member's, a name another has by now is refused; one that left and kept its name is not (reviews #4763, #4769)", async () => {
+    // The clock stands still: all of them came at the same moment.
+    const store = new RoomStore(mkdtempSync(join(tmpdir(), "as-room-member-")), () => 1000), room = store.create({ name: "login" });
+    const app = new Hono();
+    mountRooms(app, { rooms: store, terminals: { host: { get: () => null, list: () => [] } } } as unknown as ApiDeps);
+    const status = async (path: string, from: string, member: string) => (await app.request(`/rooms/${room.id}/${path}?${new URLSearchParams({ from, member })}`)).status;
+    const both = async (from: string, member: string) => [await status("messages", from, member), await status("messages/numbers", from, member)];
+    const sit = (terminal: string, name: string) => store.seat(room.id, { terminal, was: { ...was, name } });
+    const a = sit("t1", "web"), b = sit("t2", "ui");
+    expect(a.joinedAt).toBe(b.joinedAt);
+    store.post(room.id, { from: "web", text: "old", to: [], expects: "none" });
+    store.unseat(room.id, "web");
+    expect(await both("web", a.member)).toEqual([200, 200]);
+    store.rename(room.id, "you", "ui", "web");
+    store.post(room.id, { from: "web", text: "new", to: [], expects: "none" });
+    expect(await both("web", a.member)).toEqual([409, 409]);
+    expect(await both("ui", b.member)).toEqual([409, 409]);
+    expect(await both("web", b.member)).toEqual([200, 200]);
+    expect(await both("web", "")).toEqual([400, 400]);
+    // The same session back in the room sits down anew.
+    store.unseat(room.id, "web");
+    expect(sit("t2", "web").member).not.toBe(b.member);
+    expect(await both("web", b.member)).toEqual([409, 409]);
+  });
+
+  it("a room kept from before `member` gives each seat its own once, and keeps it over a restart", () => {
+    const home = mkdtempSync(join(tmpdir(), "as-room-member-")), store = new RoomStore(home, () => 1000), { id } = store.create({ name: "login" });
+    for (const t of ["t1", "t2"]) store.seat(id, { terminal: t, was });
+    const db = (store as unknown as { db: { rooms(): string[]; putRoom(id: string, state: string): void } }).db;
+    const state = JSON.parse(db.rooms()[0]!) as { seats: { member?: string }[] };
+    for (const s of state.seats) delete s.member;
+    db.putRoom(id, JSON.stringify(state));
+    const members = () => new RoomStore(home).get(id).seats.map((s) => s.member);
+    const first = members();
+    expect(new Set(first).size).toBe(3);
+    expect(members()).toEqual(first);
   });
 
   it("a topic's numbers are those its page shows: said in it, and the room's chain of replies (review #4748)", async () => {
