@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -169,6 +170,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
         trust.askSoon(asked, agent, folder) { model.session == opened && model.api === asked }
     }
     var confirmBypass by remember { mutableStateOf(false) }
+    var showMissing by remember { mutableStateOf(false) }
     var modelMenu by remember { mutableStateOf<Rect?>(null) }
     var olderMenu by remember { mutableStateOf<Rect?>(null) }
     var profileMenu by remember { mutableStateOf<Rect?>(null) }
@@ -280,21 +282,49 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
         Modifier.fillMaxSize().background(Theme.base).windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
     ) {
         NavBar(if (forRoom != null) "New Session" else "New Terminal", leading = { BarWord("Cancel", back) })
+        val installedAgents = remember(installed) { newTerminalAgents.filter { it.first in installed } }
+        val missingAgents = remember(installed) { newTerminalAgents.filter { it.first !in installed } }
+        val shownAgents = if (installedAgents.isNotEmpty()) installedAgents else newTerminalAgents
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Theme.Space.l),
-            verticalArrangement = Arrangement.spacedBy(Theme.Space.xl),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(Theme.Space.l),
+            verticalArrangement = Arrangement.spacedBy(Theme.Space.l),
         ) {
-            Wordmark(reveal = true)
             Column(verticalArrangement = Arrangement.spacedBy(Theme.Space.s)) {
                 SectionLabel("Agent")
-                // Two to a row, each tile as tall as its own words (a grid's rows centre what is in them).
+                // Two to a row, installed agents first; uninstalled agents tucked behind a toggle so the sheet stays compact.
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    for (pair in newTerminalAgents.chunked(2)) {
+                    for (pair in shownAgents.chunked(2)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             for ((id, name) in pair) {
                                 AgentTile(id, name, on = agent == id, installed = id in installed, Modifier.weight(1f)) { pickAgent(id) }
                             }
                             if (pair.size == 1) Box(Modifier.weight(1f))
+                        }
+                    }
+                    if (installedAgents.isNotEmpty() && missingAgents.isNotEmpty()) {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                                .clickable(role = Role.Button) { showMissing = !showMissing }
+                                .padding(vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                if (showMissing) "Hide Not Installed" else "Not Installed (${missingAgents.size})",
+                                color = Theme.secondaryInk,
+                                style = if (classic) plain(13) else mono(12),
+                            )
+                            LookGlyph(if (showMissing) "▴" else "▾", if (showMissing) LookSymbol.ChevronUp else LookSymbol.ChevronDown, color = Theme.secondaryInk, size = 12)
+                        }
+                        if (showMissing) {
+                            for (pair in missingAgents.chunked(2)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    for ((id, name) in pair) {
+                                        AgentTile(id, name, on = false, installed = false, Modifier.weight(1f)) {}
+                                    }
+                                    if (pair.size == 1) Box(Modifier.weight(1f))
+                                }
+                            }
                         }
                     }
                 }
@@ -334,10 +364,22 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
                 FolderPrompt(folder, { folderKept.set(it) }, code(14), classic)
                 if (trustBox != NewSessionTrust.Box.Hidden) TrustLine(trustBox, trust.ticked) { trust.ticked = it }
                 for (f in store.recentFolders.map { PathDisplay.short(it) }) {
-                    Text(
-                        f, Modifier.fillMaxWidth().clickable { folderKept.set(f) },
-                        color = if (folder == f) Theme.ink else Theme.secondaryInk, style = code(12), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                    )
+                    val active = folder == f
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                            .clickable(role = Role.Button) { folderKept.set(f) }
+                            .padding(horizontal = 4.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (classic) LookSymbolIcon(LookSymbol.Folder, side = 14.dp, color = if (active) Theme.signal else Theme.inkDim)
+                        else Text(if (active) "▸" else "·", color = if (active) Theme.signal else Theme.inkDim, style = mono(13))
+                        Text(
+                            f, Modifier.weight(1f),
+                            color = if (active) Theme.ink else Theme.secondaryInk,
+                            style = code(13), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                        )
+                    }
                 }
             }
             if (forRoom == null) Column(verticalArrangement = Arrangement.spacedBy(Theme.Space.s)) {
@@ -370,6 +412,12 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
                     Text("agent 的任何操作都不再询问你；禁区和凭据网关仍然生效。", color = Theme.waiting, style = plain(13))
                 }
             }
+        }
+        HairRule()
+        Column(
+            Modifier.fillMaxWidth().background(Theme.base).padding(horizontal = Theme.Space.l, vertical = Theme.Space.m),
+            verticalArrangement = Arrangement.spacedBy(Theme.Space.s),
+        ) {
             error?.let { Text(it, color = Theme.failed, style = plain(13)) }
             val canStart = !starting && agent in installed && folder.trim().isNotEmpty() && model.api != null && !NewSessionTrust.blocks(trustBox, trust.ticked)
             if (starting) StartingButton() else SquareButton(if (forRoom != null) "Add" else "Start", onClick = ::start, prominent = true, enabled = canStart)
