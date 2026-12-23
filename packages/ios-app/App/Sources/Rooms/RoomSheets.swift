@@ -120,7 +120,7 @@ private struct RoomMemberRow: View {
 }
 
 /// A member's card (§1 名片): its agent, model, profile, node, folder, how it asks, its state and who seated it; the
-/// Chatroom Kit's one switch (§6), off for good for a session another session started; and what can be done with it.
+/// Chatroom Kit's one switch (§6); and what can be done with it.
 private struct SeatCardPage: View {
     let model: RoomPageModel
     let handle: String
@@ -261,10 +261,7 @@ private struct SeatCardPage: View {
                         Toggle("Admin", isOn: Binding(get: { seat.canAdd }, set: { on in
                             Task { busy = true; await run { try await $0.setSeat(handle, in: model.id, canAdd: on) }; busy = false }
                         }))
-                        .disabled(seat.byAgent || busy)
-                    } footer: {
-                        // Why the switch is off for good: a state, said; what it does is in the docs (design-rules §5.2).
-                        if seat.byAgent { Text("由别的会话拉起来的会话不能再拉人。") }
+                        .disabled(busy)
                     }
                     // Its avatars (2026-11-24): one for each look, its session's in every room.
                     Section {
