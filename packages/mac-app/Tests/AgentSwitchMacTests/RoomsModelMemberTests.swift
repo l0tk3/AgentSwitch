@@ -56,7 +56,7 @@ private actor Service: HTTPTransport {
         #"{"seq":\#(n),"from":"\#(who(n) == "alpha" ? names[0] : "beta")","to":["\#(n % 2 == 1 ? "beta" : "alpha")"],"text":"\#(gone.contains(n) ? "" : "m\(n)")","at":\#(n)\#(gone.contains(n) ? #","deleted":{"at":1,"by":"you"}"# : "")}"#
     }
     private func room() -> String {
-        let seats = names.map { #"{"handle":"\#($0)","kind":"session","terminal":"\#(terminal)-\#($0)","joinedAt":\#(joined)\#(old ? "" : #","member":"\#($0 == "alpha" ? alpha : "m-2")""#),"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle"}"# }.joined(separator: ",")
+        let seats = names.map { #"{"handle":"\#($0)","kind":"session","terminal":"\#(terminal)-\#($0)","joinedAt":\#(joined)\#(old ? "" : #","member":"\#($0 == "alpha" ? alpha : "m-2")""#),"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle"\#($0 == "alpha" ? #","rewound":{"at":\#(rewound),"why":"recall","seq":3,"marked":false}"# : "")}"# }.joined(separator: ",")
         return #"{"room":{"id":"r","name":"room","topic":"","paused":false,"lastSeq":\#(last),"readSeq":\#(last)},"messages":[\#((max(1, last - 199)...last).map(message).joined(separator: ","))],"seats":[\#(seats)]}"#
     }
 
@@ -639,6 +639,46 @@ final class RoomsModelMemberTests: XCTestCase {
         XCTAssertEqual(m.problem, "服务返回 503：{}", "why it was not read")
         let asked = await fileAsks(service)
         XCTAssertEqual(asked, [Self.files])
+    }
+
+    /// An older service refuses nothing: when it came in, its terminal and its rewind are each looked at (lead #4871).
+    func testFilesAnOlderServiceShowedAreNotPutBackOnceAnyOfThemIsAnother() async throws {
+        let changes: [(String, (Service) async -> Void)] = [
+            ("rewound again", { await $0.rewindAgain() }),
+            ("came in again", { await $0.set(joined: 2, terminal: "t") }),
+            ("another terminal", { await $0.set(joined: 1, terminal: "u") }),
+            ("updated", { await $0.set(old: false) }),
+        ]
+        for (what, change) in changes {
+            let service = Service()
+            await service.set(old: true)
+            let (m, shown) = try await looking(service)
+            await change(service)
+            m.putFilesBack(shown, force: true)
+            try await until("said: \(what)") { m.problem != nil }
+            try await settle()
+            let restored = await service.restored
+            XCTAssertEqual(restored, [], what)
+        }
+    }
+
+    func testRewoundAgainWhileAnOlderServicesFilesWereOnTheirWay() async throws {
+        // As the room had it when they were asked for: once more looked at, rather than the wrong ones put back.
+        let service = Service()
+        await service.set(old: true)
+        let m = try await model(service)
+        await service.hold(Self.files)
+        m.lookAtFilesBack("alpha")
+        try await until("held") { await service.isWaiting(Self.files) }
+        await service.rewindAgain()
+        await m.loadRoom()
+        await service.letGo(Self.files)
+        try await until("the files") { m.filesBack != nil }
+        m.putFilesBack(m.filesBack!, force: true)
+        try await until("said") { m.problem != nil }
+        try await settle()
+        let restored = await service.restored
+        XCTAssertEqual(restored, [])
     }
 
     func testARowDrawnInAnotherViewDoesNothing() async throws {

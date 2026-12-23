@@ -1848,7 +1848,10 @@ final class RoomsModel {
 
     /// A seat whose files are being looked at before they are put back (退代码, user #290), and what that would do: of
     /// the room, the node and the member they were asked of, and of which of its rewinds (review #4816, #4817).
-    struct FilesBack { let at: RoomAt; let handle: String; let member: String?; let files: [RewindFile]; let rewound: Int64?; let api: DaemonClient; let naming: Int }
+    struct FilesBack { let at: RoomAt; let handle: String; let seat: RoomSeat?; let files: [RewindFile]; let rewound: Int64?; let api: DaemonClient; let naming: Int
+        /// The seat is as the room had it before the files were asked for. Nil: an older service's.
+        var member: String? { seat?.member }
+    }
     var filesBack: FilesBack?
     /// Counts the times they were asked for: an earlier ask's answer, come later, is let go.
     @ObservationIgnored private var filesAsks = 0
@@ -1865,28 +1868,27 @@ final class RoomsModel {
             guard here() else { return }
             guard names == naming else { problem = Self.renamed; return }
             guard roomSure else { problem = error ?? Self.notRead; return }
-            let seat = room?.seat(handle)
-            var member = seat?.member
+            var seat = room?.seat(handle)
             do {
-                var found = try await api.rewindFiles(seat: handle, member: member, in: id)
+                var found = try await api.rewindFiles(seat: handle, member: seat?.member, in: id)
                 guard here() else { return }
                 guard names == naming else { problem = Self.renamed; return }
                 // Told which rewind's, not having said whose: the service was updated under the page. Whoever has the name
                 // now, these are of. Read who that is, and asked again, once, if it is the same one (lead #4855).
-                if member == nil, found.rewound != nil {
+                if seat?.member == nil, found.rewound != nil {
                     let read = await readRoomAnew()
                     guard here() else { return }
                     guard read else { problem = error ?? Self.notRead; return }
-                    guard let seat, let now = room?.seat(handle), now.isSameSitting(as: seat) else { problem = Self.renamed; return }
+                    guard let was = seat, let now = room?.seat(handle), now.isSameSitting(as: was) else { problem = Self.renamed; return }
                     guard now.member != nil else { problem = Self.notRead; return }
                     // Every name counts as changed as the members get their numbers: this one was just looked at.
                     names = naming
-                    member = now.member
-                    found = try await api.rewindFiles(seat: handle, member: member, in: id)
+                    seat = now
+                    found = try await api.rewindFiles(seat: handle, member: now.member, in: id)
                     guard here() else { return }
                     guard names == naming else { problem = Self.renamed; return }
                 }
-                filesBack = FilesBack(at: at, handle: handle, member: member, files: found.files, rewound: found.rewound, api: api, naming: names)
+                filesBack = FilesBack(at: at, handle: handle, seat: seat, files: found.files, rewound: found.rewound, api: api, naming: names)
                 problem = nil
             } catch {
                 guard here() else { return }
@@ -1903,13 +1905,16 @@ final class RoomsModel {
             // Looked at as it is sent: the name may have changed hands since the click.
             guard still(asked.at), selected == asked.at.room else { return }
             guard asked.naming == naming else { problem = Self.renamed; return }
-            // An older service's, which does not look whose they are: it may have been updated since, and the name be
-            // another's. Read again first.
+            // An older service's, which looks neither whose they are nor of which rewind: it may have been updated since,
+            // the name be another's, or the member taken back again. Read again first, and each looked at (lead #4871).
             if asked.member == nil {
                 let read = await readRoomAnew()
                 guard still(asked.at), selected == asked.at.room else { return }
-                guard asked.naming == naming else { problem = Self.renamed; return }
                 guard read else { problem = error ?? Self.notRead; return }
+                guard let was = asked.seat, let now = room?.seat(asked.handle), now.isSameSitting(as: was) else { problem = Self.renamed; return }
+                guard now.member == nil else { problem = "服务刚更新过，请重新打开"; return }
+                guard now.rewound?.at == was.rewound?.at else { problem = "@\(asked.handle) 又退回过一次，请重新预览"; return }
+                guard asked.naming == naming else { problem = Self.renamed; return }
             }
             var said: String?, failed: Error?
             do { _ = try await asked.api.putRewindFiles(seat: asked.handle, member: asked.member, rewound: asked.rewound, in: asked.at.room, force: force) }
