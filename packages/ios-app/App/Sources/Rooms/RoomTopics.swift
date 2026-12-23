@@ -749,7 +749,7 @@ struct RoomTopicPage: View {
             .tint(Theme.signal)
         }
         .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 8)
-        .background { (look.isClassic ? Theme.base : Theme.base).opacity(0.97).ignoresSafeArea(edges: .bottom) }
+        .background { Theme.base.ignoresSafeArea(edges: .bottom) }
         .overlay(alignment: .top) { HairRule() }
     }
 

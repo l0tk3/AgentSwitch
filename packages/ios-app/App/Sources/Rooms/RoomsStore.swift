@@ -473,7 +473,7 @@ final class RoomPageModel {
             cleared(clearedElsewhere?())
             let moves = reads.moves
             let took = reads.took(ask, fresh.map { ($0.room, $0.etag) }, before: detail)
-            if reads.moves != moves { movedMembers() }
+            if reads.moves != moves { movedMembers(fresh?.room) }
             switch took {
             // One asked later has been taken already: this answer is older than what is shown — even "unchanged",
             // which was against the version it was asked with. Nothing, not even the error cleared nor the room read.
@@ -510,8 +510,8 @@ final class RoomPageModel {
     /// The member's messages, read after the room: when something was said in it since, or done to them.
     private func readOnly(_ api: AgentSwitchAPI) async {
         guard let only, let detail, onlyChanged == nil else { return }
-        guard only.member.isStill(in: detail), membersMoved == 0 else {
-            movedOn = only.member.isStill(in: detail) ? "群里有成员改名或换了人，请重新打开" : only.member.changed
+        guard only.member.isStill(in: detail) else {
+            movedOn = only.member.changed
             choice.end()
             return
         }
@@ -539,10 +539,13 @@ final class RoomPageModel {
     /// what is open over it closes with the box — on one member's page the page itself.
     private(set) var membersMoved = 0
 
-    private func movedMembers() {
+    /// `now`: the room that says so. At once, not once it is read whole: that may fail (review #4808).
+    private func movedMembers(_ now: RoomDetail?) {
         // First of all: a tap of before is known by it (`RoomPage.timeline`).
         membersMoved += 1
         choice.moved()
+        guard let only, movedOn == nil else { return }
+        movedOn = now.map(only.member.isStill) == false ? only.member.changed : "群里有成员改名或换了人，请重新打开"
     }
 
     /// `member` is still who has that name; else what is to be said.

@@ -97,10 +97,16 @@ public struct RoomReads: Sendable {
     public mutating func took(_ ask: Ask, _ answer: (detail: RoomDetail, etag: String?)?, before: RoomDetail?,
                               now: ContinuousClock.Instant = .now) -> Take {
         let take = put(ask, answer, before: before, now: now)
-        guard case .room(let room, let came, _) = take else { return take }
+        // Looked at first, however much came and whatever becomes of it (review #4808).
+        let now: [RoomSeat], came: [RoomMessage]
+        switch take {
+        case .late, .same: return take
+        case .room(let room, let messages, _): (now, came) = (room.seats, messages)
+        case .again(let messages): (now, came) = (answer?.detail.seats ?? [], messages)
+        }
         let was = seats ?? before?.seats ?? []
-        seats = room.seats
-        guard RoomMember.moved(was, room.seats) else { return take }
+        seats = now
+        guard RoomMember.moved(was, now) else { return take }
         moves += 1
         taken = tickets
         wholeWanted = tickets

@@ -224,7 +224,8 @@ public struct RoomPicks: Sendable, Hashable {
     /// The same in the order they were chosen: 「选到这里」 starts at the first of them; what it brought in goes from its
     /// start to its other end, all of a member's from the oldest (lead #4802).
     private var order: [Int]
-    /// All of a member's chosen: how many earlier ones there are than go at once.
+    /// All of a member's chosen: how many earlier ones there are than go at once. Said while they are as they were chosen,
+    /// not once one is let go of or added: which stay is not known then (lead #4811).
     public private(set) var left = 0
     /// All of a member's chosen, none let go of since.
     public private(set) var isAll = false
@@ -253,11 +254,15 @@ public struct RoomPicks: Sendable, Hashable {
         return add([seq], in: shown, most: most)
     }
 
-    /// These too, in this order; false, and none of them, when that is more than go at once.
+    /// These too, in this order, but those known to be deleted; false, and none of them, when that is more than go at once.
     public mutating func add(_ more: some Sequence<Int>, in shown: [RoomMessage], most: Int) -> Bool {
         var now = self
-        now.drop(Self.gone(shown))
-        for n in more where now.seqs.insert(n).inserted { now.order.append(n) }
+        let gone = Self.gone(shown)
+        now.drop(gone)
+        for n in more where !gone.contains(n) && now.seqs.insert(n).inserted {
+            now.order.append(n)
+            now.left = 0
+        }
         guard now.seqs.count <= most else { return false }
         self = now
         return true
@@ -269,6 +274,7 @@ public struct RoomPicks: Sendable, Hashable {
         guard !seqs.isDisjoint(with: gone) else { return false }
         seqs.subtract(gone)
         order.removeAll(where: gone.contains)
+        left = 0
         isAll = false
         return true
     }

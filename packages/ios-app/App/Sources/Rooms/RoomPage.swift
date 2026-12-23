@@ -844,7 +844,7 @@ struct RoomPage: View {
                     } else if atStart, only == nil {
                         RoomOpening(detail: detail)
                     }
-                    if rows.isEmpty { if let talk = model.only { RoomOnlyEmpty(talk: talk) } else { empty(detail) } }
+                    if rows.isEmpty { if let talk = model.only { RoomOnlyEmpty(talk: talk, failed: model.error != nil) { await model.refresh(app.api) } } else { empty(detail) } }
                     ForEach(rows) { row in
                         let m = row.message
                         if m.topic == nil, let info = topics[m.seq], let closed = info.closed {
@@ -853,7 +853,7 @@ struct RoomPage: View {
                                 if row.newDay { RoomDayLine(date: m.date) }
                                 RoomTopicClosedLine(root: m, info: info, conclusion: closed.text, detail: detail) { openTopic = m.seq }
                             }
-                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { pick(m.seq) })
+                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { if stands() { pick(m.seq) } })
                             .background { keptMark(row.id, foot: row.id == footRow, proxy: proxy) }
                             .id(row.id)
                         } else {
@@ -878,7 +878,7 @@ struct RoomPage: View {
                                        viewPicture: { openRoomPictures(RoomPictureSet.of(messages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
                                        seen: { withAnimation(.easeOut(duration: 0.8)) { _ = seenForMe.insert(m.seq) } },
                                        outgoing: waitingOne, rooms: app.rooms, edit: { model.edit($0, in: app.rooms); writing = true })
-                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { pick(m.seq) })
+                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { if stands() { pick(m.seq) } })
                             .opacity(flight?.row.id == row.id ? 0 : 1)
                             .background {
                                 if flight?.row.id == row.id {
@@ -1312,7 +1312,7 @@ private struct RoomPickBar: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background { Theme.base.opacity(0.97).ignoresSafeArea(edges: .bottom) }
+        .background { Theme.base.ignoresSafeArea(edges: .bottom) }
         .overlay(alignment: .top) { HairRule() }
     }
 
@@ -1398,12 +1398,27 @@ private struct RoomOnlyTitle: View {
 
 private struct RoomOnlyEmpty: View {
     let talk: RoomOnly
+    let failed: Bool
+    let again: () async -> Void
+    @Environment(\.interfaceLook) private var look
+    /// It has been a while: `Retry`, though the page asks again by itself.
+    @State private var long = false
+    @State private var asking = false
 
     var body: some View {
         Group {
             if talk.unsupported { Text("这个群所在那台 Mac 的服务版本较旧，不能只看一个成员的消息，请先更新") }
             else if talk.loaded { Text("还没有消息") }
-            else { PixelSpinner(color: Theme.secondaryInk) }
+            else {
+                VStack(spacing: 12) {
+                    HStack(spacing: 8) { PixelSpinner(color: Theme.secondaryInk); Text("正在读取") }
+                    if failed || long {
+                        Button { asking = true; Task { await again(); asking = false } } label: { ButtonWord("Retry") }
+                            .buttonStyle(SquareButtonStyle(expand: false)).disabled(asking)
+                    }
+                }
+                .task { try? await Task.sleep(for: .seconds(5)); if !Task.isCancelled { long = true } }
+            }
         }
         .font(.system(size: 13)).foregroundStyle(Theme.inkDim).multilineTextAlignment(.center)
         .frame(maxWidth: .infinity).padding(.horizontal, 40).padding(.vertical, 40)

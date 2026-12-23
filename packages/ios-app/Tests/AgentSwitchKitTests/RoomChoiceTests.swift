@@ -214,23 +214,63 @@ final class RoomChoiceTests: XCTestCase {
         XCTAssertNil(choice.toggle(81))
         for all in [false, true] {
             if all { XCTAssertNil(choice.toggle(82)) }
-            page.shown = said([81, 82])
+            page.shown = said([81, 82, 83])
             mac.hold()
             let late = Task { all ? await choice.selectAll(call: call) : await choice.select(to: 491, call: call) }
             await held(mac)
             XCTAssertNil(choice.toggle(455))
-            choice.heard(said([2, 82], deleted: [2, 82]))
+            choice.heard(said([all ? 82 : 2], deleted: [2, 82]))
             mac.letGo()
             _ = await late.value
             XCTAssertEqual(choice.chosen, [81])
             XCTAssertFalse(choice.reading)
         }
         // A box over what was chosen closes with it.
-        XCTAssertNil(choice.toggle(82))
-        choice.ask([81, 82], .delete, in: try detail(), call: call)
+        XCTAssertNil(choice.toggle(83))
+        choice.ask([81, 83], .delete, in: try detail(), call: call)
         XCTAssertNotNil(choice.asking)
-        choice.heard(said([82], deleted: [82]))
+        choice.heard(said([83], deleted: [83]))
         XCTAssertNil(choice.asking)
+    }
+
+    /// Review #4810: changed after all were chosen, which stay is not known; one read as deleted is not taken by a tap late.
+    func testWhatStaysIsSaidOnlyOfAllAsTheyWereChosen() async throws {
+        let mac = Mac(last: 100, most: 60), call = MacCall(api(mac), turn: MacTurn()), page = Page()
+        page.shown = said((1...100).filter { $0 % 10 != 0 })
+        let choice = choice(page, from: "web")
+        choice.begin(call: call)
+        await known(choice)
+        func says() throws -> String {
+            choice.ask(choice.chosen, .delete, in: try detail(), call: call)
+            defer { choice.asking = nil }
+            return try XCTUnwrap(choice.asking).says
+        }
+        _ = await choice.selectAll(call: call)
+        XCTAssertTrue(try says().contains("更早的 30 条没有选上"))
+        XCTAssertNil(choice.toggle(99))
+        XCTAssertNil(choice.toggle(1))
+        XCTAssertTrue(try says().hasPrefix("删除选中的 60 条？"))
+        XCTAssertFalse(try says().contains("更早的"))
+        // Added alone, as many still go at once.
+        var picks = RoomPicks()
+        picks.all([5, 6], left: 4)
+        XCTAssertTrue(picks.add([7], in: [], most: 60))
+        XCTAssertEqual(picks.left, 0)
+    }
+
+    func testATapOnOneKnownToBeDeletedTakesNothing() async {
+        let mac = Mac(last: 100), call = MacCall(api(mac), turn: MacTurn()), page = Page()
+        page.shown = said([2, 80], deleted: [2])
+        let choice = choice(page)
+        choice.begin(2, call: call)
+        XCTAssertNil(choice.picks)
+        choice.begin(80, call: call)
+        XCTAssertNil(choice.toggle(2))
+        XCTAssertEqual(choice.picks?.seqs, [80])
+        choice.heard(page.shown)
+        page.shown = said([80])
+        XCTAssertNil(choice.toggle(2))
+        XCTAssertEqual(choice.picks?.seqs, [80], "off the page too")
     }
 
     /// All chosen, from the oldest; nothing more to bring in between them, though the oldest is not on the page.
@@ -488,8 +528,44 @@ final class RoomChoiceTests: XCTestCase {
 
     // MARK: one member's page
 
+    /// A page the Mac has said the room to.
+    private func known(_ handle: String) throws -> RoomOnly {
+        let only = RoomOnly(room: "r", member: RoomMember(handle, in: try detail()))
+        only.know(try detail())
+        return only
+    }
+
+    /// Review #4803, lead #4804: opened from what the phone kept of an older service — `web` is another's by now.
+    func testNothingIsReadBeforeTheMacSaysWhoHasTheName() async throws {
+        let decode = { (seat: String) in try JSONDecoder().decode(RoomDetail.self, from: Data(#"{"room":{"id":"r"},"seats":[\#(seat)]}"#.utf8)) }
+        let kept = try decode(#"{"handle":"web","kind":"session","terminal":"t1","joinedAt":7}"#)
+        let mac = Mac(last: 160), api = api(mac)
+        func opened() async throws -> RoomOnly {
+            let only = RoomOnly(room: "r", member: RoomMember("web", in: kept))
+            let came = try await only.read(api, lastSeq: 160) { true }
+            XCTAssertFalse(came || only.loaded || only.known)
+            XCTAssertTrue(only.messages.isEmpty && only.isBehind(160))
+            return only
+        }
+        // Another's: never read.
+        let gone = try await opened()
+        gone.know(try decode(#"{"handle":"web","kind":"session","terminal":"t2","joinedAt":7}"#))
+        try await gone.read(api, lastSeq: 160) { true }
+        XCTAssertTrue(gone.messages.isEmpty && !gone.known)
+        XCTAssertEqual(mac.asks, [])
+        // Still its, on an older service: by the name; on a newer one by its number.
+        let old = try await opened()
+        old.know(kept)
+        try await old.read(api, lastSeq: 160) { true }
+        XCTAssertEqual(old.messages.count, 100)
+        let new = try await opened()
+        new.know(try decode(#"{"handle":"web","kind":"session","terminal":"t1","joinedAt":7,"member":"m-old"}"#))
+        try await new.read(api, lastSeq: 160) { true }
+        XCTAssertEqual(mac.asks, ["GET /rooms/r/messages?from=web&limit=100", "GET /rooms/r/messages?from=web&member=m-old&limit=100"])
+    }
+
     func testAMembersMessagesPageByPage() async throws {
-        let mac = Mac(last: 300), api = api(mac), only = RoomOnly(room: "r", member: RoomMember("web", in: nil))
+        let mac = Mac(last: 300), api = api(mac), only = try known("web")
         let web = { (range: ClosedRange<Int>) in range.filter { $0 % 10 != 0 } }
         XCTAssertTrue(only.isBehind(300))
         try await only.read(api, lastSeq: 300) { true }
@@ -519,7 +595,7 @@ final class RoomChoiceTests: XCTestCase {
     }
 
     func testNoPageOfAnotherOfTheSameNameIsTaken() async throws {
-        let mac = Mac(last: 300), api = api(mac), only = RoomOnly(room: "r", member: RoomMember("web", in: try detail()))
+        let mac = Mac(last: 300), api = api(mac), only = try known("web")
         try await only.read(api, lastSeq: 300) { true }
         XCTAssertEqual(mac.asks.last, "GET /rooms/r/messages?from=web&member=m-old&limit=100")
         let had = only.messages
@@ -538,7 +614,7 @@ final class RoomChoiceTests: XCTestCase {
     }
 
     func testAPageAskedForBeforeAClearingIsLetGoOf() async throws {
-        let mac = Mac(last: 300), api = api(mac), only = RoomOnly(room: "r", member: RoomMember("web", in: nil))
+        let mac = Mac(last: 300), api = api(mac), only = try known("web")
         try await only.read(api, lastSeq: 300) { true }
         mac.hold()
         let late = Task { try await only.readAbove(api) { true } }
@@ -550,7 +626,7 @@ final class RoomChoiceTests: XCTestCase {
         XCTAssertEqual(only.messages.first?.seq, 251)
         XCTAssertTrue(only.atStart)
         // Cleared up to one above all that is on the page: whether more are between is not known.
-        let other = RoomOnly(room: "r", member: RoomMember("web", in: nil))
+        let other = try known("web")
         try await other.read(api, lastSeq: 300) { true }
         other.cleared(5)
         XCTAssertFalse(other.atStart)
@@ -559,7 +635,7 @@ final class RoomChoiceTests: XCTestCase {
     }
 
     func testAServiceThatGivesOthersTooIsNotShownAsTheMembers() async throws {
-        let only = RoomOnly(room: "r", member: RoomMember("nobody-said", in: nil))
+        let only = try known("nobody-said")
         struct Everyone: HTTPTransport {
             func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) { (Data(#"{"messages":[{"seq":2,"from":"web","text":"x"},{"seq":1,"from":"nobody-said","text":"y"}]}"#.utf8), httpResponse(request.url, status: 200)) }
             func stream(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) { throw APIError.unreachable }

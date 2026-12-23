@@ -174,6 +174,23 @@ final class RoomReadsTests: XCTestCase {
         }
     }
 
+    /// Review #4808 ②: as many new as come at once, and with them another of the name.
+    func testANameAnothersIsSeenHoweverMuchCame() throws {
+        func room(_ seqs: ClosedRange<Int>, _ member: String) throws -> RoomDetail {
+            let said = seqs.map { #"{"seq":\#($0),"from":"web","text":"x"}"# }.joined(separator: ",")
+            return try JSONDecoder().decode(RoomDetail.self, from: Data(#"{"room":{"id":"r"},"seats":[{"handle":"web","kind":"session","member":"\#(member)"}],"messages":[\#(said)]}"#.utf8))
+        }
+        var reads = RoomReads()
+        let first = try room(1...101, "a")
+        _ = reads.took(reads.next(now: at(0)), (first, nil), before: nil, now: at(0))
+        let ask = reads.next(now: at(1)), beside = reads.next(now: at(1))
+        XCTAssertEqual(ask.after, 101)
+        guard case .again = reads.took(ask, (try room(102...1101, "b"), nil), before: first, now: at(1)) else { return XCTFail("read whole") }
+        XCTAssertEqual(reads.moves, 1)
+        XCTAssertEqual(reads.took(beside, (first, nil), before: first, now: at(1)), .late)
+        XCTAssertNil(reads.next(now: at(2)).after)
+    }
+
     func testAWholeReadThatDoesNotReachWhatThePageHasStartsItOver() {
         var reads = RoomReads()
         reads.known(Self.room(1...10).messages)

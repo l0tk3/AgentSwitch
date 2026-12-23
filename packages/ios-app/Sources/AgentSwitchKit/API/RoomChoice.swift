@@ -95,6 +95,8 @@ public final class RoomChoice {
     @ObservationIgnored public var cleared: @MainActor () -> Int? = { nil }
     /// Counts the choosings: numbers that come after theirs ended go nowhere.
     @ObservationIgnored private var round = 0
+    /// Those any read has said are deleted, on the page or not: never chosen (lead #4811).
+    @ObservationIgnored private var deleted: Set<Int> = []
 
     public init(room: String, member: RoomMember? = nil) {
         self.room = room
@@ -109,7 +111,7 @@ public final class RoomChoice {
 
     /// Choosing begins, with `first` or none; whether the service gives numbers is asked meanwhile.
     public func begin(_ first: Int? = nil, call: MacCall?) {
-        guard refused == nil else { return }
+        guard refused == nil, first.map(canStill) != false else { return }
         round += 1
         reading = false
         picks = RoomPicks(first)
@@ -140,9 +142,12 @@ public final class RoomChoice {
         picks = nil
     }
 
+    /// Not known to be deleted: a row's tap may come after that was read.
+    private func canStill(_ seq: Int) -> Bool { !deleted.contains(seq) && !shown().contains { $0.seq == seq && !RoomPicks.can($0) } }
+
     /// Chosen or not any more; what is to be said when it could not be.
     public func toggle(_ seq: Int) -> String? {
-        guard !reading, picks?.toggle(seq, in: shown(), most: most) == false else { return nil }
+        guard !reading, canStill(seq), picks?.toggle(seq, in: shown(), most: most) == false else { return nil }
         return tooMany()
     }
 
@@ -217,7 +222,7 @@ public final class RoomChoice {
     /// Those that are still: not cleared, nor deleted here, since the service counted them.
     private func there(_ seqs: [Int], in shown: [RoomMessage]) -> [Int] {
         let upTo = cleared(), gone = Set(shown.lazy.filter { !RoomPicks.can($0) }.map(\.seq))
-        return seqs.filter { !RoomClear.gone($0, upTo) && !gone.contains($0) }
+        return seqs.filter { !RoomClear.gone($0, upTo) && !gone.contains($0) && !deleted.contains($0) }
     }
 
     /// Nil: this choosing ended meanwhile, or another Mac was chosen.
@@ -283,8 +288,8 @@ public final class RoomChoice {
     /// Whatever was read says some of the chosen are deleted (lead #4794): let go of at once — off the page later, they
     /// would be taken for there — and the numbers on their way go nowhere. None left: the choosing ends.
     public func heard(_ read: some Sequence<RoomMessage>) {
-        guard let now = picks, !now.seqs.isEmpty else { return }
         let gone = Set(read.lazy.filter { $0.deleted }.map(\.seq))
+        deleted.formUnion(gone)
         guard !gone.isEmpty, picks?.drop(gone) == true else { return }
         round += 1
         reading = false
@@ -341,10 +346,16 @@ public final class RoomOnly {
         self.member = member
     }
 
-    /// As the Mac says it now (`RoomChoice.know`).
+    /// The Mac has said since the page opened that the name is still this member's: till then nothing is read — by a name
+    /// the phone kept, what another says would be on the page, to be chosen and deleted (review #4803, lead #4804).
+    public private(set) var known = false
+
+    /// As the Mac says it now (`RoomChoice.know`), not as the phone kept it.
     public func know(_ detail: RoomDetail) {
+        guard member.isStill(in: detail) else { return }
         let now = RoomMember(handle, in: detail)
-        if now != member, member.isStill(in: detail) { member = now }
+        if now != member { member = now }
+        known = true
     }
 
     /// Something was said in the room since they were read, or something was done to them.
@@ -376,7 +387,7 @@ public final class RoomOnly {
 
     /// Nil: refused, the name another's by now.
     private func page(_ api: AgentSwitchAPI, before: Int? = nil, limit: Int, still: () -> Bool) async throws -> RoomMessagePage? {
-        guard refused == nil else { return nil }
+        guard known, refused == nil else { return nil }
         do {
             let page = try await api.roomMessages(room, from: member, before: before, limit: limit)
             return refused == nil ? page : nil
