@@ -35,7 +35,7 @@ enum DesignPreview {
                     // Settings › General › Terminals: Keep Terminals Running off, on and applied, just turned on, just turned off.
                     for (name, applied, chosen) in [("off", false, false), ("on", true, true), ("turned-on", false, true), ("turned-off", true, false)] {
                         model.previewHold(applied: applied, chosen: chosen)
-                        try await renderSettings(.general, model: model, appearance: NSAppearance(named: .aqua), height: 1400,
+                        try await renderSettings(.terminals, model: model, appearance: NSAppearance(named: .aqua), height: 900,
                                                  to: directory.appendingPathComponent("settings-general-hold-\(name).png"))
                     }
                     FileHandle.standardError.write(Data("design preview (Keep Terminals Running) written to \(directory.path)\n".utf8))
@@ -273,18 +273,19 @@ enum DesignPreview {
                     model.roomSettings.demo(RoomSettings(holdForDraft: true))
                     // Each typing style for the picture only: in the arguments' domain, not written to the defaults.
                     let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+                    let nav = SettingsNavigation(wizardStore: SetupWizardStore(defaults: nil))
                     for style in RoomTypingStyle.allCases {
                         UserDefaults.standard.setVolatileDomain(arguments.merging([RoomTypingStyle.key: style.rawValue]) { _, new in new }, forName: UserDefaults.argumentDomain)
-                        try await renderSheet(RoomSettingsView().frame(width: 640, height: 900), model: model, appearance: NSAppearance(named: .darkAqua), to: directory.appendingPathComponent("channel-settings-\(style.rawValue).png"))
+                        try await renderSheet(RoomSettingsView().environment(nav).frame(width: 640, height: 900), model: model, appearance: NSAppearance(named: .darkAqua), to: directory.appendingPathComponent("channel-settings-\(style.rawValue).png"))
                     }
                     UserDefaults.standard.setVolatileDomain(arguments.merging([RoomTypingStyle.key: RoomTypingStyle.hop.rawValue]) { _, new in new }, forName: UserDefaults.argumentDomain)
-                    try await renderSheet(RoomSettingsView().frame(width: 640, height: 900), model: model, appearance: NSAppearance(named: .aqua), to: directory.appendingPathComponent("channel-settings-light.png"))
+                    try await renderSheet(RoomSettingsView().environment(nav).frame(width: 640, height: 900), model: model, appearance: NSAppearance(named: .aqua), to: directory.appendingPathComponent("channel-settings-light.png"))
                     // With paired nodes, the node's own picked: the other way.
                     model.demoBackend?.set(nodes: true)
                     model.nodes.loadDemo(DemoData.nodeList)
                     model.roomSettings.demo(RoomSettings(safeguardRewind: .fallback, holdForDraft: false))
                     for (tail, look) in [("", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
-                        try await renderSheet(RoomSettingsView().frame(width: 640, height: 900), model: model, appearance: NSAppearance(named: look), to: directory.appendingPathComponent("channel-settings-nodes\(tail).png"))
+                        try await renderSettings(.channels, model: model, appearance: NSAppearance(named: look), height: 900, to: directory.appendingPathComponent("channel-settings-nodes\(tail).png"))
                     }
                     UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
                     exit(0)
@@ -476,7 +477,7 @@ enum DesignPreview {
         backend.set(workDir: "/Volumes/Archive/tasks", problem: "无法写入（权限不足）")
         await model.control.loadWorkDir(model.client)
         model.control.showDemoWorkDirProblem("无法使用主目录本身，请选择其中的子文件夹")
-        try await renderSettings(.general, model: model, appearance: appearance, to: file("settings-general-workdir-problem"))
+        try await renderSettings(.terminals, model: model, appearance: appearance, to: file("settings-general-workdir-problem"))
         model.control.showDemoWorkDirProblem(nil)
         backend.set(workDir: WorkDirSettings.fallbackDefault(home: home), problem: nil)
         await model.control.loadWorkDir(model.client)

@@ -54,11 +54,12 @@ enum RoomTimeline {
 /// a node, for all its rooms (Safeguard Rewind, lead #2493: where the phone has it, Settings › Rooms).
 struct RoomSettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(SettingsNavigation.self) private var navigation
     /// The window is open and not covered: the rooms' settings are read again each time it is (review #2521).
     @Environment(\.onScreen) private var onScreen
     @Environment(\.interfaceLook) private var look
     /// The node whose rooms' settings are shown; empty: this Mac.
-    @State private var node = ""
+    private var node: String { navigation.channelsNode ?? "" }
     @AppStorage(RoomLayout.key) private var layoutWord = RoomLayout.standard.rawValue
     @AppStorage(RoomTimeline.key) private var timelineWord = "stack"
     @AppStorage(RoomTypingStyle.key) private var typingWord = RoomTypingStyle.hop.rawValue
@@ -141,6 +142,11 @@ struct RoomSettingsView: View {
             draftHold
         }
         .settingsForm()
+        .toolbar {
+            if look.isClassic {
+                ToolbarItem(placement: .primaryAction) { SettingsNodePicker(node: Bindable(navigation).channelsNode) }
+            }
+        }
         .task { await model.nodes.refresh(model) }
         // Read on showing, on another node picked, and whenever the window is seen again: closed and opened, the
         // window is kept and its page with it (review #2521), and the phone may have changed them meanwhile.
@@ -150,7 +156,9 @@ struct RoomSettingsView: View {
             await model.roomSettings.load(node) { try await client.roomSettings() }
         }
         // A node no longer paired: back to this Mac (review #2522).
-        .onChange(of: model.nodes.nodes.map(\.id)) { _, listed in node = RoomSettingsHolder.kept(node, among: listed) }
+        .onChange(of: model.nodes.nodes.map(\.id)) { _, listed in
+            if let current = navigation.channelsNode, !listed.contains(current) { navigation.channelsNode = nil }
+        }
     }
 
     /// When a member Claude's safeguard flagged goes back to before the room's message it was answering (user #2286):
@@ -161,21 +169,6 @@ struct RoomSettingsView: View {
         // Only what is of the node picked (review #2522): another node's, still there while this one is read, is not.
         let mine = holder.shown == node
         Section {
-            if !model.nodes.nodes.isEmpty {
-                if look.isClassic {
-                    Picker("Node", selection: $node) {
-                        Text("This Mac").tag("")
-                        ForEach(model.nodes.nodes) { peer in
-                            Text(peer.name + (peer.state == .online ? "" : " · Offline")).tag(peer.id)
-                        }
-                    }
-                } else {
-                    LabeledContent("Node") {
-                        let choices = [("This Mac", "")] + model.nodes.nodes.map { ($0.name + ($0.state == .online ? "" : " · Offline"), $0.id) }
-                        PixelDropdownMenu(options: choices, selection: $node, minWidth: 180)
-                    }
-                }
-            }
             if !mine {
                 LabeledContent("Rewind") { ProgressView().controlSize(.small) }
             } else if holder.unsupported {

@@ -9,58 +9,92 @@ import SwiftUI
     static var showDesk: (String?) -> Void = { _ in }
 }
 
-/// The settings window's pages; the raw value is what `-openSettings <page>` takes.
-enum SettingsTab: String, CaseIterable, Identifiable {
-    /// Agents: each one's profiles, add-ons, versions and options are inside it.
-    case pairing, nodes, redaction, agents, environment, general
-    /// How this Mac shows the rooms (user #595: 加个群组设置).
-    case channels
-    /// What the node keeps (docs/files-v0.md §17, user #1031): each room's shared folder, caches, what nobody owns.
-    case storage
-    /// The dispatch (2026-11-24): a session at the 调度台 room (DispatchDeskView).
-    case desk
+/// Logical sidebar groups in Settings (Batch 1B): App / Workspace / Connect / Privacy & System.
+enum SettingsGroup: String, CaseIterable, Identifiable {
+    case app, workspace, connect, privacyAndSystem
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .pairing: return "Pairing"
-        case .nodes: return "Nodes"
-        case .redaction: return "Redaction"
-        case .agents: return "Agents"
-        case .environment: return "Environment"
+        case .app: return "App"
+        case .workspace: return "Workspace"
+        case .connect: return "Connect"
+        case .privacyAndSystem: return "Privacy & System"
+        }
+    }
+
+    var tabs: [SettingsTab] {
+        switch self {
+        case .app: return [.general, .appearance]
+        case .workspace: return [.agents, .desk, .channels, .terminals]
+        case .connect: return [.pairing, .nodes, .network]
+        case .privacyAndSystem: return [.redaction, .storage, .environment]
+        }
+    }
+}
+
+/// The settings window's pages; the raw value is what `-openSettings <page>` takes.
+enum SettingsTab: String, CaseIterable, Identifiable {
+    // App
+    case general, appearance
+    // Workspace
+    case agents, desk, channels, terminals
+    // Connect
+    case pairing, nodes, network
+    // Privacy & System
+    case redaction, storage, environment
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
         case .general: return "General"
+        case .appearance: return "Appearance"
+        case .agents: return "Agents"
         case .desk: return "Dispatch"
         case .channels: return "Channels"
+        case .terminals: return "Terminals"
+        case .pairing: return "Pairing"
+        case .nodes: return "Nodes"
+        case .network: return "Network"
+        case .redaction: return "Redaction"
         case .storage: return "Storage"
+        case .environment: return "Environment"
         }
     }
 
     var symbol: String {
         switch self {
-        case .pairing: return "qrcode"
-        case .nodes: return "point.3.connected.trianglepath.dotted"
-        case .redaction: return "eye.slash"
-        case .agents: return "shippingbox"
-        case .environment: return "checklist"
         case .general: return "gearshape"
+        case .appearance: return "circle.lefthalf.filled"
+        case .agents: return "shippingbox"
         case .desk: return "person.crop.circle.badge.checkmark"
         case .channels: return "bubble.left.and.bubble.right"
+        case .terminals: return "terminal"
+        case .pairing: return "qrcode"
+        case .nodes: return "point.3.connected.trianglepath.dotted"
+        case .network: return "network"
+        case .redaction: return "eye.slash"
         case .storage: return "internaldrive"
+        case .environment: return "checklist"
         }
     }
 
     var pixelIcon: PixelIcon {
         switch self {
-        case .pairing: return .settingsPairing
-        case .nodes: return .settingsNodes
-        case .redaction: return .settingsRedaction
-        case .agents: return .settingsAgents
-        case .environment: return .settingsEnv
         case .general: return .settingsGeneral
+        case .appearance: return .settingsAppearance
+        case .agents: return .settingsAgents
         case .desk: return .settingsDesk
         case .channels: return .settingsChannels
+        case .terminals: return .settingsTerminals
+        case .pairing: return .settingsPairing
+        case .nodes: return .settingsNodes
+        case .network: return .settingsNetwork
+        case .redaction: return .settingsRedaction
         case .storage: return .settingsStorage
+        case .environment: return .settingsEnv
         }
     }
 }
@@ -94,11 +128,13 @@ extension EnvironmentValues {
 @MainActor
 @Observable
 final class SettingsNavigation {
-    var tab: SettingsTab = .pairing
+    var tab: SettingsTab = .general
     /// Where in Agents one is, and of which node.
     let agents = AgentSettingsState()
     /// Which node Settings › Dispatch is showing (`nil`: this Mac).
     var deskNode: String?
+    /// Which node Settings › Channels is showing (`nil`: this Mac).
+    var channelsNode: String?
     /// The first-run wizard's current step while it is open over the window (docs/control-v0.md §6).
     var wizardStep: SetupStep?
     @ObservationIgnored let wizardStore: SetupWizardStore
@@ -293,14 +329,18 @@ struct SettingsView: View {
     private var classicBody: some View {
         NavigationSplitView {
             List(selection: selection) {
-                ForEach(SettingsTab.allCases) { tab in
-                    // Agents: how many installs have an update (docs/agents-v0.md §4). The tag goes on last: with the
-                    // badge outside it the list does not take the row for one it may select (macOS 27; the whole
-                    // first group could not be clicked, 2026-10-06).
-                    Label(tab.title, systemImage: tab.symbol).badge(tab == .agents ? model.agentUpdateCount : 0).tag(tab)
+                ForEach(SettingsGroup.allCases) { group in
+                    Section(group.title) {
+                        ForEach(group.tabs) { tab in
+                            // Agents: how many installs have an update (docs/agents-v0.md §4). The tag goes on last: with the
+                            // badge outside it the list does not take the row for one it may select (macOS 27; the whole
+                            // first group could not be clicked, 2026-10-06).
+                            Label(tab.title, systemImage: tab.symbol).badge(tab == .agents ? model.agentUpdateCount : 0).tag(tab)
+                        }
+                    }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 240)
+            .navigationSplitViewColumnWidth(min: 184, ideal: 204, max: 250)
             .toolbar(removing: .sidebarToggle)
         } detail: {
             VStack(spacing: 0) {
@@ -340,6 +380,9 @@ struct SettingsView: View {
                         if navigation.tab == .desk {
                             SettingsNodePicker(node: Bindable(navigation).deskNode)
                         }
+                        if navigation.tab == .channels {
+                            SettingsNodePicker(node: Bindable(navigation).channelsNode)
+                        }
                         if let action = pixelBar.refreshAction {
                             PixelSettingsRefreshButton(action: action)
                         }
@@ -371,15 +414,18 @@ struct SettingsView: View {
     @ViewBuilder
     private func page(_ tab: SettingsTab) -> some View {
         switch tab {
-        case .pairing: PairingView()
-        case .nodes: NodesView()
-        case .redaction: RedactionSettingsView()
+        case .general: GeneralView()
+        case .appearance: AppearanceSettingsView()
         case .agents: AgentsSettingsView()
-        case .environment: EnvironmentView()
         case .desk: DispatchDeskView()
         case .channels: RoomSettingsView()
+        case .terminals: TerminalsSettingsView()
+        case .pairing: PairingView()
+        case .nodes: NodesView()
+        case .network: NetworkSettingsView()
+        case .redaction: RedactionSettingsView()
         case .storage: StorageSettingsView()
-        case .general: GeneralView()
+        case .environment: EnvironmentView()
         }
     }
 }
@@ -408,20 +454,28 @@ private struct PixelSettingsSidebar: View {
             WindowDragArea().frame(height: 44)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(SettingsTab.allCases) { tab in
-                        PixelSettingsSidebarRow(
-                            tab: tab,
-                            current: tab == selected,
-                            badge: tab == .agents ? agentUpdates : 0
-                        ) { choose(tab) }
+                    ForEach(Array(SettingsGroup.allCases.enumerated()), id: \.element.id) { idx, group in
+                        Text("// \(group.title)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Look.faint)
+                            .padding(.horizontal, 16)
+                            .padding(.top, idx == 0 ? 6 : 12)
+                            .padding(.bottom, 3)
+                        ForEach(group.tabs) { tab in
+                            PixelSettingsSidebarRow(
+                                tab: tab,
+                                current: tab == selected,
+                                badge: tab == .agents ? agentUpdates : 0
+                            ) { choose(tab) }
+                        }
                     }
                 }
-                .padding(.top, 8)
+                .padding(.top, 4)
                 .padding(.bottom, 12)
             }
             .scrollIndicators(.never)
         }
-        .frame(width: 184)
+        .frame(width: 204)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Look.deck)
     }

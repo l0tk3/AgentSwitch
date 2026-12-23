@@ -77,6 +77,7 @@ private struct MainWindowLayout: View {
             VStack(spacing: 0) {
                 MainBar(state: state, head: head, actions: actions, nodes: model.nodes.nodes,
                         ownName: model.nodes.list?.own.name ?? model.remote?.name ?? "This Mac", files: files)
+                    .environment(model)
                     .frame(height: state.barHeight)
                     .background(BarGround(side: side))
                 // The bar's edge, while there is an outline to draw (BarRule).
@@ -292,12 +293,19 @@ struct MainBar: View {
                     case .browser:
                         ToolbarPixelButton(rows: PixelArt.toolbarNew, help: "New Tab ⌘T", action: actions.newTab)
                     case .rooms:
+                        if let rooms = state.roomsModel {
+                            RoomBarControls(model: rooms, desk: false)
+                        }
                         ToolbarPixelButton(rows: PixelArt.toolbarNew, help: "New Channel") { state.askNewRoom() }
                         // With no room for the list beside the room it is laid over it, the kept choice left as it is.
                         ToolbarPixelButton(rows: PixelArt.toolbarPeople, help: "Members", lit: state.roomsMembersCrowded ? state.roomsMembersOver : state.roomsMembers) {
                             if state.roomsMembersCrowded { state.roomsMembersOver.toggle() } else { state.roomsMembers.toggle() }
                         }
-                    case .dispatch, .clash:
+                    case .dispatch:
+                        if let desk = state.deskModel {
+                            RoomBarControls(model: desk, desk: true)
+                        }
+                    case .clash:
                         EmptyView()
                     }
                 }
@@ -311,13 +319,13 @@ struct MainBar: View {
                     TerminalTitle(name: head.name, git: head.git, status: head.status).allowsHitTesting(false)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: { titleFrame = $0 }
                 case .dispatch:
-                    DispatchTitleView(title: BarTitle("Dispatch · 调度台"))
+                    RoomBarTitle(model: state.deskModel, desk: true)
                 case .browser:
                     DispatchTitleView(title: state.browserTitle)
                 case .clash:
                     DispatchTitleView(title: BarTitle("Clash Integration"))
                 case .rooms:
-                    DispatchTitleView(title: BarTitle(state.roomsTitle.map { "# \($0)" } ?? "Channels"))
+                    RoomBarTitle(model: state.roomsModel, desk: false, fallbackTitle: state.roomsTitle)
                 }
             }
         }
@@ -581,7 +589,7 @@ struct BlinkingSquare: View {
 
 /// A page's title in the bar's centre: a mark and a title (the Browser's tab on screen, the page's own name); it lets
 /// the bar move the window.
-private struct DispatchTitleView: View {
+struct DispatchTitleView: View {
     let title: BarTitle?
 
     var body: some View {

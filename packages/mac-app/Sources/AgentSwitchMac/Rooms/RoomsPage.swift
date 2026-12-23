@@ -74,6 +74,13 @@ struct RoomsPage: View {
             .onChange(of: state.roomRequest?.n) { if !desk, let id = state.takeRoomRequest() { model.selected = id } }
             .onChange(of: model.selected) { if !desk { state.shownRoom = model.selected; state.shownRoomFolder = model.room?.folder } }
             .onChange(of: model.room?.folder, initial: true) { if !desk, let folder = model.room?.folder { state.shownRoomFolder = folder } }
+            .onAppear {
+                if desk { state.deskModel = model } else { state.roomsModel = model }
+            }
+            .onDisappear {
+                if desk { if state.deskModel === model { state.deskModel = nil } }
+                else { if state.roomsModel === model { state.roomsModel = nil } }
+            }
     }
 
     private func readDispatch(on node: String?) async {
@@ -678,6 +685,194 @@ private struct RoomListRow: View {
     }
 }
 
+// MARK: - merged main bar title & controls (Batch 1B)
+
+/// Single window-bar title for Channels and Dispatch, replacing the duplicated `MainBar` + `RoomView.head` headers.
+struct RoomBarTitle: View {
+    let model: RoomsModel?
+    let desk: Bool
+    var fallbackTitle: String? = nil
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        if !desk, model?.topicsPage == true {
+            DispatchTitleView(title: BarTitle("Topics"))
+        } else if let room = model?.room {
+            HStack(spacing: 8) {
+                RoomNameThenTopic {
+                    Group {
+                        if desk {
+                            Text("Dispatch")
+                                .font(look.isClassic ? .system(size: 13, weight: .semibold) : .system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail)
+                        } else if look.isClassic {
+                            Text("# " + room.room.name)
+                                .font(.system(size: 13, weight: .semibold)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail)
+                        } else {
+                            HStack(spacing: 5) {
+                                PixelIconView(icon: .hash, color: Look.ink2)
+                                Text(room.room.name)
+                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail)
+                            }
+                        }
+                    }
+                    .help(desk ? "Dispatch" : room.room.name)
+                    if !desk, !room.room.topic.isEmpty {
+                        Text(room.room.topic)
+                            .font(look.isClassic ? .system(size: 12) : .system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(Look.ink2).lineLimit(1).truncationMode(.tail)
+                            .help(room.room.topic)
+                    }
+                }
+                if room.room.endsAt != nil {
+                    TimelineView(.everyMinute) { context in
+                        if let says = Room.endsSays(room.room.endsAt, now: context.date) {
+                            Text(says).font(.system(size: 11.5)).foregroundStyle(Color.waiting).lineLimit(1).fixedSize()
+                                .help("这个房间到时自动解散：为它新开的会话一起结束（对话记录留着），被拉进来的会话不受影响。⋯ 菜单里可以取消。")
+                        }
+                    }
+                }
+            }
+        } else {
+            DispatchTitleView(title: BarTitle(desk ? "Dispatch" : (fallbackTitle.map { "# \($0)" } ?? "Channels")))
+        }
+    }
+}
+
+/// Room controls hosted directly in `MainBar` (Topics, Search, Stage, and Room Menu).
+struct RoomBarControls: View {
+    @Bindable var model: RoomsModel
+    let desk: Bool
+    @Environment(AppModel.self) private var app
+    @Environment(\.interfaceLook) private var look
+    @AppStorage(RoomLayout.key) private var layoutWord = RoomLayout.standard.rawValue
+    @AppStorage(RoomTopicEntry.key) private var topicEntryWord = RoomTopicEntry.both.rawValue
+
+    private var moveTargets: [(id: String?, name: String)] {
+        var out: [(id: String?, name: String)] = model.nodeId == nil ? [] : [(nil, "This Mac")]
+        for node in app.nodes.nodes where node.id != model.nodeId && node.state == .online { out.append((node.id, node.name)) }
+        return out
+    }
+
+    var body: some View {
+        if let room = model.room, desk || !model.topicsPage {
+            HStack(spacing: look.isClassic ? 2 : 4) {
+                if RoomTopicEntry.load(topicEntryWord).header {
+                    topicsButton(room)
+                }
+                Button { model.searching = true } label: {
+                    if look.isClassic {
+                        LookGlyph(glyph: "⌕", symbol: "magnifyingglass", size: 13).foregroundStyle(Look.ink2).frame(width: 26, height: 22).contentShape(Rectangle())
+                    } else {
+                        PixelIconView(icon: .search, color: Look.ink2).frame(width: 26, height: 24).contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain).help("搜索这个房间（⌘F）").keyboardShortcut("f", modifiers: .command)
+                if !room.stage.isEmpty {
+                    Button { model.stageShown.toggle() } label: {
+                        HStack(spacing: 4) {
+                            if look.isClassic {
+                                Image(systemName: "rectangle.righthalf.inset.filled").font(.system(size: 13))
+                                Text(verbatim: "\(room.stage.count)").font(.system(size: 11.5, weight: .semibold)).monospacedDigit()
+                            } else {
+                                PixelIconView(icon: .side)
+                                Text(verbatim: "\(room.stage.count)").font(.system(size: 11, design: .monospaced)).monospacedDigit()
+                            }
+                        }
+                        .fixedSize()
+                        .foregroundStyle(model.stageShown ? Color.signal : Look.ink2)
+                        .padding(.horizontal, look.isClassic ? 5 : 7)
+                        .frame(height: look.isClassic ? 22 : 24)
+                        .background(!look.isClassic && model.stageShown ? Look.raised : Color.clear)
+                        .overlay { if !look.isClassic && model.stageShown { Rectangle().strokeBorder(Look.line, lineWidth: 1) } }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help(model.stageShown ? "收起舞台" : "打开舞台：台上有 \(room.stage.count) 项")
+                }
+                Menu {
+                    Button(room.tasks.isEmpty ? "Board…" : "Board \(room.tasks(.done).count)/\(room.tasks.count)…") { model.open(.tasks) }
+                    Button("Files…") { model.open(.files) }
+                    if model.redactOn { Button("Words…") { model.open(.words) } }
+                    Button("Passwords…") { PasswordsOpener.showRoom(model.nodeId, room.room.id, room.room.name) }
+                    Button(room.notes == nil ? "Notes…" : "Notes · \(room.notes!.who(you: model.youWord))…") { model.open(.notes) }
+                    Picker("Layout", selection: $layoutWord) {
+                        ForEach(RoomLayout.allCases, id: \.rawValue) { layout in Text(layout.title).tag(layout.rawValue) }
+                    }
+                    Button("Channel Settings…") { SettingsOpener.show(.channels) }
+                    Divider()
+                    if room.room.desk != true, let summary = model.summary {
+                        Button(summary.pinned ? "Unpin Channel" : "Pin Channel to Top") { model.setPinned(!summary.pinned, room: summary.id) }
+                    }
+                    Button("Export Channel…") { model.exportRoom() }
+                    Menu("Move to Node") {
+                        let targets = moveTargets
+                        if targets.isEmpty { Text("没有其他在线的节点") }
+                        ForEach(targets, id: \.name) { target in
+                            Button(target.name) { model.moveRoom(to: app.client(on: target.id), named: target.id == nil ? "这台 Mac" : target.name) }
+                        }
+                    }
+                    .help("把这个群复制一份到另一个节点：消息、话题、笔记和文件都带过去，这里的群保持原样。")
+                    Button("Import Channel…") { model.importRooms() }
+                    Divider()
+                    Button("Edit Channel…") { model.open(.edit) }
+                    Button(room.room.paused ? "Resume Channel" : "Pause Channel") { model.setPaused(!room.room.paused) }
+                    if room.room.endsAt != nil { Button("Cancel Auto-Dissolve") { model.keepRoom() } }
+                    Divider()
+                    Button("Clear Messages…", role: .destructive) { model.askClear(room.room) }.disabled(model.isRecalling)
+                    if room.room.desk != true {
+                        Button("Dissolve Channel…", role: .destructive) { model.deleting = true }
+                    }
+                } label: {
+                    if look.isClassic {
+                        Image(systemName: "ellipsis").font(.system(size: 13, weight: .regular)).foregroundStyle(Color.secondary).frame(width: 26, height: 22).contentShape(Rectangle())
+                    } else {
+                        PixelMenuLabel(icon: .more, size: NSSize(width: 26, height: 24))
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .tint(Look.ink)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("看板、共享文件、置顶笔记、房间设置")
+            }
+        }
+    }
+
+    private func topicsButton(_ room: Room) -> some View {
+        let open = room.topics.values.filter { $0.closed == nil }.count + room.threads.count
+        let news = room.topics.values.contains(where: \.news)
+        let shown = model.topicList && model.openTopic == nil
+        return Button {
+            if shown { model.topicList = false } else { model.openTopic = nil; model.topicList = true }
+        } label: {
+            HStack(spacing: 4) {
+                if look.isClassic {
+                    Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 12))
+                    Text("话题").font(.system(size: 12, weight: .medium))
+                    if open > 0 { Text(verbatim: "\(open)").font(.system(size: 11, weight: .semibold)).monospacedDigit() }
+                    if news { Circle().fill(Color.signal).frame(width: 5, height: 5) }
+                } else {
+                    PixelIconView(icon: .topics)
+                    Text("话题").font(.system(size: 11.5, design: .monospaced))
+                    if open > 0 { Text(verbatim: "\(open)").font(.system(size: 11, design: .monospaced)).monospacedDigit().foregroundStyle(shown ? Color.signal : Look.ink2) }
+                    if news { Rectangle().fill(Color.signal).frame(width: 4, height: 4) }
+                }
+            }
+            .fixedSize()
+            .foregroundStyle(shown ? Color.signal : Look.ink2)
+            .padding(.horizontal, look.isClassic ? 7 : 6).frame(height: look.isClassic ? 22 : 24)
+            .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous).fill(shown ? (look.isClassic ? Color.signal.opacity(0.12) : Look.raised) : Color.clear))
+            .overlay {
+                if shown, !look.isClassic { Rectangle().strokeBorder(Look.line, lineWidth: 1) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("这个群的话题：进行中的、已结的，可以只看关注的或有状态的（⌘⇧T）")
+        .keyboardShortcut("t", modifiers: [.command, .shift])
+    }
+}
+
 // MARK: - a room
 
 struct RoomView: View {
@@ -824,10 +1019,13 @@ struct RoomView: View {
 
     private var talk: some View {
         VStack(spacing: 0) {
-            if model.searching { RoomSearchBar(model: model, room: room) }
-            else if let only = model.only { RoomMemberTalkBar(model: model, room: room, talk: only) } else { head }
-            // No lines across the content in the classic look (§8.1): the bar and the box stand on the page's ground.
-            HairRule(color: look.isClassic ? .clear : Look.line)
+            if model.searching {
+                RoomSearchBar(model: model, room: room)
+                HairRule(color: look.isClassic ? .clear : Look.line)
+            } else if let only = model.only {
+                RoomMemberTalkBar(model: model, room: room, talk: only)
+                HairRule(color: look.isClassic ? .clear : Look.line)
+            }
             if room.room.paused { banner } else if let rounds = room.room.rounds { told(rounds) }
             needs
             if let said = model.problem ?? model.error { problem(said) }
@@ -900,7 +1098,7 @@ struct RoomView: View {
                                messages: { model.named(mark) { model.showOnly(handle) } }, rewindSeen: { model.named(mark) { model.rewindSeen(handle) } }, filesBack: { model.named(mark) { model.card = nil; model.lookAtFilesBack(handle) } },
                                continueChoices: running.map { model.continueChoices($0) } ?? [],
                                continueAs: { profile in if let running { model.named(mark) { model.continueAs(seat: handle, terminal: running, profile: profile) } } })
-                    .padding(.top, 48).padding(.trailing, 18)
+                    .padding(.top, 10).padding(.trailing, 18)
                     .onAppear { model.loadTerminals(); model.loadProfiles() }
             }
         }
@@ -992,14 +1190,6 @@ struct RoomView: View {
         .overlay(alignment: .bottom) { HairRule(color: Look.line) }
     }
 
-    /// Where the room on screen can be moved: this Mac (when another node's rooms are shown) and every other node
-    /// that answers now.
-    private var moveTargets: [(id: String?, name: String)] {
-        var out: [(id: String?, name: String)] = model.nodeId == nil ? [] : [(nil, "This Mac")]
-        for node in app.nodes.nodes where node.id != model.nodeId && node.state == .online { out.append((node.id, node.name)) }
-        return out
-    }
-
     private func problem(_ text: String) -> some View {
         HStack(spacing: 8) {
             StatusMark(level: .error)
@@ -1013,165 +1203,6 @@ struct RoomView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
         .overlay(alignment: .bottom) { HairRule(color: Look.line) }
-    }
-
-    /// The room's bar (user #191: 一屏只回答一个问题): what is shown — the room, or one task of it — as a title that
-    /// pulls the task drawer out; ⌕ to search it; the rest (the task table, files, notes, the room's name, pause) in
-    /// one menu. Members are the window bar's 👥.
-    /// 话题 and how many are open: the list at the side; out with nothing open over it, it goes in again.
-    private var topicsButton: some View {
-        // The chains of answers listed with them count too (lead #1514); new in those is the room's own news.
-        let open = room.topics.values.filter { $0.closed == nil }.count + room.threads.count
-        let news = room.topics.values.contains(where: \.news)
-        let shown = model.topicList && model.openTopic == nil
-        return Button {
-            if shown { model.topicList = false } else { model.openTopic = nil; model.topicList = true }
-        } label: {
-            HStack(spacing: 5) {
-                if look.isClassic {
-                    Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 13))
-                    Text("话题").font(.system(size: 12.5, weight: .medium))
-                    if open > 0 { Text(verbatim: "\(open)").font(.system(size: 11.5, weight: .semibold)).monospacedDigit() }
-                    if news { Circle().fill(Color.signal).frame(width: 6, height: 6) }
-                } else {
-                    PixelIconView(icon: .topics)
-                    Text("话题").font(.system(size: 12, design: .monospaced))
-                    if open > 0 { Text(verbatim: "\(open)").font(.system(size: 11, design: .monospaced)).monospacedDigit().foregroundStyle(shown ? Color.signal : Look.ink2) }
-                    if news { Rectangle().fill(Color.signal).frame(width: 4, height: 4) }
-                }
-            }
-            .fixedSize()
-            .foregroundStyle(shown ? Color.signal : Look.ink)
-            .padding(.horizontal, look.isClassic ? 8 : 7).frame(height: look.isClassic ? 26 : 24)
-            .background(RoundedRectangle(cornerRadius: look.isClassic ? 6 : 0, style: .continuous).fill(shown ? (look.isClassic ? Color.signal.opacity(0.12) : Look.raised) : Color.clear))
-            .overlay {
-                if shown, !look.isClassic { Rectangle().strokeBorder(Look.line, lineWidth: 1) }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("这个群的话题：进行中的、已结的，可以只看关注的或有状态的（⌘⇧T）")
-        .keyboardShortcut("t", modifiers: [.command, .shift])
-    }
-
-    private var head: some View {
-        // No tasks any more (user #837): the drawer of them is gone; the channel's topics are at its side (话题).
-        let task: RoomTask? = nil
-        return HStack(spacing: 10) {
-            RoomNameThenTopic {
-                Group {
-                    if look.isClassic {
-                        Text("# " + room.room.name)
-                            .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail)
-                    } else {
-                        HStack(spacing: 6) {
-                            PixelIconView(icon: .hash, color: Look.ink2)
-                            Text(room.room.name)
-                                .font(.system(size: 13, weight: .semibold, design: .monospaced)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail)
-                        }
-                    }
-                }
-                .help(room.room.name)
-                if let task {
-                    HStack(spacing: 10) {
-                        Text(["@" + (task.owner ?? "—"), RoomTaskLabel.stateWord(task.state)].joined(separator: " · ")).mono(12).foregroundStyle(Look.ink2).lineLimit(1)
-                        if task.state == .blocked, let note = task.note { Text(note).font(.system(size: 12)).foregroundStyle(Color.waiting).lineLimit(1).truncationMode(.tail) }
-                    }
-                } else if room.room.desk != true {
-                    // 调度台 says nothing under its name (user #227): what it is goes without saying there.
-                    Text(room.room.topic).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineLimit(1).truncationMode(.tail)
-                }
-            }
-            // Its lifetime (user #252): how long before it is dissolved by itself, counted down by the minute.
-            if task == nil, room.room.endsAt != nil {
-                TimelineView(.everyMinute) { context in
-                    if let says = Room.endsSays(room.room.endsAt, now: context.date) {
-                        Text(says).font(.system(size: 12)).foregroundStyle(Color.waiting).lineLimit(1).fixedSize()
-                            .help("这个房间到时自动解散：为它新开的会话一起结束（对话记录留着），被拉进来的会话不受影响。⋯ 菜单里可以取消。")
-                    }
-                }
-            }
-            Spacer(minLength: 8)
-            // The channel's topics at its side (user #833: 群顶部话题按钮), as Settings › Channels says.
-            if RoomTopicEntry.load(topicEntryWord).header { topicsButton }
-            // The pixel look's two as the bar's icons are drawn (§9.1; user #622: 这两个图标太小).
-            Button { model.searching = true } label: {
-                if look.isClassic { LookGlyph(glyph: "⌕", symbol: "magnifyingglass", size: 18).foregroundStyle(Look.ink).frame(width: 28, height: 28).contentShape(Rectangle()) }
-                else { PixelIconView(icon: .search, color: Look.ink2).frame(width: 26, height: 24).contentShape(Rectangle()) }
-            }
-                .buttonStyle(.plain).help("搜索\(task == nil ? "这个房间" : "这个任务")（⌘F）").keyboardShortcut("f", modifiers: .command)
-            // The stage's switch, while something is on it (user #368).
-            if !room.stage.isEmpty {
-                Button { model.stageShown.toggle() } label: {
-                    HStack(spacing: 4) {
-                        if look.isClassic {
-                            Image(systemName: "rectangle.righthalf.inset.filled").font(.system(size: 14))
-                            Text(verbatim: "\(room.stage.count)").font(.system(size: 11.5, weight: .semibold)).monospacedDigit()
-                        } else {
-                            PixelIconView(icon: .side)
-                            Text(verbatim: "\(room.stage.count)").font(.system(size: 11, design: .monospaced)).monospacedDigit()
-                        }
-                    }
-                    .fixedSize()
-                    .foregroundStyle(model.stageShown ? Color.signal : Look.ink2)
-                    .padding(.horizontal, look.isClassic ? 4 : 7)
-                    .frame(height: look.isClassic ? 28 : 24)
-                    .background(!look.isClassic && model.stageShown ? Look.raised : Color.clear)
-                    .overlay { if !look.isClassic && model.stageShown { Rectangle().strokeBorder(Look.line, lineWidth: 1) } }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).help(model.stageShown ? "收起舞台" : "打开舞台：台上有 \(room.stage.count) 项")
-            }
-            Menu {
-                // The topics with a status, a column for each (user #837: 看板改成按状态排的话题).
-                Button(room.tasks.isEmpty ? "Board…" : "Board \(room.tasks(.done).count)/\(room.tasks.count)…") { model.open(.tasks) }
-                Button("Files…") { model.open(.files) }
-                if model.redactOn { Button("Words…") { model.open(.words) } }
-                // The room's own password book, a window of its own (user #416).
-                Button("Passwords…") { PasswordsOpener.showRoom(model.nodeId, room.room.id, room.room.name) }
-                Button(room.notes == nil ? "Notes…" : "Notes · \(room.notes!.who(you: youWord))…") { model.open(.notes) }
-                Picker("Layout", selection: $layoutWord) {
-                    ForEach(RoomLayout.allCases, id: \.rawValue) { layout in Text(layout.title).tag(layout.rawValue) }
-                }
-                // How this Mac shows every room (user #595: 加个群组设置).
-                Button("Channel Settings…") { SettingsOpener.show(.channels) }
-                Divider()
-                if room.room.desk != true, let summary = model.summary {
-                    Button(summary.pinned ? "Unpin Channel" : "Pin Channel to Top") { model.setPinned(!summary.pinned, room: summary.id) }
-                }
-                Button("Export Channel…") { model.exportRoom() }
-                Menu("Move to Node") {
-                    let targets = moveTargets
-                    if targets.isEmpty { Text("没有其他在线的节点") }
-                    ForEach(targets, id: \.name) { target in
-                        Button(target.name) { model.moveRoom(to: app.client(on: target.id), named: target.id == nil ? "这台 Mac" : target.name) }
-                    }
-                }
-                .help("把这个群复制一份到另一个节点：消息、话题、笔记和文件都带过去，这里的群保持原样。")
-                Button("Import Channel…") { model.importRooms() }
-                Divider()
-                Button("Edit Channel…") { model.open(.edit) }
-                Button(room.room.paused ? "Resume Channel" : "Pause Channel") { model.setPaused(!room.room.paused) }
-                if room.room.endsAt != nil { Button("Cancel Auto-Dissolve") { model.keepRoom() } }
-                Divider()
-                // All that was said, the room kept (user #4555).
-                Button("Clear Messages…", role: .destructive) { model.askClear(room.room) }.disabled(model.isRecalling)
-                // 解散 (user #230); not the 调度台, which goes with the dispatch turned off.
-                if room.room.desk != true {
-                    Button("Dissolve Channel…", role: .destructive) { model.deleting = true }
-                }
-            } label: {
-                if look.isClassic { LookGlyph(glyph: "⋯", symbol: "ellipsis", size: 18).foregroundStyle(Look.ink) }
-                else { PixelMenuLabel(icon: .more, size: NSSize(width: 26, height: 24)) }
-            }
-            .menuStyle(.borderlessButton)
-            .tint(Look.ink)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("看板、共享文件、置顶笔记、房间设置")
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 40)
     }
 
     @ViewBuilder

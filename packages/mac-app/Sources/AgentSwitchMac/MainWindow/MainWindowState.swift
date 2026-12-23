@@ -74,6 +74,9 @@ final class MainWindowState {
     var shownRoom: String?
     /// Its shared folder, once read: where the Files column opens on this page (user #1015).
     var shownRoomFolder: String?
+    /// Live models for Channels and Dispatch so MainBar renders the single merged room header & controls.
+    var roomsModel: RoomsModel?
+    var deskModel: RoomsModel?
 
     /// The status bar's right on Dispatch: how it stands.
     private(set) var deskStatus: [String] = []
@@ -123,6 +126,8 @@ final class MainWindowState {
         // The channel shown was the node before's (review #1070): nothing until the new node's page says.
         shownRoom = nil
         shownRoomFolder = nil
+        roomsModel = nil
+        deskModel = nil
     }
 
     // MARK: the bar's row

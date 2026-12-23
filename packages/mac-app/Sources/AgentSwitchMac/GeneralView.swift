@@ -3,176 +3,20 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-/// 通用: iPhone access, the default work dir, ports, login item, the first-run wizard, logs and data folders, runtime
-/// versions.
+/// General: app updates, Live Activity, power, launch behaviour, logs/data and runtime versions.
 struct GeneralView: View {
     @Environment(AppModel.self) private var model
     @Environment(SettingsNavigation.self) private var navigation
-    @Environment(\.interfaceLook) private var look
-    @State private var local = ""
-    @State private var remote = ""
-    @State private var opencode = ""
     /// On by default: the Dock icon opens the main window, Dispatch and Terminals (AgentSwitchApp registers the default).
     @AppStorage(DockPresence.alwaysShowKey) private var alwaysShowInDock = true
     @AppStorage(AppDelegate.quitWithoutAskingKey) private var quitWithoutAsking = false
     @AppStorage(LiveActivity.enabledKey) private var liveActivity = true
     @AppStorage(LiveActivity.soundKey) private var liveSound = true
     @AppStorage(SleepGuard.enabledKey) private var keepAwake = true
-    /// The interface's look (docs/ui-v0.md §8), this Mac's own; every window follows it at once (`followsWindow`).
-    @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
-    @AppStorage(AppTheme.key) private var themeRaw = ""
-    @AppStorage(CodeEditor.key) private var editor = CodeEditor.vscode.rawValue
-
-    private var themeBinding: Binding<AppTheme> {
-        Binding(
-            get: { AppTheme.load(themeRaw.isEmpty ? nil : themeRaw) },
-            set: { next in
-                themeRaw = next.rawValue
-                NotificationCenter.default.post(name: AppTheme.changed, object: nil)
-            }
-        )
-    }
-
-    private var draft: PortSettings? {
-        guard let l = Int(local), let r = Int(remote), let o = Int(opencode) else { return nil }
-        return PortSettings(local: l, remote: r, opencode: o)
-    }
 
     var body: some View {
         Form {
             ReleaseUpdateSection()
-            Section {
-                if look.isClassic {
-                    Picker("Appearance", selection: $appearance) {
-                        ForEach(InterfaceLook.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
-                    }
-                    .pickerStyle(.segmented)
-                    Picker("Theme", selection: themeBinding) {
-                        ForEach(AppTheme.allCases, id: \.self) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    // The conversation's text, a point at a time (docs/ui-v0.md §8 “字号调节”).
-                    LabeledContent("Text Size") {
-                        HStack(spacing: 8) {
-                            Text("A").font(.system(size: 11)).foregroundStyle(.secondary)
-                            Slider(value: Binding(get: { Double(TextScale.shared.step) }, set: { TextScale.shared.set(Int($0.rounded())) }),
-                                   in: Double(TextSize.steps.lowerBound)...Double(TextSize.steps.upperBound), step: 1)
-                                .frame(width: 170)
-                                .accessibilityLabel("Text Size")
-                            Text("A").font(.system(size: 17)).foregroundStyle(.secondary)
-                            Text(TextSize.label(prose: Double(Look.proseBase(InterfaceLook.load(appearance))), step: TextScale.shared.step))
-                                .monospacedDigit().foregroundStyle(.secondary).frame(width: 52, alignment: .trailing)
-                            Button("Reset") { TextScale.shared.set(0) }.disabled(TextScale.shared.step == 0)
-                        }
-                    }
-                } else {
-                    LabeledContent("Appearance") {
-                        PixelSegmentedSwitch(
-                            options: InterfaceLook.allCases.map { ($0.label, $0.rawValue) },
-                            selection: $appearance,
-                            segmentWidth: 90
-                        )
-                    }
-                    LabeledContent("Theme") {
-                        PixelSegmentedSwitch(
-                            options: AppTheme.allCases.map { ($0.label, $0) },
-                            selection: themeBinding,
-                            segmentWidth: 74
-                        )
-                    }
-                    LabeledContent("Text Size") {
-                        HStack(spacing: 8) {
-                            Text("A").font(.system(size: 10, design: .monospaced)).foregroundStyle(Look.faint).fixedSize()
-                            PixelTickSlider(
-                                range: TextSize.steps,
-                                value: Binding(get: { TextScale.shared.step }, set: { TextScale.shared.set($0) }),
-                                width: 112
-                            )
-                            Text("A").font(.system(size: 14, design: .monospaced)).foregroundStyle(Look.ink2).fixedSize()
-                            Text(TextSize.label(prose: Double(Look.proseBase(InterfaceLook.load(appearance))), step: TextScale.shared.step))
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .monospacedDigit().foregroundStyle(Look.ink2).frame(width: 56, alignment: .trailing)
-                            Button("Reset") { TextScale.shared.set(0) }.disabled(TextScale.shared.step == 0)
-                        }
-                        .fixedSize()
-                    }
-                }
-            } header: {
-                SectionLabel("Appearance")
-            } footer: {
-                Footer("Appearance 只换外观：图标、字体、按钮和提示的写法，功能、位置和快捷键不变，Pixel 是像素与字符的样子；Classic 是常见应用的样子，Theme 决定应用界面跟随系统、始终浅色或始终深色；原始终端画布保持暗色，网页本身由网站决定，Text Size 调整对话里文字的大小：消息、步骤、代码和回复框；侧栏、按钮和终端画面不变")
-            }
-
-            Section {
-                if look.isClassic {
-                    Picker("Open Folders In", selection: $editor) {
-                        ForEach(CodeEditor.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
-                    }
-                } else {
-                    LabeledContent("Open Folders In") {
-                        PixelDropdownMenu(
-                            options: CodeEditor.allCases.map { ($0.label, $0.rawValue) },
-                            selection: $editor,
-                            minWidth: 180
-                        )
-                    }
-                }
-                // Kept through a restart, an update and a quit (docs/terminal-v0.md §10, Mac 上的开关).
-                Toggle("Keep Terminals Running Through Updates", isOn: Binding(get: { model.holdTerminals }, set: { model.setHoldTerminals($0) }))
-                    .help("Agents in terminals keep running when the service restarts, the app updates or quits, and are taken up again when it starts; applies at the service's next start")
-                if let note = HoldTerminals.pendingNote(applied: model.holdApplied, chosen: model.holdTerminals, running: model.daemonState.isRunning) {
-                    HStack(spacing: 6) {
-                        StatusDot(level: .warning)
-                        Text(note).foregroundStyle(.secondary)
-                    }
-                }
-            } header: {
-                SectionLabel("Terminals")
-            } footer: {
-                Footer("终端的 Open in 按钮（每块的标题栏、列表里终端的右键菜单）用它打开 agent 当前的文件夹，另一个节点上的终端通过 Remote - SSH 打开，要先在 Nodes 里填写那个节点的 SSH Host")
-            }
-
-            Section {
-                Toggle("Allow iPhone", isOn: Binding(get: { model.remoteEnabled }, set: { model.setRemoteAccess($0) }))
-            } header: {
-                SectionLabel("iPhone")
-            } footer: {
-                Footer("关闭后 iPhone 无法连接或配对，已配对的设备保留，切换时服务将重启")
-            }
-
-            PushSection()
-
-            WorkDirSection()
-
-            TrustedFoldersSection()
-
-            Section {
-                portField("Local", $local, help: "供网页控制台和本应用使用")
-                portField("Remote", $remote, help: "供已配对的 iPhone 使用（HTTPS）")
-                portField("OpenCode", $opencode, help: "服务常驻使用的 OpenCode 实例")
-                ForEach(portProblems, id: \.self) { problem in
-                    HStack(spacing: 6) {
-                        StatusDot(level: .warning)
-                        Text(problem).foregroundStyle(.secondary)
-                    }
-                }
-            } header: {
-                SectionLabel("Ports")
-            } footer: {
-                HStack(alignment: .top, spacing: 8) {
-                    Footer("更改远程端口后，局域网内的 iPhone 自动发现新端口；在局域网外使用的 iPhone 需重新扫码")
-                    Button("Reset") { fill(.defaults) }
-                    if look.isClassic {
-                        Button("Save & Restart") { if let draft { save(draft) } }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!portProblems.isEmpty || draft == model.ports || model.portSave.busy)
-                    } else {
-                        Button("Save & Restart") { if let draft { save(draft) } }
-                            .buttonStyle(PixelSettingsButtonStyle(prominent: true))
-                            .disabled(!portProblems.isEmpty || draft == model.ports || model.portSave.busy)
-                    }
-                }
-            }
 
             Section {
                 Toggle("Show in Menu Bar", isOn: $liveActivity)
@@ -253,11 +97,204 @@ struct GeneralView: View {
             }
         }
         .settingsForm()
-        .onAppear { fill(model.ports) }
-        .onChange(of: model.ports) { _, ports in fill(ports) }
+    }
+
+    private func open(_ url: URL) {
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.open(url)
+        } else {
+            model.errorMessage = "\(model.shortPath(url)) 不存在"
+        }
+    }
+}
+
+/// Settings › Appearance: visual look (`Pixel` / `Classic`), theme (`System` / `Light` / `Dark`), and conversation text size.
+struct AppearanceSettingsView: View {
+    @Environment(\.interfaceLook) private var look
+    @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
+    @AppStorage(AppTheme.key) private var themeRaw = ""
+
+    private var themeBinding: Binding<AppTheme> {
+        Binding(
+            get: { AppTheme.load(themeRaw.isEmpty ? nil : themeRaw) },
+            set: { next in
+                themeRaw = next.rawValue
+                NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                if look.isClassic {
+                    Picker("Appearance", selection: $appearance) {
+                        ForEach(InterfaceLook.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("Theme", selection: themeBinding) {
+                        ForEach(AppTheme.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    LabeledContent("Text Size") {
+                        HStack(spacing: 8) {
+                            Text("A").font(.system(size: 11)).foregroundStyle(.secondary)
+                            Slider(value: Binding(get: { Double(TextScale.shared.step) }, set: { TextScale.shared.set(Int($0.rounded())) }),
+                                   in: Double(TextSize.steps.lowerBound)...Double(TextSize.steps.upperBound), step: 1)
+                                .frame(width: 170)
+                                .accessibilityLabel("Text Size")
+                            Text("A").font(.system(size: 17)).foregroundStyle(.secondary)
+                            Text(TextSize.label(prose: Double(Look.proseBase(InterfaceLook.load(appearance))), step: TextScale.shared.step))
+                                .monospacedDigit().foregroundStyle(.secondary).frame(width: 52, alignment: .trailing)
+                            Button("Reset") { TextScale.shared.set(0) }.disabled(TextScale.shared.step == 0)
+                        }
+                    }
+                } else {
+                    LabeledContent("Appearance") {
+                        PixelSegmentedSwitch(
+                            options: InterfaceLook.allCases.map { ($0.label, $0.rawValue) },
+                            selection: $appearance,
+                            segmentWidth: 90
+                        )
+                    }
+                    LabeledContent("Theme") {
+                        PixelSegmentedSwitch(
+                            options: AppTheme.allCases.map { ($0.label, $0) },
+                            selection: themeBinding,
+                            segmentWidth: 74
+                        )
+                    }
+                    LabeledContent("Text Size") {
+                        HStack(spacing: 8) {
+                            Text("A").font(.system(size: 10, design: .monospaced)).foregroundStyle(Look.faint).fixedSize()
+                            PixelTickSlider(
+                                range: TextSize.steps,
+                                value: Binding(get: { TextScale.shared.step }, set: { TextScale.shared.set($0) }),
+                                width: 112
+                            )
+                            Text("A").font(.system(size: 14, design: .monospaced)).foregroundStyle(Look.ink2).fixedSize()
+                            Text(TextSize.label(prose: Double(Look.proseBase(InterfaceLook.load(appearance))), step: TextScale.shared.step))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .monospacedDigit().foregroundStyle(Look.ink2).frame(width: 56, alignment: .trailing)
+                            Button("Reset") { TextScale.shared.set(0) }.disabled(TextScale.shared.step == 0)
+                        }
+                        .fixedSize()
+                    }
+                }
+            } header: {
+                SectionLabel("Appearance")
+            } footer: {
+                Footer("Appearance 只换外观：图标、字体、按钮和提示的写法，功能、位置和快捷键不变，Pixel 是像素与字符的样子；Classic 是常见应用的样子，Theme 决定应用界面跟随系统、始终浅色或始终深色；原始终端画布保持暗色，网页本身由网站决定，Text Size 调整对话里文字的大小：消息、步骤、代码和回复框；侧栏、按钮和终端画面不变")
+            }
+        }
+        .settingsForm()
+    }
+}
+
+/// Settings › Terminals: external code editor, update persistence, default work folder, and trusted folders.
+struct TerminalsSettingsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.interfaceLook) private var look
+    @AppStorage(CodeEditor.key) private var editor = CodeEditor.vscode.rawValue
+
+    var body: some View {
+        Form {
+            Section {
+                if look.isClassic {
+                    Picker("Open Folders In", selection: $editor) {
+                        ForEach(CodeEditor.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+                    }
+                } else {
+                    LabeledContent("Open Folders In") {
+                        PixelDropdownMenu(
+                            options: CodeEditor.allCases.map { ($0.label, $0.rawValue) },
+                            selection: $editor,
+                            minWidth: 180
+                        )
+                    }
+                }
+                // Kept through a restart, an update and a quit (docs/terminal-v0.md §10, Mac 上的开关).
+                Toggle("Keep Terminals Running Through Updates", isOn: Binding(get: { model.holdTerminals }, set: { model.setHoldTerminals($0) }))
+                    .help("Agents in terminals keep running when the service restarts, the app updates or quits, and are taken up again when it starts; applies at the service's next start")
+                if let note = HoldTerminals.pendingNote(applied: model.holdApplied, chosen: model.holdTerminals, running: model.daemonState.isRunning) {
+                    HStack(spacing: 6) {
+                        StatusDot(level: .warning)
+                        Text(note).foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                SectionLabel("Terminals")
+            } footer: {
+                Footer("终端的 Open in 按钮（每块的标题栏、列表里终端的右键菜单）用它打开 agent 当前的文件夹，另一个节点上的终端通过 Remote - SSH 打开，要先在 Nodes 里填写那个节点的 SSH Host")
+            }
+
+            WorkDirSection()
+
+            TrustedFoldersSection()
+        }
+        .settingsForm()
         .task(id: model.daemonReady) {
             if model.daemonReady { await model.control.loadWorkDir(model.client) }
         }
+    }
+}
+
+/// Settings › Network: remote iPhone access, push relay, and local/remote/OpenCode service ports.
+struct NetworkSettingsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.interfaceLook) private var look
+    @State private var local = ""
+    @State private var remote = ""
+    @State private var opencode = ""
+
+    private var draft: PortSettings? {
+        guard let l = Int(local), let r = Int(remote), let o = Int(opencode) else { return nil }
+        return PortSettings(local: l, remote: r, opencode: o)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Allow iPhone", isOn: Binding(get: { model.remoteEnabled }, set: { model.setRemoteAccess($0) }))
+            } header: {
+                SectionLabel("iPhone")
+            } footer: {
+                Footer("关闭后 iPhone 无法连接或配对，已配对的设备保留，切换时服务将重启")
+            }
+
+            PushSection()
+
+            Section {
+                portField("Local", $local, help: "供网页控制台和本应用使用")
+                portField("Remote", $remote, help: "供已配对的 iPhone 使用（HTTPS）")
+                portField("OpenCode", $opencode, help: "服务常驻使用的 OpenCode 实例")
+                ForEach(portProblems, id: \.self) { problem in
+                    HStack(spacing: 6) {
+                        StatusDot(level: .warning)
+                        Text(problem).foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                SectionLabel("Ports")
+            } footer: {
+                HStack(alignment: .top, spacing: 8) {
+                    Footer("更改远程端口后，局域网内的 iPhone 自动发现新端口；在局域网外使用的 iPhone 需重新扫码")
+                    Button("Reset") { fill(.defaults) }
+                    if look.isClassic {
+                        Button("Save & Restart") { if let draft { save(draft) } }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!portProblems.isEmpty || draft == model.ports || model.portSave.busy)
+                    } else {
+                        Button("Save & Restart") { if let draft { save(draft) } }
+                            .buttonStyle(PixelSettingsButtonStyle(prominent: true))
+                            .disabled(!portProblems.isEmpty || draft == model.ports || model.portSave.busy)
+                    }
+                }
+            }
+        }
+        .settingsForm()
+        .onAppear { fill(model.ports) }
+        .onChange(of: model.ports) { _, ports in fill(ports) }
     }
 
     private var portProblems: [String] { draft?.problems() ?? ["端口必须是数字"] }
@@ -291,14 +328,6 @@ struct GeneralView: View {
         local = String(p.local)
         remote = String(p.remote)
         opencode = String(p.opencode)
-    }
-
-    private func open(_ url: URL) {
-        if FileManager.default.fileExists(atPath: url.path) {
-            NSWorkspace.shared.open(url)
-        } else {
-            model.errorMessage = "\(model.shortPath(url)) 不存在"
-        }
     }
 }
 

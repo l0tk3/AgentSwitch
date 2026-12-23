@@ -88,6 +88,9 @@ public enum PixelIcon: String, CaseIterable, Sendable {
     case settingsChannels
     case settingsStorage
     case settingsDesk
+    case settingsAppearance
+    case settingsTerminals
+    case settingsNetwork
 
     // MARK: - 6 Agent CLI original pixel marks (11×11 monochrome)
     case agentClaude
@@ -1223,6 +1226,36 @@ public enum PixelIcon: String, CaseIterable, Sendable {
             ]
         case .settingsDesk:
             return PixelIcon.desk.rows
+        case .settingsAppearance:
+            return [
+                "...........",
+                "...#####...",
+                "..##::###..",
+                ".#::::####.",
+                ".#::::####.",
+                ".#::::####.",
+                ".#::::####.",
+                ".#::::####.",
+                "..##::###..",
+                "...#####...",
+                "...........",
+            ]
+        case .settingsTerminals:
+            return PixelIcon.terminalInline.rows
+        case .settingsNetwork:
+            return [
+                "...........",
+                "..#######..",
+                ".#.......#.",
+                "...#####...",
+                "..#.....#..",
+                "....###....",
+                ".....#.....",
+                "....:#:....",
+                ".....#.....",
+                "...#####...",
+                "...........",
+            ]
 
         // --- 6 Agent CLI original pixel marks (11×11 monochrome) ---
         case .agentClaude:
