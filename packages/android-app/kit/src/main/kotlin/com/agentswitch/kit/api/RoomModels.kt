@@ -344,9 +344,17 @@ data class RewindFile(
 
 /**
  * What was shown before files are put back: a yes is to these only. [member]: whose ([RoomSeat.member]); [rewound]: which
- * time it was taken back, as the Mac says it; null from a service before it (lead #4820).
+ * time it was taken back, as the Mac says it; null from a service before it (lead #4820). [seat]: it as the room had it
+ * when these were asked for, by which such a service's are told apart ([still]).
  */
-data class RewindPreview(val files: List<RewindFile>, val member: String? = null, val rewound: Long? = null)
+data class RewindPreview(val files: List<RewindFile>, val member: String? = null, val rewound: Long? = null, val seat: RoomSeat? = null) {
+    /**
+     * [now] is the one these were shown of, and not taken back again since (review #4868): come at the same time, in the
+     * same terminal, taken back the same time. An older service puts back what the last rewind undid, whichever was shown.
+     */
+    fun still(now: RoomSeat?): Boolean =
+        seat != null && now != null && now.joinedAt == seat.joinedAt && now.terminal == seat.terminal && now.rewound?.at == seat.rewound?.at
+}
 
 /** Where a message is on its way to a seat (§5). Dealt with, there is no receipt. */
 enum class RoomReceipt(val rawValue: String, val word: String, val tick: String) {

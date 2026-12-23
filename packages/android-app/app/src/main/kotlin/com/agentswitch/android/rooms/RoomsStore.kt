@@ -1054,7 +1054,7 @@ class RoomPageModel(
     suspend fun filesBack(api: AgentSwitchAPI?, drawn: Int, handle: String): com.agentswitch.kit.api.RewindPreview? {
         for (turn in 0..1) {
             var shown: com.agentswitch.kit.api.RewindPreview? = null
-            val done = ofThen(api, drawn) { shown = it.rewindFiles(handle, id, detail?.seat(handle)?.member) }
+            val done = ofThen(api, drawn) { val seat = detail?.seat(handle); shown = it.rewindFiles(handle, id, seat?.member).copy(seat = seat) }
             val nobodys = shown?.let { it.rewound != null && it.member == null } == true
             if (nobodys && drawn != round && !past) tell("群里有成员换了人或改了名，请重新打开")
             if (done != true) return null
@@ -1069,7 +1069,8 @@ class RoomPageModel(
     /**
      * The yes to what was [shown]: those files, that member's, from that time it was taken back (lead #4820). True: its
      * page is over, done or no longer so; false: it may be tried again. Shown by an older service, which says not whose
-     * they are, the room is read whole first: the Mac may be updated, and the name another's, since (lead #4860).
+     * they are, the room is read whole first: the Mac may be updated, and the name another's, since (lead #4860), or it was
+     * taken back again (review #4868).
      */
     suspend fun putFilesBack(api: AgentSwitchAPI?, drawn: Int, handle: String, shown: com.agentswitch.kit.api.RewindPreview, force: Boolean): Boolean {
         if (shown.member == null && drawn == round && api != null && !elsewhere()) {
@@ -1080,6 +1081,7 @@ class RoomPageModel(
             if (drawn != round) { tell("群里有成员换了人或改了名，请重新打开"); return true }
             if (!answered) { tell("没能确认群成员，文件没有动，稍后再试"); return false }
             if (detail?.seat(handle)?.member != null) { tell("这台 Mac 的服务刚更新过，文件没有动，请重新打开 Rewind Files"); return true }
+            if (!shown.still(detail?.seat(handle))) { tell("@$handle 又退回过或换了终端，文件没有动，请重新打开 Rewind Files"); return true }
         }
         return ofThen(api, drawn) { it.putRewindFiles(handle, id, force, shown.member, shown.rewound) } != false
     }

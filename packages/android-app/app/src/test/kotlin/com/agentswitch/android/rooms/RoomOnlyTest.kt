@@ -647,13 +647,18 @@ class RoomOnlyTest {
     /** Lead #4860: a card an older service opened: the room is read again before anything is put back. */
     @Test
     fun filesShownByAnOlderServiceGoBackOnlyOnceTheRoomIsReadAgain() = runBlocking {
-        val before = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
-        val shown = com.agentswitch.kit.api.RewindPreview(listOf(com.agentswitch.kit.api.RewindFile("m-7")))
-        for (now in listOf("old", "same", "another", "another time", "another terminal", "offline")) for (force in listOf(false, true)) {
-            val mac = Mac(100); val api = api(mac); mac.seats = before
+        fun back(at: Int, terminal: String = "t1") = """[{"handle":"web","terminal":"$terminal","joinedAt":1,"rewound":{"at":$at,"why":"recall","seq":2,"marked":true}}]"""
+        for (now in listOf("old", "same", "another", "another time", "another terminal", "offline", "again", "again, read", "again there", "moved")) for (force in listOf(false, true)) {
+            val mac = Mac(100, old = true); val api = api(mac); mac.seats = back(7)
             val model = RoomPageModel("r"); val told = mutableListOf<String>(); model.tell = { told += it }
             model.refresh(api); val drawn = model.round
+            val shown = model.filesBack(api, drawn, "web")!!
+            assertEquals(listOf("m-7"), shown.files.map { it.path }); assertNull(shown.member); assertNull(shown.rewound)
             when (now) {
+                // The same one, taken back again (review #4868): its own terminal is another then, and the files are others.
+                "again", "again, read" -> { mac.seats = back(8, "t2"); mac.rewound = 8; if (now != "again") { model.readWhole(); model.refresh(api); assertEquals(drawn, model.round) } }
+                "again there" -> { mac.seats = back(8); mac.rewound = 8 }
+                "moved" -> mac.seats = back(7, "t2")
                 "same" -> mac.seats = """[{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
                 "another" -> mac.seats = """[{"handle":"web","terminal":"t2","joinedAt":3,"member":"B"}]"""
                 "another time" -> mac.seats = """[{"handle":"web","terminal":"t1","joinedAt":3,"member":"B"}]"""
