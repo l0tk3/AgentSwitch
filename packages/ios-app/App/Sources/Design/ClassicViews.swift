@@ -138,7 +138,7 @@ enum ClassicAgent {
             path.addArc(center: p(0.5, 0.5), radius: s * 0.3, startAngle: .degrees(-20), endAngle: .degrees(290), clockwise: false)
             path.move(to: p(0.5, 0.5)); path.addLine(to: p(0.9, 0.1))
             path.move(to: p(0.1, 0.9)); path.addLine(to: p(0.29, 0.71))
-        case "agy":
+        case "agy", "antigravity":
             // A peak, and a smaller one standing in its opening.
             path.move(to: p(0.12, 0.88)); path.addLine(to: p(0.5, 0.12)); path.addLine(to: p(0.88, 0.88))
             path.move(to: p(0.36, 0.88)); path.addLine(to: p(0.5, 0.6)); path.addLine(to: p(0.64, 0.88))

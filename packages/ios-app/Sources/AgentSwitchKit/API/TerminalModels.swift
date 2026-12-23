@@ -513,10 +513,24 @@ public struct TerminalList: Decodable, Sendable, Hashable {
     public let effortDefaults: [String: String]
     /// Per agent with a Daybreak switch (Codex), how its new sessions start; an agent without one is not named.
     public let daybreak: [String: Bool]
+    /// Per agent, per profile that pays by a key: the models its address listed for the key and the one it names
+    /// (docs/profiles-v0.md §3.6, audit #4) — a new or running terminal under it chooses among those, not the agent's own.
+    public let profileModels: [String: [String: ProfileModelList]]
+
+    public struct ProfileModelList: Decodable, Sendable, Hashable {
+        public let models: [TerminalModelOption]
+        public let `default`: String?
+        public init(models: [TerminalModelOption], default: String? = nil) {
+            self.models = models
+            self.default = `default`
+        }
+    }
 
     public init(terminals: [TerminalInfo], agents: [String], models: [String: [TerminalModelOption]] = [:], defaults: [String: String] = [:],
-                efforts: [String: [String]] = [:], effortDefaults: [String: String] = [:], daybreak: [String: Bool] = [:]) {
+                efforts: [String: [String]] = [:], effortDefaults: [String: String] = [:], daybreak: [String: Bool] = [:],
+                profileModels: [String: [String: ProfileModelList]] = [:]) {
         self.daybreak = daybreak
+        self.profileModels = profileModels
         self.terminals = terminals
         self.agents = agents
         self.models = models
@@ -525,7 +539,7 @@ public struct TerminalList: Decodable, Sendable, Hashable {
         self.effortDefaults = effortDefaults
     }
 
-    private enum CodingKeys: String, CodingKey { case terminals, agents, models, defaults, efforts, effortDefaults, daybreak }
+    private enum CodingKeys: String, CodingKey { case terminals, agents, models, defaults, efforts, effortDefaults, daybreak, profileModels }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -536,13 +550,28 @@ public struct TerminalList: Decodable, Sendable, Hashable {
         efforts = (try? c.decodeIfPresent([String: [String]].self, forKey: .efforts)) ?? [:]
         effortDefaults = (try? c.decodeIfPresent([String: String].self, forKey: .effortDefaults)) ?? [:]
         daybreak = (try? c.decodeIfPresent([String: Bool].self, forKey: .daybreak)) ?? [:]
+        profileModels = (try? c.decodeIfPresent([String: [String: ProfileModelList]].self, forKey: .profileModels)) ?? [:]
+    }
+
+    /// The models to offer for `agent` under `profile` (nil means `"default"`): the keyed profile's own list when present and non-empty, else the agent's own.
+    public func offeredModels(for agent: String, profile: String? = nil) -> [TerminalModelOption] {
+        let pid = (profile?.isEmpty == false ? profile : nil) ?? "default"
+        if let keyed = profileModels[agent]?[pid], !keyed.models.isEmpty { return keyed.models }
+        return models[agent] ?? []
+    }
+
+    /// The default model name for `agent` under `profile` (nil means `"default"`): the keyed profile's own default when keyed, else the agent's default.
+    public func offeredDefault(for agent: String, profile: String? = nil) -> String? {
+        let pid = (profile?.isEmpty == false ? profile : nil) ?? "default"
+        if let keyed = profileModels[agent]?[pid] { return keyed.default }
+        return defaults[agent]
     }
 }
 
 /// What the model control under a terminal's reply box opens (docs/simple-view-v0.md §5.4): the agent's models where
 /// the Mac can set one for it — Claude Code by its own command, another where the terminal says so (`sets`: a Codex or
-/// an OpenCode behind its own server, pi) — else the agent's own picker on its own screen. The phone listed models for
-/// Claude Code alone until 2026-10-07 (user, of a Codex terminal: 手机上怎么还是不能选模型).
+/// an OpenCode behind its own server, pi, grok, agy) — else the agent's own picker on its own screen. The phone listed
+/// models for Claude Code alone until 2026-10-07 (user, of a Codex terminal: 手机上怎么还是不能选模型).
 public enum TerminalModelMenu: Equatable, Sendable {
     /// The terminal has ended.
     case ended
@@ -553,17 +582,27 @@ public enum TerminalModelMenu: Equatable, Sendable {
     /// Its own picker, in the terminal view.
     case picker
 
+    /// Agents the service can set a model/effort for directly when `TerminalInfo.sets` is nil (aligned with Mac `setsDirectly`, audit #18).
+    public static func setsDirectly(_ harness: String) -> Bool {
+        ["claude-code", "pi", "opencode", "codex", "grok", "agy"].contains(harness)
+    }
+
+    /// Agents whose sessions can be forked when already open elsewhere (aligned with Daemon `FORKS`, audit #5).
+    public static func canFork(_ harness: String) -> Bool {
+        ["claude-code", "codex", "pi", "grok"].contains(harness)
+    }
+
     public static func offer(harness: String, sets: Bool?, exited: Bool, resting: Bool, options: [TerminalModelOption], daybreak: Bool?) -> TerminalModelMenu {
         if exited { return .ended }
         let offered = TerminalDaybreak.offered(options, on: daybreak)
-        guard sets ?? (harness == "claude-code"), !offered.isEmpty else { return .picker }
+        guard sets ?? setsDirectly(harness), !offered.isEmpty else { return .picker }
         return resting ? .models(offered) : .busy
     }
 
     /// Whether its level is chosen on the slider here, and when: Claude Code takes one while it works too (the next
     /// request of the turn runs at it), the others only at rest. Nil: not from here.
     public static func levelTakenWhileWorking(harness: String, sets: Bool?) -> Bool? {
-        guard sets ?? (harness == "claude-code") else { return nil }
+        guard sets ?? setsDirectly(harness) else { return nil }
         return harness == "claude-code"
     }
 }

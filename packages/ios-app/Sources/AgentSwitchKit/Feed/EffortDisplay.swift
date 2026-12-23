@@ -28,25 +28,35 @@ public enum EffortDisplay {
     /// The levels a terminal of this agent may be started at with this model chosen (nil or empty: none chosen, the
     /// agent's default model). Empty: nothing to choose — the model takes no level, the Mac does not list any, or (OpenCode)
     /// a variant needs its model chosen first.
-    public static func levels(_ list: TerminalList?, harness: String, model: String?) -> [String] {
+    public static func levels(_ list: TerminalList?, harness: String, model: String?, profile: String? = nil) -> [String] {
         guard let list else { return [] }
         guard let model, !model.isEmpty else { return list.efforts[harness] ?? [] }
-        return list.models[harness]?.first { $0.id == model }?.efforts ?? []
+        return list.offeredModels(for: harness, profile: profile).first { $0.id == model }?.efforts ?? []
     }
 
     /// The levels of the model a running terminal is on: the listed model that is it (by id, or by the name people
     /// read), else the agent's default model's.
-    public static func levels(_ list: TerminalList?, harness: String, current model: String?) -> [String] {
+    public static func levels(_ list: TerminalList?, harness: String, current model: String?, profile: String? = nil) -> [String] {
         guard let list else { return [] }
-        if let option = list.models[harness]?.first(where: { RecordDisplay.isCurrent($0, model: model) }), let own = option.efforts { return own }
+        if let option = list.offeredModels(for: harness, profile: profile).first(where: { RecordDisplay.isCurrent($0, model: model) }), let own = option.efforts { return own }
         return list.efforts[harness] ?? []
     }
 
     /// What "default" is, when the agent says: the chosen model's own, else (none chosen) the agent's default model's.
-    public static func defaultLevel(_ list: TerminalList?, harness: String, model: String?) -> String? {
+    public static func defaultLevel(_ list: TerminalList?, harness: String, model: String?, profile: String? = nil) -> String? {
         guard let list else { return nil }
         guard let model, !model.isEmpty else { return list.effortDefaults[harness] }
-        return list.models[harness]?.first { $0.id == model }?.defaultEffort
+        return list.offeredModels(for: harness, profile: profile).first { $0.id == model }?.defaultEffort
+    }
+
+    /// Whether changing the thinking level also persists as the default for new sessions (aligned with Mac `TerminalRecordPane`, audit #18).
+    public static func persistenceNote(_ harness: String) -> String? {
+        switch harness {
+        case "claude-code": "会记成这个模型的默认；Max 只用于这一次。"
+        case "grok": "Grok 会把它记成新会话的默认。"
+        case "agy": "Antigravity 会把它记成新会话的默认。"
+        default: nil
+        }
     }
 
     /// The level kept when the model changes: the one chosen if the new model takes it, else none (its default).

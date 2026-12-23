@@ -129,10 +129,13 @@ public struct ScreenChoices: Decodable, Hashable, Sendable {
     public struct Option: Decodable, Hashable, Sendable {
         public let label: String
         public let detail: String?
+        /// The key the agent expects for this option (e.g. `"0"` for agy's skip rating), when not 1-based index.
+        public let key: String?
 
-        public init(label: String, detail: String? = nil) {
+        public init(label: String, detail: String? = nil, key: String? = nil) {
             self.label = label
             self.detail = detail
+            self.key = key
         }
     }
 

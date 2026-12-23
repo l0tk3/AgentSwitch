@@ -37,7 +37,8 @@ struct NewTerminalSheet: View {
         let store = model.terminals
         let installed = Set(store.list?.agents ?? [])
         // Codex: the models that run as its new sessions start (its Daybreak switch, docs/simple-view-v0.md §5.8).
-        let models = TerminalDaybreak.offered(store.list?.models[agent] ?? [], on: store.list?.daybreak[agent])
+        // Per-profile models (audit #4): a keyed profile (including Default with an API Key) offers its own model list.
+        let models = TerminalDaybreak.offered(store.list?.offeredModels(for: agent, profile: effectiveProfile) ?? [], on: store.list?.daybreak[agent])
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.xl) {
@@ -104,7 +105,7 @@ struct NewTerminalSheet: View {
                         // On a line, the model's stops lowest first; none chosen is the model's own default (the
                         // knob resting there hollow), and `Default` puts a choice back.
                         EffortPicker(levels: levels, level: effortId.isEmpty ? nil : effortId,
-                                     fallback: EffortDisplay.defaultLevel(model.terminals.list, harness: agent, model: modelId),
+                                     fallback: EffortDisplay.defaultLevel(model.terminals.list, harness: agent, model: modelId, profile: effectiveProfile),
                                      choose: { effortId = $0 }, reset: { effortId = "" }) { SectionLabel(EffortDisplay.word(agent)) }
                     }
                     VStack(alignment: .leading, spacing: Theme.Space.s) {
@@ -214,7 +215,8 @@ struct NewTerminalSheet: View {
             }
             .onChange(of: folder) { TerminalFolders().keep(folder, of: mac) }
             .onChange(of: model.rooms.turn.ticket) { dismiss() }
-            .onChange(of: agent) { modelId = ""; effortId = "" }
+            .onChange(of: agent) { profileId = ""; modelId = ""; effortId = "" }
+            .onChange(of: profileId) { modelId = ""; effortId = "" }
             // Another model may not take the level chosen: then its own default.
             .onChange(of: modelId) { effortId = EffortDisplay.kept(effortId, in: levels) }
             .pixelBox(isPresented: $confirmBypass) {
@@ -226,11 +228,11 @@ struct NewTerminalSheet: View {
 
     /// `Default`, and what it is today when the Mac knows (`Default · Opus 5.5`).
     private var defaultLabel: String {
-        model.terminals.list?.defaults[agent].map { "Default · \($0)" } ?? "Default"
+        model.terminals.list?.offeredDefault(for: agent, profile: effectiveProfile).map { "Default · \($0)" } ?? "Default"
     }
 
     /// The levels the chosen model takes (none chosen: the agent's default model's).
-    private var levels: [String] { EffortDisplay.levels(model.terminals.list, harness: agent, model: modelId) }
+    private var levels: [String] { EffortDisplay.levels(model.terminals.list, harness: agent, model: modelId, profile: effectiveProfile) }
 
 
     /// What bypass leaves in force, said before it is chosen (here and when a bypass session is continued).
@@ -267,6 +269,9 @@ struct NewTerminalSheet: View {
         guard let choices = model.terminals.profiles[agent], choices.several else { return nil }
         return (choices.profiles.first { $0.id == profileId } ?? choices.offered)?.id
     }
+
+    /// The effective profile id for looking up per-profile models (`"default"` when only Default exists).
+    private var effectiveProfile: String { chosenProfile ?? "default" }
 
     private var asked: FolderTrust.Asked { .init(agent: agent, folder: folder) }
 

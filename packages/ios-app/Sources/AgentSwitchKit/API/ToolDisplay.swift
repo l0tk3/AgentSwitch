@@ -27,11 +27,11 @@ public enum ToolDisplay {
     }
 
     private static let words: [String: String] = [
-        "bash": "Run", "shell": "Run", "commandexecution": "Run", "exec_command": "Run", "local_shell": "Run",
-        "read": "Read", "view": "Read", "notebookread": "Read",
-        "write": "Edit", "edit": "Edit", "multiedit": "Edit", "filechange": "Edit", "apply_patch": "Edit", "patch": "Edit", "notebookedit": "Edit",
-        "grep": "Search", "glob": "Search", "list": "Search", "ls": "Search",
-        "webfetch": "Web", "websearch": "Web", "web_search": "Web",
+        "bash": "Run", "shell": "Run", "commandexecution": "Run", "exec_command": "Run", "local_shell": "Run", "run_command": "Run",
+        "read": "Read", "view": "Read", "view_file": "Read", "notebookread": "Read",
+        "write": "Edit", "write_to_file": "Edit", "edit": "Edit", "multiedit": "Edit", "filechange": "Edit", "apply_patch": "Edit", "patch": "Edit", "notebookedit": "Edit", "replace_file_content": "Edit", "multi_replace_file_content": "Edit",
+        "grep": "Search", "grep_search": "Search", "glob": "Search", "find_by_name": "Search", "list": "Search", "ls": "Search", "list_dir": "Search",
+        "webfetch": "Web", "websearch": "Web", "web_search": "Web", "search_web": "Web", "read_url_content": "Web",
         "task": "Agents", "agent": "Agents", "subagent": "Agents",
         "todowrite": "Plan", "update_plan": "Plan", "skill": "Skill", "askuserquestion": "Answer",
         // Not a tool: what a terminal is doing while its agent compacts its context (docs/simple-view-v0.md §5.7).
@@ -39,11 +39,11 @@ public enum ToolDisplay {
     ]
 
     private static let verbs: [String: String] = [
-        "Bash": "运行", "bash": "运行", "shell": "运行", "commandExecution": "运行",
-        "Read": "读取", "read": "读取", "Write": "写入", "write": "写入",
-        "Edit": "修改", "MultiEdit": "修改", "edit": "修改", "fileChange": "修改", "apply_patch": "修改", "patch": "修改",
-        "NotebookEdit": "修改笔记本", "Grep": "搜索", "grep": "搜索", "Glob": "查找文件", "glob": "查找文件", "list": "列出目录",
-        "WebFetch": "打开网页", "webfetch": "打开网页", "WebSearch": "网页搜索", "webSearch": "网页搜索", "websearch": "网页搜索",
+        "Bash": "运行", "bash": "运行", "shell": "运行", "commandExecution": "运行", "run_command": "运行",
+        "Read": "读取", "read": "读取", "view_file": "读取", "Write": "写入", "write": "写入", "write_to_file": "写入",
+        "Edit": "修改", "MultiEdit": "修改", "edit": "修改", "fileChange": "修改", "apply_patch": "修改", "patch": "修改", "replace_file_content": "修改", "multi_replace_file_content": "修改",
+        "NotebookEdit": "修改笔记本", "Grep": "搜索", "grep": "搜索", "grep_search": "搜索", "Glob": "查找文件", "glob": "查找文件", "find_by_name": "查找文件", "list": "列出目录", "list_dir": "列出目录",
+        "WebFetch": "打开网页", "webfetch": "打开网页", "read_url_content": "打开网页", "WebSearch": "网页搜索", "webSearch": "网页搜索", "websearch": "网页搜索", "search_web": "网页搜索",
         "Task": "子任务", "Agent": "子任务", "task": "子任务", "subagent": "子任务",
         "TodoWrite": "更新计划", "todowrite": "更新计划", "update_plan": "更新计划", "Skill": "使用技能", "skill": "使用技能",
         "Compact": "压缩上下文", "compact": "压缩上下文",

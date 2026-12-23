@@ -671,14 +671,14 @@ struct TerminalPage: View {
     /// Code; another where the terminal says so). The others choose theirs on their screen.
     private var slidesEffort: Bool {
         TerminalModelMenu.levelTakenWhileWorking(harness: page.harness, sets: listed.sets) != nil && page.status != .exited
-            && !EffortDisplay.levels(model.terminals.list, harness: page.harness, current: currentModel).isEmpty
+            && !EffortDisplay.levels(model.terminals.list, harness: page.harness, current: currentModel, profile: listed.profile?.id).isEmpty
     }
 
     /// How hard it thinks, and a slider to change it (2026-10-07, user: 思考强度改成滑块调节): it takes a new level
     /// while it works too (the next request of the turn runs at it), not while it waits for an answer.
     @ViewBuilder private var effortButton: some View {
         if slidesEffort {
-            let levels = EffortDisplay.levels(model.terminals.list, harness: page.harness, current: currentModel)
+            let levels = EffortDisplay.levels(model.terminals.list, harness: page.harness, current: currentModel, profile: listed.profile?.id)
             let answering = page.status == .waiting || !page.permissions.isEmpty
             // Claude Code takes a level while it works; the others only at rest.
             let whileWorking = TerminalModelMenu.levelTakenWhileWorking(harness: page.harness, sets: listed.sets) ?? false
@@ -698,7 +698,7 @@ struct TerminalPage: View {
             .accessibilityLabel(EffortDisplay.word(page.harness).lowercased())
             .popover(isPresented: $choosingEffort, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
                 EffortPicker(levels: levels, level: currentEffort, enabled: locked == nil,
-                             note: locked,
+                             note: locked ?? EffortDisplay.persistenceNote(page.harness),
                              choose: { level in Task { await page.setEffort(level) } }) {
                     LookWord(EffortDisplay.word(page.harness)).mono(13, weight: .semibold).foregroundStyle(Theme.ink)
                 }
@@ -716,7 +716,7 @@ struct TerminalPage: View {
     /// Why the model it is on cannot run as the switch stands (nil: it can, or there is no switch).
     private var daybreakClash: String? {
         guard let on = daybreak, page.status != .exited else { return nil }
-        let option = (model.terminals.list?.models[page.harness] ?? []).first { RecordDisplay.isCurrent($0, model: currentModel) }
+        let option = (model.terminals.list?.offeredModels(for: page.harness, profile: listed.profile?.id) ?? []).first { RecordDisplay.isCurrent($0, model: currentModel) }
         return TerminalDaybreak.clash(model: option, on: on, name: currentModel.map(ModelName.display))
     }
 
@@ -759,7 +759,7 @@ struct TerminalPage: View {
         let resting = page.status == .idle && page.permissions.isEmpty
         let word = EffortDisplay.word(page.harness)
         let offer = TerminalModelMenu.offer(harness: page.harness, sets: listed.sets, exited: page.status == .exited, resting: resting,
-                                            options: model.terminals.list?.models[page.harness] ?? [], daybreak: daybreak)
+                                            options: model.terminals.list?.offeredModels(for: page.harness, profile: listed.profile?.id) ?? [], daybreak: daybreak)
         return Menu {
             switch offer {
             case .ended:

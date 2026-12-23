@@ -115,6 +115,46 @@ final class RoomClearTests: XCTestCase {
         XCTAssertNil(RoomAsking([m.asDeleted()], kind: nil, in: read, clearedUpTo: nil, call: call))
     }
 
+    /// Audit #17: `agy` sessions cannot rewind yet, so recall is excluded when only `agy` seats are affected.
+    func testRecallExcludesAgySeats() throws {
+        let agyRoom = """
+        {"room":{"id":"r","name":"Agy Room","lastSeq":4},
+         "seats":[
+           {"handle":"you","kind":"user"},
+           {"handle":"a1","kind":"session","card":{"agent":"agy","cwd":"/w"}},
+           {"handle":"c1","kind":"session","card":{"agent":"claude-code","cwd":"/w"}}
+         ],
+         "messages":[
+           {"seq":1,"from":"you","to":["a1"],"text":"hi agy"},
+           {"seq":2,"from":"a1","to":["you"],"text":"from agy"},
+           {"seq":3,"from":"a1","to":["c1"],"text":"agy to claude"},
+           {"seq":4,"from":"you","text":"read only by agy"}
+         ],
+         "receipts":{"1":{"a1":"delivered"},"3":{"c1":"delivered"}},
+         "reads":{"4":["a1"]}}
+        """
+        let d = try detail(agyRoom)
+        let by = Dictionary(uniqueKeysWithValues: d.messages.map { ($0.seq, $0) })
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[1]!]), [])
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[2]!]), [])
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[3]!]), ["c1"])
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[4]!]), [])
+        XCTAssertFalse(RoomPicks.offers(.recall, [by[1]!], in: d))
+        XCTAssertFalse(RoomPicks.offers(.recall, [by[2]!], in: d))
+        XCTAssertFalse(RoomPicks.offers(.recall, [by[4]!], in: d))
+        XCTAssertTrue(RoomPicks.offers(.recall, [by[3]!], in: d))
+
+        let agyOnlyRoom = """
+        {"room":{"id":"r2","name":"Agy Only","lastSeq":2},
+         "seats":[{"handle":"you","kind":"user"},{"handle":"a1","kind":"session","card":{"agent":"agy","cwd":"/w"}}],
+         "messages":[{"seq":1,"from":"a1","to":["you"],"text":"hi"}]}
+        """
+        let d2 = try detail(agyOnlyRoom)
+        XCTAssertFalse(RoomPicks.offers(.recall, d2.messages, unseen: 5, in: d2), "no rewindable seat in room")
+        let call = MacCall(api(Mac()), turn: MacTurn())
+        XCTAssertEqual(RoomAsking([by[1]!], kind: nil, in: d, clearedUpTo: nil, call: call)?.offers, [.delete, .tell])
+    }
+
     func testNoMoreThanTheServiceTakesAndNoneThatAreGone() {
         var shown = (1...202).map { RoomMessage(seq: $0, from: "web", text: "m") }
         var picks = RoomPicks(1)

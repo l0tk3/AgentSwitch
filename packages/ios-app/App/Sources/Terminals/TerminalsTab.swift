@@ -269,9 +269,15 @@ struct TerminalsTab: View {
                                    .init(label: "Bypass", role: .primary) { Task { await goOn(r) } }])
             }
             .pixelBox(item: $elsewhere) { e in
-                PixelBox(head: "In Use", tone: .amber,
-                         message: "「\(e.resuming.session.displayTitle)」正在 \(e.app) 中运行。同一会话同时只能由一个程序写入。请先在 \(e.app) 中退出，或创建分支：新会话包含全部历史，原会话保持不变。",
-                         actions: [.init(label: "Fork", role: .primary) { Task { await goOn(Resuming(session: e.resuming.session, going: e.resuming.going.forked())) } }])
+                let canFork = TerminalModelMenu.canFork(e.resuming.session.harness)
+                return PixelBox(head: "In Use", tone: .amber,
+                                message: canFork
+                                    ? "「\(e.resuming.session.displayTitle)」正在 \(e.app) 中运行。同一会话同时只能由一个程序写入。请先在 \(e.app) 中退出，或创建分支：新会话包含全部历史，原会话保持不变。"
+                                    : "「\(e.resuming.session.displayTitle)」正在 \(e.app) 中运行。同一会话同时只能由一个程序写入。请先在 \(e.app) 中退出后再继续。",
+                                cancel: canFork ? "Cancel" : "OK",
+                                actions: canFork
+                                    ? [.init(label: "Fork", role: .primary) { Task { await goOn(Resuming(session: e.resuming.session, going: e.resuming.going.forked())) } }]
+                                    : [])
             }
     }
 

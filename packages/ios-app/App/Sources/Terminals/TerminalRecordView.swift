@@ -108,13 +108,13 @@ struct TerminalRecordView: View {
                     }
                     // A list of its own on its screen (Codex's `/model`, a question of its own): the same rows here.
                     if let choices = page.choices, page.permissions.isEmpty {
-                        choiceCard(said: choices.said, rows: choices.options.map { ($0.label, $0.detail) }, selected: choices.selected,
+                        choiceCard(said: choices.said, rows: choices.options.map { ($0.label, $0.detail, $0.key) }, selected: choices.selected,
                                    foot: "这是它自己屏幕上的列表：点一行，等于在终端里选中并回车。") { pick in Task { await page.choose(pick) } }
                     } else if prompting { promptCard }
                     else if !working && page.permissions.isEmpty {
                         // What its last message asks, with the answers it offers (Codex): one of them as your reply.
                         ForEach(Array(RecordQuestion.open(items: record.items, sent: page.sent).enumerated()), id: \.offset) { _, question in
-                            choiceCard(said: ScreenChoices.said(title: question.title, text: nil), rows: question.options.map { ($0, nil) }, selected: nil,
+                            choiceCard(said: ScreenChoices.said(title: question.title, text: nil), rows: question.options.map { ($0, nil, nil) }, selected: nil,
                                        foot: "点一个作为回复发出；也可以在下面自己写。") { pick in Task { _ = await page.send(question.options[pick], sealed: false) } }
                         }
                     }
@@ -179,7 +179,7 @@ struct TerminalRecordView: View {
     }
 
     /// Rows to take one of: a list the agent's own screen shows, or the answers its last message offers.
-    private func choiceCard(said: [ScreenChoices.Line], rows: [(label: String, detail: String?)], selected: Int?, foot: String, take: @escaping (Int) -> Void) -> some View {
+    private func choiceCard(said: [ScreenChoices.Line], rows: [(label: String, detail: String?, key: String?)], selected: Int?, foot: String, take: @escaping (Int) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             // What is asked: the question, and with a list off the agent's screen whatever else it says there (which
             // folder, what trusting it allows — docs/simple-view-v0.md §5.17).
@@ -198,7 +198,7 @@ struct TerminalRecordView: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     Button { take(index) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text("\(index + 1)").mono(12, weight: .medium).foregroundStyle(index == selected ? Theme.signal : Color.secondary).frame(width: 20, alignment: .trailing)
+                            Text(row.key ?? "\(index + 1)").mono(12, weight: .medium).foregroundStyle(index == selected ? Theme.signal : Color.secondary).frame(width: 20, alignment: .trailing)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(row.label).font(.subheadline).foregroundStyle(.primary).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                                 if let detail = row.detail, !detail.isEmpty {

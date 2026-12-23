@@ -396,18 +396,79 @@ final class RecordTests: XCTestCase {
         XCTAssertEqual(offer("codex", sets: false, codex), .picker)
         XCTAssertEqual(offer("codex", sets: true, []), .picker)   // its list was not read: nothing to choose from here
         XCTAssertEqual(offer("codex", sets: true, exited: true, codex), .ended)
-        // A Mac that does not say: Claude Code alone, as before.
+        // A Mac that does not say (`sets == nil`): aligns with Mac `setsDirectly` across all direct-setting agents, and falls back to picker for unknown ones.
         XCTAssertEqual(offer("claude-code", sets: nil, [also]), .models([also]))
-        XCTAssertEqual(offer("codex", sets: nil, codex), .picker)
+        XCTAssertEqual(offer("codex", sets: nil, codex), .models(codex))
+        XCTAssertEqual(offer("agy", sets: nil, [also]), .models([also]))
+        XCTAssertEqual(offer("unknown-agent", sets: nil, [also]), .picker)
         XCTAssertEqual(offer("opencode", sets: true, [also]), .models([also]))
         // The level: from here for the same agents; while it works only Claude Code.
         XCTAssertEqual(TerminalModelMenu.levelTakenWhileWorking(harness: "claude-code", sets: nil), true)
         XCTAssertEqual(TerminalModelMenu.levelTakenWhileWorking(harness: "codex", sets: true), false)
-        XCTAssertNil(TerminalModelMenu.levelTakenWhileWorking(harness: "codex", sets: nil))
+        XCTAssertEqual(TerminalModelMenu.levelTakenWhileWorking(harness: "codex", sets: nil), false)
+        XCTAssertEqual(TerminalModelMenu.levelTakenWhileWorking(harness: "agy", sets: nil), false)
+        XCTAssertNil(TerminalModelMenu.levelTakenWhileWorking(harness: "unknown-agent", sets: nil))
         XCTAssertNil(TerminalModelMenu.levelTakenWhileWorking(harness: "codex", sets: false))
+        // Forkability when a session is open elsewhere (audit #5): agy & opencode cannot fork.
+        XCTAssertTrue(TerminalModelMenu.canFork("claude-code"))
+        XCTAssertTrue(TerminalModelMenu.canFork("codex"))
+        XCTAssertTrue(TerminalModelMenu.canFork("pi"))
+        XCTAssertTrue(TerminalModelMenu.canFork("grok"))
+        XCTAssertFalse(TerminalModelMenu.canFork("agy"))
+        XCTAssertFalse(TerminalModelMenu.canFork("opencode"))
         let info = try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"t1","harness":"codex","cwd":"/w","name":"a","status":"idle","createdAt":1,"sets":true}"#.utf8))
         XCTAssertEqual(info.sets, true)
         XCTAssertNil(try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"t1","harness":"codex","cwd":"/w","name":"a","status":"idle","createdAt":1}"#.utf8)).sets)
+    }
+
+    func testAgyProfileModelsOptionKeyToolsAndEffortNote() throws {
+        // profileModels decoded for both Default (with API key) and named keyed profiles.
+        let json = #"""
+        {"terminals":[],"agents":["agy"],"models":{"agy":[{"id":"google-login-model","name":"Google Login"}]},
+         "defaults":{"agy":"Google Login"},
+         "profileModels":{"agy":{
+           "default":{"models":[{"id":"gemini-4-neon-high","name":"gemini-4-neon-high"}],"default":"gemini-4-neon-high"},
+           "k1":{"models":[{"id":"gemini-4-carbon-high","name":"gemini-4-carbon-high"}]}
+         }}}
+        """#
+        let list = try JSONDecoder().decode(TerminalList.self, from: Data(json.utf8))
+        XCTAssertEqual(list.offeredModels(for: "agy").map(\.id), ["gemini-4-neon-high"])
+        XCTAssertEqual(list.offeredDefault(for: "agy"), "gemini-4-neon-high")
+        XCTAssertEqual(list.offeredModels(for: "agy", profile: "k1").map(\.id), ["gemini-4-carbon-high"])
+        XCTAssertNil(list.offeredDefault(for: "agy", profile: "k1"))
+        XCTAssertEqual(list.offeredModels(for: "agy", profile: "sub").map(\.id), ["google-login-model"])
+        XCTAssertEqual(list.offeredDefault(for: "agy", profile: "sub"), "Google Login")
+
+        // Option.key decoded for agy bottom rating skip ("0").
+        let choices = try JSONDecoder().decode(ScreenChoices.self, from: Data(#"{"title":"Rate","options":[{"label":"跳过","key":"0"}],"selected":0}"#.utf8))
+        XCTAssertEqual(choices.options.first?.key, "0")
+
+        // Agy tool name normalization in both RecordDisplay.coarseKind and ToolDisplay.
+        XCTAssertEqual(RecordDisplay.coarseKind("run_command"), .run)
+        XCTAssertEqual(RecordDisplay.coarseKind("view_file"), .read)
+        XCTAssertEqual(RecordDisplay.coarseKind("write_to_file"), .write)
+        XCTAssertEqual(RecordDisplay.coarseKind("replace_file_content"), .edit)
+        XCTAssertEqual(RecordDisplay.coarseKind("grep_search"), .search)
+        XCTAssertEqual(RecordDisplay.coarseKind("find_by_name"), .search)
+        XCTAssertEqual(RecordDisplay.coarseKind("list_dir"), .list)
+        XCTAssertEqual(RecordDisplay.coarseKind("search_web"), .web)
+        XCTAssertEqual(RecordDisplay.coarseKind("read_url_content"), .web)
+        XCTAssertEqual(ToolDisplay.label("run_command"), "运行")
+        XCTAssertEqual(ToolDisplay.word("run_command"), "Run")
+        XCTAssertEqual(ToolDisplay.label("view_file"), "读取")
+        XCTAssertEqual(ToolDisplay.label("write_to_file"), "写入")
+        XCTAssertEqual(ToolDisplay.label("replace_file_content"), "修改")
+        XCTAssertEqual(ToolDisplay.label("grep_search"), "搜索")
+        XCTAssertEqual(ToolDisplay.label("find_by_name"), "查找文件")
+        XCTAssertEqual(ToolDisplay.label("list_dir"), "列出目录")
+        XCTAssertEqual(ToolDisplay.label("search_web"), "网页搜索")
+        XCTAssertEqual(ToolDisplay.label("read_url_content"), "打开网页")
+
+        // Effort persistence wording aligned with Mac.
+        XCTAssertEqual(EffortDisplay.persistenceNote("agy"), "Antigravity 会把它记成新会话的默认。")
+        XCTAssertEqual(EffortDisplay.persistenceNote("grok"), "Grok 会把它记成新会话的默认。")
+        XCTAssertEqual(EffortDisplay.persistenceNote("claude-code"), "会记成这个模型的默认；Max 只用于这一次。")
+        XCTAssertNil(EffortDisplay.persistenceNote("codex"))
     }
 
     // MARK: the profile a terminal runs under, and its colour (docs/profiles-v0.md §3.2)

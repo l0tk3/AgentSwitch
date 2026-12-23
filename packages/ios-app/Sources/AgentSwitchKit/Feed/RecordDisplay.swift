@@ -203,16 +203,16 @@ public enum RecordDisplay {
         return (plan.filter { $0.state == .done }.count, plan.count, now?.text ?? "")
     }
 
-    /// A tool's kind by its name alone, for a record read coarsely (OpenCode, pi, an older Mac).
+    /// A tool's kind by its name alone, for a record read coarsely (OpenCode, pi, agy, an older Mac).
     public static func coarseKind(_ tool: String) -> RecordStep.Kind {
         switch tool.lowercased() {
-        case "read", "view", "cat", "notebookread": .read
-        case "grep", "glob", "search", "find", "rg": .search
-        case "ls", "list": .list
-        case "bash", "shell", "exec", "run", "local_shell", "exec_command", "commandexecution": .run
-        case "edit", "multiedit", "patch", "apply_patch", "notebookedit", "filechange": .edit
-        case "write": .write
-        case "webfetch", "websearch", "web_search", "fetch": .web
+        case "read", "view", "view_file", "cat", "notebookread": .read
+        case "grep", "grep_search", "glob", "search", "find", "find_by_name", "rg": .search
+        case "ls", "list", "list_dir": .list
+        case "bash", "shell", "exec", "run", "run_command", "local_shell", "exec_command", "commandexecution": .run
+        case "edit", "multiedit", "patch", "apply_patch", "notebookedit", "filechange", "replace_file_content", "multi_replace_file_content": .edit
+        case "write", "write_to_file": .write
+        case "webfetch", "websearch", "web_search", "search_web", "read_url_content", "fetch": .web
         case "task", "agent": .agent
         case "todowrite", "todoread", "update_plan": .todo
         default: .tool
