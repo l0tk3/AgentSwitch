@@ -252,6 +252,17 @@ describe("several messages at once (user #4561)", () => {
     expect((await numbers("")).seqs).toEqual([mine]);
   });
 
+  it("one member's without the deleted ones, a page full of those that stand (`live`, user #4907)", async () => {
+    const { store, room, api, call } = made();
+    const said = Array.from({ length: 12 }, (_, i) => store.post(room.id, { from: api, text: `n${i}`, to: [], expects: "none" }).seq);
+    store.deleteMessages(room.id, said.slice(4, 11));
+    const page = async (q: string) => { const r = await call("GET", `/rooms/${room.id}/messages?${q}`); return [r.status, (r.body as unknown as { messages?: { seq: number }[] }).messages?.map((m) => m.seq)]; };
+    expect(await page(`from=${api}&live=1&limit=3`)).toEqual([200, [said[11], said[3], said[2]]]);
+    expect(await page(`from=${api}&live=1&limit=3&before=${said[2]}`)).toEqual([200, [said[1], said[0]]]);
+    expect(await page(`from=${api}&limit=3`)).toEqual([200, [said[11], said[10], said[9]]]);
+    for (const q of ["live=1", `from=${api}&live=0`, `from=${api}&live=`, `from=${api}&live=1&topic=${said[0]}`]) expect((await page(q))[0], q).toBe(400);
+  });
+
   it("asked for as one member's, a name another has by now is refused; one that left and kept its name is not (reviews #4763, #4769)", async () => {
     // The clock stands still: all of them came at the same moment.
     const store = new RoomStore(mkdtempSync(join(tmpdir(), "as-room-member-")), () => 1000), room = store.create({ name: "login" });

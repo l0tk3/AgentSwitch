@@ -438,6 +438,9 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const narrowed = from !== undefined || replies !== undefined || since !== undefined || till !== undefined;
       // One topic, its first message before its replies (user #568); `main`: the room's own talk, page by page.
       const topic = int("topic"), main = c.req.query("main") === "1";
+      // `live`: one member's without the deleted ones, a page of those that stand (user #4907).
+      const live = c.req.query("live");
+      if (live !== undefined && (live !== "1" || from === undefined || topic !== undefined)) throw new RoomError(400, "live: 1, with from, not in a topic");
       // A long conversation page by page (review #1614): opened from one of its messages, that one among them; the page
       // before `before`, or after `afterSeq`; `more` says whether there is. `root`: the first message it is, whose topic
       // is closed, followed and posted in (review #1812: the screens took it from the message they opened); none where
@@ -448,7 +451,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         return c.json({ ...(known ? { root: page.root } : {}), messages: page.messages, more: page.more, byTask: Object.fromEntries(rooms.countByTask(room.id, int("since") ?? 0)) });
       }
       const messages = main && !q && !narrowed && task === undefined ? rooms.find(room.id, { main: true, beforeSeq: before }, limit).messages
-        : narrowed ? rooms.find(room.id, { words: q || undefined, from, since, until: till, task, replyTo: replies, beforeSeq: before, main }, limit).messages.reverse()
+        : narrowed ? rooms.find(room.id, { words: q || undefined, from, since, until: till, task, replyTo: replies, beforeSeq: before, main, live: live === "1" }, limit).messages.reverse()
         : q ? rooms.search(room.id, q, limit).filter((m) => task === undefined || m.task === task)
         : task !== undefined ? rooms.messagesOfTask(room.id, task, limit)
         : before !== undefined ? rooms.messagesBefore(room.id, before, limit)

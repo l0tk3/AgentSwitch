@@ -35,6 +35,8 @@ export type MessageFilter = { readonly words?: string | undefined; readonly from
   readonly topic?: number | undefined; readonly main?: boolean | undefined;
   /** What was said after a first message: in its topic, or in the room in a chain of replies from it (user #1512). */
   readonly conversation?: number | undefined;
+  /** Not the deleted ones (user #4907). */
+  readonly live?: boolean | undefined;
   /** With `conversation`: replies of the chain that are topics of their own (a status beside the first's, review #1812),
    *  their topics not read with it. */
   readonly apart?: readonly number[] | undefined };
@@ -211,7 +213,7 @@ export class RoomDb {
 
   /** The numbers of those that meet a filter and are not deleted: the newest `n`, oldest first; and how many in all. */
   numbers(room: string, f: MessageFilter, n: number): { readonly seqs: number[]; readonly total: number } {
-    const [where, args] = this.filter(room, f), of = `FROM messages m WHERE ${where} AND json_extract(m.body, '$.deleted') IS NULL`;
+    const [where, args] = this.filter(room, { ...f, live: true }), of = `FROM messages m WHERE ${where}`;
     const seqs = (this.db.prepare(`SELECT m.seq AS seq ${of} ORDER BY m.seq DESC LIMIT ?`).all(...args, n) as { seq: number }[]).map((r) => r.seq).reverse();
     return { seqs, total: seqs.length < n ? seqs.length : (this.db.prepare(`SELECT COUNT(*) AS n ${of}`).get(...args) as { n: number }).n };
   }
@@ -242,6 +244,7 @@ export class RoomDb {
     // chain, which the screens show with it).
     if (f.conversation !== undefined) { where.push(ofConversation("?", f.conversation, f.apart)); args.push(room); }
     if (f.main) where.push("(m.topic IS NULL OR json_extract(m.body, '$.alsoRoom') = 1)");
+    if (f.live) where.push("json_extract(m.body, '$.deleted') IS NULL");
     return [where.join(" AND "), args];
   }
 
