@@ -218,9 +218,10 @@ struct TerminalRecordPane: View {
                     // The classic look: the side pane is a card as the page's own columns are (§8.1).
                     if look.isClassic { HairRule(color: .clear, vertical: true) }
                     RecordSidePane(record: record, files: files, browser: browser, openTab: { key, tab in model.onShowTab(key, tab) })
+                        .frame(width: max(0, side - Look.panelGap))
+                        .clipped()
                         .sideCard(leading: 0, trailing: Look.panelGap, bottom: Look.panelGap)
                         .padding(.top, Look.panelGap)
-                        .frame(width: side)
                         .contextMenu { Button("Hide Side Pane") { sideShown = false } }
                 }
             }

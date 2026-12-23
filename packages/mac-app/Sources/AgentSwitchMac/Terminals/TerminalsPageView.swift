@@ -13,7 +13,12 @@ struct TerminalsPageView: View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
                 if !model.sideClosed {
-                    TerminalSidebar(model: model).frame(width: model.sideWidth)
+                    // Constrain and clip inside `sideCard` (as `BrowserPage` and `RoomsColumns` do) so narrowing the
+                    // list never overflows left over `MainRail` or right into the panes (#5075).
+                    TerminalSidebar(model: model)
+                        .frame(width: max(0, model.sideWidth - Look.panelGap))
+                        .clipped()
+                        .sideCard(trailing: Look.panelGap)
                     SideEdge(model: model, pageWidth: geometry.size.width)
                 }
                 TerminalPanesArea(model: model)

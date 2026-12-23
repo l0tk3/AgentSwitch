@@ -146,8 +146,11 @@ struct PasswordsPage: View {
     var body: some View {
         HStack(spacing: 0) {
             // The classic look: the list is a card that floats on the window's ground (docs/design-rules.md §2).
-            list.sideCard(leading: Look.panelGap, trailing: Look.panelGap, bottom: Look.panelGap).padding(.top, Look.panelGap)
-                .frame(width: 300 + 2 * Look.panelGap)
+            list
+                .frame(width: 300)
+                .clipped()
+                .sideCard(leading: Look.panelGap, trailing: Look.panelGap, bottom: Look.panelGap)
+                .padding(.top, Look.panelGap)
             if look.isClassic { HairRule(color: .clear, vertical: true) }
             detail.frame(maxWidth: .infinity, maxHeight: .infinity)
         }

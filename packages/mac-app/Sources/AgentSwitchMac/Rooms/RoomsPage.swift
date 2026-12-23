@@ -1917,6 +1917,8 @@ private struct RoomMembers: View {
                 .padding(.bottom, 10)
             }
         }
+        .frame(width: 232)
+        .clipped()
         .sideCard(leading: Look.panelGap, trailing: Look.panelGap)
     }
 }

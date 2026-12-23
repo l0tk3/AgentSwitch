@@ -49,7 +49,6 @@ struct TerminalSidebar: View {
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .background { if !look.isClassic { ScanLines() } }
-        .sideCard(trailing: Look.panelGap)
     }
 }
 
@@ -64,7 +63,8 @@ private struct SelectFoot: View {
         HStack(spacing: look.isClassic ? 6 : 4) {
             Text(SessionDeleteWords.selected(count + terminals))
                 .font(.system(size: 11.5, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Look.ink2)
-            Spacer(minLength: 6)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
             if terminals > 0, count == 0, let all = model.pickedContinuable {
                 Menu {
                     ForEach(all.profiles) { profile in
@@ -73,8 +73,8 @@ private struct SelectFoot: View {
                 } label: { Text("Continue As").font(.system(size: 11.5, design: look.isClassic ? .default : .monospaced)) }
                 .menuStyle(.borderlessButton).fixedSize()
             }
-            if count > 0 { RowButton(word: "Delete", destructive: true) { model.deletePicked() } }
-            RowButton(word: "Done", primary: true) { model.endSelecting() }
+            if count > 0 { RowButton(word: "Delete", destructive: true) { model.deletePicked() }.fixedSize() }
+            RowButton(word: "Done", primary: true) { model.endSelecting() }.fixedSize()
         }
         .lineLimit(1)
         .padding(.horizontal, look.isClassic ? 12 : 12)
