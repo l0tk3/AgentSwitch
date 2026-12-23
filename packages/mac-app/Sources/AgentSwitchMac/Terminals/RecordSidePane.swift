@@ -32,7 +32,7 @@ struct RecordSidePane: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(ThinScrollers())
         }
-        .background(InterfaceLook.current.isClassic ? Color.clear : Look.ground)
+        .background(look.isClassic ? Color.clear : Look.ground)
     }
 
     private func title(_ text: String) -> some View {

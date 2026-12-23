@@ -256,8 +256,8 @@ private struct BrowserTabRow: View {
         }
         .padding(.horizontal, look.isClassic ? 8 : 16)
         .padding(.vertical, 7)
-        // The tab on screen: a raised ground behind a signal line; a round highlight in the classic look.
-        .grounded(selected ? Look.raised : (hovering ? Look.hover : Color.clear), radius: 8)
+        // The tab on screen: a raised ground behind a signal line; a signal wash in the classic look.
+        .grounded(selected ? (look.isClassic ? Color.signal.opacity(0.18) : Look.raised) : (hovering ? Look.hover : Color.clear), radius: Look.controlRadius)
         .overlay(alignment: .leading) { if selected && !look.isClassic { Rectangle().fill(Color.signal).frame(width: 3) } }
         .padding(.horizontal, look.isClassic ? 8 : 0)
         .contentShape(Rectangle())

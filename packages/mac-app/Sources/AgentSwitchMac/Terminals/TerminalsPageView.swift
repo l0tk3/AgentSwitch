@@ -43,10 +43,11 @@ private struct SideEdge: View {
     let pageWidth: CGFloat
     @State private var hovering = false
     @State private var dragging = false
+    @Environment(\.interfaceLook) private var look
 
     var body: some View {
         Rectangle()
-            .fill(hovering || dragging ? Look.ink2 : InterfaceLook.current.isClassic ? .clear : Look.line)
+            .fill(hovering || dragging ? Look.ink2 : look.isClassic ? .clear : Look.line)
             .frame(width: 1)
             .frame(maxHeight: .infinity)
             .overlay {

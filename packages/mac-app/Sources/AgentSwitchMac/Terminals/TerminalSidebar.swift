@@ -123,7 +123,7 @@ private struct SearchLine: View {
         .frame(height: look.isClassic ? 28 : 26)
         .background(RoundedRectangle(cornerRadius: look.isClassic ? 7 : 0).fill(look.isClassic ? Look.ink.opacity(0.07) : Color.clear))
         .overlay(RoundedRectangle(cornerRadius: look.isClassic ? 7 : 0)
-            .strokeBorder(look.isClassic ? (focused ? Color.signal.opacity(0.45) : Color.clear) : (focused ? Look.ink2 : Look.line), lineWidth: look.isClassic ? 2.5 : 1))
+            .strokeBorder(look.isClassic ? (focused ? Color.signal.opacity(0.45) : Color.clear) : (focused ? Look.ink2 : Look.line), lineWidth: look.isClassic ? 1.5 : 1))
         .padding(.trailing, 30)
         .overlay(alignment: .trailing) { FoldersButton(model: model) }
         .padding(EdgeInsets(top: look.isClassic ? 10 : 8, leading: look.isClassic ? 8 : 10, bottom: look.isClassic ? 6 : 4, trailing: look.isClassic ? 8 : 10))
@@ -428,7 +428,8 @@ private struct FolderLine: View {
         .padding(.leading, look.isClassic ? 6 + CGFloat(folder.depth) * 14 : 10 + CGFloat(folder.depth) * 2 * ListLook.ch)
         .padding(.trailing, look.isClassic ? 8 : 12)
         .frame(height: look.isClassic ? 26 : 22)
-        .background(RoundedRectangle(cornerRadius: look.isClassic ? 6 : 0).fill(folder.holds ? ListLook.selected : hovering ? ListLook.hover : Color.clear))
+        .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous)
+            .fill(folder.holds ? (look.isClassic ? Color.signal.opacity(0.18) : ListLook.selected) : hovering ? ListLook.hover : Color.clear))
         .overlay(alignment: .leading) { if folder.holds, !look.isClassic { Rectangle().fill(Color.signal).frame(width: 3) } }
         .contentShape(Rectangle())
         .onTapGesture { if !folder.found { model.toggleFolder(folder.cwd) } }
@@ -562,7 +563,8 @@ private struct RowFrame<Mark: View, Name: View, Meta: View, Actions: View>: View
         .padding(.leading, look.isClassic ? 8 : 10)
         .padding(.trailing, look.isClassic ? 8 : 12)
         .frame(height: look.isClassic ? 28 : 22)
-        .background(RoundedRectangle(cornerRadius: look.isClassic ? 6 : 0).fill(selected ? ListLook.selected : hovering ? ListLook.hover : Color.clear))
+        .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous)
+            .fill(selected ? (look.isClassic ? Color.signal.opacity(0.18) : ListLook.selected) : hovering ? ListLook.hover : Color.clear))
         .overlay(alignment: .leading) { if selected, !look.isClassic { Rectangle().fill(Color.signal).frame(width: 3) } }
         .opacity(dimmed ? 0.6 : 1)
         .contentShape(Rectangle())
@@ -674,7 +676,7 @@ private struct TerminalRow: View {
                           onFocus: { if !$0 { model.finishRename(save: true) } })
             .padding(.horizontal, 4)
             .background(RoundedRectangle(cornerRadius: look.isClassic ? 5 : 0).fill(look.isClassic ? Look.ink.opacity(0.07) : Look.ground))
-            .overlay(RoundedRectangle(cornerRadius: look.isClassic ? 5 : 0).strokeBorder(Color.signal.opacity(look.isClassic ? 0.45 : 1), lineWidth: look.isClassic ? 2.5 : 1))
+            .overlay(RoundedRectangle(cornerRadius: look.isClassic ? 5 : 0).strokeBorder(Color.signal.opacity(look.isClassic ? 0.45 : 1), lineWidth: look.isClassic ? 1.5 : 1))
     }
 
     private var picked: Bool { model.selecting && model.picked.contains(TerminalsModel.pickID(terminal)) }
