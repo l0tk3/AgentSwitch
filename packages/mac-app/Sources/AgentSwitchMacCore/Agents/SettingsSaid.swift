@@ -112,6 +112,7 @@ public struct SettingsSaid: Equatable, Sendable {
         ("CLI 没有返回可识别的登录状态", "Couldn’t tell whether it is signed in"),
         ("CLI 当前未使用 Claude 订阅登录，.*", "Not signed in with a Claude plan, so there is no usage to read"),
         ("无法读取 Codex 订阅用量，.*", "Couldn’t read Codex’s usage. Check the sign-in and the proxy"),
+        ("无法读取 Antigravity 订阅用量，.*", "Couldn’t read Antigravity’s usage. Check the sign-in and the proxy"),
         ("未取得用量窗口，.*", "No usage was given, so the plan couldn’t be checked"),
         ("已连接，至少一个用量窗口已耗尽", "Connected. At least one usage limit is reached"),
         ("已连接，订阅用量读取成功", "Connected"),
