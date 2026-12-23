@@ -246,11 +246,12 @@ val Exception.anotherNow: Boolean get() = this is APIError.Http && status == 409
 
 /**
  * One member's messages (user #4742), said in topics too: the newest [limit], or those before [before]; oldest first.
- * [member] as in [roomNumbers]; a service from before it does not look at it.
+ * [member] as in [roomNumbers]; a service from before it does not look at it. Without the deleted ones, a page of those
+ * that stand (`live`, user #4907); a service from before that gives them all the same, counted among [limit].
  */
 suspend fun AgentSwitchAPI.roomMessagesOf(from: String, room: String, member: String? = null, before: Int? = null, limit: Int): List<RoomMessage> =
     get(listOf("rooms", room, "messages"), RoomMessagePage.serializer(), listOfNotNull(
-        URLQueryItem("from", from), member?.let { URLQueryItem("member", it) }, before?.let { URLQueryItem("before", it.toString()) }, URLQueryItem("limit", limit.toString()),
+        URLQueryItem("from", from), member?.let { URLQueryItem("member", it) }, before?.let { URLQueryItem("before", it.toString()) }, URLQueryItem("limit", limit.toString()), URLQueryItem("live", "1"),
     ), alone = true).messages.sortedBy { it.seq }
 
 @Serializable private class ClearBody(val after: Int)

@@ -26,7 +26,11 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
 
     private var kept = TreeMap<Int, RoomMessage>()
 
-    /** What it said, as far as it was read, oldest first. */
+    /** How far it was read, both ways, the deleted ones an older service gives among them: not only what is shown. */
+    private var oldest: Int? = null
+    private var newest: Int? = null
+
+    /** What it said, as far as it was read, oldest first; none that is deleted (user #4907). */
     var messages: List<RoomMessage> by mutableStateOf(emptyList())
         private set
 
@@ -51,7 +55,7 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
 
     private fun set(next: TreeMap<Int, RoomMessage>) { kept = next; messages = next.values.toList() }
 
-    private fun mine(m: RoomMessage) = m.from.equals(from, ignoreCase = true) && !room.goneNow(m.seq)
+    private fun mine(m: RoomMessage) = m.from.equals(from, ignoreCase = true) && !m.deleted && !room.isDeleted(m.seq) && !room.goneNow(m.seq)
 
     /** The newest read again; false when it is to be asked again. */
     suspend fun refresh(api: AgentSwitchAPI?): Boolean {
@@ -64,8 +68,41 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         // A name of a room kept from before may be another's by now, and an older service tells no difference: whose it is
         // first, by the room as the Mac has it (lead #4804). The page asks here again once it is read.
         if (!room.heard) return true
-        val page = try {
-            api.roomMessagesOf(from, room.id, member, limit = PAGE)
+        val next: TreeMap<Int, RoomMessage>
+        val low: Int?
+        val high: Int?
+        val over: Boolean
+        var ended: Boolean
+        try {
+            val whose = member
+            var page = api.roomMessagesOf(from, room.id, whose, limit = PAGE)
+            if (!stands) return true
+            room.heardOf(page)
+            // A clearing told of meanwhile first: what is kept from before is then without what went.
+            room.goneNow(0)
+            ended = page.size < PAGE
+            var first = page.firstOrNull()?.seq
+            val had = newest
+            // Those it had where this page reaches, and not in it: deleted (a service that leaves them out tells no other
+            // way). Not without its number: an older service gives none of a name that was changed, and those stand.
+            val here = page.mapTo(HashSet()) { it.seq }
+            if (whose != null) room.lost((if (ended || first == null) kept else kept.tailMap(first, true)).keys.filter { it !in here })
+            // More came than a page holds, or that is all there is: what was read before is not joined to it.
+            over = ended || first == null || (had != null && had < first)
+            high = page.lastOrNull()?.seq
+            val all = ArrayList(page)
+            // An older service's page may be of deleted ones alone: on to those before, or it would say there are none.
+            while (!ended && first != null && all.none(::mine) && (over || kept.isEmpty())) {
+                page = api.roomMessagesOf(from, room.id, member, before = first, limit = PAGE)
+                if (!stands) return true
+                room.heardOf(page)
+                all += page
+                ended = page.size < PAGE
+                first = page.firstOrNull()?.seq ?: first
+            }
+            low = first
+            next = if (over || low == null) TreeMap() else TreeMap(kept.headMap(low, false))
+            for (m in all) if (mine(m)) next[m.seq] = m
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -73,41 +110,42 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
             if (stands) error = e.message ?: e.javaClass.simpleName
             return !stands
         }
-        if (!stands) return true
-        room.heardOf(page)
-        // A clearing told of meanwhile first: what is kept from before is then without what went.
-        room.goneNow(0)
-        val whole = page.size < PAGE
-        val first = page.firstOrNull()?.seq
-        // More came than a page holds, or that is all there is: what was read before is not joined to it.
-        val over = whole || first == null || (kept.isNotEmpty() && kept.lastKey() < first)
-        val next = if (over) TreeMap() else TreeMap(kept.headMap(first!!, false))
-        for (m in page) if (mine(m)) next[m.seq] = m
-        if (over) { timeline += 1; atBeginning = whole } else if (!read) atBeginning = false
+        if (over) { timeline += 1; atBeginning = ended; oldest = low } else {
+            // Read on past what it had, to the first or not; else where it had come to stands.
+            if (ended) atBeginning = true else if (!read) atBeginning = false
+            oldest = listOfNotNull(oldest, low).minOrNull()
+        }
+        newest = high
         set(next)
         read = true
         error = null
         return true
     }
 
-    /** The page before the oldest it has. */
+    /** The page before the oldest it has read; on, while there are only deleted ones (an older service's). */
     suspend fun older(api: AgentSwitchAPI?) {
-        val first = messages.firstOrNull()?.seq ?: return
         if (api == null || !stands || atBeginning || loadingOlder) return
+        var first = oldest ?: return
         loadingOlder = true
         val asked = timeline
         try {
-            val page = api.roomMessagesOf(from, room.id, member, before = first, limit = PAGE)
-            if (!stands) return
-            room.heardOf(page)
-            if (asked != timeline) return
-            val next = TreeMap(kept)
-            for (m in page) if (mine(m)) next[m.seq] = m
-            // A clearing told of just now has begun it again.
-            if (asked != timeline) return
-            set(next)
-            if (page.size < PAGE) atBeginning = true
-            error = null
+            while (true) {
+                val page = api.roomMessagesOf(from, room.id, member, before = first, limit = PAGE)
+                if (!stands) return
+                room.heardOf(page)
+                if (asked != timeline) return
+                val next = TreeMap(kept)
+                for (m in page) if (mine(m)) next[m.seq] = m
+                // A clearing told of just now has begun it again.
+                if (asked != timeline) return
+                val more = next.size > kept.size
+                set(next)
+                error = null
+                // Where it is by all that came, the deleted too.
+                page.firstOrNull()?.let { first = it.seq; oldest = it.seq }
+                if (page.size < PAGE) atBeginning = true
+                if (more || atBeginning) return
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -118,13 +156,18 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         }
     }
 
-    /** As the room's page has them now: one deleted elsewhere is so here; one under another name now is not its. */
+    /** As any read has them now: one deleted is not here any more (user #4907), nor one under another name now. */
     fun heard(messages: List<RoomMessage>) {
         val changed = messages.filter { it.seq in kept && kept[it.seq] != it }
-        if (changed.isNotEmpty()) set(TreeMap(kept).also { for (m in changed) if (m.from.equals(from, ignoreCase = true)) it[m.seq] = m else it.remove(m.seq) })
+        if (changed.isNotEmpty()) set(TreeMap(kept).also { for (m in changed) if (m.from.equals(from, ignoreCase = true) && !m.deleted) it[m.seq] = m else it.remove(m.seq) })
     }
 
-    fun deleted(seqs: List<Int>) = heard(seqs.mapNotNull { kept[it]?.asDeleted() })
+    fun deleted(seqs: Collection<Int>) {
+        if (seqs.any { it in kept }) set(TreeMap(kept).also { for (n in seqs) it.remove(n) })
+    }
+
+    /** None of those read is left, and there are more before: to be read on, not said to be none. */
+    val ranOut: Boolean get() = read && messages.isEmpty() && !atBeginning
 
     fun cleared(upTo: Int) {
         if (kept.keys.none { RoomClear.gone(it, upTo) }) return

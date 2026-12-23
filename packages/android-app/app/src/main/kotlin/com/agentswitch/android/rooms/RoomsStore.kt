@@ -729,7 +729,6 @@ class RoomPageModel(
         for (m in messages) if ((m.topic == null || m.alsoRoom) && !RoomClear.gone(m.seq, clearedUpTo)) next[m.seq] = m
         kept = next
         allMessages = next.values.toList()
-        only?.heard(messages)
     }
 
     /** The page above the oldest the page has. */
@@ -1245,6 +1244,20 @@ class RoomPageModel(
      */
     internal fun heardOf(messages: List<RoomMessage>) {
         for (m in messages) if (m.deleted) deleted += m.seq
+        only?.heard(messages)
+        unpick()
+    }
+
+    /** Known to be deleted though no read gave them so: one member's were read again without them (user #4907). */
+    internal fun lost(seqs: Collection<Int>) {
+        if (!deleted.addAll(seqs)) return
+        only?.deleted(seqs)
+        unpick()
+    }
+
+    internal fun isDeleted(seq: Int): Boolean = seq in deleted
+
+    private fun unpick() {
         val now = picks ?: return
         val left = now.filterNotTo(LinkedHashSet()) { it in deleted }
         if (left.size == now.size) return

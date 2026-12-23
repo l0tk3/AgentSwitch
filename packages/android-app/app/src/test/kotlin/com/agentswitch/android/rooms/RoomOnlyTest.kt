@@ -40,6 +40,8 @@ class RoomOnlyTest {
         var most = 5000
         /** No answer to anything; [answers]: only to so many more reads of the room. */
         var failing = false
+        /** From before `live`: the deleted ones are given with the others. */
+        var noLive = old
         /** The last time `web` was taken back, and those whose files were put back. */
         var rewound = 7L
         val back = mutableListOf<Long>()
@@ -60,7 +62,7 @@ class RoomOnlyTest {
             val q = uri.rawQuery.orEmpty().split('&').filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
             asked += request.method + " " + uri.path + (if (uri.rawQuery == null) "" else "?" + uri.rawQuery) + (request.body?.let { " " + String(it) } ?: "")
             versions += request.headers.entries.firstOrNull { it.key.equals("If-None-Match", ignoreCase = true) }?.value
-            fun met(m: Said) = m.seq > (cleared ?: 0) && (q["from"]?.let { it == m.from } ?: true) && (q["main"] != "1" || m.topic == null) &&
+            fun met(m: Said) = m.seq > (cleared ?: 0) && (q["from"]?.let { it == m.from } ?: true) && (q["main"] != "1" || m.topic == null) && (q["live"] != "1" || noLive || !m.deleted) &&
                 (q["before"]?.toInt()?.let { m.seq < it } ?: true) && (q["after"]?.toInt()?.let { m.seq > it } ?: true) && (q["topic"]?.toInt()?.let { m.topic == it || m.seq == it } ?: true)
             if (failing) throw java.io.IOException("no route")
             if (uri.path == "/rooms/r") refusal?.let { refusal = null; it.await(); return """{"error":"offline"}""".toByteArray() to HTTPResponse(503, mapOf("Content-Type" to "application/json")) }
@@ -804,6 +806,83 @@ class RoomOnlyTest {
         model.selectAll(api)
         assertEquals(50, model.chosen.size)
         assertTrue(mac.numbers.last().endsWith("numbers?from=web&member=A"))
+    }
+
+    /** User #4907: a deleted one is not in one member's view; gone at once whoever tells of it, from the chosen too. */
+    @Test
+    fun deletedOnesAreNotInOneMembersView() = runBlocking {
+        for (noLive in listOf(false, true)) {
+            val mac = Mac(500); mac.noLive = noLive; val api = api(mac)
+            fun delete(seqs: Iterable<Int>) { for (m in mac.said) if (m.seq in seqs) m.deleted = true }
+            delete(listOf(490, 492))
+            val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api); model.lookAt("web"); val only = model.only!!
+            only.refresh(api)
+            assertTrue(only.messages.none { it.deleted }); assertEquals(if (noLive) 98 else 100, only.messages.size); assertFalse(only.atBeginning)
+            // Told of by the view's own read: a service that leaves them out does not name it.
+            model.select(500); model.toggle(20); model.toggle(488)
+            delete(listOf(488)); only.refresh(api)
+            assertNull(only.message(488)); assertEquals(setOf(500, 20), model.picks)
+            // By the room's; the room's own talk keeps its place.
+            delete(listOf(500)); model.readWhole(); model.refresh(api)
+            assertNull(only.message(500)); assertEquals(setOf(20), model.picks); assertTrue(model.message(500)!!.deleted)
+            // Back to the first, none missed and none twice.
+            while (!only.atBeginning) only.older(api)
+            assertEquals((2..498 step 2).toList() - listOf(488, 490, 492), only.messages.map { it.seq })
+            // Read again: those before stay.
+            only.refresh(api); assertEquals(246, only.messages.size)
+        }
+    }
+
+    /** An older service's page of deleted ones alone is not "none", nor the first; on from the oldest that came. */
+    @Test
+    fun aPageOfDeletedOnesAloneIsReadPast() = runBlocking {
+        for (old in listOf(false, true)) {
+            val mac = Mac(1000, old = old); mac.noLive = true; val api = api(mac)
+            // `web` says the even ones: the newest 250 of them deleted, and those from #202 to #400.
+            for (m in mac.said) if (m.from == "web" && (m.seq > 500 || m.seq in 202..400)) m.deleted = true
+            val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); val only = model.only!!
+            mac.asked.clear(); only.refresh(api)
+            assertEquals((402..500 step 2).toList(), only.messages.map { it.seq }); assertFalse(only.atBeginning)
+            assertEquals(listOf(null, 802, 602), mac.asked.map { Regex("before=(\\d+)").find(it)?.groupValues?.get(1)?.toInt() })
+            only.older(api)
+            assertEquals((2..200 step 2).toList() + (402..500 step 2), only.messages.map { it.seq })
+            // Read again, the newest page all deleted: those before stay.
+            only.refresh(api)
+            assertEquals(150, only.messages.size)
+        }
+    }
+
+    /** All of those read are deleted, and there are more before them. */
+    @Test
+    fun allThatWasReadDeletedIsReadOn() = runBlocking {
+        for (noLive in listOf(false, true)) {
+            val mac = Mac(400); mac.noLive = noLive; val api = api(mac)
+            val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); val only = model.only!!; only.refresh(api)
+            assertFalse(only.ranOut)
+            for (m in mac.said) if (m.seq > 200 && m.from == "web") m.deleted = true
+            model.readWhole(); model.refresh(api)
+            assertTrue(only.ranOut); assertFalse(only.atBeginning)
+            only.refresh(api)
+            assertEquals((2..200 step 2).toList(), only.messages.map { it.seq }); assertFalse(only.ranOut)
+            for (m in mac.said) if (m.from == "web") m.deleted = true
+            // An older service's newest page does not reach those: seen as the view is opened anew.
+            if (noLive) { model.lookAt(null); model.lookAt("web") }
+            val now = model.only!!
+            now.refresh(api)
+            assertEquals(emptyList(), now.messages); assertTrue(now.atBeginning); assertFalse(now.ranOut)
+        }
+    }
+
+    /** An older service gives nothing of a name that was changed: its messages stand all the same. */
+    @Test
+    fun aChangedNameOfAnOlderServiceDeletesNothing() = runBlocking {
+        val mac = Mac(100, old = true); val api = api(mac); mac.seats = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
+        val model = RoomPageModel("r"); model.refresh(api); model.lookAt("web"); val only = model.only!!; only.refresh(api)
+        mac.said.filter { it.from == "web" }.forEach { it.from = "site" }
+        only.refresh(api)
+        assertEquals(emptyList(), only.messages)
+        model.lookAt(null); model.select(100)
+        assertEquals(setOf(100), model.picks)
     }
 
     @Test

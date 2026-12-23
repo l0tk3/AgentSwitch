@@ -208,7 +208,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     val only = model.only
     LaunchedEffect(only) { if (only != null) { menu = null; nav.backTo("room:$id") } }
     // Its newest read again as something is said or done in the room.
-    LaunchedEffect(only, model.heard, detail?.room?.lastSeq, deed?.running, app.api) { while (only != null && !only.refresh(app.api)) delay(3_000) }
+    LaunchedEffect(only, only?.ranOut, model.heard, detail?.room?.lastSeq, deed?.running, app.api) { while (only != null && !only.refresh(app.api)) delay(3_000) }
     // Whether numbers can be asked for: known before it is offered.
     LaunchedEffect(only != null || model.picks != null, app.api) {
         while ((only != null || model.picks != null) && app.api != null && model.numbers == null) { model.askNumbers(app.api); if (model.numbers == null) delay(3_000) }
