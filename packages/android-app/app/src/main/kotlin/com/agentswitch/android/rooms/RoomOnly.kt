@@ -8,6 +8,7 @@ import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RoomClear
 import com.agentswitch.kit.api.RoomMessage
 import com.agentswitch.kit.api.anotherNow
+import com.agentswitch.kit.api.roomNumbers
 import com.agentswitch.kit.api.roomMessagesOf
 import kotlinx.coroutines.CancellationException
 import java.util.TreeMap
@@ -122,6 +123,29 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         return true
     }
 
+    /**
+     * Those read that stand no more, further up too than a read of the newest reaches: by the numbers of all that do
+     * (lead #4940). Only those it had as they were asked for, and as far back as the numbers given go.
+     */
+    suspend fun check(api: AgentSwitchAPI?) {
+        val whose = member
+        val had = kept.keys.toList()
+        if (api == null || !stands || !read || whose == null || had.isEmpty() || room.numbers == false) return
+        val got = try {
+            api.roomNumbers(room.id, from = from, member = whose)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Not asked for by the user: asked again before long.
+            if (e.anotherNow) room.leave(this, e.message)
+            return
+        } ?: return
+        if (!stands) return
+        val low = if (got.total > got.seqs.size) got.seqs.firstOrNull() ?: return else 0
+        val stand = got.seqs.toHashSet()
+        room.lost(had.filter { it >= low && it !in stand })
+    }
+
     /** The page before the oldest it has read; on, while there are only deleted ones (an older service's). */
     suspend fun older(api: AgentSwitchAPI?) {
         if (api == null || !stands || atBeginning || loadingOlder) return
@@ -176,5 +200,10 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
         atBeginning = true
     }
 
-    companion object { const val PAGE = 100 }
+    companion object {
+        const val PAGE = 100
+
+        /** How often [check] is asked while the page is seen: as often as the room is read whole. */
+        const val checkEveryMs = 30_000L
+    }
 }

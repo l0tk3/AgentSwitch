@@ -209,6 +209,10 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     LaunchedEffect(only) { if (only != null) { menu = null; nav.backTo("room:$id") } }
     // Its newest read again as something is said or done in the room.
     LaunchedEffect(only, only?.ranOut, model.heard, detail?.room?.lastSeq, deed?.running, app.api) { while (only != null && !only.refresh(app.api)) delay(3_000) }
+    // Those deleted elsewhere further up than that reaches, now and then while it is seen (lead #4940).
+    WhileStarted(only to app.connection.endpoint) {
+        while (only != null) { only.check(app.api); delay(RoomOnly.checkEveryMs) }
+    }
     // Whether numbers can be asked for: known before it is offered.
     LaunchedEffect(only != null || model.picks != null, app.api) {
         while ((only != null || model.picks != null) && app.api != null && model.numbers == null) { model.askNumbers(app.api); if (model.numbers == null) delay(3_000) }

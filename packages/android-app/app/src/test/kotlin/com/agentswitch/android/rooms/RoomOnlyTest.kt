@@ -873,6 +873,39 @@ class RoomOnlyTest {
         }
     }
 
+    /** Lead #4940: one deleted elsewhere, further up than the newest page: seen by the numbers of those that stand. */
+    @Test
+    fun oneFurtherUpDeletedElsewhereIsSeenByTheNumbers() = runBlocking {
+        val mac = Mac(1000); val api = api(mac)
+        val model = RoomPageModel("r"); model.refresh(api); model.askNumbers(api); model.lookAt("web"); val only = model.only!!
+        only.check(api); assertEquals(emptyList(), mac.numbers.filter { "from=" in it })
+        only.refresh(api); only.older(api); only.older(api)
+        assertEquals(402, only.messages.first().seq)
+        fun delete(vararg seqs: Int) { for (m in mac.said) if (m.seq in seqs) m.deleted = true }
+        model.select(410); model.toggle(1000)
+        delete(410); only.refresh(api); assertTrue(only.message(410) != null)
+        only.check(api)
+        assertNull(only.message(410)); assertEquals(setOf(1000), model.picks); assertEquals(299, only.messages.size)
+        // Nothing gone: nothing changes. Another page read, and one said, while they are asked for: neither is taken for gone.
+        val hold = CompletableDeferred<Unit>(); mac.hold = hold
+        val going = launch { only.check(api) }
+        while (mac.hold != null) kotlinx.coroutines.yield()
+        mac.said += Said(1002, "web"); only.older(api); only.refresh(api)
+        hold.complete(Unit); going.join()
+        assertEquals(400, only.messages.size); assertTrue(only.message(1002) != null && only.message(202) != null)
+        // Not all the numbers are given: nothing is said of those before them.
+        mac.most = 50; delete(300, 980); only.check(api)
+        assertNull(only.message(980)); assertTrue(only.message(300) != null && only.message(850) != null)
+        assertEquals(399, only.messages.size)
+        // No answer: nothing goes. The name another's: left.
+        mac.failing = true; only.check(api); assertEquals(399, only.messages.size); assertNull(only.error); mac.failing = false
+        mac.swap(says = false); only.check(api); assertNull(model.only)
+        // Without its number an older service is not asked.
+        val before = Mac(100, old = true).apply { seats = """[{"handle":"web","terminal":"t1","joinedAt":1}]""" }; val oldApi = api(before)
+        val page = RoomPageModel("r"); page.refresh(oldApi); page.lookAt("web"); page.only!!.refresh(oldApi)
+        page.only!!.check(oldApi); assertEquals(emptyList(), before.numbers); assertEquals(50, page.only!!.messages.size)
+    }
+
     /** An older service gives nothing of a name that was changed: its messages stand all the same. */
     @Test
     fun aChangedNameOfAnOlderServiceDeletesNothing() = runBlocking {
