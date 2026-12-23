@@ -277,6 +277,27 @@ describe("several messages at once (user #4561)", () => {
     expect(await both("web", b.member)).toEqual([409, 409]);
   });
 
+  it("files are shown and put back only for the member they were shown of (review #4816)", async () => {
+    const store = new RoomStore(mkdtempSync(join(tmpdir(), "as-room-member-")), () => 1000), room = store.create({ name: "login" });
+    const asked: string[] = [], app = new Hono();
+    const seatRewind = { filesOf: (_: string, h: string) => { asked.push(`show ${h}`); return []; }, putBack: (_: string, h: string) => { asked.push(`put ${h}`); return []; } };
+    mountRooms(app, { rooms: store, seatRewind, terminals: { host: { get: () => null, list: () => [] } } } as unknown as ApiDeps);
+    const both = async (q: string) => {
+      const path = `/rooms/${room.id}/seats/web/rewind/files${q}`;
+      return [(await app.request(path)).status, (await app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status];
+    };
+    const a = store.seat(room.id, { terminal: "t1", was: { ...was, name: "web" } });
+    expect(await both(`?member=${a.member}`)).toEqual([200, 200]);
+    expect(await both("")).toEqual([200, 200]);
+    asked.length = 0;
+    store.unseat(room.id, "web");
+    const b = store.seat(room.id, { terminal: "t2", was: { ...was, name: "web" } });
+    expect(b.handle).toBe("web");
+    expect(await both(`?member=${a.member}`)).toEqual([409, 409]);
+    expect(await both("?member=")).toEqual([400, 400]);
+    expect(asked).toEqual([]);
+  });
+
   it("a room kept from before `member` gives each seat its own once, and keeps it over a restart", () => {
     const home = mkdtempSync(join(tmpdir(), "as-room-member-")), store = new RoomStore(home, () => 1000), { id } = store.create({ name: "login" });
     for (const t of ["t1", "t2"]) store.seat(id, { terminal: t, was });
