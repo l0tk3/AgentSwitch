@@ -115,6 +115,14 @@ struct RoomPage: View {
     /// Shown as the Dispatch tab's own page (the dispatch desk), not pushed from the list: the tab bar stays, and the
     /// title is this instead of the room's name.
     private let tabTitle: String?
+    /// One member's messages only (user #4742), over the room's page: a `#n`, a quote or a topic tapped there is the
+    /// room's to go to (`leave`), this page gone first.
+    private let only: RoomMember?
+    private let leaveTo: ((Int) -> Void)?
+    /// The member whose messages are to be shown alone.
+    @State private var onlyOf: RoomMember?
+    /// The messages in sight while some are being chosen, for 「选到这里」.
+    @State private var sight = RoomSight()
 
     struct MembersRequest: Identifiable {
         let id = UUID()
@@ -123,9 +131,20 @@ struct RoomPage: View {
 
     init(id: String, detail: RoomDetail? = nil, open: RoomRoute.Open? = nil, tabTitle: String? = nil) {
         self.tabTitle = tabTitle
+        only = nil
+        leaveTo = nil
         _model = State(initialValue: RoomPageModel(id: id, detail: detail))
         _opening = State(initialValue: open)
         OpenClock.begin("room", id: id)
+    }
+
+    /// `member`'s messages only, over `room`'s page.
+    init(only member: RoomMember, of room: RoomPageModel, leave: @escaping (Int) -> Void) {
+        tabTitle = nil
+        only = member
+        leaveTo = leave
+        _model = State(initialValue: RoomPageModel(id: room.id, detail: room.detail, mac: room.mac, only: member))
+        _opening = State(initialValue: nil)
     }
 
     var body: some View {
@@ -134,9 +153,11 @@ struct RoomPage: View {
         .background { Color.clear.ignoresSafeArea().onGeometryChange(for: TitleBar.self) { TitleBar($0) } action: { bar = $0 } }
         .toolbar {
             // Two looks of the bar, Settings › Topics (user #971): either way the name is seen whole.
-            let titleMenu = RoomHeaderStyle.load(headerStyle) == .titleMenu
+            let titleMenu = only == nil && RoomHeaderStyle.load(headerStyle) == .titleMenu
             ToolbarItem(placement: .principal) {
-                if titleMenu {
+                if let only {
+                    RoomOnlyTitle(handle: only.handle, talk: model.only)
+                } else if titleMenu {
                     Menu { findItems(detail); roomItems(detail) } label: {
                         WidthCap(most: titleMenuWidth(detail)) { titleButton(detail, menu: true).modifier(TitleCapsule()) }
                     }
@@ -147,10 +168,13 @@ struct RoomPage: View {
                     membersTitle(detail)
                 }
             }
-            if RoomTopicEntry.load(topicEntry).bar, let detail {
+            if only != nil {
+                ToolbarItem(placement: .primaryAction) { selectButton }
+            }
+            if only == nil, RoomTopicEntry.load(topicEntry).bar, let detail {
                 ToolbarItem(placement: .primaryAction) { topicsButton(detail) }
             }
-            if !titleMenu {
+            if only == nil, !titleMenu {
                 ToolbarItem(placement: .primaryAction) {
                     Menu { findItems(detail); roomItems(detail) } label: { LookGlyph.more }
                         .tint(look.isClassic ? Theme.signal : Theme.ink)
@@ -185,7 +209,10 @@ struct RoomPage: View {
                 // this one's).
                 // Members going back one after another: what is deleted first is seen so meanwhile, not only at the end.
                 if app.rooms.deeds.running(model.id) { model.readWhole() }
-                if app.profile?.fingerprint == model.mac { await model.refresh(app.api) }
+                if app.profile?.fingerprint == model.mac {
+                    await model.refresh(app.api)
+                    await model.countOnly(app.macCall)
+                }
                 try? await Task.sleep(for: RoomPageModel.pollInterval)
             }
         }
@@ -196,6 +223,16 @@ struct RoomPage: View {
             app.rooms.retries.settle(mac: model.mac, seats: seats, askedAt: at)
         }
         .modifier(ReadsWholeInFront(model: model))
+        .onChange(of: model.onlyChanged) { _, why in
+            guard let why else { return }
+            model.choice.end()
+            members = nil
+            viewing = nil
+            app.banner = why
+            dismiss()
+        }
+        // Who is called what has changed (lead #4778): the cards and the page over this one were of the ones before.
+        .onChange(of: model.membersMoved) { members = nil; onlyOf = nil }
         .modifier(HearsClearing(model: model))
         .onChange(of: model.clearedUpTo) { afterClearing() }
         // The Mac said a message of the user's back: the room read again, the message shown meanwhile.
@@ -210,15 +247,17 @@ struct RoomPage: View {
             flightTask?.cancel()
             flight = nil
             model.sent = nil
-            if app.viewedRoom == model.id { app.viewedRoom = nil }
+            if only == nil, app.viewedRoom == model.id { app.viewedRoom = nil }
             OpenClock.end(model.id)
             Task { await app.rooms.refresh(app.api) }
         }
-        .onAppear { app.viewedRoom = model.id; OpenClock.mark(model.detail == nil ? "page appears, empty" : "page appears") }
+        // One member's alone: what the others say is still told of.
+        .onAppear { if only == nil { app.viewedRoom = model.id }; OpenClock.mark(model.detail == nil ? "page appears, empty" : "page appears") }
         // The user's own avatar, one for every room (user #495).
         .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: model, handle: RoomSeat.you).followsLook() }
         .sheet(item: $members) { asked in
-            RoomMembersSheet(model: model, opening: asked.card, add: { adding = true }, mention: { mention($0) }).followsLook()
+            RoomMembersSheet(model: model, opening: asked.card, add: { adding = true }, mention: only == nil ? { mention($0) } : nil,
+                             only: only == nil ? { showOnly($0, after: 0.45) } : nil).followsLook()
         }
         .sheet(isPresented: $adding) {
             RoomSessionsSheet(purpose: .add(room: model.id, seated: Set(detail?.sessions.compactMap(\.terminal) ?? []))) { _ in
@@ -281,9 +320,12 @@ struct RoomPage: View {
                 ConnectionBanner().padding(.horizontal, Theme.Space.l).padding(.vertical, Theme.Space.xs)
             }
             // No word any more of sessions going back and forth without the user (§7, user #575): the Mac says none.
-            if let detail, detail.room.paused { pausedBanner }
-            if let detail, !detail.ended.isEmpty { endedBanner(detail.ended) }
-            if let detail, let says = RoomCarry.carriedBanner(detail.carried) { carriedBanner(says) }
+            // Nor on one member's page: they are the room's to see to.
+            if only == nil, let detail {
+                if detail.room.paused { pausedBanner }
+                if !detail.ended.isEmpty { endedBanner(detail.ended) }
+                if let says = RoomCarry.carriedBanner(detail.carried) { carriedBanner(says) }
+            }
             if let carrying { carryingLine(carrying) }
             deedLine
             if let error = model.error {
@@ -297,9 +339,9 @@ struct RoomPage: View {
         .modifier(RoomRefTaps { go(to: $0) })
         .background { ZStack { Theme.base; if !look.isClassic { Scanlines() } }.ignoresSafeArea() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let detail, model.picks != nil {
+            if let detail, model.choice.picks != nil {
                 RoomPickBar(model: model, detail: detail)
-            } else if let detail {
+            } else if let detail, only == nil {
                 RoomWriter(model: model, seats: detail.seats, writing: $writing) { model.send(into: app.rooms, api: app.api) }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { writerHeight = $0 }
             }
@@ -316,6 +358,7 @@ struct RoomPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .hidesTabBarWhenPushed(tabTitle == nil)
         .navigationDestination(item: $openTopic) { n in topicPage(n) }
+        .modifier(RoomOnlyDestination(member: $onlyOf, room: model) { seq in leave(to: seq) { onlyOf = nil } })
         // The box's keyboard put away as a page goes over the room (user #2115): left up, the box got its focus back as
         // the room came back, the keyboard up over it and the box underneath.
         .onChange(of: openTopic) { _, n in if n == nil { topicFocus = nil } else { putKeyboardAway() } }
@@ -325,6 +368,23 @@ struct RoomPage: View {
         .environment(\.roomMac, model.mac)
         .fullScreenCover(item: $viewing) { set in
             if let detail = model.detail { RoomPictureViewer(set: set, mac: model.mac, room: detail.room.id, folder: detail.folder, zoom: pictureZoom).followsLook() }
+        }
+    }
+
+    /// `member`'s messages alone, on a page over this one; `after`: once the sheet it was asked on is gone. As it was
+    /// when the row or the card was drawn: its name another's since, said so (review #4777).
+    private func showOnly(_ member: RoomMember, after: Double = 0) {
+        putKeyboardAway()
+        let show = { if let said = model.notStill(member) { app.banner = said } else { onlyOf = member } }
+        if after == 0 { show() } else { DispatchQueue.main.asyncAfter(deadline: .now() + after, execute: show) }
+    }
+
+    /// On one member's page: some of its messages to be chosen, or all.
+    @ViewBuilder private var selectButton: some View {
+        if model.choice.picks == nil {
+            Button { model.choice.begin(call: app.macCall) } label: { if look.isClassic { Text("Select") } else { Text("Select").mono(15, weight: .medium) } }
+                .tint(look.isClassic ? Theme.signal : Theme.ink)
+                .disabled(model.shown.isEmpty || app.rooms.deeds.running(model.id))
         }
     }
 
@@ -373,7 +433,8 @@ struct RoomPage: View {
 
     /// A topic's page, opened at the message a `#n` followed into it named; a `#n` there not in it goes by the room's page.
     private func topicPage(_ n: Int) -> some View {
-        RoomTopicPage(room: model, n: n, focus: topicFocus) { seq in leave(to: seq) { openTopic = nil } }
+        // From one member's page, the room's own goes there.
+        RoomTopicPage(room: model, n: n, focus: topicFocus) { seq in if let leaveTo { leaveTo(seq) } else { leave(to: seq) { openTopic = nil } } }
         .followsLook()
     }
 
@@ -714,18 +775,23 @@ struct RoomPage: View {
         let messages = model.shown(with: app.rooms.said[model.id] ?? [])
         // What the user sent that the Mac has not said back yet: at the end, as the user's own (batch2-send.md) —
         // for the Mac in use only.
-        let waiting = app.profile?.fingerprint == model.mac ? app.rooms.outbox.items.filter { $0.room == model.id && $0.inRoom } : []
+        let waiting = only == nil && app.profile?.fingerprint == model.mac ? app.rooms.outbox.items.filter { $0.room == model.id && $0.inRoom } : []
         let outgoing = Dictionary(waiting.map { ($0.shownSeq, $0) }, uniquingKeysWith: { a, _ in a })
         // A topic's foot, or its closed line, keeps the next message from running on under it.
-        let topics = detail.topics.filter { $0.value.shows }
+        // On one member's page each message is as it is, a closed topic's too.
+        let topics = only == nil ? detail.topics.filter { $0.value.shows } : [:]
         // A topic's replies and the answers said in the room, one foot under the message (user #724).
-        let threads = RoomThread.of(messages, topics: topics, readSeq: model.seenAtOpen ?? detail.room.readSeq)
+        let threads = only != nil ? [:] : RoomThread.of(messages, topics: topics, readSeq: model.seenAtOpen ?? detail.room.readSeq)
         let all = RoomRow.rows(messages + waiting.map(\.standIn), apart: Set(topics.keys).union(threads.keys))
         // The last rows only (user #617: 点开群聊要等 1 到 2 秒): laying out the 200 the Mac sends held the push up.
         let range = drawn.range(in: all)
         let rows = Array(all[range])
         let hidden = range.lowerBound
-        let picks = model.picks
+        let picks = model.choice.picks
+        // What a row does is of who was called what when it was drawn: a tap that comes after that changed does nothing
+        // (lead #4780) — its name may be another's.
+        let mark = model.membersMoved
+        let stands = { model.membersMoved == mark }
         // Neither chosen nor deleted while that is being done to others.
         let busy = app.rooms.deeds.running(model.id)
         // After a jump: those after the last one drawn, the newest not on the page.
@@ -733,7 +799,7 @@ struct RoomPage: View {
         OpenClock.mark("timeline built, \(rows.count) of \(all.count) rows")
         let handles = RoomText.handles(of: detail.seats)
         // The room's beginning is on the page: its first message, or none yet.
-        let atStart = messages.isEmpty || model.timeline.atStart
+        let atStart = messages.isEmpty || model.atStart
         // All of it drawn and the room's beginning not on the page: the top reached reads the page above (lead #3112).
         let readsAbove = !atStart && app.api != nil && !model.noneAbove
         // Then the first row's foot is kept: the page above come, its day or its name may go, the one before it there.
@@ -775,10 +841,10 @@ struct RoomPage: View {
                                 keepPlace(first, y, foot: false)
                                 drawn.above()
                             }
-                    } else if atStart {
+                    } else if atStart, only == nil {
                         RoomOpening(detail: detail)
                     }
-                    if rows.isEmpty { empty(detail) }
+                    if rows.isEmpty { if let talk = model.only { RoomOnlyEmpty(talk: talk) } else { empty(detail) } }
                     ForEach(rows) { row in
                         let m = row.message
                         if m.topic == nil, let info = topics[m.seq], let closed = info.closed {
@@ -787,7 +853,7 @@ struct RoomPage: View {
                                 if row.newDay { RoomDayLine(date: m.date) }
                                 RoomTopicClosedLine(root: m, info: info, conclusion: closed.text, detail: detail) { openTopic = m.seq }
                             }
-                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }) { pick(m.seq) })
+                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { pick(m.seq) })
                             .background { keptMark(row.id, foot: row.id == footRow, proxy: proxy) }
                             .id(row.id)
                         } else {
@@ -796,22 +862,23 @@ struct RoomPage: View {
                                        quoted: row.message.replyTo.flatMap { model.message($0) },
                                        forMe: row.message.to.contains(RoomSeat.you) && row.message.seq > (model.seenAtOpen ?? .max) && !seenForMe.contains(m.seq),
                                        flashing: flash == row.id,
-                                       openCard: { openCard($0) },
-                                       reply: waitingOne != nil || picks != nil ? nil : { model.replyTo = row.message.seq; writing = true },
-                                       mention: { mention($0) },
+                                       openCard: { if stands() { openCard($0) } },
+                                       reply: waitingOne != nil || picks != nil || only != nil ? nil : { guard stands() else { return }; model.replyTo = row.message.seq; writing = true },
+                                       mention: { if stands() { mention($0) } },
                                        openFile: { showFile($0) },
-                                       jump: { seq in Task { if let said = await model.reveal(seq, api: app.api) { app.banner = said } } },
-                                       poke: { handles in Task { await model.poke(handles, api: app.api) } },
-                                       delete: busy ? nil : { putKeyboardAway(); model.ask([$0], call: app.macCall) },
-                                       select: busy ? nil : { model.picks = RoomPicks($0.seq); putKeyboardAway() },
+                                       jump: { seq in if let leaveTo { leaveTo(seq); return }; Task { if let said = await model.reveal(seq, api: app.api) { app.banner = said } } },
+                                       poke: { handles in Task { if stands() { await model.poke(handles, api: app.api) } } },
+                                       delete: busy ? nil : { guard stands() else { return }; putKeyboardAway(); model.ask([$0.seq], call: app.macCall) },
+                                       select: busy ? nil : { guard stands() else { return }; model.choice.begin($0.seq, call: app.macCall); putKeyboardAway() },
+                                       only: only == nil ? { if stands() { showOnly(RoomMember($0, in: detail)) } } : nil,
                                        topic: threads[m.seq],
-                                       fromTopic: m.alsoRoom ? m.topic.map { n in RoomTopicWords.title(model.message(n), n: n, detail: detail) } : nil,
+                                       fromTopic: m.alsoRoom || only != nil ? m.topic.map { n in RoomTopicWords.title(model.message(n), n: n, detail: detail) } : nil,
                                        openTopic: { openTopic = $0 },
                                        topicOf: { topicRoot(of: $0, detail: detail) },
                                        viewPicture: { openRoomPictures(RoomPictureSet.of(messages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
                                        seen: { withAnimation(.easeOut(duration: 0.8)) { _ = seenForMe.insert(m.seq) } },
                                        outgoing: waitingOne, rooms: app.rooms, edit: { model.edit($0, in: app.rooms); writing = true })
-                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }) { pick(m.seq) })
+                            .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { pick(m.seq) })
                             .opacity(flight?.row.id == row.id ? 0 : 1)
                             .background {
                                 if flight?.row.id == row.id {
@@ -824,7 +891,7 @@ struct RoomPage: View {
                     }
                     // Those answering now (#1045, the Mac's #543).
                     if below == 0 {
-                        RoomTypingRows(seats: detail.typing) { openCard($0) }
+                        if only == nil { RoomTypingRows(seats: detail.typing) { if stands() { openCard($0) } } }
                     } else {
                         // The bottom of what is drawn come near: those after it. Under what is read, which stays.
                         Color.clear.frame(height: 1)
@@ -872,6 +939,15 @@ struct RoomPage: View {
                 else if atEnd || all.last?.message.from == RoomSeat.you { marks.keep = nil; withAnimation(nil) { proxy.scrollTo("end", anchor: .bottom) } } else { unseen = true }
                 land(all)
             }
+            // Started over: at the newest, as the page opens; once more when all of it is laid out.
+            .onChange(of: model.restarts) {
+                flash = nil
+                aboveFailed = false
+                atEnd = true
+                unseen = false
+                toNewest(proxy)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { if atEnd { followEnd(proxy, animated: false) } }
+            }
             // The Mac's answer after the room had it, or with another's message after it (review #1078): by its seq.
             .onChange(of: model.sent) { land(all) }
             .onChange(of: model.focus) { _, seq in
@@ -901,7 +977,14 @@ struct RoomPage: View {
             .onChange(of: picks != nil) { if atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { followEnd(proxy, animated: false) } } }
             .onChange(of: writing) { _, on in if on && atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { followEnd(proxy, animated: false) } } }
             // Over the timeline, not in it: in it, its height moved what is read.
-            .overlay(alignment: .top) { if model.readingAbove || aboveFailed { ReadingAbove(failed: aboveFailed).padding(.top, 8) } }
+            .overlay(alignment: .top) {
+                VStack(spacing: 8) {
+                    if model.readingAbove || aboveFailed { ReadingAbove(failed: aboveFailed) }
+                    if picks != nil { RoomSelectToHere(model: model, sight: sight, up: true) }
+                }
+                .padding(.top, 8)
+            }
+            .overlay(alignment: .bottom) { if picks != nil { RoomSelectToHere(model: model, sight: sight, up: false).padding(.bottom, 8) } }
             .overlay(alignment: .bottomTrailing) {
                 if !atEnd && !rows.isEmpty {
                     LatestButton(unseen: unseen) {
@@ -916,7 +999,7 @@ struct RoomPage: View {
 
     /// Chosen or not any more; as many as go at once are: said so.
     private func pick(_ seq: Int) {
-        if model.picks?.toggle(seq, in: model.shown) == false { app.banner = "一次最多选 \(RoomPicks.most) 条" }
+        if let said = model.choice.toggle(seq) { app.banner = said }
     }
 
     /// Back at the newest from a message jumped to, or from far up: only the last ones drawn again, as the page opened.
@@ -1083,6 +1166,7 @@ struct RoomPage: View {
     /// talk, scrolled to, the pages above read first. One the room does not have says so.
     /// Only the last `#n` asked for goes on (review #1696): `jump`, the one counted when it was asked, if not now.
     private func go(to seq: Int, jump: Int? = nil) {
+        if let leaveTo { return leaveTo(seq) }
         let jump = jump ?? model.jump(), api = app.api
         Task {
             let found = await model.find(seq, api: api)
@@ -1164,15 +1248,16 @@ struct HearsClearing: ViewModifier {
 /// What is asked before the room is cleared, or messages of it deleted or recalled; and what the page does once one of
 /// them ended (`RoomDeeds`). Everything asked is as it was when the box opened: the Mac, the room, the messages.
 private struct RoomDeedBoxes: ViewModifier {
-    @Bindable var model: RoomPageModel
+    let model: RoomPageModel
     let name: String
     /// Nil: the room is being exported or moved now.
     let export: (() -> Void)?
     @Environment(AppModel.self) private var app
 
     func body(content: Content) -> some View {
+        @Bindable var choice = model.choice
         content
-            .pixelBox(item: $model.asking) { asking in
+            .pixelBox(item: $choice.asking) { asking in
                 let clears = asking.kind == .clear
                 let yes = asking.offers.map { kind in
                     PixelBox.Action(label: kind.word, role: .destructive) { model.confirm(asking, kind, with: app.rooms.deeds) }
@@ -1198,19 +1283,32 @@ private struct RoomPickBar: View {
     @Environment(\.interfaceLook) private var look
 
     var body: some View {
-        let picked = model.picked
+        let choice = model.choice, chosen = choice.chosen, want = Set(chosen)
+        let here = model.shown.filter { want.contains($0.seq) }
         let deed = app.rooms.deeds.of(model.id).flatMap { $0.running ? $0 : nil }
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("已选 \(picked.count) 条").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
-                Spacer(minLength: 8)
-                Button("取消") { model.picks = nil }.font(.system(size: 15)).tint(look.isClassic ? Theme.signal : Theme.ink)
+            HStack(spacing: 14) {
+                Text(verbatim: "已选 \(chosen.count) 条").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
+                if choice.reading { PixelSpinner(color: Theme.secondaryInk, classicSmall: true) }
+                Spacer(minLength: 0)
+                if choice.offersAll {
+                    Group {
+                        if (choice.picks?.left ?? 0) == 0, let total = model.only?.total, total > 0, chosen.count >= total {
+                            Button("全不选") { choice.selectNone() }
+                        } else {
+                            Button("全选") { let call = app.macCall; Task { if let said = await choice.selectAll(call: call) { app.banner = said } } }
+                        }
+                    }
+                    .font(.system(size: 15)).tint(look.isClassic ? Theme.signal : Theme.ink).disabled(choice.reading || deed != nil)
+                }
+                Button("取消") { choice.end() }.font(.system(size: 15)).tint(look.isClassic ? Theme.signal : Theme.ink)
             }
             // One under another where they do not fit side by side: each word whole.
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { buttons(picked, deed) }
-                VStack(alignment: .leading, spacing: 8) { buttons(picked, deed) }
+                HStack(spacing: 8) { buttons(chosen, here, deed) }
+                VStack(alignment: .leading, spacing: 8) { buttons(chosen, here, deed) }
             }
+            if chosen.count > RoomPicks.mostRecalled { Text(RoomPicks.tooManyToRecall).font(.system(size: 12)).foregroundStyle(.secondary) }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1218,17 +1316,112 @@ private struct RoomPickBar: View {
         .overlay(alignment: .top) { HairRule() }
     }
 
-    private func buttons(_ picked: [RoomMessage], _ deed: RoomDeed?) -> some View {
+    private func buttons(_ chosen: [Int], _ here: [RoomMessage], _ deed: RoomDeed?) -> some View {
         ForEach(RoomDeedKind.ofMessages, id: \.self) { kind in
-            Button { model.ask(picked, kind, call: app.macCall) } label: {
+            Button { model.ask(chosen, kind, call: app.macCall) } label: {
                 HStack(spacing: 6) {
                     if deed?.kind == kind { PixelSpinner(color: Theme.secondaryInk, classicSmall: true) }
                     ButtonWord(kind.word).fixedSize()
                 }
             }
             .buttonStyle(SquareButtonStyle(destructive: true, expand: false))
-            .disabled(deed != nil || !RoomPicks.offers(kind, picked, in: detail))
+            .disabled(deed != nil || model.choice.reading || !RoomPicks.offers(kind, here, unseen: chosen.count - here.count, in: detail))
         }
+    }
+}
+
+/// Which of the messages that can be chosen are in sight, while some are being chosen: the first and the last. Kept
+/// apart from the page, which is not drawn again as they change.
+@MainActor @Observable
+final class RoomSight {
+    private(set) var top: Int?
+    private(set) var bottom: Int?
+    @ObservationIgnored private var seen: Set<Int> = []
+    @ObservationIgnored private var waits = false
+
+    func mark(_ seq: Int, _ on: Bool) {
+        if on { seen.insert(seq) } else { seen.remove(seq) }
+        guard !waits else { return }
+        waits = true
+        // Once for all the rows of one move.
+        DispatchQueue.main.async { [self] in
+            waits = false
+            if top != seen.min() { top = seen.min() }
+            if bottom != seen.max() { bottom = seen.max() }
+        }
+    }
+}
+
+/// 「选到这里」 (user #4742, as WeChat's): the first message chosen scrolled out of sight, all from it to the one at this
+/// edge of the screen — the top one's when scrolled `up` from it, the bottom one's when down.
+private struct RoomSelectToHere: View {
+    let model: RoomPageModel
+    let sight: RoomSight
+    let up: Bool
+    @Environment(AppModel.self) private var app
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        if let first = model.choice.first, let top = sight.top, let bottom = sight.bottom, up ? bottom < first : top > first,
+           model.choice.reaches(up ? top : bottom), !app.rooms.deeds.running(model.id) {
+            Button {
+                let call = app.macCall
+                Task { if let said = await model.choice.select(to: up ? top : bottom, call: call) { app.banner = said } }
+            } label: {
+                HStack(spacing: 5) {
+                    LookGlyph(glyph: up ? "↑" : "↓", symbol: up ? "arrow.up.to.line" : "arrow.down.to.line", size: 13)
+                    Text("选到这里").font(.system(size: 13, weight: .medium))
+                }
+                .foregroundStyle(Theme.signal)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .grounded(Theme.panel, radius: 16)
+                .framed(Theme.line, radius: 16)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+/// Over one member's messages: whose they are, and how many.
+private struct RoomOnlyTitle: View {
+    let handle: String
+    let talk: RoomOnly?
+
+    var body: some View {
+        VStack(spacing: 1) {
+            Text(handle == RoomSeat.you ? "只看我的消息" : "只看 @\(handle)").font(.headline).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.middle)
+            if let total = talk?.total { Text(verbatim: "共 \(total) 条").mono(11).foregroundStyle(.secondary) }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct RoomOnlyEmpty: View {
+    let talk: RoomOnly
+
+    var body: some View {
+        Group {
+            if talk.unsupported { Text("这个群所在那台 Mac 的服务版本较旧，不能只看一个成员的消息，请先更新") }
+            else if talk.loaded { Text("还没有消息") }
+            else { PixelSpinner(color: Theme.secondaryInk) }
+        }
+        .font(.system(size: 13)).foregroundStyle(Theme.inkDim).multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity).padding(.horizontal, 40).padding(.vertical, 40)
+    }
+}
+
+/// One member's messages alone, on a page over the room's or over a topic's; `leave`: a `#n` tapped there.
+struct RoomOnlyDestination: ViewModifier {
+    @Binding var member: RoomMember?
+    let room: RoomPageModel
+    let leave: (Int) -> Void
+    @Environment(AppModel.self) private var app
+
+    func body(content: Content) -> some View {
+        content.navigationDestination(item: $member) { RoomPage(only: $0, of: room, leave: leave).followsLook() }
+            // It may have closed for a name that is another's: opened again from a topic, which reads no room, it is
+            // to be of who has the name now.
+            .onChange(of: member) { _, now in if now == nil { Task { await room.refresh(app.api) } } }
     }
 }
 
@@ -1237,7 +1430,9 @@ private struct RoomPickBar: View {
 private struct RoomPickRow: ViewModifier {
     let message: RoomMessage
     let on: Bool?
+    let sight: RoomSight
     let toggle: () -> Void
+    @Environment(\.roomTimelineHeight) private var screen
 
     func body(content: Content) -> some View {
         let can = RoomPicks.can(message)
@@ -1248,6 +1443,17 @@ private struct RoomPickRow: ViewModifier {
             content.accessibilityHidden(on != nil)
         }
         .background(on == true && can ? Theme.signal.opacity(0.08) : Color.clear)
+        .background {
+            if on != nil, can {
+                // In sight: half of it, or of what fits.
+                Color.clear
+                    .onGeometryChange(for: Bool.self) { [screen] g in
+                        let f = g.frame(in: .named("roomTimeline")), shown = min(f.maxY, screen) - max(f.minY, 0)
+                        return shown > 0 && shown >= min(f.height, screen) / 2
+                    } action: { sight.mark(message.seq, $0) }
+                    .onDisappear { sight.mark(message.seq, false) }
+            }
+        }
         .overlay {
             // Over the message: its links, pictures and topic are not opened meanwhile.
             if let on {
@@ -1320,6 +1526,8 @@ struct RoomMessageRow: View {
     let delete: ((RoomMessage) -> Void)?
     /// Several to delete or recall together (user #4561), this one first.
     var select: ((RoomMessage) -> Void)? = nil
+    /// Its writer's messages alone (user #4742); nil: they are already.
+    var only: ((String) -> Void)? = nil
     /// Its topic, under it when answered (the Mac's #568); a reply sent to the room as well names the topic it came
     /// from; `openTopic` opens one by the message it hangs from (nil: on a topic's own page).
     var topic: RoomThread? = nil
@@ -1420,6 +1628,7 @@ struct RoomMessageRow: View {
                 // Its talk on a page of its own (the Mac's #568): the topic it is in, or one hanging from it.
                 if !m.deleted, let openTopic { Button("在话题里回复", systemImage: "bubble.left.and.text.bubble.right") { openTopic(topicOf?(m) ?? m.topic ?? m.seq) } }
                 if m.from != RoomSeat.you, seat?.here == true { Button("Mention", systemImage: "at") { mention(m.from) } }
+                if let only { Button(m.from == RoomSeat.you ? "只看我的消息" : "只看 TA 的消息", systemImage: "line.3.horizontal.decrease.circle") { only(m.from) } }
                 if !m.deleted {
                     Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = m.text }
                     if let select { Button("Select", systemImage: "checkmark.circle") { select(m) } }

@@ -124,6 +124,56 @@ final class RoomReadsTests: XCTestCase {
 
     /// Review #2759: a whole read of a full page all after what the page has (an answer's, or the copy kept from
     /// before) may not reach it: the page starts over from it. One that reaches it, or is not full, does not.
+    /// Review #4777 ①, lead #4778: #150, read above, is `web`'s; it leaves and another takes the name — the service has
+    /// what the first said under its new name, but no read of the last 200 reaches #150.
+    func testANameAnothersSinceLetsGoOfAllThatWasRead() throws {
+        func room(_ seqs: ClosedRange<Int>, _ seats: String, by: String) throws -> RoomDetail {
+            let said = seqs.map { #"{"seq":\#($0),"from":"\#($0 > 500 ? "web" : by)","text":"x"}"# }.joined(separator: ",")
+            return try JSONDecoder().decode(RoomDetail.self, from: Data(#"{"room":{"id":"r"},"seats":[{"handle":"you","kind":"user","member":"y"},\#(seats)],"messages":[\#(said)]}"#.utf8))
+        }
+        let old = #"{"handle":"web","kind":"session","member":"a","joinedAt":7}"#
+        let new = #"{"handle":"web-2","kind":"session","member":"a","joinedAt":7},{"handle":"web","kind":"session","member":"b","joinedAt":7}"#
+        for whole in [false, true] {
+            var reads = RoomReads(), timeline = RoomTimeline()
+            func read(_ s: Int, _ detail: RoomDetail) -> RoomReads.Take {
+                let ask = reads.next(now: at(s)), take = reads.took(ask, (detail, nil), before: timeline.detail, now: at(s))
+                XCTAssertEqual(ask.after == nil, s == 0 || s >= 30 || s == 3)
+                switch take {
+                case .room(let room, let came, let startOver): timeline.show(room, came: came, startOver: startOver)
+                case .again: timeline.startOver()
+                default: XCTFail("\(take)")
+                }
+                return take
+            }
+            _ = read(0, try room(301...500, old, by: "web"))
+            timeline.putAbove(try room(101...300, old, by: "web").messages)
+            // One new to the room, one that left, another terminal: nothing is let go.
+            _ = read(1, try room(501...501, #"{"handle":"web","kind":"session","member":"a","terminal":"t9","left":9},{"handle":"api","kind":"session","member":"c"}"#, by: "web"))
+            XCTAssertEqual(reads.moves, 0)
+            let row = RoomMember(try XCTUnwrap(timeline.message(150)).from, in: timeline.detail)
+            // Only the name changed, nothing was said: an `after`'s answer with no message in it says so too.
+            let early = reads.next(now: at(whole ? 31 : 2)), found = reads.next(now: at(whole ? 31 : 2))
+            let news = try whole ? room(302...501, new, by: "web-2") : room(502...502, new, by: "web-2").with(messages: [])
+            guard case .again = reads.took(early, (news, "v2"), before: timeline.detail, now: at(whole ? 31 : 2)) else { return XCTFail("read whole at once") }
+            timeline.startOver()
+            XCTAssertTrue(timeline.shown.isEmpty)
+            // Asked before that was known: late, whatever it brings.
+            XCTAssertEqual(reads.took(found, (try room(302...501, old, by: "web"), "v1"), before: timeline.detail, now: at(whole ? 31 : 2)), .late)
+            let anew = reads.next(now: at(whole ? 32 : 3))
+            XCTAssertTrue(anew.after == nil && anew.etag == nil)
+            guard case .room(let room1, let came, _) = reads.took(anew, (try room(302...501, new, by: "web-2"), "v3"), before: timeline.detail, now: at(whole ? 32 : 3)) else { return XCTFail("the room") }
+            timeline.show(room1, came: came)
+            XCTAssertEqual(reads.moves, 1)
+            XCTAssertNil(timeline.message(150), "read again above, not kept")
+            XCTAssertEqual(timeline.message(400)?.from, "web-2")
+            // The menu still up from the old row is of the one before.
+            XCTAssertFalse(row.isStill(in: try XCTUnwrap(timeline.detail)))
+            XCTAssertEqual(row.query.map(\.value), ["web", "a"])
+            timeline.putAbove(try room(101...300, new, by: "web-2").messages)
+            XCTAssertEqual(timeline.message(150)?.from, "web-2")
+        }
+    }
+
     func testAWholeReadThatDoesNotReachWhatThePageHasStartsItOver() {
         var reads = RoomReads()
         reads.known(Self.room(1...10).messages)

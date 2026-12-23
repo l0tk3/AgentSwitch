@@ -28,6 +28,8 @@ struct RoomAvatarPicker: View {
     /// The classic ground's colour; nil: as it is.
     @State private var bg: Int?
     @State private var saving = false
+    /// Who was called what as it opened (lead #4796): the name another's since, nothing is saved.
+    @State private var mark: Int?
     @State private var error: String?
     /// The user's name as typed; nil: not touched.
     @State private var name: String?
@@ -86,6 +88,7 @@ struct RoomAvatarPicker: View {
             }
         }
         .presentationDetents([.large])
+        .onAppear { if mark == nil { mark = model.membersMoved } }
         .task { await load() }
     }
 
@@ -245,6 +248,7 @@ struct RoomAvatarPicker: View {
         #if DEBUG
         if DemoRooms.isDemo { dismiss(); return }
         #endif
+        guard isYou || mark == model.membersMoved else { dismiss(); return }
         saving = true
         defer { saving = false }
         error = nil

@@ -321,6 +321,13 @@ final class RoomTopicModel {
     /// Another Mac is in use than its room's.
     private func elsewhere(_ api: AgentSwitchAPI?) -> Bool { api != nil && mac != nil && mac != YourName.mac }
 
+    /// A name in the room is another's now (lead #4778): what was read, or is being, says it of the one before.
+    func startOver() {
+        asked += 1
+        thread = []
+        loaded = false
+    }
+
     /// Read again; what the user has now seen of it marked so.
     func load(_ api: AgentSwitchAPI?, seen: Int?) async {
         guard !elsewhere(api) else { return }
@@ -454,6 +461,8 @@ struct RoomTopicPage: View {
     @State private var members: RoomPage.MembersRequest?
     @State private var ownAvatar = false
     @State private var adding = false
+    /// The member whose messages are to be shown alone, over this page (user #4742).
+    @State private var onlyOf: RoomMember?
 
     init(room: RoomPageModel, n: Int, focus: Int? = nil, leave: ((Int) -> Void)? = nil) {
         self.room = room
@@ -515,13 +524,21 @@ struct RoomTopicPage: View {
         }
         .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: room, handle: RoomSeat.you).followsLook() }
         .sheet(item: $members) { asked in
-            RoomMembersSheet(model: room, opening: asked.card, add: { adding = true }, mention: { mention($0) }).followsLook()
+            RoomMembersSheet(model: room, opening: asked.card, add: { adding = true }, mention: { mention($0) },
+                             only: room.only == nil ? { member in DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { if let said = room.notStill(member) { app.banner = said } else { onlyOf = member } } } : nil).followsLook()
         }
         .sheet(isPresented: $adding) {
             RoomSessionsSheet(purpose: .add(room: room.id, seated: Set(detail?.sessions.compactMap(\.terminal) ?? []))) { _ in
                 Task { await room.run(app.api) { _ in } }
             }
             .followsLook()
+        }
+        .modifier(RoomOnlyDestination(member: $onlyOf, room: room) { seq in onlyOf = nil; leave?(seq) })
+        .onChange(of: room.membersMoved) {
+            members = nil
+            onlyOf = nil
+            model.startOver()
+            Task { await model.load(app.api, seen: info?.seen) }
         }
         // The room's page behind reads nothing meanwhile: a clearing is heard of from the list here (user #4555).
         .modifier(HearsClearing(model: room))
@@ -578,7 +595,7 @@ struct RoomTopicPage: View {
             Text("写一句结论。结束后群里只留一行结论，点开还能看原话。")
         }
         .task(id: app.connection.endpoint) {
-            model.read = { [weak rooms = app.rooms] room, messages in rooms?.outbox.seen(room, messages) }
+            model.read = { [weak rooms = app.rooms, page = room] room, messages in rooms?.outbox.seen(room, messages); page.choice.heard(messages) }
             model.clearedUpTo = { [weak rooms = app.rooms, id = room.id] in rooms?.clearings.upTo(id) }
             while !Task.isCancelled {
                 await model.load(app.api, seen: info?.seen)
@@ -647,16 +664,19 @@ struct RoomTopicPage: View {
     }
 
     private func row(_ row: RoomRow, detail: RoomDetail, handles: Set<String>, outgoing: RoomOutgoing? = nil) -> some View {
-        RoomMessageRow(row: row, detail: detail, handles: handles,
+        // As on the room's page: a tap from before a name became another's does nothing (lead #4780).
+        let mark = room.membersMoved
+        let stands = { room.membersMoved == mark }
+        return RoomMessageRow(row: row, detail: detail, handles: handles,
                        quoted: row.message.replyTo.flatMap { n in model.thread.first { $0.seq == n } ?? room.message(n) },
                        forMe: false, flashing: flash == row.id,
-                       openCard: { if $0 == RoomSeat.you { ownAvatar = true } else { members = RoomPage.MembersRequest(card: $0) } },
+                       openCard: { guard stands() else { return }; if $0 == RoomSeat.you { ownAvatar = true } else { members = RoomPage.MembersRequest(card: $0) } },
                        reply: nil,
-                       mention: { handle in mention(handle) },
+                       mention: { handle in if stands() { mention(handle) } },
                        // As the room's page: a file in its folder, on the Files page (lead #4198).
                        openFile: { if room.isHere { app.showInFiles(MacPath.parent($0) ?? $0) } },
                        jump: { _ in },
-                       poke: { handles in Task { await room.poke(handles, api: app.api) } },
+                       poke: { handles in Task { if stands() { await room.poke(handles, api: app.api) } } },
                        delete: nil,
                        threadRoot: model.topic,
                        // An answer said in the room, or a reply sent there as well (user #725).

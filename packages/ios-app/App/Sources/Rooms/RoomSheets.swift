@@ -11,14 +11,18 @@ struct RoomMembersSheet: View {
     /// A member whose card is shown first (a tap on a face or a name in the timeline).
     let opening: String?
     let add: () -> Void
-    let mention: (String) -> Void
+    /// Nil: no box to put it in.
+    let mention: ((String) -> Void)?
+    /// A member's messages alone (user #4742); nil: they are already.
+    let only: ((RoomMember) -> Void)?
     @Environment(AppModel.self) private var app
     @Environment(\.interfaceLook) private var look
     @Environment(\.dismiss) private var dismiss
     @State private var path: [String]
     @State private var detent: PresentationDetent = .medium
 
-    init(model: RoomPageModel, opening: String?, add: @escaping () -> Void, mention: @escaping (String) -> Void) {
+    init(model: RoomPageModel, opening: String?, add: @escaping () -> Void, mention: ((String) -> Void)?, only: ((RoomMember) -> Void)? = nil) {
+        self.only = only
         self.model = model
         self.opening = opening
         self.add = add
@@ -52,7 +56,7 @@ struct RoomMembersSheet: View {
             .background { Theme.base.ignoresSafeArea() }
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: String.self) { handle in
-                SeatCardPage(model: model, handle: handle, mention: { dismiss(); mention($0) }, close: { dismiss() })
+                SeatCardPage(model: model, handle: handle, mention: mention.map { say in { dismiss(); say($0) } }, only: only.map { show in { dismiss(); show($0) } }, close: { dismiss() })
             }
             .toolbar {
                 ToolbarItem(placement: .principal) { Text("Members").font(.headline) }
@@ -120,11 +124,15 @@ private struct RoomMemberRow: View {
 private struct SeatCardPage: View {
     let model: RoomPageModel
     let handle: String
-    let mention: (String) -> Void
+    let mention: ((String) -> Void)?
+    let only: ((RoomMember) -> Void)?
     let close: () -> Void
     @Environment(AppModel.self) private var app
     @Environment(\.interfaceLook) private var look
     @Environment(\.dismiss) private var dismiss
+    /// Who was called what as the card opened (lead #4780): its name another's since, nothing is done from it.
+    @State private var mark: Int?
+    private var stands: Bool { mark == model.membersMoved }
     @State private var confirmRemove = false
     @State private var confirmEnd = false
     @State private var busy = false
@@ -155,9 +163,14 @@ private struct SeatCardPage: View {
                 if seat.left == nil, !seat.carried, !seat.isUser, seat.terminal != nil {
                     SeatTurnSection(model: model, seat: seat)
                 }
+                // One that left is still on what it said.
+                if let only {
+                    let member = RoomMember(handle, in: model.detail)
+                    Section { Button("只看 TA 的消息") { if stands { only(member) } } }
+                }
                 if seat.left == nil {
                     Section {
-                        Button("Mention") { mention(handle) }
+                        if let mention { Button("Mention") { if stands { mention(handle) } } }
                         if let terminal = seat.terminal, seat.state != .exited, app.terminals.terminals.contains(where: { $0.id == terminal }) {
                             Button("Open Terminal") { close(); app.openTerminal(terminal) }
                         }
@@ -242,7 +255,7 @@ private struct SeatCardPage: View {
                 if seat.left == nil {
                     Section {
                         Toggle("Admin", isOn: Binding(get: { seat.canAdd }, set: { on in
-                            Task { busy = true; await model.run(app.api) { try await $0.setSeat(handle, in: model.id, canAdd: on) }; busy = false }
+                            Task { busy = true; await run { try await $0.setSeat(handle, in: model.id, canAdd: on) }; busy = false }
                         }))
                         .disabled(seat.byAgent || busy)
                     } footer: {
@@ -286,6 +299,7 @@ private struct SeatCardPage: View {
             }
         }
         .navigationTitle("@\(handle)")
+        .onAppear { if mark == nil { mark = model.membersMoved } }
         .navigationBarTitleDisplayMode(.inline)
         // The node's running sessions, fresh, for one brought from another node to be given.
         .task { if model.detail?.seat(handle)?.carried == true { await app.refreshTerminals() } }
@@ -319,7 +333,7 @@ private struct SeatCardPage: View {
             Button("Remove", role: .destructive) {
                 Task {
                     busy = true
-                    let done = await model.run(app.api) { try await $0.unseat(handle, in: model.id) }
+                    let done = await run { try await $0.unseat(handle, in: model.id) }
                     busy = false
                     if done { dismiss() }
                 }
@@ -338,18 +352,21 @@ private struct SeatCardPage: View {
     /// Something done to the member, then the room read again.
     /// What putting its files back would do, read before anything is done.
     private func lookAtFilesBack() async {
-        guard let api = model.here(app.api) else { return }
+        guard stands, let api = model.here(app.api) else { return }
         busy = true
         defer { busy = false }
-        do { filesBack = try await api.rewindFiles(handle, in: model.id); model.error = nil }
+        do { let files = try await api.rewindFiles(handle, in: model.id); if stands { filesBack = files; model.error = nil } }
         catch { model.error = error.localizedDescription }
     }
+
+    @discardableResult
+    private func run(_ work: (AgentSwitchAPI) async throws -> Void) async -> Bool { stands ? await model.run(app.api, work) : false }
 
     private func act(_ work: @escaping (AgentSwitchAPI) async throws -> Void) async {
         busy = true
         defer { busy = false }
         said = nil
-        await model.run(app.api, work)
+        await run(work)
     }
 
     /// Out and its terminal closed; with work unfinished it is asked for its handover note first, unless `now`.
@@ -357,7 +374,7 @@ private struct SeatCardPage: View {
         busy = true
         defer { busy = false }
         var handingOver = false
-        let done = await model.run(app.api) { handingOver = try await $0.unseat(handle, in: model.id, close: .end, now: now).handingOver }
+        let done = await run { handingOver = try await $0.unseat(handle, in: model.id, close: .end, now: now).handingOver }
         guard done else { return }
         if handingOver { said = "正在等它写交接，最多两分钟。写完就结束。" } else { dismiss() }
     }

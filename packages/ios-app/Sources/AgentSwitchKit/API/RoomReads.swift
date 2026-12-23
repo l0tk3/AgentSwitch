@@ -67,6 +67,9 @@ public struct RoomReads: Sendable {
     /// The last whole read taken, by its number; and the number after which one is wanted.
     private var wholeTaken = 0
     private var wholeWanted = 0
+    /// The seats as last read, and how many times a name in them has been another's since (`RoomMember.moved`).
+    private var seats: [RoomSeat]?
+    public private(set) var moves = 0
 
     public init(wholeEvery: Duration = .seconds(30)) {
         self.wholeEvery = wholeEvery
@@ -88,8 +91,26 @@ public struct RoomReads: Sendable {
     }
 
     /// `ask`'s answer (`answer` nil: unchanged since its version), to be put on `before` (the room the page has).
+    /// A name another's since (lead #4778): the service moved what the one before said to its new name, also above what
+    /// is read again, so the page lets go of all it had and reads the room whole, asked anew: what was asked before then
+    /// is late, whatever it brings (lead #4780).
     public mutating func took(_ ask: Ask, _ answer: (detail: RoomDetail, etag: String?)?, before: RoomDetail?,
                               now: ContinuousClock.Instant = .now) -> Take {
+        let take = put(ask, answer, before: before, now: now)
+        guard case .room(let room, let came, _) = take else { return take }
+        let was = seats ?? before?.seats ?? []
+        seats = room.seats
+        guard RoomMember.moved(was, room.seats) else { return take }
+        moves += 1
+        taken = tickets
+        wholeWanted = tickets
+        last = nil
+        forget()
+        return .again(came)
+    }
+
+    private mutating func put(_ ask: Ask, _ answer: (detail: RoomDetail, etag: String?)?, before: RoomDetail?,
+                              now: ContinuousClock.Instant) -> Take {
         guard ask.ticket > taken else { return .late }
         taken = ask.ticket
         let after = ask.after

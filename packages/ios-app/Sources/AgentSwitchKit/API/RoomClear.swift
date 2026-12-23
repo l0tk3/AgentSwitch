@@ -210,33 +210,85 @@ public struct RoomRecalled: Sendable, Hashable {
     }
 }
 
-/// Several of a room's messages chosen (user #4561): what may be done with them, and what the user is asked first.
+/// Several of a room's messages chosen (user #4561): what may be done with them, and what the user is asked first. Not all
+/// of them need be on the page (user #4742): all of a member's, or all between two, are chosen by their numbers.
 public struct RoomPicks: Sendable, Hashable {
-    /// The most the service takes at once.
-    public static let most = 200
+    /// The most the service deletes at once; one before `messages/numbers` takes `mostBefore`.
+    public static let most = 5000
+    public static let mostBefore = 200
+    /// The most it recalls at once: each is looked for in the members' records.
+    public static let mostRecalled = 200
 
-    /// Their numbers, as tapped.
+    /// Their numbers.
     public private(set) var seqs: Set<Int>
+    /// The same in the order they were chosen: 「选到这里」 starts at the first of them; what it brought in goes from its
+    /// start to its other end, all of a member's from the oldest (lead #4802).
+    private var order: [Int]
+    /// All of a member's chosen: how many earlier ones there are than go at once.
+    public private(set) var left = 0
+    /// All of a member's chosen, none let go of since.
+    public private(set) var isAll = false
 
-    public init(_ first: Int) { seqs = [first] }
+    /// Nil: none yet.
+    public init(_ first: Int? = nil) {
+        order = first.map { [$0] } ?? []
+        seqs = Set(order)
+    }
 
-    /// The chosen that can still be, oldest first: one deleted meanwhile, here or elsewhere, is not among them.
-    public func messages(in shown: [RoomMessage]) -> [RoomMessage] { shown.filter { seqs.contains($0.seq) && Self.can($0) } }
+    private static func gone(_ shown: [RoomMessage]) -> Set<Int> { Set(shown.lazy.filter { $0.deleted }.map(\.seq)) }
+
+    /// The chosen that can still be, oldest first: one the page shows deleted meanwhile, here or elsewhere, is not among
+    /// them; one not on the page is.
+    public func live(in shown: [RoomMessage]) -> [Int] { seqs.subtracting(Self.gone(shown)).sorted() }
+
+    /// Where 「选到这里」 starts; nil: none is chosen any more.
+    public func first(in shown: [RoomMessage]) -> Int? {
+        let gone = Self.gone(shown)
+        return order.first { !gone.contains($0) }
+    }
 
     /// Chosen or not any more; false when as many as go at once are (those gone since not counted).
-    public mutating func toggle(_ seq: Int, in shown: [RoomMessage]) -> Bool {
-        if seqs.remove(seq) != nil { return true }
-        let live = Set(messages(in: shown).map(\.seq))
-        guard live.count < Self.most else { return false }
-        seqs = live.union([seq])
+    public mutating func toggle(_ seq: Int, in shown: [RoomMessage], most: Int = Self.mostBefore) -> Bool {
+        if seqs.contains(seq) { drop([seq]); return true }
+        return add([seq], in: shown, most: most)
+    }
+
+    /// These too, in this order; false, and none of them, when that is more than go at once.
+    public mutating func add(_ more: some Sequence<Int>, in shown: [RoomMessage], most: Int) -> Bool {
+        var now = self
+        now.drop(Self.gone(shown))
+        for n in more where now.seqs.insert(n).inserted { now.order.append(n) }
+        guard now.seqs.count <= most else { return false }
+        self = now
         return true
     }
 
+    /// Not chosen any more; false: none of them was.
+    @discardableResult
+    public mutating func drop(_ gone: Set<Int>) -> Bool {
+        guard !seqs.isDisjoint(with: gone) else { return false }
+        seqs.subtract(gone)
+        order.removeAll(where: gone.contains)
+        isAll = false
+        return true
+    }
+
+    /// All of a member's, as the service counted them, oldest first: `left` earlier ones are more than go at once.
+    public mutating func all(_ numbers: [Int], left: Int) {
+        seqs = Set(numbers)
+        order = numbers
+        self.left = left
+        isAll = true
+    }
+
+    public mutating func none() { self = RoomPicks() }
+
     /// Without those cleared; nil: none left.
     public func clearedUpTo(_ upTo: Int) -> RoomPicks? {
-        var left = self
-        left.seqs = seqs.filter { !RoomClear.gone($0, upTo) }
-        return left.seqs.isEmpty ? nil : left
+        var now = self
+        now.drop(seqs.filter { RoomClear.gone($0, upTo) })
+        now.left = 0
+        return now.seqs.isEmpty ? nil : now
     }
 
     /// One that can be chosen: not deleted, and on the Mac.
@@ -248,19 +300,24 @@ public struct RoomPicks: Sendable, Hashable {
         m.recallable || !takenBack(detail, [m]).isEmpty
     }
 
-    public static func offers(_ kind: RoomDeedKind, _ messages: [RoomMessage], in detail: RoomDetail) -> Bool {
+    /// `unseen`: how many more are chosen that are not on the page; whom those were for is the service's to know.
+    public static func offers(_ kind: RoomDeedKind, _ messages: [RoomMessage], unseen: Int = 0, in detail: RoomDetail) -> Bool {
         switch kind {
         case .clear: return false
-        case .delete: return !messages.isEmpty
-        case .tell: return messages.contains { $0.to.contains { $0 != RoomSeat.you } }
-        case .recall: return messages.contains { recallable($0, in: detail) }
+        case .delete: return !messages.isEmpty || unseen > 0
+        case .tell: return unseen > 0 || messages.contains { $0.to.contains { $0 != RoomSeat.you } }
+        case .recall: return messages.count + unseen <= mostRecalled && (unseen > 0 || messages.contains { recallable($0, in: detail) })
         }
     }
 
+    /// Why several cannot be recalled though they can be deleted.
+    public static let tooManyToRecall = "一次最多撤回 \(mostRecalled) 条，超过的只能删除"
+
     /// The members seated that recalling `messages` takes back, by the service's rule: who sent one, whom one has reached
     /// (not one still on its way, which is withdrawn), who read one by itself. In the order of the room's seats.
-    public static func takenBack(_ detail: RoomDetail, _ messages: [RoomMessage]) -> [String] {
-        var who: Set<String> = []
+    /// `from`: who sent others chosen, not on the page.
+    public static func takenBack(_ detail: RoomDetail, _ messages: [RoomMessage], from: String? = nil) -> [String] {
+        var who: Set<String> = from.map { [$0] } ?? []
         for m in messages where !m.deleted {
             let receipts = detail.receipts[m.seq] ?? [:]
             who.insert(m.from)
@@ -274,15 +331,18 @@ public struct RoomPicks: Sendable, Hashable {
 
     private static let place = "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到"
 
-    /// Asked before `kind` is done to several.
-    public static func asks(_ kind: RoomDeedKind, count: Int, back who: [String]) -> String {
+    /// Asked before `kind` is done to several. `unseen`: how many of them are not on the page; `left`: of all a member's,
+    /// how many earlier ones stay.
+    public static func asks(_ kind: RoomDeedKind, count: Int, back who: [String], unseen: Int = 0, left: Int = 0) -> String {
+        let stay = left > 0 ? "\n\n一次最多 \(most) 条，只选了最新的；更早的 \(left) 条没有选上，这次不会删，删完可以再选。" : ""
         switch kind {
         case .clear: return RoomClear.says
-        case .delete: return "删除选中的 \(count) 条？\(place)；已经收到的成员看过了，删不掉它记得的内容。"
-        case .tell: return "删除选中的 \(count) 条？\(place)；已经收到的成员会收到一句，让它忽略这些消息。"
+        case .delete: return "删除选中的 \(count) 条？\(place)；已经收到的成员看过了，删不掉它记得的内容。" + stay
+        case .tell: return "删除选中的 \(count) 条？\(place)；已经收到的成员会收到一句，让它忽略这些消息。" + stay
         case .recall:
-            let back = who.isEmpty ? "没有成员需要退回。"
-                : "再让 \(names(who)) 一个一个退回：每个只退一次，退到它最早碰到其中一条之前，之后没选中的消息会重新送给它。只退对话，它改过的文件不动；退不回的会列出是谁、为什么。可能要几十秒。"
+            let others = unseen > 0 ? "其中 \(unseen) 条还没加载出来，收到或读过它们的成员也会退回。" : ""
+            let back = who.isEmpty ? (unseen > 0 ? others : "没有成员需要退回。")
+                : others + "再让 \(names(who)) 一个一个退回：每个只退一次，退到它最早碰到其中一条之前，之后没选中的消息会重新送给它。只退对话，它改过的文件不动；退不回的会列出是谁、为什么。可能要几十秒。"
             return "撤回选中的 \(count) 条？先全部删掉，" + back
         }
     }
@@ -304,9 +364,14 @@ public struct RoomPicks: Sendable, Hashable {
 public struct RoomAsking: Equatable {
     public let call: MacCall
     public let room: String
+    /// Who was called what when it was asked (`RoomChoice.moved`).
+    var names = 0
     /// How far the room was cleared, as was known then; nil: never.
     public let clearedUpTo: Int?
+    /// Those of them that are on the page.
     public let messages: [RoomMessage]
+    /// Their numbers, oldest first: these and no others are deleted, whatever is said while the box is up.
+    public let seqs: [Int]
     public let kind: RoomDeedKind?
     /// The members a recall takes back.
     public let back: [String]
@@ -320,28 +385,31 @@ public struct RoomAsking: Equatable {
         self.room = room
         self.clearedUpTo = clearedUpTo
         messages = []
+        seqs = []
         kind = .clear
         back = []
         offers = [.clear]
         says = RoomClear.says
     }
 
-    /// Nil: none of them can be deleted (any more).
-    public init?(_ messages: [RoomMessage], kind: RoomDeedKind?, in detail: RoomDetail, clearedUpTo: Int?, call: MacCall) {
+    /// Nil: none of them can be deleted (any more). `unseen`: those chosen that are not on the page, by number; `from`:
+    /// they are all this member's; `left`: how many earlier ones of its stay.
+    public init?(_ messages: [RoomMessage], unseen: [Int] = [], from: String? = nil, left: Int = 0, kind: RoomDeedKind?, in detail: RoomDetail, clearedUpTo: Int?, call: MacCall) {
         self.clearedUpTo = clearedUpTo
         let going = messages.filter(RoomPicks.can)
-        guard let first = going.first else { return nil }
+        guard kind == nil ? !going.isEmpty : !going.isEmpty || !unseen.isEmpty else { return nil }
+        seqs = (going.map(\.seq) + unseen).sorted()
         self.call = call
         self.room = detail.room.id
         self.messages = going
         self.kind = kind
-        back = RoomPicks.takenBack(detail, going)
+        let back = RoomPicks.takenBack(detail, going, from: unseen.isEmpty ? nil : from)
+        self.back = back
         offers = kind.map { [$0] } ?? RoomDeedKind.ofMessages.filter { RoomPicks.offers($0, going, in: detail) }
-        says = kind.map { RoomPicks.asks($0, count: going.count, back: RoomPicks.takenBack(detail, going)) }
-            ?? RoomPicks.asksOne(first, in: detail, back: RoomPicks.takenBack(detail, going))
+        says = kind.map { RoomPicks.asks($0, count: going.count + unseen.count, back: back, unseen: unseen.count, left: left) }
+            ?? RoomPicks.asksOne(going[0], in: detail, back: back)
     }
 
-    public var seqs: [Int] { messages.map(\.seq) }
     public var head: String { kind?.word ?? "删除 #\(seqs[0])" }
 
     /// The yes is still to what was asked, as things are at the tap: the same Mac, the room cleared no further, and

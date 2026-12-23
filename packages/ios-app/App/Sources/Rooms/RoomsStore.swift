@@ -386,12 +386,22 @@ final class RoomPageModel {
     /// The Mac the room is on, by its fingerprint: the one shown when the page opened.
     let mac: String?
 
-    init(id: String, detail: RoomDetail? = nil, mac: String? = YourName.mac) {
+    /// The page is of one member's messages only (user #4742): what it shows in place of the timeline's.
+    let only: RoomOnly?
+    /// The messages chosen, and what the user is asked about them, or about the room.
+    let choice: RoomChoice
+
+    init(id: String, detail: RoomDetail? = nil, mac: String? = YourName.mac, only: RoomMember? = nil) {
         self.id = id
         self.timeline = RoomTimeline(detail: detail)
         self.mac = mac
+        self.only = only.map { RoomOnly(room: id, member: $0) }
+        choice = RoomChoice(room: id, member: only)
         seenAtOpen = detail?.room.readSeq
         noteYourName(detail, kept: true)
+        if let upTo = timeline.clearedUpTo { self.only?.cleared(upTo) }
+        choice.shown = { [weak self] in self?.shown ?? [] }
+        choice.cleared = { [weak self] in self?.clearedNow }
     }
 
     /// The name the user goes by (user #591) is the same in every room of a Mac: whichever is read says it — for the
@@ -436,7 +446,7 @@ final class RoomPageModel {
             }
         }
         // Only what is new, now and then whole (RoomReads); exactly as many new as come at most: whole at once.
-        for _ in 0..<2 {
+        for _ in 0..<3 {
             let ask = reads.next()
             let startedAt = ContinuousClock.now
             let asking = CACurrentMediaTime()
@@ -461,14 +471,19 @@ final class RoomPageModel {
             guard here(api) != nil else { return }
             // The clearing as known now, not as it was when this was asked (lead #4614).
             cleared(clearedElsewhere?())
-            switch reads.took(ask, fresh.map { ($0.room, $0.etag) }, before: detail) {
+            let moves = reads.moves
+            let took = reads.took(ask, fresh.map { ($0.room, $0.etag) }, before: detail)
+            if reads.moves != moves { movedMembers() }
+            switch took {
             // One asked later has been taken already: this answer is older than what is shown — even "unchanged",
             // which was against the version it was asked with. Nothing, not even the error cleared nor the room read.
             case .late: return
             case .same: break
             case .again(let came):
+                restarting = true
                 // What came holds the user's own too, Sending until said; the rest is read whole now.
                 read?(id, came)
+                choice.heard(came)
                 startOver()
                 continue
             case .room(let room, let came, let startOver):
@@ -476,6 +491,7 @@ final class RoomPageModel {
                 // Every message that came is the outbox's to look at, not only the last ones the room keeps (#2754).
                 let stale = timeline.isStale(room)
                 take(room, came: came, startOver: startOver)
+                if startOver || restarting { restarting = false; restarted += 1 }
                 // Read before a clearing known by now: the rest of it is as old, and the room is read whole next.
                 if stale { reads.again(); reads.forget() }
             }
@@ -485,9 +501,68 @@ final class RoomPageModel {
             break
         }
         error = nil
+        // One member's alone on the page: the others' are not seen by it.
+        guard only == nil else { return await readOnly(api) }
         await markRead(api)
         if first { OpenClock.mark("marked read") }
     }
+
+    /// The member's messages, read after the room: when something was said in it since, or done to them.
+    private func readOnly(_ api: AgentSwitchAPI) async {
+        guard let only, let detail, onlyChanged == nil else { return }
+        guard only.member.isStill(in: detail), membersMoved == 0 else {
+            movedOn = only.member.isStill(in: detail) ? "群里有成员改名或换了人，请重新打开" : only.member.changed
+            choice.end()
+            return
+        }
+        only.know(detail)
+        choice.know(detail)
+        only.note(timeline.shown)
+        guard only.isBehind(detail.room.lastSeq) else { return }
+        let first = !only.loaded
+        do {
+            let came = try await only.read(api, lastSeq: detail.room.lastSeq, still: { here(api) != nil && onlyChanged == nil })
+            choice.heard(only.messages)
+            if only.refused != nil { return choice.end() }
+            if came || first || only.total == nil { countOnly = true }
+        } catch {
+            if here(api) != nil { self.error = error.localizedDescription }
+        }
+    }
+
+    /// The member was renamed, or its name is another's now (review #4760), as the room says it or as the service
+    /// refused: the page of its messages closes, saying this.
+    var onlyChanged: String? { movedOn ?? only?.refused ?? choice.refused }
+    private var movedOn: String?
+
+    /// The times a name in the room has become another's (lead #4778): what was read is let go (`RoomReads.took`), and
+    /// what is open over it closes with the box — on one member's page the page itself.
+    private(set) var membersMoved = 0
+
+    private func movedMembers() {
+        // First of all: a tap of before is known by it (`RoomPage.timeline`).
+        membersMoved += 1
+        choice.moved()
+    }
+
+    /// `member` is still who has that name; else what is to be said.
+    func notStill(_ member: RoomMember) -> String? { detail.map(member.isStill) == false ? member.changed : nil }
+
+    /// How many the member has is to be asked again.
+    var countOnly = false
+
+    func countOnly(_ call: MacCall?) async {
+        guard countOnly, let only, let call, here(call.api) != nil else { return }
+        countOnly = false
+        let n = await choice.count(call)
+        if call.isNow { only.total = n }
+    }
+
+    /// The times the page let go of what it had and the last messages came anew: it is at its newest again — left where it
+    /// was, far up, it was past all there is, an empty screen.
+    var restarts: Int { only?.restarts ?? restarted }
+    private var restarted = 0
+    @ObservationIgnored private var restarting = false
 
     /// The page lets go of the messages it has: those of a read now are not known to reach them (review #2759, #2777).
     private func startOver() {
@@ -501,12 +576,14 @@ final class RoomPageModel {
     /// The timeline's messages with those the Mac said back to the outbox that this page's read has not yet: in the
     /// room's own talk, after what it has.
     func shown(with said: [RoomMessage]) -> [RoomMessage] {
+        if let only { return only.messages }
         let more = timeline.notYetRead(said)
         return more.isEmpty ? shown : shown + more
     }
 
     /// The messages the timeline shows: the room's, with what was read above them.
     var shown: [RoomMessage] {
+        if let only { return only.messages }
         #if DEBUG
         guard detail?.messages.isEmpty == false else { return timeline.shown }
         return timeline.shown + demoSaid
@@ -520,8 +597,11 @@ final class RoomPageModel {
 
     /// The message by number, wherever the page has it.
     func message(_ seq: Int) -> RoomMessage? {
-        timeline.message(seq)
+        only?.messages.first { $0.seq == seq } ?? timeline.message(seq)
     }
+
+    /// The first message there is, is on the page.
+    var atStart: Bool { only?.atStart ?? timeline.atStart }
 
     /// A message looked for by number: had, none in the room, or not to be read now (review #1696).
     enum Found { case message(RoomMessage), none, cleared, failed }
@@ -536,6 +616,7 @@ final class RoomPageModel {
         guard let api = here(api) else { return .failed }
         guard let page = try? await api.roomMessages(id, before: seq + 1, limit: 1) else { return RoomClear.gone(seq, clearedUpTo) ? .cleared : .failed }
         if RoomClear.gone(seq, clearedUpTo) { return .cleared }
+        choice.heard(page.messages)
         return page.messages.first { $0.seq == seq }.map(Found.message) ?? .none
     }
 
@@ -568,6 +649,7 @@ final class RoomPageModel {
                 // now — read on from where it is. So too when the page above was read above it meanwhile (review #3534).
                 guard era == startedOver, shown.first?.seq == top else { continue }
                 guard !page.messages.isEmpty else { break }
+                choice.heard(page.messages)
                 timeline.putAbove(page.messages)
             }
             if !(shown.contains { $0.seq == seq }) {
@@ -594,9 +676,13 @@ final class RoomPageModel {
 
     /// The page above the oldest the page has (Android's `loadOlder`), put above it.
     func readAbove(api: AgentSwitchAPI?) async -> Above {
-        guard let api = here(api), !readingAbove, !noneAbove, !timeline.atStart, let top = shown.first?.seq else { return .skipped }
+        guard let api = here(api), !readingAbove, !noneAbove, !atStart, let top = shown.first?.seq else { return .skipped }
         readingAbove = true
         defer { readingAbove = false }
+        if let only {
+            defer { choice.heard(only.messages) }
+            do { return try await only.readAbove(api, still: { here(api) != nil && onlyChanged == nil }).map { $0 ? .read : .noMore } ?? .skipped } catch { return here(api) == nil ? .skipped : .failed }
+        }
         let era = startedOver
         let page = try? await api.roomMessages(id, before: top, limit: 200, main: true)
         // The page started over meanwhile (review #2759): what was above its old first is not above its first now. Or
@@ -605,6 +691,7 @@ final class RoomPageModel {
         guard era == startedOver, shown.first?.seq == top else { return .skipped }
         guard let page else { return .failed }
         guard !page.messages.isEmpty else { noneAboveSince = era; return .noMore }
+        choice.heard(page.messages)
         return timeline.putAbove(page.messages) > 0 ? .read : .skipped
     }
 
@@ -631,6 +718,8 @@ final class RoomPageModel {
         }
         // What the Mac has of the user's: off the outbox (a copy kept on the phone says only what was).
         if !kept { read?(id, came ?? fresh.messages) }
+        choice.heard(came ?? [])
+        choice.heard(fresh.messages)
     }
 
     /// Read again now, not "unchanged": the Mac said a message of the user's back, which the page shows meanwhile. Only
@@ -730,40 +819,24 @@ final class RoomPageModel {
         if !missed.isEmpty { self.error = missed.joined(separator: "\n") }
     }
 
-    /// What the user is asked about, while its box is open: one message's `删除消息…`, or what was pressed under several
-    /// chosen — on the Mac, in the room and of the messages it was then (lead #4598).
-    var asking: RoomAsking?
-    /// The messages chosen after `Select` (user #4561); nil: none are being chosen.
-    var picks: RoomPicks?
-    /// The chosen that can still be.
-    var picked: [RoomMessage] { picks?.messages(in: shown) ?? [] }
+    /// How far the room was cleared, by the last word of it: this page's or the list's.
+    private var clearedNow: Int? { [clearedUpTo, clearedElsewhere?()].compactMap { $0 }.max() }
 
-    /// `messages` as the button drew them: others chosen since, before it was drawn again, nothing is asked (review #4661).
-    func ask(_ messages: [RoomMessage], _ kind: RoomDeedKind? = nil, call: MacCall?) {
-        guard let detail, let call, here(call.api) != nil, still(messages.map(\.seq), kind) == messages.map(\.seq) else { return }
-        asking = RoomAsking(messages, kind: kind, in: detail, clearedUpTo: clearedNow, call: call)
+    /// `seqs` as the button drew them; `kind` nil: one message's `删除消息…` (`RoomChoice.ask`).
+    func ask(_ seqs: [Int], _ kind: RoomDeedKind? = nil, call: MacCall?) {
+        guard let detail, let call, here(call.api) != nil else { return }
+        choice.ask(seqs, kind, in: detail, call: call)
     }
 
     func askClear(call: MacCall?) {
         guard let call, here(call.api) != nil else { return }
-        asking = RoomAsking(clear: id, clearedUpTo: clearedNow, call: call)
+        choice.askClear(call: call)
     }
 
-    /// How far the room was cleared, by the last word of it: this page's or the list's.
-    private var clearedNow: Int? { [clearedUpTo, clearedElsewhere?()].compactMap { $0 }.max() }
-
-    /// What a deed asked of `seqs` would be of now: those chosen, or the one message while it is there.
-    private func still(_ seqs: [Int], _ kind: RoomDeedKind?) -> [Int] {
-        kind == nil ? shown.filter { seqs.contains($0.seq) && RoomPicks.can($0) }.map(\.seq) : picked.map(\.seq)
-    }
-
-    /// Yes, in the box opened as `asked`: done once, if it still is to what was asked (review #4633) — the room cleared
-    /// elsewhere since, others chosen, or another Mac: nothing is sent.
     @discardableResult
     func confirm(_ asked: RoomAsking, _ kind: RoomDeedKind, with deeds: RoomDeeds) -> Task<Void, Never>? {
-        asking = nil
-        guard asked.room == id, here(asked.call.api) != nil, asked.stands(clearedUpTo: clearedNow, chosen: still(asked.seqs, asked.kind)) else { return nil }
-        return deeds.start(kind, in: id, asked.seqs, after: asked.clearedUpTo ?? 0, call: asked.call)
+        guard here(asked.call.api) != nil else { choice.asking = nil; return nil }
+        return choice.confirm(asked, kind, with: deeds)
     }
 
     @ObservationIgnored private var deedSeen = 0
@@ -783,10 +856,13 @@ final class RoomPageModel {
         guard let deed, !deed.running, deed.n > deedSeen, let api = here(api) else { return }
         deedSeen = deed.n
         if deed.done {
-            picks = nil
+            choice.end()
             if let n = replyTo, deed.seqs.contains(n) { replyTo = nil }
             timeline.deleted(deed.seqs)
+            only?.deleted(deed.seqs)
         }
+        only?.again()
+        countOnly = only != nil
         await readAfterDoing(api)
     }
 
@@ -807,9 +883,8 @@ final class RoomPageModel {
         topicBoxes.clearedUpTo(upTo)
         if RoomClear.gone(replyTo, upTo) { replyTo = nil }
         if RoomClear.gone(focus, upTo) { focus = nil }
-        // Asked of what was there then.
-        asking = nil
-        picks = picks?.clearedUpTo(upTo)
+        choice.cleared(upTo: upTo)
+        only?.cleared(upTo)
         // The next read is whole: it is what is kept for the next time the room is opened (ResponseCache).
         reads.again()
         reads.forget()

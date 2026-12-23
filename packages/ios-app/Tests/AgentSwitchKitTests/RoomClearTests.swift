@@ -121,7 +121,7 @@ final class RoomClearTests: XCTestCase {
         for n in 2...200 { XCTAssertTrue(picks.toggle(n, in: shown)) }
         XCTAssertFalse(picks.toggle(201, in: shown))
         shown[0] = shown[0].asDeleted()
-        XCTAssertEqual(picks.messages(in: shown).count, 199)
+        XCTAssertEqual(picks.live(in: shown).count, 199)
         XCTAssertTrue(picks.toggle(201, in: shown), "one gone since is not counted")
         XCTAssertEqual(picks.clearedUpTo(200)?.seqs, [201])
         XCTAssertNil(picks.clearedUpTo(201))

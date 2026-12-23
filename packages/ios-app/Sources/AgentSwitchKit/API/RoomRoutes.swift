@@ -273,8 +273,11 @@ extension AgentSwitchAPI {
 
     /// Some of a room's messages: one task's last ones (`task`), the ones whose words contain `query` (newest first;
     /// within `task` when given), or the page above `before`; with how many since `since` are about each task.
-    public func roomMessages(_ room: String, task: Int? = nil, query: String? = nil, before: Int? = nil, since: Int? = nil, limit: Int = 200, main: Bool = false) async throws -> RoomMessagePage {
+    /// `from`: one member's (user #4742), newest first, those said in topics too; 409 when the name is not that member's
+    /// any more (review #4763).
+    public func roomMessages(_ room: String, task: Int? = nil, query: String? = nil, from: RoomMember? = nil, before: Int? = nil, since: Int? = nil, limit: Int = 200, main: Bool = false) async throws -> RoomMessagePage {
         var items: [URLQueryItem] = []
+        if let from { items += from.query }
         // The room's own talk, page by page, as the room is read.
         if main { items.append(URLQueryItem(name: "main", value: "1")) }
         if let query, !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
@@ -283,6 +286,18 @@ extension AgentSwitchAPI {
         if let since { items.append(URLQueryItem(name: "since", value: String(since))) }
         items.append(URLQueryItem(name: "limit", value: String(min(max(limit, 1), 200))))
         return try await get(["rooms", room, "messages"], query: items)
+    }
+
+    /// The numbers alone, to choose what is not on the page (user #4742): one member's (`from`), the room's own talk
+    /// (`main`), between `after` and `before`, neither among them; none of the deleted. Asked anew each time: what is
+    /// deleted is what this says.
+    public func roomNumbers(_ room: String, from: RoomMember? = nil, main: Bool = false, after: Int? = nil, before: Int? = nil) async throws -> RoomNumbers {
+        var items: [URLQueryItem] = []
+        if let from { items += from.query }
+        if main { items.append(URLQueryItem(name: "main", value: "1")) }
+        if let after { items.append(URLQueryItem(name: "after", value: String(after))) }
+        if let before { items.append(URLQueryItem(name: "before", value: String(before))) }
+        return try await get(["rooms", room, "messages", "numbers"], query: items, alone: true)
     }
 
     /// The user speaks; who it is for is read from the `@names` in the text. `files`: what it comes with, by where
@@ -364,7 +379,8 @@ extension AgentSwitchAPI {
     /// Several deleted at once, all or none (user #4561); `tell`: those who had them are told to leave them aside.
     @discardableResult
     public func deleteRoomMessages(room: String, seqs: [Int], tell: Bool = false) async throws -> RoomMessageDeleted {
-        try await post(["rooms", room, "messages", "delete"], body: DeleteManyBody(seqs: seqs, tell: tell ? true : nil))
+        // Thousands (user #4742) take the Mac longer than an ordinary request.
+        try await send("POST", ["rooms", room, "messages", "delete"], body: DeleteManyBody(seqs: seqs, tell: tell ? true : nil), timeout: seqs.count > RoomPicks.mostBefore ? 120 : nil)
     }
 
     /// Several recalled together (user #4561): the service deletes them all first, then takes each member back once, one

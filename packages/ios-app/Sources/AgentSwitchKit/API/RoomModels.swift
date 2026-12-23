@@ -137,6 +137,9 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     /// What the user is called where "You" was written.
     public static var youWord: String { YourName.word(YourName.mac) }
 
+    /// Its own number from when it sat down until it sits down anew, kept over a rename; nil: an older service (review
+    /// #4769).
+    public let member: String?
     /// What others write after `@`; never changes.
     public let handle: String
     public let isUser: Bool
@@ -219,7 +222,7 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     /// never what is typed in its box. Nil: nothing in the way.
     public var sayBlocked: String?
 
-    private enum CodingKeys: String, CodingKey { case handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound, from, name, elsewhere, compacting, failed, retrying, sayBlocked }
+    private enum CodingKeys: String, CodingKey { case member, handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound, from, name, elsewhere, compacting, failed, retrying, sayBlocked }
     private struct Failed: Decodable {
         let at: Int64?, line: String?, session: FailedSession?
         private enum Keys: String, CodingKey { case at, line, session }
@@ -235,7 +238,8 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
 
     public init(handle: String, isUser: Bool = false, terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = RoomSeat.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, muted: Bool = false, mutedBy: String? = nil, avatar: RoomAvatar? = nil,
-                rewound: Rewound? = nil, from: String? = nil, name: String? = nil) {
+                rewound: Rewound? = nil, from: String? = nil, name: String? = nil, member: String? = nil) {
+        self.member = member
         self.name = name
         self.from = from
         self.rewound = rewound
@@ -262,6 +266,7 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
         muted = (try? c.decode(Bool.self, forKey: .muted)) ?? false
         mutedBy = (try? c.decodeIfPresent(String.self, forKey: .mutedBy)).flatMap { $0 }
         handle = try c.decode(String.self, forKey: .handle)
+        member = (try? c.decodeIfPresent(String.self, forKey: .member)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
         isUser = (try? c.decode(String.self, forKey: .kind)) == "user"
         terminal = (try? c.decodeIfPresent(String.self, forKey: .terminal)).flatMap { $0 }
         face = (try? c.decodeIfPresent(RoomFace.self, forKey: .face)).flatMap { $0 }
