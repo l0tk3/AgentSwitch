@@ -7,9 +7,12 @@
 
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { agyErrors, agyPrompt } from "./agy.js";
 import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js";
 import { codexLimits, type UsageLimit } from "./usageLimits.js";
-import type { SessionMessage } from "./types.js";
+import { errorNote, type SessionMessage } from "./types.js";
 
 export type StepKind = "read" | "search" | "list" | "run" | "edit" | "write" | "web" | "agent" | "todo" | "think" | "tool";
 
@@ -70,7 +73,7 @@ export type SessionRecord = {
   readonly mode: string | null;
 };
 
-export type RecordHarness = "claude-code" | "codex";
+export type RecordHarness = "claude-code" | "codex" | "agy";
 
 export const TEXT_CHARS = 20_000;
 export const STEP_CHARS = 300;
@@ -124,8 +127,8 @@ type Step = { kind: StepKind; text: string; tool?: string; note?: string; out?: 
   cmd?: string; printed?: string;
   images?: number;
   /** Where the step's pictures are, never in the record: the line its result is on and the result's id (Claude Code
-   *  keeps them there), or the file it looked at (Codex). */
-  shots?: { at: number; id: string } | { file: string } };
+   *  keeps them there), the file it looked at (Codex), or the files its media array named (Antigravity). */
+  shots?: { at: number; id: string } | { file: string } | { files: readonly string[] } };
 type Built =
   | { type: "user"; at: number; ts: number; text: string; images: number; queued?: boolean; from?: string }
   | { type: "answer"; at: number; ts: number; text: string; thinking?: boolean; questions?: readonly RecordQuestion[]; files?: RecordFile[] }
@@ -647,8 +650,151 @@ export function fileRev(path: string): { rev: string; size: number } {
   return { rev: `${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}`, size: st.size };
 }
 
-function build(harness: RecordHarness, lines: readonly Line[], cwd: string): Builder | null {
+function agyArgText(value: unknown): string {
+  if (typeof value !== "string") return value === undefined || value === null ? "" : JSON.stringify(value);
+  try { const v: unknown = JSON.parse(value); return typeof v === "string" ? v : value; } catch { return value; }
+}
+
+const AGY_PATH_KEYS = ["Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath"];
+const AGY_SUMMARY_KEYS = ["CommandLine", "AbsolutePath", "TargetFile", "Path", "DirectoryPath", "SearchPath", "Query", "Pattern", "Url", "toolSummary"];
+
+function agyStepOf(name: string, args: Json, cwd: string): Step {
+  const kind = coarseKind(name);
+  const pick = (keys: readonly string[]) => { for (const k of keys) { const v = agyArgText(args[k]).trim(); if (v) return v; } return ""; };
+  const note = agyArgText(args.toolSummary).trim();
+  if (kind === "run") {
+    const cmd = agyArgText(args.CommandLine).trim() || agyArgText(args.command).trim();
+    return { kind: "run", text: commandLine(cmd || note || name), ...(cmd ? { cmd } : {}), ...(note ? { note: firstLine(note) } : {}) };
+  }
+  if (kind === "read" || kind === "edit" || kind === "write" || kind === "list") {
+    const file = pick(AGY_PATH_KEYS);
+    return { kind, text: clip(file ? shortPath(file, cwd) : (note || name), STEP_CHARS) };
+  }
+  if (kind === "search") {
+    const query = agyArgText(args.Query).trim() || agyArgText(args.Pattern).trim();
+    const where = pick(AGY_PATH_KEYS);
+    const text = [query, where ? shortPath(where, cwd) : ""].filter(Boolean).join(" · ");
+    return { kind: "search", text: clip(text || note || name, STEP_CHARS) };
+  }
+  if (kind === "web") {
+    const text = agyArgText(args.Url).trim() || agyArgText(args.Query).trim() || agyArgText(args.query).trim() || note;
+    return { kind: "web", text: clip(text || name, STEP_CHARS) };
+  }
+  if (kind === "agent") {
+    const role = agyArgText(args.Role).trim(), prompt = agyArgText(args.Prompt).trim();
+    return { kind: "agent", text: clip([role, firstLine(prompt)].filter(Boolean).join(" · ") || note || name, STEP_CHARS) };
+  }
+  const summary = pick(AGY_SUMMARY_KEYS) || Object.entries(args).filter(([k]) => k !== "toolSummary").map(([k, v]) => `${k}: ${agyArgText(v)}`).join(", ");
+  return { kind, text: firstLine(summary || name), ...(kind === "tool" ? { tool: name } : {}) };
+}
+
+const AGY_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = true): Builder {
+  const b = new Builder();
+  let pending: Step[] = [];
+  const stepAts: { stepIndex: number; at: number }[] = [];
+  const errorSteps = new Set<number>();
+  for (const { at, value: line } of lines) {
+    const ts = time(line.created_at);
+    const stepIndex = typeof line.step_index === "number" ? line.step_index : null;
+    if (stepIndex !== null) stepAts.push({ stepIndex, at });
+    const type = str(line.type);
+    if (type === "USER_INPUT") {
+      pending = [];
+      const text = agyPrompt(str(line.content));
+      if (text) b.user(at, ts, text);
+      continue;
+    }
+    if (type === "PLANNER_RESPONSE") {
+      pending = [];
+      const model = str(line.model).trim();
+      const used = (Number(line.input_tokens) || 0) + (Number(line.cache_read_tokens) || 0);
+      if (model || used) b.usage = { ...(b.usage ?? {}), ...(model ? { model } : {}), ...(used ? { used } : {}) };
+      const thought = str(line.thinking).trim();
+      if (thought) b.answer(at, ts, thought, true);
+      const reply = str(line.content).trim();
+      if (reply) b.answer(at, ts, reply);
+      const calls = Array.isArray(line.tool_calls) ? line.tool_calls.map(obj) : [];
+      for (const c of calls) {
+        const name = str(c.name);
+        if (!name) continue;
+        pending.push(b.step(at, ts, agyStepOf(name, obj(c.args), cwd)));
+      }
+      if (line.status === "ERROR" && str(line.error).trim()) {
+        if (stepIndex !== null) errorSteps.add(stepIndex);
+        b.note(at, ts, errorNote(str(line.error).trim()));
+      }
+      continue;
+    }
+    if (type === "GENERIC" && str(line.source) !== "SYSTEM") {
+      const step = pending.shift();
+      if (!step) continue;
+      const out = str(line.content);
+      const err = str(line.error).trim();
+      const failed = line.status === "ERROR" || !!err || (typeof line.exit_code === "number" && line.exit_code !== 0);
+      if (failed) step.failed = true;
+      const body = err ? (out.trim() ? `${err}\n${out}` : err) : out;
+      if (body.trim() && (step.kind === "run" || failed)) {
+        step.out = tail(body);
+        step.printed = body;
+      }
+      const media = Array.isArray(line.media) ? line.media.map(obj) : [];
+      const files: string[] = [];
+      for (const m of media) {
+        const uri = str(m.uri);
+        if (!uri) continue;
+        let file = uri;
+        if (uri.startsWith("file://")) { try { file = fileURLToPath(uri); } catch { continue; } }
+        if (pictureType(file)) files.push(file);
+      }
+      if (files.length) {
+        step.images = files.length;
+        step.shots = { files };
+      }
+      b.touch(ts);
+      continue;
+    }
+    if (type === "ERROR_MESSAGE") {
+      const err = str(line.error).trim();
+      if (err) {
+        if (stepIndex !== null) errorSteps.add(stepIndex);
+        b.note(at, ts, errorNote(err));
+      }
+      continue;
+    }
+    if (type === "CHECKPOINT") {
+      pending = [];
+      b.note(at, ts, "Compacted");
+      continue;
+    }
+    if (type && type !== "GENERIC" && str(line.source) !== "SYSTEM") {
+      b.step(at, ts, { kind: coarseKind(type), text: firstLine(str(line.content) || type.toLowerCase()), ...(coarseKind(type) === "tool" ? { tool: type.toLowerCase() } : {}) });
+    }
+  }
+  // Splice API/cancellation errors recorded only in `conversations/<id>.db` (agy.ts `agyErrors`).
+  if (path && stepAts.length) {
+    const brain = dirname(dirname(dirname(dirname(path))));
+    const id = basename(dirname(dirname(dirname(path))));
+    if (basename(brain) === "brain" && AGY_UUID.test(id)) {
+      const firstStep = stepAts[0]!.stepIndex, lastStep = stepAts[stepAts.length - 1]!.stepIndex;
+      const dbErrors = agyErrors(dirname(brain), id).filter((e) => e.n >= firstStep && (atTail || e.n <= lastStep) && !errorSteps.has(e.n));
+      for (const e of dbErrors) {
+        let prev = stepAts[0]!;
+        for (const s of stepAts) if (s.stepIndex <= e.n) prev = s; else break;
+        const insertAt = b.items.findIndex((it) => it.at > prev.at);
+        const note: Built = { type: "note", at: prev.at, ts: e.at, text: e.text };
+        if (insertAt < 0) b.items.push(note);
+        else b.items.splice(insertAt, 0, note);
+      }
+    }
+  }
+  return b;
+}
+
+function build(harness: RecordHarness, lines: readonly Line[], cwd: string, path?: string, atTail = true): Builder | null {
   if (harness === "claude-code") return claudeBuild(lines);
+  if (harness === "agy") return agyBuild(lines, cwd, path, atTail);
   return hasItems(lines) ? codexBuild(lines, cwd) : null;
 }
 
@@ -664,7 +810,7 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
     const start = Math.max(0, end - window);
     const read = readLines(path, start, end);
     from = read.from;
-    built = build(harness, read.lines, o.cwd ?? "");
+    built = build(harness, read.lines, o.cwd ?? "", path, o.before === undefined);
     // One more than asked for: the first may be a run of work the window cut in two.
     if (start === 0 || (built && built.items.length > limit)) break;
     // A rollout with no items in its last megabytes has none earlier either.
@@ -816,6 +962,7 @@ export function readStepImage(harness: RecordHarness, path: string, o: { work: s
   const shots = stepOf(harness, path, o)?.shots;
   if (!shots) return null;
   if ("file" in shots) return o.k === 0 ? file(shots.file) : null;
+  if ("files" in shots) return shots.files[o.k] ? file(shots.files[o.k]!) : null;
   const line = readLines(path, shots.at, Math.min(fileRev(path).size, shots.at + IMAGE_LINE_BYTES)).lines.find((l) => l.at === shots.at)?.value;
   const result = line && parts(line).find((p) => p.type === "tool_result" && str(p.tool_use_id) === shots.id);
   const picture = (Array.isArray(result?.content) ? result.content.map(obj) : []).filter((p) => p.type === "image")[o.k];
@@ -853,15 +1000,15 @@ function decoded(type: string, base64: string): RecordImage | null {
 
 function coarseKind(tool: string): StepKind {
   const t = tool.toLowerCase();
-  if (/^(read|view|cat|view_file|view_file_outline|view_code_item|read_terminal)$/.test(t)) return "read";
+  if (/^(read|read_file|view|cat|view_file|view_file_outline|view_code_item|read_terminal)$/.test(t)) return "read";
   if (/^(grep|glob|search|find|rg|grep_search|find_by_name)$/.test(t)) return "search";
   if (/^(ls|list|list_dir)$/.test(t)) return "list";
   if (/^(bash|shell|exec|run|local_shell|run_command)$/.test(t)) return "run";
-  if (/^(edit|multiedit|patch|apply_patch|replace_file_content|multi_replace_file_content)$/.test(t)) return "edit";
-  if (/^(write|write_to_file)$/.test(t)) return "write";
+  if (/^(edit|edit_file|multiedit|patch|apply_patch|replace_file_content|multi_replace_file_content)$/.test(t)) return "edit";
+  if (/^(write|write_file|write_to_file)$/.test(t)) return "write";
   if (/^(webfetch|websearch|web_search|fetch|search_web|read_url_content)$/.test(t)) return "web";
   if (/^(task|agent|invoke_subagent|browser_subagent)$/.test(t)) return "agent";
-  if (/^(todowrite|todoread|update_plan|task_boundary)$/.test(t)) return "todo";
+  if (/^(todowrite|todoread|update_plan|update_steps|task_boundary)$/.test(t)) return "todo";
   return "tool";
 }
 

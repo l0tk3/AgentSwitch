@@ -205,7 +205,7 @@ export class SessionMonitor {
     const found = this.open(harness, id, ours);
     if (!found) return null;
     const { session, path } = found;
-    if (path && (harness === "claude-code" || harness === "codex")) {
+    if (path && (harness === "claude-code" || harness === "codex" || (harness === "agy" && existsSync(path)))) {
       const record = readRecord(harness, path, { ...o, cwd: session.cwd });
       if (record) return { session, record };
     }
@@ -221,14 +221,14 @@ export class SessionMonitor {
   /** One step of a run of work, whole: its command as written and all it printed. */
   step(harness: SessionHarness, id: string, work: string, n: number, ours = false): StepDetail | null {
     const found = this.open(harness, id, ours);
-    if (!found?.path || (harness !== "claude-code" && harness !== "codex")) return null;
+    if (!found?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy")) return null;
     try { return readStep(harness, found.path, { work, n, cwd: found.session.cwd }); } catch { return null; }
   }
 
   /** A picture a step brought back: the `k`-th of the `n`-th step of the run of work `work`. */
   stepImage(harness: SessionHarness, id: string, work: string, n: number, k: number, ours = false): RecordImage | null {
     const found = this.open(harness, id, ours);
-    if (!found?.path || (harness !== "claude-code" && harness !== "codex")) return null;
+    if (!found?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy")) return null;
     try { return readStepImage(harness, found.path, { work, n, k, cwd: found.session.cwd }, this.sources.pictures?.seen); } catch { return null; }
   }
 

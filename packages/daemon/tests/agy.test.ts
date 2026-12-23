@@ -22,6 +22,7 @@ import { SessionSearch } from "../src/sessions/search.js";
 import { AGY_MCP_SERVER, agyDenyRules, agyInputEmpty, agyMcpEntry, agySettings, agyStatus, ensureAgyMcp } from "../src/terminals/agy.js";
 import { slashCommands } from "../src/terminals/commands.js";
 import { elsewhereCheck, type Proc } from "../src/terminals/elsewhere.js";
+import { readRecord, readStep, readStepImage } from "../src/sessions/record.js";
 import { probeModels } from "../src/profiles/apiKeys.js";
 import { choicesOnScreen, goesOnWith, TerminalHost, type Launcher, type TerminalInfo } from "../src/terminals/host.js";
 import { AGY_KEYED, agentLauncher, HOOK_SCRIPT } from "../src/terminals/launch.js";
@@ -708,5 +709,60 @@ describe("the Chat Room's tools for Antigravity", () => {
     });
     expect(seen).toEqual(["https://relay.example.com/v1beta/models?pageSize=1000"]);
     expect(res).toEqual({ models: ["gemini-2.5-pro"] });
+  });
+
+  it("reads full agy Simple View record with thinking, tool outputs, step expansion, images, pagination, and DB errors (#5070)", () => {
+    const gem = tmp("agy-full-record");
+    const home = join(gem, "antigravity-cli");
+    const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const cwd = "/work/proj";
+    const imgFile = join(gem, "shot.png");
+    // Minimal valid 1x1 PNG header bytes.
+    writeFileSync(imgFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    const transcript = agyTranscript(home, id);
+    mkdirSync(join(home, "brain", id, ".system_generated", "logs"), { recursive: true });
+    mkdirSync(join(home, "conversations"), { recursive: true });
+    const lines = [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-12-24T01:00:00Z", content: "<USER_REQUEST>\nFirst turn\n</USER_REQUEST>" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-24T01:00:02Z", model: "gemini-4-neon-high", input_tokens: 1200, cache_read_tokens: 800, thinking: "Let me check the files.", tool_calls: [
+        { name: "run_command", args: { CommandLine: JSON.stringify("echo hi\nexit 1"), toolSummary: JSON.stringify("Run check") } },
+        { name: "read_file", args: { Path: JSON.stringify("/work/proj/src/a.ts") } },
+      ] },
+      { step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", exit_code: 1, created_at: "2026-12-24T01:00:03Z", content: "hi\nboom failed" },
+      { step_index: 3, source: "MODEL", type: "GENERIC", status: "DONE", created_at: "2026-12-24T01:00:04Z", content: "Showing image", media: [{ mime_type: "image/png", uri: `file://${imgFile}` }] },
+      { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-24T01:00:05Z", model: "gemini-4-neon-high", input_tokens: 1500, cache_read_tokens: 500, content: "Done checking." },
+      { step_index: 5, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", created_at: "2026-12-24T01:00:06Z", content: "compacted" },
+      { step_index: 6, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-12-24T01:00:10Z", content: "<USER_REQUEST>\nSecond turn\n</USER_REQUEST>" },
+      { step_index: 7, source: "SYSTEM", type: "ERROR_MESSAGE", status: "DONE", created_at: "2026-12-24T01:00:11Z", error: "429 quota exceeded" },
+    ];
+    writeFileSync(transcript, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+    const rec = readRecord("agy", transcript, { cwd });
+    expect(rec).not.toBeNull();
+    expect(rec!.usage).toEqual({ model: "gemini-4-neon-high", used: 2000 });
+    expect(rec!.items.map((i) => i.type)).toEqual(["user", "answer", "work", "answer", "note", "user", "note"]);
+    expect(rec!.items[1]).toMatchObject({ type: "answer", thinking: true, text: "Let me check the files." });
+    const work = rec!.items[2] as Extract<NonNullable<typeof rec>["items"][number], { type: "work" }>;
+    expect(work.steps).toHaveLength(2);
+    expect(work.steps[0]).toMatchObject({ kind: "run", note: "Run check", failed: true, out: "hi\nboom failed" });
+    expect(work.steps[1]).toMatchObject({ kind: "read", text: "src/a.ts", images: 1 });
+    expect(rec!.items[4]).toMatchObject({ type: "note", text: "Compacted" });
+    expect(rec!.items[6]).toMatchObject({ type: "note", text: "Error: 429 quota exceeded" });
+
+    // Step expansion & image serving work by work.id.
+    const detail = readStep("agy", transcript, { work: work.id, n: 0, cwd });
+    expect(detail).toMatchObject({ kind: "run", text: "echo hi\nexit 1", out: "hi\nboom failed", failed: true });
+    const img = readStepImage("agy", transcript, { work: work.id, n: 1, k: 0, cwd });
+    expect(img?.type).toBe("image/png");
+    expect(img?.data.length).toBe(8);
+
+    // Pagination via limit + before cursor.
+    const page1 = readRecord("agy", transcript, { cwd, limit: 3 });
+    expect(page1!.more).toBe(true);
+    expect(page1!.items).toHaveLength(3);
+    const page2 = readRecord("agy", transcript, { cwd, limit: 10, before: page1!.cursor });
+    expect(page2!.more).toBe(false);
+    expect(page2!.items.map((i) => i.type)).toEqual(["user", "answer", "work", "answer"]);
   });
 });
