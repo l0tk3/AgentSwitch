@@ -138,9 +138,9 @@ struct RoomMemberTalkList: View {
         if let n = m.topic { a.fromTopic = RoomTopicPeek.title(room.messages.first { $0.seq == n }, n: n, room: room); a.topicAlone = !m.alsoRoom }
         a.chosen = model.selection.map { $0.has(m.seq) }
         if !model.isRecalling {
-            a.delete = { model.askDelete($0) }
-            a.select = { model.select($0) }
-            if model.canSelect(to: m) { a.selectTo = { model.select(to: $0) } }
+            a.delete = model.ofRow { model.askDelete($0) }
+            a.select = model.ofRow { model.select($0) }
+            if model.canSelect(to: m) { a.selectTo = model.ofRow { model.select(to: $0) } }
         }
         return a.withFiles(of: model)
     }

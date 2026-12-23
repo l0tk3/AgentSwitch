@@ -72,6 +72,7 @@ final class RoomsModel {
             replyTo = nil
             files = []
             card = nil
+            filesBack = nil
             only = nil
             selection = nil
             clearing = nil
@@ -819,6 +820,7 @@ final class RoomsModel {
         deletedHeard = []
         naming += 1
         deletingMessage = nil
+        filesBack = nil
         only = nil
         selection = nil
         numbersThere = nil
@@ -894,6 +896,16 @@ final class RoomsModel {
         return { [weak self] handle in guard let self else { return }; named(mark) { self.showOnly(handle) } }
     }
 
+    /// What a row does to its message, if what it was drawn in is still shown: the room (a number is another's message in
+    /// the next), its names, and the talk or that member's messages alone (review #4816).
+    func ofRow(_ act: @escaping (RoomMessage) -> Void) -> (RoomMessage) -> Void {
+        let mark = naming, view = only?.handle, wasSearching = searching
+        return { [weak self] message in
+            guard let self, naming == mark, only?.handle == view, searching == wasSearching else { return }
+            act(message)
+        }
+    }
+
     /// The room's names changed hands. Its own page comes with them; what was read apart from it is read again, and what
     /// was opened or chosen by a name is let go.
     private func namesChanged(in now: Room) {
@@ -901,8 +913,9 @@ final class RoomsModel {
         let chosen = selection != nil
         if let only {
             leaveOnly(only.isThere(in: now) ? "群里有成员改了名字或换了人，请重新打开" : "@\(only.handle) 已经不是刚才那位成员，请重新打开")
-        } else if chosen { problem = "群里有成员改了名字或换了人，请重新选" }
+        } else if chosen { problem = "群里有成员改了名字或换了人，请重新选" } else if filesBack != nil { problem = Self.renamed }
         card = nil
+        filesBack = nil
         selection = nil
         deletingMessage = nil
         // Asked for again with the room (`loadRoom`); a page of it on its way is not taken then.
@@ -1810,21 +1823,64 @@ final class RoomsModel {
         act { try await $0.rewindSeen(seat: handle, in: id) }
     }
 
-    /// A seat whose files are being looked at before they are put back (退代码, user #290), and what that would do.
-    var filesBack: (handle: String, files: [RewindFile])?
+    /// A seat whose files are being looked at before they are put back (退代码, user #290), and what that would do: of
+    /// the room, the node and the member they were asked of, and of which of its rewinds (review #4816, #4817).
+    struct FilesBack { let at: RoomAt; let handle: String; let member: String?; let files: [RewindFile]; let rewound: Int64?; let api: DaemonClient; let naming: Int }
+    var filesBack: FilesBack?
+    /// Counts the times they were asked for: an earlier ask's answer, come later, is let go.
+    @ObservationIgnored private var filesAsks = 0
 
     func lookAtFilesBack(_ handle: String) {
         guard let id = selected, !demo else { return }
+        filesAsks += 1
+        let ask = filesAsks, at = at(id), api = client(), names = naming, opening = roomOpenings
+        func here() -> Bool { still(at) && selected == id && roomOpenings == opening && filesAsks == ask }
         Task {
-            do { filesBack = (handle, try await client().rewindFiles(seat: handle, in: id)); problem = nil }
-            catch { problem = Self.say(error) }
+            // As it was kept, who has the name is not known.
+            if !roomSure { await loadRoom() }
+            guard here() else { return }
+            guard names == naming else { problem = Self.renamed; return }
+            guard roomSure else { problem = error ?? "还没读到这个群现在的样子，请再试一次"; return }
+            let member = room?.seat(handle)?.member
+            do {
+                let found = try await api.rewindFiles(seat: handle, member: member, in: id)
+                guard here() else { return }
+                guard names == naming else { problem = Self.renamed; return }
+                filesBack = FilesBack(at: at, handle: handle, member: member, files: found.files, rewound: found.rewound, api: api, naming: names)
+                problem = nil
+            } catch {
+                guard here() else { return }
+                problem = names == naming ? Self.refusal(error) : Self.renamed
+                await readNames(after: error)
+            }
         }
     }
 
-    func putFilesBack(_ handle: String, force: Bool) {
-        guard let id = selected else { return }
+    func putFilesBack(_ asked: FilesBack, force: Bool) {
         filesBack = nil
-        act { _ = try await $0.putRewindFiles(seat: handle, in: id, force: force) }
+        guard !demo else { return }
+        Task {
+            // Looked at as it is sent: the name may have changed hands since the click.
+            guard still(asked.at), selected == asked.at.room else { return }
+            guard asked.naming == naming else { problem = Self.renamed; return }
+            var said: String?, failed: Error?
+            do { _ = try await asked.api.putRewindFiles(seat: asked.handle, member: asked.member, rewound: asked.rewound, in: asked.at.room, force: force) }
+            catch { said = Self.refusal(error); failed = error }
+            guard still(asked.at) else { return }
+            problem = said
+            if let failed, selected == asked.at.room { await readNames(after: failed) }
+            await load()
+        }
+    }
+
+    /// Refused, in the service's own words alone.
+    private static func refusal(_ error: Error) -> String { (error as? DaemonError)?.reason ?? say(error) }
+    private static let renamed = "群里有成员改了名字或换了人，请重新打开"
+    /// Refused as not that member's any more, or not that rewind's (409): the room is read again before its names are gone by.
+    private func readNames(after error: Error) async {
+        guard case DaemonError.http(status: 409, _) = error else { return }
+        roomSure = false
+        await loadRoom()
     }
 
     private struct Missed: LocalizedError { let text: String; var errorDescription: String? { "没戳到 \(text)" } }

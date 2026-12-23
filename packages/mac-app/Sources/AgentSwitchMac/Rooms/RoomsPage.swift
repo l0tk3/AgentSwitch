@@ -336,7 +336,7 @@ private struct RoomsColumns: View {
                  : "文字和附件链接会删掉，原位置留「这条消息已删除」。")
         }
         .sheet(isPresented: Binding(get: { model.filesBack != nil }, set: { if !$0 { model.filesBack = nil } })) {
-            if let back = model.filesBack { FilesBackSheet(handle: back.handle, files: back.files, put: { model.putFilesBack(back.handle, force: $0) }, cancel: { model.filesBack = nil }) }
+            if let back = model.filesBack { FilesBackSheet(handle: back.handle, files: back.files, put: { model.putFilesBack(back, force: $0) }, cancel: { model.filesBack = nil }) }
         }
         .confirmationDialog(model.deletingSelected.map { $0.chosen.question($0.way) } ?? "", isPresented: Binding(get: { model.deletingSelected != nil }, set: { if !$0 { model.deletingSelected = nil } }), presenting: model.deletingSelected) { asked in
             Button(RoomSelectionBar.word(asked.way), role: .destructive) { model.deleteSelected(asked) }
@@ -1249,10 +1249,10 @@ struct RoomView: View {
         }
         if m.alsoRoom, let n = m.topic { a.fromTopic = RoomTopicPeek.title(room.messages.first { $0.seq == n }, n: n, room: room) }
         a.openTopic = { model.openTopic = model.topicFor($0) }
-        a.select = model.isRecalling ? nil : { model.select($0) }
+        a.select = model.isRecalling ? nil : model.ofRow { model.select($0) }
         if model.isRecalling { a.delete = nil }
         a.chosen = model.selection.map { $0.has(m.seq) }
-        if model.canSelect(to: m) { a.selectTo = { model.select(to: $0) } }
+        if model.canSelect(to: m) { a.selectTo = model.ofRow { model.select(to: $0) } }
         if model.openTopic == m.seq { a.lit = true }
         return a
     }
@@ -1260,7 +1260,7 @@ struct RoomView: View {
     private func actions(_ row: RoomRow) -> RoomRowActions {
         let key = "\(room.room.id)#\(row.id)"
         return dressed(row, RoomRowActions(card: model.opensCard(), reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
-                              jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: model.opensOnly(),
+                              jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: model.ofRow { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: model.opensOnly(),
                               opened: model.openedMessages.contains(key), setOpened: { open in if open { model.openedMessages.insert(key) } else { model.openedMessages.remove(key) } }).withFiles(of: model))
     }
 
@@ -1359,7 +1359,7 @@ struct RoomView: View {
                         ForEach(shown) { row in
                             if let day = row.day { RoomDayLine(day: day) }
                             RoomMessageRow(row: row, room: room, actions: dressed(row, RoomRowActions(card: model.opensCard(), reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
-                                                                                       jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: model.opensOnly()).withFiles(of: model)))
+                                                                                       jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: model.ofRow { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: model.opensOnly()).withFiles(of: model)))
                                 .opacity(awaited(row.id) ? 0 : 1)
                                 .id(row.id)
                         }

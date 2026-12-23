@@ -1818,10 +1818,17 @@ public extension DaemonClient {
     }
 
     /// What putting a seat's files back to before its last rewind would do (only its own edits).
-    func rewindFiles(seat handle: String, in room: String) async throws -> [RewindFile] {
-        let data = try await call("GET", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/rewind/files", timeout: 20)
-        struct Answer: Decodable { let files: [RewindFile] }
-        return try JSONDecoder().decode(Answer.self, from: data).files
+    /// `member`: whose, refused (409) once the name is another's. `rewound`: which rewind's they are, given back with
+    /// `putRewindFiles`; nil: an older service does not say.
+    func rewindFiles(seat handle: String, member: String?, in room: String) async throws -> (files: [RewindFile], rewound: Int64?) {
+        let data = try await call("GET", Self.rewindFiles(handle, room, member: member, rewound: nil), timeout: 20)
+        struct Answer: Decodable { let files: [RewindFile]; let rewound: Int64? }
+        let answer = try JSONDecoder().decode(Answer.self, from: data)
+        return (answer.files, answer.rewound)
+    }
+    private static func rewindFiles(_ handle: String, _ room: String, member: String?, rewound: Int64?) -> String {
+        let asks = [member.map { "member=\(segment($0))" }, rewound.map { "rewound=\($0)" }].compactMap { $0 }
+        return "/rooms/\(segment(room))/seats/\(segment(handle))/rewind/files" + (asks.isEmpty ? "" : "?" + asks.joined(separator: "&"))
     }
 
     /// Where terminal `id`'s conversation can be taken back to (user #395).
@@ -1838,9 +1845,10 @@ public extension DaemonClient {
         return (o["terminal"] as? String ?? id, o["restored"] as? [String] ?? [])
     }
 
-    /// Puts them back; `force`: also those changed since. The ones put back.
-    func putRewindFiles(seat handle: String, in room: String, force: Bool) async throws -> [String] {
-        let data = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/rewind/files", body: try JSONSerialization.data(withJSONObject: ["force": force]), timeout: 30)
+    /// Puts them back; `force`: also those changed since. The ones put back. Refused (409) when they are not those shown:
+    /// the name is another's, or the member was taken back again since.
+    func putRewindFiles(seat handle: String, member: String?, rewound: Int64?, in room: String, force: Bool) async throws -> [String] {
+        let data = try await call("POST", Self.rewindFiles(handle, room, member: member, rewound: rewound), body: try JSONSerialization.data(withJSONObject: ["force": force]), timeout: 30)
         return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["restored"] as? [String] ?? []
     }
 

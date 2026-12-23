@@ -19,6 +19,10 @@ private actor Service: HTTPTransport {
     /// The names of those in the room.
     var names = ["alpha", "beta"]
     func set(names: [String]) { self.names = names }
+    /// Whose files were put back, of which rewind.
+    private(set) var restored: [String] = []
+    var rewound: Int64 = 1_766_400_000_001
+    func rewindAgain() { rewound += 1 }
     var refuse: Int?
     /// The room itself does not answer.
     var down = false
@@ -57,7 +61,7 @@ private actor Service: HTTPTransport {
         asked.append(what + (url.query.map { "?" + $0 } ?? ""))
         var status = 200, body = "{}"
         let before = q["before"].flatMap(Int.init) ?? .max
-        if q["from"] == "alpha", let of = q["member"], of != alpha {
+        if q["from"] == "alpha" || what.hasSuffix("/seats/alpha/rewind/files"), !old, let of = q["member"], of != alpha {
             if held.contains(what) { await withCheckedContinuation { waiting[what, default: []].append($0) } }
             return (Data(#"{"error":"@alpha 已经不是刚才那位成员，请重新打开"}"#.utf8), HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!)
         }
@@ -76,6 +80,12 @@ private actor Service: HTTPTransport {
             let after = q["after"].flatMap(Int.init) ?? 0
             let all = (1...last).filter { !gone.contains($0) && $0 > after && $0 < before && (q["from"] == nil || who($0) == q["from"]) }
             body = #"{"seqs":\#(Array(all.suffix(most))),"total":\#(all.count)}"#
+        case "GET /rooms/r/seats/alpha/rewind/files":
+            body = #"{"files":[{"path":"\#(alpha)-\#(rewound).swift","action":"restore","changed":false}]\#(old ? "" : #","rewound":\#(rewound)"#)}"#
+        case "POST /rooms/r/seats/alpha/rewind/files":
+            if !old, let of = q["rewound"], of != "\(rewound)" { status = 409; body = #"{"error":"@alpha 又退回过一次，请重新预览"}"#; break }
+            restored.append("\(alpha)-\(rewound)")
+            body = #"{"restored":[]}"#
         case "POST /rooms/r/messages/delete":
             let seqs = ((try! JSONSerialization.jsonObject(with: request.httpBody!)) as! [String: Any])["seqs"] as! [Int]
             deleted.append(Set(seqs))
@@ -418,6 +428,122 @@ final class RoomsModelMemberTests: XCTestCase {
         // Drawn since, they do what they say.
         m.opensOnly()("alpha")
         XCTAssertEqual(m.only?.member, "m-7")
+    }
+
+    // 退代码 (review #4816, #4817)
+    private static let files = "GET /rooms/r/seats/alpha/rewind/files"
+    private func looking(_ service: Service) async throws -> (RoomsModel, RoomsModel.FilesBack) {
+        let m = try await model(service)
+        m.lookAtFilesBack("alpha")
+        try await until("the files") { m.filesBack != nil }
+        return (m, m.filesBack!)
+    }
+
+    func testFilesArePutBackOfTheMemberAndTheRewindShown() async throws {
+        let service = Service(), (m, shown) = try await looking(service)
+        m.putFilesBack(shown, force: true)
+        try await until("put back") { await service.restored == ["m-1-1766400000001"] }
+        XCTAssertNil(m.filesBack)
+        let asked = await service.asked.filter { $0.contains("rewind/files") }
+        XCTAssertEqual(asked, [Self.files + "?member=m-1", "POST /rooms/r/seats/alpha/rewind/files?member=m-1&rewound=1766400000001"])
+    }
+
+    func testFilesShownOfOneAreNotPutBackOfAnother() async throws {
+        for old in [false, true] {
+            let service = Service()
+            await service.set(old: old)
+            let (m, shown) = try await looking(service)
+            await service.replaceAlpha()
+            if old { await service.set(joined: 2, terminal: "u") }
+            await m.loadRoom()
+            XCTAssertNil(m.filesBack, "\(old)")
+            XCTAssertNotNil(m.problem)
+            m.putFilesBack(shown, force: false)
+            try await settle()
+            let asked = await service.asked
+            XCTAssertFalse(asked.contains { $0.hasPrefix("POST") }, "\(asked)")
+        }
+    }
+
+    func testFilesAreLookedAtOnceMoreAsTheyAreSent() async throws {
+        // The room is left and come back to between the click and its own task: looked at as it is sent.
+        let service = Service(), (m, shown) = try await looking(service)
+        m.putFilesBack(shown, force: false)
+        m.selected = nil
+        m.selected = "r"
+        try await settle()
+        let restored = await service.restored
+        XCTAssertEqual(restored, [])
+    }
+
+    func testFilesComeLateOfTheOneBeforeAreNotShown() async throws {
+        let service = Service(), m = try await model(service)
+        await service.hold(Self.files)
+        m.lookAtFilesBack("alpha")
+        try await until("held") { await service.isWaiting(Self.files) }
+        await service.replaceAlpha()
+        await m.loadRoom()
+        await service.letGo(Self.files)
+        try await settle()
+        XCTAssertNil(m.filesBack)
+        XCTAssertNotNil(m.problem)
+    }
+
+    func testTakenBackAgainSinceTheFilesShownAreNotPutBack() async throws {
+        let service = Service(), (m, shown) = try await looking(service)
+        await service.rewindAgain()
+        m.putFilesBack(shown, force: false)
+        try await until("said") { m.problem == "@alpha 又退回过一次，请重新预览" }
+        try await settle()
+        XCTAssertEqual(m.problem, "@alpha 又退回过一次，请重新预览")
+        XCTAssertNil(m.filesBack)
+        let restored = await service.restored
+        XCTAssertEqual(restored, [])
+        // Looked at again, it is the new one's.
+        m.lookAtFilesBack("alpha")
+        try await until("again") { m.filesBack != nil }
+        XCTAssertEqual(m.filesBack?.files.first?.path, "m-1-1766400000002.swift")
+    }
+
+    func testFilesRefusedAsAnothersSayWhyAndAreNotShown() async throws {
+        let service = Service(), m = try await model(service)
+        await service.replaceAlpha()
+        m.lookAtFilesBack("alpha")
+        try await until("said") { m.problem == "@alpha 已经不是刚才那位成员，请重新打开" }
+        try await until("read again") { m.room?.seat("alpha")?.member == "m-7" }
+        XCTAssertNil(m.filesBack)
+        m.lookAtFilesBack("alpha")
+        try await until("the new one's") { m.filesBack?.member == "m-7" }
+    }
+
+    func testAnOlderServiceIsAskedWithoutEither() async throws {
+        let service = Service()
+        await service.set(old: true)
+        let (m, shown) = try await looking(service)
+        m.putFilesBack(shown, force: false)
+        try await until("put back") { await service.restored.count == 1 }
+        let asked = await service.asked.filter { $0.contains("rewind/files") }
+        XCTAssertEqual(asked, [Self.files, "POST /rooms/r/seats/alpha/rewind/files"])
+    }
+
+    func testARowDrawnInAnotherViewDoesNothing() async throws {
+        let service = Service(), m = try await model(service)
+        let row = m.room!.messages[0]
+        let choose = m.ofRow { m.select($0) }, delete = m.ofRow { m.askDelete($0) }
+        try await open(m)
+        choose(row); delete(row)
+        XCTAssertNil(m.selection); XCTAssertNil(m.deletingMessage)
+        let alone = m.only!.messages[0], chooseAlone = m.ofRow { m.select($0) }
+        m.closeOnly()
+        chooseAlone(alone)
+        XCTAssertNil(m.selection)
+        choose(row)
+        XCTAssertEqual(m.selection?.seqs, [row.seq])
+        m.selection = nil
+        await service.replaceAlpha()
+        await m.loadRoom()
+        choose(row); delete(row)
+        XCTAssertNil(m.selection); XCTAssertNil(m.deletingMessage)
     }
 
     func testOneMoreInTheRoomChangesNothing() async throws {
