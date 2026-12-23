@@ -1067,12 +1067,11 @@ struct RoomMemberCard: View {
                             Text(seat.canAdd ? "[x]" : "[ ]").code(12.5)
                         }
                     }
-                    .foregroundStyle(seat.byAgent ? Look.faint : Look.ink)
+                    .foregroundStyle(Look.ink)
                     .padding(.vertical, 7)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(seat.byAgent)
                 .help("管理员：可以拉人、恢复已结束的会话、禁言和踢人。")
                 HairRule(color: Look.line)
                 if seat.needsResume {
@@ -1096,7 +1095,7 @@ struct RoomMemberCard: View {
                 if seat.muted {
                     Text("已禁言（@\(seat.mutedBy ?? "?")）。还能读、还能工作，但不能发消息、不能写置顶笔记。").font(.system(size: 12)).foregroundStyle(Look.faint).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                 }
-                if let says = seat.byAgent ? "由别的会话拉起来的会话不能再拉人。" : seat.state?.says {
+                if let says = seat.state?.says {
                     Text(says).font(.system(size: 12)).foregroundStyle(Look.faint).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                 }
                 if let failed = seat.failed, seat.here {
