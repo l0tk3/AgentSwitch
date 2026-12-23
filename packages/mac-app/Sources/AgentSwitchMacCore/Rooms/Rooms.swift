@@ -305,8 +305,10 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     /// The member it was, told by which one it is; of an older service, by when it came in and its terminal: there one
     /// brought back in another terminal counts as another, rather than another as the same.
     public func isSame(as was: Self) -> Bool {
-        member != nil || was.member != nil ? member == was.member : joinedAt == was.joinedAt && terminal == was.terminal
+        member != nil || was.member != nil ? member == was.member : isSameSitting(as: was)
     }
+    /// It came in then and sits in that terminal: all there is to go by where either answer was an older service's.
+    public func isSameSitting(as was: Self) -> Bool { joinedAt == was.joinedAt && terminal == was.terminal }
     public var here: Bool { left == nil }
     public var state: SeatState? { stateWord.map { SeatState(rawValue: $0) ?? .error } }
 

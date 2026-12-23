@@ -530,6 +530,73 @@ final class RoomsModelMemberTests: XCTestCase {
         XCTAssertEqual(asked, [Self.files, "POST /rooms/r/seats/alpha/rewind/files"])
     }
 
+    // The service set forward under an open page (review #4853, lead #4855)
+    private func fileAsks(_ service: Service) async -> [String] { await service.asked.filter { $0.contains("rewind/files") } }
+
+    func testAfterTheServiceIsUpdatedTheSameOnesFilesAreAskedForAgainByWhich() async throws {
+        let service = Service()
+        await service.set(old: true)
+        let m = try await model(service)
+        await service.set(old: false)
+        m.lookAtFilesBack("alpha")
+        try await until("the files") { m.filesBack != nil }
+        let shown = try XCTUnwrap(m.filesBack)
+        XCTAssertEqual(shown.member, "m-1")
+        let asked = await fileAsks(service)
+        XCTAssertEqual(asked, [Self.files, Self.files + "?member=m-1"])
+        m.putFilesBack(shown, force: false)
+        try await until("put back") { await service.restored == ["m-1-1766400000001"] }
+    }
+
+    func testAfterTheServiceIsUpdatedAnothersFilesAreNotShown() async throws {
+        let service = Service()
+        await service.set(old: true)
+        let m = try await model(service)
+        await service.set(old: false)
+        await service.replaceAlpha()
+        await service.set(joined: 2, terminal: "u")
+        m.lookAtFilesBack("alpha")
+        try await until("said") { m.problem != nil || m.filesBack != nil }
+        try await settle()
+        XCTAssertNil(m.filesBack)
+        XCTAssertNotNil(m.problem)
+        let asked = await fileAsks(service)
+        XCTAssertEqual(asked, [Self.files])
+    }
+
+    func testAfterTheServiceIsUpdatedAndTheRoomNotReadNothingIsShown() async throws {
+        let service = Service()
+        await service.set(old: true)
+        let m = try await model(service)
+        await service.set(old: false)
+        await service.set(down: true)
+        m.lookAtFilesBack("alpha")
+        try await until("said") { m.problem != nil || m.filesBack != nil }
+        try await settle()
+        XCTAssertNil(m.filesBack)
+        XCTAssertNotNil(m.problem)
+        let asked = await fileAsks(service)
+        XCTAssertEqual(asked, [Self.files])
+    }
+
+    func testFilesShownByAnOlderServiceAreNotPutBackOfAnotherOnceItIsUpdated() async throws {
+        for down in [false, true] {
+            let service = Service()
+            await service.set(old: true)
+            let (m, shown) = try await looking(service)
+            await service.set(old: false)
+            await service.replaceAlpha()
+            await service.set(joined: 2, terminal: "u")
+            await service.set(down: down)
+            m.putFilesBack(shown, force: true)
+            try await settle()
+            let restored = await service.restored
+            XCTAssertEqual(restored, [], "\(down)")
+            XCTAssertNil(m.filesBack)
+            XCTAssertNotNil(m.problem)
+        }
+    }
+
     func testARowDrawnInAnotherViewDoesNothing() async throws {
         let service = Service(), m = try await model(service)
         let row = m.room!.messages[0]

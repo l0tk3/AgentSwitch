@@ -1850,19 +1850,36 @@ final class RoomsModel {
     func lookAtFilesBack(_ handle: String) {
         guard let id = selected, !demo else { return }
         filesAsks += 1
-        let ask = filesAsks, at = at(id), api = client(), names = naming, opening = roomOpenings
+        let ask = filesAsks, at = at(id), api = client(), opening = roomOpenings
+        var names = naming
         func here() -> Bool { still(at) && selected == id && roomOpenings == opening && filesAsks == ask }
         Task {
             // As it was kept, who has the name is not known.
             if !roomSure { await loadRoom() }
             guard here() else { return }
             guard names == naming else { problem = Self.renamed; return }
-            guard roomSure else { problem = error ?? "还没读到这个群现在的样子，请再试一次"; return }
-            let member = room?.seat(handle)?.member
+            guard roomSure else { problem = error ?? Self.notRead; return }
+            let seat = room?.seat(handle)
+            var member = seat?.member
             do {
-                let found = try await api.rewindFiles(seat: handle, member: member, in: id)
+                var found = try await api.rewindFiles(seat: handle, member: member, in: id)
                 guard here() else { return }
                 guard names == naming else { problem = Self.renamed; return }
+                // Told which rewind's, not having said whose: the service was updated under the page. Whoever has the name
+                // now, these are of. Read who that is, and asked again, once, if it is the same one (lead #4855).
+                if member == nil, found.rewound != nil {
+                    await readRoomAnew()
+                    guard here() else { return }
+                    guard roomSure else { problem = error ?? Self.notRead; return }
+                    guard let seat, let now = room?.seat(handle), now.isSameSitting(as: seat) else { problem = Self.renamed; return }
+                    guard now.member != nil else { problem = Self.notRead; return }
+                    // Every name counts as changed as the members get their numbers: this one was just looked at.
+                    names = naming
+                    member = now.member
+                    found = try await api.rewindFiles(seat: handle, member: member, in: id)
+                    guard here() else { return }
+                    guard names == naming else { problem = Self.renamed; return }
+                }
                 filesBack = FilesBack(at: at, handle: handle, member: member, files: found.files, rewound: found.rewound, api: api, naming: names)
                 problem = nil
             } catch {
@@ -1880,6 +1897,14 @@ final class RoomsModel {
             // Looked at as it is sent: the name may have changed hands since the click.
             guard still(asked.at), selected == asked.at.room else { return }
             guard asked.naming == naming else { problem = Self.renamed; return }
+            // An older service's, which does not look whose they are: it may have been updated since, and the name be
+            // another's. Read again first.
+            if asked.member == nil {
+                await readRoomAnew()
+                guard still(asked.at), selected == asked.at.room else { return }
+                guard asked.naming == naming else { problem = Self.renamed; return }
+                guard roomSure else { problem = error ?? Self.notRead; return }
+            }
             var said: String?, failed: Error?
             do { _ = try await asked.api.putRewindFiles(seat: asked.handle, member: asked.member, rewound: asked.rewound, in: asked.at.room, force: force) }
             catch { said = Self.refusal(error); failed = error }
@@ -1892,6 +1917,13 @@ final class RoomsModel {
 
     /// Refused, in the service's own words alone.
     private static func refusal(_ error: Error) -> String { (error as? DaemonError)?.reason ?? say(error) }
+    private static let notRead = "还没读到这个群现在的样子，请再试一次"
+    /// The room read whole, not only what changed: until it is, who has which name is not known.
+    private func readRoomAnew() async {
+        roomSure = false
+        roomVersion = nil
+        await loadRoom()
+    }
     private static let renamed = "群里有成员改了名字或换了人，请重新打开"
     /// Refused as not that member's any more, or not that rewind's (409): the room is read again before its names are gone by.
     private func readNames(after error: Error) async {
