@@ -731,7 +731,10 @@ private fun Timeline(
     // The newest is at the bottom, and stays in sight as more come while the reader is there; the user's own always.
     LaunchedEffect(last) {
         if (rows.isEmpty() || spot.last == last) return@LaunchedEffect
+        val before = spot.last
         spot.last = last
+        // The newest was deleted, and is not in one member's messages any more (user #4907): none came.
+        if (before != null && last != null && last < before) return@LaunchedEffect
         if (atEnd || shown.lastOrNull()?.from == RoomSeat.you) state.scrollToItem(endAt) else unseen = true
     }
     // Less room for them (the bar under those being chosen, a line at the top, the keyboard): the end stays in sight.
