@@ -44,6 +44,8 @@ class RoomOnlyTest {
         var rewound = 7L
         val back = mutableListOf<Long>()
         var answers: Int? = null
+        /** The next read of the room is refused, once this is done. */
+        var refusal: CompletableDeferred<Unit>? = null
         var cleared: Int? = null
         var seats = """[{"handle":"you","kind":"user","joinedAt":1},{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
 
@@ -61,6 +63,7 @@ class RoomOnlyTest {
             fun met(m: Said) = m.seq > (cleared ?: 0) && (q["from"]?.let { it == m.from } ?: true) && (q["main"] != "1" || m.topic == null) &&
                 (q["before"]?.toInt()?.let { m.seq < it } ?: true) && (q["after"]?.toInt()?.let { m.seq > it } ?: true) && (q["topic"]?.toInt()?.let { m.topic == it || m.seq == it } ?: true)
             if (failing) throw java.io.IOException("no route")
+            if (uri.path == "/rooms/r") refusal?.let { refusal = null; it.await(); return """{"error":"offline"}""".toByteArray() to HTTPResponse(503, mapOf("Content-Type" to "application/json")) }
             if (uri.path == "/rooms/r") answers?.let { if (it == 0) throw java.io.IOException("no route"); answers = it - 1 }
             var code = 200
             val c = cleared?.let { ""","cleared":{"at":9,"seq":$it}""" }.orEmpty()
@@ -662,6 +665,28 @@ class RoomOnlyTest {
             assertEquals(if (now == "old") 0 else 1, told.size, now)
             // Not read: the page stays, to be tried again.
             assertEquals(now != "offline", over, now)
+        }
+    }
+
+    /** Review #4864: an answer sent before the name was another's, come while the room is read again, is not that read's. */
+    @Test
+    fun anEarlierReadsAnswerDoesNotStandForTheReadBeforeFilesGoBack() = runBlocking {
+        for (whole in listOf(false, true)) {
+            val mac = Mac(100); val api = api(mac); mac.seats = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
+            val model = RoomPageModel("r"); val told = mutableListOf<String>(); model.tell = { told += it }
+            model.refresh(api); val drawn = model.round
+            if (whole) model.readWhole()
+            val poll = CompletableDeferred<Unit>(); mac.hold = poll
+            val polling = launch { model.refresh(api) }
+            while (mac.hold != null) kotlinx.coroutines.yield()
+            mac.seats = """[{"handle":"web","terminal":"t2","joinedAt":3,"member":"B"}]"""
+            val again = CompletableDeferred<Unit>(); mac.refusal = again
+            var over: Boolean? = null
+            val put = launch { over = model.putFilesBack(api, drawn, "web", com.agentswitch.kit.api.RewindPreview(listOf(com.agentswitch.kit.api.RewindFile("m-7"))), true) }
+            while (mac.refusal != null) kotlinx.coroutines.yield()
+            poll.complete(Unit); polling.join(); assertNull(over); assertTrue(model.heard)
+            again.complete(Unit); put.join()
+            assertEquals(false, over); assertEquals(emptyList(), mac.back); assertEquals(1, told.size)
         }
     }
 
