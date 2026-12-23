@@ -39,7 +39,7 @@ struct PairConfirmView: View {
                 LabeledContent("Code") { Text(payload.code).mono(15) }
             }
             Section(label: "Addresses") {
-                ForEach(payload.lan, id: \.self) { address in LabeledContent("LAN") { Text("\(address):\(payload.port)").mono(13) } }
+                ForEach(payload.lan, id: \.self) { address in LabeledContent("LAN") { Text(verbatim: "\(address):\(payload.port)").mono(13) } }
                 ForEach(payload.tailnet, id: \.self) { LabeledContent("Tailscale", value: "\($0):\(payload.port)") }
                 if !payload.bonjour.isEmpty { LabeledContent("Bonjour", value: payload.bonjour) }
             }

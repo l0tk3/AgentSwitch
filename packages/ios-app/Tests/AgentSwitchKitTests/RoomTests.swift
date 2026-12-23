@@ -1263,11 +1263,18 @@ final class RoomTests: XCTestCase {
         let shown = try await AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok").rewindFiles("api", as: room(), in: "r")
         XCTAssertTrue(shown.byNameAlone)
         XCTAssertTrue(shown.isStill(in: try room()))
+        XCTAssertNil(shown.refusal(in: try room()))
         XCTAssertFalse(shown.isStill(in: try room(2)))
+        XCTAssertEqual(shown.refusal(in: try room(2)), shown.changed)
         XCTAssertFalse(shown.isStill(in: try room(1, "t2")))
+        XCTAssertEqual(shown.refusal(in: try room(1, "t2")), shown.changed)
         XCTAssertFalse(shown.isStill(in: try room(1, "t1", 8)), "taken back again")
+        XCTAssertEqual(shown.refusal(in: try room(1, "t1", 8)), shown.changed)
         XCTAssertFalse(shown.isStill(in: try room(1, "t1", 7, #","member":"m1""#)), "updated since")
+        XCTAssertEqual(shown.refusal(in: try room(1, "t1", 7, #","member":"m1""#)), RewindFiles.upgraded)
+        XCTAssertEqual(shown.refusal(in: try room(1, "t1", 8, #","member":"m1""#)), shown.changed, "updated and taken back again")
         XCTAssertFalse(shown.isStill(in: nil))
+        XCTAssertEqual(shown.refusal(in: nil), shown.changed)
     }
 
     func testThePictureViewerPagesThroughTheRoomsPicturesAsTheMacs() {

@@ -389,7 +389,7 @@ private struct SeatCardPage: View {
             let read = await model.readAllAnew(app.api)
             guard stands else { return filesSay(RoomMember.someMoved) }
             guard read else { return filesSay(RewindFiles.notYet) }
-            guard shown.isStill(in: model.detail) else { return filesSay(shown.changed) }
+            if let refusal = shown.refusal(in: model.detail) { return filesSay(refusal) }
         }
         var why: String?
         await run { api in

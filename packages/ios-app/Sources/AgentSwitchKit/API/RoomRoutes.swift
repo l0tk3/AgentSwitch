@@ -40,12 +40,18 @@ public struct RewindFiles: Sendable, Equatable {
     /// Shown by an older service: before they are put back the room is read again, and they are still those only if
     /// nothing about the member changed, and the service is still such a one (lead #4871).
     public var byNameAlone: Bool { member.member == nil }
-    public func isStill(in detail: RoomDetail?) -> Bool {
-        guard let now = detail?.seat(member.handle), now.member == nil else { return false }
-        return seat == Seat(now)
+    public func isStill(in detail: RoomDetail?) -> Bool { refusal(in: detail) == nil }
+    /// Why what an older service showed cannot be put back now; nil when it still can.
+    /// Upgraded in place (`member` appeared while the seat is otherwise unchanged) says so rather than blaming the member (lead #4889).
+    public func refusal(in detail: RoomDetail?) -> String? {
+        guard let now = detail?.seat(member.handle) else { return changed }
+        guard seat == Seat(now) else { return changed }
+        return now.member == nil ? nil : Self.upgraded
     }
     /// Said when they are not.
     public var changed: String { "@\(member.handle) 有了变化，请重新预览" }
+    /// Said when the Mac updated while the preview was open, and nothing about the member changed (lead #4889).
+    public static let upgraded = "服务刚更新过，请重新打开"
 
     /// Said by a service that tells members apart, asked without: of whoever has the name (review #4853). Not to be shown.
     public var unsure: Bool { member.member == nil && rewound != nil }
