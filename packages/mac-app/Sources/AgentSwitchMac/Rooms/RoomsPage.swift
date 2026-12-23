@@ -882,20 +882,22 @@ struct RoomView: View {
     /// A member's card, opened from its name or the members' list; a click beside it puts it away.
     @ViewBuilder private var memberCard: some View {
         if let handle = model.card, let seat = room.seat(handle), !seat.isUser {
+            // Every button does what it says to the one shown, not to who has the name by the time it is pressed.
+            let mark = model.naming
             let running = seat.terminal.flatMap { id in model.terminals.first { $0.id == id } }
             ZStack(alignment: .topTrailing) {
                 Color.clear.contentShape(Rectangle()).onTapGesture { model.card = nil }
-                RoomMemberCard(seat: seat, home: home, claim: room.claim(of: handle), setCanAdd: { model.setCanAdd($0, seat: handle) },
-                               setMuted: { model.setMuted($0, seat: handle) }, resume: { model.resume(seat: handle) },
+                RoomMemberCard(seat: seat, home: home, claim: room.claim(of: handle), setCanAdd: { on in model.named(mark) { model.setCanAdd(on, seat: handle) } },
+                               setMuted: { on in model.named(mark) { model.setMuted(on, seat: handle) } }, resume: { model.named(mark) { model.resume(seat: handle) } },
                                sessions: model.terminals.filter { t in !room.seats.contains { $0.here && $0.terminal == t.id } },
-                               takeSeat: seat.waitsForSession ? { model.takeSeat(handle, terminal: $0) } : nil, loadSessions: { model.loadTerminals() },
-                               thinking: seat.terminal == nil ? nil : { model.card = nil; model.showThinking(handle) }, retry: { model.retry([seat]) },
-                               stage: seat.terminal == nil ? nil : { model.stagePut($0, handle: handle) },
-                               mention: { model.mention(handle) }, kick: { model.kick(seat: handle) }, end: { model.end(seat: handle, delete: $0) }, rename: { model.rename(seat: handle, to: $0) },
-                               openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.chooseAvatar(handle) },
-                               messages: { model.showOnly(handle) }, rewindSeen: { model.rewindSeen(handle) }, filesBack: { model.card = nil; model.lookAtFilesBack(handle) },
+                               takeSeat: seat.waitsForSession ? { id in model.named(mark) { model.takeSeat(handle, terminal: id) } } : nil, loadSessions: { model.loadTerminals() },
+                               thinking: seat.terminal == nil ? nil : { model.named(mark) { model.card = nil; model.showThinking(handle) } }, retry: { model.named(mark) { model.retry([seat]) } },
+                               stage: seat.terminal == nil ? nil : { what in model.named(mark) { model.stagePut(what, handle: handle) } },
+                               mention: { model.named(mark) { model.mention(handle) } }, kick: { model.named(mark) { model.kick(seat: handle) } }, end: { delete in model.named(mark) { model.end(seat: handle, delete: delete) } }, rename: { name in model.named(mark) { model.rename(seat: handle, to: name) } },
+                               openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.named(mark) { model.chooseAvatar(handle) } },
+                               messages: { model.named(mark) { model.showOnly(handle) } }, rewindSeen: { model.named(mark) { model.rewindSeen(handle) } }, filesBack: { model.named(mark) { model.card = nil; model.lookAtFilesBack(handle) } },
                                continueChoices: running.map { model.continueChoices($0) } ?? [],
-                               continueAs: { profile in if let running { model.continueAs(seat: handle, terminal: running, profile: profile) } })
+                               continueAs: { profile in if let running { model.named(mark) { model.continueAs(seat: handle, terminal: running, profile: profile) } } })
                     .padding(.top, 48).padding(.trailing, 18)
                     .onAppear { model.loadTerminals(); model.loadProfiles() }
             }
@@ -1257,8 +1259,8 @@ struct RoomView: View {
 
     private func actions(_ row: RoomRow) -> RoomRowActions {
         let key = "\(room.room.id)#\(row.id)"
-        return dressed(row, RoomRowActions(card: { if $0 == Room.you { model.chooseAvatar($0) } else { model.card = $0 } }, reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
-                              jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showOnly($0) },
+        return dressed(row, RoomRowActions(card: model.opensCard(), reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
+                              jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: model.opensOnly(),
                               opened: model.openedMessages.contains(key), setOpened: { open in if open { model.openedMessages.insert(key) } else { model.openedMessages.remove(key) } }).withFiles(of: model))
     }
 
@@ -1275,7 +1277,7 @@ struct RoomView: View {
                 .opacity(flight == nil ? 1 : 0))
         // Measured as the stack's are (user #1033): the message flying from the box lands over them, and with them
         // left out it landed lower than its row, which then jumped up into place.
-        case .typing: view = AnyView(RoomTypingRows(seats: model.typing, card: { model.card = $0 }).padding(.bottom, 2)
+        case .typing: view = AnyView(RoomTypingRows(seats: model.typing, card: model.opensCard()).padding(.bottom, 2)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { typingRowsHeight = $0 })
         }
         // The table's rows are hosted apart: what the page knows goes down to them by hand.
@@ -1356,8 +1358,8 @@ struct RoomView: View {
                         } else if room.messages.first?.seq == 1 { opening }
                         ForEach(shown) { row in
                             if let day = row.day { RoomDayLine(day: day) }
-                            RoomMessageRow(row: row, room: room, actions: dressed(row, RoomRowActions(card: { if $0 == Room.you { model.chooseAvatar($0) } else { model.card = $0 } }, reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
-                                                                                       jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: { model.showOnly($0) }).withFiles(of: model)))
+                            RoomMessageRow(row: row, room: room, actions: dressed(row, RoomRowActions(card: model.opensCard(), reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
+                                                                                       jump: { model.go(to: $0) }, inTask: model.taskFilter != nil, lit: lit == row.id, poke: { model.poke($0) }, delete: { model.askDelete($0) }, replies: { model.openTopic = model.topicFor($0) }, onlyFrom: model.opensOnly()).withFiles(of: model)))
                                 .opacity(awaited(row.id) ? 0 : 1)
                                 .id(row.id)
                         }
@@ -1368,7 +1370,7 @@ struct RoomView: View {
                                 .id("outgoing")
                         }
                         if model.taskFilter == nil {
-                            RoomTypingRows(seats: model.typing, card: { model.card = $0 })
+                            RoomTypingRows(seats: model.typing, card: model.opensCard())
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { typingRowsHeight = $0 }
                         }
                         // The timeline's foot, with the room of the line of who is answering over it (user #1978): over
@@ -1842,8 +1844,9 @@ private struct RoomMembers: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(room.sessions) { seat in
-                        RoomMemberRow(seat: seat) { if seat.isUser { model.chooseAvatar(seat.handle) } else { model.card = model.card == seat.handle ? nil : seat.handle } }
-                            .contextMenu { Button("Only Messages from \(seat.isUser ? youWord : "@" + seat.handle)") { model.showOnly(seat.handle) } }
+                        let open = model.opensCard(), only = model.opensOnly()
+                        RoomMemberRow(seat: seat) { if model.card == seat.handle { model.card = nil } else { open(seat.handle) } }
+                            .contextMenu { Button("Only Messages from \(seat.isUser ? youWord : "@" + seat.handle)") { only(seat.handle) } }
                     }
                     if room.sessions.isEmpty {
                         Text("还没有会话。").font(.system(size: 12)).foregroundStyle(Look.faint).padding(.horizontal, 12).padding(.top, 10)

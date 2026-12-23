@@ -13,10 +13,16 @@ private actor Service: HTTPTransport {
     /// Which one is called alpha.
     var alpha = "m-1"
     func replaceAlpha() { alpha = "m-7" }
+    /// As an older service tells of one: when it came in, and its terminal.
+    var joined = 1, terminal = "t"
+    func set(joined: Int, terminal: String) { self.joined = joined; self.terminal = terminal }
     /// The names of those in the room.
     var names = ["alpha", "beta"]
     func set(names: [String]) { self.names = names }
     var refuse: Int?
+    /// The room itself does not answer.
+    var down = false
+    func set(down: Bool) { self.down = down }
     var most = 5000
     private var held: Set<String> = []
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
@@ -32,12 +38,15 @@ private actor Service: HTTPTransport {
     func letGo(_ what: String) { held.remove(what); for w in waiting.removeValue(forKey: what) ?? [] { w.resume() } }
     func isWaiting(_ what: String) -> Bool { !(waiting[what] ?? []).isEmpty }
 
-    static func who(_ n: Int) -> String { n % 2 == 1 ? "alpha" : "beta" }
+    /// What alpha said last.
+    var quiet = Int.max
+    func set(quiet n: Int) { quiet = n }
+    private func who(_ n: Int) -> String { n % 2 == 1 && n <= quiet ? "alpha" : "beta" }
     private func message(_ n: Int) -> String {
-        #"{"seq":\#(n),"from":"\#(Self.who(n))","to":["\#(n % 2 == 1 ? "beta" : "alpha")"],"text":"\#(gone.contains(n) ? "" : "m\(n)")","at":\#(n)\#(gone.contains(n) ? #","deleted":{"at":1,"by":"you"}"# : "")}"#
+        #"{"seq":\#(n),"from":"\#(who(n) == "alpha" ? names[0] : "beta")","to":["\#(n % 2 == 1 ? "beta" : "alpha")"],"text":"\#(gone.contains(n) ? "" : "m\(n)")","at":\#(n)\#(gone.contains(n) ? #","deleted":{"at":1,"by":"you"}"# : "")}"#
     }
     private func room() -> String {
-        let seats = names.map { #"{"handle":"\#($0)","kind":"session","terminal":"t-\#($0)","joinedAt":1\#(old ? "" : #","member":"\#($0 == "alpha" ? alpha : "m-2")""#),"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle"}"# }.joined(separator: ",")
+        let seats = names.map { #"{"handle":"\#($0)","kind":"session","terminal":"\#(terminal)-\#($0)","joinedAt":\#(joined)\#(old ? "" : #","member":"\#($0 == "alpha" ? alpha : "m-2")""#),"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle"}"# }.joined(separator: ",")
         return #"{"room":{"id":"r","name":"room","topic":"","paused":false,"lastSeq":\#(last),"readSeq":\#(last)},"messages":[\#((max(1, last - 199)...last).map(message).joined(separator: ","))],"seats":[\#(seats)]}"#
     }
 
@@ -49,18 +58,20 @@ private actor Service: HTTPTransport {
         var status = 200, body = "{}"
         let before = q["before"].flatMap(Int.init) ?? .max
         if q["from"] == "alpha", let of = q["member"], of != alpha {
+            if held.contains(what) { await withCheckedContinuation { waiting[what, default: []].append($0) } }
             return (Data(#"{"error":"@alpha 已经不是刚才那位成员，请重新打开"}"#.utf8), HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!)
         }
         switch what {
         case "GET /rooms": body = #"{"rooms":[{"id":"r","name":"room"}]}"#
-        case "GET /rooms/r": body = room()
+        case "GET /rooms/r": if down { status = 503 } else { body = room() }
         case "GET /rooms/r/messages":
-            let found = (1...last).filter { (q["from"] == nil || Self.who($0) == q["from"]) && $0 < before }.reversed().prefix(Int(q["limit"] ?? "50")!)
+            let found = (1...last).filter { (q["from"] == nil || who($0) == q["from"]) && $0 < before }.reversed().prefix(Int(q["limit"] ?? "50")!)
             body = #"{"messages":[\#(found.map(message).joined(separator: ","))]}"#
         case "GET /rooms/r/messages/numbers":
             if old { status = 404; body = "404 Not Found"; break }
+            if q["from"] != nil, q["member"] == nil { status = 400; body = #"{"error":"member: which one"}"#; break }
             let after = q["after"].flatMap(Int.init) ?? 0
-            let all = (1...last).filter { !gone.contains($0) && $0 > after && $0 < before && (q["from"] == nil || Self.who($0) == q["from"]) }
+            let all = (1...last).filter { !gone.contains($0) && $0 > after && $0 < before && (q["from"] == nil || who($0) == q["from"]) }
             body = #"{"seqs":\#(Array(all.suffix(most))),"total":\#(all.count)}"#
         case "POST /rooms/r/messages/delete":
             let seqs = ((try! JSONSerialization.jsonObject(with: request.httpBody!)) as! [String: Any])["seqs"] as! [Int]
@@ -96,7 +107,7 @@ final class RoomsModelMemberTests: XCTestCase {
     private func settle() async throws { try await Task.sleep(for: .milliseconds(100)) }
     private func open(_ m: RoomsModel, _ who: String = "alpha") async throws {
         m.showOnly(who)
-        try await until("read") { m.only?.isRead == true && m.numbersThere != nil }
+        try await until("read") { m.only?.isRead == true && (m.numbersThere != nil || m.only?.member == nil) }
     }
     private func odd(_ from: Int, _ to: Int) -> [Int] { (from...to).filter { $0 % 2 == 1 } }
 
@@ -201,7 +212,7 @@ final class RoomsModelMemberTests: XCTestCase {
         try await until("chosen") { m.selection?.count ?? 0 > 1 }
         XCTAssertEqual(m.selection?.seqs, (251...275).filter { $0 != 255 })
         let asked = await service.asked
-        XCTAssertTrue(asked.contains(Self.numbers + "?main=1&after=251&before=275"), "\(asked.suffix(3))")
+        XCTAssertTrue(asked.contains(Self.numbers + "?main=1&after=250&before=276"), "\(asked.suffix(3))")
     }
 
     func testToHereAcrossMoreThanAreGivenChangesNothing() async throws {
@@ -378,6 +389,275 @@ final class RoomsModelMemberTests: XCTestCase {
         XCTAssertNil(m.only)
         XCTAssertNil(m.selection)
         XCTAssertNotNil(m.problem)
+    }
+
+    func testAClickHeldWhileTheNameChangedHandsDoesNothing() async throws {
+        let service = Service(), m = try await model(service)
+        let onlyFrom = m.opensOnly(), card = m.opensCard(), mark = m.naming
+        m.card = "alpha"
+        m.select(m.room!.messages[0])
+        m.askDeleteSelected(.delete)
+        let sure = try XCTUnwrap(m.deletingSelected)
+        m.askDelete(m.room!.messages[1])
+        let one = try XCTUnwrap(m.deletingMessage)
+        // Nothing said, a name changed hands alone.
+        await service.replaceAlpha()
+        await m.load()
+        XCTAssertNil(m.card); XCTAssertNil(m.selection); XCTAssertNil(m.deletingSelected); XCTAssertNil(m.deletingMessage)
+        onlyFrom("alpha"); card("alpha"); m.deleteSelected(sure); m.delete(one, tell: false)
+        m.named(mark) { XCTFail("a button of the old card") }
+        try await settle()
+        XCTAssertNil(m.only); XCTAssertNil(m.card)
+        let deleted = await service.deleted
+        XCTAssertEqual(deleted, [])
+        let asked = await service.asked
+        XCTAssertFalse(asked.contains { $0.contains("from=") || $0.hasPrefix("DELETE") }, "\(asked)")
+        // Drawn since, they do what they say.
+        m.opensOnly()("alpha")
+        XCTAssertEqual(m.only?.member, "m-7")
+    }
+
+    func testOneMoreInTheRoomChangesNothing() async throws {
+        let service = Service(), m = try await model(service)
+        try await open(m)
+        m.select(m.only!.messages[3])
+        let mark = m.naming
+        await service.set(names: ["alpha", "beta", "gamma"])
+        await m.load()
+        XCTAssertEqual(m.naming, mark)
+        XCTAssertNotNil(m.only); XCTAssertEqual(m.selection?.count, 1)
+    }
+
+    func testWhatASearchFoundUnderTheOldNamesIsNotKept() async throws {
+        let service = Service(), m = try await model(service)
+        await service.hold(Self.page)
+        m.query = "m"
+        m.searching = true
+        let late = Task { await m.runSearch() }
+        try await until("asked") { await service.isWaiting(Self.page) }
+        await service.pass(Self.page)
+        await service.set(names: ["alpha-2", "beta"])
+        await m.load()
+        try await until("searched again") { !m.found.isEmpty }
+        let now = m.found
+        XCTAssertTrue(now.contains { $0.from == "alpha-2" })
+        await service.letGo(Self.page)
+        await late.value
+        XCTAssertEqual(m.found, now)
+    }
+
+    func testAMemberNotKnownYetIsNotAskedForByNameAlone() async throws {
+        // Opened as an older service had it; the service is new by now, and the name perhaps another's.
+        let service = Service()
+        await service.set(old: true)
+        let m = try await model(service)
+        await service.set(old: false)
+        m.select(m.room!.messages[0])
+        try await until("known") { m.numbersThere == true }
+        m.selection = nil
+        try await open(m)
+        XCTAssertFalse(m.canSelectAll)
+        m.selectAll()
+        m.select(m.only!.messages[5])
+        try await settle()
+        let asked = await service.asked
+        XCTAssertFalse(asked.contains { $0.hasPrefix(Self.numbers) && $0.contains("from=") }, "\(asked)")
+        await m.load()
+        XCTAssertNil(m.only, "which one it was is not known")
+        try await open(m)
+        XCTAssertTrue(m.canSelectAll)
+    }
+
+    func testToHereStartsFromTheFirstStillThere() async throws {
+        let service = Service(), m = try await model(service)
+        let of = { (n: Int) in m.room!.messages.first { $0.seq == n }! }
+        m.select(of(252)); m.select(of(280))
+        await service.delete([252])
+        await m.load()
+        m.select(to: of(290))
+        XCTAssertEqual(m.selection?.seqs, Array(280...290))
+        // Deleted past the page, where the room does not say so: the service does.
+        m.selection = nil
+        m.select(of(255)); m.select(of(300))
+        try await until("known") { m.numbersThere == true }
+        await service.delete([255])
+        await service.say(upTo: 470)
+        await m.load()
+        XCTAssertEqual(m.selection?.seqs, [255, 300], "not known here")
+        m.select(to: of(310))
+        try await until("said") { m.problem != nil }
+        XCTAssertEqual(m.selection?.seqs, [300])
+        m.select(to: of(310))
+        XCTAssertEqual(m.selection?.seqs, Array(300...310))
+    }
+
+    func testTheFirstRefusalLeavesAtOnce() async throws {
+        let service = Service(), m = try await model(service)
+        try await open(m)
+        m.select(m.only!.messages[3])
+        await service.replaceAlpha()
+        // What would be asked next does not come.
+        await service.hold(Self.page)
+        let asking = Task { await m.readOnly() }
+        try await until("left") { m.only == nil }
+        XCTAssertNil(m.selection)
+        XCTAssertEqual(m.problem, "@alpha 已经不是刚才那位成员，请重新打开")
+        let waits = await service.isWaiting(Self.page)
+        XCTAssertFalse(waits)
+        await service.letGo(Self.page)
+        await asking.value
+    }
+
+    func testOnAnOlderServiceTheTimeAndTheTerminalTellThemApart() async throws {
+        for (joined, terminal) in [(2, "t"), (1, "u")] {
+            let service = Service()
+            await service.set(old: true)
+            let m = try await model(service)
+            try await open(m)
+            m.select(m.only!.messages[3])
+            await m.load()
+            XCTAssertNotNil(m.only, "the same one")
+            await service.set(joined: joined, terminal: terminal)
+            await m.load()
+            XCTAssertNil(m.only)
+            XCTAssertNil(m.selection)
+        }
+    }
+
+    func testAStartDeletedIsNoStartOnceThePageHasMovedOn() async throws {
+        let service = Service(), m = try await model(service)
+        m.select(m.room!.messages[1]); m.select(m.room!.messages[49])
+        XCTAssertEqual(m.selection?.seqs, [252, 300])
+        try await until("known") { m.numbersThere == true }
+        await service.delete([252])
+        await m.load()
+        await service.say(upTo: 600)
+        await m.load()
+        m.select(to: m.room!.messages[9])
+        try await until("chosen") { m.selection?.count ?? 0 > 1 }
+        XCTAssertEqual(m.selection?.seqs, Array(300...410))
+        let asked = await service.asked
+        XCTAssertFalse(asked.contains { $0.contains("after=251&before=411") })
+    }
+
+    func testAStartDeletedWhileTheNumbersAreOnTheirWayLetsThemGo() async throws {
+        let service = Service(), m = try await model(service)
+        try await open(m)
+        m.select(m.only!.messages[50]); m.select(m.only!.messages[99])
+        XCTAssertEqual(m.selection?.seqs, [351, 449])
+        await service.say(upTo: 900)
+        await m.readOnly()
+        XCTAssertEqual(m.only?.messages.first?.seq, 701)
+        await service.hold(Self.numbers)
+        m.select(to: m.only!.messages[2])
+        try await until("asked") { await service.isWaiting(Self.numbers) }
+        await service.pass(Self.numbers)
+        await service.delete([351])
+        await m.readOnly()
+        XCTAssertEqual(m.selection?.seqs, [449])
+        XCTAssertFalse(m.choosingMore)
+        await service.letGo(Self.numbers)
+        try await settle()
+        XCTAssertEqual(m.selection?.seqs, [449])
+    }
+
+    func testWhatIsLetGoWhileTheNumbersComeStaysSo() async throws {
+        let service = Service(), m = try await model(service)
+        try await open(m)
+        m.select(m.only!.messages[1]); m.select(m.only!.messages[2])
+        await service.hold(Self.numbers)
+        m.selectAll()
+        try await until("asked") { await service.isWaiting(Self.numbers) }
+        m.select(m.only!.messages[2])
+        await service.letGo(Self.numbers)
+        try await settle()
+        XCTAssertEqual(m.selection?.seqs, [253])
+        XCTAssertFalse(m.choosingMore)
+        // To here, another than its ends.
+        m.closeOnly()
+        m.select(m.room!.messages[0]); m.select(m.room!.messages[22])
+        await service.say(upTo: 470)
+        await m.load()
+        await service.hold(Self.numbers)
+        m.select(to: m.room!.messages[4])
+        try await until("asked") { await service.isWaiting(Self.numbers) }
+        m.select(m.room!.messages[2])
+        await service.letGo(Self.numbers)
+        try await settle()
+        XCTAssertEqual(m.selection?.seqs, [251])
+    }
+
+    func testTheLastChosenDeletedGoesThoughTheTalkIsPastIt() async throws {
+        for old in [false, true] {
+            let service = Service()
+            await service.set(old: old)
+            let m = try await model(service)
+            try await open(m)
+            m.select(m.only!.messages.last!)
+            await service.delete([449])
+            await service.set(quiet: 449)
+            await service.say(upTo: 700)
+            await m.load()
+            try await until("read") { m.only?.messages.last?.seq == 447 }
+            XCTAssertNil(m.selection)
+        }
+    }
+
+    func testARangeWhoseStartIsDeletedRunsFromTheNext() async throws {
+        let service = Service(), m = try await model(service)
+        m.select(m.room!.messages[0]); m.select(to: m.room!.messages[5])
+        await service.delete([251])
+        await m.load()
+        XCTAssertEqual(m.selection?.anchor, 252)
+        // Run upwards, the next is the one below its start.
+        m.selection = nil
+        m.select(m.room!.messages[9]); m.select(to: m.room!.messages[4])
+        await service.delete([260])
+        await m.load()
+        XCTAssertEqual(m.selection?.anchor, 259)
+        try await open(m)
+        m.selectAll()
+        try await until("all") { m.selection != nil }
+        XCTAssertEqual(m.selection?.anchor, 1)
+    }
+
+    func testOverAKeptRoomNobodyIsReadBeforeTheRoomIs() async throws {
+        for old in [false, true] {
+            let service = Service()
+            await service.set(old: old)
+            let m = try await model(service)
+            // Left and come back to: shown as it was kept, the service not answering.
+            m.selected = nil
+            await service.set(down: true)
+            m.selected = "r"
+            XCTAssertNotNil(m.room)
+            m.showOnly("alpha")
+            try await until("said") { m.onlyFailed != nil }
+            try await settle()
+            XCTAssertEqual(m.only?.isRead, false)
+            XCTAssertFalse(m.canSelectAll)
+            let asked = await service.asked
+            XCTAssertFalse(asked.contains { $0.contains("from=") }, "\(asked)")
+            // Retry: the same one, read.
+            await service.set(down: false)
+            await m.readOnly()
+            try await until("read") { m.only?.isRead == true }
+            XCTAssertNil(m.onlyFailed)
+            // Another by now: left, never asked for by the name.
+            m.selected = nil
+            await service.set(down: true)
+            m.selected = "r"
+            m.showOnly("alpha")
+            await service.replaceAlpha()
+            await service.set(joined: 2, terminal: "u")
+            let before = await service.asked.count
+            await service.set(down: false)
+            await m.load()
+            XCTAssertNil(m.only)
+            try await settle()
+            let since = await service.asked.dropFirst(before)
+            XCTAssertFalse(since.contains { $0.contains("from=") }, "\(since)")
+        }
     }
 
     func testToHereOnOnesOwnJustSentHasWhatWasSaidBefore() async throws {

@@ -302,6 +302,11 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public var needsResume: Bool { !isUser && here && kit == false && state != .exited }
     public static let needsResumeSays = "这个会话还没连上房间，消息送不到它。刚启动的会话可能正停在它自己的确认上（比如“是否信任这个文件夹”）：到终端里看一眼。很早以前启动的会话没有 Chatroom Kit：恢复一次。"
     public var isUser: Bool { kind == "user" }
+    /// The member it was, told by which one it is; of an older service, by when it came in and its terminal: there one
+    /// brought back in another terminal counts as another, rather than another as the same.
+    public func isSame(as was: Self) -> Bool {
+        member != nil || was.member != nil ? member == was.member : joinedAt == was.joinedAt && terminal == was.terminal
+    }
     public var here: Bool { left == nil }
     public var state: SeatState? { stateWord.map { SeatState(rawValue: $0) ?? .error } }
 
@@ -1118,6 +1123,12 @@ public struct Room: Decodable, Equatable, Sendable {
     }
 
     public func seat(_ handle: String) -> RoomSeat? { seats.first { $0.handle == handle } }
+
+    /// A name of it is another member's in `now`, or nobody's (lead #4784): what was read under the old names may be
+    /// said of the wrong one. One that came in with a name of its own, or left and has it still, changes nothing.
+    public func isRenamed(in now: Room) -> Bool {
+        seats.contains { was in now.seat(was.handle).map { !$0.isSame(as: was) } ?? true }
+    }
 
     /// The same room with other messages (a topic's thread): who read what, its receipts and folder kept.
     public func with(messages: [RoomMessage]) -> Room {

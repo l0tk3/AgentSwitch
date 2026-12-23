@@ -13,7 +13,8 @@ public struct RoomSelection: Equatable, Sendable {
 
     public private(set) var messages: [Int: RoomMessage] = [:]
     private var numbers: Set<Int> = []
-    /// Those chosen one by one, the first of them first: `Select to Here` runs from it.
+    /// In the order they were chosen: `Select to Here` runs from the first. Those taken in by it, from where it ran to
+    /// its other end; all of a member's, the oldest first (lead #4802).
     private var picked: [Int] = []
     /// All of a member's were asked for, and there are more than are taken at once: how many.
     public private(set) var outOf: Int?
@@ -22,14 +23,17 @@ public struct RoomSelection: Equatable, Sendable {
     /// All there are, of `total`: `seqs` are the newest when they are not all.
     public init(all seqs: [Int], total: Int, known: [RoomMessage]) {
         numbers = Set(seqs)
+        picked = numbers.sorted()
         for m in known where numbers.contains(m.seq) { messages[m.seq] = m }
         if total > numbers.count { outOf = total }
     }
 
     public var seqs: [Int] { numbers.sorted() }
     public var count: Int { numbers.count }
+    /// The same ones are chosen in both.
+    public func isOfSame(_ was: RoomSelection) -> Bool { was.numbers == numbers }
     public func has(_ n: Int) -> Bool { numbers.contains(n) }
-    /// The first chosen one by one that still is; nil: none was.
+    /// The first chosen that still is; nil: none is.
     public var anchor: Int? { picked.first }
 
     /// Chosen, or not any more; one deleted, or over what is taken at once, is not.
@@ -45,6 +49,8 @@ public struct RoomSelection: Equatable, Sendable {
     public mutating func add(_ seqs: some Sequence<Int>, known: [RoomMessage] = [], most: Int) -> Int? {
         let all = numbers.union(seqs)
         guard all.count <= most else { return all.count }
+        let more = all.subtracting(numbers).sorted()
+        picked += anchor.map { a in (more.first ?? a) < a } ?? false ? more.reversed() : more
         numbers = all
         for m in known where numbers.contains(m.seq) { messages[m.seq] = m }
         return nil
@@ -165,11 +171,12 @@ public struct MemberTalk: Equatable, Sendable {
     /// How many there are; nil: the service does not say.
     public private(set) var total: Int?
     /// Which member of that name: one who took it after they left, or a name changed, is another (review #4763).
-    /// Nil: an older service does not tell them apart.
-    public let member: String?
-    public init(_ handle: String, member: String? = nil) { self.handle = handle; self.member = member }
+    public let seat: RoomSeat?
+    /// Nil: an older service does not tell them apart by it.
+    public var member: String? { seat?.member }
+    public init(_ handle: String, seat: RoomSeat? = nil) { self.handle = handle; self.seat = seat }
     /// The member it was opened of still has the name in this room, gone from it or not.
-    public func isThere(in room: Room) -> Bool { room.seat(handle).map { $0.member == member } ?? false }
+    public func isThere(in room: Room) -> Bool { seat.flatMap { was in room.seat(handle).map { $0.isSame(as: was) } } ?? false }
 
     /// The newest page as it is now, and the numbers if they were given. What was read before it stays, unless some
     /// between are missing, or the numbers say it was deleted.

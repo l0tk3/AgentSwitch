@@ -288,7 +288,7 @@ struct RoomMessageRow: View {
                 .overlay {
                     if !message.deleted {
                         // With ⇧, all from the first one chosen to this one, as in a list.
-                        Button { if NSEvent.modifierFlags.contains(.shift), let to = actions.selectTo { to(message) } else { actions.select?(message) } } label: {
+                        Button { if (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.shift), let to = actions.selectTo { to(message) } else { actions.select?(message) } } label: {
                             LookChoice(on: chosen, multi: true).foregroundStyle(chosen ? Color.signal : Look.ink2)
                                 .padding(.leading, look.isClassic ? 16 : 10).padding(.top, 9)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

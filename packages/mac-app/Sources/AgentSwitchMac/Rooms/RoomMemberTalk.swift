@@ -22,7 +22,7 @@ struct RoomMemberTalkBar: View {
             Spacer(minLength: 8)
             if model.choosingMore { BrailleSpinner() }
             // An older service does not say which there are: no `Select All` (lead #4744).
-            if model.numbersThere == true {
+            if model.canSelectAll {
                 Button { model.selectAll() } label: { BracketLabel(word: "Select All").fixedSize() }.buttonStyle(BracketButtonStyle(size: 12))
                     .disabled(model.choosingMore || model.isRecalling || talk.total == 0)
                     .help("选中这个成员的所有消息，没加载的也算")
@@ -130,7 +130,7 @@ struct RoomMemberTalkList: View {
 
     private func actions(_ m: RoomMessage) -> RoomRowActions {
         var a = RoomRowActions()
-        a.card = { if $0 == Room.you { model.chooseAvatar($0) } else { model.card = $0 } }
+        a.card = model.opensCard()
         a.jump = { model.goTo(number: $0) }
         // Answered in the talk, where what it answers can be shown.
         if room.messages.contains(where: { $0.seq == m.seq }) { a.reply = { model.closeOnly(); model.reply(to: $0) } } else { a.canReply = false }
