@@ -251,6 +251,12 @@ final class RoomChoiceTests: XCTestCase {
         XCTAssertNil(choice.toggle(1))
         XCTAssertTrue(try says().hasPrefix("删除选中的 60 条？"))
         XCTAssertFalse(try says().contains("更早的"))
+        // One gone while they were on their way.
+        choice.selectNone()
+        choice.heard(said([98], deleted: [98]))
+        _ = await choice.selectAll(call: call)
+        XCTAssertEqual(choice.chosen.count, 59)
+        XCTAssertFalse(try says().contains("更早的"))
         // Added alone, as many still go at once.
         var picks = RoomPicks()
         picks.all([5, 6], left: 4)
@@ -271,6 +277,20 @@ final class RoomChoiceTests: XCTestCase {
         page.shown = said([80])
         XCTAssertNil(choice.toggle(2))
         XCTAssertEqual(choice.picks?.seqs, [80], "off the page too")
+        // Read as deleted in a topic, the room's own copy not read again yet (review #4837).
+        page.shown = said(78...84)
+        choice.heard(said([82], deleted: [82]))
+        _ = await choice.select(to: 84, call: call)
+        XCTAssertEqual(choice.chosen, [80, 81, 83, 84])
+        // Cleared (lead #4830): a tap of before takes nothing, nor begins.
+        page.cleared = 82
+        page.shown = said([83, 84])
+        choice.cleared(upTo: 82)
+        XCTAssertNil(choice.toggle(80))
+        XCTAssertEqual(choice.chosen, [83, 84])
+        choice.end()
+        choice.begin(80, call: call)
+        XCTAssertNil(choice.picks)
     }
 
     /// All chosen, from the oldest; nothing more to bring in between them, though the oldest is not on the page.

@@ -142,7 +142,10 @@ private struct SeatCardPage: View {
     @State private var pickingAvatar = false
     @State private var confirmResetAvatar = false
     /// 退代码 (user #290): what putting its own edits back would do, while that is being asked.
-    @State private var filesBack: [RewindFile]?
+    @State private var filesBack: RewindFiles?
+    /// Why they could not be shown or put back: under the button, until asked again. The card's error line is at its top,
+    /// out of sight here, and the next reading of the room clears it.
+    @State private var filesRefused: String?
 
     var body: some View {
         let seat = model.detail?.seat(handle)
@@ -244,6 +247,7 @@ private struct SeatCardPage: View {
                         Text(r.says).font(.footnote).foregroundStyle(r.marked ? Theme.waiting : Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
                         if seat.card?.agent == "claude-code" {
                             Button("Rewind Files…") { Task { await lookAtFilesBack() } }.disabled(busy)
+                            if let filesRefused { Text(filesRefused).font(.footnote).foregroundStyle(Theme.failed).fixedSize(horizontal: false, vertical: true) }
                         }
                         if r.marked {
                             Button("Got It") { Task { await act { try await $0.rewindSeen(handle, in: model.id) } } }.disabled(busy)
@@ -304,10 +308,17 @@ private struct SeatCardPage: View {
         // The node's running sessions, fresh, for one brought from another node to be given.
         .task { if model.detail?.seat(handle)?.carried == true { await app.refreshTerminals() } }
         .sheet(isPresented: Binding(get: { filesBack != nil }, set: { if !$0 { filesBack = nil } })) {
-            if let files = filesBack {
-                FilesBackPage(handle: handle, files: files, put: { force in
+            if let shown = filesBack {
+                FilesBackPage(handle: handle, files: shown.files, put: { force in
                     filesBack = nil
-                    Task { await act { try await $0.putRewindFiles(handle, in: model.id, force: force) } }
+                    Task {
+                        var why: String?
+                        await act { api in
+                            do { try await api.putRewindFiles(shown, in: model.id, force: force) } catch { why = error.localizedDescription }
+                        }
+                        // The name another's by now: this card has closed.
+                        if stands { filesRefused = why } else if let why { app.banner = why }
+                    }
                 }, cancel: { filesBack = nil })
                 .followsLook()
             }
@@ -349,20 +360,22 @@ private struct SeatCardPage: View {
         }
     }
 
-    /// Something done to the member, then the room read again.
     /// What putting its files back would do, read before anything is done.
     private func lookAtFilesBack() async {
         guard stands, let api = model.here(app.api) else { return }
+        let member = RoomMember(handle, in: model.detail)
         busy = true
         defer { busy = false }
-        do { let files = try await api.rewindFiles(handle, in: model.id); if stands { filesBack = files; model.error = nil } }
-        catch { model.error = error.localizedDescription }
+        filesRefused = nil
+        do { let files = try await api.rewindFiles(member, in: model.id); if stands { filesBack = files } }
+        catch { filesRefused = error.localizedDescription }
     }
 
     @discardableResult
     private func run(_ work: (AgentSwitchAPI) async throws -> Void) async -> Bool { stands ? await model.run(app.api, work) : false }
 
-    private func act(_ work: @escaping (AgentSwitchAPI) async throws -> Void) async {
+    /// Something done to the member, then the room read again.
+    private func act(_ work: (AgentSwitchAPI) async throws -> Void) async {
         busy = true
         defer { busy = false }
         said = nil

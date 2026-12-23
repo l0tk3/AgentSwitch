@@ -1222,15 +1222,31 @@ final class RoomTests: XCTestCase {
         let recalled = try await api.recallRoomMessage(room: "r", seq: 4)
         XCTAssertEqual(recalled, RoomRecalled(back: ["api"], missed: [RoomRecallMiss(handle: "web", why: "没有记录")]))
         try await api.rewindSeen("api", in: "r")
-        let files = try await api.rewindFiles("api", in: "r")
+        let web = RoomMember("api", in: nil)
+        let shown = try await api.rewindFiles(web, in: "r"), files = shown.files
         XCTAssertEqual(files.map(\.path), ["/w/a.ts", "/w/b.ts"])
         XCTAssertEqual(files[1].changed, true)
-        let restored = try await api.putRewindFiles("api", in: "r", force: false)
+        let restored = try await api.putRewindFiles(shown, in: "r", force: false)
         XCTAssertEqual(restored, ["/w/a.ts"])
         XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "") \($0.url?.query ?? "")" },
                        ["DELETE /rooms/r/messages/4 rewind=1", "PATCH /rooms/r/seats/api ", "GET /rooms/r/seats/api/rewind/files ", "POST /rooms/r/seats/api/rewind/files "])
         XCTAssertEqual(String(data: transport.requests[1].httpBody ?? Data(), encoding: .utf8), #"{"rewindSeen":true}"#)
         XCTAssertEqual(String(data: transport.requests[3].httpBody ?? Data(), encoding: .utf8), #"{"force":false}"#)
+    }
+
+    /// Lead #4818, #4820: put back only of the member, and of the time it was taken back, that they were shown of.
+    func testFilesArePutBackOnlyOfWhomTheyWereShown() async throws {
+        let detail = try JSONDecoder().decode(RoomDetail.self, from: Data(#"{"room":{"id":"r"},"seats":[{"handle":"api","kind":"session","member":"m1"}]}"#.utf8))
+        let transport = FakeTransport { req, _ in
+            if req.httpMethod == "GET" { return (Data(#"{"files":[],"rewound":170}"#.utf8), httpResponse(req.url)) }
+            return (Data(#"{"error":"@api 又退回过一次，请重新预览"}"#.utf8), httpResponse(req.url, status: 409))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        let shown = try await api.rewindFiles(RoomMember("api", in: detail), in: "r")
+        do { _ = try await api.putRewindFiles(shown, in: "r", force: true); XCTFail("refused") }
+        catch { XCTAssertEqual(error.localizedDescription, "@api 又退回过一次，请重新预览") }
+        XCTAssertEqual(transport.requests.map { $0.url?.query ?? "" }, ["member=m1", "member=m1&rewound=170"])
+        XCTAssertEqual(String(data: transport.requests[1].httpBody ?? Data(), encoding: .utf8), #"{"force":true}"#)
     }
 
     func testThePictureViewerPagesThroughTheRoomsPicturesAsTheMacs() {

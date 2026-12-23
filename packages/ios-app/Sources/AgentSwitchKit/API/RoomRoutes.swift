@@ -21,7 +21,15 @@ private struct MuteSeatBody: Encodable { let muted: Bool }
 private struct NameSeatBody: Encodable { let name: String }
 private struct RewindSeenBody: Encodable { let rewindSeen = true }
 private struct ForceBody: Encodable { let force: Bool }
-private struct RewindFilesReply: Decodable { let files: [RewindFile] }
+private struct RewindFilesReply: Decodable { let files: [RewindFile]; let rewound: Int64? }
+
+/// What putting a member's own edits back would do, as it was shown: of which member, and of which time it was taken back
+/// (lead #4818, #4820) — given back as they are put back, so that no other's are. Neither from an older service.
+public struct RewindFiles: Sendable, Equatable {
+    public let files: [RewindFile]
+    public let member: RoomMember
+    let rewound: Int64?
+}
 private struct RestoredReply: Decodable { let restored: [String]? }
 private struct RecallReply: Decodable {
     struct Row: Decodable { let handle: String; let ok: Bool?; let error: String? }
@@ -414,14 +422,19 @@ extension AgentSwitchAPI {
     }
 
     /// 退代码 (user #290): what putting a member's own edits back to the moment it was taken back to would do.
-    public func rewindFiles(_ handle: String, in room: String) async throws -> [RewindFile] {
-        (try await perform("GET", ["rooms", room, "seats", handle, "rewind", "files"], query: [], body: nil, timeout: 20) as RewindFilesReply).files
+    /// 409: the name is another's by then.
+    public func rewindFiles(_ member: RoomMember, in room: String) async throws -> RewindFiles {
+        let got: RewindFilesReply = try await perform("GET", ["rooms", room, "seats", member.handle, "rewind", "files"], query: member.asked, body: nil, timeout: 20)
+        return RewindFiles(files: got.files, member: member, rewound: got.rewound)
     }
 
     /// Puts them back; `force`: also those changed since by someone else. The ones put back.
     @discardableResult
-    public func putRewindFiles(_ handle: String, in room: String, force: Bool) async throws -> [String] {
-        (try await send("POST", ["rooms", room, "seats", handle, "rewind", "files"], body: ForceBody(force: force), timeout: 30) as RestoredReply).restored ?? []
+    /// 409: the name is another's, or it was taken back again since they were shown; nothing is touched.
+    public func putRewindFiles(_ shown: RewindFiles, in room: String, force: Bool) async throws -> [String] {
+        let query = shown.member.asked + (shown.rewound.map { [URLQueryItem(name: "rewound", value: String($0))] } ?? [])
+        let body = try JSONEncoder().encode(ForceBody(force: force))
+        return (try await perform("POST", ["rooms", room, "seats", shown.member.handle, "rewind", "files"], query: query, body: body, timeout: 30) as RestoredReply).restored ?? []
     }
 
     /// The pinned notes, whole, in place of what was there; nil: they are empty now.

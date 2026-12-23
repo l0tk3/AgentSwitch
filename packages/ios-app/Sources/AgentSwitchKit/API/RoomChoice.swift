@@ -58,8 +58,11 @@ public struct RoomMember: Sendable, Hashable {
     /// Its messages, or their numbers, are asked for as this one's: the service refuses when the name is another's by
     /// then (review #4763). One from before that looks at the name alone.
     var query: [URLQueryItem] {
-        [URLQueryItem(name: "from", value: handle)] + (member.map { [URLQueryItem(name: "member", value: $0)] } ?? [])
+        [URLQueryItem(name: "from", value: handle)] + asked
     }
+
+    /// This one, not who has the name by then; none from an older service.
+    var asked: [URLQueryItem] { member.map { [URLQueryItem(name: "member", value: $0)] } ?? [] }
 
     /// What the service said, when that is why it refused.
     func refused(_ error: any Error) -> String? {
@@ -142,8 +145,8 @@ public final class RoomChoice {
         picks = nil
     }
 
-    /// Not known to be deleted: a row's tap may come after that was read.
-    private func canStill(_ seq: Int) -> Bool { !deleted.contains(seq) && !shown().contains { $0.seq == seq && !RoomPicks.can($0) } }
+    /// Not known to be deleted, nor cleared: a row's tap may come after that was read.
+    private func canStill(_ seq: Int) -> Bool { !deleted.contains(seq) && !RoomClear.gone(seq, cleared()) && !shown().contains { $0.seq == seq && !RoomPicks.can($0) } }
 
     /// Chosen or not any more; what is to be said when it could not be.
     public func toggle(_ seq: Int) -> String? {
@@ -162,7 +165,7 @@ public final class RoomChoice {
     private func loaded(_ first: Int, _ seq: Int, in shown: [RoomMessage]) -> [Int]? {
         guard shown.contains(where: { $0.seq == first }), shown.contains(where: { $0.seq == seq }) else { return nil }
         let range = min(first, seq)...max(first, seq)
-        return shown.filter { range.contains($0.seq) && RoomPicks.can($0) }.map(\.seq)
+        return there(shown.lazy.filter { range.contains($0.seq) }.map(\.seq), in: shown)
     }
 
     /// 「选到这里」 at `seq` would choose something, and can.
@@ -212,7 +215,8 @@ public final class RoomChoice {
         case .failure(let error): return "没能全选：\(error.localizedDescription)"
         case .success(let all):
             let seqs = there(all.seqs, in: shown())
-            picks?.all(seqs, left: max(all.total - all.seqs.count, 0))
+            // Some gone since: which stay is not known any more (lead #4830).
+            picks?.all(seqs, left: seqs.count == all.seqs.count ? max(all.total - all.seqs.count, 0) : 0)
             return seqs.isEmpty ? "没有可以选的消息" : nil
         }
     }

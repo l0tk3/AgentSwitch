@@ -471,6 +471,10 @@ final class RoomPageModel {
             guard here(api) != nil else { return }
             // The clearing as known now, not as it was when this was asked (lead #4614).
             cleared(clearedElsewhere?())
+            // And as this answer says it, before it is known what becomes of its messages (lead #4830).
+            let before = clearedUpTo
+            cleared(fresh?.room.room.cleared?.seq)
+            if let upTo = clearedUpTo, upTo > (before ?? -1) { tellCleared?(upTo) }
             let moves = reads.moves
             let took = reads.took(ask, fresh.map { ($0.room, $0.etag) }, before: detail)
             if reads.moves != moves { movedMembers(fresh?.room) }
