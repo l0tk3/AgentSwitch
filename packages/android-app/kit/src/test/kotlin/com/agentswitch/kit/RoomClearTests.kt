@@ -137,4 +137,23 @@ class RoomClearTests {
         assertFalse("没有选上" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Delete, 5000, emptyList(), left = 0))
         assertTrue("其中 3 条没加载到手机上" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Recall, 5, listOf("web"), unread = 3))
     }
+
+    /** Agents that cannot rewind (`agy`, `grok`) are excluded from recall targets and do not offer recall alone. */
+    @Test
+    fun recallExcludesAgyAndGrok() {
+        val agy = RoomSeat(handle = "agy", card = com.agentswitch.kit.api.SeatCard(agent = "agy"))
+        val grok = RoomSeat(handle = "grok", card = com.agentswitch.kit.api.SeatCard(agent = "grok"))
+        val claude = RoomSeat(handle = "claude", card = com.agentswitch.kit.api.SeatCard(agent = "claude-code"))
+        val mAgy = RoomMessage(seq = 1, from = "agy", to = listOf("you"))
+        val mBoth = RoomMessage(seq = 2, from = "you", to = listOf("agy", "grok", "claude"))
+        val d = RoomDetail(RoomInfo("r"), listOf(agy, grok, claude), listOf(mAgy, mBoth))
+
+        val agyBack = RoomPicks.takenBack(d, listOf(mAgy))
+        assertEquals(emptyList(), agyBack)
+        assertFalse(RoomPicks.offers(RoomDeedKind.Recall, listOf(mAgy), agyBack))
+
+        val bothBack = RoomPicks.takenBack(d, listOf(mBoth))
+        assertEquals(listOf("claude"), bothBack)
+        assertTrue(RoomPicks.offers(RoomDeedKind.Recall, listOf(mBoth), bothBack))
+    }
 }

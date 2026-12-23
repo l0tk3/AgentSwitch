@@ -149,7 +149,7 @@ object RoomPicks {
         RoomDeedKind.Clear -> false
         RoomDeedKind.Delete -> messages.size + unread > 0
         RoomDeedKind.Tell -> unread > 0 || messages.any { m -> m.to.any { it != RoomSeat.you } }
-        RoomDeedKind.Recall -> messages.size + unread <= most && (unread > 0 || back.isNotEmpty() || messages.any { it.recallable })
+        RoomDeedKind.Recall -> messages.size + unread <= most && (unread > 0 || back.isNotEmpty())
     }
 
     /** Where `选到这里` takes the choice to: that message, and whether it is above the first chosen. */
@@ -166,9 +166,13 @@ object RoomPicks {
         return if (to in chosen) null else Reach(to, up)
     }
 
+    /** Agents whose session can be rewound by the daemon (`agy` and `grok` cannot). */
+    fun canRewind(agent: String?): Boolean = agent.isNullOrEmpty() || agent.lowercase() !in setOf("agy", "antigravity", "grok")
+
     /**
      * The members seated that recalling [messages] takes back, by the service's rule: who sent one, whom one has reached
-     * (not one still on its way, which is withdrawn), who read one by itself. In the order of the room's seats.
+     * (not one still on its way, which is withdrawn), who read one by itself — excluding agents that cannot rewind.
+     * In the order of the room's seats.
      */
     fun takenBack(detail: RoomDetail, messages: List<RoomMessage>): List<String> {
         val who = HashSet<String>()
@@ -179,7 +183,7 @@ object RoomPicks {
             who += m.to.filter { it !in waiting }
             who += detail.reads[m.seq.toString()].orEmpty()
         }
-        return detail.sessions.map { it.handle }.filter { it in who }
+        return detail.sessions.filter { canRewind(it.card?.agent) }.map { it.handle }.filter { it in who }
     }
 
     private fun names(who: List<String>): String = who.joinToString("、") { "@$it" }

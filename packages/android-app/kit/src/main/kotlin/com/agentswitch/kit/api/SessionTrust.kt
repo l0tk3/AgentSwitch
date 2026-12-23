@@ -43,7 +43,7 @@ object NewSessionTrust {
     const val title = "Trust This Folder"
 
     /** The agents that ask about a folder themselves; the others start without the question. */
-    fun asks(harness: String): Boolean = harness in setOf("claude-code", "codex", "grok", "agy", "pi")
+    fun asks(harness: String): Boolean = harness in setOf("claude-code", "codex", "grok", "agy", "antigravity", "pi")
 
     fun box(agent: String, folder: String, answered: Boolean, check: TrustCheck?): Box = when {
         !asks(agent) || folder.isEmpty() -> Box.Hidden

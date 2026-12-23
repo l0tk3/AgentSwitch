@@ -241,15 +241,15 @@ object RecordDisplay {
         return PlanLine(plan.count { it.state == PlanEntry.State.Done }, plan.size, now?.text ?: "")
     }
 
-    /** A tool's kind by its name alone, for a record read coarsely (OpenCode, pi, an older Mac). */
+    /** A tool's kind by its name alone, for a record read coarsely (OpenCode, pi, agy, an older Mac). */
     fun coarseKind(tool: String): RecordStep.Kind = when (tool.lowercase()) {
-        "read", "view", "cat", "notebookread" -> RecordStep.Kind.Read
-        "grep", "glob", "search", "find", "rg" -> RecordStep.Kind.Search
-        "ls", "list" -> RecordStep.Kind.List
-        "bash", "shell", "exec", "run", "local_shell", "exec_command", "commandexecution" -> RecordStep.Kind.Run
-        "edit", "multiedit", "patch", "apply_patch", "notebookedit", "filechange" -> RecordStep.Kind.Edit
-        "write" -> RecordStep.Kind.Write
-        "webfetch", "websearch", "web_search", "fetch" -> RecordStep.Kind.Web
+        "read", "view", "cat", "notebookread", "view_file", "view_file_outline", "view_code_item" -> RecordStep.Kind.Read
+        "grep", "glob", "search", "find", "rg", "grep_search", "find_by_name" -> RecordStep.Kind.Search
+        "ls", "list", "list_dir" -> RecordStep.Kind.List
+        "bash", "shell", "exec", "run", "local_shell", "exec_command", "commandexecution", "run_command" -> RecordStep.Kind.Run
+        "edit", "multiedit", "patch", "apply_patch", "notebookedit", "filechange", "replace_file_content", "multi_replace_file_content" -> RecordStep.Kind.Edit
+        "write", "write_to_file" -> RecordStep.Kind.Write
+        "webfetch", "websearch", "web_search", "fetch", "search_web", "read_url_content" -> RecordStep.Kind.Web
         "task", "agent" -> RecordStep.Kind.Agent
         "todowrite", "todoread", "update_plan" -> RecordStep.Kind.Todo
         else -> RecordStep.Kind.Tool

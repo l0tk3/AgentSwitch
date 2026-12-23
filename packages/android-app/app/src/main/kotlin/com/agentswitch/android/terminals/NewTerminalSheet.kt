@@ -175,13 +175,16 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
 
     val list = store.list
     val installed = list?.agents?.toSet() ?: emptySet()
-    // Codex: the models that run as its new sessions start (its Daybreak switch, docs/simple-view-v0.md §5.8).
-    val models = TerminalDaybreak.offered(list?.models?.get(agent) ?: emptyList(), list?.daybreak?.get(agent))
-    // The levels the chosen model takes (none chosen: the agent's default model's).
-    val levels = EffortDisplay.levels(list, agent, modelId)
-    val defaultLabel = list?.defaults?.get(agent)?.let { "Default · $it" } ?: "Default"
     val choices = store.profiles[agent]?.takeIf { it.several }
     val chosenProfile = choices?.let { c -> (c.profiles.firstOrNull { it.id == profileId } ?: c.offered)?.id }
+    // Even with Default alone (e.g. defaultKey configured), resolve its id (`"default"`) to hit `profileModels`.
+    val activeProfileId = chosenProfile ?: store.profiles[agent]?.offered?.id ?: "default"
+    val keyModels = list?.profileModelList(agent, activeProfileId)
+    // API-key profile's probed models take precedence (bypassing Daybreak); otherwise the agent's own list.
+    val models = keyModels?.models ?: TerminalDaybreak.offered(list?.models?.get(agent) ?: emptyList(), list?.daybreak?.get(agent))
+    // The levels the chosen model takes (none chosen: the agent's default model's).
+    val levels = EffortDisplay.levels(list, agent, modelId, activeProfileId)
+    val defaultLabel = (if (keyModels != null) keyModels.default else list?.defaults?.get(agent))?.let { "Default · $it" } ?: "Default"
 
     LaunchedEffect(Unit) {
         if (folder.isEmpty()) store.recentFolders.firstOrNull()?.let { folderKept.set(PathDisplay.short(it)) }
@@ -200,6 +203,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     fun pickAgent(id: String) {
         if (agentKept.value == id) return
         agentKept.set(id)
+        profileId = ""
         modelId = ""
         effortId = ""
     }
@@ -207,7 +211,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     fun pickModel(id: String) {
         modelId = id
         // Another model may not take the level chosen: then its own default.
-        effortId = EffortDisplay.kept(effortId, EffortDisplay.levels(store.list, agent, id))
+        effortId = EffortDisplay.kept(effortId, EffortDisplay.levels(store.list, agent, id, activeProfileId))
     }
 
     fun start() {
@@ -264,7 +268,11 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
     PixelBoxEffect(profileMenu, onDismiss = { profileMenu = null }) { at ->
         PixelBox(
             cancel = null, anchor = at, width = 300.dp,
-            actions = choices?.profiles?.map { p -> PixelBox.Action("${p.name} — ${p.who}") { profileId = p.id } } ?: emptyList(),
+            actions = choices?.profiles?.map { p ->
+                PixelBox.Action("${p.name} — ${p.who}") {
+                    if (profileId != p.id) { profileId = p.id; modelId = ""; effortId = "" }
+                }
+            } ?: emptyList(),
         )
     }
 
@@ -317,7 +325,7 @@ fun NewTerminalSheet(started: (TerminalInfo) -> Unit, forRoom: ((NewTerminalRequ
                 // On a line, the model's stops lowest first; none chosen is the model's own default (the knob resting
                 // there hollow), and `Default` puts a choice back.
                 EffortPicker(
-                    levels = levels, level = effortId.ifEmpty { null }, fallback = EffortDisplay.defaultLevel(list, agent, modelId),
+                    levels = levels, level = effortId.ifEmpty { null }, fallback = EffortDisplay.defaultLevel(list, agent, modelId, activeProfileId),
                     choose = { effortId = it }, reset = { effortId = "" },
                 ) { SectionLabel(EffortDisplay.word(agent)) }
             }

@@ -418,7 +418,7 @@ fun DrawScope.drawClassicAgent(harness: String, rect: Rect, color: Color) {
             path.move(0.5f, 0.5f); path.line(0.9f, 0.1f)
             path.move(0.1f, 0.9f); path.line(0.29f, 0.71f)
         }
-        "agy" -> {
+        "agy", "antigravity" -> {
             // A peak, and a smaller one standing in its opening.
             path.move(0.12f, 0.88f); path.line(0.5f, 0.12f); path.line(0.88f, 0.88f)
             path.move(0.36f, 0.88f); path.line(0.5f, 0.6f); path.line(0.64f, 0.88f)

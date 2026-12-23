@@ -579,16 +579,18 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
     // MARK: the model, its level, Daybreak
 
     val daybreak: Boolean? = page.daybreakNow ?: listed.daybreak
+    val activeProfileId = listed.profile?.id ?: "default"
+    val keyModels = model.terminals.list?.profileModelList(page.harness, activeProfileId)
     val currentModel = RecordDisplay.model(now = page.modelNow ?: listed.modelNow, record = record.usage?.model, started = listed.model)
     val currentEffort = EffortDisplay.level(asked = page.effortAsked, record = record.usage?.effort, started = listed.effort)
     val levelTaken = TerminalModelMenu.levelTakenWhileWorking(page.harness, listed.sets)
-    val effortLevels = EffortDisplay.levelsCurrent(model.terminals.list, page.harness, currentModel)
+    val effortLevels = EffortDisplay.levelsCurrent(model.terminals.list, page.harness, currentModel, activeProfileId)
     val slidesEffort = levelTaken != null && page.status != TerminalStatus.Exited && effortLevels.isNotEmpty()
     val resting = page.status == TerminalStatus.Idle && page.permissions.isEmpty()
     val answering = page.status == TerminalStatus.Waiting || page.permissions.isNotEmpty()
     val daybreakClash: String? = run {
         val on = daybreak
-        if (on == null || page.status == TerminalStatus.Exited) null
+        if (on == null || keyModels != null || page.status == TerminalStatus.Exited) null
         else TerminalDaybreak.clash(model.terminals.list?.models?.get(page.harness)?.firstOrNull { RecordDisplay.isCurrent(it, currentModel) }, on, currentModel?.let(ModelName::display))
     }
 
@@ -602,8 +604,8 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
     }
 
     fun openModelMenu(anchor: Rect) {
-        val options = model.terminals.list?.models?.get(page.harness) ?: emptyList()
-        val offer = TerminalModelMenu.offer(page.harness, listed.sets, page.status == TerminalStatus.Exited, resting, options, daybreak)
+        val options = keyModels?.models ?: model.terminals.list?.models?.get(page.harness) ?: emptyList()
+        val offer = TerminalModelMenu.offer(page.harness, listed.sets, page.status == TerminalStatus.Exited, resting, options, if (keyModels != null) null else daybreak)
         val word = EffortDisplay.word(page.harness)
         val wide = 320.dp
         menu = when (offer) {
@@ -612,7 +614,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
                 val head = when (page.harness) {
                     "claude-code" -> "Model · Claude Code 会把它记成新会话的默认模型"
                     "grok" -> "Model · Grok 会把它记成新会话的默认模型"
-                    "agy" -> "Model · Antigravity 会把它记成新会话的默认模型"
+                    "agy", "antigravity" -> "Model · Antigravity 会把它记成新会话的默认模型"
                     else -> "Model"
                 }
                 val older = offer.options.filter { it.older }
@@ -826,6 +828,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
             effort = if (!slidesEffort) null else EffortLine(
                 label = currentEffort?.let(EffortDisplay::name) ?: EffortDisplay.word(page.harness), levels = effortLevels, level = currentEffort,
                 locked = if (answering) "它正在等待回答，回答后再调整。" else if (levelTaken != true && page.status != TerminalStatus.Idle) "它正在工作，结束后再调整。" else null,
+                note = EffortDisplay.persistenceNote(page.harness),
                 heading = EffortDisplay.word(page.harness), choose = { level -> scope.launch { page.setEffort(level) } },
                 autoOpen = demoScreen == "simpleeffort",
             ),
@@ -1039,6 +1042,7 @@ private fun Chip(words: String) {
 
 private class EffortLine(
     val label: String, val levels: List<String>, val level: String?, val locked: String?, val heading: String, val choose: (String) -> Unit,
+    val note: String? = null,
     /** The sample screen `simpleeffort`: the popover opens by itself after 2 s. */
     val autoOpen: Boolean = false,
 )
@@ -1355,7 +1359,7 @@ private fun EffortButton(line: EffortLine) {
                     Modifier.then(if (classic) Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp)).background(Theme.panel) else Modifier.background(Theme.base).border(1.dp, Theme.ink, RectangleShape))
                         .width(228.dp).padding(horizontal = 14.dp, vertical = 12.dp),
                 ) {
-                    EffortPicker(levels = line.levels, level = line.level, enabled = line.locked == null, note = line.locked, choose = line.choose) {
+                    EffortPicker(levels = line.levels, level = line.level, enabled = line.locked == null, note = line.locked ?: line.note, choose = line.choose) {
                         Text(lookWord(line.heading), color = Theme.ink, style = mono(13, FontWeight.SemiBold))
                     }
                 }

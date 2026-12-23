@@ -260,8 +260,9 @@ private val roomsSprite = ShadedSprite(listOf(
 /** An agent's mark at a line's size, dim: beside a name, in a member's row. */
 @Composable
 fun RoomAgentMark(agent: String, modifier: Modifier = Modifier, pixel: Dp = 2.dp) {
-    Box(modifier.semantics { contentDescription = RoomArt.agentName(agent) }) {
-        PixelSprite(PixelArt.agents[agent] ?: PixelArt.square, pixel = pixel, color = Theme.secondaryInk, strength = 0.9f, shadow = false)
+    val canonical = if (agent == "antigravity") "agy" else agent
+    Box(modifier.semantics { contentDescription = RoomArt.agentName(canonical) }) {
+        PixelSprite(PixelArt.agents[canonical] ?: PixelArt.square, pixel = pixel, color = Theme.secondaryInk, strength = 0.9f, shadow = false)
     }
 }
 

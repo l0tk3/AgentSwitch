@@ -459,14 +459,18 @@ class RecordTests {
         assertEquals(TerminalModelMenu.Picker, offer("codex", false, codex))
         assertEquals(TerminalModelMenu.Picker, offer("codex", true, emptyList())) // its list was not read: nothing to choose from here
         assertEquals(TerminalModelMenu.Ended, offer("codex", true, codex, exited = true))
-        // A Mac that does not say: Claude Code alone, as before.
+        // A Mac that does not say (`sets == null`): aligns with Mac `setsDirectly` (known direct-set agents offer Models; unknown falls back to Picker).
         assertEquals(TerminalModelMenu.Models(listOf(also)), offer("claude-code", null, listOf(also)))
-        assertEquals(TerminalModelMenu.Picker, offer("codex", null, codex))
+        assertEquals(TerminalModelMenu.Models(codex), offer("codex", null, codex))
+        assertEquals(TerminalModelMenu.Models(listOf(also)), offer("agy", null, listOf(also)))
+        assertEquals(TerminalModelMenu.Picker, offer("shell", null, codex))
         assertEquals(TerminalModelMenu.Models(listOf(also)), offer("opencode", true, listOf(also)))
         // The level: from here for the same agents; while it works only Claude Code.
         assertEquals(true, TerminalModelMenu.levelTakenWhileWorking("claude-code", null))
         assertEquals(false, TerminalModelMenu.levelTakenWhileWorking("codex", true))
-        assertNull(TerminalModelMenu.levelTakenWhileWorking("codex", null))
+        assertEquals(false, TerminalModelMenu.levelTakenWhileWorking("codex", null))
+        assertEquals(false, TerminalModelMenu.levelTakenWhileWorking("agy", null))
+        assertNull(TerminalModelMenu.levelTakenWhileWorking("shell", null))
         assertNull(TerminalModelMenu.levelTakenWhileWorking("codex", false))
         val info = KitJson.decodeFromString(TerminalInfo.serializer(), """{"id":"t1","harness":"codex","cwd":"/w","name":"a","status":"idle","createdAt":1,"sets":true}""")
         assertEquals(true, info.sets)
@@ -603,6 +607,74 @@ class RecordTests {
         // Lines that do not hold the title as one of them (it was cut short): the first stands for it; blank ones go.
         assertEquals(listOf(true, false), ScreenChoices.said("A long question that was cu", "A long question that was cut\n\n  and what it means ").map { it.asks })
         assertEquals(TerminalEvent.Choices(null), TerminalEvent.parse("choices", """{"type":"choices","choices":null}"""))
+        // Option.key (e.g. agy rating prompt skip "0").
+        val rating = """{"type":"choices","choices":{"title":"agy 在请你打分","options":[{"label":"跳过","key":"0"}],"selected":0}}"""
+        assertEquals(
+            TerminalEvent.Choices(ScreenChoices(title = "agy 在请你打分", options = listOf(ScreenChoices.Option("跳过", key = "0")), selected = 0)),
+            TerminalEvent.parse("choices", rating),
+        )
+    }
+
+    @Test
+    fun testAgyProfileModelsToolNamesAndEffortNote() {
+        val list = KitJson.decodeFromString(
+            TerminalList.serializer(),
+            """
+            {"terminals":[],"agents":["agy"],
+             "models":{"agy":[{"id":"gemini-login","name":"Gemini Login"}]},
+             "defaults":{"agy":"Gemini Login"},
+             "efforts":{"agy":["low","high"]},
+             "effortDefaults":{"agy":"high"},
+             "profileModels":{"agy":{
+               "default":{"models":[{"id":"gemini-2.5-pro","name":"gemini-2.5-pro"}],"default":"gemini-2.5-pro"},
+               "abc1234567":{"models":[{"id":"gemini-flash","name":"gemini-flash"}]}
+             }}}
+            """.trimIndent(),
+        )
+        val def = list.profileModelList("agy", null)
+        assertEquals(listOf("gemini-2.5-pro"), def?.models?.map { it.id })
+        assertEquals("gemini-2.5-pro", def?.default)
+        val key = list.profileModelList("agy", "abc1234567")
+        assertEquals(listOf("gemini-flash"), key?.models?.map { it.id })
+        assertNull(key?.default)
+        assertNull(list.profileModelList("agy", "missing"))
+        assertEquals(listOf("low", "high"), EffortDisplay.levels(list, "agy", "gemini-2.5-pro", "default"))
+        assertEquals("Antigravity 会把它记成新会话的默认。", EffortDisplay.persistenceNote("agy"))
+        assertEquals("会记成这个模型的默认；Max 只用于这一次。", EffortDisplay.persistenceNote("claude-code"))
+        assertEquals("Grok 会把它记成新会话的默认。", EffortDisplay.persistenceNote("grok"))
+        assertNull(EffortDisplay.persistenceNote("codex"))
+
+        // Tool name normalization for agy + multiline run_command preservation in SessionRecord.coarse.
+        assertEquals(RecordStep.Kind.Run, RecordDisplay.coarseKind("run_command"))
+        assertEquals(RecordStep.Kind.Read, RecordDisplay.coarseKind("view_file"))
+        assertEquals(RecordStep.Kind.Write, RecordDisplay.coarseKind("write_to_file"))
+        assertEquals(RecordStep.Kind.Edit, RecordDisplay.coarseKind("replace_file_content"))
+        assertEquals(RecordStep.Kind.Search, RecordDisplay.coarseKind("grep_search"))
+        assertEquals(RecordStep.Kind.Search, RecordDisplay.coarseKind("find_by_name"))
+        assertEquals(RecordStep.Kind.List, RecordDisplay.coarseKind("list_dir"))
+        assertEquals(RecordStep.Kind.Web, RecordDisplay.coarseKind("search_web"))
+        assertEquals(RecordStep.Kind.Web, RecordDisplay.coarseKind("read_url_content"))
+        assertEquals("Run", ToolDisplay.word("run_command"))
+        assertEquals("运行", ToolDisplay.label("run_command"))
+        assertEquals("Read", ToolDisplay.word("view_file"))
+        assertEquals("Edit", ToolDisplay.word("replace_file_content"))
+        assertEquals("Search", ToolDisplay.word("grep_search"))
+        assertEquals("Web", ToolDisplay.word("read_url_content"))
+
+        val coarse = SessionRecord.coarse(
+            SessionDetail(
+                session = SessionSummary(sessionId = "s1", harness = "agy", cwd = "/w", title = "t", updatedAt = 1),
+                messages = listOf(
+                    SessionMessage(role = SessionMessage.Role.Tool, text = "cd /w\nnpm test\n", ts = 10, tool = "run_command"),
+                    SessionMessage(role = SessionMessage.Role.Tool, text = "/w/a.kt\nextra", ts = 11, tool = "view_file"),
+                ),
+            ),
+        )
+        val steps = coarse.items.single().steps
+        assertEquals(RecordStep.Kind.Run, steps[0].kind)
+        assertEquals("cd /w", steps[0].text)
+        assertEquals(RecordStep.Kind.Read, steps[1].kind)
+        assertEquals("/w/a.kt", steps[1].text)
     }
 
     @Test

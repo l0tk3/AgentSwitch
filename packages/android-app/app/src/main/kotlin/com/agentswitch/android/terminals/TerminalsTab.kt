@@ -123,8 +123,11 @@ import kotlinx.coroutines.launch
 // Left out on this phone: the iPhone's haptics (`model.feedback…`: a tap when a menu opens, a tick as a session is
 // picked) and sounds.
 
-/** The agents whose running terminal can go on under another profile (`Continue As`, as the iPhone). */
-private val continuable = setOf("claude-code", "codex")
+/** The agents whose running terminal can go on under another profile (`Continue As`, as the iPhone/Mac). */
+private val continuable = setOf("claude-code", "codex", "agy")
+
+/** Agents whose sessions cannot be forked by the daemon (`agy`, `opencode`). */
+private val noFork = setOf("agy", "antigravity", "opencode")
 
 /** The sessions are read every this many rounds (20 s, as the web page). */
 private const val sessionsEvery = 5
@@ -691,10 +694,16 @@ fun TerminalsTab() {
         )
     }
     PixelBoxEffect(resumes.elsewhere?.takeIf { it.resuming.turn == session }, onDismiss = { resumes.elsewhere = null }) { e ->
+        val canFork = e.resuming.request.harness !in noFork
         PixelBox(
             head = "In Use", tone = PixelBox.Tone.Amber,
-            message = "「${e.resuming.title}」正在 ${e.app} 中运行。同一会话同时只能由一个程序写入。请先在 ${e.app} 中退出，或创建分支：新会话包含全部历史，原会话保持不变。",
-            actions = listOf(PixelBox.Action("Fork", PixelBox.Action.Role.Primary) { resumes.fork(e.resuming) }),
+            message = if (canFork) "「${e.resuming.title}」正在 ${e.app} 中运行。同一会话同时只能由一个程序写入。请先在 ${e.app} 中退出，或创建分支：新会话包含全部历史，原会话保持不变。"
+            else "「${e.resuming.title}」正在 ${e.app} 中运行。同一会话同时只能由一个程序写入。请先在 ${e.app} 中退出。",
+            cancel = if (canFork) "Cancel" else null,
+            actions = listOf(
+                if (canFork) PixelBox.Action("Fork", PixelBox.Action.Role.Primary) { resumes.fork(e.resuming) }
+                else PixelBox.Action("OK", PixelBox.Action.Role.Primary) {},
+            ),
         )
     }
     PixelBoxEffect(resumes.ask?.takeIf { it.resuming.turn == session }, onDismiss = { resumes.ask = null }) { a ->

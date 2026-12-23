@@ -202,6 +202,9 @@ data class ProfileChoice(
 ) {
     val isDefault: Boolean get() = id == "default"
 
+    /** Whether this profile may be given its own proxy (Default on Claude Code, Codex, Antigravity; any non-Default). */
+    fun canHaveProxy(agent: String): Boolean = !isDefault || agent in setOf("claude-code", "codex", "agy")
+
     /**
      * Where what runs under it leaves from, in a few words: `This Mac`; with a proxy of its own, where that proxy
      * lets traffic out (`Tokyo 203.0.113.9`), or the proxy's own place while that is not known.
@@ -241,6 +244,8 @@ data class ProfileChoices(
     /** More than `Default` can be made for this agent, and how each new one may sign in (`subscription`, `api`). */
     val creatable: Boolean = false,
     val kinds: List<String> = emptyList(),
+    /** Whether `Default` itself can switch between the agent's own sign-in and an API key. */
+    val defaultKey: Boolean = false,
 ) {
     /** There is something to choose between: more than the Mac's own. */
     val several: Boolean get() = profiles.size > 1
@@ -255,7 +260,13 @@ internal object ProfileChoicesSerializer : ObjectReader<ProfileChoices>("Profile
         val current = o.requireString("current")
         val list = o["profiles"] ?: throw SerializationException("profiles missing")
         val kinds = (o["kinds"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content } ?: emptyList()
-        return ProfileChoices(current, KitJson.decodeFromJsonElement(ListSerializer(ProfileChoice.serializer()), list), creatable = o.lenientBool("creatable") == true, kinds = kinds)
+        return ProfileChoices(
+            current,
+            KitJson.decodeFromJsonElement(ListSerializer(ProfileChoice.serializer()), list),
+            creatable = o.lenientBool("creatable") == true,
+            kinds = kinds,
+            defaultKey = o.lenientBool("defaultKey") == true,
+        )
     }
 }
 
@@ -483,6 +494,20 @@ internal object TerminalModelOptionSerializer : ObjectReader<TerminalModelOption
  * `GET /terminals`: the terminals, the agents this Mac can start, each one's models, and what "default" is today for
  * the agents that say (a Mac that predates it sends none).
  */
+/** Models an API-key profile probed or configured (`GET /terminals` `profileModels[harness][profileId]`). */
+@Serializable(with = ProfileModelListSerializer::class)
+data class ProfileModelList(
+    val models: List<TerminalModelOption> = emptyList(),
+    val default: String? = null,
+)
+
+internal object ProfileModelListSerializer : ObjectReader<ProfileModelList>("ProfileModelList") {
+    override fun read(o: JsonObject) = ProfileModelList(
+        models = o.lenient("models", ListSerializer(TerminalModelOption.serializer())) ?: emptyList(),
+        default = o.lenientString("default")?.takeIf { it.isNotEmpty() },
+    )
+}
+
 @Serializable(with = TerminalListSerializer::class)
 data class TerminalList(
     val terminals: List<TerminalInfo>,
@@ -498,7 +523,13 @@ data class TerminalList(
     val effortDefaults: Map<String, String> = emptyMap(),
     /** Per agent with a Daybreak switch (Codex), how its new sessions start; an agent without one is not named. */
     val daybreak: Map<String, Boolean> = emptyMap(),
-)
+    /** Per agent and profile id (`"default"` or hex id), the API-key profile's own probed models and default model. */
+    val profileModels: Map<String, Map<String, ProfileModelList>> = emptyMap(),
+) {
+    /** The API-key profile's own model list when populated; null falls back to the agent's own [models]. */
+    fun profileModelList(harness: String, profileId: String? = null): ProfileModelList? =
+        profileModels[harness]?.get(profileId?.takeIf { it.isNotEmpty() } ?: "default")?.takeIf { it.models.isNotEmpty() }
+}
 
 internal object TerminalListSerializer : ObjectReader<TerminalList>("TerminalList") {
     override fun read(o: JsonObject) = TerminalList(
@@ -509,6 +540,10 @@ internal object TerminalListSerializer : ObjectReader<TerminalList>("TerminalLis
         efforts = o.lenient("efforts", MapSerializer(String.serializer(), ListSerializer(String.serializer()))) ?: emptyMap(),
         effortDefaults = o.lenient("effortDefaults", MapSerializer(String.serializer(), String.serializer())) ?: emptyMap(),
         daybreak = o.lenient("daybreak", MapSerializer(String.serializer(), Boolean.serializer())) ?: emptyMap(),
+        profileModels = o.lenient(
+            "profileModels",
+            MapSerializer(String.serializer(), MapSerializer(String.serializer(), ProfileModelList.serializer())),
+        ) ?: emptyMap(),
     )
 }
 
@@ -532,10 +567,13 @@ sealed class TerminalModelMenu {
     data object Picker : TerminalModelMenu()
 
     companion object {
+        /** Agents the Mac sets models directly for when `sets` is absent (aligned with Mac `RecordDisplay.setsDirectly`). */
+        fun setsDirectly(harness: String): Boolean = harness in setOf("claude-code", "codex", "opencode", "pi", "grok", "agy")
+
         fun offer(harness: String, sets: Boolean?, exited: Boolean, resting: Boolean, options: List<TerminalModelOption>, daybreak: Boolean?): TerminalModelMenu {
             if (exited) return Ended
             val offered = TerminalDaybreak.offered(options, on = daybreak)
-            if (!(sets ?: (harness == "claude-code")) || offered.isEmpty()) return Picker
+            if (!(sets ?: setsDirectly(harness)) || offered.isEmpty()) return Picker
             return if (resting) Models(offered) else Busy
         }
 
@@ -544,7 +582,7 @@ sealed class TerminalModelMenu {
          * request of the turn runs at it), the others only at rest. Null: not from here.
          */
         fun levelTakenWhileWorking(harness: String, sets: Boolean?): Boolean? {
-            if (!(sets ?: (harness == "claude-code"))) return null
+            if (!(sets ?: setsDirectly(harness))) return null
             return harness == "claude-code"
         }
     }

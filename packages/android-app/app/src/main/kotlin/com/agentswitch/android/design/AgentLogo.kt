@@ -38,9 +38,10 @@ import com.agentswitch.kit.feed.ModelName
 fun AgentLogo(harness: String, modifier: Modifier = Modifier, size: Dp = 36.dp, bare: Boolean = false) {
     val classic = LocalLook.current.isClassic
     val ink = Theme.ink
-    val art = AgentLogoArt.art[harness] ?: AgentLogoArt.art.getValue("pi")
-    val tall = (AgentLogoArt.tall[harness] ?: 1.0).toFloat()
-    val glyph = AgentLogoArt.glyph[harness]
+    val canonical = if (harness == "antigravity") "agy" else harness
+    val art = AgentLogoArt.art[canonical] ?: AgentLogoArt.art.getValue("pi")
+    val tall = (AgentLogoArt.tall[canonical] ?: 1.0).toFloat()
+    val glyph = AgentLogoArt.glyph[canonical]
     val letters = rememberTextMeasurer()
     val colours = remember(art, ink) { art.colours.mapValues { (_, hex) -> if (hex == "ink") ink else hexColour(hex) } }
     val ground = when {

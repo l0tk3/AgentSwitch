@@ -182,9 +182,10 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
             val choices = page.choices
             if (choices != null && page.permissions.isEmpty()) {
                 item(key = "choices") {
+                    val hasKeys = choices.options.any { !it.key.isNullOrEmpty() }
                     ChoiceCard(
-                        said = choices.said, rows = choices.options.map { it.label to it.detail }, selected = choices.selected,
-                        foot = "这是它自己屏幕上的列表：点一行，等于在终端里选中并回车。",
+                        said = choices.said, rows = choices.options.map { ChoiceRow(it.label, it.detail, it.key) }, selected = choices.selected,
+                        foot = if (hasKeys) "这是它自己屏幕上的列表：点一行，等于在终端里按下对应按键。" else "这是它自己屏幕上的列表：点一行，等于在终端里选中并回车。",
                     ) { pick -> scope.launch { page.choose(pick) } }
                 }
             } else if (prompting) {
@@ -194,7 +195,7 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
                 val questions = RecordQuestion.open(record.items, page.sent)
                 itemsIndexed(questions, key = { i, _ -> "question-$i" }) { _, question ->
                     ChoiceCard(
-                        said = ScreenChoices.said(question.title, null), rows = question.options.map { it to null }, selected = null,
+                        said = ScreenChoices.said(question.title, null), rows = question.options.map { ChoiceRow(it) }, selected = null,
                         foot = "点一个作为回复发出；也可以在下面自己写。",
                     ) { pick -> scope.launch { page.send(question.options[pick], sealed = false, fromBox = false) } }
                 }
@@ -272,9 +273,11 @@ private fun EmptyState(page: TerminalPageModel, record: SessionRecordModel, term
     }
 }
 
+private data class ChoiceRow(val label: String, val detail: String? = null, val key: String? = null)
+
 /** Rows to take one of: a list the agent's own screen shows, or the answers its last message offers. */
 @Composable
-private fun ChoiceCard(said: List<ScreenChoices.Line>, rows: List<Pair<String, String?>>, selected: Int?, foot: String, take: (Int) -> Unit) {
+private fun ChoiceCard(said: List<ScreenChoices.Line>, rows: List<ChoiceRow>, selected: Int?, foot: String, take: (Int) -> Unit) {
     val classic = LocalLook.current.isClassic
     val radius = Theme.Radius.card
     Column(
@@ -294,7 +297,7 @@ private fun ChoiceCard(said: List<ScreenChoices.Line>, rows: List<Pair<String, S
             }
         }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            rows.forEachIndexed { index, (label, detail) ->
+            rows.forEachIndexed { index, row ->
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 44.dp)
                         .background(Theme.ink.copy(alpha = if (index == selected) 0.10f else 0.05f), lookShape(10.dp))
@@ -303,12 +306,12 @@ private fun ChoiceCard(said: List<ScreenChoices.Line>, rows: List<Pair<String, S
                     horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top,
                 ) {
                     Text(
-                        "${index + 1}", Modifier.width(20.dp), color = if (index == selected) Theme.signal else Theme.secondaryInk,
+                        row.key?.takeIf { it.isNotEmpty() } ?: "${index + 1}", Modifier.width(20.dp), color = if (index == selected) Theme.signal else Theme.secondaryInk,
                         style = mono(12, FontWeight.Medium), textAlign = TextAlign.End,
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(label, color = Theme.ink, style = plain(15))
-                        if (!detail.isNullOrEmpty()) Text(detail, color = Theme.secondaryInk, style = plain(12))
+                        Text(row.label, color = Theme.ink, style = plain(15))
+                        if (!row.detail.isNullOrEmpty()) Text(row.detail, color = Theme.secondaryInk, style = plain(12))
                     }
                 }
             }

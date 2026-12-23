@@ -62,11 +62,11 @@ object ToolDisplay {
     }
 
     private val words: Map<String, String> = mapOf(
-        "bash" to "Run", "shell" to "Run", "commandexecution" to "Run", "exec_command" to "Run", "local_shell" to "Run",
-        "read" to "Read", "view" to "Read", "notebookread" to "Read",
-        "write" to "Edit", "edit" to "Edit", "multiedit" to "Edit", "filechange" to "Edit", "apply_patch" to "Edit", "patch" to "Edit", "notebookedit" to "Edit",
-        "grep" to "Search", "glob" to "Search", "list" to "Search", "ls" to "Search",
-        "webfetch" to "Web", "websearch" to "Web", "web_search" to "Web",
+        "bash" to "Run", "shell" to "Run", "commandexecution" to "Run", "exec_command" to "Run", "local_shell" to "Run", "run_command" to "Run",
+        "read" to "Read", "view" to "Read", "notebookread" to "Read", "view_file" to "Read", "view_file_outline" to "Read", "view_code_item" to "Read",
+        "write" to "Edit", "write_to_file" to "Edit", "edit" to "Edit", "multiedit" to "Edit", "filechange" to "Edit", "apply_patch" to "Edit", "patch" to "Edit", "notebookedit" to "Edit", "replace_file_content" to "Edit", "multi_replace_file_content" to "Edit",
+        "grep" to "Search", "glob" to "Search", "list" to "Search", "ls" to "Search", "grep_search" to "Search", "find_by_name" to "Search", "list_dir" to "Search",
+        "webfetch" to "Web", "websearch" to "Web", "web_search" to "Web", "search_web" to "Web", "read_url_content" to "Web",
         "task" to "Agents", "agent" to "Agents", "subagent" to "Agents",
         "todowrite" to "Plan", "update_plan" to "Plan", "skill" to "Skill", "askuserquestion" to "Answer",
         // Not a tool: what a terminal is doing while its agent compacts its context (docs/simple-view-v0.md §5.7).
@@ -74,11 +74,12 @@ object ToolDisplay {
     )
 
     private val verbs: Map<String, String> = mapOf(
-        "Bash" to "运行", "bash" to "运行", "shell" to "运行", "commandExecution" to "运行",
-        "Read" to "读取", "read" to "读取", "Write" to "写入", "write" to "写入",
-        "Edit" to "修改", "MultiEdit" to "修改", "edit" to "修改", "fileChange" to "修改", "apply_patch" to "修改", "patch" to "修改",
-        "NotebookEdit" to "修改笔记本", "Grep" to "搜索", "grep" to "搜索", "Glob" to "查找文件", "glob" to "查找文件", "list" to "列出目录",
-        "WebFetch" to "打开网页", "webfetch" to "打开网页", "WebSearch" to "网页搜索", "webSearch" to "网页搜索", "websearch" to "网页搜索",
+        "Bash" to "运行", "bash" to "运行", "shell" to "运行", "commandExecution" to "运行", "run_command" to "运行",
+        "Read" to "读取", "read" to "读取", "view_file" to "读取", "view_file_outline" to "读取", "view_code_item" to "读取",
+        "Write" to "写入", "write" to "写入", "write_to_file" to "写入",
+        "Edit" to "修改", "MultiEdit" to "修改", "edit" to "修改", "fileChange" to "修改", "apply_patch" to "修改", "patch" to "修改", "replace_file_content" to "修改", "multi_replace_file_content" to "修改",
+        "NotebookEdit" to "修改笔记本", "Grep" to "搜索", "grep" to "搜索", "grep_search" to "搜索", "Glob" to "查找文件", "glob" to "查找文件", "find_by_name" to "查找文件", "list" to "列出目录", "list_dir" to "列出目录",
+        "WebFetch" to "打开网页", "webfetch" to "打开网页", "read_url_content" to "打开网页", "WebSearch" to "网页搜索", "webSearch" to "网页搜索", "websearch" to "网页搜索", "search_web" to "网页搜索",
         "Task" to "子任务", "Agent" to "子任务", "task" to "子任务", "subagent" to "子任务",
         "TodoWrite" to "更新计划", "todowrite" to "更新计划", "update_plan" to "更新计划", "Skill" to "使用技能", "skill" to "使用技能",
         "Compact" to "压缩上下文", "compact" to "压缩上下文",

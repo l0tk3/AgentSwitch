@@ -31,15 +31,26 @@ object EffortDisplay {
         }
     }
 
+    /** Whether changing effort persists to new sessions (aligned with Mac `TerminalRecordPane`). */
+    fun persistenceNote(harness: String): String? = when (harness) {
+        "claude-code" -> "会记成这个模型的默认；Max 只用于这一次。"
+        "grok" -> "Grok 会把它记成新会话的默认。"
+        "agy", "antigravity" -> "Antigravity 会把它记成新会话的默认。"
+        else -> null
+    }
+
     /**
      * The levels a terminal of this agent may be started at with this model chosen (null or empty: none chosen, the
      * agent's default model). Empty: nothing to choose — the model takes no level, the Mac does not list any, or
      * (OpenCode) a variant needs its model chosen first.
      */
-    fun levels(list: TerminalList?, harness: String, model: String?): List<String> {
+    fun levels(list: TerminalList?, harness: String, model: String?, profileId: String? = null): List<String> {
         if (list == null) return emptyList()
+        val keyModels = list.profileModelList(harness, profileId)
+        val available = keyModels?.models ?: list.models[harness]
         if (model == null || model.isEmpty()) return list.efforts[harness] ?: emptyList()
-        return list.models[harness]?.firstOrNull { it.id == model }?.efforts ?: emptyList()
+        return available?.firstOrNull { it.id == model }?.efforts
+            ?: if (keyModels != null) list.efforts[harness] ?: emptyList() else emptyList()
     }
 
     /**
@@ -47,18 +58,20 @@ object EffortDisplay {
      * read), else the agent's default model's. (Swift's `levels(_:harness:current:)`: Kotlin cannot tell it from
      * [levels] by its label, so it has its own name.)
      */
-    fun levelsCurrent(list: TerminalList?, harness: String, current: String?): List<String> {
+    fun levelsCurrent(list: TerminalList?, harness: String, current: String?, profileId: String? = null): List<String> {
         if (list == null) return emptyList()
-        val own = list.models[harness]?.firstOrNull { RecordDisplay.isCurrent(it, current) }?.efforts
+        val available = list.profileModelList(harness, profileId)?.models ?: list.models[harness]
+        val own = available?.firstOrNull { RecordDisplay.isCurrent(it, current) }?.efforts
         if (own != null) return own
         return list.efforts[harness] ?: emptyList()
     }
 
     /** What "default" is, when the agent says: the chosen model's own, else (none chosen) the agent's default model's. */
-    fun defaultLevel(list: TerminalList?, harness: String, model: String?): String? {
+    fun defaultLevel(list: TerminalList?, harness: String, model: String?, profileId: String? = null): String? {
         if (list == null) return null
+        val available = list.profileModelList(harness, profileId)?.models ?: list.models[harness]
         if (model == null || model.isEmpty()) return list.effortDefaults[harness]
-        return list.models[harness]?.firstOrNull { it.id == model }?.defaultEffort
+        return available?.firstOrNull { it.id == model }?.defaultEffort ?: if (list.profileModelList(harness, profileId) != null) list.effortDefaults[harness] else null
     }
 
     /** The level kept when the model changes: the one chosen if the new model takes it, else none (its default). */

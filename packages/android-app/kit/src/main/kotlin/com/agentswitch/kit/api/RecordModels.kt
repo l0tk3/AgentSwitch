@@ -180,6 +180,8 @@ data class ScreenChoices(
     data class Option(
         val label: String,
         val detail: String? = null,
+        /** The key this option sends directly when pressed (e.g. `"0"` for agy's rating skip, `"y"`/`"n"`). */
+        val key: String? = null,
     )
 
     /** One line of what the list's card says over its rows; `asks`: the one that is the question. */
