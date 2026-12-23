@@ -564,12 +564,14 @@ data class RoomDetail(
 
     /**
      * Each name of [was] is the same member's here (lead #4778): none is another's, changed, or that of one that came
-     * back; one that left keeps its name. By [RoomSeat.member]; a service from before it, by when each came and its
-     * terminal, as two brought in together came at one time (review #4769).
+     * back; one that left keeps its name, and a new one's is no change. By [RoomSeat.member]; a service from before it,
+     * by when each came and its terminal, as two brought in together came at one time (review #4769). Kept from before it
+     * (ResponseCache, review #4785) and read with it now: only the same time and terminal are the same one.
      */
     fun sameNames(was: RoomDetail): Boolean = was.seats.all { s ->
         val here = seat(s.handle) ?: return@all false
         if (s.member != null && here.member != null) return@all s.member == here.member
+        if (here.member != null) return@all here.joinedAt == s.joinedAt && here.terminal == s.terminal
         here.joinedAt == s.joinedAt && seats.none { o ->
             o.handle != s.handle && s.terminal != null && o.terminal == s.terminal && o.joinedAt == s.joinedAt && was.seat(o.handle)?.terminal != o.terminal
         }

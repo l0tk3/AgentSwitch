@@ -55,8 +55,11 @@ class RoomOnlyTest {
                 (q["before"]?.toInt()?.let { m.seq < it } ?: true) && (q["after"]?.toInt()?.let { m.seq > it } ?: true) && (q["topic"]?.toInt()?.let { m.topic == it || m.seq == it } ?: true)
             var code = 200
             val c = cleared?.let { ""","cleared":{"at":9,"seq":$it}""" }.orEmpty()
+            // Nor by the name alone (lead #4786).
+            val bare = uri.path.endsWith("/numbers") && q["from"] != null && q["member"] == null
             val another = q["member"]?.let { """"handle":"${q["from"]}"[^}]*"member":"$it"}""".toRegex().containsMatchIn(seats) } == false
             val body = when {
+                bare && !old -> { code = 400; """{"error":"from: with member, as the room gives it"}""" }
                 another && !old -> { code = 409; """{"error":"@${q["from"]} 已经不是刚才那位成员，请重新打开"}""" }
                 uri.path.endsWith("/messages/numbers") -> if (old) { code = 404; """{"error":"not found"}""" } else {
                     val all = said.filter { met(it) && !it.deleted }.map { it.seq }
@@ -343,6 +346,41 @@ class RoomOnlyTest {
         mac.seats = """[{"handle":"you","kind":"user","joinedAt":1,"member":"Y"},{"handle":"web-2","terminal":"t1","joinedAt":1,"left":9,"member":"A"},{"handle":"new","terminal":"t5","joinedAt":9,"member":"N"}]"""
         mac.said += Said(701, "new"); model.refresh(api)
         assertEquals(1, model.round); assertEquals(201, model.allMessages.size)
+    }
+
+    /** Review #4785: opened from a room kept by a service without `member`, the new one's answer still on its way. */
+    @Test
+    fun aRoomKeptFromBeforeTheNumberAsksForNoneByNameAlone() = runBlocking {
+        val before = """[{"handle":"web","terminal":"t1","joinedAt":1}]"""
+        val same = """[{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
+        val other = """[{"handle":"web-2","terminal":"t1","joinedAt":1,"left":2,"member":"A"},{"handle":"web","terminal":"t2","joinedAt":1,"member":"B"}]"""
+        for (now in listOf(same, other)) {
+            val dir = kotlin.io.path.createTempDirectory("kept").toFile()
+            try {
+                val mac = Mac(400); val api = api(mac); mac.seats = before
+                api.cache = com.agentswitch.kit.storage.ResponseCache(dir)
+                RoomPageModel("r").refresh(api)
+                if (now == other) { mac.said.filter { it.from == "web" }.forEach { it.from = "web-2" }; mac.said += Said(401, "web"); mac.said += Said(402, "web") }
+                mac.seats = now
+                val model = RoomPageModel("r")
+                val hold = CompletableDeferred<Unit>(); mac.hold = hold
+                val live = launch { model.refresh(api) }
+                while (mac.hold != null) kotlinx.coroutines.yield()
+                model.askNumbers(api); assertEquals(true, model.numbers); assertTrue(model.numbered)
+                model.lookAt("web"); model.only!!.refresh(api)
+                assertFalse(model.numbered)
+                assertEquals("群成员的信息还没读到，等刷新完再试", model.selectAll(api))
+                model.select(model.only!!.messages.last().seq)
+                assertEquals("中间还有消息没读到，等刷新完再试", model.selectTo(api, 2))
+                assertEquals(1, model.chosen.size)
+                assertTrue(mac.numbers.none { "from=" in it })
+                hold.complete(Unit); live.join()
+                if (now == other) { assertNull(model.only); assertNull(model.picks) } else {
+                    assertTrue(model.numbered); assertNull(model.selectAll(api)); assertEquals(200, model.chosen.size)
+                    assertTrue(mac.numbers.last().endsWith("numbers?from=web&member=A"))
+                }
+            } finally { dir.deleteRecursively() }
+        }
     }
 
     /** The topic's page too has the names of then: read again, an answer from before let go. */

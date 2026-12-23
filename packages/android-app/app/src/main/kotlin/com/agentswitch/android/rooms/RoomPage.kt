@@ -572,8 +572,8 @@ private fun OnlyBanner(model: RoomPageModel, only: RoomOnly, all: () -> Unit, le
                 if (only.from == RoomSeat.you) "只看我的消息" else "只看 @${only.from} 的消息", Modifier.weight(1f),
                 color = Theme.ink, style = plain(14, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            // Not from a service that has no numbers to give (lead #4744).
-            if (model.numbers == true) BarWord("全选", all, enabled = !model.gathering && only.messages.any(RoomPicks::can), color = if (classic) Theme.signal else Theme.ink)
+            // Not from a service that has no numbers to give (lead #4744), nor before it is known which member it is.
+            if (model.numbered) BarWord("全选", all, enabled = !model.gathering && only.messages.any(RoomPicks::can), color = if (classic) Theme.signal else Theme.ink)
             BarWord("退出", leave, color = if (classic) Theme.signal else Theme.ink)
         }
         HairRule()
@@ -813,7 +813,7 @@ private fun Timeline(
         }
         offered?.let { to ->
             // Over what is not on the phone it takes the numbers of it, which an older service does not give.
-            if (model.numbers == true || shown.any { it.seq == model.firstPick }) Box(
+            if (model.numbered || shown.any { it.seq == model.firstPick }) Box(
                 // At the side: the button for older messages is in the middle at the top.
                 Modifier.align(if (to.up) Alignment.TopEnd else Alignment.BottomCenter).padding(10.dp)
                     .grounded(Theme.panel, 20.dp).framed(Theme.signal, 20.dp)

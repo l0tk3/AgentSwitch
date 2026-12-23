@@ -1010,12 +1010,10 @@ class RoomPageModel(
     /** Told what the user should know that the page did by itself. */
     var tell: (String) -> Unit = {}
 
-    /** A name goes by another member in [now] than in what the page shows, or one new there has messages here. */
+    /** A name goes by another member in [now] than in what the page shows (lead #4784), or the one looked at was none's. */
     private fun renamed(now: RoomDetail): Boolean {
         val was = detail ?: return false
-        if (!now.sameNames(was)) return true
-        val new = now.seats.map { it.handle }.filter { was.seat(it) == null }
-        return new.any { n -> only?.from == n || kept.values.any { it.from == n } }
+        return !now.sameNames(was) || only?.let { was.seat(it.from) == null && now.seat(it.from) != null } == true
     }
 
     /**
@@ -1126,6 +1124,12 @@ class RoomPageModel(
     var numbers: Boolean? by mutableStateOf(null)
         private set
 
+    /**
+     * Numbers can be asked for in what is shown: one member's only with its own number (lead #4786), which a room kept
+     * from before it lacks until it is read, and an older service for good.
+     */
+    val numbered: Boolean get() = numbers == true && only.let { it == null || it.member != null }
+
     /** The most that can be chosen here. */
     val mostPicks: Int get() = if (numbers == true) RoomPicks.mostDeleted else RoomPicks.most
 
@@ -1165,6 +1169,7 @@ class RoomPageModel(
     /** 全选 of the member shown (user #4742): its messages by now, not those that come after. What to say; null: nothing. */
     suspend fun selectAll(api: AgentSwitchAPI?): String? {
         val view = only ?: return null
+        if (view.member == null) return "群成员的信息还没读到，等刷新完再试"
         return gather(api, view, { it.roomNumbers(id, from = view.from, member = view.member) }) { got ->
             val all = got.seqs.filterNot { RoomClear.gone(it, clearedUpTo) }
             if (all.isEmpty()) return@gather "没有可以选的消息"
@@ -1195,9 +1200,11 @@ class RoomPageModel(
         }
         // One of the user's own, just said, may stand here before others' said ahead of it (review #4760).
         val joined = shown.any { it.seq == low } && shown.any { it.seq == high } && (view != null || high <= (reads.reached ?: -1))
-        // One member's are asked for by number wherever they can be: the Mac makes sure whose they are.
-        if (joined && (view == null || numbers == false || api == null)) return add(shown.map { it.seq }.filter { it in low + 1 until high })
-        if (numbers == false) return "中间还有消息没读到，等刷新完再试"
+        // One member's are asked for by number wherever they can be: the Mac makes sure whose they are. Never by its name
+        // alone (lead #4786).
+        val asks = numbers != false && (view == null || view.member != null)
+        if (joined && (view == null || !asks || api == null)) return add(shown.map { it.seq }.filter { it in low + 1 until high })
+        if (!asks) return "中间还有消息没读到，等刷新完再试"
         return gather(api, view, { it.roomNumbers(id, from = view?.from, member = view?.member, main = view == null, after = low, before = high) }) { got ->
             if (got.total > got.seqs.size) "一次最多选 $mostPicks 条，选到这里有 ${got.total + 2} 条" else add(got.seqs)
         }

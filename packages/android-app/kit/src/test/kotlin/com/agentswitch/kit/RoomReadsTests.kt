@@ -232,6 +232,7 @@ class RoomReadsTests {
         val old = seat("web", null)
         assertTrue(same(listOf(old), listOf(seat("web", null, terminal = "t9"))))
         assertTrue(same(listOf(old), listOf(web)))
+        assertFalse(same(listOf(old), listOf(seat("web", "A", terminal = "t9"))), "not known to be the same one")
         assertFalse(same(listOf(old), listOf(seat("web", null, at = 2))))
         assertFalse(same(listOf(old), listOf(seat("bo", null), seat("web", null, terminal = "t2"))))
         // Brought with a room, neither has a terminal, both of one time: nothing changed.
