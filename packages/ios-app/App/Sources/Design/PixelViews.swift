@@ -228,3 +228,42 @@ extension Section where Parent == SectionLabel, Footer == EmptyView, Content: Vi
         self.init(content: content, header: { SectionLabel(label) })
     }
 }
+
+/// Shared empty state across mobile tabs (Rooms, Browser): quiet mark, title, optional detail and action.
+struct EmptyStateView<Actions: View>: View {
+    let glyph: String
+    let symbol: String
+    let title: String
+    var message: String? = nil
+    @ViewBuilder var actions: Actions
+
+    init(glyph: String, symbol: String, title: String, message: String? = nil, @ViewBuilder actions: () -> Actions = { EmptyView() }) {
+        self.glyph = glyph
+        self.symbol = symbol
+        self.title = title
+        self.message = message
+        self.actions = actions()
+    }
+
+    var body: some View {
+        VStack(spacing: Theme.Space.s) {
+            LookGlyph(glyph: glyph, symbol: symbol, size: 22, weight: .regular)
+                .foregroundStyle(Theme.inkDim)
+                .padding(.bottom, 2)
+            Text(title)
+                .mono(15, weight: .semibold)
+                .foregroundStyle(Theme.ink)
+            if let message, !message.isEmpty {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.secondaryInk)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 280)
+            }
+            actions.padding(.top, Theme.Space.xs)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, Theme.Space.xl)
+        .padding(.vertical, 44)
+    }
+}

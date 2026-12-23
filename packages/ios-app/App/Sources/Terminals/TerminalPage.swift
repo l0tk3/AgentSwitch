@@ -634,11 +634,11 @@ struct TerminalPage: View {
         let usage = RecordDisplay.usageLine(record.usage, meter: page.meter, now: Int64(Date().timeIntervalSince1970 * 1000))
         let session = HStack(spacing: 6) {
             // Skipping every permission is said in the colour of a warning (2026-10-07, as on the Mac).
-            Text(mode).lineLimit(1).foregroundStyle(mode == "Bypass" ? AnyShapeStyle(Theme.failed) : AnyShapeStyle(.tertiary))
+            Text(mode).lineLimit(1).fixedSize().layoutPriority(1).foregroundStyle(mode == "Bypass" ? AnyShapeStyle(Theme.failed) : AnyShapeStyle(.tertiary))
             Text("·")
-            modelMenu
-            effortButton
-            daybreakMenu
+            modelMenu.layoutPriority(0)
+            effortButton.layoutPriority(1)
+            daybreakMenu.layoutPriority(1)
         }
         // How full the context is and the allowances (§5.25): at the row's end where they fit, else a row of their own
         // under it, at its end.

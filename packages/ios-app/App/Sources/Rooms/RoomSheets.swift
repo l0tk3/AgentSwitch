@@ -93,18 +93,8 @@ private struct RoomMemberRow: View {
                 }
             VStack(alignment: .leading, spacing: 2) {
                 Text(seat.isUser ? RoomSeat.youWord : "@\(seat.handle)").font(.system(size: 15, weight: .semibold, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Theme.ink).lineLimit(1)
-                HStack(spacing: 0) {
-                    Text(seat.waitingSays ?? seat.state?.word(in: look) ?? "—").foregroundStyle(seat.state?.wordColor ?? Theme.secondaryInk)
-                    // Why a message cannot be given to it now, its reason alone: the row is narrow, the card says it whole.
-                    if seat.waitingSays == nil, seat.blockedSays != nil, let why = seat.sayBlocked {
-                        Text(" · \(why)").foregroundStyle(seat.sayHeld ? Theme.waiting : Theme.secondaryInk)
-                    }
-                    if seat.canAdd { Text(" · Admin").foregroundStyle(.secondary) }
-                    if seat.muted { Text(" · 已禁言").foregroundStyle(Theme.waiting) }
-                    // Its session has no Chatroom Kit (§6): it needs the user to resume it once.
-                    if seat.needsResume { Text(" · No Kit").foregroundStyle(Theme.waiting) }
-                }
-                .mono(11.5).lineLimit(1)
+                statusLine
+                    .mono(11.5).lineLimit(1).truncationMode(.tail)
                 if let claim { RoomClaimLine(claim: claim) }
             }
             Spacer(minLength: 6)
@@ -116,6 +106,18 @@ private struct RoomMemberRow: View {
         .overlay(alignment: .bottom) { HairRule().padding(.leading, look.isClassic ? 54 : 0) }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+
+    private var statusLine: Text {
+        var text = Text(seat.waitingSays ?? seat.state?.word(in: look) ?? "—")
+            .foregroundColor(seat.state?.wordColor ?? Theme.secondaryInk)
+        if seat.waitingSays == nil, seat.blockedSays != nil, let why = seat.sayBlocked {
+            text = text + Text(" · \(why)").foregroundColor(seat.sayHeld ? Theme.waiting : Theme.secondaryInk)
+        }
+        if seat.canAdd { text = text + Text(" · Admin").foregroundColor(Theme.secondaryInk) }
+        if seat.muted { text = text + Text(" · Muted").foregroundColor(Theme.waiting) }
+        if seat.needsResume { text = text + Text(" · No Kit").foregroundColor(Theme.waiting) }
+        return text
     }
 }
 
@@ -169,7 +171,7 @@ private struct SeatCardPage: View {
                 // One that left is still on what it said.
                 if let only {
                     let member = RoomMember(handle, in: model.detail)
-                    Section { Button("只看 TA 的消息") { if stands { only(member) } } }
+                    Section { Button("Show Messages") { if stands { only(member) } } }
                 }
                 if seat.left == nil {
                     Section {

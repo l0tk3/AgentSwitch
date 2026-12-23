@@ -227,8 +227,8 @@ enum RoomWords {
     /// The day written above the first message of a day.
     static func day(_ date: Date) -> String {
         let calendar = Calendar.current
-        if calendar.isDateInToday(date) { return "今天" }
-        if calendar.isDateInYesterday(date) { return "昨天" }
+        if calendar.isDateInToday(date) { return "Today" }
+        if calendar.isDateInYesterday(date) { return "Yesterday" }
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         let thisYear = calendar.component(.year, from: Date())
         return (parts.year == thisYear ? "" : "\(parts.year ?? 0)年") + "\(parts.month ?? 0)月\(parts.day ?? 0)日"

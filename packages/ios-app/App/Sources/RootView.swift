@@ -386,7 +386,7 @@ struct LockView: View {
         if look.isClassic {
             VStack(spacing: 20) {
                 PixelSprite(rows: PixelArt.lock, pixel: 6, color: .secondary, strength: 0.9, cell: 7.0 / 3)
-                Text("AgentSwitch 已锁定").font(.title3.bold())
+                Text("AgentSwitch Locked").font(.title3.bold())
                 Button { Task { await lock.unlock() } } label: { ButtonWord("Unlock with \(lock.biometryName)") }
                     .buttonStyle(SquareButtonStyle(prominent: true, expand: false))
                 if let error = lock.lastError {
@@ -407,7 +407,7 @@ struct LockView: View {
                     }
                     PixelIconView(icon: .lock, tier: .hero, color: Theme.ink)
                         .padding(.top, 4)
-                    Text("AgentSwitch 已锁定")
+                    Text("AgentSwitch Locked")
                         .mono(17, weight: .semibold)
                         .foregroundStyle(Theme.ink)
                     Button { Task { await lock.unlock() } } label: { ButtonWord("Unlock with \(lock.biometryName)") }

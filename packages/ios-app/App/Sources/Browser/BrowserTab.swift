@@ -39,7 +39,7 @@ struct BrowserTab: View {
                     // Which browser the list is of, when the Mac has more than the shared one (docs/profiles-v0.md §5.4).
                     if store.browsers.count > 1 { chooser(store) }
                     if store.list != nil && store.tabs.isEmpty {
-                        Text("还没有打开的标签。").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 24)
+                        EmptyStateView(glyph: "◎", symbol: "globe", title: "No Open Tabs", message: "还没有打开的标签。")
                     }
                     // The Mac and the browser these are of, as they are drawn: what is done to a row goes there or
                     // nowhere (review #4569).
@@ -144,7 +144,14 @@ struct BrowserTab: View {
                     Task { await store.refreshList(model.browserAPI) }
                 } label: {
                     HStack(spacing: 8) {
-                        Text(selected ? "■" : "□").mono(11).foregroundStyle(selected ? Theme.signal : Color.secondary).frame(width: 14)
+                        if look.isClassic {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(selected ? Theme.signal : Color.secondary)
+                                .frame(width: 16)
+                        } else {
+                            Text(selected ? "■" : "□").mono(11).foregroundStyle(selected ? Theme.signal : Color.secondary).frame(width: 14)
+                        }
                         Text(choice.name).font(.subheadline.weight(selected ? .semibold : .regular)).foregroundStyle(selected ? Theme.ink : Color.secondary).lineLimit(1)
                         Spacer(minLength: 0)
                         if let exit = choice.exit { Text(exit.text).mono(11).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
