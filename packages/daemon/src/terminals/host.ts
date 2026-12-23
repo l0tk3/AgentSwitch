@@ -3320,6 +3320,7 @@ export class TerminalHost {
         if (userIntervened || !canRetryTurn) this.settleRetryTicket(s, "failed", pendingFailed);
         else this.handleFailure(s, e.text, pendingFailed);
         if (pendingMail && s.retryTicket?.phase !== "pending" && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
+        this.retryAgyRatingSkip(s);
         return true;
       }
     }
@@ -3337,6 +3338,7 @@ export class TerminalHost {
       if (pendingOk && s.retryTicket?.phase !== "pending") { this.settleRetryTicket(s, "succeeded"); if (s.mainStatus === "idle") this.over(s); }
       if (pendingFailed) this.settleRetryTicket(s, "failed", s.mainStatus === "idle");
       if (pendingMail && s.retryTicket?.phase !== "pending" && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
+      this.retryAgyRatingSkip(s);
       return true;
     }
     if (callFailed) s.agyPendingFailed = true;
@@ -3595,6 +3597,15 @@ export class TerminalHost {
     if (s.retryTicket?.phase !== "pending") this.stripRetrying(s);
     if (notify && pendingFailed && s.mainStatus === "idle") this.settleRetryTicket(s, "failed", true);
     if (notify && pendingMail && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
+    this.retryAgyRatingSkip(s);
+  }
+
+  /** Re-triggers a screen look once `agyHolding` / `working` clears so an Antigravity rating box that appeared during
+   *  the post-turn error-confirmation hold is auto-skipped rather than stranding the terminal in `waiting` (#5101). */
+  private retryAgyRatingSkip(s: Session): void {
+    if (s.agyRatingWait && this.o.autoSkipAgyRating && s.mainStatus !== "working" && !s.agyHolding && !this.retryBusy(s)) {
+      this.choiceLooks(s);
+    }
   }
 
   /** Hard cleanup on exit/remove/detach/session switch: cancels timers and in-flight companion retry without calling
@@ -3938,7 +3949,7 @@ export class TerminalHost {
       if (rating) {
         // Auto-skip agy's proactive rating prompt (`0` = Skip) when not mid-turn or waiting on late error check,
         // capped at 2 attempts with a 2 s cooldown; if it still stands, fall back to `waiting` + manual Skip (#5036, #5079).
-        if (this.o.autoSkipAgyRating && s.mainStatus !== "working" && !s.agyHolding && s.agyRatingSkipTries < 2 && this.o.now() - s.agyRatingSkipAt >= 2_000) {
+        if (this.o.autoSkipAgyRating && s.mainStatus !== "working" && !s.agyHolding && !this.retryBusy(s) && s.agyRatingSkipTries < 2 && this.o.now() - s.agyRatingSkipAt >= 2_000) {
           s.agyRatingSkipTries += 1;
           s.agyRatingSkipAt = this.o.now();
           try { this.typed(s, "0"); } catch { /* exited */ }
@@ -3961,7 +3972,7 @@ export class TerminalHost {
       const own = !!read && !asksYesOrNo(read) && !asksAgyRating(read)
         && (s.choices ? !!s.choices.own : s.status !== "working" && this.o.now() - s.commandAt <= this.o.ownListMs);
       const now: ScreenChoices | null = read && own ? { ...read, own: true } : read;
-      if (now) this.cancelAutoRetry(s, true);
+      if (now && !asksAgyRating(now)) this.cancelAutoRetry(s, true);
       if (JSON.stringify(now) === JSON.stringify(s.choices)) return;
       s.choices = now;
       s.emit({ type: "choices", choices: now });
@@ -4159,7 +4170,7 @@ export class TerminalHost {
         this.retries(s, null);
         if (s.trouble) { s.trouble = ""; s.notices = s.notices.filter((n) => n.id !== TROUBLE_NOTICE); s.emit({ type: "notices", notices: [...s.notices] }); }
       }
-      if (s.agyRatingWait && this.o.autoSkipAgyRating && !s.agyHolding) this.choiceLooks(s);
+      this.retryAgyRatingSkip(s);
     } else if (next === "working") {
       s.mainPromptWait = false;
       s.agyRatingWait = false;

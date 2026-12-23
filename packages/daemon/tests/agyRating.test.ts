@@ -180,6 +180,35 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
     expect(store.get(room.id)!.receipts[1]?.[agySeat.handle]).toBe("delivered");
   });
 
+  it("auto-skips rating box after post-turn agyHolding error-check window clears under default autoRetry (#5101)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-agy-rating-hold-"));
+    closers.push(() => rmSync(dir, { recursive: true, force: true }));
+    const host = new TerminalHost({
+      launcher: fakeLauncher(),
+      choiceLookMs: 20,
+      agyErrorLookMs: 120,
+      autoRetry: true,
+      agyError: () => null,
+    });
+    closers.push(() => host.closeAll());
+
+    const agy = await host.spawn({ harness: "agy", cwd: tmpdir() });
+    const agyEvents: TerminalEvent[] = [];
+    host.subscribe(agy.id, null, (e) => agyEvents.push(e));
+    await until(() => host.get(agy.id)!.title === "fake agent");
+
+    const tok = hookTokenOf(host, agy.id);
+    const sid = "22222222-3333-4444-5555-666666666666";
+    // Transition working -> idle to enter agyHolding for agyErrorLookMs.
+    await host.hook(agy.id, tok, { event: AGY_STATUS_EVENT, payload: { agent_state: "working", conversation_id: sid, at: Date.now() } });
+    await host.hook(agy.id, tok, { event: AGY_STATUS_EVENT, payload: { agent_state: "idle", conversation_id: sid, at: Date.now() + 1 } });
+    // Rating prompt appears DURING the agyErrorLookMs hold window.
+    host.write(agy.id, "agy-rating\r");
+    // Once agyHolding expires, daemon must re-run choiceLooks, send `0`, and return to idle with no rating box.
+    await until(() => host.get(agy.id)!.status === "idle" && host.get(agy.id)!.choices === null && outText(agyEvents).includes("[0] Skip"), 3000);
+    expect(host.sayBlocked(agy.id)).toBeNull();
+  });
+
   it("sets waiting + sayBlocked + single Skip choice when autoSkipAgyRating is off, and delivers via look() once user skips (#2962 ①②)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "as-agy-rating-"));
     closers.push(() => rmSync(dir, { recursive: true, force: true }));
