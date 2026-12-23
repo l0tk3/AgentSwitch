@@ -498,10 +498,13 @@ public struct ScreenChoices: Decodable, Equatable, Sendable {
     public struct Option: Decodable, Equatable, Sendable {
         public let label: String
         public let detail: String?
+        /// The key that selects this option directly (e.g. `"0"` for Antigravity's skip rating prompt, #5081).
+        public let key: String?
 
-        public init(label: String, detail: String? = nil) {
+        public init(label: String, detail: String? = nil, key: String? = nil) {
             self.label = label
             self.detail = detail
+            self.key = key
         }
     }
 
@@ -1083,11 +1086,12 @@ public enum RecordDisplay {
     /// The tool it is using, in one short word (the phone's island says the same).
     public static func toolWord(_ tool: String) -> String {
         switch tool.lowercased() {
-        case "bash", "shell", "commandexecution", "exec_command", "local_shell": "Run"
-        case "read", "view", "notebookread": "Read"
-        case "write", "edit", "multiedit", "filechange", "apply_patch", "patch", "notebookedit": "Edit"
-        case "grep", "glob", "search", "ls", "list": "Search"
-        case "webfetch", "websearch", "web_search": "Web"
+        case "bash", "shell", "commandexecution", "exec_command", "local_shell", "run_command": "Run"
+        case "read", "view", "notebookread", "view_file", "read_file", "view_file_outline", "view_code_item": "Read"
+        case "write", "edit", "multiedit", "filechange", "apply_patch", "patch", "notebookedit",
+             "write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file": "Edit"
+        case "grep", "glob", "search", "ls", "list", "grep_search", "find_by_name", "list_dir": "Search"
+        case "webfetch", "websearch", "web_search", "search_web", "read_url_content": "Web"
         case "agent", "task": "Agent"
         case "todowrite": "Tasks"
         case "compact": "Compact"   // not a tool: the agent compacts its context

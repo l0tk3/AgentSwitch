@@ -12,6 +12,7 @@ struct ProfileAgent: Identifiable, Hashable, Sendable {
     init(_ cli: AgentCLI) { self.init(id: cli.rawValue, title: cli.title) }
     var isClaude: Bool { id == "claude-code" }
     var isCodex: Bool { id == "codex" }
+    var isAgy: Bool { id == "agy" }
     static let claude = ProfileAgent(AgentCLI.claude)
     static let codex = ProfileAgent(AgentCLI.codex)
     static let opencode = ProfileAgent(AgentCLI.opencode)

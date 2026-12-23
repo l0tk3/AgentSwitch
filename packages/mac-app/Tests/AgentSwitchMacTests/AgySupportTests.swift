@@ -61,4 +61,30 @@ final class AgySupportTests: XCTestCase {
             model.answerSheet(ok: false)
         }
     }
+
+    func testContinueAsEnabledForAgyTerminalsInBatchAndRoom() async throws {
+        let profilesJSON = #"{"agents":{"agy":{"current":"default","creatable":true,"profiles":[{"id":"default","name":"Default","kind":"subscription","createdAt":0},{"id":"p2","name":"Work Key","kind":"api","createdAt":1}]}}}"#
+        let client = DaemonClient(port: 1, transport: StubService { req in
+            if req.url?.path == "/profiles" { return (200, profilesJSON) }
+            return (200, "{}")
+        })
+
+        let t = TerminalInfo(id: "t-agy", harness: "agy", cwd: "/tmp/demo", name: "demo", status: "idle", agentSessionId: "s-agy")
+        let tm = TerminalsModel(client: { client }, defaults: nil)
+        tm.take(TerminalList(terminals: [t], agents: ["agy"]))
+        await tm.refreshProfiles()
+        tm.startSelecting(t)
+        let batch = try XCTUnwrap(tm.pickedContinuable)
+        XCTAssertEqual(batch.harness, "agy")
+        XCTAssertEqual(batch.profiles.map(\.id), ["default", "p2"])
+
+        let rm = RoomsModel()
+        rm.client = { client }
+        rm.loadProfiles()
+        for _ in 0..<200 {
+            if rm.profiles["agy"] != nil { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(rm.continueChoices(t).map(\.id), ["p2"])
+    }
 }

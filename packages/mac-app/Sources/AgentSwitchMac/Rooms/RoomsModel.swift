@@ -2351,9 +2351,9 @@ final class RoomsModel {
     }
 
     /// The profiles a member's terminal could go on under (`Continue As`): its agent's, but the one it runs under now;
-    /// empty when it cannot (not Claude Code or Codex, no session yet, or only the Mac's own).
+    /// empty when it cannot (not Claude Code, Codex, or Antigravity, no session yet, or only the Mac's own).
     func continueChoices(_ terminal: TerminalInfo) -> [AgentProfile] {
-        guard ["claude-code", "codex"].contains(terminal.harness), terminal.agentSessionId != nil,
+        guard ["claude-code", "codex", "agy"].contains(terminal.harness), terminal.agentSessionId != nil,
               let choices = profiles[terminal.harness], choices.several else { return [] }
         return choices.profiles.filter { $0.id != (terminal.profileId ?? "default") }
     }

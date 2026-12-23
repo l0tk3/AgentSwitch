@@ -44,6 +44,7 @@ public struct BrowserOwner: Sendable, Equatable, Decodable {
         let first = label.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
         let key: String = switch first {
         case "claude", "claude code", "claude-code": "claude-code"
+        case "antigravity": "agy"
         default: first
         }
         return PixelArt.agents[key] != nil ? key : nil

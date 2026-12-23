@@ -1,0 +1,62 @@
+import XCTest
+@testable import AgentSwitchMacCore
+
+/// P1/P2 agy core support (#5081): antigravity aliases, tool word normalization, ScreenChoices.Option.key, and room recall excluding agy.
+final class AgyCoreSupportTests: XCTestCase {
+    func testAntigravityAliasesInBrowserModelsAndPixelIcons() {
+        let owner = BrowserOwner(kind: .terminal, id: "t1", label: "Antigravity · AgentSwitch")
+        XCTAssertEqual(owner.harness, "agy")
+        XCTAssertEqual(PixelIcon.agent(for: "antigravity"), .agentAgy)
+        XCTAssertEqual(PixelIcon.agent(for: "agy"), .agentAgy)
+    }
+
+    func testAgyToolNamesNormalized() {
+        XCTAssertEqual(RecordDisplay.toolWord("run_command"), "Run")
+        XCTAssertEqual(RecordDisplay.toolWord("view_file"), "Read")
+        XCTAssertEqual(RecordDisplay.toolWord("read_file"), "Read")
+        XCTAssertEqual(RecordDisplay.toolWord("write_to_file"), "Edit")
+        XCTAssertEqual(RecordDisplay.toolWord("replace_file_content"), "Edit")
+        XCTAssertEqual(RecordDisplay.toolWord("multi_replace_file_content"), "Edit")
+        XCTAssertEqual(RecordDisplay.toolWord("grep_search"), "Search")
+        XCTAssertEqual(RecordDisplay.toolWord("find_by_name"), "Search")
+        XCTAssertEqual(RecordDisplay.toolWord("list_dir"), "Search")
+        XCTAssertEqual(RecordDisplay.toolWord("search_web"), "Web")
+        XCTAssertEqual(RecordDisplay.toolWord("read_url_content"), "Web")
+    }
+
+    func testScreenChoicesDecodesOptionKeyForZeroSkip() throws {
+        let json = #"{"title":"评分","options":[{"label":"跳过","key":"0"},{"label":"满意","detail":"很好"}],"selected":0}"#
+        let choices = try JSONDecoder().decode(ScreenChoices.self, from: Data(json.utf8))
+        XCTAssertEqual(choices.options.count, 2)
+        XCTAssertEqual(choices.options[0].key, "0")
+        XCTAssertEqual(choices.options[0].label, "跳过")
+        XCTAssertNil(choices.options[1].key)
+    }
+
+    func testRoomRecallExcludesAgySeats() throws {
+        func seat(_ h: String, agent: String) -> String {
+            #"{"handle":"\#(h)","kind":"session","terminal":"t-\#(h)","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","card":{"agent":"\#(agent)","name":"\#(h)","cwd":"/tmp","node":"Mac"}}"#
+        }
+        func msg(_ seq: Int, from: String, to: [String]) -> String {
+            let toJSON = to.map { #""\#($0)""# }.joined(separator: ",")
+            return #"{"seq":\#(seq),"from":"\#(from)","to":[\#(toJSON)],"text":"hi","at":1}"#
+        }
+
+        // Room with only agy seat: never offers .rewind.
+        let agyOnlyJSON = #"{"room":{"id":"r1","name":"n","topic":"","paused":false,"lastSeq":2,"readSeq":2},"seats":[\#(seat("ag", agent: "agy"))],"messages":[\#(msg(1, from: "you", to: ["ag"])),\#(msg(2, from: "ag", to: ["you"]))]}"#
+        let agyOnly = try JSONDecoder().decode(Room.self, from: Data(agyOnlyJSON.utf8))
+        XCTAssertEqual(RoomSelection(agyOnly.messages[0]).ways(in: agyOnly), [.delete, .tell])
+        XCTAssertEqual(RoomSelection(agyOnly.messages[1]).ways(in: agyOnly), [.delete])
+        XCTAssertEqual(RoomSelection(agyOnly.messages[0]).goingBack(in: agyOnly), [])
+
+        // Mixed room (agy + claude-code): message touching only agy omits .rewind; touching both rewinds only claude-code.
+        let mixedJSON = #"{"room":{"id":"r2","name":"n","topic":"","paused":false,"lastSeq":2,"readSeq":2},"seats":[\#(seat("ag", agent: "agy")),\#(seat("cc", agent: "claude-code"))],"messages":[\#(msg(1, from: "you", to: ["ag"])),\#(msg(2, from: "ag", to: ["cc"]))]}"#
+        let mixed = try JSONDecoder().decode(Room.self, from: Data(mixedJSON.utf8))
+        XCTAssertEqual(RoomSelection(mixed.messages[0]).ways(in: mixed), [.delete, .tell])
+        let both = RoomSelection(mixed.messages[1])
+        XCTAssertEqual(both.ways(in: mixed), [.delete, .tell, .rewind])
+        XCTAssertEqual(both.goingBack(in: mixed), ["cc"])
+        XCTAssertTrue(both.says(.rewind, in: mixed).contains("会退回的成员：@cc"))
+        XCTAssertFalse(both.says(.rewind, in: mixed).contains("@ag"))
+    }
+}

@@ -26,7 +26,7 @@ struct ProfilePage: View {
         Form {
             ProfileSignInSection(state: state, agent: agent, list: list, profile: profile, importAuth: { sheet = .auth }, confirmOwn: { question = .useOwn($0) })
             // `Default` of the others runs as the Mac's own does: there is no proxy to give it.
-            if own || agent.isClaude || agent.isCodex {
+            if own || agent.isClaude || agent.isCodex || agent.isAgy {
                 Section {
                     SettingsActionRow("Proxy", way) { Button("Change…") { sheet = .proxy } }
                 } header: { SectionLabel("Network") }
@@ -40,7 +40,7 @@ struct ProfilePage: View {
             }
             // This Mac's only (review #3729/#3730): another node's service does not pass the route on, and a batch can
             // outlast the 120 s a node's answer is waited for.
-            if agent.isClaude || agent.isCodex, state.node == nil, list.profiles.count > 1 { terminals }
+            if agent.isClaude || agent.isCodex || agent.isAgy, state.node == nil, list.profiles.count > 1 { terminals }
             if let problem = state.changeProblem[agent.id] { Section { SettingsProblem(problem) } }
         }
         .settingsForm()

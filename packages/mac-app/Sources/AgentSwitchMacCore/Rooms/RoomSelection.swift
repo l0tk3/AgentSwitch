@@ -84,13 +84,22 @@ public struct RoomSelection: Equatable, Sendable {
     /// More than are recalled at once: they can only be deleted.
     public var tooManyToRecall: Bool { count > Self.limit }
 
+    /// Whether a room seat's agent supports rewinding in place (`agy` does not yet, #5081).
+    public static func canRewind(_ seat: RoomSeat) -> Bool { seat.card?.agent != "agy" }
+
     /// The ways there are: nobody but the user had them, there is none to tell or take back. A member that read one not
     /// addressed to it goes back too, as the service has it (review #4613). What is not known counts as had.
     public func ways(in room: Room) -> [Way] {
         let members = !room.sessions.isEmpty
+        let rewindableMembers = room.sessions.contains(where: Self.canRewind)
         let to = messages.values.contains { $0.to.contains { $0 != Room.you } } || (unread && members)
-        let others = messages.values.contains { $0.from != Room.you }
-        let back = to || others || (beyond(room) && members) || !goingBack(in: room).isEmpty
+        let rewindableTo = messages.values.contains { m in
+            m.to.contains { h in h != Room.you && room.seat(h).map(Self.canRewind) != false }
+        } || (unread && rewindableMembers)
+        let rewindableOthers = messages.values.contains { m in
+            m.from != Room.you && room.seat(m.from).map(Self.canRewind) != false
+        }
+        let back = rewindableTo || rewindableOthers || (beyond(room) && rewindableMembers) || !goingBack(in: room).isEmpty
         return [.delete] + (to ? [.tell] : []) + (back && !tooManyToRecall ? [.rewind] : [])
     }
 
@@ -104,11 +113,11 @@ public struct RoomSelection: Equatable, Sendable {
         return room.sessions.map(\.handle).filter(out.contains)
     }
 
-    /// Who goes back: whoever said one of them, was given one, or read one itself.
+    /// Who goes back: whoever said one of them, was given one, or read one itself (excluding non-rewindable `agy` seats).
     public func goingBack(in room: Room) -> [String] {
         var out = Set(reached(in: room))
         for m in messages.values { out.insert(m.from); out.formUnion(room.reads[String(m.seq)] ?? []) }
-        return room.sessions.map(\.handle).filter(out.contains)
+        return room.sessions.filter { Self.canRewind($0) && out.contains($0.handle) }.map(\.handle)
     }
 
     public func question(_ way: Way) -> String { way == .rewind ? "撤回这 \(count) 条消息，并让成员退回？" : "删除这 \(count) 条消息？" }

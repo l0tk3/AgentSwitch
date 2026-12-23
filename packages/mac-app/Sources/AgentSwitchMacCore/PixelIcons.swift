@@ -129,7 +129,7 @@ public enum PixelIcon: String, CaseIterable, Sendable {
         case "opencode": return .agentOpencode
         case "pi": return .agentPi
         case "grok": return .agentGrok
-        case "agy": return .agentAgy
+        case "agy", "antigravity": return .agentAgy
         default: return .agentPi
         }
     }

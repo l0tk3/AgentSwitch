@@ -553,7 +553,7 @@ extension TerminalsModel {
     var pickedContinuable: (harness: String, terminals: [TerminalInfo], profiles: [AgentProfile])? {
         let list = pickedTerminals
         guard let harness = list.first?.harness, list.allSatisfy({ $0.harness == harness && $0.agentSessionId != nil }),
-              ["claude-code", "codex"].contains(harness), let choices = profiles[harness], choices.several else { return nil }
+              ["claude-code", "codex", "agy"].contains(harness), let choices = profiles[harness], choices.several else { return nil }
         return (harness, list, choices.profiles)
     }
 

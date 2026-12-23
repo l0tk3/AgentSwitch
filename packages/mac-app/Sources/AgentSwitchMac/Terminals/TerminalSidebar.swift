@@ -716,7 +716,7 @@ private struct TerminalRow: View {
         } else if terminal.running, terminal.outdated {
             Button(RestartWords.one) { model.restart([terminal]) }.disabled(!model.restarting.isEmpty)
         }
-        if ["claude-code", "codex"].contains(terminal.harness), terminal.agentSessionId != nil,
+        if ["claude-code", "codex", "agy"].contains(terminal.harness), terminal.agentSessionId != nil,
            let choices = model.profiles[terminal.harness], choices.several {
             Menu("Continue As") {
                 ForEach(choices.profiles.filter { $0.id != (terminal.profileId ?? "default") }) { profile in
