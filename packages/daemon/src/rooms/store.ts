@@ -656,7 +656,7 @@ export class RoomStore {
    *  having loaded it (user #4742). */
   numbers(id: string, f: MessageFilter, limit: number): { readonly seqs: number[]; readonly total: number } {
     this.get(id);
-    return this.db.numbers(id, f, limit);
+    return this.db.numbers(id, f.conversation === undefined ? f : { ...f, apart: this.apart(id, f.conversation) }, limit);
   }
 
   /** The first message of the conversation #n is read in, as the screens open it: the topic it is said in; a reply

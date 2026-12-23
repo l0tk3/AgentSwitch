@@ -447,7 +447,9 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   });
 
   // The numbers alone, to select what is not loaded (user #4742): one member's (`from`), the room's own talk (`main`) or
-  // one topic's replies (`topic`), between `after` and `before` (numbers, neither among them). Not the deleted ones.
+  // what a topic's page shows after its first message (`topic`, any message of it), between `after` and `before`
+  // (numbers, neither among them). Not the deleted ones. What is asked for is deleted next: an empty name, or a word
+  // not known here, is refused, never read as everybody's (review #4748).
   // `total` more than there are `seqs`: the newest are given, the rest is for another time.
   app.get("/rooms/:id/messages/numbers", (c) => {
     try {
@@ -457,8 +459,14 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         if (!/^\d{1,15}$/.test(v)) throw new RoomError(400, `${name}: a message number`);
         return Number(v);
       };
-      const from = c.req.query("from")?.trim().replace(/^@/, "").toLowerCase() || undefined;
-      return c.json(rooms.numbers(rooms.get(c.req.param("id")).id, { from, main: c.req.query("main") === "1", topic: int("topic"), afterSeq: int("after"), beforeSeq: int("before") }, DELETE_MOST));
+      for (const [k, v] of Object.entries(c.req.queries())) {
+        if (!["from", "main", "topic", "after", "before"].includes(k) || v.length !== 1) throw new RoomError(400, `${k}: not known here, or given twice`);
+      }
+      const from = c.req.query("from")?.trim().replace(/^@/, "").toLowerCase(), main = c.req.query("main"), topic = int("topic");
+      if (from === "") throw new RoomError(400, "from: a member's name");
+      if (main !== undefined && main !== "1") throw new RoomError(400, "main: 1, or left out");
+      const { id } = rooms.get(c.req.param("id"));
+      return c.json(rooms.numbers(id, { from, main: main === "1", conversation: topic === undefined ? undefined : rooms.rootOf(id, topic), afterSeq: int("after"), beforeSeq: int("before") }, DELETE_MOST));
     } catch (err) { return refused(c, err); }
   });
 

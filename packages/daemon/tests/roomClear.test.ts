@@ -242,13 +242,25 @@ describe("several messages at once (user #4561)", () => {
     expect((await numbers("main=1")).seqs).toEqual([mine, ...all.seqs.filter((n) => n !== topic)]);
     expect((await numbers(`topic=${mine}`)).seqs).toEqual([topic]);
     expect((await numbers(`after=${first}&before=${first + 4}`)).seqs).toEqual([first + 1, first + 2, first + 3]);
-    expect((await call("GET", `/rooms/${room.id}/messages/numbers?after=x`)).status).toBe(400);
+    for (const q of ["after=x", "after=", "from=", "from=%20", "from=@", "main=", "main=0", "topic=", "form=api", `from=${api}&from=x`]) expect((await call("GET", `/rooms/${room.id}/messages/numbers?${q}`)).status, q).toBe(400);
     const shown = (await call("GET", `/rooms/${room.id}/messages?from=${api}&main=1&limit=5`)).body as unknown as { messages: { seq: number }[] };
     expect(shown.messages.map((m) => m.seq)).toEqual([topic - 1, topic - 2, topic - 3, topic - 4, topic - 5]);
     expect((await call("POST", `/rooms/${room.id}/messages/delete`, { seqs: all.seqs, rewind: true })).status).toBe(400);
     expect((await call("POST", `/rooms/${room.id}/messages/delete`, { seqs: all.seqs })).status).toBe(200);
     expect(await numbers(`from=${api}`)).toEqual({ seqs: [], total: 0 });
     expect((await numbers("")).seqs).toEqual([mine]);
+  });
+
+  it("a topic's numbers are those its page shows: said in it, and the room's chain of replies (review #4748)", async () => {
+    const { store, room, api, call } = made();
+    const post = (o: object) => store.post(room.id, { from: api, text: "x", to: [], expects: "none", ...o }).seq;
+    const head = post({}), a = post({ replyTo: head });
+    post({});
+    const b = post({ replyTo: a }), c = post({ topic: head });
+    const page = (await call("GET", `/rooms/${room.id}/messages?topic=${head}`)).body as unknown as { messages: { seq: number }[] };
+    expect(page.messages.map((m) => m.seq)).toEqual([head, a, b, c]);
+    for (const of of [head, b, c]) expect((await call("GET", `/rooms/${room.id}/messages/numbers?topic=${of}`)).body).toEqual({ seqs: [a, b, c], total: 3 });
+    expect((await call("GET", `/rooms/${room.id}/messages/numbers?topic=${head}&after=${a}&before=${c}`)).body).toEqual({ seqs: [b], total: 1 });
   });
 
   it("the line about very many stays short", () => {
