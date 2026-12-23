@@ -475,6 +475,8 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       }
       const from = c.req.query("from")?.trim().replace(/^@/, "").toLowerCase(), main = c.req.query("main"), topic = int("topic");
       if (from === "") throw new RoomError(400, "from: a member's name");
+      // By the name alone it could be another's by now, and the app would not know (review #4785).
+      if (from !== undefined && c.req.query("member") === undefined) throw new RoomError(400, "from: with member, as the room gives it");
       if (main !== undefined && main !== "1") throw new RoomError(400, "main: 1, or left out");
       const room = rooms.get(c.req.param("id")), { id } = room;
       stillThatMember(room, from, c.req.query("member"));

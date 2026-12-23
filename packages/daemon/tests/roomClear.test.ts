@@ -236,18 +236,19 @@ describe("several messages at once (user #4561)", () => {
     for (let i = 0; i < 250; i++) store.post(room.id, { from: api, text: `n${i}`, to: [], expects: "none" });
     const topic = store.post(room.id, { from: api, text: "in it", to: [], expects: "none", topic: mine }).seq;
     const numbers = async (q: string) => (await call("GET", `/rooms/${room.id}/messages/numbers?${q}`)).body as unknown as { seqs: number[]; total: number };
-    const all = await numbers(`from=${api}`);
+    const { member } = store.get(room.id).seats.find((s) => s.handle === api)!;
+    const all = await numbers(`from=${api}&member=${member}`);
     expect(all).toMatchObject({ total: 252 });
     expect(all.seqs).toEqual(Array.from({ length: 252 }, (_, i) => first + i));
     expect((await numbers("main=1")).seqs).toEqual([mine, ...all.seqs.filter((n) => n !== topic)]);
     expect((await numbers(`topic=${mine}`)).seqs).toEqual([topic]);
     expect((await numbers(`after=${first}&before=${first + 4}`)).seqs).toEqual([first + 1, first + 2, first + 3]);
-    for (const q of ["after=x", "after=", "from=", "from=%20", "from=@", "main=", "main=0", "topic=", "form=api", `from=${api}&from=x`]) expect((await call("GET", `/rooms/${room.id}/messages/numbers?${q}`)).status, q).toBe(400);
+    for (const q of ["after=x", "after=", "from=", "from=%20", "from=@", "main=", "main=0", "topic=", "form=api", `from=${api}`, `from=${api}&from=x`]) expect((await call("GET", `/rooms/${room.id}/messages/numbers?${q}`)).status, q).toBe(400);
     const shown = (await call("GET", `/rooms/${room.id}/messages?from=${api}&main=1&limit=5`)).body as unknown as { messages: { seq: number }[] };
     expect(shown.messages.map((m) => m.seq)).toEqual([topic - 1, topic - 2, topic - 3, topic - 4, topic - 5]);
     expect((await call("POST", `/rooms/${room.id}/messages/delete`, { seqs: all.seqs, rewind: true })).status).toBe(400);
     expect((await call("POST", `/rooms/${room.id}/messages/delete`, { seqs: all.seqs })).status).toBe(200);
-    expect(await numbers(`from=${api}`)).toEqual({ seqs: [], total: 0 });
+    expect(await numbers(`from=${api}&member=${member}`)).toEqual({ seqs: [], total: 0 });
     expect((await numbers("")).seqs).toEqual([mine]);
   });
 
