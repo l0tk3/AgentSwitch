@@ -175,52 +175,146 @@ public struct MemberTalk: Equatable, Sendable {
     public private(set) var isRead = false
     /// How many there are; nil: the service does not say.
     public private(set) var total: Int?
+    /// Messages known deleted while this view is open (observed directly or inferred from `live=1` / `messages/numbers`).
+    public private(set) var gone: Set<Int> = []
+    /// Bumped whenever `take(newest:...)` replaces `kept` or reaches earlier than `oldest`, so stale in-flight older
+    /// page fetches are dropped (review #4944, #4978).
+    public private(set) var generation = 0
     /// Which member of that name: one who took it after they left, or a name changed, is another (review #4763).
     public let seat: RoomSeat?
     /// Nil: an older service does not tell them apart by it.
     public var member: String? { seat?.member }
+    /// The highest seq currently loaded; recorded before a `messages/numbers` check so newer messages aren't mistaken
+    /// for deleted (lead #4940).
+    public var newest: Int? { messages.last?.seq }
     public init(_ handle: String, seat: RoomSeat? = nil) { self.handle = handle; self.seat = seat }
     /// The member it was opened of still has the name in this room, gone from it or not.
     public func isThere(in room: Room) -> Bool { seat.flatMap { was in room.seat(handle).map { $0.isSame(as: was) } } ?? false }
 
     /// The newest page as it is now, and the numbers if they were given. What was read before it stays, unless some
-    /// between are missing, or the numbers say it was deleted.
-    public mutating func take(newest page: [RoomMessage], more: Bool, numbers: RoomSeqs?) {
+    /// between are missing, or the numbers / `live=1` range say it was deleted (lead #4925, review #4944).
+    /// Returns the seqs newly learned to be deleted.
+    @discardableResult
+    public mutating func take(newest page: [RoomMessage], more: Bool, numbers: RoomSeqs?) -> Set<Int> {
         let first = page.map(\.seq).min()
-        var kept = first.map { n in messages.filter { $0.seq < n } } ?? []
+        let live = shown(page)
+        let liveSet = Set(live.map(\.seq))
+        var deleted = Set(page.lazy.filter(\.deleted).map(\.seq))
+        // New daemon (`member != nil`) honours `live=1` and omits deleted items: any previously loaded message inside
+        // the covered range (`[first, ∞)`, or `[0, ∞)` when `!more`) missing from `page` was deleted elsewhere (#4925).
+        if member != nil {
+            let rangeStart = more ? (first ?? Int.max) : 0
+            for m in messages where m.seq >= rangeStart && !liveSet.contains(m.seq) {
+                deleted.insert(m.seq)
+            }
+        }
+        let oldOldest = oldest
+        var kept = first.map { n in messages.filter { $0.seq < n && !deleted.contains($0.seq) } } ?? []
         // More was said than a page since: what is between the two is not here.
-        if more, let first, let last = messages.last?.seq, last < first, oldest != nil { kept = [] }
+        if more, let first, let last = messages.last?.seq, last < first, oldOldest != nil { kept = [] }
         if !more { kept = [] }
-        if kept.isEmpty { self.more = more; oldest = first }
+        if kept.isEmpty {
+            if oldOldest != nil && (first != oldOldest || (!more && self.more)) { generation += 1 }
+            self.more = more
+            oldest = first
+        } else if let first, let oldOldest, first < oldOldest {
+            // Reached earlier than the previous oldest (heavy deletions elsewhere, #4944/#4978): drop in-flight older fetch.
+            generation += 1
+            oldest = first
+        }
         if let numbers {
             total = numbers.total
-            let there = Set(numbers.seqs), from = numbers.isWhole ? 0 : numbers.seqs.first ?? 0
+            let there = Set(numbers.seqs), from = numbers.isWhole ? 0 : (numbers.seqs.first ?? Int.max)
+            let upper = live.first?.seq ?? Int.max
+            for m in kept where m.seq >= from && m.seq < upper && !there.contains(m.seq) {
+                deleted.insert(m.seq)
+            }
             kept.removeAll { $0.seq >= from && !there.contains($0.seq) }
+            if numbers.isWhole {
+                if let minLive = numbers.seqs.first {
+                    if let o = oldest, o <= minLive { self.more = false }
+                } else {
+                    self.more = false
+                }
+            }
         }
-        messages = kept + shown(page)
+        gone.formUnion(deleted)
+        messages = kept + live
         isRead = true
+        return deleted
     }
 
     /// The page before `oldest`. False: it is not that one's any more, and nothing is taken.
     @discardableResult
-    public mutating func take(older page: [RoomMessage], before: Int, more: Bool) -> Bool {
+    public mutating func take(older page: [RoomMessage], before: Int, more: Bool, generation: Int? = nil) -> Bool {
+        if let generation, generation != self.generation { return false }
         guard oldest == before else { return false }
-        messages = shown(page) + messages
+        let deleted = Set(page.lazy.filter(\.deleted).map(\.seq))
+        gone.formUnion(deleted)
+        let live = shown(page).filter { !gone.contains($0.seq) }
+        messages = live + messages
         self.more = more && !page.isEmpty
         oldest = page.map(\.seq).min() ?? oldest
         return true
     }
 
+    /// Applies a `messages/numbers` snapshot taken while the newest loaded seq was `asked` (lead #4940): removes any
+    /// loaded message within `[from, asked]` absent from `numbers.seqs`, leaving older pages beyond the 5000 cap and
+    /// newer messages above `asked` untouched. Returns the seqs removed.
+    @discardableResult
+    public mutating func apply(numbers: RoomSeqs, asked: Int?) -> Set<Int> {
+        total = numbers.total
+        guard let asked else {
+            if numbers.isWhole, numbers.seqs.isEmpty { more = false }
+            return []
+        }
+        let from = numbers.isWhole ? 0 : (numbers.seqs.first ?? Int.max)
+        let there = Set(numbers.seqs)
+        let went = Set(messages.lazy.map(\.seq).filter { $0 >= from && $0 <= asked && !there.contains($0) })
+        if !went.isEmpty {
+            gone.formUnion(went)
+            messages.removeAll { went.contains($0.seq) }
+        }
+        if numbers.isWhole {
+            if let first = numbers.seqs.first {
+                if let o = oldest, o <= first { more = false }
+            } else {
+                more = false
+            }
+        }
+        return went
+    }
+
+    /// Removes messages that a fresh room snapshot already reports as deleted. Returns the seqs removed.
+    @discardableResult
+    public mutating func apply(roomMessages: [RoomMessage]) -> Set<Int> {
+        let me = handle
+        let deleted = Set(roomMessages.lazy.filter { $0.deleted && $0.from == me }.map(\.seq))
+        guard !deleted.isEmpty else { return [] }
+        gone.formUnion(deleted)
+        let before = messages.count
+        messages.removeAll { deleted.contains($0.seq) }
+        return messages.count != before ? deleted : []
+    }
+
     public mutating func leave(_ gone: (Int) -> Bool) { messages.removeAll { gone($0.seq) } }
+
+    /// Records messages known deleted locally and removes them from the list.
+    public mutating func markDeleted(_ seqs: Set<Int>) {
+        guard !seqs.isEmpty else { return }
+        gone.formUnion(seqs)
+        messages.removeAll { seqs.contains($0.seq) }
+    }
 
     private func shown(_ page: [RoomMessage]) -> [RoomMessage] { page.filter { !$0.deleted && $0.from == handle }.sorted { $0.seq < $1.seq } }
 }
 
 public extension DaemonClient {
-    /// A page of one member's messages before `before` (nil: the newest), those deleted too; whether there may be more.
+    /// A page of one member's messages before `before` (nil: the newest), without deleted ones (`live=1`, user #4907);
+    /// older daemons ignore `live=1` and return deleted ones too, which `MemberTalk` filters out.
     func messages(of handle: String, member: String? = nil, before: Int? = nil, in room: String) async throws -> (messages: [RoomMessage], more: Bool) {
         struct Found: Decodable { let messages: [RoomMessage] }
-        let path = "/rooms/\(DaemonClient.segment(room))/messages?from=\(DaemonClient.segment(handle))&limit=\(MemberTalk.page)" + (member.map { "&member=\(DaemonClient.segment($0))" } ?? "") + (before.map { "&before=\($0)" } ?? "")
+        let path = "/rooms/\(DaemonClient.segment(room))/messages?from=\(DaemonClient.segment(handle))&limit=\(MemberTalk.page)&live=1" + (member.map { "&member=\(DaemonClient.segment($0))" } ?? "") + (before.map { "&before=\($0)" } ?? "")
         let found = try decode(Found.self, try await call("GET", path, timeout: 10)).messages
         return (found, found.count >= MemberTalk.page)
     }

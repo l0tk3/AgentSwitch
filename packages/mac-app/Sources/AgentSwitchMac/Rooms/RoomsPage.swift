@@ -1189,7 +1189,10 @@ struct RoomView: View {
     private var lines: [RoomLine] {
         var out: [RoomLine] = []
         let tight = layoutWord, scale = Look.scaled(13)
-        if room.messages.first?.seq == 1 {
+        if model.olderFailed != nil || model.canLoadOlder {
+            var h = Hasher(); h.combine(model.loadingOlder); h.combine(model.olderFailed); h.combine(scale)
+            out.append(RoomLine(id: "earlier", kind: .earlier(loading: model.loadingOlder, failed: model.olderFailed), shape: h.finalize()))
+        } else if room.messages.first?.seq == 1 || model.olderAtStart {
             var h = Hasher(); h.combine(room.room.name); h.combine(room.room.topic); h.combine(model.taskFilter); h.combine(scale)
             out.append(RoomLine(id: "opening", kind: .opening, shape: h.finalize()))
         }
@@ -1268,6 +1271,7 @@ struct RoomView: View {
     private func lineView(_ line: RoomLine) -> AnyView {
         let view: AnyView
         switch line.kind {
+        case .earlier(let loading, let failed): view = AnyView(earlierRow(loading: loading, failed: failed) { Task { await model.loadOlderMessages() } })
         case .opening: view = AnyView(opening)
         case .day(let day): view = AnyView(RoomDayLine(day: day))
         case .message(let row): view = AnyView(RoomMessageRow(row: row, room: room, actions: actions(row)).opacity(awaited(row.id) ? 0 : 1))
@@ -1296,7 +1300,8 @@ struct RoomView: View {
 
     private var table: some View {
         RoomTable(lines: lines, roomID: room.room.id + "|" + String(describing: model.taskFilter), heights: model.lineHeights, ask: ask, foot: timelineFoot, content: lineView,
-                  atEnd: { now in atEnd = now; if now { unseen = false } })
+                  atEnd: { now in atEnd = now; if now { unseen = false } },
+                  atTop: { if model.canLoadOlder, !model.loadingOlder, model.olderFailed == nil { Task { await model.loadOlderMessages() } } })
             .onChange(of: model.jump) {
                 guard let seq = model.jump else { return }
                 model.jump = nil
@@ -1311,7 +1316,9 @@ struct RoomView: View {
             // Emptied (Clear Messages): what is said next is at the end, whatever was scrolled back to before.
             .onDisappear { if model.rows.isEmpty { atEnd = true; unseen = false } }
             .onChange(of: model.outgoing?.row.message.at) { if model.outgoing != nil { ask.toEndAnimated = true; ask.toEnd += 1 } }
-            .onChange(of: model.rows.last?.id) {
+            .onChange(of: model.rows.last?.id) { had, now in
+                // Newest deleted or cleared: none came, stay put (lead #4927).
+                if let had, now.map({ $0 <= had }) ?? true { return }
                 // Followed while the reader is at the end (the table does), or when it is the user's own; else left.
                 if room.messages.last?.from == Room.you { ask.toEndAnimated = false; ask.toEnd += 1 } else if !atEnd { unseen = true }
             }
@@ -1355,7 +1362,9 @@ struct RoomView: View {
                             }
                             .buttonStyle(.plain)
                             .onAppear { grow(proxy, keeping: shown.first?.id) }
-                        } else if room.messages.first?.seq == 1 { opening }
+                        } else if model.olderFailed != nil || model.canLoadOlder {
+                            earlierRow(loading: model.loadingOlder, failed: model.olderFailed) { loadOlder(proxy, keeping: shown.first?.id) }
+                        } else if room.messages.first?.seq == 1 || model.olderAtStart { opening }
                         ForEach(shown) { row in
                             if let day = row.day { RoomDayLine(day: day) }
                             RoomMessageRow(row: row, room: room, actions: dressed(row, RoomRowActions(card: model.opensCard(), reply: { model.reply(to: $0) }, task: { model.openTopic = $0 },
@@ -1383,6 +1392,18 @@ struct RoomView: View {
                             .onDisappear { atEnd = false }
                     }
                     .padding(.top, 10)
+                    .background(GeometryReader { g in
+                        let seen = g.bounds(of: .scrollView)
+                        let top = g.size.height > (seen?.height ?? 0) && (seen?.minY ?? .infinity) < 40
+                        Color.clear.onChange(of: top) {
+                            guard top, rested else { return }
+                            if shown.count < model.rows.count {
+                                grow(proxy, keeping: shown.first?.id)
+                            } else if model.canLoadOlder, !model.loadingOlder, model.olderFailed == nil {
+                                loadOlder(proxy, keeping: shown.first?.id)
+                            }
+                        }
+                    })
                 }
                 // Opened at the end. A lazy stack guesses the height of rows it has not laid out, so one jump to the
                 // end can land in empty space past the rows it measured since (user #578: coming back from Terminals
@@ -1396,7 +1417,9 @@ struct RoomView: View {
                 .onChange(of: model.jump) { if let seq = model.jump { goTo(seq, proxy) } }
                 .onChange(of: model.outgoing?.row.message.at) { if model.outgoing != nil { withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo("end", anchor: .bottom) } } }
                 .onChange(of: model.typing.map(\.handle)) { if atEnd { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } } }
-                .onChange(of: model.rows.last?.id) {
+                .onChange(of: model.rows.last?.id) { had, now in
+                    // Newest deleted or cleared: none came, stay put (lead #4927).
+                    if let had, now.map({ $0 <= had }) ?? true { return }
                     // Followed while the reader is at the end, or when it is the user's own; else left where it is.
                     if atEnd || room.messages.last?.from == Room.you { proxy.scrollTo("end", anchor: .bottom) } else { unseen = true }
                 }
@@ -1439,6 +1462,42 @@ struct RoomView: View {
         window += Self.step
         guard let first else { return }
         Task { @MainActor in proxy.scrollTo(first, anchor: .top) }
+    }
+
+    /// Fetches messages older than the latest 200 window from the service, holding the topmost visible message in place.
+    private func loadOlder(_ proxy: ScrollViewProxy, keeping first: Int?) {
+        Task { @MainActor in
+            let added = await model.loadOlderMessages()
+            guard added > 0 else { return }
+            window = max(window, model.rows.count)
+            guard let first else { return }
+            for wait in [0, 30, 60] {
+                try? await Task.sleep(for: .milliseconds(wait))
+                proxy.scrollTo(first, anchor: .top)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func earlierRow(loading: Bool, failed: String?, action: @escaping () -> Void) -> some View {
+        if let failed {
+            HStack(spacing: 8) {
+                Text(failed).font(.system(size: 12)).foregroundStyle(Color.failed).lineLimit(2)
+                Button(action: action) { BracketLabel(word: "Retry") }.buttonStyle(BracketButtonStyle(size: 12))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        } else if loading {
+            ProgressView().controlSize(.small)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+        } else {
+            Button(action: action) {
+                Text("Earlier Messages").font(.system(size: 12)).foregroundStyle(Color.signal).frame(maxWidth: .infinity).padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     private func goTo(_ seq: Int, _ proxy: ScrollViewProxy) {

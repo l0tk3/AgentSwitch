@@ -141,4 +141,76 @@ final class RoomSelectionTests: XCTestCase {
         XCTAssertTrue(t.more)
         XCTAssertEqual(t.oldest, 29)
     }
+
+    // lead #4925: new daemon (`member != nil`) honours `live=1` and omits deleted items; missing items in the covered
+    // range are inferred deleted, while older daemon (`member == nil`) only removes explicit `deleted: true`.
+    func testMemberTalkLiveInfersDeletionsInCoveredRangeAndNotOnOldDaemon() {
+        func m(_ n: Int, deleted: Bool = false) -> RoomMessage { RoomMessage(seq: n, from: "alpha", text: "x", deleted: deleted) }
+        var modern = MemberTalk("alpha", seat: RoomSeat(handle: "alpha", member: "m1"))
+        modern.take(newest: [m(5), m(6), m(7), m(8)], more: true, numbers: nil)
+        XCTAssertEqual(modern.messages.map(\.seq), [5, 6, 7, 8])
+        // #7 deleted elsewhere; newest page covers [6, ∞) -> #7 inferred deleted, #5 (< 6) stays untouched.
+        let gone = modern.take(newest: [m(6), m(8), m(9)], more: true, numbers: nil)
+        XCTAssertEqual(gone, [7])
+        XCTAssertEqual(modern.messages.map(\.seq), [5, 6, 8, 9])
+        XCTAssertTrue(modern.gone.contains(7))
+
+        // Old daemon (`member == nil`): does not infer by omission.
+        var legacy = MemberTalk("alpha", seat: RoomSeat(handle: "alpha", member: nil))
+        legacy.take(newest: [m(5), m(6), m(7), m(8)], more: true, numbers: nil)
+        let legacyGone = legacy.take(newest: [m(6), m(8), m(9)], more: true, numbers: nil)
+        XCTAssertTrue(legacyGone.isEmpty)
+        XCTAssertEqual(legacy.messages.map(\.seq), [5, 6, 8, 9])
+    }
+
+    // review #4944 & #4978: when most messages are deleted elsewhere, refresh fills the page with earlier ones and
+    // bumps generation so an in-flight older fetch is dropped.
+    func testMemberTalkHeavyDeletionsPullEarlierMessagesAndDropStaleOlderPage() {
+        func m(_ n: Int) -> RoomMessage { RoomMessage(seq: n, from: "alpha", text: "x") }
+        var t = MemberTalk("alpha", seat: RoomSeat(handle: "alpha", member: "m1"))
+        t.take(newest: (29...128).map(m), more: true, numbers: nil)
+        let inFlightGen = t.generation
+        XCTAssertEqual(t.oldest, 29)
+        XCTAssertTrue(t.more)
+
+        // 99 newer messages (#30..#128) deleted elsewhere; refresh returns the remaining 29 (#1..#29, !more).
+        let gone = t.take(newest: (1...29).map(m), more: false, numbers: nil)
+        XCTAssertEqual(gone, Set(30...128))
+        XCTAssertEqual(t.messages.map(\.seq), Array(1...29))
+        XCTAssertEqual(t.oldest, 1)
+        XCTAssertFalse(t.more)
+        XCTAssertGreaterThan(t.generation, inFlightGen)
+        XCTAssertFalse(t.take(older: [m(20)], before: 29, more: true, generation: inFlightGen))
+    }
+
+    // lead #4940: 30 s `messages/numbers` check removes older deleted items within [from, asked] without touching
+    // messages older than the 5000 cap or newer than `asked`.
+    func testMemberTalkApplyNumbersRespectsAskedAndFiveThousandCap() {
+        func m(_ n: Int) -> RoomMessage { RoomMessage(seq: n, from: "alpha", text: "x") }
+        var t = MemberTalk("alpha", seat: RoomSeat(handle: "alpha", member: "m1"))
+        t.take(newest: [m(500), m(600), m(700)], more: true, numbers: nil)
+        XCTAssertTrue(t.take(older: [m(10), m(20)], before: 500, more: true))
+        let asked = t.newest // 700
+        // Suppose #800 arrives while `numbers` is in flight:
+        t.take(newest: [m(500), m(600), m(700), m(800)], more: true, numbers: nil)
+        // Truncated numbers (total 6000 > seqs.count, window starts at 500): #600 is deleted, #10/#20 are below window,
+        // #800 is above `asked`.
+        let went = t.apply(numbers: RoomSeqs(seqs: [500, 700], total: 6000), asked: asked)
+        XCTAssertEqual(went, [600])
+        XCTAssertEqual(t.messages.map(\.seq), [10, 20, 500, 700, 800])
+        XCTAssertTrue(t.more)
+
+        // Whole numbers saying only [500, 700, 800] remain: #10/#20 removed and `more` becomes false.
+        let went2 = t.apply(numbers: RoomSeqs(seqs: [500, 700, 800], total: 3), asked: 800)
+        XCTAssertEqual(went2, [10, 20])
+        XCTAssertEqual(t.messages.map(\.seq), [500, 700, 800])
+        XCTAssertFalse(t.more)
+    }
+
+    func testMessagesOfMemberSendsLiveParam() async throws {
+        let transport = StubTransport { _ in (200, #"{"messages":[]}"#) }
+        let client = DaemonClient(port: 4711, transport: transport)
+        _ = try await client.messages(of: "alpha", member: "m1", before: 50, in: "r1")
+        XCTAssertEqual(transport.requests.first?.url?.query, "from=alpha&limit=100&live=1&member=m1&before=50")
+    }
 }

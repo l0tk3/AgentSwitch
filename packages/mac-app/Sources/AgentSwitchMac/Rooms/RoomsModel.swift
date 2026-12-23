@@ -65,6 +65,10 @@ final class RoomsModel {
             // The channel as it was last seen is shown at once, and asked for now — not at the page's next look, a
             // second and a half of an empty page later (user #532: 切换channel的时候会白屏加载一小段时间).
             let had = selected.flatMap { kept[$0] }
+            mainHistory = RoomMainHistory()
+            loadingOlder = false
+            olderFailed = nil
+            if let had { _ = mainHistory.merge(fresh: had.room, previous: nil) }
             room = had?.room
             you.read(had?.room, fresh: false)
             rows = []
@@ -823,6 +827,9 @@ final class RoomsModel {
         filesBack = nil
         only = nil
         selection = nil
+        mainHistory = RoomMainHistory()
+        loadingOlder = false
+        olderFailed = nil
         numbersThere = nil
         working.forget()
         viewing = nil
@@ -975,12 +982,18 @@ final class RoomsModel {
                 roomVersion = answer.version
                 let renamed = room.map { $0.room.id == id && $0.isRenamed(in: answer.value) } ?? false
                 if renamed { namesChanged(in: answer.value) }
-                room = answer.value
-                you.read(answer.value, fresh: true)
-                rows = RoomRow.rows(answer.value, task: taskFilter, byLatestReply: byLatestReply)
-                seen(answer.value)
+                let merged = mainHistory.merge(fresh: answer.value, previous: room)
+                room = merged
+                you.read(merged, fresh: true)
+                rows = RoomRow.rows(merged, task: taskFilter, byLatestReply: byLatestReply)
+                seen(merged)
                 heard(answer.value.messages)
-                if selection?.follow(answer.value) == false { selection = nil }
+                if let went = only?.apply(roomMessages: answer.value.messages), !went.isEmpty {
+                    deletedHeard.formUnion(went)
+                    selection?.leave { went.contains($0) }
+                    if selection?.count == 0 { selection = nil }
+                }
+                if selection?.follow(merged) == false { selection = nil }
                 typed()
                 // The topic open at the side, read again when something was said in it.
                 // Its answers said in the room are in it too (user #724), a chain of them as well (user #1493).
@@ -1037,6 +1050,8 @@ final class RoomsModel {
         guard id == selected else { return }
         if let room, (room.room.clearedSeq ?? -1) < seq {
             // Emptied at once; the room's next answer has what was said since, and is asked for whole.
+            mainHistory.cleared(upTo: seq)
+            olderFailed = nil
             self.room = room.cleared(upTo: seq)
             rows = RoomRow.rows(self.room!, task: taskFilter, byLatestReply: byLatestReply)
             roomVersion = nil
@@ -1521,7 +1536,10 @@ final class RoomsModel {
     func delete(_ asked: DeletingMessage, tell: Bool) {
         deletingMessage = nil
         guard selected == asked.at.room, asked.naming == naming else { return }
-        once(asked.at, by: asked.api) { try await $0.deleteMessage(asked.message.seq, in: asked.at.room, tell: tell) } done: { Self.failed($0) }
+        once(asked.at, by: asked.api) { try await $0.deleteMessage(asked.message.seq, in: asked.at.room, tell: tell) } done: { [self] answer in
+            if case .success = answer { markOlderDeleted([asked.message.seq], in: asked.at.room) }
+            return Self.failed(answer)
+        }
     }
 
     /// 撤回 (user #288): deleted, and its sender and those who had it taken back to before it (Claude Code's). Who
@@ -1529,9 +1547,11 @@ final class RoomsModel {
     func recall(_ asked: DeletingMessage) {
         deletingMessage = nil
         guard selected == asked.at.room, asked.naming == naming else { return }
-        once(asked.at, by: asked.api, goingBack: true) { try await $0.recallMessage(asked.message.seq, in: asked.at.room) } done: { answer in
+        once(asked.at, by: asked.api, goingBack: true) { try await $0.recallMessage(asked.message.seq, in: asked.at.room) } done: { [self] answer in
             switch answer {
-            case .success(let missed): return Self.notBack(missed)
+            case .success(let missed):
+                markOlderDeleted([asked.message.seq], in: asked.at.room)
+                return Self.notBack(missed)
             // No word of how it went, from the service or from the node between (502): it may be going on still.
             case .failure(DaemonError.unreachable), .failure(DaemonError.http(status: 500..., _)): return RoomSelection.unsureBack
             case .failure(let error): return Self.say(error)
@@ -1659,6 +1679,60 @@ final class RoomsModel {
     private static func tooMany(_ n: Int, most: Int = RoomSelection.most) -> String { "一次最多选 \(most) 条，这样会选到 \(n) 条，没有改动" }
     private func tooMany(_ n: Int) -> String { Self.tooMany(n, most: most) }
 
+    // earlier main-chat history above the latest 200 messages (user #4904 #3, #4907)
+    private var mainHistory = RoomMainHistory()
+    private(set) var loadingOlder = false
+    private(set) var olderFailed: String?
+    var canLoadOlder: Bool { !demo && room.map { mainHistory.canLoadMore(in: $0) } == true }
+    var olderAtStart: Bool { mainHistory.atStart }
+
+    /// Fetches the next page of main-room messages before the earliest one loaded and prepends it to the timeline.
+    @discardableResult
+    func loadOlderMessages() async -> Int {
+        guard !demo, let id = selected, let current = room, mainHistory.canLoadMore(in: current), !loadingOlder else { return 0 }
+        let at = at(id), opening = roomOpenings, api = client()
+        loadingOlder = true
+        olderFailed = nil
+        defer { if roomOpenings == opening { loadingOlder = false } }
+        var addedRows = 0, retries = 0
+        while let now = room, mainHistory.canLoadMore(in: now), let before = now.messages.first?.seq {
+            let gen = mainHistory.generation, rowsBefore = rows.count
+            do {
+                let page = try await api.mainMessages(before: before, in: id)
+                guard still(at), selected == id, roomOpenings == opening, let latest = room else { return addedRows }
+                let clearedSeq = clearings.upTo(id) ?? latest.room.clearedSeq
+                guard let updated = mainHistory.prepend(page, before: before, currentRoom: latest, clearedSeq: clearedSeq, generation: gen) else {
+                    // Window slid by a concurrent poll before any older page was loaded: retry with the new top seq.
+                    if latest.messages.first?.seq != before, mainHistory.generation == gen, retries < 2 {
+                        retries += 1
+                        continue
+                    }
+                    return addedRows
+                }
+                room = updated
+                rows = RoomRow.rows(updated, task: taskFilter, byLatestReply: byLatestReply)
+                heard(page)
+                olderFailed = nil
+                addedRows += max(0, rows.count - rowsBefore)
+                if addedRows > 0 || taskFilter == nil { return addedRows }
+            } catch {
+                if still(at), selected == id, roomOpenings == opening { olderFailed = Self.say(error) }
+                return addedRows
+            }
+        }
+        return addedRows
+    }
+
+    private func markOlderDeleted(_ seqs: Set<Int>, in id: String) {
+        guard selected == id else { return }
+        deletedHeard.formUnion(seqs)
+        if let updated = mainHistory.markDeleted(seqs, in: room) {
+            room = updated
+            rows = RoomRow.rows(updated, task: taskFilter, byLatestReply: byLatestReply)
+        }
+        only?.markDeleted(seqs)
+    }
+
     // one member's messages alone (user #4742)
     /// The member whose messages alone are shown, in place of the talk; nil: the talk.
     private(set) var only: MemberTalk? {
@@ -1723,11 +1797,16 @@ final class RoomsModel {
             }
             let page = try await api.messages(of: handle, member: who, in: id)
             guard here() else { return }
-            only?.take(newest: page.messages, more: page.more, numbers: numbers)
+            let went = only?.take(newest: page.messages, more: page.more, numbers: numbers) ?? []
             heard(page.messages)
             onlyFailed = nil
             let gone = clearings.upTo(id)
             only?.leave { RoomClear.gone($0, gone) }
+            if !went.isEmpty {
+                deletedHeard.formUnion(went)
+                selection?.leave { went.contains($0) }
+                if selection?.count == 0 { selection = nil }
+            }
             if let numbers, numbers.isWhole, let last = numbers.seqs.last ?? selection?.seqs.last, let count = selection?.count, count > 0 {
                 let there = Set(numbers.seqs)
                 selection?.leave { $0 <= last && !there.contains($0) }
@@ -1738,17 +1817,38 @@ final class RoomsModel {
         if here(), only?.messages.isEmpty == true, only?.more == true { await readOnlyEarlier() }
     }
 
+    /// Periodic 30 s foreground check of `messages/numbers` while one member's page is open, so older pages deleted
+    /// elsewhere disappear too without false-deleting items beyond the 5000 cap or newer than `asked` (lead #4940).
+    func checkOnlyNumbers() async {
+        guard !demo, let id = selected, let current = only, current.isRead, let who = current.member else { return }
+        let asked = current.newest, handle = current.handle, at = at(id), view = onlyOpenings, api = client()
+        do {
+            guard let numbers = try await api.messageNumbers(in: id, from: handle, member: who) else { return }
+            guard still(at), selected == id, onlyOpenings == view, only?.handle == handle, only?.member == who else { return }
+            numbersThere = true
+            let went = only?.apply(numbers: numbers, asked: asked) ?? []
+            if !went.isEmpty {
+                deletedHeard.formUnion(went)
+                selection?.leave { went.contains($0) }
+                if selection?.count == 0 { selection = nil }
+            }
+            if only?.messages.isEmpty == true, only?.more == true { await readOnlyEarlier() }
+        } catch {
+            if still(at), selected == id, onlyOpenings == view { _ = leftOnly(error) }
+        }
+    }
+
     /// The page before those read.
     func readOnlyEarlier() async {
         guard !demo, let id = selected, let handle = only?.handle, only?.more == true, !onlyReading else { return }
         let at = at(id), view = onlyOpenings, api = client(), who = only?.member
         onlyReading = true
         defer { if onlyOpenings == view { onlyReading = false } }
-        while let before = only?.oldest, only?.more == true {
+        while let before = only?.oldest, let gen = only?.generation, only?.more == true {
             let had = only?.messages.count
             do {
                 let page = try await api.messages(of: handle, member: who, before: before, in: id)
-                guard still(at), selected == id, onlyOpenings == view, only?.take(older: page.messages, before: before, more: page.more) == true else { return }
+                guard still(at), selected == id, onlyOpenings == view, only?.take(older: page.messages, before: before, more: page.more, generation: gen) == true else { return }
                 heard(page.messages)
                 onlyFailed = nil
                 let gone = clearings.upTo(id)
@@ -1799,7 +1899,10 @@ final class RoomsModel {
         guard selected == asked.at.room, asked.naming == naming, selection == asked.chosen else { return }
         let opening = roomOpenings
         let sent = once(asked.at, by: asked.api, goingBack: asked.way == .rewind) { try await $0.deleteMessages(asked.chosen.seqs, asked.way, in: asked.at.room) } done: { [self] answer in
-            guard case .failure(let error) = answer else { return Self.notBack((try? answer.get()) ?? []) }
+            guard case .failure(let error) = answer else {
+                markOlderDeleted(Set(asked.chosen.seqs), in: asked.at.room)
+                return Self.notBack((try? answer.get()) ?? [])
+            }
             let said = RoomSelection.why(error, asked.way)
             // Refused, nothing done: still chosen, to try again; not those cleared meanwhile.
             var chosen = asked.chosen

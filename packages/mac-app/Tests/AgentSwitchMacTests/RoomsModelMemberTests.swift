@@ -31,6 +31,9 @@ private actor Service: HTTPTransport {
     var down = false
     func set(down: Bool) { self.down = down }
     var most = 5000
+    /// Simulates a daemon supporting `live=1` filtering (lead #4915).
+    var live = false
+    func set(live: Bool) { self.live = live }
     private var held: Set<String> = []
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
 
@@ -79,7 +82,8 @@ private actor Service: HTTPTransport {
             let n = Int(q["topic"]!)!
             body = #"{"messages":[\#((n...n + 3).map(message).joined(separator: ","))]}"#
         case "GET /rooms/r/messages":
-            let found = (1...last).filter { (q["from"] == nil || who($0) == q["from"]) && $0 < before }.reversed().prefix(Int(q["limit"] ?? "50")!)
+            let liveOnly = live && !old && q["live"] == "1"
+            let found = (1...last).filter { (q["from"] == nil || who($0) == q["from"]) && $0 < before && (!liveOnly || !gone.contains($0)) }.reversed().prefix(Int(q["limit"] ?? "50")!)
             body = #"{"messages":[\#(found.map(message).joined(separator: ","))]}"#
         case "GET /rooms/r/messages/numbers":
             if old { status = 404; body = "404 Not Found"; break }
@@ -1156,5 +1160,64 @@ final class RoomsModelMemberTests: XCTestCase {
             leave()
             XCTAssertNil(m.only)
         }
+    }
+
+    // lead #4915, #4925, #4940, #4944: live=1 returns a full page of non-deleted messages, infers deletions in range,
+    // pulls earlier messages after heavy deletions, and 30 s `checkOnlyNumbers` removes older pages deleted elsewhere.
+    func testOnlyViewWithLiveAnd30sNumbersCheck() async throws {
+        let service = Service()
+        await service.set(live: true)
+        await service.delete(Set(odd(201, 449)))
+        let m = try await model(service)
+        try await open(m)
+        // With live=1, first page directly fills 100 live messages odd(1, 199).
+        XCTAssertEqual(m.only?.messages.map(\.seq), odd(1, 199))
+        XCTAssertEqual(m.only?.total, 100)
+
+        // Delete #199 (newest) and #5 (older) elsewhere, then run 30 s foreground check without a full room poll.
+        await service.delete([5, 199])
+        m.select(m.only!.messages.first { $0.seq == 5 }!)
+        m.select(m.only!.messages.first { $0.seq == 7 }!)
+        await m.checkOnlyNumbers()
+        XCTAssertFalse(m.only?.messages.contains { $0.seq == 5 || $0.seq == 199 } == true)
+        XCTAssertEqual(m.only?.total, 98)
+        XCTAssertEqual(m.selection?.seqs, [7])
+    }
+
+    // user #4904 #3, #4907: main chat loads older pages before the latest 200 messages, survives room polls without
+    // losing loaded history or creating gaps, marks older messages deleted, and resets on clear.
+    func testMainTimelineLoadsOlderPagesBefore200AndSurvivesPolls() async throws {
+        let service = Service(), m = try await model(service)
+        XCTAssertEqual(m.room?.messages.first?.seq, 251)
+        XCTAssertEqual(m.room?.messages.last?.seq, 450)
+        XCTAssertTrue(m.canLoadOlder)
+        XCTAssertFalse(m.olderAtStart)
+
+        let added1 = await m.loadOlderMessages()
+        XCTAssertEqual(added1, 100)
+        XCTAssertEqual(m.room?.messages.first?.seq, 151)
+        XCTAssertEqual(m.room?.messages.count, 300)
+        XCTAssertTrue(m.canLoadOlder)
+
+        // New messages arrive on the server; polling keeps 151..455 continuously with no gap.
+        await service.say(upTo: 455)
+        await m.loadRoom()
+        XCTAssertEqual(m.room?.messages.map(\.seq), Array(151...455))
+        XCTAssertEqual(m.rows.map(\.id), Array(151...455))
+
+        // Load remaining pages down to seq 1.
+        _ = await m.loadOlderMessages()
+        XCTAssertEqual(m.room?.messages.first?.seq, 51)
+        _ = await m.loadOlderMessages()
+        XCTAssertEqual(m.room?.messages.first?.seq, 1)
+        XCTAssertEqual(m.room?.messages.count, 455)
+        XCTAssertTrue(m.olderAtStart)
+        XCTAssertFalse(m.canLoadOlder)
+
+        // Clear room up to #450 drops #1..#450 (including older history), keeps #451..#455, and stops loading older.
+        await service.clearList()
+        await m.loadList()
+        XCTAssertEqual(m.room?.messages.map(\.seq), Array(451...455))
+        XCTAssertFalse(m.canLoadOlder)
     }
 }

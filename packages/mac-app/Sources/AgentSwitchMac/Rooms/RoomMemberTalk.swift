@@ -99,6 +99,14 @@ struct RoomMemberTalkList: View {
                     }
                     rested = true
                 }
+                // Check older pages for deletions elsewhere every 30 s while this member's view is open (lead #4940).
+                .task(id: "\(room.room.id)|\(talk.handle)|\(talk.member ?? "")") {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(30))
+                        guard !Task.isCancelled else { return }
+                        await model.checkOnlyNumbers()
+                    }
+                }
             }
         }
     }

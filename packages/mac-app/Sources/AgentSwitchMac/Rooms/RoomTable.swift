@@ -11,6 +11,7 @@ import SwiftUI
 /// One line of the timeline as the table holds it.
 struct RoomLine: Equatable {
     enum Kind: Equatable {
+        case earlier(loading: Bool, failed: String?)
         case opening
         case day(String)
         case message(RoomRow)
@@ -25,6 +26,7 @@ struct RoomLine: Equatable {
     /// A row's height before it is measured: from its words' length at this width, near enough to scroll by.
     func guess(width: CGFloat) -> CGFloat {
         switch kind {
+        case .earlier: return 34
         case .opening: return 110
         case .day: return 30
         case .typing(let handles): return handles.isEmpty ? 1 : CGFloat(handles.count) * 40 + 8
@@ -78,6 +80,8 @@ struct RoomTable: NSViewRepresentable {
     let content: (RoomLine) -> AnyView
     /// The reader is at the end, or left it.
     let atEnd: (Bool) -> Void
+    /// The reader scrolled to the top while earlier pages can be fetched.
+    var atTop: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -144,6 +148,17 @@ struct RoomTable: NSViewRepresentable {
             let old = lines, roomChanged = parent?.roomID != next.roomID
             parent = next
             let atEnd = roomChanged || isAtEnd()
+            // Keep the first visible content row's anchor when older pages are prepended while reading up.
+            var anchor: (id: String, offset: CGFloat)?
+            if !roomChanged, !atEnd, let scroll {
+                let top = scroll.contentView.bounds.minY
+                let first = table.row(at: NSPoint(x: 1, y: max(0, top) + 1))
+                if first >= 0, first < old.count {
+                    var pick = first
+                    if case .earlier = old[pick].kind, pick + 1 < old.count { pick += 1 }
+                    anchor = (old[pick].id, table.rect(ofRow: pick).minY - top)
+                }
+            }
             // The line of who is answering turned on or off: its room kept, or given back.
             if let scroll, scroll.contentInsets.bottom != next.foot { scroll.contentInsets.bottom = next.foot }
             lines = next.lines
@@ -166,6 +181,11 @@ struct RoomTable: NSViewRepresentable {
                     plan(atEnd: atEnd)
                     table.reloadData()
                     reloaded = true
+                    if let anchor, let row = lines.firstIndex(where: { $0.id == anchor.id }), let scroll {
+                        table.layoutSubtreeIfNeeded()
+                        scroll.contentView.scroll(to: NSPoint(x: 0, y: max(-scroll.contentInsets.top, table.rect(ofRow: row).minY - anchor.offset)))
+                        scroll.reflectScrolledClipView(scroll.contentView)
+                    }
                 }
             } else {
                 plan(atEnd: atEnd)
@@ -349,6 +369,11 @@ struct RoomTable: NSViewRepresentable {
         @objc func scrolled() {
             let now = isAtEnd()
             if now != wasAtEnd { wasAtEnd = now; let tell = parent?.atEnd; DispatchQueue.main.async { tell?(now) } }
+            if !now, let table, let scroll, table.bounds.height > scroll.contentView.bounds.height + 20,
+               scroll.contentView.bounds.origin.y <= -scroll.contentInsets.top + 40,
+               let askTop = parent?.atTop {
+                DispatchQueue.main.async { askTop() }
+            }
         }
 
         @objc func resized() {
