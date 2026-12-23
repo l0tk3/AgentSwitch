@@ -133,19 +133,19 @@ struct PixelSettingsFormStyle: FormStyle {
 /// Crisp `[ Label ]` square-bordered button for Pixel Settings (destructive in red; prominent in solid ink).
 struct PixelSettingsButtonStyle: ButtonStyle {
     var prominent = false
+    var destructive = false
 
     func makeBody(configuration: Configuration) -> some View {
-        PixelSettingsButtonBody(configuration: configuration, prominent: prominent)
+        PixelSettingsButtonBody(configuration: configuration, prominent: prominent, destructive: destructive || configuration.role == .destructive)
     }
 }
 
 private struct PixelSettingsButtonBody: View {
     let configuration: ButtonStyleConfiguration
     let prominent: Bool
+    let destructive: Bool
     @State private var hovering = false
     @Environment(\.isEnabled) private var enabled
-
-    private var destructive: Bool { configuration.role == .destructive }
 
     var body: some View {
         let lit = enabled && (hovering || configuration.isPressed)
@@ -399,6 +399,7 @@ struct PixelDropdownMenu<Selection: Hashable>: View {
                         }
                     }
                 }
+                .menuItemStyle()
             } label: {
                 Text("")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

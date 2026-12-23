@@ -12,17 +12,19 @@ struct ProfilePage: View {
     let profile: AgentProfile
 
     private enum Sheet: String, Identifiable { case proxy, rename, sessionKey, auth, isolate; var id: String { rawValue } }
+    /// One `.confirmationDialog` on the page, outside `Form`: a dialog inside a section's subviews is dropped by
+    /// `PixelSettingsFormStyle`, and of several chained on one view SwiftUI keeps only the last.
+    private enum Question { case remove, reset, useOwn(() -> Void) }
     @State private var sheet: Sheet?
     @State private var continuing: ProfileContinueAsTarget?
-    @State private var removing = false
-    @State private var resetting = false
+    @State private var question: Question?
     @State private var running: Int?
 
     private var own: Bool { !profile.isDefault }
 
     var body: some View {
         Form {
-            ProfileSignInSection(state: state, agent: agent, list: list, profile: profile, importAuth: { sheet = .auth })
+            ProfileSignInSection(state: state, agent: agent, list: list, profile: profile, importAuth: { sheet = .auth }, confirmOwn: { question = .useOwn($0) })
             // `Default` of the others runs as the Mac's own does: there is no proxy to give it.
             if own || agent.isClaude || agent.isCodex {
                 Section {
@@ -52,15 +54,30 @@ struct ProfilePage: View {
             }
         }
         .sheet(item: $continuing, onDismiss: { Task { await count() } }) { ProfileContinueAsSheet(target: $0) }
-        .confirmationDialog("Delete \(profile.name)?", isPresented: $removing) {
-            Button("Delete Profile", role: .destructive) { state.change(agent.id, model.client(on: state.node)) { try await $0.deleteProfile(agent: agent.id, id: profile.id) } }
-        } message: {
-            Text("Its sign-in, API key and own folder are deleted, with the sessions, memory, skill copies and files in it. Back up what you want to keep first. Project folders elsewhere and sessions shared by older versions stay.")
+        .confirmationDialog(questionCopy?.title ?? "", isPresented: Binding(get: { question != nil }, set: { if !$0 { question = nil } }), presenting: question) { asked in
+            switch asked {
+            case .remove:
+                Button("Delete Profile", role: .destructive) { state.change(agent.id, model.client(on: state.node)) { try await $0.deleteProfile(agent: agent.id, id: profile.id) } }
+            case .reset:
+                Button("Reset Identity", role: .destructive) { state.change(agent.id, model.client(on: state.node)) { try await $0.resetDefaultClaudeIdentity() } }
+            case .useOwn(let confirm):
+                Button("Use Agent’s Own", role: .destructive, action: confirm)
+            }
+        } message: { _ in
+            Text(questionCopy?.message ?? "")
         }
-        .confirmationDialog("Reset Default’s Identity?", isPresented: $resetting) {
-            Button("Reset Identity", role: .destructive) { state.change(agent.id, model.client(on: state.node)) { try await $0.resetDefaultClaudeIdentity() } }
-        } message: {
-            Text("Removes userID, machineID and oauthAccount from ~/.claude.json and Default’s sign-in from the keychain. Other settings and history stay. You sign in to Claude Code again afterwards. Quit any Claude Code using Default first.")
+    }
+
+    private var questionCopy: (title: String, message: String)? {
+        switch question {
+        case .remove:
+            return ("Delete \(profile.name)?", "Its sign-in, API key and own folder are deleted, with the sessions, memory, skill copies and files in it. Back up what you want to keep first. Project folders elsewhere and sessions shared by older versions stay.")
+        case .reset:
+            return ("Reset Default’s Identity?", "Removes userID, machineID and oauthAccount from ~/.claude.json and Default’s sign-in from the keychain. Other settings and history stay. You sign in to Claude Code again afterwards. Quit any Claude Code using Default first.")
+        case .useOwn:
+            return ("Go Back to \(agent.title)’s Own Sign-In?", "The API key, address and model saved for Default are deleted from AgentSwitch. To use them again, you’ll have to enter them again. Terminals already open change after they are reopened.")
+        case nil:
+            return nil
         }
     }
 
@@ -86,7 +103,7 @@ struct ProfilePage: View {
                             Label { Text(choice.title) } icon: { Image(nsImage: ProfileSwatch.image(choice)) }.tag(ProfileColor?.some(choice))
                         }
                     }
-                    .pickerStyle(.inline)
+                    .pickerStyle(.inline).menuItemStyle()
                 } label: {
                     // A menu's button draws a picture, not a view of ours.
                     if let tint = profile.tint { Image(nsImage: ProfileSwatch.image(tint, side: 12)) } else { Text("None") }
@@ -94,7 +111,7 @@ struct ProfilePage: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .help("Color").accessibilityLabel("Color: \(profile.tint?.title ?? "None")")
             }
-            SettingsActionRow("Delete Profile") { SettingsDeleteButton("Delete…") { removing = true } }
+            SettingsActionRow("Delete Profile") { SettingsDeleteButton("Delete…") { question = .remove } }
         } header: { SectionLabel("Profile") }
     }
 
@@ -112,7 +129,7 @@ struct ProfilePage: View {
                 })) { Text("Telemetry") }
                     .help("Off: Claude Code sends no usage statistics from terminals opened under this profile from now on")
             } else if state.node == nil {
-                SettingsActionRow("Reset Identity") { Button("Reset…", role: .destructive) { resetting = true } }
+                SettingsActionRow("Reset Identity") { SettingsDeleteButton("Reset…") { question = .reset } }
             }
             if let device = profile.device { SettingsActionRow("Device", device) { EmptyView() }.help(DeviceID.help(device)) }
         } header: { SectionLabel("Claude Code Only") }
@@ -150,21 +167,22 @@ private struct ProfileSignInSection: View {
     let list: AgentProfiles
     let profile: AgentProfile
     let importAuth: () -> Void
+    let confirmOwn: (@escaping () -> Void) -> Void
 
     @State private var draft: ApiKeyDraft
     /// `Default` turned to API Key here, and not saved yet.
     @State private var choosingKey = false
-    @State private var confirmOwn = false
     @State private var busy = false
     @State private var problem: String?
     @State private var saved = false
 
-    init(state: AgentSettingsState, agent: ProfileAgent, list: AgentProfiles, profile: AgentProfile, importAuth: @escaping () -> Void) {
+    init(state: AgentSettingsState, agent: ProfileAgent, list: AgentProfiles, profile: AgentProfile, importAuth: @escaping () -> Void, confirmOwn: @escaping (@escaping () -> Void) -> Void) {
         self.state = state
         self.agent = agent
         self.list = list
         self.profile = profile
         self.importAuth = importAuth
+        self.confirmOwn = confirmOwn
         _draft = State(initialValue: ApiKeyDraft(profile.api))
     }
 
@@ -218,11 +236,6 @@ private struct ProfileSignInSection: View {
         // The service has another address or model than was here: changed by this page or elsewhere.
         .onChange(of: profile.api) { reset() }
         .onChange(of: draft) { if draft.differs(from: profile.api) { saved = false; problem = nil } }
-        .confirmationDialog("Go Back to \(agent.title)’s Own Sign-In?", isPresented: $confirmOwn) {
-            Button("Use Agent’s Own", role: .destructive, action: useOwn)
-        } message: {
-            Text("Default’s API key, address and model are forgotten. Terminals already open change after they are reopened.")
-        }
     }
 
     private var account: String {
@@ -236,9 +249,10 @@ private struct ProfileSignInSection: View {
     }
 
     @ViewBuilder private var health: some View {
-        if let result = state.health[healthKey], !choosingKey {
+        if let result = state.health[healthKey], !choosingKey, !byKey || !draft.differs(from: profile.api) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(result.title) · \(result.message)").foregroundStyle(ProfileHealthWord.color(result))
+                let said = SettingsSaid(result.message)
+                Text("\(result.title) · \(said.text)").foregroundStyle(ProfileHealthWord.color(result)).help(said.original ?? "")
                 ForEach(result.windows, id: \.label) { Text($0.summary) }
                 Text("Checked " + Date(timeIntervalSince1970: result.checkedAt / 1000).formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
             }
@@ -255,7 +269,7 @@ private struct ProfileSignInSection: View {
         problem = nil
         saved = false
         if key { choosingKey = !profile.paysByKey }
-        else if profile.paysByKey { confirmOwn = true }
+        else if profile.paysByKey { confirmOwn(useOwn) }
         else { choosingKey = false; draft = ApiKeyDraft() }
     }
 
@@ -295,6 +309,9 @@ private struct ProfileSignInSection: View {
                 draft = ApiKeyDraft(agents[agent.id]?.profiles.first { $0.id == profile.id }?.api)
                 choosingKey = false
                 saved = true
+                // A wrong key or an address that is not there is saved as well: asked at once, so that it is said here.
+                state.forgetHealth(agent.id, profile.id)
+                if agents[agent.id]?.profiles.first(where: { $0.id == profile.id })?.paysByKey == true { state.checkHealth(agent.id, profile.id, client) }
             } catch {
                 problem = AgentSettingsState.why(error)
                 if case DaemonError.http(status: 409, _) = error {

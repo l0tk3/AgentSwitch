@@ -90,7 +90,7 @@ struct SettingsMenu<Content: View>: View {
 
     var body: some View {
         if look.isClassic {
-            Menu(title) { content }.fixedSize()
+            Menu(title) { content.menuItemStyle() }.fixedSize()
         } else {
             // A menu draws its own label: ours lies over it and lets the clicks through, as PixelDropdownMenu's does.
             HStack(spacing: 8) {
@@ -102,13 +102,19 @@ struct SettingsMenu<Content: View>: View {
             .overlay(Rectangle().strokeBorder(Look.line, lineWidth: 1))
             .allowsHitTesting(false).accessibilityHidden(true)
             .background {
-                Menu { content } label: { Text("").frame(maxWidth: .infinity, maxHeight: .infinity) }
+                Menu { content.menuItemStyle() } label: { Text("").frame(maxWidth: .infinity, maxHeight: .infinity) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).accessibilityLabel(title)
             }
             .fixedSize()
             .opacity(enabled ? 1 : 0.4)
         }
     }
+}
+
+extension View {
+    /// Of what a menu holds: its items plain. The pixel look's own buttons (`[ Save ]`) and switches, taken over from the
+    /// page, would leave a button its first piece alone, `[`, and take a choice apart into several items.
+    func menuItemStyle() -> some View { buttonStyle(.automatic).toggleStyle(.automatic).labelStyle(.automatic) }
 }
 
 /// A choice between a few words, each as wide as it is long.
@@ -133,7 +139,15 @@ struct SettingsSegments<Value: Hashable>: View {
 struct SettingsProblem: View {
     let text: String
     init(_ text: String) { self.text = text }
-    var body: some View { Text(text).font(.callout).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+    var body: some View { SaidText(text).font(.callout).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+}
+
+/// A reason from the service, another node or the system: in English, the words it came with in the tooltip.
+struct SaidText: View {
+    let said: SettingsSaid
+    init(_ raw: String) { said = SettingsSaid(raw) }
+    init(_ said: SettingsSaid) { self.said = said }
+    var body: some View { Text(said.text).help(said.original ?? "") }
 }
 
 /// A health check's word, coloured.

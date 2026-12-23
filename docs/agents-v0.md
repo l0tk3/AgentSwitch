@@ -111,6 +111,8 @@
 
 ## 8. 界面
 
+> 2026-12-23 起页面的样子由 §14 取代：这里的每一项操作都还在，换了位置。
+
 设置窗口侧栏新的一页 `Agents`（在 `Environment` 上面）。系统表单保持原生，短词按 ui-v0 §7.2.7，说明是正式中文。
 
 - 顶上一行：上次检查的时间、`Check Now`；有更新时 `N Updates`。
@@ -125,7 +127,7 @@
 **在 Mac 应用里做，不在服务里做**：下载要走系统的网络设置，安装和删除只该在这台 Mac 上点，选择在启动服务时生效——这几件都是应用已经在做的事（环境检查、把 `claude` 和 `opencode` 的路径交给服务）。服务只多认两个环境变量。Linux 纯服务端主机（mesh-v0）没有这一页，照旧自己装。
 
 - `AgentSwitchMacCore/Agents/`：四家的发布信息怎么取、怎么读（纯函数，带测试）；扫描本机的安装；版本库与启动脚本；每个操作的步骤；删除的路径检查。
-- `AgentSwitchMac/AgentsView.swift`：这一页。
+- `AgentSwitchMac/AgentSettings/`：这一页（2026-12-23 前是 `AgentsView.swift`）。
 - 服务：`CODEX_BIN`、`PI_BIN`。
 
 1. **看得见**：扫描四个 agent 的所有安装（含 pi 与 ChatGPT App 的 Codex）、探测更新、这一页列出来、选 AgentSwitch 用哪个。不装不删。**已做**（2026-10-06）：`AgentSwitchMacCore/Agents/`（`AgentCLI` 与版本比较、`AgentInventory` 扫描、`AgentReleases` 发布信息与 `AgentUpdates`、`AgentSelection`、`AgentText` 与行的顺序；`AgentsTests`，`AGENTSWITCH_AGENTS_LIVE=1 swift test --filter AgentsTests/testLive` 扫描本机并真去问四家），`AgentsView`，服务认 `CODEX_BIN` 与 `PI_BIN`（`tests/agentBinaries.test.ts`）。这一步里有更新的行只写 `版本 Available`、没装的行只写通道的最新版本，按钮随后两步加上。`-designPreview <目录> -designPreviewOnly agents` 出这一页的三种状态。
@@ -203,3 +205,15 @@
 - **没做**：没装时只显示 `Not Installed`、不给按钮（不替用户装）；不做 Beta、指定版本、删除；也不把它们的版本放进 AgentSwitch 的版本库。
 - **别的节点的屏幕**：这一份也在 `AgentsBoard` 里（`extras`、`extraJobs`），按钮带 `extra: "grok" | "agy"`；服务只是照原样转交，`api/agentsBoard.ts` 的按钮表加了这两个 id。旧版本的应用交来的 board 没有这两个字段，读出来是空的。
 - **验证**：Mac 的 `AgentExtrasTests` 用临时目录里的假程序测了：按 PATH、变量、自己的安装位置找到；`--version` 读出；Grok 的 `update --check --json` 读最新、失败时保留上次并说明；`update` 真的跑、输出进日志、退出码非零会失败并说；没装时什么都不给。`swift test` 全量、daemon 的 `agentsBoard.test.ts` 通过。出的图：`-designPreviewOnly agents`（像素与 `-appearance classic` 各一套）里的 `settings-agents-extras*`。**没有验证**：真的跑一次 `grok update` / `agy update`（会改用户装的版本，按要求没跑）；装好的应用里点过；真的对另一个节点操作。
+
+## 14. 设置页新布局（2026-12-23，用户 #4704、#4907）
+
+用户：设置页面里的 profile agent 啥的管理页面弄得太乱了，需要重构一下。原来同一个 agent 的事分在 `Agents`、`Profiles`、`Add-Ons`、`Permissions`、`Environment` 五页里；现在侧栏只有 `Agents`，一层一层进去：
+
+- **列表**：每个 agent 一行——在用的版本、有几个配置、登录状态，有更新时行尾是更新按钮。顶上选节点。
+- **一个 agent**：`Profiles`、`Add-Ons`、`Version`（§8 的版本行）、`Options`（ACP、跳过权限等，原在别的页）。
+- **一个配置**：登录方式就在这一页里改（账号，或地址、key、模型、API 种类），网络、名字与颜色、只有 Claude Code / Codex 有的项、终端。`Default` 也能写地址和 key（profiles-v0 §3.6），`Save` 在改了东西之后才亮。
+- `Profiles`、`Add-Ons` 两个侧栏页没有了；清单和向导里的按钮直接打开那个 agent 的页。别的节点的 Add-Ons 仍只能在它自己那台上管。
+- 新页面的文字全用英文（用户 #4061）；服务、节点与系统返回的中文说明经 `SettingsSaid` 映成英文，原话保留在悬停 tooltip 里（#4933）。
+- 代码：`AgentSwitchMacCore/Agents/AgentPages.swift`（页的层级、列表行）、`AgentSwitchMacCore/Agents/SettingsSaid.swift`（英文报错映射）、`AgentSwitchMac/AgentSettings/`、`packages/daemon/src/profiles/health.ts`（健康检查按 `apiRev` 防旧 key 结果覆盖新 key）。
+- **验证**：Mac `swift test` 全量通过（含 `SettingsSaidTests` 与 `AgentSettingsStateTests`）、`swift build -c release` 通过；daemon `profileHealth.test.ts`、`profiles.test.ts` 与 `tsc --noEmit` 通过。在独立沙盒（`HOME`/`TMPDIR` 隔离、假中转 `127.0.0.1:48419`、编造 key）的真实测试包中，分别跑过 **Pixel** 与 **Classic** 双主题：Agents 列表与各 agent（Claude Code / Codex / OpenCode / pi / Grok / Antigravity）页、Bypass 自动放行开关（Claude Code › Options）、Default 切 API Key（坏地址网页/不可达/401 拒 key/自动补 `/v1` 与 3 模型健康检查）及切回 Agent's Own 确认删 key、Proxy / Session Key / `auth.json` / Install Version / Add-Ons / Delete Version / Clean Up / Restart Service / Reset Identity / Delete Profile（含真删临时配置）、`pi` 与 ACP 离线安装 `.jobError` 整行英文与 tooltip 原文、General 下拉与右键菜单。**未覆盖**：真机联网更新/安装真实 agent、另一在线节点切换与远端操作、真实有终端运行中的 `Continue Terminals As` 与 Codex 旧未隔离配置 `Make Independent`、409 并发冲突实跑（仅单测）、已安装 Add-Ons 的 chip 菜单（沙盒空库）。

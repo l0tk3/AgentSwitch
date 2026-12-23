@@ -60,7 +60,7 @@ struct CodexAuthSheet: View {
             TextEditor(text: $content).font(.system(.body, design: .monospaced))
                 .frame(height: 230).border(Color.secondary.opacity(0.3))
                 .accessibilityLabel("auth.json content")
-            if let problem { Text(problem).foregroundStyle(.red).font(.callout) }
+            if let problem { SaidText(problem).foregroundStyle(.red).font(.callout) }
             HStack {
                 Button("Cancel") { content = ""; dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
                 Spacer()
@@ -115,7 +115,7 @@ struct CodexIsolateSheet: View {
             } else {
                 ProgressView().controlSize(.small)
             }
-            if let problem { Text(problem).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true) }
+            if let problem { SaidText(problem).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
@@ -196,7 +196,7 @@ struct ProfileProxySheet: View {
                 if let exit { LabeledContent("Exit") { Text(exit.text).monospacedDigit().textSelection(.enabled) } }
             }
             .formStyle(.columns)
-            if let said = draft.split().problem ?? problem { Text(said).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if let said = draft.split().problem ?? problem { SaidText(said).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             if profile.direct != nil { directRules }
             HStack {
                 Button("No Proxy") { apply(nil) }.disabled(busy || profile.proxy == nil)
@@ -240,7 +240,7 @@ struct ProfileProxySheet: View {
             }
             .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor)))
-            if let said = directProblem { Text(said).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if let said = directProblem { SaidText(said).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
         }
     }
 
@@ -318,7 +318,7 @@ struct ProfileSessionKeySheet: View {
                 SecureField("Session Key", text: $key, prompt: Text(profile.hasSessionKey ? "Kept" : "sk-ant-sid…"))
             }
             .formStyle(.columns)
-            if let said = SessionKeyText.problem(key) ?? problem { Text(said).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if let said = SessionKeyText.problem(key) ?? problem { SaidText(said).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Button("Remove") { apply(nil) }.disabled(busy || !profile.hasSessionKey)
                 if busy { ProgressView().controlSize(.small) }
@@ -377,7 +377,7 @@ struct ProfileRenameSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Rename \(profile.name)").font(.headline)
             Form { TextField("Name", text: $name) }.formStyle(.columns)
-            if let problem { Text(problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if let problem { SaidText(problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
@@ -470,7 +470,7 @@ struct ProfileNewSheet: View {
                     }
                 }
             }
-            if let said = (byKey ? draft.problem(agent: agent.id) : nil) ?? problem { Text(said).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if let said = (byKey ? draft.problem(agent: agent.id) : nil) ?? problem { SaidText(said).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
@@ -493,7 +493,7 @@ struct ProfileNewSheet: View {
                 ProfileCopyChoices(options: options, selection: $copies)
                 if !copies.mcpServers.isEmpty { ProfileCopyMCPNote() }
             } else if let copyProblem {
-                Text(copyProblem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                SaidText(copyProblem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                 Button("Retry") { Task { await loadCopies() } }.disabled(loadingCopies)
             } else {
                 ProgressView().controlSize(.small)
@@ -551,6 +551,8 @@ struct ApiKeyFields: View {
     @State private var offered: [String]?
     @State private var listing = false
     @State private var listProblem: String?
+    /// It has a list, or keeps none: a model can be typed. False: it did not take the key, or is not there.
+    @State private var listFailed = false
     /// The address was corrected to the one the list came from (`/v1` added, user #836): said once, beside the list.
     @State private var corrected = false
     /// The address is being set from the answer: the change is not a new address to clear the list for.
@@ -611,7 +613,7 @@ struct ApiKeyFields: View {
                 modelField
                 if let offered, !offered.isEmpty {
                     Menu {
-                        ForEach(offered, id: \.self) { id in Button(id) { draft.model = id } }
+                        ForEach(offered, id: \.self) { id in Button(id) { draft.model = id } }.menuItemStyle()
                     } label: {
                         if look.isClassic || !inPlace { Image(systemName: "chevron.up.chevron.down") } else { PixelMenuLabel(icon: .chevronDown, size: NSSize(width: 22, height: 22)) }
                     }
@@ -621,7 +623,7 @@ struct ApiKeyFields: View {
                 Button(listing ? "Listing…" : "List Models", action: list).controlSize(.small).disabled(listing || !canList)
                     .help(agent.id == "agy" ? "Asks the address once with this key, and lists the model IDs Antigravity takes with a key" : "Asks the address once with this key which models it has. Nothing is generated")
             }
-            if let listProblem { Text(listProblem).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            if let listProblem { SaidText(listProblem).font(.caption).foregroundStyle(listFailed ? Color.failed : Color.secondary).fixedSize(horizontal: false, vertical: true) }
             else if let offered, !offered.isEmpty { Text("\(offered.count) Listed\(corrected ? " · /v1 Added" : "")").font(.caption).foregroundStyle(.secondary) }
         }
     }
@@ -643,7 +645,8 @@ struct ApiKeyFields: View {
                 if let to = answer.corrected, to != draft.cleanBaseUrl { settingAddress = true; self.draft.baseUrl = to; corrected = true }
                 offered = answer.models
                 listProblem = answer.problem
-            } catch { listProblem = (error as? DaemonError)?.reason ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
+                listFailed = answer.failed
+            } catch { listFailed = true; listProblem = (error as? DaemonError)?.reason ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
             listing = false
         }
     }

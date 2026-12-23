@@ -14,6 +14,8 @@ final class AgentSettingsState {
     private(set) var profiles: [String: AgentProfiles] = [:]
     private(set) var health: [String: ProfileHealth] = [:]
     private(set) var checkingHealth: Set<String> = []
+    /// Which asking a health answer is of, by profile: a late one is put over nothing newer.
+    private var healthRuns: [String: Int] = [:]
     /// Why the profiles could not be read; what went wrong with an agent's last change.
     private(set) var profilesProblem: String?
     private(set) var changeProblem: [String: String] = [:]
@@ -146,17 +148,27 @@ final class AgentSettingsState {
 
     static func healthKey(_ agent: String, _ id: String) -> String { "\(agent).\(id)" }
 
+    /// The profile pays another way now: what was found out before, or is being asked, is not about it.
+    func forgetHealth(_ agent: String, _ id: String) {
+        let key = Self.healthKey(agent, id)
+        health[key] = nil
+        checkingHealth.remove(key)
+        healthRuns[key, default: 0] += 1
+    }
+
     func checkHealth(_ agent: String, _ id: String, _ client: DaemonClient) {
         let node = node, key = Self.healthKey(agent, id)
         guard checkingHealth.insert(key).inserted else { return }
+        let run = healthRuns[key, default: 0] + 1
+        healthRuns[key] = run
         Task {
             do {
                 let got = try await client.checkProfileHealth(agent: agent, id: id)
-                guard self.node == node else { return }
+                guard self.node == node, healthRuns[key] == run else { return }
                 health[key] = got
                 changeProblem[agent] = nil
-            } catch { if self.node == node { changeProblem[agent] = Self.why(error) } }
-            if self.node == node { checkingHealth.remove(key) }
+            } catch { if self.node == node, healthRuns[key] == run { changeProblem[agent] = Self.why(error) } }
+            if self.node == node, healthRuns[key] == run { checkingHealth.remove(key) }
         }
     }
 

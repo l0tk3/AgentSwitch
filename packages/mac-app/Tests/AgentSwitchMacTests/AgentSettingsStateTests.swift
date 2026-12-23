@@ -6,6 +6,8 @@ import XCTest
 private actor Service: HTTPTransport {
     var names: [String]
     private var holding = false
+    /// Health checks asked for.
+    private var asked = 0
     private var waiting: [CheckedContinuation<Void, Never>] = []
     init(_ names: [String]) { self.names = names }
 
@@ -21,6 +23,12 @@ private actor Service: HTTPTransport {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         func reply(_ data: Data, _ status: Int = 200) -> (Data, HTTPURLResponse) { (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!) }
         if request.url?.path == "/profiles/health" { return reply(Data(#"{"health":{}}"#.utf8)) }
+        if request.url?.lastPathComponent == "health" {
+            asked += 1
+            let n = asked
+            if holding { await withCheckedContinuation { waiting.append($0) } }
+            return reply(Data(#"{"status":"healthy","checkedAt":1,"message":"answer \#(n)","windows":[]}"#.utf8))
+        }
         if request.httpMethod == "DELETE" {
             let id = request.url!.lastPathComponent
             guard names.contains(id) else { return reply(Data(#"{"error":"no such profile"}"#.utf8), 404) }
@@ -75,6 +83,23 @@ final class AgentSettingsStateTests: XCTestCase {
         XCTAssertEqual(state.backTitle, "pi")
         await state.change("pi", client) { try await $0.deleteProfile(agent: "pi", id: "old") }.value
         XCTAssertEqual(state.place, .agent("pi"))
+    }
+
+    func testAHealthAnswerOfTheKeyBeforeIsNotPutOverTheNewOnes() async throws {
+        let service = Service(["default"]), client = DaemonClient(port: 1, transport: service), state = AgentSettingsState()
+        await state.loadProfiles(client)
+        await service.hold()
+        state.checkHealth("pi", "default", client)
+        try await untilWaiting(service)
+        // Another key saved meanwhile, and asked about.
+        state.forgetHealth("pi", "default")
+        state.checkHealth("pi", "default", client)
+        await service.letGo()
+        for _ in 0..<400 where !state.checkingHealth.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(state.health["pi.default"]?.message, "answer 2")
+        state.forgetHealth("pi", "default")
+        XCTAssertNil(state.health["pi.default"])
     }
 
     func testAChangeThatWasRefusedIsSaidAndGoneFromTheNextPage() async {

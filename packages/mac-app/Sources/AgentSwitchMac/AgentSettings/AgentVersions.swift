@@ -57,6 +57,7 @@ struct AgentVersionSection: View {
                     Spacer(minLength: 12)
                     JobProgress(job: job)
                 }
+                .jobError(job.error)
                 .padding(.vertical, 2)
             }
             if let note { Text(note).settingsDetail().fixedSize(horizontal: false, vertical: true) }
@@ -104,7 +105,7 @@ struct AgentExtraSection: View {
                     }
                     Text(detail).font(.caption.monospaced()).foregroundStyle(extra.installed ? .secondary : .tertiary)
                         .lineLimit(1).truncationMode(.middle).help(extra.binary ?? extra.command)
-                    if let problem = extra.problem { Text(problem).font(.caption).foregroundStyle(Color.waiting) }
+                    if let problem = extra.problem { SaidText(problem).font(.caption).foregroundStyle(Color.waiting) }
                 }
                 Spacer(minLength: 12)
                 if let job {
@@ -122,9 +123,21 @@ struct AgentExtraSection: View {
                     }
                 }
             }
+            .jobError(job?.error)
             .padding(.vertical, 2)
         } header: {
             SectionLabel("Version")
+        }
+    }
+}
+
+private extension View {
+    /// Why the row's job stopped, on a line of its own under it, as wide as the row: beside the buttons it had room for
+    /// a few words.
+    func jobError(_ error: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            self
+            if let error { SaidText(error).font(.caption).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
         }
     }
 }
@@ -136,10 +149,8 @@ private struct ExtraJobProgress: View {
     let job: AgentExtraJob
 
     var body: some View {
-        if let error = job.error {
+        if job.failed {
             HStack(spacing: 8) {
-                Text(error).font(.caption).foregroundStyle(Color.failed).lineLimit(3).multilineTextAlignment(.trailing)
-                    .frame(maxWidth: 280, alignment: .trailing).textSelection(.enabled)
                 if act.local { Button("Show Log") { NSWorkspace.shared.open(model.agentExtraLogFile(job.id)) }.controlSize(.small) }
                 Button("OK") { act.run(AgentsAction(.dismiss, extra: job.id)) }.controlSize(.small)
             }
@@ -213,6 +224,7 @@ private struct InstallRow: View {
                 }
             }
         }
+        .jobError(job?.error)
         .padding(.vertical, 2)
     }
 }
@@ -244,6 +256,7 @@ private struct MissingRow: View {
                 Button(available.map { "Install \($0)" } ?? "Install", action: install).controlSize(.small).disabled(busy)
             }
         }
+        .jobError(job?.error)
         .padding(.vertical, 2)
     }
 }
@@ -258,10 +271,8 @@ private struct JobProgress: View {
     let job: AgentJob
 
     var body: some View {
-        if let error = job.error {
+        if job.failed {
             HStack(spacing: 8) {
-                Text(error).font(.caption).foregroundStyle(Color.failed).lineLimit(3).multilineTextAlignment(.trailing)
-                    .frame(maxWidth: 280, alignment: .trailing).textSelection(.enabled)
                 // The log is a file on the Mac the job ran on.
                 if act.local { Button("Show Log") { NSWorkspace.shared.open(model.agentLogFile(job.agent)) }.controlSize(.small) }
                 Button("OK") { act.run(AgentsAction(.dismiss, agent: job.agent)) }.controlSize(.small)

@@ -155,6 +155,11 @@ public enum ProfileModelsAnswer: Decodable, Equatable, Sendable {
     /// The address to use instead of the one asked (`/v1` added), when the service found the list there.
     public var corrected: String? { if case .models(_, let to) = self { return to }; return nil }
 
+    /// It would not work as typed: not an API, the key refused, an error, or not there.
+    public var failed: Bool {
+        switch self { case .models, .unlisted: false; case .page, .refused, .status, .unreachable: true }
+    }
+
     /// What the sheet says when there is no list.
     public var problem: String? {
         switch self {
@@ -163,7 +168,7 @@ public enum ProfileModelsAnswer: Decodable, Equatable, Sendable {
         case .refused(let code): "The address refused this API key (\(code))"
         case .unlisted: "This address lists no models. You can type one"
         case .status(let code): "The address answered \(code) and listed no models"
-        case .unreachable(let why): why.isEmpty ? "Couldn’t reach this address" : "Couldn’t reach this address: \(why)"
+        case .unreachable(let why): why.isEmpty || why == "fetch failed" ? "Couldn’t reach this address" : "Couldn’t reach this address: \(why)"
         }
     }
 }

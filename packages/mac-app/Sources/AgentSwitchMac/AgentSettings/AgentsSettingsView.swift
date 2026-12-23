@@ -24,7 +24,7 @@ struct AgentsSettingsView: View {
                 if let profile = state.profile(agent, id), let list = state.profiles[agent] {
                     ProfilePage(state: state, agent: .named(agent), list: list, profile: profile)
                 } else if let problem = state.profilesProblem {
-                    EmptyPage(title: "Profile: Unavailable", symbol: "exclamationmark.triangle", message: problem) {
+                    EmptyPage(title: "Profile: Unavailable", symbol: "exclamationmark.triangle", message: SettingsSaid(problem).text) {
                         Button("Retry") { Task { await state.loadProfiles(model.client(on: state.node)) } }
                     }
                 } else {

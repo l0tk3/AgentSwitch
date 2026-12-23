@@ -23,7 +23,7 @@ It is still a terminal of the service's: the same list, status, simple view, car
 | Held back | None now (`ACP_UNFINISHED` is empty; `needs: "later"` for one put back there). Claude Code and pi were, until what holds their protected paths on their own screens was carried over: Claude Code's deny rules and PreToolUse hook (handed to it by the adapter), pi's extension. |
 | Who may change it | The Mac, and another paired node. A phone reads it and gets 403 on a change or an install. |
 | Not over ACP even when on | A fork, and a sign-in terminal: ACP has neither; they open the agent's own screen. |
-| Mac | Settings › Agents › New Sessions Use ACP (`AcpSection.swift`). |
+| Mac | Settings › Agents › the agent › Options (`AcpRow` in `AcpSection.swift`). |
 
 ## The adapters
 

@@ -17,7 +17,7 @@ struct AddonsView: View {
     @State private var search = ""
     @State private var open: Set<String> = []
     @State private var problem: String?
-    @State private var note: String?
+    @State private var note: SettingsSaid?
     @State private var busy = false
     @State private var installing = false
     @State private var copying: ProfileAddon?
@@ -39,7 +39,7 @@ struct AddonsView: View {
                     }
                 .background(look.isClassic ? Color.clear : Look.ground)
             } else if let problem {
-                EmptyPage(title: "Add-Ons: Unavailable", symbol: "exclamationmark.triangle", message: problem) {
+                EmptyPage(title: "Add-Ons: Unavailable", symbol: "exclamationmark.triangle", message: SettingsSaid(problem).text) {
                     Button("Retry") { Task { await load() } }
                 }
             } else {
@@ -185,9 +185,9 @@ struct AddonsView: View {
         return scope.count > 5 ? "\(names) +\(scope.count - 5)" : names
     }
 
-    private func noteLine(_ text: String) -> some View {
+    private func noteLine(_ said: SettingsSaid) -> some View {
         HStack(spacing: 8) {
-            Text(text).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
+            SaidText(said).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
             Spacer()
             Button("Dismiss") { note = nil }.buttonStyle(.link).controlSize(.small)
         }
@@ -344,6 +344,7 @@ struct AddonsView: View {
     /// One profile's state of an add-on, with what can be done about it there.
     private func chip(_ item: ProfileAddon, profile id: String, held: ProfileAddon?, from: String?) -> some View {
         Menu {
+            Group {
             if let held {
                 if held.shared && !canSwitch(held) { Text("Shares Default’s") }
                 if canSwitch(held) {
@@ -359,6 +360,8 @@ struct AddonsView: View {
             } else {
                 Button("Show \(name(id))") { selected = [id] }
             }
+            }
+            .menuItemStyle()
         } label: {
             HStack(spacing: 5) {
                 if let held { Circle().fill(held.shared ? Color.orange : held.isOn ? Color.green : Color.secondary).frame(width: 6, height: 6) }
@@ -392,7 +395,7 @@ struct AddonsView: View {
         let client = model.client
         Task {
             do { note = AddonWords.summary(try await work(client), done: done, name: name) }
-            catch { note = (error as? DaemonError)?.reason ?? error.localizedDescription }
+            catch { note = SettingsSaid((error as? DaemonError)?.reason ?? error.localizedDescription) }
             await load()
             busy = false
         }
@@ -527,7 +530,7 @@ struct AddonInstallSheet: View {
                 .font(.system(size: 12, design: .monospaced)).lineLimit(2...4).textFieldStyle(.roundedBorder).disabled(busy || results != nil)
             AddonTargets(profiles: profiles, blocked: blocked, notes: notes, targets: $targets, preselection: preselected)
                 .disabled(busy || results != nil)
-            if let problem { Text(problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if let problem { SaidText(problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()

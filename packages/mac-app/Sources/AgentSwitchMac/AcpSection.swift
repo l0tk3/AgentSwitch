@@ -44,7 +44,7 @@ struct AcpRow: View {
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(Self.title).mono12()
-                if let why = failed[id] ?? agent.error { Text(why).font(.caption).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true) }
+                if let why = failed[id] ?? agent.error { SaidText(why).font(.caption).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true) }
                 else { Text(caption(agent)).settingsDetail() }
             }
             Spacer(minLength: 12)

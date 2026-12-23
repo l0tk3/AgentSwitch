@@ -129,6 +129,7 @@ struct FlowLayout: Layout {
 /// pressed — a colour set by hand does not dim by itself.
 struct SettingsDeleteButton: View {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.interfaceLook) private var look
     let title: String
     let action: () -> Void
 
@@ -138,7 +139,14 @@ struct SettingsDeleteButton: View {
     }
 
     var body: some View {
-        Button(role: .destructive, action: action) { Text(title).foregroundStyle(Color.failed.opacity(isEnabled ? 1 : 0.4)) }
+        // No `role: .destructive` on the trigger button that opens a confirmation dialog: on macOS 27 SwiftUI drops
+        // clicks on `Button(role: .destructive)` under a custom `ButtonStyle` (Pixel mode). The destructive role stays
+        // on the confirm action inside `.confirmationDialog`.
+        if look.isClassic {
+            Button(action: action) { Text(title).foregroundStyle(Color.failed.opacity(isEnabled ? 1 : 0.4)) }
+        } else {
+            Button(title, action: action).buttonStyle(PixelSettingsButtonStyle(destructive: true))
+        }
     }
 }
 

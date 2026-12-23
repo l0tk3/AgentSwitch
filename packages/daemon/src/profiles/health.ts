@@ -5,24 +5,26 @@ type Window = { readonly label: string; readonly usedPercent: number; readonly r
 
 export type ProfileHealth = { status: "healthy" | "warning" | "unhealthy" | "unknown"; checkedAt: number; message: string; windows: Window[] };
 export class ProfileHealthChecks {
-  private readonly results = new Map<string, ProfileHealth>();
+  /** With how the profile paid as it was checked (`apiRev`): a result of another key or address is not told any more. */
+  private readonly results = new Map<string, { readonly rev: number; readonly value: ProfileHealth }>();
   private readonly pending = new Map<string, Promise<ProfileHealth>>();
   constructor(private readonly store: ProfileStore, private readonly apiKeys: ApiKeys,
     private readonly subscription: (agent: ProfileAgent, id: string, signal: AbortSignal) => Promise<Omit<ProfileHealth, "checkedAt">>) {}
 
   current(): Record<string, ProfileHealth> {
-    return Object.fromEntries([...this.results].filter(([key]) => {
-      const at = key.lastIndexOf(".");
-      return this.store.all()[key.slice(0, at) as ProfileAgent]?.profiles.some((p) => p.id === key.slice(at + 1));
-    }));
+    const all = this.store.all();
+    return Object.fromEntries([...this.results].filter(([key, { rev }]) => {
+      const at = key.lastIndexOf("."), agent = key.slice(0, at) as ProfileAgent, id = key.slice(at + 1);
+      return rev === this.store.apiRev(agent, id) && all[agent]?.profiles.some((p) => p.id === id);
+    }).map(([key, { value }]) => [key, value]));
   }
 
   check(agent: ProfileAgent, id: string): Promise<ProfileHealth> {
     if (!this.store.all()[agent].profiles.some((p) => p.id === id)) throw new ProfileError("not_found", "no such profile");
-    const key = `${agent}.${id}`, pending = this.pending.get(key);
+    const key = `${agent}.${id}`, rev = this.store.apiRev(agent, id), asked = `${key}#${rev}`, pending = this.pending.get(asked);
     if (pending) return pending;
-    const run = this.read(agent, id).then((value) => { this.results.set(key, value); return value; }).finally(() => this.pending.delete(key));
-    this.pending.set(key, run);
+    const run = this.read(agent, id).then((value) => { if (rev === this.store.apiRev(agent, id)) this.results.set(key, { rev, value }); return value; }).finally(() => this.pending.delete(asked));
+    this.pending.set(asked, run);
     return run;
   }
 

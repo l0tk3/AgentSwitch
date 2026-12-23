@@ -83,11 +83,12 @@ public enum AddonWords {
         ["claude-code": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "pi", "grok": "Grok", "agy": "agy"][id] ?? id
     }
     /// `Installed in 3 profiles` / `2 of 3: work: <why>`.
-    public static func summary(_ results: [AddonResult], done: String, name: (String) -> String) -> String {
+    public static func summary(_ results: [AddonResult], done: String, name: (String) -> String) -> SettingsSaid {
         let failed = results.filter { !$0.ok }
-        if failed.isEmpty { return "\(done) in \(results.count) \(results.count == 1 ? "profile" : "profiles")" }
+        if failed.isEmpty { return SettingsSaid(text: "\(done) in \(results.count) \(results.count == 1 ? "profile" : "profiles")") }
         let first = failed[0]
-        return "\(results.count - failed.count) of \(results.count) · \(name(first.profile)): \(first.said)"
+        let said = SettingsSaid(first.said)
+        return SettingsSaid(text: "\(results.count - failed.count) of \(results.count) · \(name(first.profile)): \(said.text)", original: said.original)
     }
 }
 

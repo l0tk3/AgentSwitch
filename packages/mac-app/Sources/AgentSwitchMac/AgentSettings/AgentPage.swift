@@ -11,11 +11,11 @@ struct AgentPage: View {
     @State private var naming = false
     /// A profile whose copies of `Default`'s are being changed (docs/profiles-v0.md §3.8).
     @State private var copying: AgentProfile?
-    /// The install asked to be deleted, whether the old versions were asked to be cleared, a version being named.
-    @State private var deleting: AgentInstall?
-    @State private var cleaning = false
+    /// The question waiting for a yes: only one `.confirmationDialog` on the page, outside `Form` (of several chained on
+    /// one view SwiftUI keeps only the last, and one inside a section's subviews is dropped by `PixelSettingsFormStyle`).
+    private enum Question { case restart, delete(AgentInstall), clean }
+    @State private var question: Question?
     @State private var pinning = false
-    @State private var confirmRestart = false
 
     var body: some View {
         let board = state.board(model), list = state.profiles[agent.id]
@@ -24,8 +24,8 @@ struct AgentPage: View {
             profiles(list)
             AgentAddonsSection(state: state, agent: agent, copy: { copying = $0 })
             if let report = board.agents.first(where: { $0.agent.rawValue == agent.id }) {
-                AgentVersionSection(board: board, report: report, delete: { deleting = $0 }, clean: { cleaning = true }, pin: { pinning = true },
-                                    restart: { confirmRestart = true })
+                AgentVersionSection(board: board, report: report, delete: { question = .delete($0) }, clean: { question = .clean }, pin: { pinning = true },
+                                    restart: { question = .restart })
             } else if let extra = board.extras?.first(where: { $0.id == agent.id }) {
                 AgentExtraSection(extra: extra, job: board.extraJobs?[extra.id]) { state.act(AgentsAction(.update, extra: extra.id), model) }
             }
@@ -50,16 +50,17 @@ struct AgentPage: View {
                 }
             }
         }
-        .restartService(isPresented: $confirmRestart)
-        .confirmationDialog(deleteQuestion(board)?.title ?? "", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { install in
-            Button(install.source == .stable ? "Uninstall" : "Delete", role: .destructive) { state.act(AgentsAction(.delete, agent: install.agent, key: install.key), model) }
+        .confirmationDialog(questionCopy(board)?.title ?? "", isPresented: Binding(get: { question != nil }, set: { if !$0 { question = nil } }), presenting: question) { asked in
+            switch asked {
+            case .restart:
+                Button("Restart Service") { state.act(AgentsAction(.restart), model) }
+            case .delete(let install):
+                Button(install.source == .stable ? "Uninstall" : "Delete", role: .destructive) { state.act(AgentsAction(.delete, agent: install.agent, key: install.key), model) }
+            case .clean:
+                Button("Clean Up", role: .destructive) { state.act(AgentsAction(.clean, agent: AgentCLI(rawValue: agent.id)), model) }
+            }
         } message: { _ in
-            Text(deleteQuestion(board)?.message ?? "")
-        }
-        .confirmationDialog(cleanQuestion(board)?.title ?? "", isPresented: $cleaning) {
-            Button("Clean Up", role: .destructive) { state.act(AgentsAction(.clean, agent: AgentCLI(rawValue: agent.id)), model) }
-        } message: {
-            Text(cleanQuestion(board)?.message ?? "")
+            Text(questionCopy(board)?.message ?? "")
         }
         // Read again whenever the window is seen again: it may have been changed from another node.
         .modifier(BypassAllowReading(on: agent.isClaude))
@@ -72,7 +73,7 @@ struct AgentPage: View {
             if let list {
                 ForEach(list.profiles) { profile in
                     Button { state.go(.profile(agent: agent.id, id: profile.id)) } label: { row(profile) }.buttonStyle(.plain)
-                        .contextMenu { Button("Copy Name") { copy(profile.name) }; if let account = profile.account { Button("Copy Account") { copy(account) } } }
+                        .contextMenu { Group { Button("Copy Name") { copy(profile.name) }; if let account = profile.account { Button("Copy Account") { copy(account) } } }.menuItemStyle() }
                 }
                 if list.creatable { Button("New Profile…") { naming = true } }
             } else if state.profilesProblem == nil {
@@ -105,9 +106,23 @@ struct AgentPage: View {
 
     // MARK: the questions
 
+    /// What the dialog asks: restart, deleting an install, or cleaning old versions.
+    private func questionCopy(_ board: AgentsBoard) -> (title: String, message: String)? {
+        switch question {
+        case .restart:
+            return ("Restart the Service?", "AgentSwitch uses the newly chosen version after the restart. Running tasks and open terminals are interrupted.")
+        case .delete(let install):
+            return deleteQuestion(board, install)
+        case .clean:
+            return cleanQuestion(board)
+        case nil:
+            return nil
+        }
+    }
+
     /// What the dialog asks about the install being deleted: is it the one in use, and what is used after it.
-    private func deleteQuestion(_ board: AgentsBoard) -> (title: String, message: String)? {
-        guard let install = deleting, let report = board.agents.first(where: { $0.agent == install.agent }) else { return nil }
+    private func deleteQuestion(_ board: AgentsBoard, _ install: AgentInstall) -> (title: String, message: String)? {
+        guard let report = board.agents.first(where: { $0.agent == install.agent }) else { return nil }
         let inUse = board.inUse(report)?.key == install.key
         var without = report
         without.installs.removeAll { $0.key == install.key }
@@ -142,7 +157,7 @@ private struct AgentAddonsSection: View {
                 // The service passes no other node's on yet.
                 SettingsActionRow("Skills, MCP Servers and More", "Only This Mac’s can be managed here") { EmptyView() }
             } else {
-                SettingsActionRow(addons.map { $0.kinds.map(AddonWords.kind).joined(separator: ", ") } ?? "Add-Ons", problem ?? addons.map(count) ?? "Checking") {
+                SettingsActionRow(addons.map { $0.kinds.map(AddonWords.kind).joined(separator: ", ") } ?? "Add-Ons", problem.map { SettingsSaid($0).text } ?? addons.map(count) ?? "Checking") {
                     Button("Manage…") { state.go(.addons(agent.id)) }
                 }
             }
