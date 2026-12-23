@@ -251,15 +251,18 @@ public struct ProfileChoices: Decodable, Sendable, Hashable {
     /// More than `Default` can be made for this agent, and how each new one may sign in (`subscription`, `api`).
     public let creatable: Bool
     public let kinds: [String]
+    /// `Default` can switch between account sign-in and paying by an API Key (audit #16).
+    public let defaultKey: Bool?
 
-    public init(current: String, profiles: [ProfileChoice], creatable: Bool = false, kinds: [String] = []) {
+    public init(current: String, profiles: [ProfileChoice], creatable: Bool = false, kinds: [String] = [], defaultKey: Bool? = nil) {
         self.current = current
         self.profiles = profiles
         self.creatable = creatable
         self.kinds = kinds
+        self.defaultKey = defaultKey
     }
 
-    private enum CodingKeys: String, CodingKey { case current, profiles, creatable, kinds }
+    private enum CodingKeys: String, CodingKey { case current, profiles, creatable, kinds, defaultKey }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -267,6 +270,7 @@ public struct ProfileChoices: Decodable, Sendable, Hashable {
         profiles = try c.decode([ProfileChoice].self, forKey: .profiles)
         creatable = (try? c.decodeIfPresent(Bool.self, forKey: .creatable)) == true
         kinds = (try? c.decodeIfPresent([String].self, forKey: .kinds)).flatMap { $0 } ?? []
+        defaultKey = (try? c.decodeIfPresent(Bool.self, forKey: .defaultKey)).flatMap { $0 }
     }
 
     /// There is something to choose between: more than the Mac's own.

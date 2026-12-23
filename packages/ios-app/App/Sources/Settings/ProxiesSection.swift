@@ -5,13 +5,13 @@ import SwiftUI
 enum ProxyTarget: Hashable {
     /// The browser everything shares.
     case browser
-    /// One of an agent's profiles (never the Mac's own, which has no proxy of its own).
+    /// One of an agent's profiles (including Default, audit #15).
     case profile(agent: String, profile: ProfileChoice)
 
     var title: String {
         switch self {
         case .browser: return "Browser"
-        case .profile(_, let profile): return profile.name
+        case .profile(let agent, let profile): return profile.isDefault ? "\(ModelName.harness(agent)) · \(profile.name)" : profile.name
         }
     }
 }
@@ -30,9 +30,11 @@ struct ProxiesOverview: Equatable {
     var browser: BrowserProxyState?
     var profiles: [String: ProfileChoices] = [:]
 
-    /// Every profile that is not the Mac's own, agents in a fixed order.
+    /// Every profile (including Default, audit #15), agents in a fixed order.
     var owned: [Owned] {
-        profiles.keys.sorted().flatMap { agent in (profiles[agent]?.profiles ?? []).filter { !$0.isDefault }.map { Owned(agent: agent, profile: $0) } }
+        let fixed = ["claude-code", "codex", "opencode", "pi", "grok", "agy"]
+        let ordered = fixed.filter { profiles[$0] != nil } + profiles.keys.filter { !fixed.contains($0) }.sorted()
+        return ordered.flatMap { agent in (profiles[agent]?.profiles ?? []).map { Owned(agent: agent, profile: $0) } }
     }
 
     var isEmpty: Bool { clash == nil && browser == nil && owned.isEmpty }
@@ -68,7 +70,7 @@ struct ProxiesSection: View {
                 NavigationLink(value: SettingsRoute.proxy(.profile(agent: item.agent, profile: item.profile))) {
                     HStack(spacing: Theme.Space.s) {
                         if let color = item.profile.color { ProfileDot(color: color) }
-                        Text(item.profile.name).lineLimit(1)
+                        Text(item.profile.isDefault ? "\(ModelName.harness(item.agent)) · \(item.profile.name)" : item.profile.name).lineLimit(1)
                         Spacer(minLength: Theme.Space.s)
                         Text(item.profile.way).mono(13).foregroundStyle(.secondary).lineLimit(1)
                     }

@@ -347,13 +347,17 @@ enum DemoData {
     /// profiles had folders of their own.
     static var profiles: [String: ProfileChoices] {
         var all = proxyProfiles
-        all["claude-code"] = ProfileChoices(current: all["claude-code"]!.current, profiles: all["claude-code"]!.profiles, creatable: true, kinds: ["subscription", "api"])
+        all["claude-code"] = ProfileChoices(current: all["claude-code"]!.current, profiles: all["claude-code"]!.profiles, creatable: true, kinds: ["subscription", "api"], defaultKey: true)
         all["codex"] = ProfileChoices(current: "default", profiles: [
             ProfileChoice(id: "default", name: "Default", account: "me@example.com"),
             ProfileChoice(id: "c0dex00001", name: "relay", color: .sand, paysByKey: true, isolated: true, baseUrl: "https://relay.example/v1", model: "gpt-daybreak-blue-latest"),
             ProfileChoice(id: "c0dex00002", name: "team", account: "team@example.com", color: .orchid),
-        ], creatable: true, kinds: ["subscription", "api"])
+        ], creatable: true, kinds: ["subscription", "api"], defaultKey: true)
         all["grok"] = ProfileChoices(current: "default", profiles: [ProfileChoice(id: "default", name: "Default")], creatable: true, kinds: ["subscription"])
+        all["agy"] = ProfileChoices(current: "default", profiles: [
+            ProfileChoice(id: "default", name: "Default", account: "me@example.com"),
+            ProfileChoice(id: "agykey0001", name: "gemini-key", color: .mint, paysByKey: true, model: "gemini-4-neon-high"),
+        ], creatable: true, kinds: ["api"], defaultKey: true)
         return all
     }
 

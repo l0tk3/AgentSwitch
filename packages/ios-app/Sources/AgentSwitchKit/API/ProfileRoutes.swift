@@ -36,6 +36,18 @@ extension AgentSwitchAPI {
         return (try await send("PUT", ["profiles", agent, id, "api"], body: Body(key: key, baseUrl: baseUrl, model: model), timeout: 60) as AgentsReply).agents
     }
 
+    /// Switch `Default` from API Key back to account sign-in (`PUT /profiles/:agent/default/api`, `{"off": true}`, audit #16).
+    public func clearDefaultApi(agent: String) async throws -> [String: ProfileChoices] {
+        (try await send("PUT", ["profiles", agent, "default", "api"], body: ["off": true], timeout: 60) as AgentsReply).agents
+    }
+
+    /// The models to choose from for a key (`POST /profiles/models`, audit #16): `key` is a ciphertext just sealed via
+    /// `vaultSeal`, or nil to ask using the key kept on profile `id`.
+    public func profileModels(agent: String, id: String?, key: String?, baseUrl: String?) async throws -> ProfileModelsAnswer {
+        struct Body: Encodable { let agent: String; let profile: String?; let key: String?; let baseUrl: String? }
+        return try await send("POST", ["profiles", "models"], body: Body(agent: agent, profile: key == nil ? id : nil, key: key, baseUrl: baseUrl), timeout: 30)
+    }
+
     public func deleteProfile(agent: String, id: String) async throws -> [String: ProfileChoices] {
         (try await perform("DELETE", ["profiles", agent, id], query: [], body: nil) as AgentsReply).agents
     }
@@ -144,6 +156,57 @@ public struct ProfileAddons: Decodable, Sendable, Hashable {
     public static func title(_ kind: String) -> String {
         ["mcp": "MCP Servers", "skills": "Skills", "plugins": "Plugins", "agents": "Agents", "commands": "Commands", "prompts": "Prompts",
          "rules": "Rules", "extensions": "Extensions", "workflows": "Workflows"][kind] ?? kind
+    }
+}
+
+/// What `POST /profiles/models` said: the models to choose from, or why there are none (aligned with Mac `ProfileModelsAnswer`, audit #16).
+public enum ProfileModelsAnswer: Decodable, Sendable, Hashable {
+    /// `corrected`: the address the list came from when it differs from what was typed (e.g. `/v1` added).
+    case models([String], corrected: String? = nil)
+    case page
+    case refused(Int)
+    case unlisted
+    case status(Int)
+    case unreachable(String)
+
+    private enum CodingKeys: String, CodingKey { case models, refused, unlisted, status, unreachable, page, baseUrl }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let list = try? c.decode([String].self, forKey: .models) {
+            self = .models(list.filter { !$0.isEmpty }, corrected: try? c.decodeIfPresent(String.self, forKey: .baseUrl))
+        } else if (try? c.decode(Bool.self, forKey: .page)) == true {
+            self = .page
+        } else if let code = try? c.decode(Int.self, forKey: .refused) {
+            self = .refused(code)
+        } else if (try? c.decode(Bool.self, forKey: .unlisted)) == true {
+            self = .unlisted
+        } else if let code = try? c.decode(Int.self, forKey: .status) {
+            self = .status(code)
+        } else {
+            self = .unreachable((try? c.decode(String.self, forKey: .unreachable)) ?? "")
+        }
+    }
+
+    public var models: [String]? { if case .models(let list, _) = self, !list.isEmpty { return list }; return nil }
+    public var corrected: String? { if case .models(_, let to) = self { return to }; return nil }
+
+    public var failed: Bool {
+        switch self {
+        case .models, .unlisted: false
+        case .page, .refused, .status, .unreachable: true
+        }
+    }
+
+    public var problem: String? {
+        switch self {
+        case .models(let list, _): list.isEmpty ? "This address lists no models. You can type one" : nil
+        case .page: "This address answers with a web page, not an API. Check it (OpenAI-style addresses usually end in /v1)"
+        case .refused(let code): "The address refused this API key (\(code))"
+        case .unlisted: "This address lists no models. You can type one"
+        case .status(let code): "The address answered \(code) and listed no models"
+        case .unreachable(let why): why.isEmpty || why == "fetch failed" ? "Couldn’t reach this address" : "Couldn’t reach this address: \(why)"
+        }
     }
 }
 

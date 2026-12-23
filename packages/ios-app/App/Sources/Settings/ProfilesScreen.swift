@@ -117,11 +117,19 @@ struct ProfileDetailView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var confirmDelete = false
+    @State private var confirmOwn = false
+    @State private var choosingKey = false
     @State private var isolating = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.interfaceLook) private var look
 
     private var list: ProfileChoices? { all[agent] }
     private var profile: ProfileChoice? { list?.profiles.first { $0.id == id } }
+    private var byKey: Bool { profile?.paysByKey == true || choosingKey }
+    private var canSaveApi: Bool {
+        guard !busy, let profile else { return false }
+        return profile.paysByKey || !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         LookForm {
@@ -149,27 +157,34 @@ struct ProfileDetailView: View {
                         if name.trimmingCharacters(in: .whitespaces) != profile.name { Button("Rename", action: rename).disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty) }
                     } header: { SectionLabel("Profile") }
                 }
-                if profile.paysByKey {
+                if profile.isDefault, list?.defaultKey == true {
                     Section {
-                        LabeledContent("Base URL") {
-                            TextField("Base URL", text: $baseUrl, prompt: Text("Vendor’s Own")).code(13).multilineTextAlignment(.trailing)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                        if look.isClassic {
+                            Picker("Sign In With", selection: Binding(get: { byKey }, set: { switchDefaultMode($0) })) {
+                                Text("Account").tag(false)
+                                Text("API Key").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .disabled(busy)
+                        } else {
+                            PixelSegmentedSwitch(
+                                options: [("Account", false), ("API Key", true)],
+                                selection: Binding(get: { byKey }, set: { switchDefaultMode($0) })
+                            )
+                            .disabled(busy)
                         }
-                        LabeledContent("Model") {
-                            TextField("Model", text: $modelName, prompt: Text("Default")).code(13).multilineTextAlignment(.trailing)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        }
-                        LabeledContent("API Key") {
-                            SecureField("API Key", text: $key, prompt: Text("Kept")).multilineTextAlignment(.trailing)
-                        }
-                        Button("Save") { saveApi() }.disabled(busy)
+                    } header: { SectionLabel("Sign-In") }
+                }
+                if byKey {
+                    Section {
+                        ProfileApiFields(agent: agent, kept: profile.paysByKey, profileID: profile.paysByKey ? id : nil, call: call,
+                                         baseUrl: $baseUrl, modelName: $modelName, key: $key)
+                        Button("Save") { saveApi() }.disabled(!canSaveApi)
                     } header: { SectionLabel("API Key") }
                 }
                 Section {
-                    if !profile.isDefault {
-                        NavigationLink(value: SettingsRoute.proxy(.profile(agent: agent, profile: profile))) {
-                            LabeledContent("Proxy") { Text(profile.way).mono(13).lineLimit(1) }
-                        }
+                    NavigationLink(value: SettingsRoute.proxy(.profile(agent: agent, profile: profile))) {
+                        LabeledContent("Proxy") { Text(profile.way).mono(13).lineLimit(1) }
                     }
                     NavigationLink(value: SettingsRoute.addons(agent: agent, id: id)) { Text("Add-Ons") }
                 }
@@ -188,6 +203,17 @@ struct ProfileDetailView: View {
         .refreshable { await load() }
         .confirmationDialog("删除「\(profile?.name ?? "")」？", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { run { try await $0.deleteProfile(agent: agent, id: id) } then: { all = $0; dismiss() } }
+        }
+        .confirmationDialog("切回账号登录？", isPresented: $confirmOwn, titleVisibility: .visible) {
+            Button("Switch to Account", role: .destructive) {
+                run { try await $0.clearDefaultApi(agent: agent) } then: {
+                    choosingKey = false
+                    key = ""
+                    show($0)
+                }
+            }
+        } message: {
+            Text("将清除已保存的 API Key，改回使用本机账号登录。")
         }
         .sheet(isPresented: $isolating) {
             CodexIsolateSheet(id: id, name: profile?.name ?? "", call: call) { all = $0 }
@@ -226,6 +252,18 @@ struct ProfileDetailView: View {
         run { try await $0.renameProfile(agent: agent, id: id, name: said) } then: { all = $0 }
     }
 
+    private func switchDefaultMode(_ wantKey: Bool) {
+        error = nil
+        if wantKey {
+            choosingKey = !(profile?.paysByKey == true)
+        } else if profile?.paysByKey == true {
+            confirmOwn = true
+        } else {
+            choosingKey = false
+            key = ""
+        }
+    }
+
     private func saveApi() {
         let typedKey = key.trimmingCharacters(in: .whitespacesAndNewlines), base = baseUrl.trimmingCharacters(in: .whitespaces), chosen = modelName.trimmingCharacters(in: .whitespaces)
         run { api in
@@ -233,6 +271,7 @@ struct ProfileDetailView: View {
             let sealed = typedKey.isEmpty ? nil : try await api.vaultSeal(typedKey)
             return try await api.setProfileApi(agent: agent, id: id, key: sealed, baseUrl: base.isEmpty ? nil : base, model: chosen.isEmpty ? nil : chosen)
         } then: {
+            choosingKey = false
             key = ""
             show($0)
         }
@@ -303,9 +342,8 @@ struct NewProfileSheet: View {
                 }
                 if byKey {
                     Section {
-                        SecureField("API Key", text: $key)
-                        TextField("Base URL", text: $baseUrl, prompt: Text("Vendor’s Own")).code(13).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                        TextField("Model", text: $modelName, prompt: Text("Default")).code(13).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        ProfileApiFields(agent: agent, kept: false, profileID: nil, call: call,
+                                         baseUrl: $baseUrl, modelName: $modelName, key: $key)
                     } header: { SectionLabel("API Key") }
                 }
                 if agent == "codex", !copyOptions.isEmpty {
@@ -351,6 +389,103 @@ struct NewProfileSheet: View {
             switch answer {
             case .success(let agents)?: done(agents); dismiss()
             case .failure(let error)?: model.handle(error, of: call); self.error = error.localizedDescription
+            case nil: break
+            }
+        }
+    }
+}
+
+/// Shared API Key fields (Base URL, API Key, Model + `POST /profiles/models` probe) for `ProfileDetailView` and `NewProfileSheet` (audit #16).
+private struct ProfileApiFields: View {
+    let agent: String
+    let kept: Bool
+    let profileID: String?
+    let call: MacCall?
+    @Binding var baseUrl: String
+    @Binding var modelName: String
+    @Binding var key: String
+    @State private var offered: [String]?
+    @State private var listing = false
+    @State private var listProblem: String?
+    @State private var listFailed = false
+    @State private var corrected = false
+    @State private var settingAddress = false
+
+    private var addressPrompt: String { agent == "agy" ? "Google’s Own" : "Vendor’s Own" }
+    private var modelPrompt: String { agent == "agy" ? "Optional · Antigravity Model ID" : "Default" }
+    private var canList: Bool {
+        !listing && call != nil && (!key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || profileID != nil)
+    }
+
+    var body: some View {
+        LabeledContent("Base URL") {
+            TextField("Base URL", text: $baseUrl, prompt: Text(addressPrompt)).code(13).multilineTextAlignment(.trailing)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+        }
+        LabeledContent("API Key") {
+            SecureField("API Key", text: $key, prompt: Text(kept ? "Kept" : "API Key")).multilineTextAlignment(.trailing)
+        }
+        LabeledContent("Model") {
+            HStack(spacing: 6) {
+                TextField("Model", text: $modelName, prompt: Text(modelPrompt)).code(13).multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                if let offered, !offered.isEmpty {
+                    Menu {
+                        ForEach(offered, id: \.self) { item in Button(item) { modelName = item } }
+                    } label: {
+                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 12)).foregroundStyle(Theme.signal)
+                    }
+                    .accessibilityLabel("Choose Model")
+                }
+            }
+        }
+        Button { listModels() } label: {
+            HStack {
+                Text(listing ? "Listing…" : "List Models")
+                if listing { Spacer(); BrailleSpinner(color: .secondary) }
+            }
+        }
+        .disabled(!canList)
+        .onChange(of: baseUrl) { if settingAddress { settingAddress = false } else { forget(); corrected = false } }
+        .onChange(of: key) { forget() }
+        if let listProblem {
+            Text(listProblem).font(.footnote).foregroundStyle(listFailed ? Theme.failed : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if let offered, !offered.isEmpty {
+            Text("\(offered.count) Listed\(corrected ? " · /v1 Added" : "")").font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func forget() { offered = nil; listProblem = nil }
+
+    private func listModels() {
+        guard let call, canList else { return }
+        let typedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typedBase = baseUrl.trimmingCharacters(in: .whitespaces)
+        let snapshotKey = key, snapshotBase = baseUrl
+        let agent = agent, profileID = profileID
+        listing = true
+        listProblem = nil
+        Task {
+            defer { listing = false }
+            let answer = await call.ask { api in
+                let sealed = typedKey.isEmpty ? nil : try await api.vaultSeal(typedKey)
+                return try await api.profileModels(agent: agent, id: profileID, key: sealed, baseUrl: typedBase.isEmpty ? nil : typedBase)
+            }
+            guard key == snapshotKey, baseUrl == snapshotBase else { return }
+            switch answer {
+            case .success(let reply)?:
+                if let to = reply.corrected, to != (typedBase.isEmpty ? nil : typedBase) {
+                    settingAddress = true
+                    baseUrl = to
+                    corrected = true
+                }
+                offered = reply.models
+                listProblem = reply.problem
+                listFailed = reply.failed
+            case .failure(let err)?:
+                listFailed = true
+                listProblem = err.localizedDescription
             case nil: break
             }
         }
