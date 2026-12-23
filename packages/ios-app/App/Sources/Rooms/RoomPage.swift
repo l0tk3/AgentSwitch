@@ -419,7 +419,7 @@ struct RoomPage: View {
     /// The numbers a `#n` may name here (lead #1582): up to the room's last, none of those known deleted.
     private func refsKnown(_ detail: RoomDetail?) -> RoomRefs.Known? {
         guard let detail else { return nil }
-        return RoomRefs.Known(last: detail.room.lastSeq, deleted: Set(model.shown.lazy.filter(\.deleted).map(\.seq)), cleared: model.clearedUpTo)
+        return RoomRefs.Known(last: detail.room.lastSeq, deleted: (model.only?.gone ?? []).union(model.shown.lazy.filter(\.deleted).map(\.seq)), cleared: model.clearedUpTo)
     }
 
     /// What is being done to its messages, then what it came to, until it is put away.
@@ -987,7 +987,9 @@ struct RoomPage: View {
         .modifier(TimelineAnchor(newest: below == 0))
         .scrollDismissesKeyboard(.interactively)
         // A message at the end — the user's own waiting row too: in view.
-        .onChange(of: all.last?.id) { had, _ in
+        .onChange(of: all.last?.id) { had, now in
+            // One member's newest deleted: none came, what is read stays where it is.
+            if only != nil, let had, now.map({ $0 < had }) ?? true { return }
             // The first to come, the page laid out without them (one member's): at the newest once they are too.
             if had == nil, Date() >= marks.quietUntil { openAtNewest(proxy) }
             else if below > 0, all.last?.message.from == RoomSeat.you { toNewest(proxy) }
@@ -1471,7 +1473,7 @@ private struct RoomOnlyEmpty: View {
     var body: some View {
         Group {
             if talk.unsupported { Text("这个群所在那台 Mac 的服务版本较旧，不能只看一个成员的消息，请先更新") }
-            else if talk.loaded { Text("还没有消息") }
+            else if talk.loaded, !talk.isSeeking { Text("还没有消息") }
             else {
                 VStack(spacing: 12) {
                     HStack(spacing: 8) { PixelSpinner(color: Theme.secondaryInk); Text("正在读取") }

@@ -256,8 +256,8 @@ public final class RoomChoice {
         return got
     }
 
-    /// How many of the member's there are, for its page; nil: an older service, or no answer.
-    public func count(_ call: MacCall) async -> Int? { try? await numbers(call)?.get().total }
+    /// The member's there are, for its page (`RoomOnly.counted`); nil: an older service, or no answer.
+    public func count(_ call: MacCall) async -> RoomNumbers? { try? await numbers(call)?.get() }
 
     // MARK: asked
 
@@ -293,8 +293,9 @@ public final class RoomChoice {
 
     /// Whatever was read says some of the chosen are deleted (lead #4794): let go of at once — off the page later, they
     /// would be taken for there — and the numbers on their way go nowhere. None left: the choosing ends.
-    public func heard(_ read: some Sequence<RoomMessage>) {
-        let gone = Set(read.lazy.filter { $0.deleted }.map(\.seq))
+    public func heard(_ read: some Sequence<RoomMessage>) { heard(deleted: Set(read.lazy.filter { $0.deleted }.map(\.seq))) }
+
+    public func heard(deleted gone: Set<Int>) {
         deleted.formUnion(gone)
         guard !gone.isEmpty, picks?.drop(gone) == true else { return }
         round += 1
@@ -314,7 +315,7 @@ public final class RoomChoice {
 }
 
 /// One member's messages (user #4742), those said in topics too: the newest first read, the earlier ones a page at a time
-/// above them, without a gap.
+/// above them, without a gap. None of the deleted: gone from it as soon as that is known (user #4907).
 @MainActor @Observable
 public final class RoomOnly {
     public let room: String
@@ -336,8 +337,11 @@ public final class RoomOnly {
     static let page = 100
     static let fresh = 50
 
-    /// Deleted on this page: so from then on, whatever comes.
-    @ObservationIgnored private var deletedHere: Set<Int> = []
+    /// Known to be deleted: so from then on, whatever comes.
+    @ObservationIgnored public private(set) var gone: Set<Int> = []
+    /// The first and the last read, deleted or not: where the page above ends, and what is new begins.
+    @ObservationIgnored private var top: Int?
+    @ObservationIgnored private var bottom: Int?
     @ObservationIgnored private var clearedUpTo: Int?
     /// The times the page let go of the messages it had: a page above asked for before is not its.
     @ObservationIgnored private var era = 0
@@ -365,37 +369,45 @@ public final class RoomOnly {
     }
 
     /// Something was said in the room since they were read, or something was done to them.
-    public func isBehind(_ lastSeq: Int?) -> Bool { !loaded || asOf == nil || lastSeq.map { $0 > asOf! } == true }
+    public func isBehind(_ lastSeq: Int?) -> Bool { !loaded || isSeeking || asOf == nil || lastSeq.map { $0 > asOf! } == true }
     public func again() { asOf = nil }
+    /// Nothing to show yet, with earlier ones not read: those read were all deleted.
+    public var isSeeking: Bool { loaded && messages.isEmpty && !atStart }
 
-    /// The newest read; true: one came that was not here. `still`: the Mac is the one it was asked of.
+    /// The newest read; true: one came that was not here, or one that was is gone. `still`: the Mac is the one it was asked of.
     @discardableResult
     public func read(_ api: AgentSwitchAPI, lastSeq: Int?, still: () -> Bool) async throws -> Bool {
         let mine = order.ask(), limit = loaded ? Self.fresh : Self.page
         guard let page = try await page(api, limit: limit, still: still) else { return false }
         guard still(), order.take(mine) else { return false }
         asOf = lastSeq ?? 0
-        return took(page.messages, full: page.messages.count >= limit)
+        let changed = took(page.messages, full: page.messages.count >= limit)
+        guard isSeeking else { return changed }
+        return try await readAbove(api, still: still) == true || changed
     }
 
-    /// The page above the first; nil: let go of (another Mac, or the page started over meanwhile), false: none there.
+    /// The page above the first; nil: let go of (another Mac, or the page started over meanwhile), false: none there. One
+    /// whose messages are all deleted (an older service gives them) is not the last: the next is read (user #4907).
     public func readAbove(_ api: AgentSwitchAPI, still: () -> Bool) async throws -> Bool? {
-        guard let top = messages.first?.seq, !atStart else { return nil }
         let mine = era
-        guard let page = try await page(api, before: top, limit: Self.page, still: still) else { return nil }
-        guard still(), mine == era, messages.first?.seq == top else { return nil }
-        guard mark(page.messages) else { return nil }
-        let above = kept(page.messages).filter { $0.seq < top }
-        if page.messages.count < Self.page || reachesCleared(page.messages) { atStart = true }
-        messages = above + messages
-        return !above.isEmpty
+        while let from = top, !atStart {
+            guard let page = try await page(api, before: from, limit: Self.page, still: still) else { return nil }
+            guard still(), mine == era, top == from, mark(page.messages) else { return nil }
+            let above = kept(page.messages).filter { $0.seq < from }, first = page.messages.map(\.seq).min() ?? from
+            if page.messages.count < Self.page || first >= from || reachesCleared(page.messages) { atStart = true }
+            top = min(first, from)
+            messages = above + messages
+            if !above.isEmpty { return true }
+            if atStart { return false }
+        }
+        return nil
     }
 
     /// Nil: refused, the name another's by now.
     private func page(_ api: AgentSwitchAPI, before: Int? = nil, limit: Int, still: () -> Bool) async throws -> RoomMessagePage? {
         guard known, refused == nil else { return nil }
         do {
-            let page = try await api.roomMessages(room, from: member, before: before, limit: limit)
+            let page = try await api.roomMessages(room, from: member, live: true, before: before, limit: limit)
             return refused == nil ? page : nil
         } catch {
             guard let why = member.refused(error) else { throw error }
@@ -411,39 +423,59 @@ public final class RoomOnly {
 
     private func reachesCleared(_ page: [RoomMessage]) -> Bool { page.contains { RoomClear.gone($0.seq, clearedUpTo) } }
 
+    /// Those that stand, oldest first. The deleted are known as such from then on, whatever comes.
     private func kept(_ page: [RoomMessage]) -> [RoomMessage] {
-        page.filter { !RoomClear.gone($0.seq, clearedUpTo) }.map { deletedHere.contains($0.seq) && !$0.deleted ? $0.asDeleted() : $0 }.sorted { $0.seq < $1.seq }
+        gone.formUnion(page.lazy.filter { $0.deleted }.map(\.seq))
+        return page.filter { !RoomClear.gone($0.seq, clearedUpTo) && !gone.contains($0.seq) }.sorted { $0.seq < $1.seq }
     }
 
     private func took(_ page: [RoomMessage], full: Bool) -> Bool {
-        guard mark(page) else { loaded = true; atStart = true; return false }
-        let came = kept(page), last = messages.last?.seq
         defer { loaded = true }
-        guard let last, let first = came.first?.seq, !(full && first > last) else {
+        guard mark(page) else { atStart = true; return false }
+        let came = kept(page), first = page.map(\.seq).min(), last = page.map(\.seq).max()
+        guard let had = bottom, !(full && first! > had) else {
             // The first read; or as many new ones as come at once: there may be more between, so it starts over.
-            guard last == nil || !came.isEmpty else { return false }
-            if last != nil { restarts += 1 }
+            if bottom != nil { restarts += 1 }
             era += 1
             messages = came
+            (top, bottom) = (first, last)
             atStart = !full || reachesCleared(page)
             return !came.isEmpty
         }
-        note(came)
-        let new = came.filter { $0.seq > last }
-        messages += new
-        return !new.isEmpty
+        // One here that the page reaches to and does not have was deleted elsewhere: the service leaves those out. An
+        // older one, that knows no `member`, says so of each (lead #4925).
+        let from = full ? first! : 0, there = Set(page.map(\.seq)), was = messages.count
+        if member.member != nil { gone.formUnion(messages.lazy.map(\.seq).filter { $0 >= from && !there.contains($0) }) }
+        note(page)
+        let new = came.filter { $0.seq > had }
+        messages = kept(messages) + new
+        bottom = max(had, last ?? had)
+        return !new.isEmpty || messages.count != was
     }
 
-    /// The room's read has some of them as they are now: deleted elsewhere, taken back.
-    public func note(_ read: [RoomMessage]) {
+    /// The room's read has some of them as they are now: deleted elsewhere, taken back. True: some went.
+    @discardableResult
+    public func note(_ read: [RoomMessage]) -> Bool {
         let by = Dictionary(read.filter { $0.from == handle }.map { ($0.seq, $0) }, uniquingKeysWith: { $1 })
-        guard !by.isEmpty else { return }
-        let now = messages.map { m in by[m.seq].map { deletedHere.contains($0.seq) && !$0.deleted ? $0.asDeleted() : $0 } ?? m }
+        guard !by.isEmpty else { return false }
+        let now = kept(messages.map { by[$0.seq] ?? $0 }), went = now.count != messages.count
         if now != messages { messages = now }
+        return went
     }
+
+    /// How many there are, and which: one of those read up to `asked` (`newest`, as they were asked for) that is not
+    /// among them was deleted elsewhere, further up than a read of the newest reaches.
+    public func counted(_ numbers: RoomNumbers?, asked: Int?) {
+        total = numbers?.total
+        guard let numbers, let asked else { return }
+        let from = numbers.total > numbers.seqs.count ? numbers.seqs.first ?? .max : 0, there = Set(numbers.seqs)
+        let went = messages.map(\.seq).filter { $0 >= from && $0 <= asked && !there.contains($0) }
+        if !went.isEmpty { deleted(went) }
+    }
+    public var newest: Int? { bottom }
 
     public func deleted(_ seqs: [Int]) {
-        deletedHere.formUnion(seqs)
+        gone.formUnion(seqs)
         messages = kept(messages)
     }
 
@@ -452,7 +484,7 @@ public final class RoomOnly {
         clearedUpTo = upTo
         era += 1
         // Only one of the cleared on the page says that it reaches back to where the room was cleared.
-        if messages.contains(where: { $0.seq <= upTo }) { atStart = true }
+        if let top, top <= upTo { atStart = true }
         messages = kept(messages)
         total = nil
         asOf = nil

@@ -39,7 +39,7 @@ final class RoomChoiceTests: XCTestCase {
                     let live = of.filter { !gone.contains($0) }
                     return (#"{"seqs":\#(Array(live.suffix(most))),"total":\#(live.count)}"#, 200)
                 }
-                let page = of.suffix(Int(q["limit"] ?? "") ?? 200).reversed()
+                let page = of.filter { old || q["live"] == nil || !gone.contains($0) }.suffix(Int(q["limit"] ?? "") ?? 200).reversed()
                 return (#"{"messages":[\#(page.map { #"{"seq":\#($0),"from":"\#(Self.from($0))","text":"m\#($0)"\#(gone.contains($0) ? #","deleted":{"at":1,"by":"you"}"# : "")}"# }.joined(separator: ","))]}"#, 200)
             }
             if lock.withLock({ holding }) { await withCheckedContinuation { c in lock.withLock { waiting.append(c) } } }
@@ -381,12 +381,12 @@ final class RoomChoiceTests: XCTestCase {
             let choice = RoomChoice(room: "r", member: RoomMember("web", in: kept))
             choice.shown = { page.shown }
             choice.begin(499, call: call)
-            let n = await choice.count(call)
+            let n = await choice.count(call)?.total
             XCTAssertNil(n)
             XCTAssertFalse(choice.offersAll || choice.reaches(3))
             XCTAssertEqual(mac.asks, [], "nothing asked by the name")
             choice.know(old ? kept : try decode(#"{"handle":"web","kind":"session","terminal":"t1","joinedAt":7,"member":"m-old"}"#))
-            let m = await choice.count(call)
+            let m = await choice.count(call)?.total
             XCTAssertEqual(m, old ? nil : 450)
             XCTAssertEqual(choice.offersAll, !old)
             XCTAssertEqual(mac.asks.isEmpty, old)
@@ -409,7 +409,7 @@ final class RoomChoiceTests: XCTestCase {
         choice.ask([499], .delete, in: try detail(), call: call)
         XCTAssertNotNil(choice.asking)
         mac.member = "m-new"
-        let n = await choice.count(call)
+        let n = await choice.count(call)?.total
         XCTAssertNil(n)
         XCTAssertTrue(choice.asking == nil && choice.picks == nil && choice.refused != nil)
     }
@@ -581,7 +581,7 @@ final class RoomChoiceTests: XCTestCase {
         let new = try await opened()
         new.know(try decode(#"{"handle":"web","kind":"session","terminal":"t1","joinedAt":7,"member":"m-old"}"#))
         try await new.read(api, lastSeq: 160) { true }
-        XCTAssertEqual(mac.asks, ["GET /rooms/r/messages?from=web&limit=100", "GET /rooms/r/messages?from=web&member=m-old&limit=100"])
+        XCTAssertEqual(mac.asks, ["GET /rooms/r/messages?from=web&live=1&limit=100", "GET /rooms/r/messages?from=web&member=m-old&live=1&limit=100"])
     }
 
     func testAMembersMessagesPageByPage() async throws {
@@ -597,12 +597,11 @@ final class RoomChoiceTests: XCTestCase {
         _ = try await only.readAbove(api) { true }
         XCTAssertEqual(only.messages.map(\.seq), web(1...300))
         XCTAssertTrue(only.atStart)
-        // A few more; one deleted here stays so.
+        // A few more; one deleted here stays away, though the Mac has not deleted it yet.
         mac.last = 305
         only.deleted([299])
         try await only.read(api, lastSeq: 305) { true }
-        XCTAssertEqual(only.messages.map(\.seq), web(1...305))
-        XCTAssertEqual(only.messages.filter(\.deleted).map(\.seq), [299])
+        XCTAssertEqual(only.messages.map(\.seq), web(1...305).filter { $0 != 299 })
         // More than come at once: a gap would be left, so the page starts over from them.
         mac.last = 900
         try await only.read(api, lastSeq: 900) { true }
@@ -614,10 +613,120 @@ final class RoomChoiceTests: XCTestCase {
         XCTAssertEqual(only.messages.last?.seq, 899)
     }
 
+    /// User #4907: the deleted are not on the page, however the service gives them; one that knows of no `live` gives them
+    /// with the others, and the page goes by what it gave for where it ends.
+    func testTheDeletedAreNotOnAMembersPage() async throws {
+        for old in [false, true] {
+            let mac = Mac(last: 400, old: old), api = api(mac), only = try known("web")
+            let web = (1...400).filter { $0 % 10 != 0 }
+            // The newest two pages and more, but one.
+            var gone = Set(web.suffix(230)); gone.remove(395)
+            mac.delete(Array(gone))
+            try await only.read(api, lastSeq: 400) { true }
+            XCTAssertTrue(only.messages.contains { $0.seq == 395 })
+            while !only.atStart { let more = try await only.readAbove(api) { true }; XCTAssertNotNil(more) }
+            XCTAssertEqual(only.messages.map(\.seq), web.filter { !gone.contains($0) }, "old \(old)")
+        }
+    }
+
+    /// A whole page of them: the next is read at once, not "no messages".
+    func testAPageOfDeletedOnesIsNotTheEnd() async throws {
+        let web = (1...400).filter { $0 % 10 != 0 }
+        let mac = Mac(last: 400, old: true), api = api(mac), only = try known("web")
+        mac.delete(Array(web.suffix(250)))
+        try await only.read(api, lastSeq: 400) { true }
+        XCTAssertEqual(mac.asks.count, 3)
+        XCTAssertEqual(only.messages.map(\.seq), Array(web.prefix(110).suffix(50)))
+        XCTAssertFalse(only.atStart || only.isSeeking)
+        // All there were on the page deleted here: those above come.
+        only.deleted(only.messages.map(\.seq))
+        XCTAssertTrue(only.isSeeking && only.isBehind(400))
+        try await only.read(api, lastSeq: 400) { true }
+        XCTAssertEqual(only.messages.map(\.seq), Array(web.prefix(60)))
+        // None left at all: then it is the end.
+        mac.delete(web)
+        let none = try known("web")
+        try await none.read(api, lastSeq: 400) { true }
+        XCTAssertTrue(none.messages.isEmpty && none.atStart && !none.isSeeking)
+    }
+
+    /// The page read while the one above it is on its way, a page exactly full, the newest deleted: those there stay.
+    func testThoseThatStandAreNotTakenForDeleted() async throws {
+        let web = (1...400).filter { $0 % 10 != 0 }
+        let mac = Mac(last: 400), api = api(mac), only = try known("web")
+        try await only.read(api, lastSeq: 400) { true }
+        mac.hold()
+        let late = Task { try await only.read(api, lastSeq: 400) { true } }
+        await held(mac)
+        mac.letGo()
+        _ = try await only.readAbove(api) { true }
+        _ = try await late.value
+        XCTAssertEqual(only.messages.map(\.seq), Array(web.suffix(200)))
+        // Fifty come, up to the very first of them; the newest gone.
+        mac.delete([399])
+        try await only.read(api, lastSeq: 400) { true }
+        XCTAssertEqual(only.messages.map(\.seq), Array(web.suffix(200).dropLast()))
+        XCTAssertEqual(only.gone, [399])
+        // As many as a page holds, and no more.
+        let few = Mac(last: 111), one = try known("web")
+        XCTAssertEqual((1...111).filter { $0 % 10 != 0 }.count, 100)
+        try await one.read(self.api(few), lastSeq: 111) { true }
+        XCTAssertFalse(one.atStart)
+        let above = try await one.readAbove(self.api(few)) { true }
+        XCTAssertEqual(above, false)
+        XCTAssertTrue(one.atStart && one.messages.count == 100 && one.gone.isEmpty)
+        // An older service does not say whose: what it leaves out is not taken for deleted.
+        let old = RoomOnly(room: "r", member: RoomMember("web", in: nil)), plain = try JSONDecoder().decode(RoomDetail.self, from: Data(#"{"room":{"id":"r"},"seats":[]}"#.utf8))
+        old.know(plain)
+        try await old.read(api, lastSeq: 400) { true }
+        XCTAssertFalse(old.messages.isEmpty)
+        let had = old.messages
+        mac.delete([398])
+        try await old.read(api, lastSeq: 400) { true }
+        XCTAssertEqual(old.messages, had)
+    }
+
+    /// Deleted elsewhere while the page is open: gone from it, and from those chosen.
+    func testOneDeletedElsewhereLeavesTheMembersPage() async throws {
+        for old in [false, true] {
+            let mac = Mac(last: 300, old: old), api = api(mac), only = try known("web")
+            try await only.read(api, lastSeq: 300) { true }
+            let had = only.messages.map(\.seq)
+            // As the room's read says it.
+            XCTAssertTrue(only.note(said([296], deleted: [296])))
+            XCTAssertEqual(only.messages.map(\.seq), had.filter { $0 != 296 })
+            // As the member's own does: left out, or said to be deleted. One further up than it reaches is left as it is.
+            let far = had[3]
+            mac.delete([296, 298, 299, far])
+            let changed = try await only.read(api, lastSeq: 300) { true }
+            XCTAssertTrue(changed)
+            XCTAssertEqual(only.messages.map(\.seq), had.filter { ![296, 298, 299].contains($0) })
+            XCTAssertEqual(only.gone, [296, 298, 299])
+            let page = Page(), choice = choice(page, from: "web")
+            page.shown = only.messages
+            choice.begin(297, call: nil)
+            _ = choice.toggle(far)
+            choice.heard(deleted: [297])
+            XCTAssertEqual(choice.chosen, [far])
+            // The numbers say of that one too; of none said since they were asked for, nor before the first they have.
+            let there = had.filter { ![296, 298, 299, far].contains($0) }
+            only.counted(RoomNumbers(seqs: Array(there.dropFirst(10).dropLast()), total: 267), asked: there.dropLast().last)
+            XCTAssertEqual(only.messages.map(\.seq), had.filter { ![296, 298, 299].contains($0) })
+            only.counted(RoomNumbers(seqs: Array(there.dropLast()), total: there.count - 1), asked: there.dropLast().last)
+            XCTAssertEqual(only.messages.map(\.seq), there)
+            // All of them: an empty page says so.
+            mac.delete(Array(1...300))
+            only.again()
+            try await only.read(api, lastSeq: 300) { true }
+            if old { only.counted(RoomNumbers(seqs: []), asked: only.newest); try await only.read(api, lastSeq: 300) { true } }
+            XCTAssertTrue(only.messages.isEmpty && !only.isSeeking, "old \(old)")
+        }
+    }
+
     func testNoPageOfAnotherOfTheSameNameIsTaken() async throws {
         let mac = Mac(last: 300), api = api(mac), only = try known("web")
         try await only.read(api, lastSeq: 300) { true }
-        XCTAssertEqual(mac.asks.last, "GET /rooms/r/messages?from=web&member=m-old&limit=100")
+        XCTAssertEqual(mac.asks.last, "GET /rooms/r/messages?from=web&member=m-old&live=1&limit=100")
         let had = only.messages
         mac.member = "m-new"
         mac.last = 305

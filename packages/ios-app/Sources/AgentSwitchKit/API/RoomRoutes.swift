@@ -306,9 +306,10 @@ extension AgentSwitchAPI {
     /// within `task` when given), or the page above `before`; with how many since `since` are about each task.
     /// `from`: one member's (user #4742), newest first, those said in topics too; 409 when the name is not that member's
     /// any more (review #4763).
-    public func roomMessages(_ room: String, task: Int? = nil, query: String? = nil, from: RoomMember? = nil, before: Int? = nil, since: Int? = nil, limit: Int = 200, main: Bool = false) async throws -> RoomMessagePage {
+    public func roomMessages(_ room: String, task: Int? = nil, query: String? = nil, from: RoomMember? = nil, live: Bool = false, before: Int? = nil, since: Int? = nil, limit: Int = 200, main: Bool = false) async throws -> RoomMessagePage {
         var items: [URLQueryItem] = []
         if let from { items += from.query }
+        if live { items.append(URLQueryItem(name: "live", value: "1")) }
         // The room's own talk, page by page, as the room is read.
         if main { items.append(URLQueryItem(name: "main", value: "1")) }
         if let query, !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }

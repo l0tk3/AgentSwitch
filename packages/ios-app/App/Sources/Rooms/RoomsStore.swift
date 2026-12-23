@@ -526,12 +526,12 @@ final class RoomPageModel {
         }
         only.know(detail)
         choice.know(detail)
-        only.note(timeline.shown)
+        if only.note(timeline.shown) { countOnly = true }
         guard only.isBehind(detail.room.lastSeq) else { return }
         let first = !only.loaded
         do {
             let came = try await only.read(api, lastSeq: detail.room.lastSeq, still: { here(api) != nil && onlyChanged == nil })
-            choice.heard(only.messages)
+            choice.heard(deleted: only.gone)
             if only.refused != nil { return choice.end() }
             if came || first || only.total == nil { countOnly = true }
         } catch {
@@ -566,8 +566,10 @@ final class RoomPageModel {
     func countOnly(_ call: MacCall?) async {
         guard countOnly, let only, let call, here(call.api) != nil else { return }
         countOnly = false
-        let n = await choice.count(call)
-        if call.isNow { only.total = n }
+        let asked = only.newest, numbers = await choice.count(call)
+        guard call.isNow else { return }
+        only.counted(numbers, asked: asked)
+        choice.heard(deleted: only.gone)
     }
 
     /// The times the page let go of what it had and the last messages came anew: it is at its newest again — left where it
@@ -692,7 +694,7 @@ final class RoomPageModel {
         readingAbove = true
         defer { readingAbove = false }
         if let only {
-            defer { choice.heard(only.messages) }
+            defer { choice.heard(deleted: only.gone) }
             do { return try await only.readAbove(api, still: { here(api) != nil && onlyChanged == nil }).map { $0 ? .read : .noMore } ?? .skipped } catch { return here(api) == nil ? .skipped : .failed }
         }
         let era = startedOver
