@@ -102,13 +102,6 @@ final class MainWindowController: NSObject {
             #endif
             UserDefaults.standard.set(hidden, forKey: MainRailLayout.hiddenKey)
         }
-        // Pages: Follow System / Always Dark changed in Settings: the page shown is dressed again at once.
-        NotificationCenter.default.addObserver(forName: MainPage.followSystemChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, let window = self.window else { return }
-                Self.dress(window, for: self.state.page, record: self.terminals?.head.light ?? false)
-            }
-        }
     }
 
     // MARK: opening
@@ -388,6 +381,13 @@ final class MainWindowController: NSObject {
         observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.closed() }
         })
+        // Theme: System / Light / Dark changed in Settings: the page shown is dressed again at once.
+        observers.append(center.addObserver(forName: AppTheme.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window = self.window else { return }
+                Self.dress(window, for: self.state.page, record: self.terminals?.head.light ?? false)
+            }
+        })
         for (name, key) in [(NSWindow.didBecomeKeyNotification, true), (NSWindow.didResignKeyNotification, false)] {
             observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -603,14 +603,16 @@ final class MainWindowController: NSObject {
         }
     }
 
-    static func dress(_ window: NSWindow, for page: MainPage, system: NSAppearance? = nil, record: Bool = false) {
-        // A terminal's record in the pane in focus (the simple view, docs/simple-view-v0.md §5.2): the system's light or
-        // dark, the whole window with it — the list, the bars, the rail.
-        // The Clash page likewise (2026-11-11, user: 这个页面应该换成和主题色一样的颜色): a page of settings, read as
-        // a record is.
-        let follows = (page == .terminals && record) || page == .clash
-        window.appearance = page.alwaysDark && !follows ? NSAppearance(named: .darkAqua) : system
-        window.backgroundColor = follows ? .dispatchGround : page.ground
+    static func dress(_ window: NSWindow, for page: MainPage, system: NSAppearance? = nil, record: Bool = false, theme: AppTheme = .current) {
+        // Honour Theme (System / Light / Dark) consistently on every page including Clash and Simple View, and keep
+        // the window chrome stable when toggling Raw Terminal ↔ Simple View (the raw terminal pane keeps its own dark
+        // canvas inside TerminalPaneView, avoiding whole-window light/dark flicker).
+        window.appearance = switch theme {
+        case .dark: NSAppearance(named: .darkAqua)
+        case .light: NSAppearance(named: .aqua)
+        case .system: system
+        }
+        window.backgroundColor = (page == .terminals && !record) ? .terminalWindowGround : .dispatchGround
     }
 
     private var barActions: MainBarActions {

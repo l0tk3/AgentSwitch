@@ -50,11 +50,8 @@ extension MainPage {
     /// The page's ground: what the window shows behind it, and below the refresh's edge while it is drawn in.
     var ground: NSColor {
         switch self {
-        // Clash too since 2026-11-11: the app's own ground, light or dark with the system (black whatever before).
-        case .dispatch, .clash, .rooms: .dispatchGround
-        // The browser's screen: black while the pages are all dark, else the app's own ground with the system.
-        case .browser: MainPage.followSystem ? .dispatchGround : .black
-        case .terminals: .black
+        case .dispatch, .clash, .rooms, .browser: .dispatchGround
+        case .terminals: .terminalWindowGround
         }
     }
 }
@@ -64,6 +61,9 @@ extension NSColor {
     /// content's ground is the window's (§8.1, 2026-11-26): white, or a near black beside the terminal's own; the
     /// bar, the rail and the status bar are drawn on it, the side columns float over it as cards.
     static let dispatchGround = NSColor.dynamic(light: 0xFAF9F6, dark: 0x000000, classicLight: 0xFFFFFF, classicDark: 0x0D0E10, name: "AgentSwitchDispatchGround")
+    /// The Terminals page's window ground: pure black in dark mode (seamless with the terminal canvas), and
+    /// `dispatchGround` in light mode so chrome/sidebar stay light without flashing between raw terminal and Simple View.
+    static let terminalWindowGround = NSColor.dynamic(light: 0xFAF9F6, dark: 0x000000, classicLight: 0xFFFFFF, classicDark: 0x000000, name: "AgentSwitchTerminalWindowGround")
     /// The bar's edge (`--ink4`); in the classic look the faint line inside the content.
-    static let barEdge = NSColor.dynamic(light: 0xDCD8CF, dark: 0x262524, classicLight: 0xE6E7EB, classicDark: 0x26272C, name: "AgentSwitchBarEdge")
+    static let barEdge = NSColor.dynamic(light: 0xDCD8CF, dark: 0x262524, classicLight: 0xDFE2E8, classicDark: 0x26272C, name: "AgentSwitchBarEdge")
 }

@@ -69,6 +69,7 @@ private struct MainWindowLayout: View {
     var files: FilesColumn?
     @AppStorage(NodeStrip.hiddenKey) private var stripHidden = false
     @Environment(\.interfaceLook) private var look
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         GeometryReader { proxy in
@@ -138,12 +139,12 @@ private struct MainWindowLayout: View {
         return windowWidth - rail - files.width >= FilesColumn.leastPage
     }
 
-    /// The window's ground: the page's; on Terminals the terminal's own (its theme's), so that the bar over the
-    /// terminal and the status bar under it are of one piece with it.
+    /// The window's ground: the page's; on Terminals in dark mode the terminal's own (its theme's), so that the bar
+    /// over the terminal and the status bar under it are of one piece with it. In light mode the chrome stays on
+    /// `dispatchGround` so toggling Raw Terminal ↔ Simple View never flashes the bars.
     private var ground: NSColor {
-        // A record in the pane in focus: the page's own ground, light or dark with the system.
-        if state.page == .terminals, head.light { return .dispatchGround }
-        return state.page == .terminals ? head.ground ?? state.page.ground : state.page.ground
+        if state.page == .terminals, !head.light, scheme == .dark { return head.ground ?? .black }
+        return .dispatchGround
     }
 
     /// Where what is beside the page ends, from the window's left edge: the rail with its edge, if it is shown, and

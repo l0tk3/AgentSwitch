@@ -101,7 +101,7 @@ enum MainWindowPreview {
         let state = state(on: .terminals)
         let browser = BrowserPageModel(service: { BrowserDemoService(empty: true) }, state: state, defaults: nil)
         let (window, _) = makeWindow(model: model, state: state, page: .terminals, system: light, size: showcaseSize, browser: browser)
-        MainWindowController.dress(window, for: .terminals, system: light, record: true)
+        MainWindowController.dress(window, for: .terminals, system: light, record: true, theme: .system)
         try await DesignPreview.settle()
         let putBack = TerminalsPagePreview.stageShowcase(terminals)
         defer { putBack() }
@@ -478,7 +478,7 @@ enum MainWindowPreview {
         let (window, container) = makeWindow(model: model, state: state, page: from, system: system, browser: browser)
         try await DesignPreview.settle()
         state.show(page)
-        MainWindowController.dress(window, for: page, system: system)
+        MainWindowController.dress(window, for: page, system: system, theme: .system)
         container.show(page)
         if page == .browser {
             browser.setActive(shown: true, visible: true)
@@ -525,7 +525,7 @@ enum MainWindowPreview {
         window.setContentSize(size)
         state.barHeight = max(28, window.frame.height - window.contentLayoutRect.height)
         state.lightsEnd = window.standardWindowButton(.zoomButton)?.frame.maxX ?? 70
-        MainWindowController.dress(window, for: page, system: system)
+        MainWindowController.dress(window, for: page, system: system, theme: .system)
         container.show(page)
         return (window, container)
     }

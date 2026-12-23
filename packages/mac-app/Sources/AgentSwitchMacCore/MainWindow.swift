@@ -51,18 +51,20 @@ public enum MainPage: String, CaseIterable, Sendable {
     /// dimmed in place elsewhere.
     public var hasList: Bool { self == .terminals || self == .browser }
 
-    /// The pages drawn dark whatever the system's look. Since 2026-10-03 all of them (user: 首页白色的，其他地方黑色的太
-    /// 突兀了) — a light page between two dark ones made every page change a flash. Since 2026-11-24 (user: 为什么
-    /// dispatch rooms 浏览器默认都是暗黑主题？不能跟随系统吗？) that is a choice, `Pages: Follow System / Always Dark`
-    /// in Settings › General, following the system by default: then only Terminals, the terminal window's dark block,
-    /// stays dark. The settings window follows the system either way.
-    public var alwaysDark: Bool { self == .terminals || !MainPage.followSystem }
+    /// The pages drawn dark whatever the system's look. Under `Theme: Dark`, every page stays dark; under `System` or
+    /// `Light`, non-terminal pages follow the theme while a raw terminal pane keeps its own dark canvas.
+    public var alwaysDark: Bool {
+        switch AppTheme.current {
+        case .dark: return true
+        case .light, .system: return self == .terminals
+        }
+    }
 
-    /// The pages follow the system's light or dark (Settings › General); false: all dark, as before 2026-11-24.
+    /// Legacy key (`pagesFollowSystem`) kept for migrating existing `Always Dark` (`false`) users to `AppTheme.dark`.
     public static let followSystemKey = "pagesFollowSystem"
-    public static var followSystem: Bool { UserDefaults.standard.object(forKey: followSystemKey) as? Bool ?? true }
-    /// Said when the choice changes: the main window dresses its page again.
-    public static let followSystemChanged = Notification.Name("AgentSwitchPagesFollowSystemChanged")
+    public static var followSystem: Bool { AppTheme.current != .dark }
+    /// Alias for `AppTheme.changed`.
+    public static let followSystemChanged = AppTheme.changed
 
     /// Where the page shown last is kept (UserDefaults).
     public static let storeKey = "mainWindowPage"
@@ -71,6 +73,35 @@ public enum MainPage: String, CaseIterable, Sendable {
     public static func restored(_ stored: String?) -> MainPage {
         stored.flatMap(MainPage.init(rawValue:)) ?? .terminals
     }
+}
+
+/// App-wide colour scheme preference (`Theme: System / Light / Dark` in Settings › General).
+/// Migrates transparently from legacy `pagesFollowSystem` (`false` → `.dark`, `true`/unset → `.system`).
+public enum AppTheme: String, CaseIterable, Sendable {
+    case system, light, dark
+
+    public static let key = "appTheme"
+    public static let changed = Notification.Name("AgentSwitchAppThemeChanged")
+
+    public var label: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    public static func load(_ raw: String?, defaults: UserDefaults = .standard) -> AppTheme {
+        if let raw, let theme = AppTheme(rawValue: raw) { return theme }
+        if let follow = defaults.object(forKey: MainPage.followSystemKey) as? Bool, !follow { return .dark }
+        return .system
+    }
+
+    public static func load(from defaults: UserDefaults = .standard) -> AppTheme {
+        load(defaults.string(forKey: key), defaults: defaults)
+    }
+
+    public static var current: AppTheme { load() }
 }
 
 /// What a page has going on: Terminals' terminals from `GET /live`; the Browser's from its tab list

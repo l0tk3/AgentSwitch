@@ -76,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var keyObserver: NSObjectProtocol?
     private var signalSources: [DispatchSourceSignal] = []
     private var lookObserver: NSObjectProtocol?
+    private var themeObserver: NSObjectProtocol?
     /// The last page shown in a profile's browser that its window was brought forward for (`LiveSnapshot.Shown.at`).
     private var lastShownAt: Double?
     private var shutdownDone = false
@@ -191,6 +192,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lookObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { DockIcon.follow() }
         }
+        // Theme (System / Light / Dark) applies across Settings, Passwords, Menu Bar and Main Window immediately.
+        applyTheme()
+        themeObserver = NotificationCenter.default.addObserver(forName: AppTheme.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyTheme() }
+        }
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -255,6 +261,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             for id in kept.nodes { if let node = self.model.nodes.node(id) { self.mainWindows.open(node) } }
             for id in kept.terminals { self.windows.show(id) }
+        }
+    }
+
+    /// Applies Theme (System / Light / Dark) to `NSApp.appearance` so Settings, Passwords, Menu Bar and Main Window follow.
+    private func applyTheme() {
+        guard !Self.previewOnly else { return }
+        switch AppTheme.current {
+        case .system: NSApp.appearance = nil
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
     }
 

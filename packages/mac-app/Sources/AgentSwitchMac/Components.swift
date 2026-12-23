@@ -31,8 +31,8 @@ extension Color {
     /// Waiting on the user (the old name for it).
     static let attention = waiting
     /// Faint ink: section headers, timestamps, ids, hollow squares, empty meter cells.
-    /// Pixel dark/light lifted for >= 4.5:1 legibility on deck/panel; Classic untouched.
-    static let inkDim = Color(nsColor: .dynamic(light: 0x6E6960, dark: 0x7E7B75, classicLight: 0xA6A6AB, classicDark: 0x6C6C72, name: "AgentSwitchInkDim"))
+    /// Pixel dark/light and Classic light lifted for >= 4.5:1 WCAG AA legibility on ground/panel/sidebar.
+    static let inkDim = Color(nsColor: .dynamic(light: 0x6E6960, dark: 0x7E7B75, classicLight: 0x6E6E73, classicDark: 0x6C6C72, name: "AgentSwitchInkDim"))
     /// A pixel mark's 1-pixel hard shadow.
     static let pixelShadow = Color(nsColor: .dynamic(light: 0xCFC9BC, dark: 0x2C2A28, name: "AgentSwitchPixelShadow"))
 }

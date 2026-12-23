@@ -20,8 +20,18 @@ struct GeneralView: View {
     @AppStorage(SleepGuard.enabledKey) private var keepAwake = true
     /// The interface's look (docs/ui-v0.md §8), this Mac's own; every window follows it at once (`followsWindow`).
     @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
-    @AppStorage(MainPage.followSystemKey) private var pagesFollow = true
+    @AppStorage(AppTheme.key) private var themeRaw = ""
     @AppStorage(CodeEditor.key) private var editor = CodeEditor.vscode.rawValue
+
+    private var themeBinding: Binding<AppTheme> {
+        Binding(
+            get: { AppTheme.load(themeRaw.isEmpty ? nil : themeRaw) },
+            set: { next in
+                themeRaw = next.rawValue
+                NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            }
+        )
+    }
 
     private var draft: PortSettings? {
         guard let l = Int(local), let r = Int(remote), let o = Int(opencode) else { return nil }
@@ -37,9 +47,8 @@ struct GeneralView: View {
                         ForEach(InterfaceLook.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
                     }
                     .pickerStyle(.segmented)
-                    Picker("Pages", selection: Binding(get: { pagesFollow }, set: { pagesFollow = $0; NotificationCenter.default.post(name: MainPage.followSystemChanged, object: nil) })) {
-                        Text("Follow System").tag(true)
-                        Text("Always Dark").tag(false)
+                    Picker("Theme", selection: themeBinding) {
+                        ForEach(AppTheme.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     // The conversation's text, a point at a time (docs/ui-v0.md §8 “字号调节”).
@@ -64,11 +73,11 @@ struct GeneralView: View {
                             segmentWidth: 90
                         )
                     }
-                    LabeledContent("Pages") {
+                    LabeledContent("Theme") {
                         PixelSegmentedSwitch(
-                            options: [("Follow System", true), ("Always Dark", false)],
-                            selection: Binding(get: { pagesFollow }, set: { pagesFollow = $0; NotificationCenter.default.post(name: MainPage.followSystemChanged, object: nil) }),
-                            segmentWidth: 114
+                            options: AppTheme.allCases.map { ($0.label, $0) },
+                            selection: themeBinding,
+                            segmentWidth: 74
                         )
                     }
                     LabeledContent("Text Size") {
@@ -91,7 +100,7 @@ struct GeneralView: View {
             } header: {
                 SectionLabel("Appearance")
             } footer: {
-                Footer("Appearance 只换外观：图标、字体、按钮和提示的写法，功能、位置和快捷键不变，Pixel 是像素与字符的样子；Classic 是常见应用的样子，Pages 决定 Dispatch、Channels、Browser 的界面跟随系统的浅色/深色，还是总是暗色；终端本身总是暗色，网页本身由网站决定，Text Size 调整对话里文字的大小：消息、步骤、代码和回复框；侧栏、按钮和终端画面不变")
+                Footer("Appearance 只换外观：图标、字体、按钮和提示的写法，功能、位置和快捷键不变，Pixel 是像素与字符的样子；Classic 是常见应用的样子，Theme 决定应用界面跟随系统、始终浅色或始终深色；原始终端画布保持暗色，网页本身由网站决定，Text Size 调整对话里文字的大小：消息、步骤、代码和回复框；侧栏、按钮和终端画面不变")
             }
 
             Section {

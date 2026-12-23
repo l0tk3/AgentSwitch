@@ -68,6 +68,7 @@ extension EnvironmentValues {
 private struct FilesChrome: ViewModifier {
     let floating: Bool
     @Environment(\.interfaceLook) private var look
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         if !floating {
@@ -76,8 +77,8 @@ private struct FilesChrome: ViewModifier {
         } else if look.isClassic {
             let shape = UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12, style: .continuous)
             content.clipShape(shape)
-                .overlay(shape.strokeBorder(Look.line, lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.45), radius: 20, x: -8)
+                .overlay(shape.strokeBorder(Look.ring, lineWidth: 0.5))
+                .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.12), radius: scheme == .dark ? 20 : 14, x: scheme == .dark ? -8 : -4)
         } else {
             content.overlay(Rectangle().strokeBorder(Look.ink, lineWidth: 1))
                 .background(Checker().offset(x: -7, y: 6).padding(.trailing, 6))

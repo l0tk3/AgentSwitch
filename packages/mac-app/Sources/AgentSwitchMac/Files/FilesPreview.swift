@@ -143,7 +143,7 @@ enum FilesDesignPreview {
         head.folder = terminals.focused?.session?.info?.workdir
         head.light = terminals.focusedLight
         head.simple = terminals.focusedSimple
-        MainWindowController.dress(window, for: .terminals, system: NSAppearance(named: light ? .aqua : .darkAqua), record: head.light)
+        MainWindowController.dress(window, for: .terminals, system: NSAppearance(named: light ? .aqua : .darkAqua), record: head.light, theme: .system)
         try await DesignPreview.settle()
         for pane in terminals.panes.values where pane.session != nil && !pane.simple {
             pane.screen.view.feed(text: "\u{1b}[35m✻\u{1b}[0m Welcome back\r\n\r\n\u{1b}[2m❯\u{1b}[0m 登录后跳回原来的页面，别总回首页\r\n\r\n⏺ 我先看一下登录页现在怎么处理 next 参数。\r\n")

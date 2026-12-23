@@ -67,12 +67,34 @@ final class MainWindowTests: XCTestCase {
     }
 
     func testEveryPageIsDark() {
-        // Since 2026-11-24 a choice: following the system, only Terminals stays dark; Always Dark, all of them.
-        let kept = UserDefaults.standard.object(forKey: MainPage.followSystemKey)
-        defer { UserDefaults.standard.set(kept, forKey: MainPage.followSystemKey) }
-        UserDefaults.standard.set(true, forKey: MainPage.followSystemKey)
+        // Theme: System / Light / Dark (migrates legacy pagesFollowSystem).
+        let keptTheme = UserDefaults.standard.object(forKey: AppTheme.key)
+        let keptLegacy = UserDefaults.standard.object(forKey: MainPage.followSystemKey)
+        defer {
+            UserDefaults.standard.set(keptTheme, forKey: AppTheme.key)
+            UserDefaults.standard.set(keptLegacy, forKey: MainPage.followSystemKey)
+        }
+        UserDefaults.standard.removeObject(forKey: AppTheme.key)
+        UserDefaults.standard.removeObject(forKey: MainPage.followSystemKey)
+        XCTAssertEqual(AppTheme.current, .system)
         XCTAssertEqual(MainPage.allCases.filter(\.alwaysDark), [.terminals])
+
+        // Legacy Always Dark (`pagesFollowSystem == false`) migrates to `.dark`.
         UserDefaults.standard.set(false, forKey: MainPage.followSystemKey)
+        XCTAssertEqual(AppTheme.current, .dark)
+        XCTAssertTrue(MainPage.allCases.allSatisfy(\.alwaysDark))
+
+        // Explicit `appTheme` overrides legacy `pagesFollowSystem`.
+        UserDefaults.standard.set(AppTheme.light.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.current, .light)
+        XCTAssertEqual(MainPage.allCases.filter(\.alwaysDark), [.terminals])
+
+        UserDefaults.standard.set(AppTheme.system.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.current, .system)
+        XCTAssertEqual(MainPage.allCases.filter(\.alwaysDark), [.terminals])
+
+        UserDefaults.standard.set(AppTheme.dark.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.current, .dark)
         XCTAssertTrue(MainPage.allCases.allSatisfy(\.alwaysDark))
     }
 

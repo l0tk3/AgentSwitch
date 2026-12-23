@@ -8,6 +8,7 @@ import SwiftUI
 struct TerminalsPageView: View {
     let model: TerminalsModel
     @Environment(\.interfaceLook) private var look
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         GeometryReader { geometry in
@@ -28,21 +29,11 @@ struct TerminalsPageView: View {
                 else if model.rewinding != nil { TerminalRewindPanel(model: model) }
             }
         }
-        // The terminal's dark block, in its own ground; with a record in the pane in focus, the system's light or dark,
-        // and the list with it (docs/simple-view-v0.md §5.2; the window is dressed the same way).
-        .background(model.focusedLight ? Look.ground : Color(nsColor: model.ground))
-        .modifier(DarkUnlessRecord(record: model.focusedLight))
+        // In dark mode, raw terminals merge seamlessly with the terminal's own ground; in light mode, the page chrome
+        // and sidebar follow the light theme while each raw terminal pane keeps its own dark canvas in TerminalPaneView.
+        .background((model.focusedLight || scheme == .light) ? Look.ground : Color(nsColor: model.ground))
         .tint(.brand)
         .followsWindow()
-    }
-}
-
-/// Dark whatever the system says, except while the pane in focus shows a record.
-private struct DarkUnlessRecord: ViewModifier {
-    let record: Bool
-
-    func body(content: Content) -> some View {
-        if record { content } else { content.environment(\.colorScheme, .dark) }
     }
 }
 
