@@ -9,6 +9,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,8 +17,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,6 +58,8 @@ import com.agentswitch.android.design.plain
 import com.agentswitch.android.rememberBack
 import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
+import com.agentswitch.kit.api.ClashGroup
+import com.agentswitch.kit.api.ClashManual
 import com.agentswitch.kit.api.ClashService
 import com.agentswitch.kit.api.ClashTemplate
 import com.agentswitch.kit.api.ClashText
@@ -134,9 +139,142 @@ private fun serviceFooter(view: ClashView, service: ClashService): String {
     val nodes = view.settings[service].nodes
     if (nodes.isEmpty()) return "没有选节点：${service.title} 的流量照订阅里原有的规则走，在 Nodes 里选几个"
     if (nodes.all { it in state.missing }) {
-        return "选的节点在现在这个订阅里一个都没有（标着 Gone）：${service.title} 的流量照订阅里原有的规则走，在 Nodes 里重新选几个；用不着的向左滑拿掉"
+        return "选的节点在现在这个订阅里都没有了（标着 Gone），此服务流量将被拒绝，请在 Nodes 里重新选择节点；用不着的向左滑拿掉"
     }
-    return ""
+    return "此服务只走所选节点；不支持的 UDP 会被拒绝，不会转到默认出口，浏览器通常会回退 TCP"
+}
+
+/**
+ * AgentSwitch's own `Manual` group (when only its rules are used): choose Automatic or a node directly,
+ * with inline search when there are more than 8 nodes and a `Test All Nodes` trigger.
+ */
+@Composable
+internal fun ClashManualSection(clash: ClashModel, view: ClashView, manual: ClashManual) {
+    var query by remember { mutableStateOf("") }
+    val asked = query.trim()
+    val shown = remember(manual.nodes, asked) {
+        if (asked.isEmpty()) manual.nodes else manual.nodes.filter { it.contains(asked, ignoreCase = true) }
+    }
+    val listScroll = rememberScrollState()
+    LaunchedEffect(asked) { listScroll.scrollTo(0) }
+
+    FormSection("Manual") {
+        if (!manual.live) {
+            FormNote(
+                if (view.running) "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选"
+                else "Clash Verge 没有在运行",
+                color = Theme.waiting,
+                first = true,
+            )
+        } else {
+            ServiceRow(
+                "Automatic",
+                manual.autoNow?.let { "→ $it" } ?: "",
+                chosen = manual.automatic,
+                gone = false,
+                first = true,
+            ) { clash.selectManual(null) }
+            if (manual.nodes.size > 8) {
+                FormRow {
+                    if (LocalLook.current.isClassic) LookSymbolIcon(LookSymbol.Magnifier, side = 15.dp, color = Theme.secondaryInk)
+                    else com.agentswitch.android.design.PixelIconView(com.agentswitch.kit.design.PixelIcon.searchInline, tier = com.agentswitch.kit.design.PixelIcon.Tier.Inline, color = Theme.secondaryInk)
+                    PlainField(query, { query = it }, Modifier.weight(1f), placeholder = "Search Nodes", style = plain(15))
+                    if (query.isNotEmpty()) {
+                        Text("×", Modifier.clickable(role = Role.Button, onClickLabel = "clear") { query = "" }.padding(horizontal = 6.dp), color = Theme.secondaryInk, style = mono(15))
+                    }
+                }
+            }
+            if (shown.isEmpty()) {
+                FormNote(if (manual.nodes.isEmpty()) "No Nodes" else "No Matches", color = Theme.secondaryInk)
+            } else {
+                val listMod = if (shown.size > 8) Modifier.fillMaxWidth().heightIn(max = 320.dp).verticalScroll(listScroll) else Modifier.fillMaxWidth()
+                Column(listMod) {
+                    shown.forEach { node ->
+                        ServiceRow(
+                            node,
+                            ClashText.delay(clash.allDelays, node),
+                            chosen = manual.now == node,
+                            gone = false,
+                            first = false,
+                        ) { clash.selectManual(node) }
+                    }
+                }
+            }
+            val canTest = !clash.testingAll && view.running
+            FormRow(onClick = if (canTest) ({ clash.testAll() }) else null) {
+                Text("Test All Nodes", color = if (canTest) Theme.ink else Theme.inkDim, style = plain(16), maxLines = 1)
+                Spacer(Modifier.weight(1f))
+                if (clash.testingAll) BrailleSpinner()
+            }
+        }
+    }
+}
+
+/**
+ * Additional live `Selector` groups from the running core (custom groups, or subscription `Manual` when not using own
+ * rules): each opens [ClashGroupScreen] to pick a member and test node delays.
+ */
+@Composable
+internal fun ClashGroupsSection(clash: ClashModel, groups: List<ClashGroup>) {
+    val nav = com.agentswitch.android.LocalNav.current
+    FormSection("Proxy Groups") {
+        groups.forEachIndexed { i, group ->
+            NavRow({ nav.push("clash:group:${group.name}") { ClashGroupScreen(clash, group.name) } }, first = i == 0) {
+                Text(group.name, color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    group.now ?: "",
+                    Modifier.weight(1f),
+                    color = Theme.secondaryInk,
+                    style = mono(13),
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** Pick one member of a live `Selector` group, with search when there are more than 8 choices and `Test All` delays. */
+@Composable
+internal fun ClashGroupScreen(clash: ClashModel, name: String) {
+    var query by remember { mutableStateOf("") }
+    val view = clash.view
+    val group = view?.groups?.firstOrNull { it.name == name }
+    val members = group?.members ?: emptyList()
+    val asked = query.trim()
+    val shown = remember(members, asked) {
+        if (asked.isEmpty()) members else members.filter { it.contains(asked, ignoreCase = true) }
+    }
+
+    ProxyPage(
+        name, "Clash",
+        trailing = {
+            if (clash.testingAll) BrailleSpinner(Modifier.padding(horizontal = 12.dp))
+            else BarWord("Test All", { clash.testAll() }, enabled = view?.running == true)
+        },
+    ) {
+        if (members.size > 8) {
+            SearchField(query, { query = it })
+        }
+        FormSection {
+            if (group == null) {
+                FormNote("这个分组当前不在运行中的内核里", Theme.waiting, first = true)
+            } else if (shown.isEmpty()) {
+                FormNote(if (members.isEmpty()) "No Choices" else "No Matches", Theme.secondaryInk, first = true)
+            } else {
+                shown.forEachIndexed { i, choice ->
+                    ServiceRow(
+                        choice,
+                        ClashText.delay(clash.allDelays, choice),
+                        chosen = group.now == choice,
+                        gone = false,
+                        first = i == 0,
+                    ) { clash.selectGroup(group.name, choice) }
+                }
+            }
+        }
+    }
 }
 
 /**

@@ -64,6 +64,22 @@ suspend fun AgentSwitchAPI.selectClash(service: ClashService, node: String?): Cl
     send("POST", listOf("clash", "select"), ClashSelection(service = service.rawValue, node = node), ClashSelectionSerializer,
         ClashView.serializer(), timeout = 20.seconds)
 
+/** AgentSwitch's `Manual` group uses `node` from now on; null: its automatic choice. */
+suspend fun AgentSwitchAPI.selectClashManual(node: String?): ClashView =
+    send("POST", listOf("clash", "manual"), ClashManualSelection(node), ClashManualSelectionSerializer,
+        ClashView.serializer(), timeout = 20.seconds)
+
+/** Pick [choice] in a live `Selector` group [group] right now. */
+suspend fun AgentSwitchAPI.selectClashGroup(group: String, choice: String): ClashView =
+    send("POST", listOf("clash", "group"), mapOf("group" to group, "choice" to choice), stringMap,
+        ClashView.serializer(), timeout = 20.seconds)
+
+/** Offer the subscription to phones (Stash / Clash), or replace its secret link with a fresh one. */
+suspend fun AgentSwitchAPI.setClashPhone(on: Boolean? = null, renew: Boolean? = null): ClashView {
+    val body = JsonObject(listOfNotNull(on?.let { "on" to JsonPrimitive(it) }, renew?.let { "renew" to JsonPrimitive(it) }).toMap())
+    return send("POST", listOf("clash", "phone"), body, JsonObject.serializer(), ClashView.serializer(), timeout = 20.seconds)
+}
+
 @Serializable
 private class ClashDelaysAnswer(val delays: Map<String, Int?>)
 
@@ -171,6 +187,16 @@ internal object ClashSelectionSerializer : KSerializer<ClashSelection> {
     override fun deserialize(decoder: Decoder): ClashSelection = throw UnsupportedOperationException("only sent")
     override fun serialize(encoder: Encoder, value: ClashSelection) =
         encoder.encodeObject(linkedMapOf("service" to JsonPrimitive(value.service), "node" to (value.node?.let { JsonPrimitive(it) } ?: JsonNull)))
+}
+
+internal class ClashManualSelection(val node: String?)
+
+/** `node` null is said (as `null`), not left out. */
+internal object ClashManualSelectionSerializer : KSerializer<ClashManualSelection> {
+    override val descriptor: SerialDescriptor = JsonElement.serializer().descriptor
+    override fun deserialize(decoder: Decoder): ClashManualSelection = throw UnsupportedOperationException("only sent")
+    override fun serialize(encoder: Encoder, value: ClashManualSelection) =
+        encoder.encodeObject(linkedMapOf("node" to (value.node?.let { JsonPrimitive(it) } ?: JsonNull)))
 }
 
 /** No proxy: `{"server": null}`. */

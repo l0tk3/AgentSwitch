@@ -94,12 +94,15 @@ class ProxyTests {
         assertTrue(sent["templates"]!!.jsonObject["block"]!!.jsonObject["rules"] is JsonNull)
         assertTrue(sent["dns"]!!.jsonObject["text"] is JsonNull)
         assertEquals("24", sent["autoUpdateHours"]!!.jsonPrimitive.content)
-        // Only My Rules (§7.11): off when a Mac from before says nothing of it, sent either way.
+        // Only My Rules (§7.11) and Apply Changes at Once (§7.12): off when an older Mac says nothing, sent either way.
         assertFalse(settings.ownRules)
         assertEquals(false, sent["ownRules"]!!.jsonPrimitive.booleanOrNull)
-        settings = settings.copy(ownRules = true)
+        assertFalse(settings.applyNow)
+        assertEquals(false, sent["applyNow"]!!.jsonPrimitive.booleanOrNull)
+        settings = settings.copy(ownRules = true, applyNow = true)
         val again = KitJson.decodeFromString(ClashSettings.serializer(), KitJson.encodeToString(ClashSettings.serializer(), settings))
         assertTrue(again.ownRules)
+        assertTrue(again.applyNow)
 
         // Grok and Agy go back with the rest; a Mac from before them says nothing of them, which is none.
         assertEquals(listOf("🇺🇸 美国-01"), sent["grok"]!!.jsonObject["nodes"]!!.jsonArray.map { it.jsonPrimitive.content })
@@ -194,6 +197,50 @@ class ProxyTests {
         assertEquals("""{"hours":6}""", body(4))
         assertEquals("""{"name":"A · spare.yaml","off":true}""", body(7))
         assertEquals("""{"service":"any","scope":"all"}""", body(8))
+    }
+
+    @Test
+    fun testManualGroupApplyProblemAndPhoneRoutes() = runTest {
+        assertTrue(decodeClash().groups.isEmpty())
+        val withManual = decodeClash {
+            it.with("applyProblem", JsonPrimitive("YAML invalid"))
+                .with("manual", KitJson.parseToJsonElement("""{"live":true,"now":"自动选择","autoNow":"🇯🇵 日本家宽-01","auto":"自动选择","members":["自动选择","🇯🇵 日本家宽-01","🇺🇸 美国-01"]}"""))
+                .with("groups", KitJson.parseToJsonElement("""[{"name":"Streaming","now":"🇺🇸 美国-01","members":["🇺🇸 美国-01","🇯🇵 日本家宽-01"]}]"""))
+        }
+        val manual = assertNotNull(withManual.manual)
+        assertTrue(manual.live)
+        assertTrue(manual.automatic)
+        assertEquals(listOf("🇯🇵 日本家宽-01", "🇺🇸 美国-01"), manual.nodes)
+        assertTrue(withManual.todo.first().contains("内核没有接受新的订阅：YAML invalid"))
+        assertEquals(1, withManual.groups.size)
+        assertEquals("Streaming", withManual.groups.first().name)
+        assertEquals("🇺🇸 美国-01", withManual.groups.first().now)
+        assertEquals(listOf("🇺🇸 美国-01", "🇯🇵 日本家宽-01"), withManual.groups.first().members)
+
+        val picked = decodeClash {
+            it.with("manual", KitJson.parseToJsonElement("""{"live":true,"now":"🇺🇸 美国-01","autoNow":"🇯🇵 日本家宽-01","auto":"自动选择","members":["自动选择","🇯🇵 日本家宽-01","🇺🇸 美国-01"]}"""))
+        }
+        assertFalse(assertNotNull(picked.manual).automatic)
+
+        val transport = FakeTransport({ req, _ -> clash.toByteArray() to httpResponse(req.url) })
+        val api = api(transport)
+        api.selectClashManual(node = null)
+        api.selectClashManual(node = "🇺🇸 美国-01")
+        api.selectClashGroup("Streaming", "🇯🇵 日本家宽-01")
+        api.setClashPhone(on = true)
+        api.setClashPhone(on = false)
+        api.setClashPhone(renew = true)
+        assertEquals(
+            listOf("POST /clash/manual", "POST /clash/manual", "POST /clash/group", "POST /clash/phone", "POST /clash/phone", "POST /clash/phone"),
+            transport.requests.map { "${it.method} ${it.path}" },
+        )
+        fun body(n: Int) = assertNotNull(transport.requests[n].jsonBody)
+        assertTrue(body(0)["node"] is JsonNull)
+        assertEquals("🇺🇸 美国-01", body(1)["node"]!!.jsonPrimitive.content)
+        assertEquals("""{"group":"Streaming","choice":"🇯🇵 日本家宽-01"}""", body(2).toString())
+        assertEquals("""{"on":true}""", body(3).toString())
+        assertEquals("""{"on":false}""", body(4).toString())
+        assertEquals("""{"renew":true}""", body(5).toString())
     }
 
     @Test

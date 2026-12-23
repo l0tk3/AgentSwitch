@@ -18,6 +18,9 @@ import com.agentswitch.kit.api.clash
 import com.agentswitch.kit.api.clashDelays
 import com.agentswitch.kit.api.saveClash
 import com.agentswitch.kit.api.selectClash
+import com.agentswitch.kit.api.selectClashGroup
+import com.agentswitch.kit.api.selectClashManual
+import com.agentswitch.kit.api.setClashPhone
 import com.agentswitch.kit.support.KitJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -209,6 +212,14 @@ class ClashModel(
     }
 
     fun select(service: ClashService, node: String?) = run { it.selectClash(service, node) }
+
+    fun selectManual(node: String?) = run { it.selectClashManual(node) }
+
+    fun selectGroup(group: String, choice: String) = run { it.selectClashGroup(group, choice) }
+
+    fun setPhone(on: Boolean) = run { it.setClashPhone(on = on) }
+
+    fun renewPhone() = run { it.setClashPhone(renew = true) }
 
     fun test(service: ClashService, all: Boolean) {
         val api = api ?: return

@@ -132,10 +132,13 @@ fun ClashScreen() {
                 for (service in ClashService.entries) {
                     ClashServiceSection(clash, view, service, anchor = if (service == ClashService.Openai) openaiAnchor else null)
                 }
+                view.manual?.let { ClashManualSection(clash, view, it) }
+                if (view.groups.isNotEmpty()) ClashGroupsSection(clash, view.groups)
+                DeliverySection(clash, view)
                 RulesSection(clash, view)
                 DirectSection(clash, view, directAnchor)
                 RoutingSection(clash, view, checkAnchor)
-                view.phone?.takeIf { it.on }?.let { PhoneSection(clash, it) }
+                view.phone?.let { PhoneSection(clash, it) }
             }
         } else if (clash.loaded) {
             FormSection { FormNote("这台 Mac 上的 AgentSwitch 还不能从手机管理 Clash：在 Mac 上更新 AgentSwitch", first = true) }
@@ -224,6 +227,24 @@ internal fun MenuRow(label: String, value: String, choices: List<Pair<String, ()
     }
 }
 
+// MARK: Clash core delivery
+
+@Composable
+private fun DeliverySection(clash: ClashModel, view: ClashView) {
+    FormSection(
+        "Clash Core",
+        footer = "订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash Core 每小时来取",
+    ) {
+        view.fetchedAt?.let { ValueRow("Fetched", relativeTime(it), first = true) }
+        SwitchRow(
+            "Apply Changes at Once",
+            view.settings.applyNow,
+            { on -> clash.change { it.copy(applyNow = on) } },
+            first = view.fetchedAt == null,
+        )
+    }
+}
+
 // MARK: rules and DNS
 
 @Composable
@@ -302,24 +323,38 @@ private fun DirectSection(clash: ClashModel, view: ClashView, anchor: BringIntoV
 // MARK: this phone's own Clash
 
 /**
- * The subscription for this phone's own Clash (docs/clash-v0.md §12): handed to the app at the Mac's address at home,
- * or its Tailscale one. With no Clash app that takes `clash://` links on the phone, the address is copied instead.
+ * The subscription for phones' own Clash or Stash (docs/clash-v0.md §12): toggled on/off, link rotated, or opened
+ * directly in Clash at the Mac's LAN / Tailscale address (copied when no `clash://` handler is installed).
  */
 @Composable
 private fun PhoneSection(clash: ClashModel, phone: com.agentswitch.kit.api.ClashPhone) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    FormSection("This Phone") {
-        phone.problem?.let { FormNote(it, color = Theme.waiting, first = true) }
-        phone.links.forEachIndexed { i, link ->
-            FormButton("Add to Clash · ${link.title}", {
-                try {
-                    context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link.install)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                } catch (_: Exception) {
-                    val board = context.getSystemService(android.content.ClipboardManager::class.java)
-                    board?.setPrimaryClip(android.content.ClipData.newPlainText("AgentSwitch", link.url))
-                    clash.error = "没有找到能打开 clash:// 链接的 app，订阅地址已复制，可在 Clash 里粘贴导入"
-                }
-            }, first = i == 0 && phone.problem == null)
+    var confirmRenew by remember { mutableStateOf(false) }
+    PixelBoxEffect(confirmRenew, { confirmRenew = false }) {
+        PixelBox(
+            head = "New Link", tone = PixelBox.Tone.Red,
+            message = "原来的链接立即失效，已导入的手机需要重新导入",
+            actions = listOf(PixelBox.Action("New Link", PixelBox.Action.Role.Destructive) { clash.renewPhone() }),
+        )
+    }
+    FormSection("Phones") {
+        SwitchRow("Serve to Stash and Clash", phone.on, { on -> clash.setPhone(on) }, first = true)
+        phone.problem?.let { FormNote(it, color = Theme.waiting) }
+        if (phone.on) {
+            phone.links.forEach { link ->
+                FormButton("Add to Clash · ${link.title}", {
+                    try {
+                        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link.install)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: Exception) {
+                        val board = context.getSystemService(android.content.ClipboardManager::class.java)
+                        board?.setPrimaryClip(android.content.ClipData.newPlainText("AgentSwitch", link.url))
+                        clash.error = "没有找到能打开 clash:// 链接的 app，订阅地址已复制，可在 Clash 里粘贴导入"
+                    }
+                })
+            }
+            if (phone.listening) {
+                FormButton("New Link…", { confirmRenew = true })
+            }
         }
     }
 }

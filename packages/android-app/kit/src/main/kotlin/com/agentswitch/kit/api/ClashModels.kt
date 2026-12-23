@@ -174,6 +174,8 @@ data class ClashSettings(
      * and the domestic template is on while this is (docs/clash-v0.md §7.11).
      */
     val ownRules: Boolean = false,
+    /** Ask AgentSwitch to reload the running core as soon as the subscription changes (§7.12). */
+    val applyNow: Boolean = false,
 ) {
     operator fun get(service: ClashService): ClashServiceNodes = when (service) {
         ClashService.Claude -> claude
@@ -213,6 +215,7 @@ object ClashSettingsSerializer : KSerializer<ClashSettings> {
     override fun deserialize(decoder: Decoder): ClashSettings {
         val o = decoder.jsonObject("ClashSettings")
         val own = o["ownRules"]
+        val apply = o["applyNow"]
         return ClashSettings(
             claude = o.need("claude", ClashServiceNodes.serializer()),
             openai = o.need("openai", ClashServiceNodes.serializer()),
@@ -224,6 +227,7 @@ object ClashSettingsSerializer : KSerializer<ClashSettings> {
             renameDefault = o.need("renameDefault", Boolean.serializer()),
             dns = o.need("dns", ClashDNSSetting.serializer()),
             ownRules = if (own == null || own is JsonNull) false else KitJson.decodeFromJsonElement(Boolean.serializer(), own),
+            applyNow = if (apply == null || apply is JsonNull) false else KitJson.decodeFromJsonElement(Boolean.serializer(), apply),
         )
     }
 
@@ -238,6 +242,7 @@ object ClashSettingsSerializer : KSerializer<ClashSettings> {
         "renameDefault" to JsonPrimitive(value.renameDefault),
         "dns" to KitJson.encodeToJsonElement(ClashDNSSetting.serializer(), value.dns),
         "ownRules" to JsonPrimitive(value.ownRules),
+        "applyNow" to JsonPrimitive(value.applyNow),
     )
 }
 
@@ -411,6 +416,35 @@ data class ClashPhone(val on: Boolean, val listening: Boolean, val links: List<L
     }
 }
 
+/**
+ * AgentSwitch's own `Manual` group (when only its rules are used): what it uses now (a node, or [auto]),
+ * what [auto] uses, and what it can use. [live]: the core has it, so it can be picked from here.
+ */
+@Serializable
+data class ClashManual(
+    val live: Boolean,
+    val now: String? = null,
+    val autoNow: String? = null,
+    val auto: String,
+    val members: List<String> = emptyList(),
+) {
+    /** Selectable nodes without its automatic choice (offered on its own row). */
+    val nodes: List<String> get() = members.filter { it != auto }
+
+    /** The group follows its automatic choice. */
+    val automatic: Boolean get() = live && now == auto
+}
+
+/**
+ * A live `Selector` proxy group from the running core (subscription custom groups, or `Manual` when not using own rules).
+ */
+@Serializable
+data class ClashGroup(
+    val name: String,
+    val now: String? = null,
+    val members: List<String> = emptyList(),
+)
+
 @Serializable
 data class ClashView(
     /** Clash Verge is on this Mac; its core answers. */
@@ -441,8 +475,14 @@ data class ClashView(
     val upToDate: Boolean,
     /** When Clash Verge last fetched it (ms since 1970); null: not since the service started. */
     @Serializable(with = WholeNumber::class) val fetchedAt: Long? = null,
+    /** With `applyNow` on: what the core said of the subscription it would not load; null when loaded or older Mac. */
+    val applyProblem: String? = null,
     /** null from a Mac from before §12. */
     val phone: ClashPhone? = null,
+    /** With only AgentSwitch's rules, its `Manual` group to pick a node of; null otherwise or from an older Mac. */
+    val manual: ClashManual? = null,
+    /** Additional live `Selector` groups from the running core; empty on older Macs. */
+    val groups: List<ClashGroup> = emptyList(),
 ) {
     /** The Mac keeps several subscriptions (§10); one that does not has the one, replaced or removed. */
     val keepsSeveral: Boolean get() = subscriptions != null
@@ -465,7 +505,12 @@ data class ClashView(
             val steps = mutableListOf<String>()
             if (source == null) steps.add("先在下面给一个订阅：一条链接、一个文件，或者从 Clash Verge 导入")
             else if (!active) steps.add("在 Mac 的 Clash Verge 里添加并切换到 AgentSwitch 订阅（Mac 上 AgentSwitch 的 Clash 页有一键添加）")
-            else if (!upToDate) steps.add("订阅的正文变了（分组、规则集或 DNS）：在 Mac 的 Clash Verge 里更新一次 AgentSwitch 订阅，或者等它自己来取（每小时一次）")
+            else if (!upToDate) {
+                steps.add(
+                    applyProblem?.takeIf { it.isNotEmpty() }?.let { "内核没有接受新的订阅：$it" }
+                        ?: "订阅的正文变了（分组、规则集或 DNS）：在 Mac 的 Clash Verge 里更新一次 AgentSwitch 订阅，或者等它自己来取（每小时一次）",
+                )
+            }
             if (tun == false) steps.add("打开 Mac 上 Clash Verge 的 TUN 模式")
             return steps
         }
