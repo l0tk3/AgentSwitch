@@ -160,9 +160,9 @@ describe("a terminal's plan over ACP", () => {
     // The Mac's own profile: no key asked, no sign-in named.
     expect(specOf(acpPlan(req({ harness: "agy" }), { file: "/bin/agy", args: [], env, hooks: true }, ["/bin/agy", "acp"], ctx)).command).toEqual(["/bin/agy", "acp"]);
   });
-  it("agy: accept-edits for auto (its own auto is refused over ACP), its flag for bypass, its folder, a Chat Room server with no env of its own", () => {
+  it("agy: default for manual, accept-edits for auto (its own auto is refused over ACP), its flag for bypass, its folder, a Chat Room server with no env of its own", () => {
     const plan = (over: Partial<LaunchRequest>, args: string[] = []) => specOf(acpPlan(req({ harness: "agy", ...over }), { file: "/bin/agy", args, env, hooks: true }, ["/bin/agy", "acp"], ctx));
-    expect(plan({ mode: "manual" }).mode).toBeUndefined();
+    expect(plan({ mode: "manual" }).mode).toBe("default");
     expect(plan({ mode: "auto" }).mode).toBe("accept-edits");
     const bypass = plan({ mode: "bypass" });
     expect(bypass.mode).toBeUndefined();

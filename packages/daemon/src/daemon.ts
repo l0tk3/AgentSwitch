@@ -551,10 +551,10 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         // where it is gone — as each Grok terminal starts: a profile's folder, or the Mac's own for `Default`.
         grokHooks: (home) => ensureGrokHooks(home ?? grokHome(), QUICK_HOOK_TIMEOUT_S),
         // The Chatroom Kit's server in Grok's config.toml, under this service's node.
-        grokKit: (home) => ensureGrokKit(home ?? grokHome(), process.execPath, ROOM_KIT_SCRIPT),
+        grokKit: (home) => ensureGrokKit(home ?? grokHome(), stable(process.execPath), stable(ROOM_KIT_SCRIPT)),
         // Antigravity's Chat Room tools are an entry of ours in its own MCP configuration (terminals/agy.ts), looked
         // for — and written again where it is gone — as each of its terminals starts: the kit under this service's node.
-        agyMcp: () => ensureAgyMcp(agyGeminiDir(), process.execPath, ROOM_KIT_SCRIPT),
+        agyMcp: () => ensureAgyMcp(agyGeminiDir(), stable(process.execPath), stable(ROOM_KIT_SCRIPT)),
         // Codex on its own, as its command line starts it (2026-10-08, user: 你直接改回命令行吧). Through an app-server of
         // the terminal's own a screen could set its model and effort (codexTerminal.ts), but a session made that way is
         // marked as an app's, not the command line's (`codex app-server` says so itself, with no option), and Codex's

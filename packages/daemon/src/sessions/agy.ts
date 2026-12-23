@@ -120,24 +120,53 @@ export function agySaid(line: Json): string | null {
   return userText(line) ?? replyText(line);
 }
 
+type AgyTranscriptMeta = { readonly mtimeMs: number; readonly size: number; readonly model?: string; readonly startedAt?: number; readonly firstUser: string | null; readonly lastText: string };
+const AGY_META_CACHE = new Map<string, AgyTranscriptMeta>();
+const AGY_META_CACHE_MAX = 512;
+
+function agyTranscriptMeta(path: string): AgyTranscriptMeta | null {
+  let st;
+  try { st = statSync(path); } catch { return null; }
+  const cached = AGY_META_CACHE.get(path);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+  const tail = [...tailLines(path).map(obj)].reverse(), head = headLines(path).map(obj);
+  const model = tail.map((l) => str(l.model)).find(Boolean);
+  const startedAt = head.map((l) => time(l.created_at)).find((t) => t > 0);
+  const firstUser = head.map(userText).find((t) => t !== null) ?? null;
+  const lastText = tail.map(replyText).find((t) => t !== null) ?? "";
+  const entry: AgyTranscriptMeta = { mtimeMs: st.mtimeMs, size: st.size, firstUser, lastText, ...(startedAt ? { startedAt } : {}), ...(model ? { model } : {}) };
+  if (AGY_META_CACHE.size >= AGY_META_CACHE_MAX) {
+    const first = AGY_META_CACHE.keys().next().value;
+    if (first !== undefined) AGY_META_CACHE.delete(first);
+  }
+  AGY_META_CACHE.set(path, entry);
+  return entry;
+}
+
 /** The conversations, the latest first. The title is the program's own; the latest reply and the model are read from
- *  the end of each one's transcript. */
+ *  the end of each one's transcript. Streams past deleted rows before applying `limit` (#5070). */
 export function agySessions(home: string, limit: number): AgyFacts[] {
+  if (limit <= 0) return [];
   return withDb(join(home, "conversation_summaries.db"), [] as AgyFacts[], (db) => {
-    const rows = db.prepare("SELECT conversation_id, title, preview, last_modified_time, workspace_uris FROM conversation_summaries WHERE parent_conversation_id = '' AND killed = 0 ORDER BY last_modified_time DESC LIMIT ?")
-      .all(limit) as Record<string, unknown>[];
-    return rows.flatMap((r) => {
+    const stmt = db.prepare("SELECT conversation_id, title, preview, last_modified_time, workspace_uris FROM conversation_summaries WHERE parent_conversation_id = '' AND killed = 0 ORDER BY last_modified_time DESC");
+    const out: AgyFacts[] = [];
+    for (const r of stmt.iterate() as Iterable<Record<string, unknown>>) {
       const id = str(r.conversation_id), cwd = agyFolder(r.workspace_uris);
-      // A conversation deleted here keeps its row in the index (the program's own to write): skipped.
-      if (!ID.test(id) || !cwd || !existsSync(join(home, "conversations", `${id}.db`))) return [];
-      const path = agyTranscript(home, id);
-      const tail = [...tailLines(path).map(obj)].reverse(), head = headLines(path).map(obj);
-      const model = tail.map((l) => str(l.model)).find(Boolean);
-      const started = head.map((l) => time(l.created_at)).find((t) => t > 0);
-      return [{ id, cwd, title: str(r.title).trim() || (head.map(userText).find((t) => t !== null) ?? str(r.preview).trim()),
-        lastText: tail.map(replyText).find((t) => t !== null) ?? "", updatedAt: agyTime(r.last_modified_time),
-        ...(started ? { startedAt: started } : {}), ...(model ? { model } : {}) }];
-    });
+      // A conversation deleted here keeps its row in the index (the program's own to write): skipped before `limit`.
+      if (!ID.test(id) || !cwd || !existsSync(join(home, "conversations", `${id}.db`))) continue;
+      const meta = agyTranscriptMeta(agyTranscript(home, id));
+      out.push({
+        id,
+        cwd,
+        title: str(r.title).trim() || (meta?.firstUser ?? str(r.preview).trim()),
+        lastText: meta?.lastText ?? "",
+        updatedAt: agyTime(r.last_modified_time),
+        ...(meta?.startedAt ? { startedAt: meta.startedAt } : {}),
+        ...(meta?.model ? { model: meta.model } : {}),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
   });
 }
 

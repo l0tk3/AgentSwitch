@@ -632,9 +632,9 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // Over ACP, never mutate the user's original settings.json: trust is merged into the per-terminal copy in
         // `acpPlan` after validating the original read-only (review #4288).
         if (!overAcp && opts.trustedFolders) pretrust("agy", req.cwd, env, trustFor(req, opts.trustedFolders()));
-        // The Chat Room's tools: an entry of ours in its own MCP configuration (agy.ts), looked for now. Its servers
-        // get its own environment, the terminal's three variables with it.
-        opts.agyMcp?.();
+        // The Chat Room's tools: an entry of ours in its own MCP configuration (agy.ts), looked for now. Over ACP,
+        // `acpPlan` passes the Chat Room server directly in `session/new` `mcpServers` (#5070).
+        if (!overAcp) opts.agyMcp?.();
         // Settings of this one start, never saved: its status line is the hook program (status, the conversation it
         // writes, its title, its model), and asking each time is stated — it starts in `auto` unless told.
         // A profile that pays by a Gemini API key (docs/profiles-v0.md §6.4): `modelProvider: "gemini"` for this start

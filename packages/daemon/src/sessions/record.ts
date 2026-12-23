@@ -853,15 +853,15 @@ function decoded(type: string, base64: string): RecordImage | null {
 
 function coarseKind(tool: string): StepKind {
   const t = tool.toLowerCase();
-  if (/^(read|view|cat)$/.test(t)) return "read";
-  if (/^(grep|glob|search|find|rg)$/.test(t)) return "search";
-  if (/^(ls|list)$/.test(t)) return "list";
-  if (/^(bash|shell|exec|run|local_shell)$/.test(t)) return "run";
-  if (/^(edit|multiedit|patch|apply_patch)$/.test(t)) return "edit";
-  if (t === "write") return "write";
-  if (/^(webfetch|websearch|web_search|fetch)$/.test(t)) return "web";
-  if (/^(task|agent)$/.test(t)) return "agent";
-  if (/^(todowrite|todoread|update_plan)$/.test(t)) return "todo";
+  if (/^(read|view|cat|view_file|view_file_outline|view_code_item|read_terminal)$/.test(t)) return "read";
+  if (/^(grep|glob|search|find|rg|grep_search|find_by_name)$/.test(t)) return "search";
+  if (/^(ls|list|list_dir)$/.test(t)) return "list";
+  if (/^(bash|shell|exec|run|local_shell|run_command)$/.test(t)) return "run";
+  if (/^(edit|multiedit|patch|apply_patch|replace_file_content|multi_replace_file_content)$/.test(t)) return "edit";
+  if (/^(write|write_to_file)$/.test(t)) return "write";
+  if (/^(webfetch|websearch|web_search|fetch|search_web|read_url_content)$/.test(t)) return "web";
+  if (/^(task|agent|invoke_subagent|browser_subagent)$/.test(t)) return "agent";
+  if (/^(todowrite|todoread|update_plan|task_boundary)$/.test(t)) return "todo";
   return "tool";
 }
 

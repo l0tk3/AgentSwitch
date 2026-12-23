@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { agyDelete, agyFacts, agyFolder, agyMessages, agyPrompt, agySaid, agySessions, agyTime, agyTranscript } from "../src/sessions/agy.js";
+import { recordFromMessages } from "../src/sessions/record.js";
 
 /** A home as Antigravity CLI 1.5.17 leaves it: the index, a conversation's own file, its transcript. */
 function home(): string {
@@ -62,6 +63,25 @@ describe("Antigravity CLI conversations", () => {
     expect(agySessions(dir, 10).map((s) => s.id)).toEqual([B]);
     expect(agyDelete(dir, A)).toBe(false);
     expect(agyDelete(dir, "../../etc")).toBe(false);
+
+    // Limit is applied AFTER filtering deleted rows, so deleting the newest row still returns older live rows (#5070).
+    expect(agyDelete(dir, B)).toBe(true);
+    const D = "de24b0dd-490b-46c9-8171-746335de2ae8";
+    conversation(dir, D, { title: "Older Live", cwd: "/w/d", at: "2026-11-25 01:00:00+00:00", lines: [{ step_index: 0, type: "USER_INPUT", created_at: "2026-11-25T01:00:00Z", content: "<USER_REQUEST>still here</USER_REQUEST>" }] });
+    expect(agySessions(dir, 1).map((s) => s.id)).toEqual([D]);
+
+    // Native agy tool names map to structured StepKinds instead of generic "tool" (#5070).
+    const rec = recordFromMessages([
+      { role: "tool", tool: "run_command", text: "echo 1\necho 2", ts: 1, at: 0 },
+      { role: "tool", tool: "view_file", text: "a.ts", ts: 2, at: 1 },
+      { role: "tool", tool: "replace_file_content", text: "a.ts", ts: 3, at: 2 },
+      { role: "tool", tool: "grep_search", text: "foo", ts: 4, at: 3 },
+      { role: "tool", tool: "write_to_file", text: "b.ts", ts: 5, at: 4 },
+      { role: "tool", tool: "list_dir", text: "/w", ts: 6, at: 5 },
+      { role: "tool", tool: "search_web", text: "docs", ts: 7, at: 6 },
+    ], "r1");
+    expect(rec.items.map((it) => (it.type === "work" ? it.steps.map((s) => s.kind) : []))).toEqual([["run", "read", "edit", "search", "write", "list", "web"]]);
+    expect(rec.items[0]?.type === "work" ? rec.items[0].steps[0]?.text : "").toBe("echo 1\necho 2");
   });
 
   it("has nothing where the program was never run", () => {

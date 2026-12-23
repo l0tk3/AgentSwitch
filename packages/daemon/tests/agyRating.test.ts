@@ -147,10 +147,43 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
     });
   });
 
-  it("sets waiting + sayBlocked + single Skip choice, never auto-skips, and delivers via look() once user skips (#2962 ①②)", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "as-agy-rating-"));
+  it("auto-skips the rating prompt by default and delivers queued room messages immediately (#5036, #5079)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-agy-rating-auto-"));
     closers.push(() => rmSync(dir, { recursive: true, force: true }));
     const host = new TerminalHost({ launcher: fakeLauncher(), choiceLookMs: 20 });
+    closers.push(() => host.closeAll());
+
+    const lead = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
+    const agy = await host.spawn({ harness: "agy", cwd: tmpdir() });
+    const agyEvents: TerminalEvent[] = [];
+    host.subscribe(agy.id, null, (e) => agyEvents.push(e));
+    await until(() => host.get(lead.id)!.title === "fake agent" && host.get(agy.id)!.title === "fake agent");
+
+    const store = new RoomStore(dir);
+    let delivery!: RoomDelivery;
+    const seat = (id: string) => seatLive(host.get(id), delivery.waiterState(id));
+    delivery = new RoomDelivery({ store, seat, push: (id, text) => host.say(id, text) });
+    const kit = new RoomKit({ store, seat, delivery });
+
+    const room = store.create({ name: "开发组" });
+    store.seat(room.id, { terminal: lead.id, was: { agent: "claude-code", name: "lead", cwd: tmpdir(), model: null, profile: null } });
+    const agySeat = store.seat(room.id, { terminal: agy.id, was: { agent: "agy", name: "agy", cwd: tmpdir(), model: null, profile: null } });
+
+    await host.hook(agy.id, hookTokenOf(host, agy.id), { event: AGY_STATUS_EVENT, payload: { agent_state: "idle", at: Date.now() } });
+    host.write(agy.id, "agy-rating\r");
+    // Daemon automatically sends `0`, closing the rating box and returning to idle without human clicks.
+    await until(() => host.get(agy.id)!.status === "idle" && host.get(agy.id)!.choices === null && outText(agyEvents).includes("[0] Skip"));
+    expect(host.sayBlocked(agy.id)).toBeNull();
+
+    await kit.call(lead.id, "room_post", { text: "@agy 自动跳过后立刻送达" });
+    await until(() => outText(agyEvents).includes("自动跳过后立刻送达"));
+    expect(store.get(room.id)!.receipts[1]?.[agySeat.handle]).toBe("delivered");
+  });
+
+  it("sets waiting + sayBlocked + single Skip choice when autoSkipAgyRating is off, and delivers via look() once user skips (#2962 ①②)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-agy-rating-"));
+    closers.push(() => rmSync(dir, { recursive: true, force: true }));
+    const host = new TerminalHost({ launcher: fakeLauncher(), choiceLookMs: 20, autoSkipAgyRating: false });
     closers.push(() => host.closeAll());
 
     const lead = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
@@ -261,7 +294,7 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
   });
 
   it("never marks rating box as own even right after a command, and clears waiting when user presses 0 in terminal", async () => {
-    const host = new TerminalHost({ launcher: fakeLauncher(), choiceLookMs: 20 });
+    const host = new TerminalHost({ launcher: fakeLauncher(), choiceLookMs: 20, autoSkipAgyRating: false });
     closers.push(() => host.closeAll());
 
     const agy = await host.spawn({ harness: "agy", cwd: tmpdir() });
@@ -290,7 +323,7 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
   });
 
   it("clears own=true when an active user-opened /model menu is replaced by the rating box (#3632 ①)", async () => {
-    const host = new TerminalHost({ launcher: fakeLauncher(), choiceLookMs: 20 });
+    const host = new TerminalHost({ launcher: fakeLauncher(), choiceLookMs: 20, autoSkipAgyRating: false });
     closers.push(() => host.closeAll());
 
     const agy = await host.spawn({ harness: "agy", cwd: tmpdir() });
@@ -318,6 +351,7 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
         launcher: fakeLauncher(),
         choiceLookMs: 20,
         agyErrorLookMs: 120,
+        autoSkipAgyRating: false,
         ...(track ? { agyError: () => err } : {}),
       });
       closers.push(() => host.closeAll());

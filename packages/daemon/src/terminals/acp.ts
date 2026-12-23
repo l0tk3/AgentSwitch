@@ -234,7 +234,7 @@ function agySettingsDeny(args: readonly string[]): readonly string[] {
  *  returns the `--cli_dir_name` relative path from `resolve(geminiDir)/antigravity-cli` (kept lexical to match Go's
  *  `filepath.Join`, review #4291) to the canonical `<terminalDir>/agy-acp`. Fails closed if the user's file exists
  *  (including a dangling symlink) but cannot be read or is malformed (lead #4262, review #4288). */
-export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: readonly string[], trustKeys: readonly string[] = []): string {
+export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: readonly string[], trustKeys: readonly string[] = [], manual = false): string {
   if (!geminiDir) throw new Error("无法确定 agy 的数据目录，为保护敏感路径已拒绝启动 ACP");
   const appDataDir = join(resolve(geminiDir), "antigravity-cli");
   const origFile = join(appDataDir, "settings.json");
@@ -285,7 +285,11 @@ export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: reado
   for (const rule of deny) {
     if (!seen.has(rule)) { seen.add(rule); mergedDeny.push(rule); }
   }
-  const merged: Record<string, unknown> = { ...base, ...(mergedDeny.length || base.permissions !== undefined ? { permissions: { ...userPerms, ...(mergedDeny.length ? { deny: mergedDeny } : {}) } } : {}) };
+  const merged: Record<string, unknown> = {
+    ...base,
+    ...(manual ? { agentMode: "", toolPermission: "request-review" } : {}),
+    ...(mergedDeny.length || base.permissions !== undefined ? { permissions: { ...userPerms, ...(mergedDeny.length ? { deny: mergedDeny } : {}) } } : {}),
+  };
   if (trustKeys.length) {
     const had = base.trustedWorkspaces;
     if (had === undefined || Array.isArray(had)) {
@@ -341,16 +345,16 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       const trustKeys = ctx.agyTrust ?? [];
       const absGeminiArg = geminiDirArg ? resolve(geminiDirArg) : null;
       if (absGeminiArg) cmd.push(`--gemini_dir=${absGeminiArg}`);
-      if (deny.length || trustKeys.length) {
+      if (deny.length || trustKeys.length || (req.mode === "manual" && ctx.dir)) {
         if (!ctx.dir) throw new Error("agy ACP 需要终端专属目录来写入受保护路径规则");
         const geminiDir = absGeminiArg ?? resolve(agyGeminiDir(env));
-        cmd.push(`--cli_dir_name=${agyAcpCliDir(geminiDir, ctx.dir, deny, trustKeys)}`);
+        cmd.push(`--cli_dir_name=${agyAcpCliDir(geminiDir, ctx.dir, deny, trustKeys, req.mode === "manual")}`);
       }
       // Its modes over ACP are default / accept-edits / plan (1.5.18): its own `auto` is refused there ("needs the OS
-      // terminal sandbox"), so auto is accept-edits — edits without asking, a command still asks; bypass is no mode
-      // but its flag. (Measured, acp-build/launch-spec.md §agy 4.)
+      // terminal sandbox"), so auto is accept-edits — edits without asking, a command still asks; manual sets default
+      // explicitly so a user's settings.json cannot auto-approve; bypass is no mode but its flag (#5070).
       if (req.mode === "bypass") cmd.push("--dangerously-skip-permissions");
-      else if (req.mode === "auto") mode = "accept-edits";
+      else mode = req.mode === "auto" ? "accept-edits" : "default";
       // Its sign-in over ACP is by name: a key profile's key is in its environment (as its own screen is started).
       if (req.api) { auth = "gemini-api-key"; keyed("GEMINI_API_KEY"); }
       // An error of the model's API is said as an answer that ends well.
