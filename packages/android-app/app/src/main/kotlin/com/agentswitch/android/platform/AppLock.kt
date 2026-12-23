@@ -306,7 +306,7 @@ fun LockView(lock: AppLock) {
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             PixelSprite(PixelArt.lock, pixel = 6.dp, color = Theme.secondaryInk, strength = 0.9f, cell = 7.0 / 3)
-            Text("AgentSwitch 已锁定", color = Theme.ink, style = plain(20, FontWeight.Bold))
+            Text("AgentSwitch Locked", color = Theme.ink, style = plain(20, FontWeight.Bold))
             SquareButton("Unlock with ${lock.biometryName}", { lock.unlock(activity) }, expand = false, prominent = true)
             lock.lastError?.let { Text(it, color = Theme.failed, style = plain(13), textAlign = TextAlign.Center) }
         }
@@ -323,7 +323,7 @@ fun LockView(lock: AppLock) {
             ) {
                 SectionLabel("LOCKED")
                 PixelIconView(PixelIcon.lock, tier = PixelIcon.Tier.Hero, color = Theme.ink)
-                Text("AgentSwitch 已锁定", color = Theme.ink, style = mono(18, FontWeight.Bold))
+                Text("AgentSwitch Locked", color = Theme.ink, style = mono(18, FontWeight.Bold))
                 SquareButton("Unlock with ${lock.biometryName}", { lock.unlock(activity) }, expand = true, prominent = true)
                 lock.lastError?.let { Text(it, color = Theme.failed, style = mono(12), textAlign = TextAlign.Center) }
             }

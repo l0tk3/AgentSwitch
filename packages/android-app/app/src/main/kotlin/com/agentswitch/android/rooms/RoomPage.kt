@@ -933,8 +933,8 @@ private fun dayLine(ms: Long): String {
     val today = LocalDate.now()
     val words = if (day.year == today.year) "${day.monthValue}月${day.dayOfMonth}日" else "${day.year}年${day.monthValue}月${day.dayOfMonth}日"
     return when (day) {
-        today -> "$words · 今天"
-        today.minusDays(1) -> "$words · 昨天"
+        today -> "$words · Today"
+        today.minusDays(1) -> "$words · Yesterday"
         else -> words
     }
 }
@@ -1305,7 +1305,7 @@ internal fun MentionPicker(offers: List<String>, seats: List<RoomSeat>, pick: (S
                             }
                             val rest = listOfNotNull(
                                 seat?.card?.let { RoomArt.agentName(it.agent) }, if (waits == null) seat?.state?.word(LocalLook.current) else null,
-                                if (waits == null) seat?.blockedSays else null, if (seat?.muted == true) "已禁言" else null,
+                                if (waits == null) seat?.blockedSays else null, if (seat?.muted == true) "Muted" else null,
                             ).joinToString(" · ")
                             if (waits != null && rest.isNotEmpty()) append(" · ")
                             append(rest)

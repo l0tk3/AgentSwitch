@@ -3,6 +3,8 @@ package com.agentswitch.android.browser
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -276,7 +278,13 @@ fun BrowserTab() {
                     // Which browser the list is of, when the Mac has more than the shared one (docs/profiles-v0.md §5.4).
                     if (store.browsers.size > 1) item(key = "chooser") { Chooser(model) }
                     if (store.list != null && store.tabs.isEmpty()) {
-                        item(key = "empty") { Text("还没有打开的标签。", Modifier.padding(vertical = 24.dp), color = Theme.secondaryInk, style = plain(13)) }
+                        item(key = "empty") {
+                            com.agentswitch.android.design.EmptyStateView(
+                                glyph = "◎",
+                                title = "No Open Tabs",
+                                message = "还没有打开的标签。",
+                            )
+                        }
                     }
                     for (group in store.list?.groups ?: emptyList()) {
                         item(key = "g:${group.id}") { GroupLabel(group.owner, model) }
@@ -328,7 +336,18 @@ private fun Chooser(model: AppModel) {
                     }.padding(vertical = 9.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(if (selected) "■" else "□", Modifier.width(14.dp), color = if (selected) Theme.signal else Theme.secondaryInk, style = mono(11))
+                if (LocalLook.current.isClassic) {
+                    Box(
+                        Modifier
+                            .size(12.dp)
+                            .then(
+                                if (selected) Modifier.background(Theme.signal, androidx.compose.foundation.shape.CircleShape)
+                                else Modifier.border(1.5.dp, Theme.inkDim, androidx.compose.foundation.shape.CircleShape),
+                            ),
+                    )
+                } else {
+                    Text(if (selected) "■" else "□", Modifier.width(14.dp), color = if (selected) Theme.signal else Theme.secondaryInk, style = mono(11))
+                }
                 Text(
                     choice.name, Modifier.weight(1f, fill = false), color = if (selected) Theme.ink else Theme.secondaryInk,
                     style = plain(15, if (selected) FontWeight.SemiBold else FontWeight.Normal), maxLines = 1,

@@ -1286,7 +1286,7 @@ private fun SessionLine(
         // Skipping every permission is said in the colour of a warning (2026-10-07, as on the Mac).
         Text(mode, color = if (mode == "Bypass") Theme.failed else tertiary, style = mono(11), maxLines = 1)
         Text("·", color = tertiary, style = mono(11))
-        MenuWord(modelLabel, page.changingModel, onModelMenu)
+        Box(Modifier.weight(1f, fill = false)) { MenuWord(modelLabel, page.changingModel, onModelMenu) }
         if (effort != null) {
             Text("·", color = tertiary, style = mono(11))
             EffortButton(effort)

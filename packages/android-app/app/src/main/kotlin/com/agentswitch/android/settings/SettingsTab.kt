@@ -309,7 +309,7 @@ internal fun AboutPage(open: (SettingsRoute) -> Unit) {
     SettingsPage("About", leading = { BarBack(rememberBack(), "Settings") }) {
         FormSection("About") {
             LabeledRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", first = true)
-            NavRow("开源许可", monoValue = false) { open(SettingsRoute.Licenses) }
+            NavRow("Open Source Licenses", monoValue = false) { open(SettingsRoute.Licenses) }
         }
     }
 }

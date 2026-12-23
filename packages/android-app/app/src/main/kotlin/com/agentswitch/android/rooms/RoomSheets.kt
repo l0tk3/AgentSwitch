@@ -140,20 +140,48 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
     }
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text("@${seat.handle}", color = Theme.ink, style = if (classic) plain(15, FontWeight.SemiBold) else mono(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Row {
-            Text(seat.waitingSays ?: seat.state?.word(look) ?: "—", color = seat.state.wordColor(), style = mono(11), maxLines = 1)
-            // Why a message cannot be given to it now, its reason alone: the row is narrow, the card says it whole.
-            if (seat.blockedSays != null && seat.waitingSays == null) Text(" · ${seat.sayBlocked}", color = if (seat.mark == SeatState.Mark.Amber) Theme.waiting else Theme.secondaryInk, style = mono(11), maxLines = 1)
-            if (seat.canAdd) Text(" · Admin", color = Theme.secondaryInk, style = mono(11), maxLines = 1)
-            if (seat.muted) Text(" · 禁言", color = Theme.waiting, style = mono(11), maxLines = 1)
-            seat.unread?.takeIf { it > 0 }?.let { Text(" · $it 未读", color = Theme.secondaryInk, style = mono(11), maxLines = 1) }
-            // It can neither speak here nor be woken until it is resumed (§6): for the user to do.
-            if (seat.noKit) Text(" · No Kit", color = Theme.waiting, style = mono(11), maxLines = 1)
-            // Brought with the room from another node: no session here yet.
-            if (seat.waitsForSession) Text(" · 来自 ${seat.from}", color = Theme.waiting, style = mono(11), maxLines = 1)
-        }
+        Text(
+            androidx.compose.ui.text.buildAnnotatedString {
+                pushStyle(androidx.compose.ui.text.SpanStyle(color = seat.state.wordColor()))
+                append(seat.waitingSays ?: seat.state?.word(look) ?: "—")
+                pop()
+                if (seat.blockedSays != null && seat.waitingSays == null) {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = if (seat.mark == SeatState.Mark.Amber) Theme.waiting else Theme.secondaryInk))
+                    append(" · ${seat.sayBlocked}")
+                    pop()
+                }
+                if (seat.canAdd) {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.secondaryInk))
+                    append(" · Admin")
+                    pop()
+                }
+                if (seat.muted) {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting))
+                    append(" · Muted")
+                    pop()
+                }
+                seat.unread?.takeIf { it > 0 }?.let {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.secondaryInk))
+                    append(" · $it 未读")
+                    pop()
+                }
+                if (seat.noKit) {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting))
+                    append(" · No Kit")
+                    pop()
+                }
+                if (seat.waitsForSession) {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting))
+                    append(" · 来自 ${seat.from}")
+                    pop()
+                }
+            },
+            style = mono(11),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         // What it says it is changing (§9), until when: a word to the others, not a lock.
-        claim?.let { Text("▸ ${it.summary()} · until ${RoomWords.time(it.until)}", color = Theme.secondaryInk, style = mono(11), maxLines = 1, overflow = TextOverflow.MiddleEllipsis) }
+        claim?.let { Text("${if (classic) "" else "▸ "}${it.summary()} · until ${RoomWords.time(it.until)}", color = Theme.secondaryInk, style = mono(11), maxLines = 1, overflow = TextOverflow.MiddleEllipsis) }
     }
     seat.card?.agent?.takeIf { it.isNotEmpty() }?.let { RoomAgentMark(it) }
     seat.card?.color?.let { ProfileDot(it) }
@@ -200,8 +228,8 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
         // What it said alone (user #4742); one that left, too.
         @Composable fun only() = FormSection {
             FormRow(first = true, onClick = { model.pressed(drawn) { close(); model.lookAt(handle) } }) {
-                Text("只看 TA 的消息", Modifier.weight(1f), color = Theme.ink, style = plain(16))
-                Text("›", color = Theme.inkDim, style = plain(18))
+                Text("Show Messages", Modifier.weight(1f), color = Theme.ink, style = plain(16))
+                com.agentswitch.android.settings.Chevron()
             }
         }
         if (seat == null) {

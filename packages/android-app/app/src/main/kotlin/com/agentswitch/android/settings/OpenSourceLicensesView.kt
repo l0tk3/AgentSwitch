@@ -32,7 +32,7 @@ internal fun OpenSourceLicensesView() {
         fun read(name: String) = runCatching { context.assets.open("$FOLDER/$name").bufferedReader().use { it.readText() } }.getOrDefault("")
         OpenSourceLicenses.sections(OpenSourceLicenses.parse(read("libraries.txt")), OpenSourceLicenses.parseBundled(read("bundled.txt")))
     }
-    SettingsPage("开源许可") {
+    SettingsPage("Open Source Licenses", leading = { com.agentswitch.android.design.BarBack(com.agentswitch.android.rememberBack(), "About") }) {
         for (section in sections) {
             FormSection(section.title, footer = if (section.termux) TERMUX_FOOTER else null) {
                 section.packages.forEachIndexed { i, pkg ->

@@ -194,7 +194,11 @@ fun RoomsTab() {
                             if (store.unsupported) {
                                 Text("这台 Mac 上的 AgentSwitch 还没有 Chat Room。请先在 Mac 上更新。", Modifier.padding(horizontal = Theme.Space.l).padding(top = 40.dp), color = Theme.secondaryInk, style = plain(13))
                             } else if (store.list != null && rooms.isEmpty()) {
-                                Text("尚无房间。点 New 新建一个，把正在运行的会话拉进来。", Modifier.padding(horizontal = Theme.Space.l).padding(top = 40.dp), color = Theme.secondaryInk, style = plain(13))
+                                com.agentswitch.android.design.EmptyStateView(
+                                    glyph = "#",
+                                    title = "No Channels",
+                                    message = "点右上角新建频道，把正在运行的会话拉进来。",
+                                )
                             }
                         }
                     }

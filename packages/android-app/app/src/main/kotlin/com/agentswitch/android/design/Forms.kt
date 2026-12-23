@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -360,5 +362,37 @@ fun LabeledRow(label: String, value: String, first: Boolean = false, monoValue: 
             value, Modifier.weight(1f), color = Theme.secondaryInk, style = if (monoValue) mono(13) else plain(16),
             textAlign = TextAlign.End, maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/** Shared empty state across mobile tabs (Rooms, Browser): quiet mark, title and optional detail (aligned with iOS). */
+@Composable
+fun EmptyStateView(
+    glyph: String,
+    title: String,
+    message: String? = null,
+    modifier: Modifier = Modifier,
+    icon: (@Composable () -> Unit)? = null,
+) {
+    Column(
+        modifier.fillMaxWidth().padding(horizontal = Theme.Space.xl, vertical = 44.dp),
+        verticalArrangement = Arrangement.spacedBy(Theme.Space.s),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (icon != null) {
+            Box(Modifier.padding(bottom = 2.dp)) { icon() }
+        } else {
+            Text(glyph, Modifier.padding(bottom = 2.dp), color = Theme.inkDim, style = mono(22))
+        }
+        Text(title, color = Theme.ink, style = mono(15, FontWeight.SemiBold), textAlign = TextAlign.Center)
+        if (!message.isNullOrEmpty()) {
+            Text(
+                message,
+                Modifier.widthIn(max = 280.dp),
+                color = Theme.secondaryInk,
+                style = plain(13),
+                textAlign = TextAlign.Center,
+            )
+        }
     }
 }
