@@ -416,8 +416,14 @@ public struct ClashView: Decodable, Equatable, Sendable {
     /// With only AgentSwitch's rules, its `Manual` group to pick a node of (user #300); nil otherwise, and from a
     /// service from before it.
     public let manual: ClashManual?
+    /// Live `Selector` groups from the running core outside the per-service groups and `Manual` (when `manual` is
+    /// shown); nil from an older service.
+    public let groups: [ClashSelectorGroup]?
 
     public func state(_ service: ClashService) -> ClashServiceState? { services[service.rawValue] }
+
+    /// Live `Selector` groups to show; empty when omitted by an older service.
+    public var selectorGroups: [ClashSelectorGroup] { groups ?? [] }
 
     /// The service keeps several subscriptions (§10); one that does not has the one, replaced or removed.
     public var keepsSeveral: Bool { subscriptions != nil }
@@ -468,6 +474,21 @@ public struct ClashManual: Decodable, Equatable, Sendable {
     /// The nodes it can use, without its automatic choice (offered on a line of its own).
     public var nodes: [String] { members.filter { $0 != auto } }
     public var automatic: Bool { now == auto }
+}
+
+/// Any live `Selector` group from the running Clash core outside AgentSwitch's own per-service groups and `Manual`
+/// (when `manual` is shown): its name, what it uses now, and what it can switch to.
+public struct ClashSelectorGroup: Decodable, Equatable, Sendable, Identifiable {
+    public let name: String
+    public let now: String?
+    public let members: [String]
+    public var id: String { name }
+
+    public init(name: String, now: String?, members: [String]) {
+        self.name = name
+        self.now = now
+        self.members = members
+    }
 }
 
 /// The page's short words (docs/ui-v0.md §7.2.7: a unit that starts with a digit is written as it is).
@@ -566,6 +587,12 @@ extension DaemonClient {
     public func selectClashManual(node: String?) async throws -> ClashView {
         let body: [String: Any] = ["node": node ?? NSNull()]
         return try decode(ClashView.self, try await call("POST", "/clash/manual", body: try JSONSerialization.data(withJSONObject: body), timeout: 20))
+    }
+
+    /// Pick `choice` for a live `Selector` group in Clash, at once.
+    public func selectClashGroup(_ group: String, choice: String) async throws -> ClashView {
+        let body: [String: String] = ["group": group, "choice": choice]
+        return try decode(ClashView.self, try await call("POST", "/clash/group", body: try JSONSerialization.data(withJSONObject: body), timeout: 20))
     }
 
     public func selectClash(_ service: ClashService, node: String?) async throws -> ClashView {

@@ -143,4 +143,47 @@ final class ClashIntegrationTests: XCTestCase {
         XCTAssertEqual(ClashText.filtered(table, subscription: "0", search: "spare").map(\.name), [])
         XCTAssertEqual([ClashText.nodeCount(shown: 3, off: 1), ClashText.nodeCount(shown: 1, off: 0)], ["3 Nodes · 1 Off", "1 Node"])
     }
+
+    /// Live Selector groups (#5045): omitted by older services (`selectorGroups == []`), decoded when present,
+    /// and switched via `POST /clash/group` on both local and remote nodes.
+    func testSelectorGroupsDecodeAndSelect() async throws {
+        let base = #""found":true,"running":true,"version":"v1.19.31","tun":true,"active":true,"upToDate":true"#
+        let old = try view(base)
+        XCTAssertNil(old.groups)
+        XCTAssertEqual(old.selectorGroups, [])
+
+        let withGroups = try view(base + #","groups":[{"name":"Manual","now":"A","members":["A","B"]},{"name":"Streaming","now":null,"members":["B","DIRECT"]}]"#)
+        XCTAssertEqual(withGroups.selectorGroups, [
+            ClashSelectorGroup(name: "Manual", now: "A", members: ["A", "B"]),
+            ClashSelectorGroup(name: "Streaming", now: nil, members: ["B", "DIRECT"]),
+        ])
+
+        let replyJSON = """
+        {\(base),"source":null,"nodes":["A","B"],"profiles":[],
+         "dns":{"on":false,"custom":false,"overridden":false},
+         "settings":{"claude":{"nodes":[]},"openai":{"nodes":[]},"direct":[],"autoUpdateHours":24,"renameDefault":false,"dns":{"on":false,"text":null},
+                     "templates":{"domestic":{"on":false,"rules":null},"block":{"on":false,"rules":null}}},
+         "templates":{"domestic":{"on":false,"custom":false,"count":0},"block":{"on":false,"custom":false,"count":0}},"defaultGroup":null,
+         "services":{"claude":{"group":"Claude","auto":"Claude自动选择","live":false,"now":null,"autoNow":null,"missing":[]},
+                     "openai":{"group":"OpenAI","auto":"OpenAI自动选择","live":false,"now":null,"autoNow":null,"missing":[]}},
+         "groups":[{"name":"Streaming","now":"B","members":["B","DIRECT"]}],
+         "install":"clash://install-config?url=x","fetchedAt":null}
+        """
+        let transport = StubTransport { _ in (200, replyJSON) }
+        let local = DaemonClient(port: 4711, transport: transport)
+        let updated = try await local.selectClashGroup("Streaming", choice: "B")
+        XCTAssertEqual(updated.selectorGroups, [ClashSelectorGroup(name: "Streaming", now: "B", members: ["B", "DIRECT"])])
+
+        let remote = DaemonClient(port: 4711, transport: transport).onNode("mini")
+        _ = try await remote.selectClashGroup("Manual", choice: "A")
+
+        XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url!.path)" }, [
+            "POST /clash/group",
+            "POST /nodes/mini/clash/group",
+        ])
+        let firstBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests[0].httpBody)) as? NSDictionary
+        let secondBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests[1].httpBody)) as? NSDictionary
+        XCTAssertEqual(firstBody, ["group": "Streaming", "choice": "B"])
+        XCTAssertEqual(secondBody, ["group": "Manual", "choice": "A"])
+    }
 }

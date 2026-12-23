@@ -716,6 +716,90 @@ struct ClashManualCard: View {
     }
 }
 
+/// Any live `Selector` group from the running core outside the per-service groups and AgentSwitch's `Manual`:
+/// subscription `Manual` when `Only My Rules` is off, or any custom manual group (#5045).
+struct ClashSelectorGroupCard: View {
+    let group: ClashSelectorGroup
+    let delays: [String: Int?]
+    let testing: Bool
+    let canTest: Bool
+    let actions: ClashActions
+    @State private var expanded: Bool
+    @State private var search = ""
+
+    init(group: ClashSelectorGroup, delays: [String: Int?], testing: Bool, canTest: Bool, initiallyExpanded: Bool = true, actions: ClashActions) {
+        self.group = group
+        self.delays = delays
+        self.testing = testing
+        self.canTest = canTest
+        self.actions = actions
+        _expanded = State(initialValue: initiallyExpanded)
+    }
+
+    private var shown: [String] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? group.members : group.members.filter { $0.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        ClashCard(title: group.name) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Text(group.now ?? "").font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(1)
+                    LookGlyph(icon: expanded ? .chevronUp : .chevronDown, symbol: expanded ? "chevron.up" : "chevron.down", size: 11)
+                        .foregroundStyle(Look.ink2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(expanded ? "Collapse" : "Expand")
+        } content: {
+            if expanded {
+                if group.members.count > 8 {
+                    ClashField(prompt: "Search Nodes", text: $search, submit: {}).clashRow()
+                }
+                if shown.isEmpty {
+                    Text("No Matches").font(.system(size: 12)).foregroundStyle(Look.ink2).clashRow()
+                } else if shown.count > 8 {
+                    ScrollView {
+                        LazyVStack(spacing: 0) { rows }
+                    }
+                    .frame(height: min(CGFloat(shown.count) * 38, 342))
+                } else {
+                    rows
+                }
+                if canTest {
+                    HStack(spacing: 14) {
+                        ClashButton("Test All Nodes") { actions.testAll() }.disabled(testing)
+                        Spacer()
+                        if testing { ProgressView().controlSize(.small) }
+                    }
+                    .clashRow()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rows: some View {
+        ForEach(Array(shown.enumerated()), id: \.offset) { _, member in
+            Button { actions.selectGroup(group.name, member) } label: {
+                HStack(spacing: 8) {
+                    LookChoice(on: group.now == member, multi: false, size: 12)
+                        .foregroundStyle(group.now == member ? Color.signal : Look.ink2)
+                    Text(member).lineLimit(1)
+                    Spacer(minLength: 8)
+                    let delay = ClashText.delay(delays[member])
+                    Text(delay).monospacedDigit().foregroundStyle(delay == "Timeout" ? Color.waiting : Look.ink2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .clashRow()
+        }
+    }
+}
+
 private struct ClashRadio: View {
     let chosen: Bool
     let action: () -> Void

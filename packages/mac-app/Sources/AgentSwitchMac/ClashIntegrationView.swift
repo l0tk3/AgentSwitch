@@ -46,6 +46,8 @@ struct ClashActions {
     var select: (ClashService, String?) -> Void = { _, _ in }
     /// A node of AgentSwitch's own `Manual` group (nil: its automatic choice).
     var selectManual: (String?) -> Void = { _ in }
+    /// A member of any live `Selector` group (subscription `Manual` when own rules are off, or custom groups).
+    var selectGroup: (String, String) -> Void = { _, _ in }
     var test: (ClashService, Bool) -> Void = { _, _ in }
     /// A template's rules are to be edited: they are fetched, then its sheet opens.
     var edit: (ClashTemplate) -> Void = { _ in }
@@ -131,6 +133,19 @@ struct ClashIntegrationView: View {
                                 // Where everything else goes with only AgentSwitch's rules (user #300).
                                 if let manual = view.manual { ClashManualCard(manual: manual, running: view.running, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays, testing: testingAll, actions: actions) }
                             }
+                        }
+                        // Live Selector groups outside the per-service groups and AgentSwitch's Manual (#5045).
+                        if !view.selectorGroups.isEmpty {
+                            ClashGroup("Proxy Groups") {
+                                ForEach(view.selectorGroups) { group in
+                                    ClashSelectorGroupCard(group: group, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays, testing: testingAll,
+                                                           canTest: view.source != nil && view.running,
+                                                           initiallyExpanded: view.selectorGroups.count <= 3 || group.name == view.defaultGroup || group.name == "Manual",
+                                                           actions: actions)
+                                }
+                            }
+                        }
+                        if view.source != nil {
                             ClashGroup("Rules") {
                                 ClashRulesCard(view: view, actions: actions)
                                 ClashDirectCard(view: view, actions: actions)
@@ -192,6 +207,7 @@ struct ClashIntegrationView: View {
             testAll: testAll,
             select: { service, node in run { try await $0.selectClash(service, node: node) } },
             selectManual: { node in run { try await $0.selectClashManual(node: node) } },
+            selectGroup: { group, choice in run { try await $0.selectClashGroup(group, choice: choice) } },
             test: test,
             edit: edit,
             editDNS: editDNS,
@@ -402,6 +418,7 @@ extension ClashView {
      "templates":{"domestic":{"on":true,"custom":false,"count":169},"block":{"on":false,"custom":true,"count":31}},"defaultGroup":"Candy",
      "dns":{"on":true,"custom":false,"overridden":false},
      "manual":{"live":true,"now":"US Los Angeles 01","autoNow":"JP Tokyo 01","auto":"自动选择","members":["自动选择","JP Tokyo 01","SG Singapore 01","US Los Angeles 01"]},
+     "groups":[{"name":"Streaming","now":"JP Tokyo 01","members":["JP Tokyo 01","SG Singapore 01","US Los Angeles 01","DIRECT"]}],
      "install":"clash://install-config?url=x",
      "phone":{"on":true,"listening":true,"problem":null,"links":[{"kind":"lan","url":"http://192.168.1.20:4714/clash/phone.yaml?k=demo"},{"kind":"tailnet","url":"http://100.64.0.2:4714/clash/phone.yaml?k=demo"}]}}
     """.utf8))
