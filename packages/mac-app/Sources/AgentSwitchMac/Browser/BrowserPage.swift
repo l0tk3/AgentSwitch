@@ -111,10 +111,9 @@ struct BrowserPage: View {
     @ViewBuilder
     private var empty: some View {
         if let problem = model.problem {
-            Text(problem).font(.system(size: 13)).foregroundStyle(Look.ink2).multilineTextAlignment(.center).padding(24)
+            EmptyStateView(glyph: "!", symbol: "exclamationmark.triangle", title: "Browser Unavailable", message: problem, isError: true)
         } else if model.loaded {
-            VStack(spacing: 14) {
-                Text("还没有打开的标签。").font(.system(size: 13)).foregroundStyle(Look.ink2)
+            EmptyStateView(glyph: "◎", symbol: "globe", title: "No Open Tabs", message: "还没有打开的标签。") {
                 Button { model.composeNew() } label: { BracketLabel(word: "+ New Tab", key: "⌘T") }
                     .buttonStyle(BracketButtonStyle())
             }

@@ -560,3 +560,44 @@ struct PartLabel: View {
         }
     }
 }
+
+/// Shared empty state across Mac pages (Passwords, Browser, Channels): quiet icon, title, optional detail and actions.
+struct EmptyStateView<Actions: View>: View {
+    let glyph: String
+    let symbol: String
+    let title: String
+    var message: String? = nil
+    var isError = false
+    @ViewBuilder var actions: Actions
+
+    init(glyph: String, symbol: String, title: String, message: String? = nil, isError: Bool = false, @ViewBuilder actions: () -> Actions = { EmptyView() }) {
+        self.glyph = glyph
+        self.symbol = symbol
+        self.title = title
+        self.message = message
+        self.isError = isError
+        self.actions = actions()
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            LookGlyph(glyph: glyph, symbol: symbol, size: 24)
+                .foregroundStyle(isError ? Color.failed : Look.faint)
+            Text(title)
+                .mono(13.5, weight: .medium)
+                .foregroundStyle(isError ? Color.failed : Look.ink)
+            if let message, !message.isEmpty {
+                Text(message)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(isError ? Color.failed : Look.ink2)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .frame(maxWidth: 360)
+            }
+            actions
+                .padding(.top, 4)
+        }
+        .padding(.horizontal, 32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

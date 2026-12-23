@@ -30,8 +30,6 @@ struct NodesView: View {
                     .disabled(store.mesh == nil || !(store.mesh?.files ?? true))
             } header: {
                 SectionLabel("This Mac")
-            } footer: {
-                Footer("Allow Pairing：手机和其他节点能否连接这台 Mac\nPaired Nodes May Type：其他节点能否用键盘直接在这台 Mac 的终端里输入；关闭后它们只能使用回复框和指定按键\nPaired Nodes May Read Files：手机和其他节点能否在文件栏中浏览这台 Mac 的文件，各自的范围在下面每一行的 Files 中设置\nPaired Nodes May Change Files：它们能否在读得到的范围内新建、改名、移到废纸篓，以及从手机传文件进来；AgentSwitch 自己的文件夹不会被改动")
             }
             Section {
                 if rows.isEmpty {
@@ -46,8 +44,6 @@ struct NodesView: View {
                 }
             } header: {
                 SectionLabel("Nodes")
-            } footer: {
-                Footer("每一行是一个已配对的节点或手机，两个方向各有一个开关，关闭立即生效；重新打开需要再次配对该方向\nFiles：它在文件栏中能浏览和附加这台 Mac 的哪些文件，范围只限制其他设备在文件栏中能浏览和附加的文件，配对的设备仍可在终端中让 agent 读取其他位置\nSSH Host：这台 Mac 用 ssh 连接该节点时用的主机名（例如 ~/.ssh/config 里的 Host），终端的 Open in VS Code 通过它用 Remote - SSH 打开文件夹；只保存在这台 Mac 上")
             }
             Section {
                 HStack(spacing: 8) {
@@ -55,8 +51,6 @@ struct NodesView: View {
                     Button("Pair With a Link…") { linking = true }.disabled(store.unsupported || !model.daemonReady)
                     Spacer()
                 }
-            } footer: {
-                Footer("要让手机或另一个节点使用这台 Mac：Show Pairing Code，要让这台 Mac 使用另一个节点：在那个节点上生成配对码，复制它的链接，然后 Pair With a Link")
             }
         }
         .settingsForm()

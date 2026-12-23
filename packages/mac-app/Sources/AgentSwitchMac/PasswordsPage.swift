@@ -308,12 +308,7 @@ struct PasswordsPage: View {
                 Button("Delete", role: .destructive) { Task { await model.remove() } }
             } message: { Text("删除后无法恢复。") }
         } else {
-            VStack(spacing: 10) {
-                LookGlyph(glyph: "▣", symbol: "lock", size: 26).foregroundStyle(Look.faint)
-                Text("No Password Selected").font(.system(size: 13, weight: .medium)).foregroundStyle(Look.ink2)
-                if let said = model.said { Text(said).font(.system(size: 12)).foregroundStyle(Look.ink2) }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            EmptyStateView(glyph: "▣", symbol: "lock", title: "No Password Selected", message: model.said)
         }
     }
 }

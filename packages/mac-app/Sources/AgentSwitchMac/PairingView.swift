@@ -18,13 +18,9 @@ struct PairingView: View {
             Form {
                 Section {
                     PairingCodeView()
-                } footer: {
-                    Footer("iPhone：使用 AgentSwitch 扫描二维码，另一台电脑：Copy for Another Mac，然后在那台电脑的「Nodes」中 Pair With a Link，配对码 5 分钟内有效，仅可使用一次")
                 }
                 Section {
                     Toggle("Use It Too", isOn: Binding(get: { session.back }, set: { session.back = $0 }))
-                } footer: {
-                    Footer("配对过来的是另一个节点时，这台 Mac 也使用它（一次配好两个方向），更改后请重新生成配对码")
                 }
                 if let paired = session.paired {
                     Section {

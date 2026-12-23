@@ -36,14 +36,18 @@ struct MainStatusBar: View {
                 service
                 if let phones = MainStatus.phones(model.devicesKnown ? model.devices : nil, online: model.remote?.onlineDevices,
                                                   remoteEnabled: model.remoteEnabled) {
-                    Rectangle().fill(Look.line).frame(width: 1, height: 12)
+                    statusRule
                     Text(phones)
                 }
             }
             .fixedSize()
+            .layoutPriority(2)
             Spacer(minLength: 12)
             if let files, files.open, !files.selection.isEmpty {
                 Text(files.selection.count == 1 ? "1 Selected" : "\(files.selection.count) Selected · \(FilesText.size(files.selectedSize, short: false))")
+                    .fixedSize()
+                    .layoutPriority(1)
+                if hasPageStatus { statusRule }
             }
             switch state.page {
             case .terminals:
@@ -63,9 +67,9 @@ struct MainStatusBar: View {
             case .clash:
                 EmptyView()
             case .rooms:
-                ForEach(state.roomsStatus, id: \.self) { Text(ClassicWords.phrase($0, in: look)) }
+                statusList(state.roomsStatus)
             case .dispatch:
-                ForEach(state.deskStatus, id: \.self) { Text(ClassicWords.phrase($0, in: look)) }
+                statusList(state.deskStatus)
             }
         }
         .mono(12)
@@ -75,6 +79,30 @@ struct MainStatusBar: View {
         // Clear of the window's rounded corner (user #625: 右下角的文字和圆角配合的不和谐; #684).
         .padding(.trailing, look.isClassic ? 28 : 16)
         .padding(.bottom, look.isClassic ? 3 : 0)
+    }
+
+    private var statusRule: some View {
+        HairRule(color: Look.line, vertical: true).frame(height: 11)
+    }
+
+    private var hasPageStatus: Bool {
+        switch state.page {
+        case .terminals: head.shown != nil
+        case .browser: browser != nil
+        case .clash: false
+        case .rooms: !state.roomsStatus.isEmpty
+        case .dispatch: !state.deskStatus.isEmpty
+        }
+    }
+
+    @ViewBuilder
+    private func statusList(_ items: [String]) -> some View {
+        ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+            if index > 0 { statusRule }
+            Text(ClassicWords.phrase(item, in: look))
+                .truncationMode(.tail)
+                .layoutPriority(index == items.count - 1 ? 1 : 0)
+        }
     }
 
     /// `■ Service`: green while the service answers, red with the trouble while it does not.
@@ -126,17 +154,25 @@ struct TerminalStatusItems: View {
     @Environment(\.interfaceLook) private var look
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             HStack(spacing: 7) {
                 AgentSprite(harness: context.harness)
                 if context.running, let color = context.profileColor { ProfileDot(color: color) }
                 Text(context.agent(in: look)).truncationMode(.tail)
             }
-            if let mode = context.mode { Text(ClassicWords.word(mode, in: look)) }
-            Text(context.size(in: look))
+            .layoutPriority(0)
+            if let mode = context.mode {
+                HairRule(color: Look.line, vertical: true).frame(height: 11)
+                Text(ClassicWords.word(mode, in: look)).fixedSize().layoutPriority(1)
+            }
+            HairRule(color: Look.line, vertical: true).frame(height: 11)
+            Text(context.size(in: look)).fixedSize().layoutPriority(1)
             // The device Claude Code says it is here (docs/profiles-v0.md §3.5): its first digits; the whole of it on
             // hover, and copied by a click.
-            if let device = context.device { DeviceItem(device: device) }
+            if let device = context.device {
+                HairRule(color: Look.line, vertical: true).frame(height: 11)
+                DeviceItem(device: device).fixedSize().layoutPriority(0)
+            }
             // The lock (Encrypt & Send) is gone with the gate from terminals (docs/profiles-v0.md §8, 2026-10-08: a
             // terminal's reply is typed as written). Its place is the browser's, when profiles bring one.
             if Self.sealOffered { Button(action: seal) {

@@ -385,18 +385,20 @@ private struct RoomsColumns: View {
         } else if let room = model.room {
             RoomView(model: model, room: room, home: home, showTerminal: state.onShowTerminal)
         } else if model.loaded, model.rooms.isEmpty {
-            VStack(spacing: 12) {
-                Text(model.error ?? "还没有房间。建一个，把正在运行的会话拉进来，它们就能互相说话。")
-                    .font(.system(size: 13)).foregroundStyle(model.error == nil ? Look.ink2 : Color.failed).multilineTextAlignment(.center).lineSpacing(4)
+            EmptyStateView(
+                glyph: "#", symbol: "bubble.left.and.bubble.right",
+                title: "No Channels",
+                message: model.error ?? "建一个频道，把正在运行的会话拉进来，它们就能互相说话。",
+                isError: model.error != nil
+            ) {
                 HStack(spacing: 8) {
                     Button { model.open(.new) } label: { BracketLabel(word: "New Channel") }.buttonStyle(BracketButtonStyle(role: .primary))
                     Button { model.importRooms() } label: { BracketLabel(word: "Import…") }.buttonStyle(BracketButtonStyle())
                         .help("导入从另一个节点导出的群聊（.agentswitch-room.zip）。")
                 }
             }
-            .padding(.horizontal, 40)
         } else if let error = model.error {
-            Text(error).font(.system(size: 13)).foregroundStyle(Color.failed).multilineTextAlignment(.center).padding(.horizontal, 40)
+            EmptyStateView(glyph: "!", symbol: "exclamationmark.triangle", title: "Unable to Load", message: error, isError: true)
         } else {
             BrailleSpinner()
         }
@@ -848,12 +850,12 @@ struct RoomBarControls: View {
             HStack(spacing: 4) {
                 if look.isClassic {
                     Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 12))
-                    Text("话题").font(.system(size: 12, weight: .medium))
+                    Text("Topics").font(.system(size: 12, weight: .medium))
                     if open > 0 { Text(verbatim: "\(open)").font(.system(size: 11, weight: .semibold)).monospacedDigit() }
                     if news { Circle().fill(Color.signal).frame(width: 5, height: 5) }
                 } else {
                     PixelIconView(icon: .topics)
-                    Text("话题").font(.system(size: 11.5, design: .monospaced))
+                    Text("Topics").font(.system(size: 11.5, design: .monospaced))
                     if open > 0 { Text(verbatim: "\(open)").font(.system(size: 11, design: .monospaced)).monospacedDigit().foregroundStyle(shown ? Color.signal : Look.ink2) }
                     if news { Rectangle().fill(Color.signal).frame(width: 4, height: 4) }
                 }

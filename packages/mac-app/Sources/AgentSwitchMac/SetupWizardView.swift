@@ -222,8 +222,6 @@ private struct LaunchStep: View {
         Form {
             Section {
                 LoginItemRows()
-            } footer: {
-                Footer("打开后，AgentSwitch 在登录时自动运行，iPhone 可随时连接这台 Mac。")
             }
         }
         .formStyle(.grouped)
@@ -246,8 +244,6 @@ private struct DoneStep: View {
                 }
             } header: {
                 SectionLabel("Examples")
-            } footer: {
-                Footer("需要你批准或回答时，iPhone 上会显示卡片。")
             }
             if model.setupUnmet > 0 {
                 Section {

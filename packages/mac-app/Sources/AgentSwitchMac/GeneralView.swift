@@ -24,16 +24,12 @@ struct GeneralView: View {
                     .disabled(!liveActivity)
             } header: {
                 SectionLabel("Live Activity")
-            } footer: {
-                Footer("任务或终端在进行、等你处理或刚有结果时显示：是菜单栏里的小胶囊，点一下展开，可以直接批准或拒绝，等你、完成、失败各有一段提示音；失败的结果会一直留着，直到你点开看过")
             }
 
             Section {
                 Toggle("Stay Awake While Working", isOn: $keepAwake)
             } header: {
                 SectionLabel("Power")
-            } footer: {
-                Footer("有任务在进行、手机连着，或（接着电源时）有终端开着，Mac 不会闲置睡眠，这些都结束后再保持 15 分钟；屏幕照常熄灭，手机和远程控制不会断，合盖且未接外接显示器时仍会睡眠")
             }
 
             Section {
@@ -50,8 +46,6 @@ struct GeneralView: View {
                 }
             } header: {
                 SectionLabel("Launch")
-            } footer: {
-                Footer("关闭时仅显示在菜单栏；打开设置窗口时临时显示在程序坞")
             }
 
             Section {
@@ -183,8 +177,6 @@ struct AppearanceSettingsView: View {
                 }
             } header: {
                 SectionLabel("Appearance")
-            } footer: {
-                Footer("Appearance 只换外观：图标、字体、按钮和提示的写法，功能、位置和快捷键不变，Pixel 是像素与字符的样子；Classic 是常见应用的样子，Theme 决定应用界面跟随系统、始终浅色或始终深色；原始终端画布保持暗色，网页本身由网站决定，Text Size 调整对话里文字的大小：消息、步骤、代码和回复框；侧栏、按钮和终端画面不变")
             }
         }
         .settingsForm()
@@ -224,8 +216,6 @@ struct TerminalsSettingsView: View {
                 }
             } header: {
                 SectionLabel("Terminals")
-            } footer: {
-                Footer("终端的 Open in 按钮（每块的标题栏、列表里终端的右键菜单）用它打开 agent 当前的文件夹，另一个节点上的终端通过 Remote - SSH 打开，要先在 Nodes 里填写那个节点的 SSH Host")
             }
 
             WorkDirSection()
@@ -334,6 +324,7 @@ struct NetworkSettingsView: View {
 /// 默认工作目录 (docs/control-v0.md §2): `GET|PUT /settings/workdir`; the daemon checks the folder and says why not.
 private struct WorkDirSection: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.interfaceLook) private var look
 
     private var control: ControlSettings { model.control }
 
@@ -342,10 +333,16 @@ private struct WorkDirSection: View {
         Section {
             LabeledContent("Location") {
                 HStack(spacing: 8) {
-                    if control.savingWorkDir { ProgressView().controlSize(.small) }
+                    if control.savingWorkDir {
+                        if look.isClassic { ProgressView().controlSize(.small) } else { BrailleSpinner() }
+                    }
                     Text(location).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                         .help(settings?.path ?? "")
                     Button("Choose…") { model.chooseWorkDir() }.disabled(settings == nil || control.savingWorkDir)
+                    Button("Reset") {
+                        if let settings { Task { await control.setWorkDir(settings.defaultToRestore(home: model.paths.userHome.path), model.client) } }
+                    }
+                    .disabled(settings == nil || settings?.isDefault == true || control.savingWorkDir)
                 }
             }
             if let problem = settings?.problem {
@@ -359,14 +356,6 @@ private struct WorkDirSection: View {
             }
         } header: {
             SectionLabel("Work Folder")
-        } footer: {
-            HStack(alignment: .top, spacing: 8) {
-                Footer("未指定文件夹的任务在此创建子文件夹，结果保留在其中")
-                Button("Reset") {
-                    if let settings { Task { await control.setWorkDir(settings.defaultToRestore(home: model.paths.userHome.path), model.client) } }
-                }
-                .disabled(settings == nil || settings?.isDefault == true || control.savingWorkDir)
-            }
         }
     }
 

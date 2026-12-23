@@ -96,8 +96,6 @@ struct PushSection: View {
             }
         } header: {
             SectionLabel("Push Notifications")
-        } footer: {
-            Footer("Phone Only 不经过任何服务器：iPhone 上的 App 运行时自己刷新锁屏卡片、发提醒，被系统挂起后就停止，Relay 由这台 Mac 经中转服务器推送，App 没在运行也能收到；内容在 Mac 上加密，只有你的手机能解开，中转服务器和苹果都看不到，各手机在打开 App 时自动登记")
         }
         .task(id: model.daemonReady) {
             guard !staged, model.daemonReady else { return }
