@@ -2,6 +2,7 @@ import AgentSwitchKit
 import AgentSwitchLive
 import AgentSwitchLiveUI
 import SwiftUI
+import UIKit
 
 // The interface's look on the phone (docs/ui-v0.md §8, 2026-10-04): `pixel`, the visual language of §7, or `classic`, a
 // standard app's. The look is handed down the environment from the root; the shared parts (PixelViews, Theme, PixelBox,
@@ -243,7 +244,8 @@ private struct Lifted: ViewModifier {
 }
 
 /// A form in the look (§9.2): the system's grouped cards in the classic look; in the pixel look square rows on a deck
-/// a step off the page — the system's inset cards are round, which the pixel look never is.
+/// a step off the page — with the same 1 pt `Theme.line` frame and 3 pt solid `Theme.pixelShadow` hard shadow as `deck()`
+/// (`RoomsTab`) and Android's `FormSection` — while keeping `List` intact for swipe actions, `.onDelete`, and `.refreshable`.
 struct LookForm<Content: View>: View {
     @ViewBuilder var content: Content
     @Environment(\.interfaceLook) private var look
@@ -254,15 +256,175 @@ struct LookForm<Content: View>: View {
         } else {
             List {
                 Group { content }
-                    .listRowBackground(Theme.panel)
+                    .listRowBackground(PixelFormRowSurface())
                     .listRowSeparatorTint(Theme.line)
             }
             .listStyle(.grouped)
             .toggleStyle(PixelToggleStyle())
-            // Off the screen's edges, as the classic card is: square, on a crisp panel.
+            // Off the screen's edges, as `deck()` and the classic card are: square, on a crisp deck with hard shadow.
             .contentMargins(.horizontal, Theme.Space.l, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .background { Theme.base.ignoresSafeArea() }
         }
+    }
+}
+
+/// Row background used by `LookForm` in Pixel mode: fills with `Theme.deck` and installs a lightweight non-interactive
+/// deck decorator on the enclosing `UICollectionView` to draw each section's 1 pt `Theme.line` border and 3 pt solid
+/// `Theme.pixelShadow` hard shadow — matching `deck()` and Android's `FormSection`.
+private struct PixelFormRowSurface: UIViewRepresentable {
+    func makeUIView(context: Context) -> PixelFormRowMarkerView { PixelFormRowMarkerView() }
+    func updateUIView(_ uiView: PixelFormRowMarkerView, context: Context) { uiView.syncDeck() }
+}
+
+private final class PixelFormRowMarkerView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(Theme.deck)
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        syncDeck()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        syncDeck()
+    }
+
+    func syncDeck() {
+        var view: UIView? = superview
+        while let current = view {
+            if let collectionView = current as? UICollectionView {
+                PixelFormDeckHost.attach(to: collectionView).scheduleUpdate()
+                return
+            }
+            view = current.superview
+        }
+    }
+}
+
+/// Non-interactive layers attached to a Pixel `LookForm`'s `UICollectionView`:
+/// - `shadowView` (behind cells): 3 pt offset solid `Theme.pixelShadow` under each deck section
+/// - `borderView` (above cells): 1 pt crisp `Theme.line` stroke framing each deck section
+private final class PixelFormDeckHost: UIView {
+    private static let hostTag = 0x5049_5844 // "PIXD"
+
+    private weak var collectionView: UICollectionView?
+    private let shadowLayer = CAShapeLayer()
+    private let borderView = UIView()
+    private let borderLayer = CAShapeLayer()
+    private var observations: [NSKeyValueObservation] = []
+    private var scheduled = false
+
+    static func attach(to collectionView: UICollectionView) -> PixelFormDeckHost {
+        if let existing = collectionView.subviews.first(where: { $0.tag == hostTag }) as? PixelFormDeckHost {
+            return existing
+        }
+        let host = PixelFormDeckHost(collectionView: collectionView)
+        collectionView.insertSubview(host, at: 0)
+        collectionView.addSubview(host.borderView)
+        return host
+    }
+
+    private init(collectionView: UICollectionView) {
+        self.collectionView = collectionView
+        super.init(frame: .zero)
+        tag = Self.hostTag
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        layer.zPosition = -100
+        shadowLayer.strokeColor = nil
+        layer.addSublayer(shadowLayer)
+
+        borderView.isUserInteractionEnabled = false
+        borderView.backgroundColor = .clear
+        borderView.layer.zPosition = 100
+        borderLayer.fillColor = nil
+        borderLayer.lineWidth = 1
+        borderView.layer.addSublayer(borderLayer)
+
+        observations.append(collectionView.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.scheduleUpdate() }
+        })
+        observations.append(collectionView.observe(\.bounds, options: [.new]) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.scheduleUpdate() }
+        })
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.applyColors()
+        }
+        applyColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        observations.forEach { $0.invalidate() }
+    }
+
+    func scheduleUpdate() {
+        guard !scheduled else { return }
+        scheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.scheduled = false
+            self.updatePaths()
+        }
+    }
+
+    private func applyColors() {
+        shadowLayer.fillColor = UIColor(Theme.pixelShadow).resolvedColor(with: traitCollection).cgColor
+        borderLayer.strokeColor = UIColor(Theme.line).resolvedColor(with: traitCollection).cgColor
+    }
+
+    private func updatePaths() {
+        guard let cv = collectionView else { return }
+        applyColors()
+        let shadowPath = UIBezierPath()
+        let borderPath = UIBezierPath()
+        let sections = cv.numberOfSections
+        // Map visible cells by section so rows that opt out with `.listRowBackground(Color.clear)` are not framed.
+        var markedBySection: [Int: [CGRect]] = [:]
+        var unmarkedSections = Set<Int>()
+        for cell in cv.visibleCells {
+            guard let ip = cv.indexPath(for: cell) else { continue }
+            if hasMarker(in: cell) {
+                markedBySection[ip.section, default: []].append(cell.frame)
+            } else {
+                unmarkedSections.insert(ip.section)
+            }
+        }
+        for section in 0..<sections {
+            let count = cv.numberOfItems(inSection: section)
+            guard count > 0 else { continue }
+            let rect: CGRect?
+            if unmarkedSections.contains(section) {
+                guard let frames = markedBySection[section], !frames.isEmpty else { continue }
+                rect = frames.reduce(frames[0]) { $0.union($1) }
+            } else if let first = cv.layoutAttributesForItem(at: IndexPath(item: 0, section: section))?.frame,
+                      let last = cv.layoutAttributesForItem(at: IndexPath(item: count - 1, section: section))?.frame {
+                rect = first.union(last)
+            } else {
+                rect = nil
+            }
+            guard let rect, rect.width > 1, rect.height > 1 else { continue }
+            shadowPath.append(UIBezierPath(rect: rect.offsetBy(dx: 3, dy: 3)))
+            borderPath.append(UIBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5)))
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadowLayer.path = shadowPath.cgPath
+        borderLayer.path = borderPath.cgPath
+        CATransaction.commit()
+    }
+
+    private func hasMarker(in view: UIView) -> Bool {
+        if view is PixelFormRowMarkerView { return true }
+        for sub in view.subviews where hasMarker(in: sub) { return true }
+        return false
     }
 }
