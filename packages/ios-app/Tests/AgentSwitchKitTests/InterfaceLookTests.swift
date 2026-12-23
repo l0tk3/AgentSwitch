@@ -16,6 +16,17 @@ final class InterfaceLookTests: XCTestCase {
         XCTAssertFalse(InterfaceLook.pixel.isClassic)
     }
 
+    func testAppThemeDefaultsToSystemAndLoadsAllModes() {
+        XCTAssertEqual(AppTheme.load(nil), .system)
+        XCTAssertEqual(AppTheme.load(""), .system)
+        XCTAssertEqual(AppTheme.load("Dark"), .system)
+        XCTAssertEqual(AppTheme.load("system"), .system)
+        XCTAssertEqual(AppTheme.load("light"), .light)
+        XCTAssertEqual(AppTheme.load("dark"), .dark)
+        XCTAssertEqual(AppTheme.key, "appTheme")
+        XCTAssertEqual(AppTheme.allCases.map(\.label), ["System", "Light", "Dark"])
+    }
+
     func testTheClassicLookHasItsOwnWordForAFewShortWords() {
         for (pixel, classic) in [("Busy", "Working"), ("Waiting", "Needs You"), ("Idle", "Ready"), ("Exited", "Ended"),
                                  ("[!] Approval", "Approval Needed"), ("[?] Question", "Question"), ("? Question", "Question"),

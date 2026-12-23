@@ -18,17 +18,45 @@ extension EnvironmentValues {
 /// (HomeIcon): set when the app comes to the front and when the look changes.
 private struct FollowsLook: ViewModifier {
     @AppStorage(InterfaceLook.key) private var raw = InterfaceLook.classic.rawValue
+    @AppStorage(AppTheme.key) private var themeRaw = AppTheme.system.rawValue
     @Environment(\.scenePhase) private var scenePhase
+
+    private static func applyWindowStyle(_ theme: AppTheme) {
+        let style: UIUserInterfaceStyle = switch theme {
+        case .system: .unspecified
+        case .light: .light
+        case .dark: .dark
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows where window.overrideUserInterfaceStyle != style {
+                window.overrideUserInterfaceStyle = style
+            }
+        }
+    }
 
     func body(content: Content) -> some View {
         let look = InterfaceLook.load(raw)
+        let theme = AppTheme.load(themeRaw)
+        let preferredScheme: ColorScheme? = switch theme {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
         content
             .environment(\.interfaceLook, look)
+            .preferredColorScheme(preferredScheme)
             .tint(look.isClassic ? Theme.signal : nil)
             .modifier(LookToggleModifier())
             .id(look)
             .onChange(of: scenePhase, initial: true) { _, phase in
-                if phase == .active { HomeIcon.follow(look) }
+                if phase == .active {
+                    HomeIcon.follow(look)
+                    Self.applyWindowStyle(theme)
+                }
+            }
+            .onChange(of: theme, initial: true) { _, next in
+                Self.applyWindowStyle(next)
             }
             .onChange(of: look) { _, look in HomeIcon.follow(look); ChannelsWidgetFeed.relook() }
     }

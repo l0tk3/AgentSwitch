@@ -28,6 +28,26 @@ public enum InterfaceLook: String, CaseIterable, Sendable {
     public var isClassic: Bool { self == .classic }
 }
 
+/// App-wide colour scheme preference (`Theme: System / Light / Dark` in Settings › Appearance).
+public enum AppTheme: String, CaseIterable, Sendable {
+    case system, light, dark
+
+    /// Where the theme is kept (UserDefaults; `-appTheme light|dark|system` on the command line overrides one run).
+    public static let key = "appTheme"
+
+    public static func load(_ raw: String?) -> AppTheme { raw.flatMap(AppTheme.init(rawValue:)) ?? .system }
+
+    public static var current: AppTheme { load(UserDefaults.standard.string(forKey: key)) }
+
+    public var label: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+}
+
 /// The classic look's short words where they are not the pixel look's (§8, the user: 英文 — the concept page's
 /// "经典 · English" column). Everything else is the same word in both looks, without `[ ]` and `//`.
 public enum ClassicWords {

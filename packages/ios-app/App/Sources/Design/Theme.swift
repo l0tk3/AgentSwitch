@@ -37,9 +37,9 @@ enum Theme {
     /// The page under the conversation and a task: black, or paper in light mode.
     static let base = Color(light: 0xFAF9F6, dark: 0x000000, classicLight: 0xF2F2F7, classicDark: 0x000000)
     static let ink = Color(light: 0x151413, dark: 0xECEAE4, classicLight: 0x1D1D1F, classicDark: 0xF2F2F7)
-    static let inkDim = Color(light: 0x6E6960, dark: 0x7E7B75, classicLight: 0xA6A6AB, classicDark: 0x6C6C72)
-    /// §7.3's 次 (second ink): muted UI text and idle icons, lifted in Pixel v2 for crisp legibility.
-    static let secondaryInk = Color(light: 0x524E48, dark: 0xACA9A2, classicLight: 0x6E6E73, classicDark: 0xA2A2A8)
+    static let inkDim = Color(light: 0x6E6960, dark: 0x7E7B75, classicLight: 0x6E6E73, classicDark: 0x6C6C72)
+    /// §7.3's 次 (second ink): muted UI text and idle icons, lifted for crisp legibility.
+    static let secondaryInk = Color(light: 0x524E48, dark: 0xACA9A2, classicLight: 0x4A4A4F, classicDark: 0xA2A2A8)
     /// Quiet bubble/surface step between `panel` and `raised`.
     static let said = Color(light: 0xEDEAE3, dark: 0x151515, classicLight: 0xF2F2F7, classicDark: 0x1C1C1E)
     /// 1 px lines: card frames, rules.

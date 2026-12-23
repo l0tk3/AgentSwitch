@@ -51,7 +51,6 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ScrollViewReader { reader in form(reader) }
-            .tint(.accentColor)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: SettingsRoute.self) { route in destination(route) }
@@ -193,6 +192,7 @@ struct SettingsView: View {
 /// again in the look chosen (Look.swift), this sheet staying open.
 private struct AppearanceSection: View {
     @AppStorage(InterfaceLook.key) private var raw = InterfaceLook.classic.rawValue
+    @AppStorage(AppTheme.key) private var themeRaw = AppTheme.system.rawValue
     @AppStorage(RecordTextSize.key) private var textStep = 0
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
@@ -210,6 +210,10 @@ private struct AppearanceSection: View {
                 .pickerStyle(.segmented)
                 // The Live Activity showing now is drawn again in the look chosen.
                 .onChange(of: raw) { model.syncLive() }
+                Picker("Theme", selection: $themeRaw) {
+                    ForEach(AppTheme.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
                 // The conversation's text (2026-10-08, user: 手机上没有调整字体大小的地方).
                 Stepper(value: $textStep, in: RecordTextSize.steps) {
                     LabeledContent("Text Size", value: textSizeLabel)
@@ -220,6 +224,10 @@ private struct AppearanceSection: View {
                     selection: $raw
                 )
                 .onChange(of: raw) { model.syncLive() }
+                PixelSegmentedSwitch(
+                    options: AppTheme.allCases.map { ($0.label, $0.rawValue) },
+                    selection: $themeRaw
+                )
                 HStack(spacing: 12) {
                     Text("Text Size").mono(14).foregroundStyle(Theme.ink)
                     Spacer(minLength: 8)
