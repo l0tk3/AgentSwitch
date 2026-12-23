@@ -9,7 +9,7 @@ import { Hono } from "hono";
 import type { ApiDeps } from "../src/api/shared.js";
 import { mountTerminals } from "../src/api/terminals.js";
 import { TerminalHost, type LaunchRequest } from "../src/terminals/host.js";
-import { claudeConfigFile, loadTrustedFolders, pretrust, sharedTrust, trustState, saveTrustedFolders, trustedElsewhere, trustedRootOf, trustListed, trustInClaude, trustInCodex, trustRefusal, type TrustList } from "../src/terminals/trustedFolders.js";
+import { agySettingsFile, claudeConfigFile, loadTrustedFolders, pretrust, sharedTrust, trustState, saveTrustedFolders, trustedElsewhere, trustedRootOf, trustListed, trustInAgy, trustInClaude, trustInCodex, trustRefusal, type TrustList } from "../src/terminals/trustedFolders.js";
 import { TARGETS_PATH } from "./helpers.js";
 
 const temp = () => realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-trust-")));
@@ -333,6 +333,27 @@ describe("trusted folders", () => {
     expect(pretrust("claude-code", join(root, "lone/sub"), { CLAUDE_CONFIG_DIR: config }, list, () => undefined)).toBeNull();
     expect(pretrust("claude-code", join(root, "lone"), { CLAUDE_CONFIG_DIR: config }, list, () => undefined)).toBe("written");
     expect(Object.keys(JSON.parse(readFileSync(join(config, ".claude.json"), "utf8")).projects)).toEqual([join(root, "lone")]);
+  });
+
+  it("recognizes folders already trusted in Antigravity's settings.json via sharedTrust / trustListed / pretrust (#5070)", () => {
+    const root = temp(), userHome = join(root, "home"), asHome = join(root, "as");
+    const repo = join(root, "repo"), sub = join(repo, "sub");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(sub, { recursive: true });
+    const own = agySettingsFile({ HOME: userHome });
+    expect(trustInAgy(own, [repo]).outcome).toBe("written");
+    const shared = sharedTrust(asHome, userHome);
+    expect(shared.agy).toEqual([own]);
+    const list: TrustList = { folders: [], only: [], shared: () => shared };
+    expect(trustListed(repo, list, "agy")).toBe(true);
+    // Antigravity checks the workspace itself, not ancestor repo roots.
+    expect(trustListed(sub, list, "agy")).toBe(false);
+    expect(trustedElsewhere("agy", repo, shared.agy)).toContain(repo);
+    expect(pretrust("agy", repo, { HOME: userHome }, list, () => undefined)).toBe("already");
+    // Another agy home without the folder gets it synced from shared trust.
+    const otherGem = join(root, "other-gem");
+    expect(pretrust("agy", repo, { HOME: userHome, AGENTSWITCH_AGY_HOME: otherGem }, list, () => undefined)).toBe("written");
+    expect(JSON.parse(readFileSync(join(otherGem, "antigravity-cli", "settings.json"), "utf8")).trustedWorkspaces).toContain(repo);
   });
 });
 

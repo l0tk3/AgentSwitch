@@ -506,7 +506,7 @@ esac
     const app = new Hono();
     const questions: string[] = [];
     const prepared: [string, string | null][] = [];
-    mountTerminals(app, { profiles: w.store, exits: pool(), profileBrowsers: { of: () => ({ visible: () => true }) }, terminals: { host, audit: { record() { /* not looked at */ } }, agents: ["claude-code", "codex"], style: () => ({}), elsewhere: async () => null,
+    mountTerminals(app, { profiles: w.store, exits: pool(), profileBrowsers: { of: () => ({ visible: () => true }) }, terminals: { host, audit: { record() { /* not looked at */ } }, agents: ["claude-code", "codex", "agy"], style: () => ({}), elsewhere: async () => null,
       prepare: async (harness: string, home?: string) => { prepared.push([harness, home ?? null]); },
       signedIn: (harness: string, home: string) => { questions.push(home); return signedIn(harness, home); } } } as unknown as ApiDeps);
     mountProfiles(app, { profiles: w.store, terminals: { host } } as unknown as ApiDeps);
@@ -641,6 +641,50 @@ esac
     expect(keyed.status).toBe(201);
     expect(asked.at(-1)?.model).toBeUndefined();
     expect(asked.at(-1)?.mode).toBe("bypass");
+  });
+
+  it("supports Continue As, batch Continue As, and proxied browserKey for Antigravity API-key profiles (#5070)", async () => {
+    const { store, call, root, host, asked } = served(async () => true);
+    const far = await upstream();
+    const keyPlain = store.create("agy", "KeyPlain", "api", { key: "enc:v1:" + "A".repeat(40) });
+    const keyProxied = store.create("agy", "KeyProxied", "api", { key: "enc:v1:" + "B".repeat(40) });
+    store.setProxy("agy", keyProxied.id, { server: far.server });
+
+    // Non-Default API-key profile without proxy drops browserKey; with proxy keeps its own browserKey.
+    expect((await call("POST", "/terminals", { harness: "agy", cwd: root, profile: keyPlain.id })).status).toBe(201);
+    expect(asked.at(-1)?.browserKey).toBeUndefined();
+    expect((await call("POST", "/terminals", { harness: "agy", cwd: root, profile: keyProxied.id })).status).toBe(201);
+    expect(asked.at(-1)?.browserKey).toBe(`agy.${keyProxied.id}`);
+
+    // Single Continue As from Default -> KeyProxied works for agy.
+    const session = "11111111-2222-3333-4444-555555555555";
+    const started = await call("POST", "/terminals/resume", { allowContextTransfer: true, harness: "agy", cwd: root, agentSessionId: session, profile: "default" });
+    expect(started.status).toBe(201);
+    const oldId = started.json.terminal.id as string;
+    const moved = await call("POST", "/terminals/resume", { allowContextTransfer: true, harness: "agy", cwd: root, agentSessionId: session, switchFrom: oldId, profile: keyProxied.id });
+    expect(moved.status).toBe(201);
+    expect(moved.json.terminal.profile?.id).toBe(keyProxied.id);
+    expect(asked.at(-1)?.browserKey).toBe(`agy.${keyProxied.id}`);
+
+    // Batch Continue As dry-run and confirm work for agy (readiness signaled by AgyStatus).
+    const movedId = moved.json.terminal.id as string;
+    const plan = await call("POST", "/terminals/continue-as", { harness: "agy", from: keyProxied.id, to: keyPlain.id });
+    expect(plan.status).toBe(200);
+    expect(plan.json.moves.map((m: { id: string }) => m.id)).toEqual([movedId]);
+    let finished = false;
+    const pending = call("POST", "/terminals/continue-as", { harness: "agy", from: keyProxied.id, to: keyPlain.id, confirmed: true, ids: [movedId] }).finally(() => { finished = true; });
+    const greeted = new Set<string>(asked.map((x) => x.id));
+    while (!finished) {
+      for (const r of asked.filter((x) => x.harness === "agy" && !greeted.has(x.id))) {
+        greeted.add(r.id);
+        await host.hook(r.id, r.hookToken, { event: "AgyStatus", payload: { agent_state: "idle", conversation_id: r.resume, at: Date.now() } });
+      }
+      await new Promise((ok) => setTimeout(ok, 20));
+    }
+    const done = await pending;
+    expect(done.status).toBe(200);
+    expect(done.json.results).toEqual([expect.objectContaining({ id: movedId, ok: true })]);
+    expect(host.get(movedId)).toBeNull();
   });
 
   it("is Codex's too: asked in its folder, started at the sign-in, its folder linked and its hooks made ready first", async () => {

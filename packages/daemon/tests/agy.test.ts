@@ -22,7 +22,8 @@ import { SessionSearch } from "../src/sessions/search.js";
 import { AGY_MCP_SERVER, agyDenyRules, agyInputEmpty, agyMcpEntry, agySettings, agyStatus, ensureAgyMcp } from "../src/terminals/agy.js";
 import { slashCommands } from "../src/terminals/commands.js";
 import { elsewhereCheck, type Proc } from "../src/terminals/elsewhere.js";
-import { choicesOnScreen, TerminalHost, type Launcher } from "../src/terminals/host.js";
+import { probeModels } from "../src/profiles/apiKeys.js";
+import { choicesOnScreen, goesOnWith, TerminalHost, type Launcher, type TerminalInfo } from "../src/terminals/host.js";
 import { AGY_KEYED, agentLauncher, HOOK_SCRIPT } from "../src/terminals/launch.js";
 import { agySettingsFile, pretrust, trustInAgy } from "../src/terminals/trustedFolders.js";
 import { TARGETS_PATH } from "./helpers.js";
@@ -686,5 +687,26 @@ describe("the Chat Room's tools for Antigravity", () => {
     for (const h of ["cloudcode-pa.googleapis.com", "aicode.googleapis.com", "businessaicode.googleapis.com", "aiplatform.googleapis.com", "*.aiplatform.googleapis.com"]) {
       expect(MODEL_HOSTS).toContain(h);
     }
+  });
+
+  it("preserves agy's live modeNow in goesOnWith (#5070)", () => {
+    const info = (modeNow: string | null, mode: "manual" | "auto" | "bypass" = "manual") =>
+      ({ harness: "agy", mode, modeNow, model: "gemini-4-neon-high", modelNow: null, modelBeforeFallback: null }) as unknown as TerminalInfo;
+    expect(goesOnWith(info("auto", "manual")).mode).toBe("auto");
+    expect(goesOnWith(info("bypassPermissions", "manual")).mode).toBe("bypass");
+    expect(goesOnWith(info("plan", "auto")).mode).toBe("manual");
+    expect(goesOnWith(info("acceptEdits", "auto")).mode).toBe("manual");
+    expect(goesOnWith(info("default", "auto")).mode).toBe("manual");
+    expect(goesOnWith(info(null, "auto")).mode).toBe("auto");
+  });
+
+  it("does not double /v1beta when probing an agy relay whose baseUrl already ends with /v1beta (#5070)", async () => {
+    const seen: string[] = [];
+    const res = await probeModels("agy", "https://relay.example.com/v1beta/", "test-key", async (input) => {
+      seen.push(String(input));
+      return new Response(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro" }] }), { headers: { "content-type": "application/json" } });
+    });
+    expect(seen).toEqual(["https://relay.example.com/v1beta/models?pageSize=1000"]);
+    expect(res).toEqual({ models: ["gemini-2.5-pro"] });
   });
 });

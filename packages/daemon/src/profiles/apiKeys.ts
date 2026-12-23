@@ -121,7 +121,7 @@ function raceSignal<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
 function endpointOf(agent: ProfileAgent, base: string, key: string, wire?: Wire): { readonly url: string; readonly headers: Record<string, string> } {
   // Gemini's: `GET <base>/v1beta/models`, the key in `x-goog-api-key` as Antigravity sends it; `{ models: [{ name: "models/<id>" }] }`.
   const anthropic = agent === "claude-code" || wire === "messages";
-  const url = anthropic ? `${agent === "claude-code" ? base : anthropicRoot(base)}/v1/models?limit=1000` : agent === "agy" ? `${base}/v1beta/models?pageSize=1000` : `${base}/models`;
+  const url = anthropic ? `${agent === "claude-code" ? base : anthropicRoot(base)}/v1/models?limit=1000` : agent === "agy" ? `${base.replace(/\/v1beta$/i, "")}/v1beta/models?pageSize=1000` : `${base}/models`;
   const headers: Record<string, string> = !key ? {}
     : anthropic ? { "x-api-key": key, authorization: `Bearer ${key}`, "anthropic-version": "2023-06-01" }
     : agent === "agy" ? { "x-goog-api-key": key } : { authorization: `Bearer ${key}` };

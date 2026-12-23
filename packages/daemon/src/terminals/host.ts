@@ -685,7 +685,7 @@ export function fellBack(from: string, to: string): boolean {
  *  three, never more than it allowed (a narrower one asks each time); another agent's, bypass when it has gone there;
  *  else the one it started in. */
 export function goesOnWith(info: TerminalInfo): { readonly model: string | null; readonly mode: PermissionMode } {
-  const said = info.modeNow ? (info.harness === "claude-code" ? claudeMode(info.modeNow) : /bypass/i.test(info.modeNow) ? "bypass" : undefined) : undefined;
+  const said = info.modeNow ? (info.harness === "claude-code" || info.harness === "agy" ? claudeMode(info.modeNow) : /bypass/i.test(info.modeNow) ? "bypass" : undefined) : undefined;
   return { model: info.modelBeforeFallback ?? info.modelNow ?? info.model, mode: said ?? info.mode };
 }
 

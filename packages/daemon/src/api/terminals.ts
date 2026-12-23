@@ -521,7 +521,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       if (!previous || previous.harness !== resumed.harness || previous.agentSessionId !== agentSessionId || fork || (!resumed.profile && !isRestart))
         return c.json({ error: "the terminal and session must match, with a target profile and no fork" }, 409);
       if (!isRestart) {
-        if (previous.harness !== "claude-code" && previous.harness !== "codex") return c.json({ error: "this agent cannot switch profiles" }, 400);
+        if (previous.harness !== "claude-code" && previous.harness !== "codex" && previous.harness !== "agy") return c.json({ error: "this agent cannot switch profiles" }, 400);
         if (!deps.profiles?.all()[previous.harness].profiles.some((p) => p.id === resumed.profile)) return c.json({ error: "no such profile" }, 404);
         if ((previous.profile?.id ?? DEFAULT_PROFILE) === resumed.profile) return c.json({ terminal: previous, existing: true });
       } else if (!RESUMES.has(previous.harness)) return c.json({ error: `${previous.harness} cannot continue a session` }, 400);
@@ -614,9 +614,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       const way = await exitFor(deps, body.data.harness, wanted, profile.name);
       if ("refused" in way) return c.json({ error: way.refused }, way.status);
       profile = { ...profile, ...way };
-      // A browser of its own goes with a folder of its own: without one the shared browser, and the system's for a
-      // page the agent asks to have opened.
-      if (wanted === DEFAULT_PROFILE ? !ownDefault : !profile.home) delete profile.browserKey;
+      // A browser of its own goes with a folder of its own or a proxy of its own: without either, the shared browser,
+      // and the system's for a page the agent asks to have opened.
+      if (wanted === DEFAULT_PROFILE ? !ownDefault : !profile.home && !profile.proxy) delete profile.browserKey;
     }
     // A profile nobody is signed in to starts at its sign-in (docs/profiles-v0.md §3.1), not at a prompt that cannot
     // answer. Asked of the agent itself; when it does not say, nothing is assumed.
@@ -733,7 +733,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   // one still fit to move goes on under `to` through `/terminals/resume`, one after the other (the next is stopped
   // only once the one before has started again); each says how it went, a failed one keeps its old terminal.
   const BatchContinueAs = z.object({
-    harness: z.enum(["claude-code", "codex"]),
+    harness: z.enum(["claude-code", "codex", "agy"]),
     from: z.string().regex(/^[a-z0-9]{6,16}$|^default$/),
     to: z.string().regex(/^[a-z0-9]{6,16}$|^default$/),
     confirmed: z.boolean().optional(),
@@ -984,7 +984,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
           return c.json({ error: way.refused }, way.status);
         }
         profile = { ...profile, ...way };
-        if (wanted === DEFAULT_PROFILE ? !ownDefault : !profile.home) delete profile.browserKey;
+        if (wanted === DEFAULT_PROFILE ? !ownDefault : !profile.home && !profile.proxy) delete profile.browserKey;
       }
       if (action === "stop-resume") {
         const already = host.list().find((x) => x.status !== "exited" && x.harness === "claude-code" && x.agentSessionId === bg.sessionId);
