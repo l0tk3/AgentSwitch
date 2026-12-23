@@ -447,10 +447,13 @@ public final class RoomOnly {
         let from = full ? first! : 0, there = Set(page.map(\.seq)), was = messages.count
         if member.member != nil { gone.formUnion(messages.lazy.map(\.seq).filter { $0 >= from && !there.contains($0) }) }
         note(page)
-        let new = came.filter { $0.seq > had }
-        messages = kept(messages) + new
-        bottom = max(had, last ?? had)
-        return !new.isEmpty || messages.count != was
+        // Many deleted, the service fills the page with earlier ones than were read: they join on, without a gap (review
+        // #4944).
+        let new = came.filter { $0.seq > had }, above = came.filter { $0.seq < top ?? 0 }
+        messages = above + kept(messages) + new
+        (top, bottom) = (min(top ?? had, first ?? had), max(had, last ?? had))
+        if !full || reachesCleared(page) { atStart = true }
+        return !new.isEmpty || !above.isEmpty || messages.count != was
     }
 
     /// The room's read has some of them as they are now: deleted elsewhere, taken back. True: some went.

@@ -686,6 +686,45 @@ final class RoomChoiceTests: XCTestCase {
         XCTAssertEqual(old.messages, had)
     }
 
+    /// Review #4944: most of what was read deleted elsewhere, the newest page reaches further up than what was read: those
+    /// join on, and the page knows where it ends.
+    func testManyDeletedElsewhereBringTheEarlierOnes() async throws {
+        // `left`: how many stay in all, of which the last is the first that was read. The page asks for 50.
+        for (last, left) in [(140, 27), (400, 60), (400, 200)] {
+            let web = (1...last).filter { $0 % 10 != 0 }
+            let mac = Mac(last: last), api = api(mac), only = try known("web")
+            try await only.read(api, lastSeq: last) { true }
+            XCTAssertFalse(only.atStart)
+            let top = try XCTUnwrap(only.messages.first?.seq)
+            let stay = Array(web.filter { $0 <= top }.suffix(left))
+            mac.delete(web.filter { !stay.contains($0) })
+            let changed = try await only.read(api, lastSeq: last) { true }
+            XCTAssertTrue(changed)
+            XCTAssertEqual(only.messages.map(\.seq), Array(stay.suffix(50)))
+            XCTAssertEqual(only.atStart, stay.count < 50)
+            while !only.atStart { let more = try await only.readAbove(api) { true }; XCTAssertNotNil(more) }
+            XCTAssertEqual(only.messages.map(\.seq), stay)
+        }
+        // None left at all: the end, not a page still to be read.
+        let mac = Mac(last: 400), api = api(mac), only = try known("web")
+        try await only.read(api, lastSeq: 400) { true }
+        mac.delete(Array(1...400))
+        try await only.read(api, lastSeq: 400) { true }
+        XCTAssertTrue(only.messages.isEmpty && only.atStart && !only.isSeeking)
+        // The page above on its way meanwhile: let go of, nothing twice.
+        let web = (1...400).filter { $0 % 10 != 0 }, busy = Mac(last: 400), it = self.api(busy), one = try known("web")
+        try await one.read(it, lastSeq: 400) { true }
+        busy.hold()
+        let late = Task { try await one.readAbove(it) { true } }
+        await held(busy)
+        busy.delete(Array(web.suffix(99)))
+        busy.letGo()
+        try await one.read(it, lastSeq: 400) { true }
+        _ = try await late.value
+        while !one.atStart { _ = try await one.readAbove(it) { true } }
+        XCTAssertEqual(one.messages.map(\.seq), Array(web.dropLast(99)))
+    }
+
     /// Deleted elsewhere while the page is open: gone from it, and from those chosen.
     func testOneDeletedElsewhereLeavesTheMembersPage() async throws {
         for old in [false, true] {

@@ -567,7 +567,7 @@ final class RoomPageModel {
         guard countOnly, let only, let call, here(call.api) != nil else { return }
         countOnly = false
         let asked = only.newest, numbers = await choice.count(call)
-        guard call.isNow else { return }
+        guard call.isNow, self.only === only else { return }
         only.counted(numbers, asked: asked)
         choice.heard(deleted: only.gone)
     }
