@@ -208,7 +208,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     val only = model.only
     LaunchedEffect(only) { if (only != null) { menu = null; nav.backTo("room:$id") } }
     // Its newest read again as something is said or done in the room.
-    LaunchedEffect(only, detail?.room?.lastSeq, deed?.running, app.api) { while (only != null && !only.refresh(app.api)) delay(3_000) }
+    LaunchedEffect(only, model.heard, detail?.room?.lastSeq, deed?.running, app.api) { while (only != null && !only.refresh(app.api)) delay(3_000) }
     // Whether numbers can be asked for: known before it is offered.
     LaunchedEffect(only != null || model.picks != null, app.api) {
         while ((only != null || model.picks != null) && app.api != null && model.numbers == null) { model.askNumbers(app.api); if (model.numbers == null) delay(3_000) }
@@ -512,7 +512,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         )
         if (kind != null) return@PixelBoxEffect PixelBox(
             head = kind.word, tone = PixelBox.Tone.Red, cancel = "取消",
-            message = RoomPicks.asks(kind, asking.seqs.size, asking.back, asking.total, unread = asking.seqs.size - going.size), actions = listOf(action(kind)),
+            message = RoomPicks.asks(kind, asking.seqs.size, asking.back, asking.left, unread = asking.seqs.size - going.size), actions = listOf(action(kind)),
         )
         val m = going.first()
         val toMembers = RoomPicks.offers(RoomDeedKind.Tell, going, asking.back)
@@ -777,7 +777,7 @@ private fun Timeline(
         LazyColumn(Modifier.fillMaxSize(), state = state) {
             item("begin") {
                 when {
-                    only != null && (!only.read || only.atBeginning) -> OnlyBeginning(only)
+                    only != null && (!only.read || only.atBeginning) -> OnlyBeginning(only) { if (!model.heard) model.refresh(app.api); only.refresh(app.api) }
                     only == null && model.atBeginning -> RoomBeginning(detail)
                     else -> Column(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         only?.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = Theme.failed, style = plain(13)) }
@@ -840,12 +840,24 @@ private fun Timeline(
 
 /** The top of one member's messages: being read, why not, or that there are none before. */
 @Composable
-private fun OnlyBeginning(only: RoomOnly) {
+private fun OnlyBeginning(only: RoomOnly, again: suspend () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var long by remember(only) { mutableStateOf(false) }
+    var asking by remember(only) { mutableStateOf(false) }
+    // It has been a while: `Retry`, though the page asks again by itself (lead #4804).
+    LaunchedEffect(only) { delay(5_000); long = true }
+    if (!only.read) return Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BrailleSpinner(color = Theme.secondaryInk)
+            Text("正在读取", color = Theme.inkDim, style = plain(13))
+        }
+        only.error?.let { Text(it, color = Theme.failed, style = plain(13)) }
+        if (long || only.error != null) SquareButton("Retry", { asking = true; scope.launch { try { again() } finally { asking = false } } }, expand = false, enabled = !asking)
+    }
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 18.dp), contentAlignment = Alignment.Center) {
         val why = only.error
         when {
             why != null -> Text(why, color = Theme.failed, style = plain(13))
-            !only.read -> BrailleSpinner(color = Theme.secondaryInk)
             else -> Text(if (only.messages.isEmpty()) "没有消息" else "前面没有了", color = Theme.inkDim, style = plain(13))
         }
     }

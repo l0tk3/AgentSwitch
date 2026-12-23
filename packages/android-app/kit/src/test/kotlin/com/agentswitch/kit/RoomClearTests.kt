@@ -51,6 +51,9 @@ class RoomClearTests {
         assertEquals(listOf("web", "api"), RoomPicks.takenBack(d, listOf(by[4]!!, by[5]!!)))
         assertEquals(emptyList(), RoomPicks.takenBack(d, listOf(by[8]!!, by[3]!!.asDeleted())))
         assertTrue("@web、@api" in RoomPicks.asks(RoomDeedKind.Recall, 2, listOf("web", "api")))
+        // The others are spoken of only while 全选 stands as it was given (lead #4811).
+        assertTrue("更早的 1 条没有选上，这次不会删" in RoomPicks.asks(RoomDeedKind.Delete, 5000, emptyList(), left = 1))
+        assertTrue("没有选上" !in RoomPicks.asks(RoomDeedKind.Tell, 5000, emptyList()))
     }
 
     @Test
@@ -130,8 +133,8 @@ class RoomClearTests {
         assertEquals(com.agentswitch.kit.api.RoomPicks.Reach(8, up = false), picks.reach(1, listOf(7, 8, 9), listOf(7, 8), setOf(1)))
         assertNull(picks.reach(9, listOf(1, 2, 3), listOf(2, 3), setOf(9, 2)))
         assertNull(picks.reach(9, listOf(1), emptyList(), setOf(9)))
-        assertTrue("一共有 6000 条" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Delete, 5000, emptyList(), total = 6000))
-        assertFalse("一共有" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Delete, 5000, emptyList(), total = 5000))
+        assertTrue("更早的 1000 条没有选上" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Delete, 5000, emptyList(), left = 1000))
+        assertFalse("没有选上" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Delete, 5000, emptyList(), left = 0))
         assertTrue("其中 3 条没加载到手机上" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Recall, 5, listOf("web"), unread = 3))
     }
 }

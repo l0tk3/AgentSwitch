@@ -188,16 +188,16 @@ object RoomPicks {
     fun goBack(who: List<String>): String? = if (who.isEmpty()) null else "会退回：${names(who)}。"
 
     /**
-     * [total]: how many there are, when more than go at once: the newest are the ones chosen. [unread]: how many of the
+     * [left]: how many earlier ones 全选 could not take, while the choice is still that one (lead #4811). [unread]: how many of the
      * [count] are not on the phone: whom they reached is not among [who].
      */
-    fun asks(kind: RoomDeedKind, count: Int, who: List<String>, total: Int? = null, unread: Int = 0): String {
-        val most = total?.takeIf { it > mostDeleted }?.let { "一共有 $it 条，一次最多 $mostDeleted 条，全选只选了最新的 $mostDeleted 条。" }.orEmpty()
+    fun asks(kind: RoomDeedKind, count: Int, who: List<String>, left: Int = 0, unread: Int = 0): String {
+        val stay = if (left > 0) "\n\n一次最多 $mostDeleted 条，只选了最新的；更早的 $left 条没有选上，这次不会删，删完可以再选。" else ""
         val gone = "文字和附件链接会删掉，原位置留「这条消息已删除」。还没送到的成员不会再收到"
         return when (kind) {
             RoomDeedKind.Clear -> RoomClear.says
-            RoomDeedKind.Delete -> most + "删除选中的 $count 条？$gone；已经收到的成员看过了，删不掉它记得的内容。"
-            RoomDeedKind.Tell -> most + "删除选中的 $count 条？$gone；已经收到的成员会收到一句，让它忽略这些消息。"
+            RoomDeedKind.Delete -> "删除选中的 $count 条？$gone；已经收到的成员看过了，删不掉它记得的内容。" + stay
+            RoomDeedKind.Tell -> "删除选中的 $count 条？$gone；已经收到的成员会收到一句，让它忽略这些消息。" + stay
             RoomDeedKind.Recall -> "撤回选中的 $count 条？先全部删掉，" +
                 (if (who.isEmpty() && unread == 0) "没有成员需要退回。"
                 else "再让 ${if (who.isEmpty()) "说过或收到它们的成员" else names(who)} 一个一个退回：每个只退一次，退到它最早碰到其中一条之前，之后没选中的消息会重新送给它。只退对话，它改过的文件不动；退不回的，看过这些消息的会收到一句让它忽略。可能要几十秒。" +

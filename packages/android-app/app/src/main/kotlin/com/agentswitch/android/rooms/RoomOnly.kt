@@ -61,6 +61,9 @@ class RoomOnly(private val room: RoomPageModel, val from: String) {
             set(TreeMap(room.allMessages.filter(::mine).associateBy { it.seq })); atBeginning = true; read = true
             return true
         }
+        // A name of a room kept from before may be another's by now, and an older service tells no difference: whose it is
+        // first, by the room as the Mac has it (lead #4804). The page asks here again once it is read.
+        if (!room.heard) return true
         val page = try {
             api.roomMessagesOf(from, room.id, member, limit = PAGE)
         } catch (e: CancellationException) {
