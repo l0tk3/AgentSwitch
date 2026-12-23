@@ -10,6 +10,9 @@ private actor Service: HTTPTransport {
     var gone: Set<Int> = []
     var last = 450
     var old = false
+    /// The list tells of all of it cleared.
+    var clearedList = false
+    func clearList() { clearedList = true }
     /// Which one is called alpha.
     var alpha = "m-1"
     func replaceAlpha() { alpha = "m-7" }
@@ -66,6 +69,7 @@ private actor Service: HTTPTransport {
             return (Data(#"{"error":"@alpha 已经不是刚才那位成员，请重新打开"}"#.utf8), HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!)
         }
         switch what {
+        case "GET /rooms" where clearedList: body = #"{"rooms":[{"id":"r","name":"room","cleared":{"seq":450,"at":10}}]}"#
         case "GET /rooms": body = #"{"rooms":[{"id":"r","name":"room"}]}"#
         case "GET /rooms/r": if down { status = 503 } else { body = room() }
         case "GET /rooms/r/messages" where q["topic"] != nil:
@@ -537,13 +541,68 @@ final class RoomsModelMemberTests: XCTestCase {
         m.closeOnly()
         chooseAlone(alone)
         XCTAssertNil(m.selection)
+        // The talk was left and come back to since: its rows are drawn anew.
         choose(row)
+        XCTAssertNil(m.selection)
+        let again = m.ofRow { m.select($0) }
+        again(row)
         XCTAssertEqual(m.selection?.seqs, [row.seq])
         m.selection = nil
         await service.replaceAlpha()
         await m.loadRoom()
-        choose(row); delete(row)
+        again(row); delete(row)
         XCTAssertNil(m.selection); XCTAssertNil(m.deletingMessage)
+    }
+
+    // reviews #4829, #4837
+    func testSomeLeftOutOfSelectAllItIsNotSaidHowManyEarlier() async throws {
+        let service = Service(), m = try await model(service)
+        await service.set(most: 50)
+        try await open(m)
+        await service.hold(Self.numbers)
+        m.selectAll()
+        try await until("asked") { await service.isWaiting(Self.numbers) }
+        await service.delete([445])
+        await m.load()
+        await service.letGo(Self.numbers)
+        try await until("chosen") { m.selection != nil }
+        XCTAssertEqual(m.selection?.count, 49)
+        XCTAssertNil(m.selection?.outOf)
+    }
+
+    func testToHereAmongTheLoadedLeavesOutOneReadAsDeletedInATopic() async throws {
+        let service = Service(), m = try await model(service), said = m.room!.messages
+        m.select(said.first { $0.seq == 301 }!)
+        await service.delete([302])
+        m.openTopic = 302
+        try await until("read") { m.topicThread.contains { $0.seq == 302 && $0.deleted } }
+        m.openTopic = nil
+        m.select(to: said.first { $0.seq == 304 }!)
+        XCTAssertEqual(m.selection?.seqs, [301, 303, 304])
+    }
+
+    func testOneClearedIsNotChosenNorAskedAbout() async throws {
+        let service = Service(), m = try await model(service), row = m.room!.messages[1]
+        await service.clearList()
+        await m.loadList()
+        XCTAssertEqual(m.room?.messages.count, 0)
+        m.select(row); m.askDelete(row)
+        XCTAssertNil(m.selection); XCTAssertNil(m.deletingMessage)
+    }
+
+    func testARoomReadBeforeAClearingStillSaysWhoseTheNamesAre() async throws {
+        let service = Service(), m = try await model(service)
+        try await open(m)
+        await service.replaceAlpha()
+        await service.hold("GET /rooms/r")
+        let late = Task { await m.loadRoom() }
+        try await until("held") { await service.isWaiting("GET /rooms/r") }
+        await service.clearList()
+        await m.loadList()
+        await service.letGo("GET /rooms/r")
+        await late.value
+        XCTAssertEqual(m.room?.messages.count, 0)
+        XCTAssertNil(m.only)
     }
 
     func testOneMoreInTheRoomChangesNothing() async throws {

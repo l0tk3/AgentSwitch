@@ -899,9 +899,11 @@ final class RoomsModel {
     /// What a row does to its message, if what it was drawn in is still shown: the room (a number is another's message in
     /// the next), its names, and the talk or that member's messages alone (review #4816).
     func ofRow(_ act: @escaping (RoomMessage) -> Void) -> (RoomMessage) -> Void {
-        let mark = naming, view = only?.handle, wasSearching = searching
+        let mark = naming, view = onlyOpenings, wasSearching = searching
+        // Read, that the rows are drawn anew as it changes: the count is not watched.
+        _ = only?.handle
         return { [weak self] message in
-            guard let self, naming == mark, only?.handle == view, searching == wasSearching else { return }
+            guard let self, naming == mark, onlyOpenings == view, searching == wasSearching else { return }
             act(message)
         }
     }
@@ -946,7 +948,16 @@ final class RoomsModel {
             guard asks.take(ask, for: id) else { return }
             if let answer {
                 // One read before a clearing the list has told of since: the messages gone are not shown again.
-                if let upTo = clearings.upTo(id), (answer.value.room.clearedSeq ?? -1) < upTo { return }
+                // Who has which name it says all the same: what was opened or chosen by the old ones goes, and the room
+                // is not known until its next answer (review #4837).
+                if let upTo = clearings.upTo(id), (answer.value.room.clearedSeq ?? -1) < upTo {
+                    if id == selected, let room, room.room.id == id, room.isRenamed(in: answer.value) {
+                        namesChanged(in: answer.value)
+                        roomSure = false
+                        roomVersion = nil
+                    }
+                    return
+                }
                 cleared(answer.value.room.clearedSeq, in: id)
                 kept[id] = (answer.value, answer.version)
                 guard id == selected else { return }
@@ -1491,7 +1502,7 @@ final class RoomsModel {
     /// The message the user asked to delete, while its confirmation is open: of the room and node it was asked in.
     struct DeletingMessage { let at: RoomAt; let message: RoomMessage; let api: DaemonClient; let naming: Int }
     var deletingMessage: DeletingMessage?
-    func askDelete(_ message: RoomMessage) { if let id = selected { deletingMessage = DeletingMessage(at: at(id), message: message, api: client(), naming: naming) } }
+    func askDelete(_ message: RoomMessage) { if let id = selected, !isGone(message.seq) { deletingMessage = DeletingMessage(at: at(id), message: message, api: client(), naming: naming) } }
 
     /// 删除消息 (user #278); `tell`: those who had it already are told to leave it aside.
     func delete(_ asked: DeletingMessage, tell: Bool) {
@@ -1549,7 +1560,7 @@ final class RoomsModel {
 
     /// A message chosen, or not any more; the first begins the choosing.
     func select(_ message: RoomMessage) {
-        guard !isRecalling, !deletedHeard.contains(message.seq) else { return }
+        guard !isRecalling, !isGone(message.seq) else { return }
         // One gone from the member's list since it was drawn: deleted, as the numbers had it.
         if let only, only.isRead, !only.messages.contains(where: { $0.seq == message.seq }) { return }
         if selection == nil { selection = RoomSelection(message) } else { selection?.toggle(message, most: most) }
@@ -1559,6 +1570,8 @@ final class RoomsModel {
     /// The room's messages read as deleted since it was opened: none of them is chosen, by a click on its way as little as
     /// by numbers asked for before (lead #4811).
     @ObservationIgnored private var deletedHeard: Set<Int> = []
+    /// Known to be deleted, or cleared with what was before it (lead #4830): not to be chosen nor deleted.
+    private func isGone(_ n: Int) -> Bool { deletedHeard.contains(n) || RoomClear.gone(n, selected.flatMap(clearings.upTo)) }
     /// Read, wherever: those of them deleted are not chosen any more, for good — the page may move on past them.
     private func heard(_ messages: [RoomMessage]) {
         let deleted = Set(messages.filter(\.deleted).map(\.seq))
@@ -1585,7 +1598,7 @@ final class RoomsModel {
     /// Everything between the first chosen and this one may be chosen with one press: both are on screen's list, or the
     /// service can say what is between. Not where the list is narrowed or in another order than the numbers'.
     func canSelect(to message: RoomMessage) -> Bool {
-        guard !isRecalling, !choosingMore, !message.deleted, let anchor = selection?.anchor, anchor != message.seq else { return false }
+        guard !isRecalling, !choosingMore, !message.deleted, !isGone(message.seq), let anchor = selection?.anchor, anchor != message.seq else { return false }
         if only?.messages.contains(where: { $0.seq == anchor }) ?? rows.contains(where: { $0.id == anchor }) { return true }
         return numbersThere == true && (only.map { $0.member != nil } ?? false || only == nil && taskFilter == nil && !byLatestReply)
     }
@@ -1595,7 +1608,7 @@ final class RoomsModel {
         guard canSelect(to: message), let id = selected, let anchor = selection?.anchor else { return }
         let list = choosable
         if let a = list.firstIndex(where: { $0.seq == anchor }), let b = list.firstIndex(where: { $0.seq == message.seq }) {
-            let run = list[min(a, b)...max(a, b)].filter { !$0.deleted }
+            let run = list[min(a, b)...max(a, b)].filter { !$0.deleted && !isGone($0.seq) }
             choose(run.map(\.seq), known: run)
             return
         }
@@ -1612,7 +1625,7 @@ final class RoomsModel {
             case .success(nil): numbersThere = false; problem = Self.noNumbers
             case .success(let found?):
                 guard found.isWhole else { problem = Self.tooMany(found.total); return }
-                let gone = clearings.upTo(id), seqs = found.seqs.filter { !RoomClear.gone($0, gone) && !deletedHeard.contains($0) }
+                let seqs = found.seqs.filter { !isGone($0) }
                 // The one it runs from was deleted elsewhere, past the page: it is no start, nor chosen (lead #4778).
                 guard seqs.contains(anchor) else {
                     selection?.leave { $0 == anchor }
@@ -1753,9 +1766,10 @@ final class RoomsModel {
             case .failure(let error): if !leftOnly(error) { problem = "没有选上：\(Self.say(error))" }
             case .success(nil): numbersThere = false; problem = Self.noNumbers
             case .success(let found?):
-                let gone = clearings.upTo(id), seqs = found.seqs.filter { !RoomClear.gone($0, gone) && !deletedHeard.contains($0) }
+                let seqs = found.seqs.filter { !isGone($0) }
                 guard !seqs.isEmpty, !isRecalling, let only else { return }
-                selection = RoomSelection(all: seqs, total: found.isWhole ? seqs.count : found.total, known: only.messages)
+                // Some of them left out here: how many earlier ones there are is not said, it is not that choice (lead #4830).
+                selection = RoomSelection(all: seqs, total: found.isWhole || seqs.count < found.seqs.count ? seqs.count : found.total, known: only.messages)
             }
         }
     }
@@ -1776,7 +1790,10 @@ final class RoomsModel {
             let said = RoomSelection.why(error, asked.way)
             // Refused, nothing done: still chosen, to try again; not those cleared meanwhile.
             var chosen = asked.chosen
-            if said.hasPrefix(RoomSelection.not), roomOpenings == opening, onlyOpenings == asked.view, naming == asked.naming, selection == nil, !searching, let room, chosen.follow(room) { selection = chosen }
+            if said.hasPrefix(RoomSelection.not), roomOpenings == opening, onlyOpenings == asked.view, naming == asked.naming, selection == nil, !searching, let room, chosen.follow(room) {
+                chosen.leave(isGone)
+                if chosen.count > 0 { selection = chosen }
+            }
             return said
         }
         if sent { selection = nil }
