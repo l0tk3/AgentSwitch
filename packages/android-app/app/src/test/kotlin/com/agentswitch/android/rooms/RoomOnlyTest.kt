@@ -40,6 +40,9 @@ class RoomOnlyTest {
         var most = 5000
         /** No answer to anything; [answers]: only to so many more reads of the room. */
         var failing = false
+        /** The last time `web` was taken back, and those whose files were put back. */
+        var rewound = 7L
+        val back = mutableListOf<Long>()
         var answers: Int? = null
         var cleared: Int? = null
         var seats = """[{"handle":"you","kind":"user","joinedAt":1},{"handle":"web","terminal":"t1","joinedAt":1,"member":"A"}]"""
@@ -63,10 +66,14 @@ class RoomOnlyTest {
             val c = cleared?.let { ""","cleared":{"at":9,"seq":$it}""" }.orEmpty()
             // Nor by the name alone (lead #4786).
             val bare = uri.path.endsWith("/numbers") && q["from"] != null && q["member"] == null
-            val another = q["member"]?.let { """"handle":"${q["from"]}"[^}]*"member":"$it"}""".toRegex().containsMatchIn(seats) } == false
+            val name = q["from"] ?: uri.path.substringAfter("/seats/", "").substringBefore('/')
+            val another = q["member"]?.let { """"handle":"$name"[^}]*"member":"$it"}""".toRegex().containsMatchIn(seats) } == false
             val body = when {
                 bare && !old -> { code = 400; """{"error":"from: with member, as the room gives it"}""" }
-                another && !old -> { code = 409; """{"error":"@${q["from"]} 已经不是刚才那位成员，请重新打开"}""" }
+                another && !old -> { code = 409; """{"error":"@$name 已经不是刚才那位成员，请重新打开"}""" }
+                uri.path.endsWith("/rewind/files") && q["rewound"]?.let { it.toLong() != rewound } == true -> { code = 409; """{"error":"@$name 又退回过一次，请重新预览"}""" }
+                uri.path.endsWith("/rewind/files") && request.method == "GET" -> """{"files":[{"path":"m-$rewound"}]${if (old) "" else ",\"rewound\":$rewound"}}"""
+                uri.path.endsWith("/rewind/files") -> { back += rewound; """{"restored":["m-$rewound"]}""" }
                 uri.path.endsWith("/messages/numbers") -> if (old) { code = 404; """{"error":"not found"}""" } else {
                     val all = said.filter { met(it) && !it.deleted }.map { it.seq }
                     """{"seqs":${all.takeLast(most)},"total":${all.size}}"""
@@ -515,6 +522,37 @@ class RoomOnlyTest {
             assertEquals(if (when_ == "never") "x" else null, model.inTurn(drawn) { model.select(100); model.selectTo(api, 99); "x" })
             if (when_ != "never") { assertEquals(asked, mac.asked.size); assertNull(model.picks) }
         }
+    }
+
+    /** Review #4816 #4817, lead #4820: files go back only of the member and the time they were shown of. */
+    @Test
+    fun filesGoBackOnlyAsTheyWereShown() = runBlocking {
+        val mac = Mac(100); val api = api(mac); mac.rewound = 7
+        val model = RoomPageModel("r"); val told = mutableListOf<String>(); model.tell = { told += it }
+        model.refresh(api)
+        val drawn = model.round
+        val shown = model.filesBack(api, drawn, "web")!!
+        assertEquals(listOf("m-7"), shown.files.map { it.path }); assertEquals("A", shown.member); assertEquals(7L, shown.rewound)
+        assertTrue(model.putFilesBack(api, drawn, "web", shown, false)); assertEquals(listOf(7L), mac.back)
+        // Taken back again since: nothing is put back, its page goes, and why is said.
+        mac.rewound = 8
+        assertTrue(model.putFilesBack(api, drawn, "web", shown, true)); assertEquals(listOf(7L), mac.back)
+        assertEquals(listOf("@web 又退回过一次，请重新预览"), told); assertNull(model.error)
+        // The name another's, before the page has read of it: neither put back nor shown.
+        val again = model.filesBack(api, drawn, "web")!!; assertEquals(8L, again.rewound)
+        mac.swap(says = false)
+        assertTrue(model.putFilesBack(api, drawn, "web", again, false)); assertNull(model.filesBack(api, drawn, "web"))
+        assertEquals(listOf(7L), mac.back); assertEquals(3, told.size)
+        // And once it has: nothing is asked. A no answer leaves the page, to be tried again.
+        model.refresh(api); val asked = mac.asked.size
+        assertNull(model.filesBack(api, drawn, "web")); assertFalse(model.putFilesBack(api, drawn, "web", again, false)); assertEquals(asked, mac.asked.size)
+        mac.failing = true
+        assertFalse(model.putFilesBack(api, model.round, "web", again, false)); assertEquals(3, told.size)
+        // A service from before: neither is known, neither is sent.
+        val before = Mac(10, old = true).apply { seats = """[{"handle":"web","terminal":"t1","joinedAt":1}]""" }; val oldApi = api(before)
+        val page = RoomPageModel("r"); page.refresh(oldApi)
+        assertTrue(page.putFilesBack(oldApi, page.round, "web", page.filesBack(oldApi, page.round, "web")!!, false))
+        assertEquals(listOf("POST /rooms/r/seats/web/rewind/files {\"force\":false}"), before.writes)
     }
 
     /** Review #4793 ①: the first chosen deleted, then let go with the pages: it is not gone from again. */

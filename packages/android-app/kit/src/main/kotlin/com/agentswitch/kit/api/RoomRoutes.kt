@@ -27,7 +27,7 @@ class RoomsUnsupported : Exception("这台 Mac 上的 AgentSwitch 还没有 Chat
 @Serializable private class SeatReply(val seat: RoomSeat)
 @Serializable private class RewindSeenBody(val rewindSeen: Boolean)
 @Serializable private class ForceBody(val force: Boolean)
-@Serializable private class RewindFilesReply(val files: List<RewindFile> = emptyList())
+@Serializable private class RewindFilesReply(val files: List<RewindFile> = emptyList(), val rewound: Long? = null)
 @Serializable private class RestoredReply(val restored: List<String> = emptyList())
 @Serializable private class RecallReply(val rewound: List<Row> = emptyList()) {
     @Serializable class Row(val handle: String, val ok: Boolean? = null, val error: String? = null)
@@ -233,14 +233,23 @@ suspend fun AgentSwitchAPI.rewindSeen(handle: String, room: String) {
     send("PATCH", listOf("rooms", room, "seats", handle), RewindSeenBody(true), RewindSeenBody.serializer(), SeatReply.serializer())
 }
 
-/** 退代码 (user #290): what putting a member's own edits back to the moment it was taken back to would do. */
-suspend fun AgentSwitchAPI.rewindFiles(handle: String, room: String): List<RewindFile> =
-    perform("GET", listOf("rooms", room, "seats", handle, "rewind", "files"), emptyList(), null, RewindFilesReply.serializer(),
-        timeout = kotlin.time.Duration.parse("20s")).files
+/**
+ * 退代码 (user #290): what putting a member's own edits back to the moment it was taken back to would do.
+ * [member]: whose files are meant ([RoomSeat.member]); a 409 when the name is another's by now (review #4816).
+ */
+suspend fun AgentSwitchAPI.rewindFiles(handle: String, room: String, member: String? = null): RewindPreview =
+    perform("GET", listOf("rooms", room, "seats", handle, "rewind", "files"), listOfNotNull(member?.let { URLQueryItem("member", it) }), null, RewindFilesReply.serializer(),
+        timeout = kotlin.time.Duration.parse("20s")).let { RewindPreview(it.files, member, it.rewound) }
 
-/** Puts them back; `force`: also those changed since by someone else. The ones put back. */
-suspend fun AgentSwitchAPI.putRewindFiles(handle: String, room: String, force: Boolean): List<String> =
-    send("POST", listOf("rooms", room, "seats", handle, "rewind", "files"), ForceBody(force), ForceBody.serializer(), RestoredReply.serializer(),
+/**
+ * Puts them back; `force`: also those changed since by someone else. The ones put back. With the [RewindPreview]'s
+ * [member] and [rewound], a 409 and nothing touched when the name is another's, or it was taken back again since (review
+ * #4817). In the address: an older service passes over them there.
+ */
+suspend fun AgentSwitchAPI.putRewindFiles(handle: String, room: String, force: Boolean, member: String? = null, rewound: Long? = null): List<String> =
+    perform("POST", listOf("rooms", room, "seats", handle, "rewind", "files"),
+        listOfNotNull(member?.let { URLQueryItem("member", it) }, rewound?.let { URLQueryItem("rewound", it.toString()) }),
+        com.agentswitch.kit.support.KitJson.encodeToString(ForceBody.serializer(), ForceBody(force)).toByteArray(), RestoredReply.serializer(),
         timeout = kotlin.time.Duration.parse("30s")).restored
 
 /** The user has seen up to `seq`. */

@@ -676,7 +676,9 @@ class RoomTests {
         val api = api(transport)
         assertEquals(listOf(RoomRecallMiss("web", "没有记录")), api.recallRoomMessage("r", 4).missed)
         api.rewindSeen("api", "r")
-        val files = api.rewindFiles("api", "r")
+        val old = api.rewindFiles("api", "r")
+        assertNull(old.rewound, "a service from before it")
+        val files = old.files
         assertEquals(listOf("/w/a.ts", "/w/b.ts"), files.map { it.path })
         assertTrue(files[1].changed)
         assertEquals(listOf("/w/a.ts"), api.putRewindFiles("api", "r", force = false))
@@ -684,6 +686,11 @@ class RoomTests {
             transport.requests.map { "${it.method} ${it.path} ${java.net.URI(it.url).rawQuery ?: ""}" })
         assertEquals("""{"rewindSeen":true}""", String(transport.requests[1].body!!))
         assertEquals("""{"force":false}""", String(transport.requests[3].body!!))
+        // Whose, and from which time it was taken back, in the address (lead #4820).
+        assertEquals("M", api.rewindFiles("api", "r", "M").member)
+        api.putRewindFiles("api", "r", force = true, member = "M", rewound = 1766464564000)
+        assertEquals(listOf("member=M", "member=M&rewound=1766464564000"), transport.requests.takeLast(2).map { java.net.URI(it.url).rawQuery })
+        assertEquals("""{"force":true}""", String(transport.requests.last().body!!))
     }
 
     /** What a waiting message waits for (1.5.30 on a phone: `未读 · Sent` alone); the words are the Mac's. */

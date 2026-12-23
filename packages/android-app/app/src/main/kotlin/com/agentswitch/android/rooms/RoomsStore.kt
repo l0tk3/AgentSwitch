@@ -41,6 +41,8 @@ import com.agentswitch.kit.api.roomAttention
 import com.agentswitch.kit.api.roomAvatars
 import com.agentswitch.kit.api.roomMessages
 import com.agentswitch.kit.api.anotherNow
+import com.agentswitch.kit.api.rewindFiles
+import com.agentswitch.kit.api.putRewindFiles
 import com.agentswitch.kit.api.roomNumbers
 import com.agentswitch.kit.api.roomFiles
 import com.agentswitch.kit.api.rooms
@@ -1016,6 +1018,35 @@ class RoomPageModel(
             error = e.message ?: e.javaClass.simpleName
             false
         }
+    }
+
+    /** 退代码 (user #290): what putting [handle]'s files back would do, of the one the name was in [drawn]; null: not to be shown. */
+    suspend fun filesBack(api: AgentSwitchAPI?, drawn: Int, handle: String): com.agentswitch.kit.api.RewindPreview? {
+        var shown: com.agentswitch.kit.api.RewindPreview? = null
+        val done = ofThen(api, drawn) { shown = it.rewindFiles(handle, id, detail?.seat(handle)?.member) }
+        return shown.takeIf { done == true }
+    }
+
+    /**
+     * The yes to what was [shown]: those files, that member's, from that time it was taken back (lead #4820). True: its
+     * page is over, done or no longer so; false: it may be tried again.
+     */
+    suspend fun putFilesBack(api: AgentSwitchAPI?, drawn: Int, handle: String, shown: com.agentswitch.kit.api.RewindPreview, force: Boolean): Boolean =
+        ofThen(api, drawn) { it.putRewindFiles(handle, id, force, shown.member, shown.rewound) } != false
+
+    /** [run]; null when the Mac said that what it was of is not so any more (409): told why, and the room read again. */
+    private suspend fun ofThen(api: AgentSwitchAPI?, drawn: Int, work: suspend (AgentSwitchAPI) -> Unit): Boolean? {
+        var why: Exception? = null
+        val done = run(api, drawn) { try { work(it) } catch (e: Exception) { if (e.anotherNow) why = e; throw e } }
+        val no = why ?: return done
+        if (drawn == round && !past) {
+            // Said over whatever page is open: the page's own error goes with its next read.
+            error = null
+            reads.again()
+            reads.forget()
+            tell(no.message ?: no.javaClass.simpleName)
+        }
+        return null
     }
 
     /**

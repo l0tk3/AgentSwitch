@@ -2,9 +2,7 @@ package com.agentswitch.android.rooms
 
 import com.agentswitch.kit.api.setSeatAvatar
 import com.agentswitch.kit.api.AvatarChoice
-import com.agentswitch.kit.api.putRewindFiles
 import com.agentswitch.kit.api.rewindSeen
-import com.agentswitch.kit.api.rewindFiles
 import com.agentswitch.kit.api.createTerminal
 import com.agentswitch.android.PageBackHandler
 import androidx.compose.foundation.background
@@ -276,10 +274,9 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                 if (seat.card?.agent == "claude-code") FormRow(Modifier.alpha(if (busy) 0.4f else 1f), onClick = if (busy) null else ({
                     scope.launch {
                         busy = true
-                        var files: List<com.agentswitch.kit.api.RewindFile>? = null
-                        val done = run { files = it.rewindFiles(handle, model.id) }
+                        val shown = model.filesBack(app.api, drawn, handle)
                         busy = false
-                        if (done) files?.let { list -> nav.present("rewindfiles:${model.id}:$handle") { FilesBackPage(model, handle, drawn, list) } }
+                        if (shown != null) nav.present("rewindfiles:${model.id}:$handle") { FilesBackPage(model, handle, drawn, shown) }
                     }
                 })) {
                     Text("Rewind Files…", Modifier.weight(1f), color = Theme.ink, style = plain(16))
@@ -624,7 +621,8 @@ fun RoomNotesSheet(model: RoomPageModel) {
  * the user chooses to put back all (the Mac's `FilesBackSheet`).
  */
 @Composable
-fun FilesBackPage(model: RoomPageModel, handle: String, drawn: Int, files: List<com.agentswitch.kit.api.RewindFile>) {
+fun FilesBackPage(model: RoomPageModel, handle: String, drawn: Int, shown: com.agentswitch.kit.api.RewindPreview) {
+    val files = shown.files
     val app = LocalAppModel.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
@@ -635,9 +633,9 @@ fun FilesBackPage(model: RoomPageModel, handle: String, drawn: Int, files: List<
     fun put(force: Boolean) {
         scope.launch {
             busy = true
-            val done = model.run(app.api, drawn) { it.putRewindFiles(handle, model.id, force) }
+            val over = model.putFilesBack(app.api, drawn, handle, shown, force)
             busy = false
-            if (done) nav.dismiss(key)
+            if (over) nav.dismiss(key)
         }
     }
     val canPut = !busy && files.any { !it.changed && it.unknown != true }

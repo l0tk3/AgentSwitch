@@ -342,6 +342,12 @@ data class RewindFile(
     val unknown: Boolean? = null,
 )
 
+/**
+ * What was shown before files are put back: a yes is to these only. [member]: whose ([RoomSeat.member]); [rewound]: which
+ * time it was taken back, as the Mac says it; null from a service before it (lead #4820).
+ */
+data class RewindPreview(val files: List<RewindFile>, val member: String? = null, val rewound: Long? = null)
+
 /** Where a message is on its way to a seat (§5). Dealt with, there is no receipt. */
 enum class RoomReceipt(val rawValue: String, val word: String, val tick: String) {
     Sent("sent", "Sent", "·"), Queued("queued", "Queued", "…"), Delivered("delivered", "Delivered", "✓"), Ended("ended", "Ended", "×");
