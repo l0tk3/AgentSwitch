@@ -233,9 +233,12 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["POST", "/rooms/:id/tasks"],
   ["PATCH", "/rooms/:id/tasks/:n"],
   ["DELETE", "/rooms/:id/tasks/:n"],
-  // The dispatch desk of that node, opened from another Mac's Dispatch page (user #263).
+  // The dispatch desk of that node, opened and configured from another Mac's Dispatch page or Settings › Dispatch (user #263, #5053).
   ["GET", "/dispatch/desk"],
   ["PUT", "/dispatch/desk"],
+  ["GET", "/dispatch/desk/instructions"],
+  ["PUT", "/dispatch/desk/instructions"],
+  ["POST", "/dispatch/desk/replace"],
   ["GET", "/settings/workdir"],
   // Whether one folder is trusted, for the tick of a new session (user #4186): asked of a folder it names, true or
   // false. The lists themselves are read and set on the Mac only.

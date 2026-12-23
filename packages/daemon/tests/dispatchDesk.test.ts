@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { DESK_HANDOFF, DESK_NAME, DispatchDesk, mountDispatchDesk } from "../src/api/dispatchDesk.js";
+import { markRemote } from "../src/core/caller.js";
 import type { Ask } from "../src/api/roomOrg.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import { saveWorkdir } from "../src/files/workdir.js";
@@ -131,5 +132,23 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     const liveSeats = rooms.get(s.room!).seats.filter((x) => x.kind === "session" && x.left === undefined);
     expect(liveSeats).toHaveLength(1);
     expect(liveSeats[0]).toMatchObject({ terminal: "t2", was: { agent: "agy" } });
+  });
+
+  it("allows another paired node to read/write instructions and replace, while refusing phones (#5053)", async () => {
+    const { desk, rooms } = made();
+    const app = new Hono();
+    mountDispatchDesk(app, { dispatchDesk: desk, rooms } as unknown as ApiDeps);
+    const phone = markRemote({}, { deviceId: "iphone-1", platform: "ios" });
+    const mac = markRemote({}, { deviceId: "mac-2", platform: "macos" });
+
+    expect((await app.request("/dispatch/desk/instructions", {}, phone)).status).toBe(403);
+    expect((await app.request("/dispatch/desk/instructions", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "no" }) }, phone)).status).toBe(403);
+    expect((await app.request("/dispatch/desk/replace", { method: "POST" }, phone)).status).toBe(403);
+
+    expect((await app.request("/dispatch/desk/instructions", {}, mac)).status).toBe(200);
+    const w = await app.request("/dispatch/desk/instructions", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "# 远端规矩" }) }, mac);
+    expect(w.status).toBe(200);
+    expect((await w.json() as { text: string }).text).toBe("# 远端规矩");
+    expect((await app.request("/dispatch/desk/replace", { method: "POST" }, mac)).status).toBe(409);
   });
 });

@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join } from "node:path";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { fromNode, remoteCaller } from "../core/caller.js";
 import { loadWorkdir } from "../files/workdir.js";
 import type { RoomStore, SeatWas } from "../rooms/store.js";
 import { loadTrustedFolders, saveTrustedFolders, trustedRootOf } from "../terminals/trustedFolders.js";
@@ -313,12 +314,13 @@ export class DispatchDesk {
 
 const Instructions = z.object({ text: z.string().max(100_000) }).strict();
 
-/** `GET/PUT /dispatch/desk`, `GET/PUT /dispatch/desk/instructions`, `POST /dispatch/desk/replace`. The desk itself
- *  (`GET/PUT /dispatch/desk`) is also in the remote list: another Mac's Dispatch page opens and turns on this node's
- *  (user #263: 我也应该可以调用其他节点的dispatch). Its instructions and Replace stay on this Mac. */
+/** `GET/PUT /dispatch/desk`, `GET/PUT /dispatch/desk/instructions`, `POST /dispatch/desk/replace`. Also in the remote
+ *  list so another Mac's Dispatch page and Settings › Dispatch can configure, edit instructions for, and replace this
+ *  node's dispatch (user #263, #5053); instructions and replace are refused to phones (`fromNode`). */
 export function mountDispatchDesk(app: Hono, deps: ApiDeps): void {
   const desk = deps.dispatchDesk;
   if (!desk) return;
+  const macOnly = (env: unknown): boolean => { const caller = remoteCaller(env); return !!caller && !fromNode(caller); };
   app.get("/dispatch/desk", async (c) => c.json(await desk.status()));
   app.put("/dispatch/desk", async (c) => {
     const body = DeskSettings.partial().strict().safeParse(await c.req.json().catch(() => null));
@@ -326,14 +328,19 @@ export function mountDispatchDesk(app: Hono, deps: ApiDeps): void {
     const given = Object.fromEntries(Object.entries(body.data).filter(([, v]) => v !== undefined));
     return c.json(await desk.apply(DeskSettings.parse({ ...desk.settings(), ...given })));
   });
-  app.get("/dispatch/desk/instructions", (c) => c.json({ path: desk.instructionsPath(), text: desk.readInstructions() }));
+  app.get("/dispatch/desk/instructions", (c) => {
+    if (macOnly(c.env)) return c.json({ error: "调度的说明与更换只在 Mac 上改，手机上不能改。" }, 403);
+    return c.json({ path: desk.instructionsPath(), text: desk.readInstructions() });
+  });
   app.put("/dispatch/desk/instructions", async (c) => {
+    if (macOnly(c.env)) return c.json({ error: "调度的说明与更换只在 Mac 上改，手机上不能改。" }, 403);
     const body = Instructions.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "text: a string" }, 400);
     desk.writeInstructions(body.data.text);
     return c.json({ path: desk.instructionsPath(), text: desk.readInstructions() });
   });
   app.post("/dispatch/desk/replace", async (c) => {
+    if (macOnly(c.env)) return c.json({ error: "调度的说明与更换只在 Mac 上改，手机上不能改。" }, 403);
     if (!desk.settings().on) return c.json({ error: "调度没有打开" }, 409);
     void desk.replace().catch(() => { /* said in status */ });
     return c.json({ ok: true, replacing: true }, 202);
