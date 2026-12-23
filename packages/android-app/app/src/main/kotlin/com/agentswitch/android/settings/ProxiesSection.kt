@@ -27,7 +27,9 @@ import com.agentswitch.android.Nav
 import com.agentswitch.android.components.ErrorText
 import com.agentswitch.android.demo.DemoData
 import com.agentswitch.android.demo.LocalDemo
+import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.BrailleSpinner
+import com.agentswitch.android.rememberBack
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
 import com.agentswitch.android.design.Theme
@@ -101,6 +103,14 @@ data class ProxiesOverview(
 
     val isEmpty: Boolean get() = clash == null && browser == null && owned.isEmpty()
 
+    /** Compact summary shown on the Settings › This Mac › Proxies row. */
+    val summary: String
+        get() = when {
+            clash != null -> clash.word
+            browser != null || owned.isNotEmpty() -> "${owned.size + if (browser == null) 0 else 1}"
+            else -> ""
+        }
+
     companion object {
         /** Read again; what does not answer keeps what was last read. */
         suspend fun load(api: AgentSwitchAPI, keeping: ProxiesOverview): ProxiesOverview = coroutineScope {
@@ -132,22 +142,37 @@ fun Nav.openClash() = push("clash") { ClashScreen() }
 fun Nav.openProxy(target: ProxyTarget) = push(target.key) { OfOneMac { ProxyFormView(target) } }
 
 /**
- * Settings › Proxies: one row for Clash, one for the shared browser, one for each profile — each with where it stands
- * in a word, and behind each the page that changes it. Nothing at all while the Mac has none of this. It reads the
- * Mac itself, and again when a page it opened is closed (what that changed is on its row).
+ * Settings › This Mac › Proxies page (Batch 1C): Clash, the shared browser, and each profile's own proxy.
+ * Refreshes when entering, when returning from Clash or a proxy form, and on pull-to-refresh.
  */
 @Composable
-fun ProxiesSection() {
+internal fun ProxiesPage() {
     val model = LocalAppModel.current
     val nav = LocalNav.current
     val demo = LocalDemo.current
     val api = model.api
     var overview by remember(api, demo) { mutableStateOf(if (demo) ProxiesOverview.demo() else ProxiesOverview()) }
-    val idle = nav.isEmpty
-    LaunchedEffect(api, idle) {
-        if (api != null && idle) overview = ProxiesOverview.load(api, keeping = overview)
+    val onTop = nav.top?.key == SettingsRoute.Proxies.key
+    LaunchedEffect(api, onTop) {
+        if (api != null && onTop) overview = ProxiesOverview.load(api, keeping = overview)
     }
-    if ((api == null && !demo) || overview.isEmpty) return
+    SettingsPage(
+        "Proxies",
+        onRefresh = if (api != null) ({ overview = ProxiesOverview.load(api, keeping = overview) }) else null,
+        leading = { BarBack(rememberBack(), "Settings") },
+    ) {
+        ProxiesSection(overview)
+    }
+}
+
+/**
+ * Settings › Proxies section: one row for Clash, one for the shared browser, one for each profile — each with where
+ * it stands in a word, and behind each the page that changes it.
+ */
+@Composable
+fun ProxiesSection(overview: ProxiesOverview) {
+    val nav = LocalNav.current
+    if (overview.isEmpty) return
 
     FormSection(
         "Proxies",
@@ -307,7 +332,7 @@ fun ProxyFormView(target: ProxyTarget) {
     }
 
     val typed = draft.split()
-    ProxyPage(target.title, "Settings", trailing = { if (busy) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
+    ProxyPage(target.title, "Proxies", trailing = { if (busy) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
         if (error != null) {
             FormSection {
                 FormRow(first = true) { ErrorText(error, { error = null }, Modifier.weight(1f)) }

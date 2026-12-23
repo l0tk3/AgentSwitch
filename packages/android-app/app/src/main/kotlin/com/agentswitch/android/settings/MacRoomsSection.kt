@@ -27,14 +27,9 @@ import com.agentswitch.kit.api.RoomSettings
 import com.agentswitch.kit.api.roomSettings
 import com.agentswitch.kit.api.setRoomSetting
 
-/**
- * Settings › Rooms on Mac: the rooms' settings the Mac keeps for all its rooms (the iPhone's `RoomsSettingsSection`;
- * lead #2291, #4153) — when a member Claude's safeguard flagged goes back (user #2286), and whether messages wait while
- * an agent's input box holds text not sent (user #4150; only from a Mac that has it). Shown once read, or with what went
- * wrong reading them; not for a Mac before them.
- */
+/** Loads the Mac's room settings whenever the connected Mac or its turn changes (or fills demo state). */
 @Composable
-internal fun MacRoomsSection(open: (SettingsRoute) -> Unit) {
+internal fun LoadMacRooms() {
     val model = LocalAppModel.current
     val holder = model.roomSettings
     val demo = LocalDemo.current
@@ -50,6 +45,27 @@ internal fun MacRoomsSection(open: (SettingsRoute) -> Unit) {
         val api = model.api ?: return@LaunchedEffect
         if (mac != null) holder.load(mac) { api.roomSettings() }
     }
+}
+
+/** Settings › This Mac › Rooms on Mac page (Batch 1C). */
+@Composable
+internal fun RoomsOnMacPage(open: (SettingsRoute) -> Unit) {
+    SettingsPage("Rooms on Mac", leading = { BarBack(rememberBack(), "Settings") }) {
+        MacRoomsSection(open)
+    }
+}
+
+/**
+ * Settings › Rooms on Mac: the rooms' settings the Mac keeps for all its rooms (the iPhone's `RoomsSettingsSection`;
+ * lead #2291, #4153) — when a member Claude's safeguard flagged goes back (user #2286), and whether messages wait while
+ * an agent's input box holds text not sent (user #4150; only from a Mac that has it). Shown once read, or with what went
+ * wrong reading them; not for a Mac before them.
+ */
+@Composable
+internal fun MacRoomsSection(open: (SettingsRoute) -> Unit) {
+    val model = LocalAppModel.current
+    val holder = model.roomSettings
+    LoadMacRooms()
     val settings = holder.settings
     if (holder.unsupported || (settings == null && holder.problem == null)) return
     val setting = holder.setting
@@ -94,7 +110,7 @@ internal fun SafeguardRewindPage() {
     val classic = LocalLook.current.isClassic
     val setting = (holder.setting as? RoomSettings.Change.Rewind)?.to
     val busy = holder.setting != null
-    SettingsPage("Safeguard Rewind", leading = { BarBack(rememberBack(), "Settings") }) {
+    SettingsPage("Safeguard Rewind", leading = { BarBack(rememberBack(), "Rooms on Mac") }) {
         FormSection {
             RoomSettings.SafeguardRewind.entries.forEachIndexed { i, one ->
                 val on = (setting ?: holder.settings?.safeguardRewind) == one

@@ -63,12 +63,18 @@ sealed class SettingsRoute(val key: String) {
     data object Mac : SettingsRoute("settings/mac")
     data object Sessions : SettingsRoute("settings/sessions")
     data class Session(val summary: SessionSummary) : SettingsRoute("settings/session/${summary.id}")
+    data object Proxies : SettingsRoute("settings/proxies")
+    data object RoomsOnMac : SettingsRoute("settings/roomsonmac")
+    data object MacApp : SettingsRoute("settings/macapp")
+    data object RoomsAndTopics : SettingsRoute("settings/roomsandtopics")
+    data object AlertsAndVoice : SettingsRoute("settings/alertsandvoice")
     data object Voice : SettingsRoute("settings/voice")
     data object SafeguardRewind : SettingsRoute("settings/safeguardrewind")
     data object Storage : SettingsRoute("settings/storage")
 
     /** One room's files, in the Mac's turn its row was read in. */
     data class StorageRoom(val room: com.agentswitch.kit.api.StorageReport.Room, val ticket: Int) : SettingsRoute("settings/storage/${room.id}")
+    data object About : SettingsRoute("settings/about")
     data object Licenses : SettingsRoute("settings/licenses")
     data class LicenseText(val text: String) : SettingsRoute("settings/license/$text")
 }
@@ -113,11 +119,19 @@ internal fun SettingsPage(
 
 /** A row that leads to a page: its word, what it says now, and the chevron. Dim and still when `enabled` is false. */
 @Composable
-internal fun NavRow(label: String, first: Boolean = false, value: String? = null, enabled: Boolean = true, monoValue: Boolean = true, onClick: () -> Unit) {
+internal fun NavRow(
+    label: String,
+    first: Boolean = false,
+    value: String? = null,
+    enabled: Boolean = true,
+    monoValue: Boolean = true,
+    valueColor: androidx.compose.ui.graphics.Color = Theme.secondaryInk,
+    onClick: () -> Unit,
+) {
     FormRow(Modifier.alpha(if (enabled) 1f else 0.4f), first = first, onClick = if (enabled) onClick else null) {
         Text(label, color = Theme.ink, style = plain(16), maxLines = 1)
         Spacer(Modifier.weight(1f))
-        if (value != null) Text(value, color = Theme.secondaryInk, style = if (monoValue) mono(13) else plain(16), maxLines = 1)
+        if (value != null) Text(value, color = valueColor, style = if (monoValue) mono(13) else plain(16), maxLines = 1)
         Chevron()
     }
 }
@@ -217,10 +231,16 @@ internal fun RouteContent(route: SettingsRoute) {
         SettingsRoute.Mac -> model.profile?.let { MacDetailsView(it) }
         SettingsRoute.Sessions -> OfOneMac { SessionsView() }
         is SettingsRoute.Session -> com.agentswitch.android.terminals.SessionTranscriptView(route.summary)
+        SettingsRoute.Proxies -> OfOneMac { ProxiesPage() }
+        SettingsRoute.RoomsOnMac -> OfOneMac { RoomsOnMacPage(rememberOpen()) }
+        SettingsRoute.MacApp -> OfOneMac { MacAppPage() }
+        SettingsRoute.RoomsAndTopics -> RoomsAndTopicsPage()
+        SettingsRoute.AlertsAndVoice -> AlertsAndVoicePage(rememberOpen())
         SettingsRoute.Voice -> SpeechVoiceView()
         SettingsRoute.SafeguardRewind -> SafeguardRewindPage()
         SettingsRoute.Storage -> StoragePage()
         is SettingsRoute.StorageRoom -> RoomStoragePage(route.room, route.ticket)
+        SettingsRoute.About -> AboutPage(rememberOpen())
         SettingsRoute.Licenses -> OpenSourceLicensesView()
         is SettingsRoute.LicenseText -> LicenseTextView(route.text)
     }

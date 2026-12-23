@@ -1,14 +1,9 @@
 package com.agentswitch.android.settings
 
-import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,9 +21,9 @@ import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.LocalSettings
 import com.agentswitch.android.demo.DemoData
 import com.agentswitch.android.demo.DemoSettingsRoute
-import com.agentswitch.android.design.dithered
 import com.agentswitch.android.demo.LocalDemo
 import com.agentswitch.android.demo.LocalDemoScreen
+import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
 import com.agentswitch.android.design.LabeledRow
@@ -43,9 +38,11 @@ import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.platform.AppLock
 import com.agentswitch.android.platform.rememberActivity
+import com.agentswitch.android.rememberBack
 import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.RecordTextSize
+import com.agentswitch.kit.api.roomSettings
 import com.agentswitch.kit.connection.ConnectionPhase
 import com.agentswitch.kit.connection.ConnectionState
 import com.agentswitch.kit.design.AppTheme
@@ -87,6 +84,7 @@ fun SettingsTab() {
         }
         // Profiles (ProfilesScreen.kt): the list, an older Codex profile, a key profile through a relay.
         when (screen) {
+            "proxies" -> open(SettingsRoute.Proxies)
             "profiles" -> proxyNav.openProfiles()
             "profile" -> { proxyNav.openProfiles(); proxyNav.openProfile("codex", "c0dex00002") }
             "keyprofile" -> { proxyNav.openProfiles(); proxyNav.openProfile("codex", "c0dex00001") }
@@ -94,6 +92,10 @@ fun SettingsTab() {
             "passwords" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords() }
             "password" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords(); proxyNav.openPassword("d1") }
             "passwordedit" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords(); proxyNav.openPassword("d1"); proxyNav.openPasswordForm("d1") }
+            // Rooms on Mac / Rooms & Topics / About subpages (Batch 1C).
+            "roomsettings", "roomsettingsoff", "roomsettingsold" -> open(SettingsRoute.RoomsOnMac)
+            "settingstopics" -> open(SettingsRoute.RoomsAndTopics)
+            "about" -> open(SettingsRoute.About)
             // About › 开源许可, and the Apache License's text.
             "licenses" -> open(SettingsRoute.Licenses)
             "storage", "storagecleared" -> open(SettingsRoute.Storage)
@@ -103,6 +105,16 @@ fun SettingsTab() {
         }
     }
 
+    // Load proxy summary and Mac room settings while connected (refreshing on return to Settings tab).
+    val api = model.api
+    var proxies by remember(api, demo) { mutableStateOf(if (demo) ProxiesOverview.demo() else ProxiesOverview()) }
+    val idle = proxyNav.isEmpty
+    LaunchedEffect(api, idle) {
+        if (api != null && idle) proxies = ProxiesOverview.load(api, keeping = proxies)
+    }
+    if (connected || demo) LoadMacRooms()
+    val roomSettings = model.roomSettings
+
     PixelBoxEffect(confirmForget, { confirmForget = false }) {
         PixelBox(
             head = "移除「${model.profile?.name ?: "Mac"}」？", tone = PixelBox.Tone.Red,
@@ -111,11 +123,12 @@ fun SettingsTab() {
         )
     }
 
-    // The `proxies` sample screen is about a section far down the page: it opens scrolled to it (SettingsView.swift).
-    val scroll = rememberScrollState()
-    var proxiesTop by remember { mutableStateOf(0) }
-    LaunchedEffect(proxiesTop) { if (demo && screen == "proxies" && proxiesTop > 0) scroll.scrollTo((proxiesTop - 600).coerceAtLeast(0)) }
-    SettingsPage("Settings", tab = true, scroll = scroll) {
+    // The settings' list (Batch 1C, aligned with iOS): Current Mac → This Mac → Appearance → This Phone → Storage & About → Remove.
+    val refresh: (suspend () -> Unit)? = if (api != null) ({
+        proxies = ProxiesOverview.load(api, keeping = proxies)
+        model.profile?.fingerprint?.let { mac -> roomSettings.load(mac) { api.roomSettings() } }
+    }) else null
+    SettingsPage("Settings", tab = true, onRefresh = refresh) {
         val current = model.profile
         if (current != null) {
             val others = model.macs.servers.filter { it.fingerprint != current.fingerprint }
@@ -132,29 +145,36 @@ fun SettingsTab() {
                 ActionRow("Add Mac") { model.addingMac = true }
             }
         }
-        AppearanceSection()
-        RoomsSection()
-        if (connected || demo) MacRoomsSection(open)
-        // Profiles (user #888: 在移动设备上管理配置): each agent's, and what each has installed (ProfilesScreen.kt).
-        if (connected) FormSection {
-            NavRow("Profiles", first = true, monoValue = false) { proxyNav.openProfiles() }
-            // The Mac's password book (user #233–#235: 手机上的密码本; PasswordsScreen.kt).
-            NavRow("Passwords", monoValue = false) { proxyNav.openPasswords() }
+        if (connected) {
+            FormSection("This Mac") {
+                NavRow("Passwords", first = true, monoValue = false) { proxyNav.openPasswords() }
+                NavRow("Profiles", monoValue = false) { proxyNav.openProfiles() }
+                if (!proxies.isEmpty) {
+                    NavRow(
+                        "Proxies",
+                        value = proxies.summary,
+                        valueColor = if (proxies.clash?.todo?.isEmpty() == false) Theme.waiting else Theme.secondaryInk,
+                    ) { open(SettingsRoute.Proxies) }
+                }
+                if (!roomSettings.unsupported && (roomSettings.settings != null || roomSettings.problem != null)) {
+                    NavRow("Rooms on Mac", monoValue = false) { open(SettingsRoute.RoomsOnMac) }
+                }
+                NavRow("Mac App", monoValue = false) { open(SettingsRoute.MacApp) }
+            }
         }
-        if (connected) Column(Modifier.onGloballyPositioned { proxiesTop = it.positionInParent().y.toInt() }) { ProxiesSection() }
-        // What the Mac and this phone keep, and clearing it (user #1032; StorageScreen.kt).
-        FormSection { NavRow("Storage", first = true, monoValue = false) { model.storage.opened(); open(SettingsRoute.Storage) } }
-        FeedbackSection(open)
-        // Each Mac's own: the version waiting on one, and its going in, are not said of another (lead #4416).
-        if (connected) OfOneMac { MacAppSection() }
-        FormSection("Security") {
-            ToggleRow("Unlock with ${lock.biometryName}", lock.enabled, first = true) { lock.setEnabled(it, activity) }
+        AppearanceSection()
+        FormSection("This Phone") {
+            NavRow("Rooms & Topics", first = true, monoValue = false) { open(SettingsRoute.RoomsAndTopics) }
+            NavRow(
+                "Alerts & Voice",
+                value = if (model.feedback.sound || model.feedback.voiceMode) "On" else "Muted",
+            ) { open(SettingsRoute.AlertsAndVoice) }
+            ToggleRow("Unlock with ${lock.biometryName}", lock.enabled) { lock.setEnabled(it, activity) }
             lock.lastError?.let { NoteRow(it, color = Theme.failed) }
         }
-        // About (#1124): this build's version, and the open-source libraries it carries with their licenses.
-        FormSection("About") {
-            LabeledRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", first = true)
-            NavRow("开源许可", monoValue = false) { open(SettingsRoute.Licenses) }
+        FormSection("Storage & About") {
+            NavRow("Storage", first = true, monoValue = false) { model.storage.opened(); open(SettingsRoute.Storage) }
+            NavRow("About", monoValue = false) { open(SettingsRoute.About) }
         }
         if (current != null) {
             FormSection {
@@ -256,5 +276,40 @@ private fun FeedbackSection(open: (SettingsRoute) -> Unit) {
         ToggleRow("Read Aloud", feedback.voiceMode) { feedback.chooseVoiceMode(it) }
         if (follower != null) ToggleRow("Follow in Background", follower.enabled) { follower.choose(it); model.syncLive() }
         NavRow("Voice", monoValue = false) { open(SettingsRoute.Voice) }
+    }
+}
+
+/** Settings › This Mac › Mac App page (Batch 1C). */
+@Composable
+internal fun MacAppPage() {
+    SettingsPage("Mac App", leading = { BarBack(rememberBack(), "Settings") }) {
+        MacAppSection()
+    }
+}
+
+/** Settings › This Phone › Rooms & Topics page (Batch 1C). */
+@Composable
+internal fun RoomsAndTopicsPage() {
+    SettingsPage("Rooms & Topics", leading = { BarBack(rememberBack(), "Settings") }) {
+        RoomsSection()
+    }
+}
+
+/** Settings › This Phone › Alerts & Voice page (Batch 1C). */
+@Composable
+internal fun AlertsAndVoicePage(open: (SettingsRoute) -> Unit) {
+    SettingsPage("Alerts & Voice", leading = { BarBack(rememberBack(), "Settings") }) {
+        FeedbackSection(open)
+    }
+}
+
+/** Settings › Storage & About › About page (Batch 1C): build version and open-source licenses. */
+@Composable
+internal fun AboutPage(open: (SettingsRoute) -> Unit) {
+    SettingsPage("About", leading = { BarBack(rememberBack(), "Settings") }) {
+        FormSection("About") {
+            LabeledRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", first = true)
+            NavRow("开源许可", monoValue = false) { open(SettingsRoute.Licenses) }
+        }
     }
 }

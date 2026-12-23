@@ -171,9 +171,9 @@ object Demo {
     private val settingsScreens = setOf(
         "settings", "mac", "offlinemac", "sessions", "transcript", "transcriptfiles", "proxies", "clash", "clashservice",
         "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile",
-        "passwords", "password", "passwordedit", "licenses", "license",
-        // Settings › Rooms on Mac (lead #4153): Wait for Unsent Text on, off, a Mac without it; Safeguard Rewind's page.
-        "roomsettings", "roomsettingsoff", "roomsettingsold", "safeguardrewind",
+        "passwords", "password", "passwordedit", "about", "licenses", "license",
+        // Settings › Rooms on Mac & Rooms & Topics (lead #4153, Batch 1C).
+        "roomsettings", "roomsettingsoff", "roomsettingsold", "safeguardrewind", "settingstopics",
         // Settings › Storage (user #1032): the page, after a clearing, one room's files.
         "storage", "storagecleared", "storageroom",
     )
