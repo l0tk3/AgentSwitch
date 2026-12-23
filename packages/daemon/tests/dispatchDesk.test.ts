@@ -116,4 +116,20 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     expect((await w.json() as { text: string }).text).toBe("# 我的规矩");
     expect((await app.request("/dispatch/desk/replace", { method: "POST" })).status).toBe(409);
   });
+
+  it("starts a fresh session instead of resuming another agent's session id when the configured agent changed (#4996)", async () => {
+    const { rooms, desk, asked, terminals } = made();
+    const s = await desk.apply({ ...desk.settings(), on: true, agent: "claude-code" });
+    rooms.note(s.room!, "dispatch", { id: "claude-sess-1", cwd: s.folder });
+    terminals.get("t1")!.status = "exited";
+    // Switch agent without calling replace(), then trigger ensure() via apply().
+    const next = await desk.apply({ ...desk.settings(), on: true, agent: "agy", model: null });
+    expect(asked.filter((a) => a.path === "/terminals/resume")).toHaveLength(0);
+    expect(asked.filter((a) => a.path === "/terminals")).toHaveLength(2);
+    expect(asked.filter((a) => a.path === "/terminals").at(-1)?.body).toMatchObject({ harness: "agy" });
+    expect(next.terminal).toMatchObject({ id: "t2", status: "idle" });
+    const liveSeats = rooms.get(s.room!).seats.filter((x) => x.kind === "session" && x.left === undefined);
+    expect(liveSeats).toHaveLength(1);
+    expect(liveSeats[0]).toMatchObject({ terminal: "t2", was: { agent: "agy" } });
+  });
 });

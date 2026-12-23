@@ -162,11 +162,11 @@ export class DispatchDesk {
   room(): string | null { return this.o.rooms.list().find((r) => r.desk)?.id ?? null; }
 
   /** The dispatch's seat at the desk (it may have left: a replaced one). */
-  private seat(): { room: string; handle: string; terminal: string | null; session: string | null } | null {
+  private seat(): { room: string; handle: string; terminal: string | null; session: string | null; agent: string | null } | null {
     const id = this.room();
     if (!id) return null;
     const seat = this.o.rooms.get(id).seats.find((s) => s.kind === "session" && s.left === undefined);
-    return seat ? { room: id, handle: seat.handle, terminal: seat.terminal ?? null, session: seat.session?.id ?? null } : null;
+    return seat ? { room: id, handle: seat.handle, terminal: seat.terminal ?? null, session: seat.session?.id ?? null, agent: seat.was?.agent ?? null } : null;
   }
 
   /** How many sessions a terminal may start: the dispatch its own number, any other the rooms' (null). */
@@ -239,20 +239,27 @@ export class DispatchDesk {
       const res = await this.o.ask("GET", `/terminals/${encodeURIComponent(seat.terminal)}`).catch(() => null);
       if (res?.status === 200 && str(obj(obj(res.body).terminal).status) !== "exited") { this.problem = null; return; }
     }
-    // Its conversation goes on when there is one (the seat follows it by itself, rooms/follow.ts); else a new one.
+    // Its conversation goes on when there is one of the same agent (the seat follows it by itself, rooms/follow.ts);
+    // if the user switched to a different agent before restarting, start a fresh session instead of resuming another
+    // agent's session id (#4996).
+    const sameAgent = !seat?.agent || seat.agent === s.agent;
+    const canResume = Boolean(seat?.session && sameAgent);
     const base = { harness: s.agent, cwd: this.folder(), mode: s.mode, ...(s.profile ? { profile: s.profile } : {}), ...(s.model ? { model: s.model } : {}) };
-    let res = seat?.session ? await this.o.ask("POST", "/terminals/resume", { ...base, agentSessionId: seat.session }) : await this.o.ask("POST", "/terminals", base);
-    if (seat?.session && res.status >= 300) res = await this.o.ask("POST", "/terminals/resume", { harness: s.agent, cwd: this.folder(), mode: s.mode, agentSessionId: seat.session, ...(s.profile ? { profile: s.profile } : {}) });
+    let res = canResume ? await this.o.ask("POST", "/terminals/resume", { ...base, agentSessionId: seat!.session }) : await this.o.ask("POST", "/terminals", base);
+    if (canResume && res.status >= 300) res = await this.o.ask("POST", "/terminals/resume", { harness: s.agent, cwd: this.folder(), mode: s.mode, agentSessionId: seat!.session, ...(s.profile ? { profile: s.profile } : {}) });
     const t = obj(obj(res.body).terminal);
     const id = str(t.id);
     if (res.status >= 300 || !id) {
-      this.problem = `调度没能${seat?.session ? "恢复" : "启动"}：${str(obj(res.body).error) || `refused (${res.status})`}`;
+      this.problem = `调度没能${canResume ? "恢复" : "启动"}：${str(obj(res.body).error) || `refused (${res.status})`}`;
       return;
     }
     this.problem = null;
     await this.o.ask("PATCH", `/terminals/${encodeURIComponent(id)}`, { name: DESK_HANDLE_NAME }).catch(() => null);
     const was: SeatWas = { agent: s.agent, name: DESK_HANDLE_NAME, cwd: this.folder(), model: str(t.model) || s.model, profile: str(obj(t.profile).name) || null };
-    if (seat) {
+    if (seat && !sameAgent) {
+      this.o.rooms.unseat(seat.room, seat.handle);
+      this.o.rooms.seat(room, { terminal: id, was, canAdd: true });
+    } else if (seat) {
       if (seat.terminal !== id) { try { this.o.rooms.rebind(seat.room, seat.handle, id, was); } catch { /* followed already */ } }
     } else {
       this.o.rooms.seat(room, { terminal: id, was, canAdd: true });
