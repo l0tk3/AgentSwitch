@@ -94,11 +94,11 @@ struct SetupItemRow: View {
         case .login(let harness):
             model.login(harness)
         case .installAgent(let harness):
-            // The page where it shows, and the vendor's own install started there.
-            navigation.tab = .agents
+            // Its own page, where it shows, and the vendor's own install started there.
+            navigation.openAgent(harness.agent.rawValue)
             model.installAgent(harness.agent, .stable, version: model.agentReleases?.channels(harness.agent)?.stable, row: AgentRow.missing(.stable, available: nil).id)
         case .showAgents:
-            navigation.tab = .agents
+            navigation.select(.agents)
         case .pair:
             navigation.tab = .pairing
         case .openTailscale:

@@ -44,11 +44,11 @@ final class ProfileContinueAsTests: XCTestCase {
 
     func testSummary() {
         let ok = ContinueAsResult(id: "a", name: "a", ok: true, terminal: "b"), no = ContinueAsResult(id: "c", name: "c", ok: false, error: "x")
-        XCTAssertEqual(ContinueAsWords.summary([ok]), "1 个已切换")
-        XCTAssertEqual(ContinueAsWords.summary([ok, ok]), "2 个已切换")
+        XCTAssertEqual(ContinueAsWords.summary([ok]), "1 moved")
+        XCTAssertEqual(ContinueAsWords.summary([ok, ok]), "2 moved")
         // One closed while the batch ran is said as not moved, nothing about an old terminal kept (review #3731).
-        XCTAssertEqual(ContinueAsWords.summary([no]), "1 个没有切换")
-        XCTAssertEqual(ContinueAsWords.summary([ok, no]), "1 个已切换，1 个没有切换")
+        XCTAssertEqual(ContinueAsWords.summary([no]), "1 not moved")
+        XCTAssertEqual(ContinueAsWords.summary([ok, no]), "1 moved, 1 not moved")
     }
 
     func testPanesShowingAMovedTerminalShowTheNewOne() throws {

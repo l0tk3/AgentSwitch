@@ -15,7 +15,7 @@ final class KeyRelayTests: XCTestCase {
         let page = try JSONDecoder().decode(ProfileModelsAnswer.self, from: Data(#"{"page":true}"#.utf8))
         XCTAssertEqual(page, .page)
         XCTAssertNil(page.models)
-        XCTAssertTrue(page.problem?.contains("网页") == true)
+        XCTAssertTrue(page.problem?.contains("web page") == true)
     }
 
     func testEachKeyProfilesModelsComeWithTheList() throws {

@@ -1,10 +1,11 @@
 import AgentSwitchMacCore
 import SwiftUI
 
-/// 设置 › Agents › New Sessions Use ACP (acp-build/brief.md, 2026-11-29, user #145): a switch per agent, of the node
+/// Settings › Agents › an agent › New Sessions Use ACP (acp-build/brief.md, 2026-11-29, user #145): its switch on the node
 /// the page shows (this Mac's, or a paired node's through it). An agent whose adapter is not installed has Install
 /// beside its switch, which stays off until it is.
-struct AcpSection: View {
+struct AcpRow: View {
+    let agent: String
     @Environment(AppModel.self) private var model
     @Environment(\.profileNodeID) private var node
     private var client: DaemonClient { model.client(on: node) }
@@ -19,61 +20,57 @@ struct AcpSection: View {
     /// The design preview's: shown as it is, nothing asked.
     static var demo: AcpSettings?
 
-    private static let order = ["claude-code", "codex", "opencode", "pi", "agy"]
-    private static let titles = Dictionary(uniqueKeysWithValues: ProfileAgent.shown.map { ($0.id, $0.title) })
+    /// The agents that have it (not Grok).
+    static let agents: Set<String> = ["claude-code", "codex", "opencode", "pi", "agy"]
+    private static let title = "New Sessions Use ACP"
 
     var body: some View {
-        Section {
-            if let said { Text(said).foregroundStyle(.secondary) }
+        Group {
             if let settings {
-                ForEach(settings.ordered(Self.order), id: \.id) { row($0.id, $0.agent) }
-            } else if said == nil {
-                ProgressView().controlSize(.small)
+                // A service that does not know this agent over ACP yet.
+                if let mine = settings.agents[agent] { row(agent, mine) } else { SettingsActionRow(Self.title, "Not Available on This Node") { EmptyView() } }
+            } else if let said {
+                SettingsActionRow(Self.title, said) { EmptyView() }
+            } else {
+                SettingsActionRow(Self.title) { ProgressView().controlSize(.small) }
             }
-        } header: {
-            SectionLabel("New Sessions Use ACP")
-        } footer: {
-            Footer("打开后，这个 agent 之后新开的会话改用 ACP 运行；已经打开的终端不受影响")
         }
         .task { await follow() }
+        .help("On: sessions opened from now on run over ACP. Terminals already open stay as they are")
     }
 
     private func row(_ id: String, _ agent: AcpAgent) -> some View {
         let installing = asking.contains(id) && agent.needsInstall || agent.installing == true
-        return LabeledContent {
-            HStack(spacing: 8) {
-                if installing {
-                    ProgressView().controlSize(.small)
-                    Text("Installing…").foregroundStyle(.secondary)
-                } else if agent.needsInstall {
-                    Button("Install") { install(id) }.controlSize(.small).disabled(asking.contains(id))
-                }
-                Toggle("New Sessions Use ACP", isOn: Binding(get: { agent.on }, set: { set(id, $0) }))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    .disabled(!agent.ready || asking.contains(id))
-            }
-        } label: {
+        return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(Self.titles[id] ?? id)
-                if let why = failed[id] ?? agent.error {
-                    Text(why).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text(caption(agent)).font(.caption).foregroundStyle(.secondary)
-                }
+                Text(Self.title).mono12()
+                if let why = failed[id] ?? agent.error { Text(why).font(.caption).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true) }
+                else { Text(caption(agent)).settingsDetail() }
             }
+            Spacer(minLength: 12)
+            if installing {
+                ProgressView().controlSize(.small)
+                Text("Installing…").settingsDetail()
+            } else if agent.needsInstall {
+                Button("Install") { install(id) }.controlSize(.small).disabled(asking.contains(id))
+            }
+            Toggle(Self.title, isOn: Binding(get: { agent.on }, set: { set(id, $0) }))
+                .labelsHidden().toggleStyle(.settingsSwitch).fixedSize()
+                .disabled(!agent.ready || asking.contains(id))
         }
+        .padding(.vertical, 1)
     }
 
     private func caption(_ agent: AcpAgent) -> String {
         switch agent.needs {
-        case "install": return "需要先安装 ACP 适配程序"
-        case "agent": return "这台机器上没有装这个 agent"
+        case "install": return "Needs the ACP Adapter"
+        case "agent": return "Agent Not Installed"
         // Its protected paths are not yet checked over ACP (review r152): not offered until they are.
-        case "later": return "还不能用：经 ACP 时的禁区检查还没接上"
+        case "later": return "Not Available Yet: Protected Paths Are Not Checked over ACP"
         default: break
         }
         if let version = agent.version { return "Adapter \(version)" }
-        return agent.ready ? "Built In" : "暂时不能用 ACP"
+        return agent.ready ? "Built In" : "Not Available"
     }
 
     /// Read now, and again every moment while an install goes on.
@@ -81,7 +78,7 @@ struct AcpSection: View {
         if let demo = Self.demo { settings = demo; return }
         while !Task.isCancelled {
             await load()
-            let installing = settings?.agents.values.contains { $0.installing == true } ?? false
+            let installing = settings?.agents[agent]?.installing == true
             guard installing else { return }
             try? await Task.sleep(for: .seconds(2))
         }

@@ -7,8 +7,8 @@ public struct ProfileHealth: Decodable, Sendable {
         public let resetsAt: Double?
         public var summary: String {
             let used = String(format: "%.0f", usedPercent)
-            let reset = resetsAt.map { " · 重置 " + Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .shortened) } ?? ""
-            return "\(label) · 已用 \(used)%\(reset)"
+            let reset = resetsAt.map { " · Resets " + Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .shortened) } ?? ""
+            return "\(label) · \(used)% Used\(reset)"
         }
     }
     public let status: String
@@ -97,11 +97,31 @@ public enum ProfileColor: String, CaseIterable, Sendable, Identifiable {
 public struct ProfileApiInfo: Decodable, Equatable, Sendable {
     public let baseUrl: String?
     public let model: String?
+    /// The API its address speaks (`ApiWire`), for the agents that can speak any; nil for the others.
+    public let wire: String?
 
-    public init(baseUrl: String? = nil, model: String? = nil) {
+    public init(baseUrl: String? = nil, model: String? = nil, wire: String? = nil) {
         self.baseUrl = baseUrl
         self.model = model
+        self.wire = wire
     }
+}
+
+/// The API an address speaks (docs/profiles-v0.md §3.6.3).
+public enum ApiWire: String, CaseIterable, Sendable, Identifiable {
+    case chat, responses, messages
+
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .chat: "Chat Completions"
+        case .responses: "Responses"
+        case .messages: "Messages"
+        }
+    }
+
+    /// The agents that can speak any of them; the others speak one alone, and are not asked.
+    public static func asked(_ agent: String) -> Bool { ["opencode", "pi", "grok"].contains(agent) }
 }
 
 /// What `POST /profiles/models` said: the models to choose from, or why there are none.
@@ -138,12 +158,12 @@ public enum ProfileModelsAnswer: Decodable, Equatable, Sendable {
     /// What the sheet says when there is no list.
     public var problem: String? {
         switch self {
-        case .models(let list, _): list.isEmpty ? "这个地址没有列出模型，可以直接填写" : nil
-        case .page: "这个地址返回的是网页，不是 API，请检查地址（OpenAI 风格的地址通常以 /v1 结尾）"
-        case .refused(let code): "地址拒绝了这个 API key（\(code)）"
-        case .unlisted: "这个地址没有列出模型，可以直接填写"
-        case .status(let code): "地址回答了 \(code)，没有列出模型"
-        case .unreachable(let why): why.isEmpty ? "连不上这个地址" : "连不上这个地址：\(why)"
+        case .models(let list, _): list.isEmpty ? "This address lists no models. You can type one" : nil
+        case .page: "This address answers with a web page, not an API. Check it (OpenAI-style addresses usually end in /v1)"
+        case .refused(let code): "The address refused this API key (\(code))"
+        case .unlisted: "This address lists no models. You can type one"
+        case .status(let code): "The address answered \(code) and listed no models"
+        case .unreachable(let why): why.isEmpty ? "Couldn’t reach this address" : "Couldn’t reach this address: \(why)"
         }
     }
 }
@@ -156,10 +176,25 @@ public struct ApiKeyDraft: Equatable, Sendable {
     public var key = ""
     public var baseUrl = ""
     public var model = ""
+    public var wire = ApiWire.chat
 
     public init(_ info: ProfileApiInfo? = nil) {
         baseUrl = info?.baseUrl ?? ""
         model = info?.model ?? ""
+        wire = info?.wire.flatMap(ApiWire.init(rawValue:)) ?? .chat
+    }
+
+    /// OpenCode and Pi have no address of a vendor's own to fall back on.
+    public static func needsAddress(_ agent: String) -> Bool { home(agent) == nil }
+    /// The agents that speak any API have no model of their own at another address: theirs names one.
+    public static func needsModel(_ agent: String) -> Bool { ApiWire.asked(agent) }
+    /// The API to send with it; nil for an agent that speaks one alone.
+    public func wire(for agent: String) -> String? { ApiWire.asked(agent) ? wire.rawValue : nil }
+
+    /// Something in it is not as `info` has it: there is something to save.
+    public func differs(from info: ProfileApiInfo?) -> Bool {
+        let kept = ApiKeyDraft(info)
+        return !cleanKey.isEmpty || cleanBaseUrl != kept.cleanBaseUrl || cleanModel != kept.cleanModel || wire != kept.wire
     }
 
     /// The vendor's own address for each agent that can pay by a key.
@@ -169,6 +204,7 @@ public struct ApiKeyDraft: Equatable, Sendable {
         case "codex": "https://api.openai.com/v1"
         // Antigravity CLI on the Gemini API (`modelProvider: gemini`): what `GOOGLE_GEMINI_BASE_URL` is when unset.
         case "agy": "https://generativelanguage.googleapis.com"
+        case "grok": "https://api.x.ai/v1"
         default: nil
         }
     }
@@ -188,14 +224,15 @@ public struct ApiKeyDraft: Equatable, Sendable {
     /// Why it cannot be saved yet, in the sheet's words; nil when it can, or nothing has been typed that is wrong.
     /// `kept`: the profile has a key already, on `keptSite` — none need be typed while the address stays there.
     public func problem(agent: String, keptSite: String? = nil) -> String? {
-        if cleanBaseUrl != nil, site(agent: agent) == nil { return "地址须是 http(s) 地址，不带用户名和参数" }
-        if !cleanKey.isEmpty, cleanKey.count < 8 || cleanKey.contains(where: \.isWhitespace) { return "这不像一个 API key" }
-        if cleanKey.isEmpty, let keptSite, site(agent: agent) != keptSite { return "地址换到了另一个站点：原来的 API key 是为原站点加密的，请一并填入新的" }
+        if cleanBaseUrl != nil, site(agent: agent) == nil { return "The address must be http or https, with no user name and no parameters" }
+        if !cleanKey.isEmpty, cleanKey.count < 8 || cleanKey.contains(where: \.isWhitespace) { return "This does not look like an API key" }
+        if cleanKey.isEmpty, let keptSite, site(agent: agent) != keptSite { return "This address is on another site. The saved API key was encrypted for the old one, so enter the key again" }
         return nil
     }
 
     public func canSave(agent: String, new: Bool, keptSite: String? = nil) -> Bool {
         guard problem(agent: agent, keptSite: keptSite) == nil, site(agent: agent) != nil else { return false }
+        if Self.needsModel(agent), cleanModel == nil { return false }
         if new { return !Self.trimmed(name).isEmpty && !cleanKey.isEmpty }
         return !cleanKey.isEmpty || keptSite != nil
     }
@@ -354,7 +391,7 @@ public enum ProfileDirect {
     public static func problem(_ error: Error) -> String? {
         switch error as? DaemonError {
         case .notSupported, .http(status: 404, message: "not found"):
-            return "那台节点的 AgentSwitch 还不能从别的节点改直连规则：先把它更新到最新版，或者在那台节点上直接改"
+            return "AgentSwitch on that node can’t take Direct rules from another node yet. Update it, or change them on that node"
         default: return nil
         }
     }
@@ -399,6 +436,17 @@ public enum ProfileWords {
         return profile.account ?? (profile.isDefault ? "This Mac’s own" : "Not Signed In")
     }
 
+    /// A profile's line on its agent's page: who signs in or where the key goes, what is set apart, the way out.
+    /// `API Key · relay.example.com · model-a · This Mac`, `Pi’s Own Settings · This Mac`.
+    public static func detail(_ profile: AgentProfile, agent: String, onNode: Bool) -> String {
+        let own = profile.isDefault && !profile.paysByKey && profile.account == nil
+        return [own ? "\(agent)’s Own Settings" : who(profile), profile.paysByKey ? profile.api?.model : nil, profile.isolated == true ? "Isolated" : nil,
+                profile.telemetryOff ? "Telemetry Off" : nil, way(profile, onNode: onNode)].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Where what runs under it leaves from, on the node it is on.
+    public static func way(_ profile: AgentProfile, onNode: Bool) -> String { profile.proxy == nil && onNode ? "This Node" : profile.way }
+
     /// `work — work@example.com`.
     public static func line(_ profile: AgentProfile) -> String { "\(profile.name) — \(who(profile))" }
 }
@@ -424,11 +472,11 @@ public enum SessionKeyText {
     public static func problem(_ typed: String) -> String? {
         let text = cleaned(typed)
         if text.isEmpty || valid(typed) { return nil }
-        if text.hasPrefix("sk-ant-api") { return "这是 API key，不是 claude.ai 的 session key" }
-        if text.hasPrefix("sk-ant-oat") { return "这是 claude setup-token 的令牌，不是 claude.ai 的 session key" }
+        if text.hasPrefix("sk-ant-api") { return "This is an API key, not a claude.ai session key" }
+        if text.hasPrefix("sk-ant-oat") { return "This is a token from claude setup-token, not a claude.ai session key" }
         // Still being typed: nothing is said until it could not become one.
         if "sk-ant-sid".hasPrefix(text) || (text.hasPrefix("sk-ant-sid") && text.count < 40) { return nil }
-        return "Session key 应以 sk-ant-sid 开头"
+        return "A session key starts with sk-ant-sid"
     }
 }
 
@@ -446,8 +494,11 @@ public struct AgentProfiles: Decodable, Equatable, Sendable {
     /// (an older one: an account only).
     public let kinds: [String]?
     public var newKinds: [String] { kinds ?? (creatable ? ["subscription"] : []) }
+    /// `Default` can be given an address and a key; nil: it cannot, or the service is from before it.
+    public let defaultKey: Bool?
 
-    public init(current: String, profiles: [AgentProfile], creatable: Bool, kinds: [String]? = nil) {
+    public init(current: String, profiles: [AgentProfile], creatable: Bool, kinds: [String]? = nil, defaultKey: Bool? = nil) {
+        self.defaultKey = defaultKey
         self.current = current
         self.profiles = profiles
         self.creatable = creatable
@@ -497,13 +548,13 @@ extension DaemonClient {
         return try decode(Reply.self, try await call("GET", "/profiles/codex/copy-options")).items
     }
 
-    private struct ApiBody: Encodable { let key: String?; let baseUrl: String?; let model: String? }
+    private struct ApiBody: Encodable { let key: String?; let baseUrl: String?; let model: String?; let wire: String? }
 
     /// A new profile that pays by a key (§3.6): `ciphertext` is the key sealed for the site it is sent to.
     /// `copyCodex`: a Codex one has a folder of its own (user #858), given a copy of these of the Mac's own Codex.
-    public func createKeyProfile(agent: String, name: String, ciphertext: String, baseUrl: String?, model: String?, telemetry: Bool? = nil, sharedSkills: [String] = [], copyFromDefault: ClaudeProfileCopies? = nil, copyCodex: [String]? = nil) async throws -> [String: AgentProfiles] {
+    public func createKeyProfile(agent: String, name: String, ciphertext: String, baseUrl: String?, model: String?, wire: String? = nil, telemetry: Bool? = nil, sharedSkills: [String] = [], copyFromDefault: ClaudeProfileCopies? = nil, copyCodex: [String]? = nil) async throws -> [String: AgentProfiles] {
         struct Body: Encodable { let agent: String; let name: String; let kind = "api"; let api: ApiBody; let telemetry: Bool?; let sharedSkills: [String]; let copyFromDefault: ClaudeProfileCopies?; let copyCodex: [String]? }
-        return try decode(ProfilesReply.self, try await call("POST", "/profiles", body: try JSONEncoder().encode(Body(agent: agent, name: name, api: ApiBody(key: ciphertext, baseUrl: baseUrl, model: model), telemetry: telemetry, sharedSkills: sharedSkills, copyFromDefault: copyFromDefault, copyCodex: copyCodex)))).agents
+        return try decode(ProfilesReply.self, try await call("POST", "/profiles", body: try JSONEncoder().encode(Body(agent: agent, name: name, api: ApiBody(key: ciphertext, baseUrl: baseUrl, model: model, wire: wire), telemetry: telemetry, sharedSkills: sharedSkills, copyFromDefault: copyFromDefault, copyCodex: copyCodex)))).agents
     }
 
     /// A Codex profile made before profiles had folders of their own, given one (user #858): each link replaced by a
@@ -519,9 +570,9 @@ extension DaemonClient {
     /// The models to choose from for a key (`POST /profiles/models`): `ciphertext`, a key just sealed for the address's
     /// site; nil: the one profile `id` keeps. What the address said, or, for Antigravity, the program's own model ids
     /// under a key (what its `--model` takes).
-    public func profileModels(agent: String, id: String?, ciphertext: String?, baseUrl: String?) async throws -> ProfileModelsAnswer {
-        struct Body: Encodable { let agent: String; let profile: String?; let key: String?; let baseUrl: String? }
-        return try decode(ProfileModelsAnswer.self, try await call("POST", "/profiles/models", body: try JSONEncoder().encode(Body(agent: agent, profile: ciphertext == nil ? id : nil, key: ciphertext, baseUrl: baseUrl)), timeout: 30))
+    public func profileModels(agent: String, id: String?, ciphertext: String?, baseUrl: String?, wire: String? = nil) async throws -> ProfileModelsAnswer {
+        struct Body: Encodable { let agent: String; let profile: String?; let key: String?; let baseUrl: String?; let wire: String? }
+        return try decode(ProfileModelsAnswer.self, try await call("POST", "/profiles/models", body: try JSONEncoder().encode(Body(agent: agent, profile: ciphertext == nil ? id : nil, key: ciphertext, baseUrl: baseUrl, wire: wire)), timeout: 30))
     }
 
     /// Claude Code's telemetry under a profile, for the terminals started under it from now on (§3.7).
@@ -530,8 +581,13 @@ extension DaemonClient {
     }
 
     /// A profile's address and model from now on, and its key when one is given (nil: the one it has).
-    public func setProfileApi(agent: String, id: String, ciphertext: String?, baseUrl: String?, model: String?) async throws -> [String: AgentProfiles] {
-        try decode(ProfilesReply.self, try await call("PUT", "/profiles/\(agent)/\(id)/api", body: try JSONEncoder().encode(ApiBody(key: ciphertext, baseUrl: baseUrl, model: model)))).agents
+    public func setProfileApi(agent: String, id: String, ciphertext: String?, baseUrl: String?, model: String?, wire: String? = nil) async throws -> [String: AgentProfiles] {
+        try decode(ProfilesReply.self, try await call("PUT", "/profiles/\(Self.segment(agent))/\(Self.segment(id))/api", body: try JSONEncoder().encode(ApiBody(key: ciphertext, baseUrl: baseUrl, model: model, wire: wire)), timeout: 45)).agents
+    }
+
+    /// `Default` back to the agent's own sign-in, its key, address and model forgotten (docs/profiles-v0.md §3.6.4).
+    public func clearDefaultApi(agent: String) async throws -> [String: AgentProfiles] {
+        try decode(ProfilesReply.self, try await call("PUT", "/profiles/\(Self.segment(agent))/default/api", body: try JSONEncoder().encode(["off": true]))).agents
     }
 
     /// A profile's name from now on (docs/profiles-v0.md §3.3): the same rules as when it is made.

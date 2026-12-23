@@ -44,7 +44,7 @@ enum DesignPreview {
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "bypass" {
                     model.bypassAllow.demo(true)
                     for (name, look) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                        try await renderSheet(Form { BypassAllowSection() }.settingsForm().frame(width: 640, height: 200), model: model, appearance: NSAppearance(named: look), to: directory.appendingPathComponent("settings-agents-bypass-\(name).png"))
+                        try await renderSheet(Form { Section { BypassAllowRows() } }.settingsForm().frame(width: 640, height: 200), model: model, appearance: NSAppearance(named: look), to: directory.appendingPathComponent("settings-agents-bypass-\(name).png"))
                     }
                     FileHandle.standardError.write(Data("design preview (Bypass) written to \(directory.path)\n".utf8))
                     exit(0)
@@ -176,14 +176,12 @@ enum DesignPreview {
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "addons" {
                     // Settings › Add-Ons over DemoData's profiles: every profile at once, each add-on with how many have it.
                     for (name, appearance) in [("settings-addons-dark", NSAppearance(named: .darkAqua)), ("settings-addons", NSAppearance(named: .aqua))] {
-                        try await renderSettings(.addons, model: model, appearance: appearance, height: 760, to: directory.appendingPathComponent("\(name).png"))
+                        try await renderSettings(.agents, place: .addons("claude-code"), model: model, appearance: appearance, height: 760, to: directory.appendingPathComponent("\(name).png"))
                     }
                     // The other agents (user #567): each opened on its own, dark.
                     for agent in ProfileAgent.shown where !agent.isClaude {
-                        AddonsView.firstAgent = agent
-                        try await renderSettings(.addons, model: model, appearance: NSAppearance(named: .darkAqua), height: 560, to: directory.appendingPathComponent("settings-addons-\(agent.id).png"))
+                        try await renderSettings(.agents, place: .addons(agent.id), model: model, appearance: NSAppearance(named: .darkAqua), height: 560, to: directory.appendingPathComponent("settings-addons-\(agent.id).png"))
                     }
-                    AddonsView.firstAgent = .claude
                     FileHandle.standardError.write(Data("design preview (Add-Ons) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
@@ -243,52 +241,17 @@ enum DesignPreview {
                     // What a profile takes from `Default` (§3.8): the list, by kind and by item.
                     try await renderSheet(ProfileCopiesDemo(), model: model, appearance: dark, to: directory.appendingPathComponent("profile-copies.png"))
                     try await renderSheet(ProfileCopiesDemo(), model: model, appearance: NSAppearance(named: .aqua), to: directory.appendingPathComponent("profile-copies-light.png"))
-                    // The profiles' rows (§3.2): each with its colour before its name, `Default` with none.
-                    let list = AgentProfiles(current: "abc123def0", profiles: [
-                        AgentProfile(id: "default", name: "Default", account: "me@example.com"),
-                        AgentProfile(id: "abc123def0", name: "work", account: "work@example.com", proxy: checked.proxy, exit: checked.exit, color: "violet"),
-                        AgentProfile(id: "abc123def1", name: "side", color: "sand"),
-                        AgentProfile(id: "abc123def2", name: "lab", account: "lab@example.com", color: "mint"),
-                        // A name and an account as long as they come: shown whole (2026-11-22).
-                        AgentProfile(id: "abc123def4", name: "cvp_ a.rather.long.account.name@example.com", account: "a.rather.long.account.name@example.com", proxy: checked.proxy, exit: ProfileExit(ip: "198.51.100.23", place: "New York City"), color: "olive"),
-                        AgentProfile(id: "abc123def3", name: "relay", kind: "api", color: "orchid", api: ProfileApiInfo(baseUrl: "https://relay.example/api", model: "claude-made-up")),
-                    ], creatable: true, kinds: ["subscription", "api"])
-                    let healthy = try JSONDecoder().decode(ProfileHealth.self, from: Data(#"{"status":"healthy","checkedAt":1794630000000,"message":"已连接，订阅用量读取成功。","windows":[{"label":"5h","usedPercent":23,"resetsAt":1794640000},{"label":"7d","usedPercent":61,"resetsAt":1794700000}]}"#.utf8))
-                    for (name, appearance) in [("profiles-rows", dark), ("profiles-rows-light", NSAppearance(named: .aqua))] {
-                        try await renderSheet(Form { ProfilesSection(agent: .claude, profiles: list, error: nil, add: {}, remove: { _ in }, proxy: { _ in }, sessionKey: { _ in }, apiKey: { _ in }, health: ["claude-code.abc123def0": healthy], checkHealth: { _ in }, color: { _, _ in }) }
-                            .formStyle(.grouped).frame(width: 900), model: model, appearance: appearance, to: directory.appendingPathComponent("\(name).png"))
-                    }
-                    // A new profile (§3.6): one that pays by a key, where both ways are offered and where the key is the only one;
-                    // and the sheet that changes a kept one.
+                    // A new profile (§3.6): one that pays by a key, where both ways are offered and where the key is the only one.
                     try await renderSheet(ProfileNewSheet(agent: .claude, kinds: ["api", "subscription"]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-new-key.png"))
                     try await renderSheet(ProfileNewSheet(agent: .claude, kinds: ["subscription", "api"]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-new-account.png"))
                     try await renderSheet(ProfileNewSheet(agent: .codex, kinds: ["subscription", "api"]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-new-codex.png"))
                     try await renderSheet(ProfileNewSheet(agent: .codex, kinds: ["api", "subscription"]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-new-codex-key.png"))
                     // Antigravity pays by a Gemini key only: no Account / API Key choice, the three fields straight away.
                     try await renderSheet(ProfileNewSheet(agent: .agy, kinds: ["api"]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-new-agy.png"))
-                    // Codex's (§6.2): the Mac's own signed in to ChatGPT, an account profile signed in, one not yet, one by a key.
-                    let codexList = AgentProfiles(current: "default", profiles: [
-                        AgentProfile(id: "default", name: "Default", account: "me@example.com"),
-                        AgentProfile(id: "c0dex00001", name: "team", account: "team@example.com", color: "violet"),
-                        AgentProfile(id: "c0dex00002", name: "spare", color: "sand"),
-                        AgentProfile(id: "c0dex00003", name: "relay", kind: "api", color: "mint", api: ProfileApiInfo(baseUrl: "https://relay.example/v1")),
-                    ], creatable: true, kinds: ["subscription", "api"])
-                    try await renderSheet(Form { ProfilesSection(agent: .codex, profiles: codexList, error: nil, add: {}, remove: { _ in }, proxy: { _ in }, apiKey: { _ in }, color: { _, _ in }) }
-                        .formStyle(.grouped).frame(width: 640), model: model, appearance: dark, to: directory.appendingPathComponent("profiles-rows-codex.png"))
-                    try await renderSheet(ProfileKeySheet(agent: .claude, profile: list.profiles[4]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-key.png"))
-                    // Grok's (§6.3): the Mac's own signed in to xAI, an account profile signed in and one not yet — and
-                    // the sheet that makes one (one way only: Grok pays by no key here).
-                    let grokList = AgentProfiles(current: "default", profiles: [
-                        AgentProfile(id: "default", name: "Default", account: "me@example.com"),
-                        AgentProfile(id: "gr0k000001", name: "work", account: "work@example.com", color: "violet"),
-                        AgentProfile(id: "gr0k000002", name: "spare", color: "sand"),
-                    ], creatable: true, kinds: ["subscription"])
-                    for (name, appearance) in [("profiles-rows-grok", dark), ("profiles-rows-grok-light", NSAppearance(named: .aqua))] {
-                        try await renderSheet(Form { ProfilesSection(agent: .grok, profiles: grokList, error: nil, add: {}, remove: { _ in }, proxy: { _ in }, color: { _, _ in }) }
-                            .formStyle(.grouped).frame(width: 640), model: model, appearance: appearance, to: directory.appendingPathComponent("\(name).png"))
-                    }
+                    // OpenCode's pays by a key at an address and a model that must be given (§3.6.3).
+                    try await renderSheet(ProfileNewSheet(agent: .opencode, kinds: ["api"]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-new-opencode.png"))
                     try await renderSheet(ProfileNewSheet(agent: .grok, kinds: ["subscription"]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-new-grok.png"))
-                    try await renderSheet(ProfileRenameSheet(agent: .grok, profile: grokList.profiles[1]) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-rename-grok.png"))
+                    try await renderSheet(ProfileRenameSheet(agent: .grok, profile: AgentProfile(id: "gr0k000001", name: "work", account: "work@example.com", color: "violet")) { _ in }, model: model, appearance: dark, to: directory.appendingPathComponent("profile-rename-grok.png"))
                     FileHandle.standardError.write(Data("design preview (a profile's proxy) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
@@ -430,30 +393,37 @@ enum DesignPreview {
         model.loadDemo()
         // New Sessions Use ACP (acp-build/brief.md): one on, one built in, one whose adapter is being installed, one not offered
         // yet (its protected paths unchecked over ACP), one whose install failed.
-        AcpSection.demo = AcpSettings(agents: [
+        AcpRow.demo = AcpSettings(agents: [
             "claude-code": AcpAgent(on: false, ready: false, needs: "later", version: "0.23.1"),
             "codex": AcpAgent(on: false, ready: false, needs: "install", version: nil, installing: true),
             "opencode": AcpAgent(on: false, ready: true, needs: nil, version: nil),
             "pi": AcpAgent(on: false, ready: false, needs: "install", version: nil, error: "下载失败：没有网络连接。"),
             "agy": AcpAgent(on: true, ready: true, needs: nil, version: nil),
         ])
-        defer { AcpSection.demo = nil }
-        try await renderSheet(Form { AcpSection() }.formStyle(.grouped).frame(width: 640, height: 420), model: model, appearance: appearance, to: file("settings-agents-acp"))
-        BypassAllowSection.demo = true
-        defer { BypassAllowSection.demo = nil }
+        defer { AcpRow.demo = nil }
+        BypassAllowRows.demo = true
+        defer { BypassAllowRows.demo = nil }
         model.bypassAllow.demo(true)
-        try await renderSheet(Form { BypassAllowSection() }.formStyle(.grouped).frame(width: 640, height: 200), model: model, appearance: appearance, to: file("settings-agents-bypass"))
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents"))
         model.loadDemoAgents(fresh: true)
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents-fresh"))
-        // The two that are not installed come at the foot of the page: a taller picture shows them (agents-v0 §13).
-        try await renderSettings(.agents, model: model, appearance: appearance, height: 1400, to: file("settings-agents-extras-fresh"))
+        // One agent's page and one profile's (user #4704), over DemoData's profiles.
+        model.loadDemoAgents()
+        let healthy = try JSONDecoder().decode(ProfileHealth.self, from: Data(#"{"status":"healthy","checkedAt":1794630000000,"message":"Connected","windows":[{"label":"5h","usedPercent":23,"resetsAt":1794640000},{"label":"7d","usedPercent":61,"resetsAt":1794700000}]}"#.utf8))
+        let health = ["pi.p100000001": healthy, "claude-code.abc123def0": healthy]
+        for agent in ProfileAgent.shown {
+            try await renderSettings(.agents, place: .agent(agent.id), health: health, model: model, appearance: appearance, height: 860, to: file("settings-agent-\(agent.id)"))
+        }
+        for (name, agent, id) in [("pi-relay", "pi", "p100000001"), ("claude-default", "claude-code", "default"), ("claude-work", "claude-code", "abc123def0"), ("claude-relay", "claude-code", "abc123def2"),
+                                  ("codex-team", "codex", "c0dex00001"), ("grok-default", "grok", "default"), ("opencode-default", "opencode", "default"), ("agy-key", "agy", "a900000001")] {
+            try await renderSettings(.agents, place: .profile(agent: agent, id: id), health: health, model: model, appearance: appearance, height: 700, to: file("settings-profile-\(name)"))
+        }
         // Everything installed; OpenCode's folder is not on the shell's PATH, so the foot of the page says what to add.
         model.loadDemoAgents(full: true)
         let home = model.paths.userHome.path
         model.setDemoShellPath("/opt/homebrew/bin:\(home)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
-        try await renderSettings(.agents, model: model, appearance: appearance, height: 1320, to: file("settings-agents-full"))
-        try await renderSettings(.agents, model: model, appearance: appearance, height: 1700, to: file("settings-agents-extras"))
+        try await renderSettings(.agents, model: model, appearance: appearance, height: 760, to: file("settings-agents-full"))
+        try await renderSettings(.agents, place: .agent("codex"), model: model, appearance: appearance, height: 860, to: file("settings-agent-codex-full"))
         model.setDemoShellPath(DemoData.path(home: home))
         // Jobs on their rows: a beta on its way, a pinned version being checked, a download that did not match.
         model.loadDemoAgents()
@@ -467,7 +437,9 @@ enum DesignPreview {
         // Grok's own updater at work (agents-v0 §13).
         model.agentExtraJobs = ["grok": AgentExtraJob(id: "grok", phase: .updating)]
         try await renderSettings(.agents, model: model, appearance: appearance, height: 900, to: file("settings-agents-jobs"))
-        try await renderSettings(.agents, model: model, appearance: appearance, height: 1700, to: file("settings-agents-extras-jobs"))
+        for agent in ["claude-code", "opencode"] {
+            try await renderSettings(.agents, place: .agent(agent), model: model, appearance: appearance, height: 860, to: file("settings-agent-\(agent)-jobs"))
+        }
         model.agentJobs = [:]
         model.agentExtraJobs = [:]
         // A fresh Mac: the checklist and the wizard's first step offer `Install` on a missing executor's row; here
@@ -568,14 +540,16 @@ enum DesignPreview {
     private static var tall: Bool { UserDefaults.standard.bool(forKey: "designPreviewTall") }
 
     /// One page in the settings window.
-    private static func renderSettings(_ tab: SettingsTab, model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
+    private static func renderSettings(_ tab: SettingsTab, place: AgentPlace = .list, health: [String: ProfileHealth] = [:], model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
                                        height: CGFloat? = nil, to file: URL) async throws {
         let navigation = SettingsNavigation(wizardStore: SetupWizardStore(defaults: nil))
         navigation.tab = tab
+        navigation.agents.go(place)
         let window = SettingsWindowController.makeWindow(model: model, navigation: navigation, windowClass: PreviewWindow.self,
                                                          appearance: appearance)
         if let height { window.setContentSize(NSSize(width: SettingsWindowController.contentSize.width, height: height)) }
         try await settle()
+        if !health.isEmpty { navigation.agents.showDemo(health: health); try await settle() }
         if InterfaceLook.current.isClassic { try checkSidebar(window) }
         if tab == .pairing && pressGenerate && model.pairingSession.pairing == nil {
             await model.pairingSession.start(model: model)

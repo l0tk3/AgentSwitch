@@ -1,7 +1,7 @@
 import AgentSwitchMacCore
 import SwiftUI
 
-/// 环境: the setup checklist, harnesses (installed? logged in?), the service and the network in detail, the browser's
+/// 环境: the setup checklist (installed and signed in is on each agent's own page), the service and the network in detail, the browser's
 /// engine, file access and the PATH the service gets.
 struct EnvironmentView: View {
     @Environment(AppModel.self) private var model
@@ -11,17 +11,6 @@ struct EnvironmentView: View {
     var body: some View {
         Form {
             SetupChecklistSection()
-
-            Section {
-                if model.harnesses.isEmpty {
-                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Checking").foregroundStyle(.secondary) }
-                }
-                ForEach(model.harnesses) { HarnessRow(report: $0, path: model.shortPath($0.binary ?? "")) }
-            } header: {
-                SectionLabel("Executors")
-            } footer: {
-                Footer("执行器需自行安装并登录，此处仅检查命令和登录凭据，不调用模型")
-            }
 
             Section {
                 StatusRow(label: "Service", line: model.daemonLine)
@@ -110,35 +99,5 @@ struct EnvironmentView: View {
         case .stopped: return "打开并登录 Tailscale 后，iPhone 可在局域网外连接"
         default: return nil
         }
-    }
-}
-
-/// `■ Claude Code  2.1.278                         OK`
-///   `~/.local/bin/claude`, then install or login steps when there are any.
-private struct HarnessRow: View {
-    let report: HarnessReport
-    let path: String
-
-    var body: some View {
-        let status = StatusText.harness(report.state)
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            StatusDot(level: status.level).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(report.harness.title)
-                    if let version = report.version { Text(version).foregroundStyle(.secondary).monospacedDigit() }
-                }
-                if report.binary != nil {
-                    Text(path).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        .help(report.evidence.map { "Credentials · \($0)" } ?? "No Credentials Found")
-                }
-                ForEach(report.guidance, id: \.self) { line in
-                    Text(line).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-            }
-            Spacer(minLength: 12)
-            Text(status.text).mono(12).foregroundStyle(.secondary)
-        }
-        .padding(.vertical, 2)
     }
 }

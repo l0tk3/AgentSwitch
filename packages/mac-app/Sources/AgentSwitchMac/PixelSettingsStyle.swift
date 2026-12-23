@@ -217,6 +217,23 @@ struct PixelSettingsToggleStyle: ToggleStyle {
     }
 }
 
+/// The switch alone, at the end of a row that has its words in two lines: the look's own.
+struct SettingsSwitchStyle: ToggleStyle {
+    @Environment(\.interfaceLook) private var look
+
+    func makeBody(configuration: Configuration) -> some View {
+        if look.isClassic {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch).controlSize(.small)
+        } else {
+            Toggle(isOn: configuration.$isOn) { EmptyView() }.toggleStyle(PixelSettingsToggleStyle())
+        }
+    }
+}
+
+extension ToggleStyle where Self == SettingsSwitchStyle {
+    static var settingsSwitch: SettingsSwitchStyle { SettingsSwitchStyle() }
+}
+
 /// Monospaced two-column row styling for `LabeledContent` inside Pixel Settings.
 struct PixelSettingsLabeledContentStyle: LabeledContentStyle {
     func makeBody(configuration: Configuration) -> some View {

@@ -55,11 +55,11 @@ struct ProfileCopyChoices: View {
                     if opened.contains(kind.id) { ForEach(kind.names, id: \.self) { item(kind, $0) } }
                 }
                 flag("Instructions", note: "CLAUDE.md", \.instructions, offered: options.instructions, held: held?.instructions,
-                     help: "Default 的全局指令，只读的一份")
+                     help: "A read-only copy of Default’s global instructions")
                 flag("Preferences", note: "Model, Effort, Language, Theme", \.preferences, offered: options.preferences, held: held?.preferences,
-                     help: "模型、思考强度、语言、输出风格与主题，环境变量、登录信息和 hooks 不在其中")
+                     help: "Model, effort, language, output style and theme. Not environment variables, sign-ins or hooks")
                 flag("Status Line", note: "statusLine", \.statusLine, offered: options.statusLine, held: held?.statusLine,
-                     help: "状态栏的命令原样复制，它由某个插件提供时（例如 claude-hud），需同时勾选那个插件")
+                     help: "The status line’s command as it is. If a plugin provides it (such as claude-hud), select that plugin too")
             }
             .toggleStyle(.checkbox)
             .padding(.vertical, 6).padding(.horizontal, 10)
@@ -104,7 +104,7 @@ struct ProfileCopyChoices: View {
             Toggle(isOn: binding(kind, name)) { Text(verbatim: plugin?.name ?? name).lineLimit(1).truncationMode(.middle) }
             Spacer(minLength: 8)
             if !kind.offered.contains(name) {
-                Text("Not in Default").font(.callout).foregroundStyle(.tertiary).help("这一项只在这个配置里有，取消勾选后会被删除，之后不能从 Default 复制回来")
+                Text("Not in Default").font(.callout).foregroundStyle(.tertiary).help("Only this profile has it. Unchecked, it is deleted and can’t be copied back from Default")
             } else if let market = plugin?.market {
                 Text(verbatim: market).font(.callout).foregroundStyle(.tertiary).lineLimit(1)
             }
@@ -130,7 +130,7 @@ struct ProfileCopyChoices: View {
 /// Said under the list while an MCP server is ticked: its whole entry goes along.
 struct ProfileCopyMCPNote: View {
     var body: some View {
-        Text("所选 MCP 服务的完整配置会一并复制，其中可能包含该服务的凭据").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text("The full configuration of the selected MCP servers is copied, which may include their credentials").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -158,7 +158,7 @@ struct ProfileCopiesSheet: View {
             } else if problem == nil {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 80)
             }
-            Text("新勾选的内容按 Default 现在的样子复制一份；取消勾选的从这个配置里删除，Default 不受影响，对之后在它名下新开的终端生效")
+            Text("What you check is copied from Default as it is now. What you uncheck is deleted from this profile. Default does not change. Terminals opened from now on use it")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let problem { Text(problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
@@ -220,7 +220,7 @@ struct ProfileCopiesDemo: View {
             ProfileCopyChoices(options: ClaudeProfileCopyOptions(skills: ["docx", "humanizer", "pdf", "pptx", "xlsx"], mcpServers: ["browser", "figma"], commands: [], agents: ["planner", "reviewer"],
                                                                  plugins: ["claude-hud@claude-hud", "codex@openai-codex", "swift-lsp@claude-plugins-official"], instructions: true, preferences: true, statusLine: true),
                                held: ClaudeProfileCopyOptions(plugins: ["old-tool@gone"]), selection: $selection, open: ["Plugins"])
-            Text("新勾选的内容按 Default 现在的样子复制一份；取消勾选的从这个配置里删除，Default 不受影响，对之后在它名下新开的终端生效")
+            Text("What you check is copied from Default as it is now. What you uncheck is deleted from this profile. Default does not change. Terminals opened from now on use it")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack { Spacer(); Button("Cancel") {}; Button("Save") {}.keyboardShortcut(.defaultAction) }
         }

@@ -297,12 +297,13 @@ struct DemoTransport: HTTPTransport {
 extension DemoData {
     /// The profiles of the Add-Ons page's demo: `Default`, two with a folder all their own, one that shares `Default`'s.
     static var profilesJSON: [String: Any] {
-        func agent(_ profiles: [[String: Any]]) -> [String: Any] { ["current": "default", "creatable": true, "kinds": ["subscription", "api"], "profiles": profiles] }
+        func agent(_ profiles: [[String: Any]]) -> [String: Any] { ["current": "default", "creatable": true, "kinds": ["subscription", "api"], "defaultKey": true, "profiles": profiles] }
+        func relay(_ id: String, _ api: [String: Any]) -> [String: Any] { ["id": id, "name": "Relay", "kind": "api", "createdAt": 0, "color": "violet", "api": api] }
         let claude: [[String: Any]] = [
             ["id": "default", "name": "Default", "kind": "subscription", "createdAt": 0, "account": "me@example.com"],
             ["id": "abc123def0", "name": "work", "kind": "subscription", "createdAt": 0, "color": "violet", "isolated": true, "account": "work@example.com"],
             ["id": "abc123def1", "name": "lab", "kind": "subscription", "createdAt": 0, "color": "mint", "isolated": true],
-            ["id": "abc123def2", "name": "relay", "kind": "api", "createdAt": 0, "color": "sand"],
+            ["id": "abc123def2", "name": "relay", "kind": "api", "createdAt": 0, "color": "sand", "api": ["baseUrl": "https://relay.example.com", "model": "model-a"]],
         ]
         let codex: [[String: Any]] = [
             ["id": "default", "name": "Default", "kind": "subscription", "createdAt": 0, "account": "me@example.com"],
@@ -311,7 +312,11 @@ extension DemoData {
         ]
         let own: [[String: Any]] = [["id": "default", "name": "Default", "kind": "subscription", "createdAt": 0]]
         let grok: [[String: Any]] = own + [["id": "gr0k000001", "name": "xai-work", "kind": "subscription", "createdAt": 0, "color": "mint", "isolated": true]]
-        return ["agents": ["claude-code": agent(claude), "codex": agent(codex), "opencode": agent(own), "pi": agent(own), "grok": agent(grok), "agy": agent(own)]]
+        let pi = own + [relay("p100000001", ["baseUrl": "https://relay.example.com/v1", "model": "model-a", "wire": "chat"])]
+        let agy = own + [relay("a900000001", ["model": "gemini-4-neon-high"])]
+        var grokList = agent(grok)
+        grokList["defaultKey"] = nil
+        return ["agents": ["claude-code": agent(claude), "codex": agent(codex), "opencode": agent(own), "pi": agent(pi), "grok": grokList, "agy": agent(agy)]]
     }
 
     static func addonsJSON(agent: String) -> [String: Any] {

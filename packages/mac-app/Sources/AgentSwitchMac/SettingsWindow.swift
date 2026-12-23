@@ -9,7 +9,8 @@ import SwiftUI
 
 /// The settings window's pages; the raw value is what `-openSettings <page>` takes.
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case pairing, nodes, redaction, agents, profiles, addons, environment, general
+    /// Agents: each one's profiles, add-ons, versions and options are inside it.
+    case pairing, nodes, redaction, agents, environment, general
     /// How this Mac shows the rooms (user #595: 加个群组设置).
     case channels
     /// What the node keeps (docs/files-v0.md §17, user #1031): each room's shared folder, caches, what nobody owns.
@@ -25,8 +26,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .nodes: return "Nodes"
         case .redaction: return "Redaction"
         case .agents: return "Agents"
-        case .profiles: return "Profiles"
-        case .addons: return "Add-Ons"
         case .environment: return "Environment"
         case .general: return "General"
         case .desk: return "Dispatch"
@@ -41,8 +40,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .nodes: return "point.3.connected.trianglepath.dotted"
         case .redaction: return "eye.slash"
         case .agents: return "shippingbox"
-        case .profiles: return "person.crop.rectangle.stack"
-        case .addons: return "square.stack.3d.up"
         case .environment: return "checklist"
         case .general: return "gearshape"
         case .desk: return "person.crop.circle.badge.checkmark"
@@ -57,8 +54,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .nodes: return .settingsNodes
         case .redaction: return .settingsRedaction
         case .agents: return .settingsAgents
-        case .profiles: return .settingsProfiles
-        case .addons: return .settingsAddons
         case .environment: return .settingsEnv
         case .general: return .settingsGeneral
         case .desk: return .settingsDesk
@@ -98,6 +93,8 @@ extension EnvironmentValues {
 @Observable
 final class SettingsNavigation {
     var tab: SettingsTab = .pairing
+    /// Where in Agents one is, and of which node.
+    let agents = AgentSettingsState()
     /// The first-run wizard's current step while it is open over the window (docs/control-v0.md §6).
     var wizardStep: SetupStep?
     @ObservationIgnored let wizardStore: SetupWizardStore
@@ -106,9 +103,21 @@ final class SettingsNavigation {
         self.wizardStore = wizardStore
     }
 
+    /// A page from its beginning: Agents opens on the list of them, also when it is the page shown.
     func select(_ next: SettingsTab) {
+        if next == .agents, agents.place != .list { agents.go(.list) }
         if next != tab { tab = next }
     }
+
+    /// One agent's page, of this Mac.
+    func openAgent(_ id: String) {
+        agents.pick(nil)
+        agents.go(.agent(id))
+        tab = .agents
+    }
+
+    /// The header's words: the page's name, or where in Agents one is.
+    var title: String { tab == .agents ? agents.title : tab.title }
 
     func openWizard(at step: SetupStep = .executors) { wizardStep = step }
 
@@ -257,7 +266,7 @@ struct SettingsView: View {
                 pixelBody
             }
         }
-        .background(WindowTitle(title: navigation.tab.title, classic: look.isClassic))
+        .background(WindowTitle(title: navigation.title, classic: look.isClassic))
         .frame(minWidth: 720, minHeight: 480)
         .tint(.brand)
         .sheet(isPresented: wizardShown) {
@@ -287,7 +296,7 @@ struct SettingsView: View {
             // lights and its title somewhere else than on the pages with a button (user #401).
             .toolbar { ToolbarKeeper() }
         }
-        .navigationTitle(navigation.tab.title)
+        .navigationTitle(navigation.title)
     }
 
     private var pixelBody: some View {
@@ -300,14 +309,23 @@ struct SettingsView: View {
                 ZStack {
                     WindowDragArea()
                     HStack(spacing: 8) {
-                        Text(navigation.tab.title)
-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        if navigation.tab == .agents, let back = navigation.agents.backTitle {
+                            PixelSettingsBackButton(title: back) { navigation.agents.back() }
+                            Text("/").foregroundStyle(Look.faint)
+                        }
+                        Text(navigation.title)
                             .foregroundStyle(Look.ink)
+                            .lineLimit(1).truncationMode(.middle)
                         Spacer(minLength: 8)
+                        if navigation.tab == .agents {
+                            if navigation.agents.showsNode { AgentsNodePicker(state: navigation.agents) }
+                            if navigation.agents.place == .list { AgentsCheckButton(state: navigation.agents).buttonStyle(PixelSettingsButtonStyle()) }
+                        }
                         if let action = pixelBar.refreshAction {
                             PixelSettingsRefreshButton(action: action)
                         }
                     }
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
                     .padding(.horizontal, 24)
                 }
                 .frame(height: 44)
@@ -338,8 +356,6 @@ struct SettingsView: View {
         case .nodes: NodesView()
         case .redaction: RedactionSettingsView()
         case .agents: AgentsSettingsView()
-        case .profiles: ProfilesSettingsView()
-        case .addons: AddonsView()
         case .environment: EnvironmentView()
         case .desk: DispatchDeskView()
         case .channels: RoomSettingsView()
@@ -427,6 +443,28 @@ private struct PixelSettingsSidebarRow: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .accessibilityAddTraits(current ? .isSelected : [])
+    }
+}
+
+/// `‹ Agents`: the page before this one.
+private struct PixelSettingsBackButton: View {
+    let title: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                PixelIconView(icon: .chevronLeft, color: hovering ? Look.ink : Look.ink2)
+                Text(title).foregroundStyle(hovering ? Look.ink : Look.ink2).lineLimit(1)
+            }
+            .frame(height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .help("Back to \(title)")
     }
 }
 

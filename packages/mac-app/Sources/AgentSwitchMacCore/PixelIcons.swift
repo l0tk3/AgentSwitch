@@ -83,8 +83,6 @@ public enum PixelIcon: String, CaseIterable, Sendable {
     case settingsNodes
     case settingsRedaction
     case settingsAgents
-    case settingsProfiles
-    case settingsAddons
     case settingsEnv
     case settingsGeneral
     case settingsChannels
@@ -1177,34 +1175,6 @@ public enum PixelIcon: String, CaseIterable, Sendable {
                 ".#...#...#.",
                 "..##.#.##..",
                 "....###....",
-                "...........",
-            ]
-        case .settingsProfiles:
-            return [
-                "...........",
-                ".#########.",
-                ".#.......#.",
-                ".#.###...#.",
-                ".#.#.#:::#.",
-                ".#.###...#.",
-                ".#.....::#.",
-                ".#.#####.#.",
-                ".#.......#.",
-                ".#########.",
-                "...........",
-            ]
-        case .settingsAddons:
-            return [
-                "...........",
-                "....###....",
-                "..##...##..",
-                ".#.......#.",
-                "..##...##..",
-                "....###....",
-                ".:.......:.",
-                "..::...::..",
-                "....:::....",
-                "...........",
                 "...........",
             ]
         case .settingsEnv:

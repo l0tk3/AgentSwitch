@@ -439,13 +439,13 @@ final class AgentStoreTests: XCTestCase {
                                 location: l.storeVersion(.claude, .beta, "2.1.291"), version: "2.1.291", bytes: 233_211_568)
         let stable = AgentInstall(agent: .claude, source: .stable, key: "stable", binary: l.command(.claude), command: "claude", location: "/x", version: "2.1.285")
         let plain = AgentText.deleteQuestion(beta, inUse: false, next: stable, home: l.home)
-        XCTAssertEqual(plain.title, "删除 Claude Code Beta 2.1.291？")
-        XCTAssertEqual(plain.message, "将从版本库中删除 Claude Code Beta 2.1.291（233 MB）：~/.local/share/agentswitch/cli/claude-code/beta/2.1.291\n命令行里的 claude-beta 将不可用\n登录、配置和会话记录不受影响")
+        XCTAssertEqual(plain.title, "Delete Claude Code Beta 2.1.291?")
+        XCTAssertEqual(plain.message, "Claude Code Beta 2.1.291 (233 MB) is deleted from the store: ~/.local/share/agentswitch/cli/claude-code/beta/2.1.291\nclaude-beta stops working on the command line.\nSign-ins, settings and sessions stay.")
         let used = AgentText.deleteQuestion(beta, inUse: true, next: stable, home: l.home)
-        XCTAssertTrue(used.message.hasSuffix("AgentSwitch 正在使用此版本，删除后改用 Stable 2.1.285，重启服务后生效"))
+        XCTAssertTrue(used.message.hasSuffix("AgentSwitch uses this version. It uses Stable 2.1.285 instead after its service restarts."))
         let pinned = AgentInstall(agent: .codex, source: .pinned, key: "pinned:0.158.0", binary: "/x", location: l.storeVersion(.codex, .pinned, "0.158.0"), version: "0.158.0")
         let last = AgentText.deleteQuestion(pinned, inUse: true, next: nil, home: l.home)
-        XCTAssertEqual(last.message, "将从版本库中删除 Codex Pinned 0.158.0：~/.local/share/agentswitch/cli/codex/pinned/0.158.0\n登录、配置和会话记录不受影响\nAgentSwitch 正在使用此版本，删除后将没有可用的 Codex")
+        XCTAssertEqual(last.message, "Codex Pinned 0.158.0 is deleted from the store: ~/.local/share/agentswitch/cli/codex/pinned/0.158.0\nSign-ins, settings and sessions stay.\nAgentSwitch uses this version. No Codex is left for it afterwards.")
     }
 
     func testTheLauncherQuotesWhatItRuns() {

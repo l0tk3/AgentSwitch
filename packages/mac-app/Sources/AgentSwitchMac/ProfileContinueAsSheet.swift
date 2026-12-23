@@ -43,10 +43,10 @@ struct ProfileContinueAsSheet: View {
     @ViewBuilder private var content: some View {
         switch step {
         case .listing:
-            HStack(spacing: 8) { ProgressView().controlSize(.small); Text("正在列出 \(target.from.name) 下的终端").foregroundStyle(.secondary) }
+            HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Listing the terminals under \(target.from.name)").foregroundStyle(.secondary) }
         case .listed(let plan):
             if plan.moves.isEmpty && plan.skipped.isEmpty {
-                if problem == nil { Text("\(target.from.name) 下没有开着的\(target.agent.title)终端").foregroundStyle(.secondary) }
+                if problem == nil { Text("No \(target.agent.title) terminals are open under \(target.from.name)").foregroundStyle(.secondary) }
             } else {
                 FitScroll {
                     VStack(alignment: .leading, spacing: 10) {
@@ -57,13 +57,13 @@ struct ProfileContinueAsSheet: View {
                 if !plan.moves.isEmpty {
                     Text(plan.confirm).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("没有现在就能切换的终端，等它们停下再试").font(.callout).foregroundStyle(.secondary)
+                    Text("None of these can move right now. Try again when they are idle").font(.callout).foregroundStyle(.secondary)
                 }
             }
         case .moving(let count):
             HStack(alignment: .top, spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("正在切换 \(count) 个终端，一个起来了再换下一个，每个可能要十几秒").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("Moving \(count) \(count == 1 ? "terminal" : "terminals"), one at a time. Each may take 10 to 20 seconds").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         case .done(let results):
             Text(ContinueAsWords.summary(results)).fixedSize(horizontal: false, vertical: true)
@@ -151,9 +151,9 @@ struct ProfileContinueAsSheet: View {
                 await list()
                 guard problem == nil else { return }
                 if case .listed(let now) = step, now.moves.isEmpty, now.skipped.isEmpty {
-                    problem = "当前清单为空，没收到逐项结果（\(why)）"
+                    problem = "Nothing is left under \(target.from.name), but the result of each move did not arrive (\(why))"
                 } else {
-                    problem = "没收到逐项结果（\(why)），上面是 \(target.from.name) 下现在还剩的终端"
+                    problem = "The result of each move did not arrive (\(why)). Above is what is left under \(target.from.name)"
                 }
             }
         }

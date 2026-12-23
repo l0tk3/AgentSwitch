@@ -37,7 +37,7 @@ public struct AcpSettings: Decodable, Equatable, Sendable {
 
     /// What is said when the switches cannot be had: a service from before them answers 404 — its own (`.notSupported`)
     /// or, on another node, its remote listener's `{"error":"not found"}`. Nil: say the error as it is.
-    public static let tooOld = "这个节点的 AgentSwitch 还没有 ACP 开关：先把它更新到新版。"
+    public static let tooOld = "AgentSwitch on this node is too old for this. Update it first"
     public static func problem(_ error: Error) -> String? {
         switch error as? DaemonError {
         case .notSupported: return tooOld

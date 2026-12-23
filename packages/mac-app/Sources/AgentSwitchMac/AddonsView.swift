@@ -1,7 +1,7 @@
 import AgentSwitchMacCore
 import SwiftUI
 
-/// 设置 › Add-Ons (docs/profiles-v0.md "Add-Ons"; `docs/design/concepts/profile-addons.html`): what each profile has
+/// Settings › Agents › an agent › Add-Ons (docs/profiles-v0.md "Add-Ons"; `docs/design/concepts/profile-addons.html`): what each profile has
 /// installed — MCP servers, skills, plugins, agents, commands — for as many profiles as there are. Left: the
 /// profiles, filtered and ticked. Right: what the ticked ones have — one profile is a list with a switch a row;
 /// several, or none ticked (all), is each add-on once with how many of them have it, opening to the profiles
@@ -9,9 +9,7 @@ import SwiftUI
 struct AddonsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
-    @State private var agent: ProfileAgent = AddonsView.firstAgent
-    /// The agent the page opens on: Claude, but for the design preview's pictures of the others.
-    static var firstAgent: ProfileAgent = .claude
+    let agent: ProfileAgent
     @State private var profiles: [AgentProfile] = []
     @State private var data: ProfileAddons?
     @State private var selected: Set<String> = []
@@ -24,9 +22,6 @@ struct AddonsView: View {
     @State private var installing = false
     @State private var copying: ProfileAddon?
 
-    /// Every agent with profiles (user #567): the four Agents looks after, Grok and Antigravity.
-    private static let agents: [ProfileAgent] = ProfileAgent.shown
-
     /// The profiles the right side is about, in the list's order: the ticked ones, or all.
     private var scope: [AgentProfile] { selected.isEmpty ? profiles : profiles.filter { selected.contains($0.id) } }
     private var one: AgentProfile? { selected.count == 1 ? scope.first : nil }
@@ -37,29 +32,11 @@ struct AddonsView: View {
             if !model.daemonReady {
                 EmptyPage(title: "Service Not Ready", symbol: "hourglass", message: model.daemonLine.text)
             } else if let data {
-                VStack(spacing: 0) {
-                    // Six agents (user #567): a row of their own across the page — the profile column is too narrow.
-                    if look.isClassic {
-                        Picker("Agent", selection: $agent) {
-                            ForEach(Self.agents) { Text(AddonWords.agent($0.id)).tag($0) }
-                        }
-                        .pickerStyle(.segmented).labelsHidden().fixedSize()
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 4)
-                    } else {
-                        PixelSegmentedSwitch(
-                            options: Self.agents.map { (AddonWords.agent($0.id), $0) },
-                            selection: $agent,
-                            segmentWidth: 82
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 8)
-                    }
-                    if !look.isClassic { HairRule(color: Look.line) }
                     HStack(spacing: 0) {
                         profilePane(data).frame(width: 236)
                         if look.isClassic { Divider() } else { HairRule(color: Look.line, vertical: true) }
                         content(data)
                     }
-                }
                 .background(look.isClassic ? Color.clear : Look.ground)
             } else if let problem {
                 EmptyPage(title: "Add-Ons: Unavailable", symbol: "exclamationmark.triangle", message: problem) {
@@ -117,7 +94,7 @@ struct AddonsView: View {
                     ForEach(shown) { profile in
                         profileRow(profile, count: data.kinds.contains("mcp") ? data.items(of: profile.id).filter { $0.kind == "mcp" }.count : nil)
                     }
-                    if shown.isEmpty { Text("没有匹配的配置").font(.callout).foregroundStyle(.secondary).padding(8) }
+                    if shown.isEmpty { Text("No Matching Profiles").font(.callout).foregroundStyle(.secondary).padding(8) }
                 }
             }
             Divider()
@@ -308,10 +285,10 @@ struct AddonsView: View {
                 details(item)
                 HStack(spacing: 8) {
                     if item.shared {
-                        Text("和 Default 共用，要改请到 Default").font(.callout).foregroundStyle(.secondary)
+                        Text("Shared with Default. Change it there").font(.callout).foregroundStyle(.secondary)
                         Button("Show Default") { selected = ["default"] }
                     } else if item.kind == "plugins" {
-                        Text("插件由 agent 自己的 /plugin 安装和移除").font(.callout).foregroundStyle(.secondary)
+                        Text("Plugins are installed and removed with the agent’s own /plugin").font(.callout).foregroundStyle(.secondary)
                     } else {
                         if AddonWords.files.contains(item.kind) { Button("Copy to Profiles…") { copying = item } }
                         Button("Remove", role: .destructive) { remove(item, from: [profile.id]) }
@@ -353,7 +330,7 @@ struct AddonsView: View {
                     if item.kind != "plugins" {
                         Button("Remove from \(own.count)", role: .destructive) { remove(item, from: own) }.disabled(own.isEmpty)
                     }
-                    Text(selected.isEmpty ? "作用于全部配置" : "作用于勾中的配置").font(.callout).foregroundStyle(.secondary)
+                    Text(selected.isEmpty ? "Applies to all profiles" : "Applies to the selected profiles").font(.callout).foregroundStyle(.secondary)
                 }
                 .controlSize(.small).disabled(busy)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 118, maximum: 200), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
@@ -438,7 +415,8 @@ struct AddonsView: View {
 }
 
 /// A profile's colour as a dot (Classic) or flat square (Pixel); `Default` has none and is a ring / hollow square.
-private struct AddonDot: View {
+/// A profile's colour; an empty ring for `Default`, which has none.
+struct AddonDot: View {
     let profile: AgentProfile
     @Environment(\.interfaceLook) private var look
 

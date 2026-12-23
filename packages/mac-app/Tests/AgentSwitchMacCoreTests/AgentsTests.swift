@@ -294,15 +294,15 @@ final class AgentsTests: XCTestCase {
         XCTAssertEqual(AgentText.detail(AgentInstall(agent: .claude, source: .beta, key: "beta", binary: "/s/launch", command: "claude-beta", location: "/s"), home: home), "claude-beta")
         XCTAssertEqual(AgentText.detail(install(.codex, .beta, "0.162.0-alpha.16"), home: home), "Not on the Command Line")
         XCTAssertEqual(AgentText.detail(AgentInstall(agent: .codex, source: .other, key: "other:/Users/u/brew/codex", binary: "/Users/u/brew/codex", location: "/x"), home: home), "~/brew/codex")
-        XCTAssertEqual(AgentText.caution(install(.opencode, .other, "1.18.34")), "OpenCode 1.x 不受 AgentSwitch 支持，需要 2.x")
-        XCTAssertEqual(AgentText.caution(install(.codex, .other, "0.142.0")), "低于 AgentSwitch 验证过的版本（0.158.0）")
+        XCTAssertEqual(AgentText.caution(install(.opencode, .other, "1.18.34")), "AgentSwitch does not support OpenCode 1.x. It needs 2.x")
+        XCTAssertEqual(AgentText.caution(install(.codex, .other, "0.142.0")), "Older than the version AgentSwitch was checked with (0.158.0)")
         XCTAssertNil(AgentText.caution(install(.codex, .stable, "0.160.1")))
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         XCTAssertEqual(AgentText.checked(AgentReleaseInfo(checkedAt: now.addingTimeInterval(-130)), checking: false, now: now), "Checked 2m ago")
         XCTAssertEqual(AgentText.checked(AgentReleaseInfo(checkedAt: now), checking: false, now: now), "Checked Now")
         XCTAssertEqual(AgentText.checked(nil, checking: false, now: now), "Not Checked")
         XCTAssertEqual(AgentText.checked(nil, checking: true, now: now), "Checking")
-        XCTAssertEqual(AgentText.failed(AgentReleaseInfo(failed: ["codex", "pi"])), "未能读取 Codex、pi 的发布信息，显示的是上次的结果")
+        XCTAssertEqual(AgentText.failed(AgentReleaseInfo(failed: ["codex", "pi"])), "Couldn’t check Codex, pi for new versions. This is the last result")
         XCTAssertNil(AgentText.failed(AgentReleaseInfo()))
     }
 
@@ -379,12 +379,12 @@ final class AgentsTests: XCTestCase {
         XCTAssertEqual(AgentSelection.pending(reports, saved: [:], applied: started), [])
         // The beta is chosen after the service started: Codex waits for a restart, Claude Code does not.
         XCTAssertEqual(AgentSelection.pending(reports, saved: ["codex": "beta"], applied: started), [.codex])
-        XCTAssertEqual(AgentText.pendingRestart(reports[1], chosen: beta, applied: app.binary), "服务仍在使用 ChatGPT App 0.160.1，重启服务后改用 Beta 0.162.0-alpha.16")
+        XCTAssertEqual(AgentText.pendingRestart(reports[1], chosen: beta, applied: app.binary), "The service still uses ChatGPT App 0.160.1. After a restart it uses Beta 0.162.0-alpha.16")
         // Once it has restarted with the beta, nothing waits.
         XCTAssertEqual(AgentSelection.pending(reports, saved: ["codex": "beta"], applied: [.claude: claude.binary, .codex: beta.binary]), [])
         // Installed after the service started; a program the service has that is no longer listed.
         XCTAssertEqual(AgentSelection.pending(reports, saved: [:], applied: [.codex: app.binary]), [.claude])
-        XCTAssertEqual(AgentText.pendingRestart(reports[0], chosen: claude, applied: nil), "服务启动时还没有 Claude Code，重启服务后改用 Stable 2.1.291")
-        XCTAssertEqual(AgentText.pendingRestart(reports[1], chosen: app, applied: "/gone/launch"), "服务仍在使用原先的版本，重启服务后改用 ChatGPT App 0.160.1")
+        XCTAssertEqual(AgentText.pendingRestart(reports[0], chosen: claude, applied: nil), "Claude Code was not there when the service started. After a restart it uses Stable 2.1.291")
+        XCTAssertEqual(AgentText.pendingRestart(reports[1], chosen: app, applied: "/gone/launch"), "The service still uses the earlier version. After a restart it uses ChatGPT App 0.160.1")
     }
 }

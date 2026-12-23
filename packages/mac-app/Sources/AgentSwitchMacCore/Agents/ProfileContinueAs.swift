@@ -52,15 +52,15 @@ public enum ContinueAsWords {
 
     /// `Continue 3 Terminals as work?`
     public static func title(count: Int, to: String) -> String {
-        "以 \(to) 继续 \(count) 个终端？"
+        "Continue \(count) \(count == 1 ? "Terminal" : "Terminals") As \(to)?"
     }
 
     /// `2 moved, 1 not`: the line over the results; why one did not is on its own row (it may be gone, review #3731).
     public static func summary(_ results: [ContinueAsResult]) -> String {
         let moved = results.filter(\.ok).count, failed = results.count - moved
-        if failed == 0 { return "\(moved) 个已切换" }
-        if moved == 0 { return "\(failed) 个没有切换" }
-        return "\(moved) 个已切换，\(failed) 个没有切换"
+        if failed == 0 { return "\(moved) moved" }
+        if moved == 0 { return "\(failed) not moved" }
+        return "\(moved) moved, \(failed) not moved"
     }
 }
 
