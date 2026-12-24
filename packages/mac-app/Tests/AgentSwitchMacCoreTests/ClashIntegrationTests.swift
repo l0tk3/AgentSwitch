@@ -186,4 +186,37 @@ final class ClashIntegrationTests: XCTestCase {
         XCTAssertEqual(firstBody, ["group": "Streaming", "choice": "B"])
         XCTAssertEqual(secondBody, ["group": "Manual", "choice": "A"])
     }
+
+    /// Unified `Proxy Groups` default expansion (#5186): all expand when at most 3 groups exist; otherwise only
+    /// `Manual` (or the subscription's `Manual`/default group, else the first card) expands by default.
+    func testProxyGroupsCountAndDefaultExpansion() throws {
+        let base = #""found":true,"running":true,"version":"v1.19.31","tun":true,"active":true,"upToDate":true"#
+
+        // <= 3 groups (no source, 2 selector groups): all expanded.
+        let small = try view(base + #","groups":[{"name":"Manual","now":"A","members":["A"]},{"name":"Streaming","now":"B","members":["B"]}]"#, source: false)
+        XCTAssertEqual(small.proxyGroupCount, 2)
+        XCTAssertFalse(small.expandsManualByDefault())
+        XCTAssertTrue(small.selectorGroups.allSatisfy { small.expandsSelectorByDefault($0) })
+
+        // > 3 groups with AgentSwitch Manual + 4 services + 1 selector group: only Manual expanded.
+        let withManual = try view(base + #","manual":{"live":true,"now":"A","autoNow":"A","auto":"Auto","members":["Auto","A"]},"groups":[{"name":"Streaming","now":"B","members":["B"]}]"#)
+        XCTAssertEqual(withManual.proxyGroupCount, 6)
+        XCTAssertTrue(withManual.expandsManualByDefault())
+        XCTAssertTrue(ClashService.allCases.allSatisfy { !withManual.expandsServiceByDefault($0) })
+        XCTAssertFalse(withManual.expandsSelectorByDefault(withManual.selectorGroups[0]))
+
+        // > 3 groups without AgentSwitch Manual, subscription default group (`Candy`) present in selectorGroups: only `Candy` expanded.
+        let withSubDefault = try view(base + #","groups":[{"name":"Candy","now":"A","members":["A"]},{"name":"Streaming","now":"B","members":["B"]}]"#)
+        XCTAssertEqual(withSubDefault.proxyGroupCount, 6)
+        XCTAssertFalse(withSubDefault.expandsManualByDefault())
+        XCTAssertTrue(ClashService.allCases.allSatisfy { !withSubDefault.expandsServiceByDefault($0) })
+        XCTAssertTrue(withSubDefault.expandsSelectorByDefault(withSubDefault.selectorGroups[0]))
+        XCTAssertFalse(withSubDefault.expandsSelectorByDefault(withSubDefault.selectorGroups[1]))
+
+        // > 3 groups without Manual or defaultGroup in selectorGroups: only first service (`claude`) expanded.
+        let servicesOnly = try view(base + #","groups":[{"name":"Streaming","now":"B","members":["B"]}]"#)
+        XCTAssertEqual(servicesOnly.proxyGroupCount, 5)
+        XCTAssertEqual(ClashService.allCases.map { servicesOnly.expandsServiceByDefault($0) }, [true, false, false, false])
+        XCTAssertFalse(servicesOnly.expandsSelectorByDefault(servicesOnly.selectorGroups[0]))
+    }
 }

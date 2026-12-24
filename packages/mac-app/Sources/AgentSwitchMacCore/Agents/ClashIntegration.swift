@@ -425,6 +425,35 @@ public struct ClashView: Decodable, Equatable, Sendable {
     /// Live `Selector` groups to show; empty when omitted by an older service.
     public var selectorGroups: [ClashSelectorGroup] { groups ?? [] }
 
+    /// Total number of cards inside the unified `Proxy Groups` section (`Manual` + services + live `Selector` groups).
+    public var proxyGroupCount: Int {
+        (source != nil && manual != nil ? 1 : 0) + (source != nil ? ClashService.allCases.count : 0) + selectorGroups.count
+    }
+
+    /// Whether AgentSwitch's `Manual` card starts expanded (it is always the first card when present).
+    public func expandsManualByDefault() -> Bool { source != nil && manual != nil }
+
+    /// Whether a per-service card starts expanded: all when `proxyGroupCount <= 3`; otherwise only the first service
+    /// when there is no `Manual` or subscription default `Selector` group to expand instead (#5186).
+    public func expandsServiceByDefault(_ service: ClashService) -> Bool {
+        guard source != nil else { return false }
+        if proxyGroupCount <= 3 { return true }
+        if manual != nil { return false }
+        if selectorGroups.contains(where: { $0.name == defaultGroup || $0.name == "Manual" }) { return false }
+        return service == ClashService.allCases.first
+    }
+
+    /// Whether a live `Selector` group card starts expanded: all when `proxyGroupCount <= 3`; otherwise only the
+    /// subscription's `Manual`/default group (or the first selector group when there is no source/services) (#5186).
+    public func expandsSelectorByDefault(_ group: ClashSelectorGroup) -> Bool {
+        if proxyGroupCount <= 3 { return true }
+        if source != nil, manual != nil { return false }
+        if let preferred = selectorGroups.first(where: { $0.name == defaultGroup || $0.name == "Manual" }) {
+            return group.id == preferred.id
+        }
+        return source == nil && group.id == selectorGroups.first?.id
+    }
+
     /// The service keeps several subscriptions (§10); one that does not has the one, replaced or removed.
     public var keepsSeveral: Bool { subscriptions != nil }
 

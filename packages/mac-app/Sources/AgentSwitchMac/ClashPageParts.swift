@@ -70,6 +70,43 @@ extension ClashCard where Trailing == EmptyView {
     }
 }
 
+/// A collapsible card whose full header bar toggles its body open or closed, showing the current exit summary and
+/// chevron at the trailing edge (#5186).
+private struct ClashCollapsibleCard<Content: View>: View {
+    let title: String
+    let standing: String
+    var standingColor: Color = Look.ink2
+    @Binding var expanded: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 8) {
+                    Text(title).mono(13, weight: .semibold).foregroundStyle(Look.ink)
+                    Spacer(minLength: 8)
+                    Text(standing).font(.system(size: 12)).foregroundStyle(standingColor).lineLimit(1).truncationMode(.tail)
+                    LookGlyph(icon: expanded ? .chevronUp : .chevronDown, symbol: expanded ? "chevron.up" : "chevron.down", size: 11)
+                        .foregroundStyle(Look.ink2)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Look.raised)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(expanded ? "Collapse" : "Expand")
+            if expanded {
+                ClashLine()
+                content
+            }
+        }
+        .grounded(Look.panel)
+        .framed(Look.line)
+        .lifted()
+    }
+}
+
 private struct ClashLine: View {
     @Environment(\.interfaceLook) private var look
 
@@ -516,6 +553,8 @@ struct ClashServiceCard: View {
     let testing: Bool
     let actions: ClashActions
 
+    @State private var expanded: Bool
+    @State private var search = ""
     @State private var adding = false
     private var nodes: [String] { view.settings[service].nodes }
     private var state: ClashServiceState? { view.state(service) }
@@ -523,10 +562,22 @@ struct ClashServiceCard: View {
     /// Chosen for another subscription, none of them in this one: as good as none chosen.
     private var allGone: Bool { !nodes.isEmpty && nodes.allSatisfy { state?.missing.contains($0) ?? false } }
 
+    init(service: ClashService, view: ClashView, delays: [String: Int?], testing: Bool, initiallyExpanded: Bool = true, actions: ClashActions) {
+        self.service = service
+        self.view = view
+        self.delays = delays
+        self.testing = testing
+        self.actions = actions
+        _expanded = State(initialValue: initiallyExpanded)
+    }
+
+    private var shownNodes: [String] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? nodes : nodes.filter { $0.lowercased().contains(q) }
+    }
+
     var body: some View {
-        ClashCard(title: service.title) {
-            Text(standing).font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(1)
-        } content: {
+        ClashCollapsibleCard(title: service.title, standing: standing, standingColor: allGone ? Color.waiting : Look.ink2, expanded: $expanded) {
             if let state, state.live {
                 HStack(spacing: 8) {
                     ClashRadio(chosen: state.automatic) { actions.select(service, nil) }
@@ -536,13 +587,20 @@ struct ClashServiceCard: View {
                 }
                 .clashRow()
             }
-            ForEach(nodes, id: \.self) { node in
-                ClashNodeRow(node: node, gone: state?.missing.contains(node) ?? false, delay: ClashText.delay(delays[node]),
-                             chosen: live ? state?.now == node : nil, first: node == nodes.first, last: node == nodes.last,
-                             pick: { actions.select(service, node) }, move: { by in move(node, by: by) }, remove: { change { $0.removeAll { $0 == node } } })
-                    .clashRow()
+            if nodes.count > 8 {
+                ClashField(prompt: "Search Nodes", text: $search, submit: {}).clashRow()
             }
             if !nodes.isEmpty {
+                if shownNodes.isEmpty {
+                    Text("No Matches").font(.system(size: 12)).foregroundStyle(Look.ink2).clashRow()
+                } else if shownNodes.count > 8 {
+                    ScrollView {
+                        LazyVStack(spacing: 0) { nodeRows }
+                    }
+                    .frame(height: 340)
+                } else {
+                    nodeRows
+                }
                 ClashNote(text: "此服务只走所选节点；不支持的 UDP 会被拒绝，不会转到默认出口。浏览器通常会回退 TCP。").clashRow()
             }
             if allGone { ClashNote(text: "选的节点在现在这个订阅里都没有了，此服务流量将被拒绝，请重新选择节点。").clashRow() }
@@ -551,23 +609,34 @@ struct ClashServiceCard: View {
                 Button { adding = true } label: { BracketLabel(word: "Add Nodes…") }
                     .buttonStyle(.plain)
                     .disabled(view.nodes.allSatisfy { nodes.contains($0) })
-                    .sheet(isPresented: $adding) {
-                        ClashAddNodesSheet(title: "Add Nodes to \(service.title)", candidates: view.nodes.filter { !nodes.contains($0) }, delays: delays,
-                                           testing: testing, testAll: { actions.test(service, true) }) { picked in change { $0.append(contentsOf: picked) } }
-                    }
                 Spacer()
                 if testing { ClashSpinner() }
                 ClashButton("Test") { actions.test(service, false) }.disabled(testing || nodes.isEmpty || !view.running)
             }
             .clashRow()
         }
+        .sheet(isPresented: $adding) {
+            ClashAddNodesSheet(title: "Add Nodes to \(service.title)", candidates: view.nodes.filter { !nodes.contains($0) }, delays: delays,
+                               testing: testing, testAll: { actions.test(service, true) }) { picked in change { $0.append(contentsOf: picked) } }
+        }
+    }
+
+    @ViewBuilder
+    private var nodeRows: some View {
+        ForEach(shownNodes, id: \.self) { node in
+            ClashNodeRow(node: node, gone: state?.missing.contains(node) ?? false, delay: ClashText.delay(delays[node]),
+                         chosen: live ? state?.now == node : nil, first: node == nodes.first, last: node == nodes.last,
+                         pick: { actions.select(service, node) }, move: { by in move(node, by: by) }, remove: { change { $0.removeAll { $0 == node } } })
+                .clashRow()
+        }
     }
 
     /// Where the card stands, at its head's end: nothing chosen, not in Clash yet, or what its group uses now.
     private var standing: String {
-        if nodes.isEmpty || allGone { return "Follows the Subscription" }
+        if nodes.isEmpty { return "Follows the Subscription" }
+        if allGone { return "Gone" }
         guard let state, state.live else { return "Not in Clash Yet" }
-        return state.automatic ? (state.autoNow ?? "") : (state.now ?? "")
+        return state.automatic ? (state.autoNow ?? "Automatic") : (state.now ?? "")
     }
 
     private func move(_ node: String, by: Int) {
@@ -686,7 +755,17 @@ struct ClashManualCard: View {
     let delays: [String: Int?]
     let testing: Bool
     let actions: ClashActions
+    @State private var expanded: Bool
     @State private var search = ""
+
+    init(manual: ClashManual, running: Bool, delays: [String: Int?], testing: Bool, initiallyExpanded: Bool = true, actions: ClashActions) {
+        self.manual = manual
+        self.running = running
+        self.delays = delays
+        self.testing = testing
+        self.actions = actions
+        _expanded = State(initialValue: initiallyExpanded)
+    }
 
     private var shown: [String] {
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
@@ -694,37 +773,35 @@ struct ClashManualCard: View {
     }
 
     var body: some View {
-        ClashCard(title: "Manual") {
-            Text(standing).font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(1)
-        } content: {
+        ClashCollapsibleCard(title: "Manual", standing: standing, expanded: $expanded) {
             if !manual.live {
                 ClashNote(text: running ? "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选。" : "Clash Verge 没有在运行。").clashRow()
             } else {
-                HStack(spacing: 8) {
-                    ClashRadio(chosen: manual.automatic) { actions.selectManual(nil) }
-                    Text("Automatic")
-                    Spacer()
-                    Text(manual.autoNow.map { "→ \($0)" } ?? "").foregroundStyle(Look.ink2).lineLimit(1)
+                Button { actions.selectManual(nil) } label: {
+                    HStack(spacing: 8) {
+                        LookChoice(on: manual.automatic, multi: false, size: 12)
+                            .foregroundStyle(manual.automatic ? Color.signal : Look.ink2)
+                        Text("Automatic")
+                        Spacer(minLength: 8)
+                        Text(manual.autoNow.map { "→ \($0)" } ?? "").foregroundStyle(Look.ink2).lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .clashRow()
                 if manual.nodes.count > 8 {
-                    TextField("Search Nodes", text: $search).textFieldStyle(.roundedBorder).clashRow()
+                    ClashField(prompt: "Search Nodes", text: $search, submit: {}).clashRow()
                 }
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(shown, id: \.self) { node in
-                            HStack(spacing: 8) {
-                                ClashRadio(chosen: manual.now == node) { actions.selectManual(node) }
-                                Text(node).lineLimit(1)
-                                Spacer()
-                                let delay = ClashText.delay(delays[node])
-                                Text(delay).monospacedDigit().foregroundStyle(delay == "Timeout" ? Color.waiting : Look.ink2)
-                            }
-                            .clashRow()
-                        }
+                if shown.isEmpty {
+                    Text("No Matches").font(.system(size: 12)).foregroundStyle(Look.ink2).clashRow()
+                } else if shown.count > 8 {
+                    ScrollView {
+                        LazyVStack(spacing: 0) { rows }
                     }
+                    .frame(height: 340)
+                } else {
+                    rows
                 }
-                .frame(maxHeight: 340)
                 HStack(spacing: 14) {
                     ClashButton("Test All Nodes") { actions.testAll() }.disabled(testing)
                     Spacer()
@@ -732,6 +809,25 @@ struct ClashManualCard: View {
                 }
                 .clashRow()
             }
+        }
+    }
+
+    @ViewBuilder
+    private var rows: some View {
+        ForEach(Array(shown.enumerated()), id: \.offset) { _, node in
+            Button { actions.selectManual(node) } label: {
+                HStack(spacing: 8) {
+                    LookChoice(on: manual.now == node, multi: false, size: 12)
+                        .foregroundStyle(manual.now == node ? Color.signal : Look.ink2)
+                    Text(node).lineLimit(1)
+                    Spacer(minLength: 8)
+                    let delay = ClashText.delay(delays[node])
+                    Text(delay).monospacedDigit().foregroundStyle(delay == "Timeout" ? Color.waiting : Look.ink2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .clashRow()
         }
     }
 
@@ -768,40 +864,27 @@ struct ClashSelectorGroupCard: View {
     }
 
     var body: some View {
-        ClashCard(title: group.name) {
-            Button { expanded.toggle() } label: {
-                HStack(spacing: 6) {
-                    Text(group.now ?? "").font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(1)
-                    LookGlyph(icon: expanded ? .chevronUp : .chevronDown, symbol: expanded ? "chevron.up" : "chevron.down", size: 11)
-                        .foregroundStyle(Look.ink2)
-                }
-                .contentShape(Rectangle())
+        ClashCollapsibleCard(title: group.name, standing: group.now ?? "", expanded: $expanded) {
+            if group.members.count > 8 {
+                ClashField(prompt: "Search Nodes", text: $search, submit: {}).clashRow()
             }
-            .buttonStyle(.plain)
-            .help(expanded ? "Collapse" : "Expand")
-        } content: {
-            if expanded {
-                if group.members.count > 8 {
-                    ClashField(prompt: "Search Nodes", text: $search, submit: {}).clashRow()
+            if shown.isEmpty {
+                Text("No Matches").font(.system(size: 12)).foregroundStyle(Look.ink2).clashRow()
+            } else if shown.count > 8 {
+                ScrollView {
+                    LazyVStack(spacing: 0) { rows }
                 }
-                if shown.isEmpty {
-                    Text("No Matches").font(.system(size: 12)).foregroundStyle(Look.ink2).clashRow()
-                } else if shown.count > 8 {
-                    ScrollView {
-                        LazyVStack(spacing: 0) { rows }
-                    }
-                    .frame(height: min(CGFloat(shown.count) * 38, 342))
-                } else {
-                    rows
+                .frame(height: 340)
+            } else {
+                rows
+            }
+            if canTest {
+                HStack(spacing: 14) {
+                    ClashButton("Test All Nodes") { actions.testAll() }.disabled(testing)
+                    Spacer()
+                    if testing { ClashSpinner() }
                 }
-                if canTest {
-                    HStack(spacing: 14) {
-                        ClashButton("Test All Nodes") { actions.testAll() }.disabled(testing)
-                        Spacer()
-                        if testing { ClashSpinner() }
-                    }
-                    .clashRow()
-                }
+                .clashRow()
             }
         }
     }

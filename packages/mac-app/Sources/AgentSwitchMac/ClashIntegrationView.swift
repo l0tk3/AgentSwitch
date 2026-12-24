@@ -121,26 +121,27 @@ struct ClashIntegrationView: View {
                             if view.source != nil { ClashDeliveryCard(view: view, actions: actions) }
                             if view.source != nil, let phone = view.phone { ClashPhoneCard(phone: phone, actions: actions) }
                         }
-                        if view.source != nil {
+                        if view.source != nil, view.table != nil {
                             // Every node of every subscription in one place (§10).
-                            if view.table != nil {
-                                ClashGroup("Nodes") { ClashNodesCard(view: view, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays, testing: testingAll, actions: actions) }
-                            }
-                            ClashGroup("Separate Proxies") {
-                                ForEach(ClashService.allCases, id: \.self) { service in
-                                    ClashServiceCard(service: service, view: view, delays: delays[service] ?? demoDelays(service), testing: testing.contains(service), actions: actions)
-                                }
-                                // Where everything else goes with only AgentSwitch's rules (user #300).
-                                if let manual = view.manual { ClashManualCard(manual: manual, running: view.running, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays, testing: testingAll, actions: actions) }
-                            }
+                            ClashGroup("Nodes") { ClashNodesCard(view: view, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays, testing: testingAll, actions: actions) }
                         }
-                        // Live Selector groups outside the per-service groups and AgentSwitch's Manual (#5045).
-                        if !view.selectorGroups.isEmpty {
+                        // Unified Proxy Groups (#5186): Manual -> per-service groups -> live Selector groups.
+                        if view.proxyGroupCount > 0 {
                             ClashGroup("Proxy Groups") {
+                                if view.source != nil, let manual = view.manual {
+                                    ClashManualCard(manual: manual, running: view.running, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays,
+                                                    testing: testingAll, initiallyExpanded: view.expandsManualByDefault(), actions: actions)
+                                }
+                                if view.source != nil {
+                                    ForEach(ClashService.allCases, id: \.self) { service in
+                                        ClashServiceCard(service: service, view: view, delays: delays[service] ?? demoDelays(service),
+                                                         testing: testing.contains(service), initiallyExpanded: view.expandsServiceByDefault(service), actions: actions)
+                                    }
+                                }
                                 ForEach(view.selectorGroups) { group in
                                     ClashSelectorGroupCard(group: group, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays, testing: testingAll,
                                                            canTest: view.source != nil && view.running,
-                                                           initiallyExpanded: view.selectorGroups.count <= 3 || group.name == view.defaultGroup || group.name == "Manual",
+                                                           initiallyExpanded: view.expandsSelectorByDefault(group),
                                                            actions: actions)
                                 }
                             }
