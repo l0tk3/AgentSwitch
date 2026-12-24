@@ -1463,11 +1463,12 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   app.delete("/terminals/:id", async (c) => {
     const id = c.req.param("id");
     const transcript = c.req.query("transcript") === "1";
+    const wait = c.req.query("wait") === "1";
     const before = host.get(id);
     if (transcript && before?.resumedFrom && !before.forked) return c.json({ error: "此终端写入的是原会话，关闭时不删除记录。如需删除，请在会话列表中操作。" }, 409);
     try {
       const own = transcript && before ? host.ownSession(id) : null;
-      if (own) await host.stopped(id);
+      if (own || (wait && before)) await host.stopped(id);
       const info = host.remove(id);
       // Codex's record names a picture sent to it by its place in this folder: a copy outlives the folder
       // (docs/simple-view-v0.md §4). Claude Code keeps the picture in its own record. A picture that could not be

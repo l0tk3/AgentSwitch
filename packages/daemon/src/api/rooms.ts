@@ -681,7 +681,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const deleteSessions = !remoteCaller(c.env) && c.req.query("deleteSessions") === "1";
       const ended = await dissolveRoom(
         rooms,
-        (t, transcript) => (org ? org.stop(t, transcript) : Promise.resolve(false)),
+        (t, transcript, wait) => (org ? org.stop(t, transcript, wait) : Promise.resolve(false)),
         id,
         { deleteSessions, ...(org?.deleteSession ? { deleteSession: (a, s) => org.deleteSession!(a, s) } : {}) },
       );
@@ -891,7 +891,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         const live = host()?.get(seat.terminal);
         const handoff = c.req.query("now") !== "1" && seat.left === undefined && owesHandoff(room, seat, !!live && live.status !== "exited");
         const org = roomOrg(deps.callLocal);
-        const how = await closeSeat({ store: rooms, stop: (t, transcript) => org.stop(t, transcript), changed: (r) => deps.roomsChanged?.(r) }, id, handle, YOU, close === "delete", handoff);
+        const how = await closeSeat({ store: rooms, stop: (t, transcript, wait) => org.stop(t, transcript, wait), changed: (r) => deps.roomsChanged?.(r) }, id, handle, YOU, close === "delete", handoff);
         return c.json({ ok: true, closed: how === "closed", handingOver: how === "handing over" });
       }
       if (seat?.left === undefined) rooms.unseat(id, handle);

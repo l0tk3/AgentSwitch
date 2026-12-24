@@ -1989,6 +1989,7 @@ function seatFrom(v: unknown): Seat | null {
     handle: o.handle, kind: o.kind, ...(str(o.terminal) ? { terminal: o.terminal } : {}), face, joinedAt: o.joinedAt,
     addedBy: str(o.addedBy) ? o.addedBy : YOU, canAdd: o.canAdd === true, byAgent: o.byAgent === true,
     ...(num(o.left) ? { left: o.left } : {}), ...(was ? { was } : {}), ...(str(o.starter) ? { starter: o.starter } : {}),
+    ...(o.preexisting === true ? { preexisting: true as const } : {}),
     ...(muted ? { muted } : {}), ...(session ? { session } : {}), ...(rewound ? { rewound } : {}), ...(imported ? { imported } : {}),
   };
 }

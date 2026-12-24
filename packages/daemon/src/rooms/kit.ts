@@ -32,8 +32,8 @@ export type KitOrg = {
   /** The user's own name for a session, as the screens show it (the terminal list, the session's title): the same
    *  renaming the user does there. Throws a RoomError that says why not. */
   rename(terminal: string, name: string): Promise<void>;
-  /** Ends a terminal; `transcript`: its conversation's record goes with it. Whether it was there to end. */
-  stop(terminal: string, transcript?: boolean): Promise<boolean>;
+  /** Ends a terminal; `transcript`: its conversation's record goes with it; `wait`: await process exit before returning. */
+  stop(terminal: string, transcript?: boolean, wait?: boolean): Promise<boolean>;
   /** Deletes a persisted session record (used when an expired temporary room cleans up already-ended sessions). */
   deleteSession?(agent: string, sessionId: string): Promise<boolean>;
   resume(req: { readonly agent: string; readonly cwd: string; readonly session: string; readonly profile?: string; readonly model?: string; readonly effort?: string; readonly mode?: string }): Promise<{ readonly id: string }>;
@@ -235,7 +235,7 @@ export function resumeOf(seat: Seat): { agent: string; cwd: string; session: str
  *  they were brought in go on. The ended terminals. */
 export async function dissolveRoom(
   store: RoomStore,
-  stop: (terminal: string, transcript?: boolean) => Promise<boolean>,
+  stop: (terminal: string, transcript?: boolean, wait?: boolean) => Promise<boolean>,
   id: string,
   opts?: { readonly deleteSessions?: boolean; readonly deleteSession?: (agent: string, sessionId: string) => Promise<boolean> },
 ): Promise<string[]> {
@@ -250,8 +250,8 @@ export async function dissolveRoom(
         closed = await stop(target.terminal, true).catch(() => false);
         if (!closed) {
           // Terminal may have been resumed inside this room (409 on ?transcript=1) or already ended earlier:
-          // stop cleanly without transcript flag, then delete the room-owned session record directly.
-          const stopped = await stop(target.terminal, false).catch(() => false);
+          // stop cleanly waiting for exit so locks clear, then delete the room-owned session record directly.
+          const stopped = await stop(target.terminal, false, true).catch(() => false);
           if (stopped) ended.push(target.terminal);
           if (target.session) await opts?.deleteSession?.(target.session.agent, target.session.id).catch(() => false);
         } else {
@@ -317,17 +317,46 @@ export function owesHandoff(room: Room, seat: Seat, live: boolean): boolean {
 /** A member out of the room and its session ended (`transcript`: and its record deleted). One that owes a handover is
  *  first asked for it, in the room, and ended once its note is written or `HANDOFF.waitMs` has gone by — in the
  *  background: the caller is told "handing over" at once. */
-export async function closeSeat(o: { readonly store: RoomStore; readonly stop: (terminal: string, transcript: boolean) => Promise<boolean>; readonly changed?: (roomId: string) => void; readonly look?: () => void; readonly now?: () => number },
-  roomId: string, handle: string, by: string, transcript: boolean, handoff: boolean, keepSeat = false): Promise<"closed" | "gone" | "handing over"> {
+export async function closeSeat(
+  o: {
+    readonly store: RoomStore;
+    readonly stop: (terminal: string, transcript: boolean, wait?: boolean) => Promise<boolean>;
+    readonly deleteSession?: (agent: string, sessionId: string) => Promise<boolean>;
+    readonly changed?: (roomId: string) => void;
+    readonly look?: () => void;
+    readonly now?: () => number;
+  },
+  roomId: string, handle: string, by: string, transcript: boolean, handoff: boolean, keepSeat = false,
+): Promise<"closed" | "gone" | "handing over"> {
   const room = o.store.get(roomId);
   const seat = room.seats.find((x) => x.handle === handle);
   if (!seat) throw new RoomError(404, `There is no @${handle} in this room.`);
+  const sessionInOtherRoom = (agent: string, sessionId: string): boolean =>
+    o.store.list().some((other) => other.id !== roomId && other.seats.some((s) => s.left === undefined && s.was?.agent === agent && s.session?.id === sessionId));
   const finish = async (): Promise<boolean> => {
-    if (o.store.get(roomId).seats.find((x) => x.handle === handle)?.left === undefined) {
+    const current = o.store.get(roomId).seats.find((x) => x.handle === handle) ?? seat;
+    if (current.left === undefined) {
       if (keepSeat) o.store.seatEnded(roomId, handle, by);
       else o.store.unseat(roomId, handle, by);
     }
-    const ended = seat.terminal ? await o.stop(seat.terminal, transcript) : false;
+    let ended = false;
+    if (transcript) {
+      const closed = current.terminal ? await o.stop(current.terminal, true).catch(() => false) : false;
+      if (closed) {
+        ended = true;
+      } else if (o.deleteSession && current.byAgent && !current.preexisting) {
+        // Already ended earlier, or resumed inside this room (409 on ?transcript=1): stop waiting for exit so no
+        // orphan process stays alive, then delete the room-owned session record directly (never preexisting ones).
+        const stopped = current.terminal ? await o.stop(current.terminal, false, true).catch(() => false) : false;
+        let removed = false;
+        if (current.session?.id && current.was?.agent && !sessionInOtherRoom(current.was.agent, current.session.id)) {
+          removed = Boolean(await o.deleteSession(current.was.agent, current.session.id).catch(() => false));
+        }
+        ended = stopped || removed;
+      }
+    } else {
+      ended = current.terminal ? await o.stop(current.terminal, false).catch(() => false) : false;
+    }
     o.changed?.(roomId);
     o.look?.();
     return ended;
@@ -655,7 +684,7 @@ export class RoomKit {
     const { room, seat: me } = this.where(terminal, str(args.room));
     if (!me.canAdd) throw new RoomError(403, NOT_ALLOWED);
     if (me.muted) throw new RoomError(403, `@${me.handle} is muted by @${me.muted.by}: it can not manage the room until it is unmuted.`);
-    const running = str(args.terminal), agent = str(args.agent), cwd = str(args.cwd), resume = str(args.resume), wantedName = str(args.name);
+    const running = str(args.terminal), agent = str(args.agent), cwd = str(args.cwd), resume = str(args.resume), wantedName = str(args.name)?.replace(/^@+/, "").trim();
     const sit = async (target: string, started: boolean, preexisting = false): Promise<string> => {
       const live = this.liveOf(target);
       if (!live) throw new RoomError(404, `There is no running session with terminal id ${target}. See \`sessions\`.`);
@@ -736,10 +765,18 @@ export class RoomKit {
         // Only what a session brought up: the user's own sessions are the user's to close.
         if (!target.byAgent) throw new RoomError(403, `@${target.handle} was started by the user, not by a session: only the user closes it. You can kick it out of the room.`);
         if (target.canAdd) throw new RoomError(403, "Only the user may end or delete an admin.");
-        if (!target.terminal) throw new RoomError(409, `@${target.handle} has no terminal.`);
-        const live = this.o.seat(target.terminal);
+        if (action === "delete" && target.preexisting) throw new RoomError(403, `@${target.handle} resumed an existing conversation: only the user may delete its record. Use end or kick instead.`);
+        if (!target.terminal && !(action === "delete" && target.session?.id && target.was?.agent)) throw new RoomError(409, `@${target.handle} has no terminal.`);
+        const live = target.terminal ? this.o.seat(target.terminal) : null;
         const keepSeat = action === "end";
-        const how = await closeSeat({ store: this.o.store, stop: (t, transcript) => org.stop(t, transcript), changed: (r) => this.o.changed?.(r), look: () => this.o.delivery.look(), ...(this.o.now ? { now: this.o.now } : {}) },
+        const how = await closeSeat({
+          store: this.o.store,
+          stop: (t, transcript, wait) => org.stop(t, transcript, wait),
+          ...(org.deleteSession ? { deleteSession: (a, s) => org.deleteSession!(a, s) } : {}),
+          changed: (r) => this.o.changed?.(r),
+          look: () => this.o.delivery.look(),
+          ...(this.o.now ? { now: this.o.now } : {}),
+        },
           room.id, target.handle, me.handle, action === "delete", target.left === undefined && owesHandoff(room, target, !!live && live.state !== "exited"), keepSeat);
         if (how === "handing over") return `@${target.handle} holds unfinished tasks: it was asked to write its handover note first, and is ${action === "delete" ? "deleted" : "ended"} once it has (at most ${Math.round(HANDOFF.waitMs / 60_000) || 1} min). Nothing more to do.`;
         const ended = how === "closed";

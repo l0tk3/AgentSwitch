@@ -131,7 +131,7 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
   // by another program); always audited, terminals on or off.
   const audit = deps.terminals?.audit ?? (deps.home ? new TerminalAudit(join(deps.home, "terminals", "audit.jsonl")) : null);
   type Removal = { status: 200 | 404 | 409 | 500; body: { ok?: true; error?: string; files?: number } };
-  const removeOne = async (harness: string, id: string, via: string): Promise<Removal> => {
+  const removeOne = async (harness: string, id: string, via: string, owned = false): Promise<Removal> => {
     if (!HARNESSES.has(harness)) return { status: 404, body: { error: "unknown harness" } };
     const session = monitor.find(harness as SessionHarness, id);
     if (!session) return { status: 404, body: { error: "no such session" } };
@@ -140,8 +140,9 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
     // those checks (terminals off) does recent activity stand in for them.
     if (session.active && !deps.terminals) return { status: 409, body: { error: "会话正在使用中" } };
     // OpenCode and pi say nothing of who has a session open: written just now is taken as in use, unless it was one of
-    // our own terminals (closed now; a running one is refused below).
-    if (session.active && UNSEEN.has(harness) && !deps.terminals?.host.list().some((t) => t.agentSessionId === id)) {
+    // our own terminals (closed now; a running one is refused below, and local room-cleanup passes `owned=1` right
+    // after closing & removing its own terminal so the removed terminal no longer being in `host.list()` doesn't 409).
+    if (session.active && UNSEEN.has(harness) && !owned && !deps.terminals?.host.list().some((t) => t.agentSessionId === id)) {
       return { status: 409, body: { error: "会话刚刚还在写入，可能正在别处使用；请稍后再删。" } };
     }
     if (deps.terminals?.host.list().some((t) => t.status !== "exited" && t.agentSessionId === id)) return { status: 409, body: { error: "会话正在终端中打开，请先关闭终端。" } };
@@ -154,7 +155,8 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
     return { status: 200, body: { ok: true, files: removed.length } };
   };
   app.delete("/sessions/:harness/:id", async (c) => {
-    const done = await removeOne(c.req.param("harness"), c.req.param("id"), remoteCaller(c.env)?.deviceId ?? "local");
+    const owned = !remoteCaller(c.env) && c.req.query("owned") === "1";
+    const done = await removeOne(c.req.param("harness"), c.req.param("id"), remoteCaller(c.env)?.deviceId ?? "local", owned);
     return c.json(done.body, done.status);
   });
 

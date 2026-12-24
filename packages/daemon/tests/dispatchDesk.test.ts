@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { DESK_HANDOFF, DESK_NAME, DEFAULT_INSTRUCTIONS, DispatchDesk, mountDispatchDesk } from "../src/api/dispatchDesk.js";
+import { mountSessions } from "../src/api/sessions.js";
 import { markRemote } from "../src/core/caller.js";
 import type { Ask } from "../src/api/roomOrg.js";
 import type { ApiDeps } from "../src/api/shared.js";
@@ -207,8 +208,8 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
 
     const room = rooms.create({ name: "Temp Audit", topic: "Check heat" });
     rooms.seat(room.id, { terminal: "disp", was: { agent: "claude-code", name: "Dispatch", cwd: home, model: "opus", profile: null }, canAdd: true });
-    // 1. Add fresh helper with role `name`: renamed immediately in room and terminal.
-    const added1 = await kit.call("disp", "room_admin", { action: "add", room: room.id, agent: "claude-code", cwd: home, name: "heat-audit" });
+    // 1. Add fresh helper with role `name` (including leading @): stripped and renamed in room and terminal.
+    const added1 = await kit.call("disp", "room_admin", { action: "add", room: room.id, agent: "claude-code", cwd: home, name: "@heat-audit" });
     expect(added1.isError).toBeUndefined();
     expect(added1.text).toContain("@heat-audit");
     expect(renamed).toContainEqual(["h1", "heat-audit"]);
@@ -237,16 +238,72 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     rooms.seat(room.id, { terminal: "u1", was: { agent: "claude-code", name: "UserTerm", cwd: home, model: "opus", profile: null }, byAgent: false });
     rooms.note(room.id, "userterm", { id: "user-own-sess", cwd: home });
 
-    // 4. Auto-dissolve (`deleteSessions: true`):
+    // 4. SQLite reload preserves `preexisting: true` so resumed user conversations stay protected across restarts (#5345).
+    const reloaded = new RoomStore(home);
+    const reloadedTargets = reloaded.startedSeatsFor(room.id);
+    expect(reloadedTargets.find((t) => t.session?.id === "user-old-sess")?.ownSession).toBe(false);
+    expect(reloadedTargets.find((t) => t.session?.id === "sess-fresh-ended")?.ownSession).toBe(true);
+
+    // 5. `room_admin delete` refuses preexisting seats, deletes already-ended fresh seats, and stops+deletes resumed fresh seats (#5345).
+    const delPre = await kit.call("disp", "room_admin", { action: "delete", room: room.id, handle: "old-helper" });
+    expect(delPre.isError).toBe(true);
+    expect(delPre.text).toContain("existing conversation");
+
+    const delEnded = await kit.call("disp", "room_admin", { action: "add", room: room.id, agent: "claude-code", cwd: home, name: "end-then-del" });
+    expect(delEnded.isError).toBeUndefined();
+    rooms.note(room.id, "end-then-del", { id: "sess-end-del", cwd: home });
+    expect((await kit.call("disp", "room_admin", { action: "end", room: room.id, handle: "end-then-del" })).isError).toBeUndefined();
+    const afterEndDel = await kit.call("disp", "room_admin", { action: "delete", room: room.id, handle: "end-then-del" });
+    expect(afterEndDel.isError).toBeUndefined();
+    expect(deletedSessions).toContainEqual(["claude-code", "sess-end-del"]);
+
+    // Fresh helper ended then resumed (new terminal h4-like 409 on ?transcript=1), then `room_admin delete` stops with wait=true and deletes session.
+    const stopCalls: [string, boolean, boolean][] = [];
+    const kit2 = new RoomKit({
+      store: rooms,
+      kitWaitMs: 0,
+      seat: (t) => {
+        const s = liveState.get(t);
+        return s ? { state: s.state, card: { agent: s.agent, name: s.name, cwd: home, model: "opus", profile: null } } as never : null;
+      },
+      delivery: { look: () => undefined, waiterState: () => "none" } as unknown as RoomDelivery,
+      org: () => ({
+        profiles: async () => [], models: async () => ({}), sessions: async () => ({ running: [], resumable: [] }), check: async () => ({ status: "ok", checkedAt: 0, message: "ok" }),
+        start: async (req) => { const id = `h${++seq}`; liveState.set(id, { state: "idle", name: "Worktop", agent: req.agent }); return id; },
+        resume: async (req) => { const id = `h${++seq}`; liveState.set(id, { state: "idle", name: "Worktop", agent: req.agent }); return { id }; },
+        rename: async () => undefined,
+        stop: async (t, transcript = false, wait = false) => {
+          stopCalls.push([t, transcript, wait]);
+          const s = liveState.get(t);
+          if (!s || s.state === "exited") return false;
+          if (transcript) return false; // simulate 409 on resumed terminal
+          s.state = "exited";
+          return true;
+        },
+        deleteSession: async (agent, id) => { deletedSessions.push([agent, id]); return true; },
+      }),
+    });
+    await kit2.call("disp", "room_admin", { action: "add", room: room.id, agent: "codex", cwd: home, name: "resumed-del" });
+    rooms.note(room.id, "resumed-del", { id: "sess-resumed-del", cwd: home });
+    const termResumed = rooms.get(room.id).seats.find((s) => s.handle === "resumed-del")!.terminal!;
+    const delResumed = await kit2.call("disp", "room_admin", { action: "delete", room: room.id, handle: "resumed-del" });
+    expect(delResumed.isError).toBeUndefined();
+    expect(stopCalls).toEqual([[termResumed, true, false], [termResumed, false, true]]);
+    expect(liveState.get(termResumed)!.state).toBe("exited");
+    expect(deletedSessions).toContainEqual(["codex", "sess-resumed-del"]);
+    deletedSessions.length = 0;
+
+    // 6. Auto-dissolve (`deleteSessions: true`):
     // - h1 (fresh, already ended): deletes `sess-fresh-ended` via deleteSession
     // - h2 (fresh, live): stopped with transcript=true
     // - h3 (preexisting resumed): stopped with transcript=false, session NOT deleted
-    // - h4 (fresh, ?transcript=1 returns false): stopped with transcript=false + `sess-resumed-own` deleted via deleteSession
+    // - h4 (fresh, ?transcript=1 returns false): stopped with transcript=false, wait=true + `sess-resumed-own` deleted
     // - u1 (user seat): untouched
+    const dissolveStops: [string, boolean, boolean][] = [];
     await dissolveRoom(
       rooms,
-      async (t, transcript = false) => {
-        stopped.push([t, transcript]);
+      async (t, transcript = false, wait = false) => {
+        dissolveStops.push([t, transcript, wait]);
         const s = liveState.get(t);
         if (!s || s.state === "exited") return false;
         if (transcript && t === "h4") return false;
@@ -257,14 +314,29 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
       { deleteSessions: true, deleteSession: async (agent, id) => { deletedSessions.push([agent, id]); return true; } },
     );
 
-    expect(stopped).toContainEqual(["h2", true]);
-    expect(stopped).toContainEqual(["h3", false]);
-    expect(stopped).toContainEqual(["h4", true]);
-    expect(stopped).toContainEqual(["h4", false]);
-    expect(stopped.some(([t]) => t === "u1")).toBe(false);
+    expect(dissolveStops).toContainEqual(["h2", true, false]);
+    expect(dissolveStops).toContainEqual(["h3", false, false]);
+    expect(dissolveStops).toContainEqual(["h4", true, false]);
+    expect(dissolveStops).toContainEqual(["h4", false, true]);
+    expect(dissolveStops.some(([t]) => t === "u1")).toBe(false);
     expect(deletedSessions).toEqual([
       ["claude-code", "sess-fresh-ended"],
       ["agy", "sess-resumed-own"],
     ]);
+
+    // 7. Local `?owned=1` lets recently-active opencode/pi session delete right after terminal removal, while remote ignores `owned=1` (#5345).
+    const sessApp = new Hono();
+    const removedIds: string[] = [];
+    mountSessions(sessApp, {
+      sessions: {
+        find: (h: string, id: string) => (h === "opencode" && id === "oc-1" ? { id, harness: "opencode", active: true } : null),
+        remove: async (_h: string, id: string) => { removedIds.push(id); return { removed: [id], failed: [] }; },
+      },
+      terminals: { host: { list: () => [] }, elsewhere: async () => null },
+    } as unknown as ApiDeps);
+    expect((await sessApp.request("/sessions/opencode/oc-1", { method: "DELETE" })).status).toBe(409);
+    expect((await sessApp.request("/sessions/opencode/oc-1?owned=1", { method: "DELETE" }, markRemote({}, { deviceId: "n1", role: "node" }))).status).toBe(409);
+    expect((await sessApp.request("/sessions/opencode/oc-1?owned=1", { method: "DELETE" })).status).toBe(200);
+    expect(removedIds).toEqual(["oc-1"]);
   });
 });

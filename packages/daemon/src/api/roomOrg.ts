@@ -111,12 +111,13 @@ export function roomOrg(ask: Ask, policy?: RoomPolicy): KitOrg {
       const res = await ask("PATCH", `/terminals/${encodeURIComponent(terminal)}`, { name });
       if (res.status >= 300) refuse(res, "The session was not renamed");
     },
-    async stop(terminal, transcript = false) {
-      const res = await ask("DELETE", `/terminals/${encodeURIComponent(terminal)}${transcript ? "?transcript=1" : ""}`).catch(() => null);
+    async stop(terminal, transcript = false, wait = false) {
+      const qs = transcript ? "?transcript=1" : wait ? "?wait=1" : "";
+      const res = await ask("DELETE", `/terminals/${encodeURIComponent(terminal)}${qs}`).catch(() => null);
       return !!res && res.status < 300;
     },
     async deleteSession(agent, sessionId) {
-      const res = await ask("DELETE", `/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sessionId)}`).catch(() => null);
+      const res = await ask("DELETE", `/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sessionId)}?owned=1`).catch(() => null);
       return !!res && res.status < 300;
     },
   };
