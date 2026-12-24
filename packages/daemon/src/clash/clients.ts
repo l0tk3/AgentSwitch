@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
-import { endpointAddress, parseConfigController, parseLoopbackController, type ClashEndpoint } from "./controller.js";
+import { endpointAddress, isValidControllerSecret, parseConfigController, parseLoopbackController, type ClashEndpoint } from "./controller.js";
 import { vergeDir, vergeOwnDns, vergeProfiles, vergeRuntime } from "./verge.js";
 
 export type ClashClientTarget = {
@@ -36,7 +36,7 @@ function readYamlObject(file: string): Record<string, unknown> | null {
 
 function readSecret(doc: Record<string, unknown> | null): string | undefined {
   const s = doc?.secret;
-  return typeof s === "string" && s.length > 0 && s.length <= 256 ? s : undefined;
+  return typeof s === "string" && isValidControllerSecret(s) ? s : undefined;
 }
 
 function addFromConfig(
@@ -74,16 +74,14 @@ export function discoverClashClients(opts: DiscoverOptions = {}): ClashClientTar
   const vDir = opts.vergeDir ?? vergeDir(home);
   const out: ClashClientTarget[] = [];
 
-  // 1. User-configured custom loopback HTTP controller takes top priority.
+  // 1. User-configured custom loopback HTTP controller takes exclusive priority: never silently fall back to another
+  // client, and never attach Verge's runtime config (which could push Verge's port/secret into another core).
   if (opts.custom?.address) {
     const parsed = parseLoopbackController(opts.custom.address);
-    if (parsed) {
-      out.push({
-        client: "Custom",
-        endpoint: { kind: "http", host: parsed.host, port: parsed.port, ...(opts.custom.secret ? { secret: opts.custom.secret } : {}), client: "Custom" },
-        runtime: () => vergeRuntime(vDir),
-      });
-    }
+    const secret = opts.custom.secret && isValidControllerSecret(opts.custom.secret) ? opts.custom.secret : undefined;
+    return parsed
+      ? [{ client: "Custom", endpoint: { kind: "http", host: parsed.host, port: parsed.port, ...(secret ? { secret } : {}), client: "Custom" } }]
+      : [];
   }
 
   // 2. Clash Verge Rev (service socket + runtime config).

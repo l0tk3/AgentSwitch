@@ -10,7 +10,7 @@ import { phoneApp, phoneConfig, type PhoneApp } from "./phone.js";
 import { rulesFrom } from "./rules.js";
 import { observe, type CheckDeps, type Observed } from "./check.js";
 import { anyClashClientFound, discoverClashClients, type ClashClientTarget } from "./clients.js";
-import { ClashController, endpointAddress, parseLoopbackController, type ClashStatus } from "./controller.js";
+import { ClashController, endpointAddress, isValidControllerSecret, parseLoopbackController, type ClashStatus } from "./controller.js";
 import { ClashSourceError, type SourceInfo } from "./source.js";
 import { type ClashSources, type NodeRow, type SourceFrom, type Subscription } from "./sources.js";
 import { cleanSettings, type ClashStore } from "./store.js";
@@ -342,7 +342,15 @@ export class ClashIntegration {
     const parsed = parseLoopbackController(raw);
     if (!parsed) throw new ClashRefused("Controller 地址仅支持本机回环 HTTP（如 http://127.0.0.1:9090）");
     const prev = this.o.store.controller();
-    const secret = input.secret === undefined ? prev?.secret : (input.secret?.trim() ? input.secret.trim() : undefined);
+    let secret: string | undefined;
+    if (input.secret === undefined) {
+      secret = prev?.secret;
+    } else if (input.secret === null || input.secret === "") {
+      secret = undefined;
+    } else {
+      if (!isValidControllerSecret(input.secret)) throw new ClashRefused("Controller Secret 不能包含换行或控制字符");
+      secret = input.secret;
+    }
     this.o.store.setController({ address: parsed.normalized, ...(secret ? { secret } : {}) });
     return this.view();
   }
@@ -470,25 +478,21 @@ export class ClashIntegration {
 
   private candidates(): ClashClientTarget[] {
     const custom = this.o.store.controller();
-    const customTarget: ClashClientTarget[] = [];
     if (custom) {
       const parsed = parseLoopbackController(custom.address);
-      if (parsed) {
-        customTarget.push({
-          client: "Custom",
-          endpoint: { kind: "http", host: parsed.host, port: parsed.port, ...(custom.secret ? { secret: custom.secret } : {}), client: "Custom" },
-          runtime: () => vergeRuntime(this.o.dir),
-        });
-      }
+      const secret = custom.secret && isValidControllerSecret(custom.secret) ? custom.secret : undefined;
+      return parsed
+        ? [{ client: "Custom", endpoint: { kind: "http", host: parsed.host, port: parsed.port, ...(secret ? { secret } : {}), client: "Custom" } }]
+        : [];
     }
-    if (this.o.clients) return [...customTarget, ...this.o.clients()];
+    if (this.o.clients) return [...this.o.clients()];
     if (this.o.socket) {
       const sock = this.o.socket();
       return sock
-        ? [...customTarget, { client: "Clash Verge", endpoint: { kind: "unix", socket: sock, client: "Clash Verge" }, runtime: () => vergeRuntime(this.o.dir), ownDns: () => vergeOwnDns(this.o.dir) }]
-        : customTarget;
+        ? [{ client: "Clash Verge", endpoint: { kind: "unix", socket: sock, client: "Clash Verge" }, runtime: () => vergeRuntime(this.o.dir), ownDns: () => vergeOwnDns(this.o.dir) }]
+        : [];
     }
-    return discoverClashClients({ home: this.o.home, vergeDir: this.o.dir, custom });
+    return discoverClashClients({ home: this.o.home, vergeDir: this.o.dir, custom: null });
   }
 
   private async activeController(): Promise<{ readonly target: ClashClientTarget; readonly controller: ClashController; readonly status: ClashStatus } | null> {
@@ -567,7 +571,7 @@ export class ClashIntegration {
     const now = (this.o.now ?? Date.now)(), served = this.o.store.served(), applied = this.o.store.applied();
     if (seen.current && (!served || served.hash === made.hash || applied?.hash === made.hash)) return;
     if (this.refused?.hash === made.hash || (applied?.hash === made.hash && now - applied.at < APPLY_AGAIN_MS)) return;
-    const runtime = target.runtime?.() ?? vergeRuntime(this.o.dir);
+    const runtime = target.runtime?.() ?? null;
     if (!runtime) return;
     try {
       await controller.load(stringify(appliedConfig(runtime, made.config, target.ownDns?.() ?? false), { lineWidth: 0 }));

@@ -1317,7 +1317,7 @@ describe("TUN toggle, multi-client discovery & custom loopback controller (#5280
     expect(parseConfigController("10.0.0.2:9090")).toBeNull();
   });
 
-  it("auto-discovers Mihomo Party, FlClash, Clash Nyanpasu and standalone Mihomo configs read-only", () => {
+  it("auto-discovers Mihomo Party, FlClash, Clash Nyanpasu and standalone Mihomo read-only, while Custom is exclusive", () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "agentswitch-clash-clients-"));
     const mk = (rel: string, content: string) => {
       const full = join(fakeHome, rel);
@@ -1326,19 +1326,23 @@ describe("TUN toggle, multi-client discovery & custom loopback controller (#5280
     };
     mk("Library/Application Support/mihomo-party/work/config.yaml", "external-controller: 127.0.0.1:19091\nsecret: party-sec\n");
     mk("Library/Application Support/com.follow.clash/config.yaml", "external-controller: :19092\nsecret: fl-sec\n");
-    mk("Library/Application Support/io.github.libnyanpasu.clash-nyanpasu/clash-config.yaml", "external-controller: 0.0.0.0:19093\n");
+    mk("Library/Application Support/io.github.libnyanpasu.clash-nyanpasu/clash-config.yaml", "external-controller: 0.0.0.0:19093\nsecret: \"bad\\r\\nsec\"\n");
     mk(".config/mihomo/config.yaml", "external-controller: 127.0.0.1:19091\n"); // duplicate endpoint of Mihomo Party
-    const found = discoverClashClients({
+    const autoFound = discoverClashClients({ home: fakeHome, vergeDir: join(fakeHome, "no-verge"), uid: 999999 });
+    expect(autoFound.map((c) => [c.client, c.endpoint])).toEqual([
+      ["Mihomo Party", { kind: "http", host: "127.0.0.1", port: 19091, secret: "party-sec", client: "Mihomo Party" }],
+      ["FlClash", { kind: "http", host: "127.0.0.1", port: 19092, secret: "fl-sec", client: "FlClash" }],
+      ["Clash Nyanpasu", { kind: "http", host: "127.0.0.1", port: 19093, client: "Clash Nyanpasu" }],
+    ]);
+    // Custom override is exclusive (never falls back to other clients) and never binds Verge runtime config.
+    const customOnly = discoverClashClients({
       home: fakeHome,
       vergeDir: join(fakeHome, "no-verge"),
       uid: 999999,
       custom: { address: "http://127.0.0.1:19099", secret: "custom-sec" },
     });
-    expect(found.map((c) => [c.client, c.endpoint])).toEqual([
-      ["Custom", { kind: "http", host: "127.0.0.1", port: 19099, secret: "custom-sec", client: "Custom" }],
-      ["Mihomo Party", { kind: "http", host: "127.0.0.1", port: 19091, secret: "party-sec", client: "Mihomo Party" }],
-      ["FlClash", { kind: "http", host: "127.0.0.1", port: 19092, secret: "fl-sec", client: "FlClash" }],
-      ["Clash Nyanpasu", { kind: "http", host: "127.0.0.1", port: 19093, client: "Clash Nyanpasu" }],
+    expect(customOnly.map((c) => [c.client, c.endpoint, c.runtime])).toEqual([
+      ["Custom", { kind: "http", host: "127.0.0.1", port: 19099, secret: "custom-sec", client: "Custom" }, undefined],
     ]);
   });
 
@@ -1347,6 +1351,7 @@ describe("TUN toggle, multi-client discovery & custom loopback controller (#5280
     let ignoreTun = false;
     let failTun = false;
     const seenAuth: string[] = [];
+    const seenPuts: string[] = [];
     const server: Server = createServer((req, res) => {
       const auth = String(req.headers.authorization ?? "");
       seenAuth.push(auth);
@@ -1354,8 +1359,10 @@ describe("TUN toggle, multi-client discovery & custom loopback controller (#5280
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/version") { res.writeHead(200).end(JSON.stringify({ version: "v1.19.12" })); return; }
       if (req.method === "GET" && url.pathname === "/configs") { res.writeHead(200).end(JSON.stringify({ mode: "rule", "mixed-port": 7897, tun: { enable: tun } })); return; }
-      if (req.method === "GET" && url.pathname === "/proxies") { res.writeHead(200).end(JSON.stringify({ proxies: {} })); return; }
-      if (req.method === "GET" && (url.pathname === "/providers/rules" || url.pathname === "/providers/proxies")) { res.writeHead(200).end(JSON.stringify({ providers: {} })); return; }
+      if (req.method === "GET" && url.pathname === "/proxies") { res.writeHead(200).end(JSON.stringify({ proxies: { Claude: { type: "Selector", all: ["HK 01"], now: "HK 01" } } })); return; }
+      if (req.method === "GET" && url.pathname === "/providers/rules") { res.writeHead(200).end(JSON.stringify({ providers: { "as-direct": { ruleCount: 1 } } })); return; }
+      if (req.method === "GET" && url.pathname === "/providers/proxies") { res.writeHead(200).end(JSON.stringify({ providers: {} })); return; }
+      if (req.method === "PUT" && url.pathname === "/configs") { seenPuts.push(url.pathname); res.writeHead(204).end(); return; }
       if (req.method === "PATCH" && url.pathname === "/configs") {
         let body = ""; req.on("data", (c) => (body += c));
         req.on("end", () => {
@@ -1372,9 +1379,26 @@ describe("TUN toggle, multi-client discovery & custom loopback controller (#5280
     closers.push(() => server.close());
     const port = (server.address() as import("node:net").AddressInfo).port;
 
+    // Non-Mihomo HTTP server returning 200 HTML must never be treated as running.
+    const htmlServer: Server = createServer((_req, res) => { res.writeHead(200, { "content-type": "text/html" }).end("<html>hello</html>"); });
+    await new Promise<void>((ok) => htmlServer.listen(0, "127.0.0.1", ok));
+    closers.push(() => htmlServer.close());
+    const htmlPort = (htmlServer.address() as import("node:net").AddressInfo).port;
+
+    // Fake Verge dir with clash-verge.yaml to prove Custom never injects Verge's runtime config on applyNow.
     const at = mkdtempSync(join(tmpdir(), "agentswitch-clash-tun-"));
+    const fakeVerge = join(at, "verge");
+    mkdirSync(fakeVerge, { recursive: true });
+    writeFileSync(join(fakeVerge, "clash-verge.yaml"), "mixed-port: 7897\nsecret: verge-secret\nexternal-controller-unix: /tmp/verge.sock\n");
+
     const store = new ClashStore(at);
-    const clash = new ClashIntegration({ store, source: new ClashSources(at, async () => { throw new Error("unused"); }), dir: join(at, "no-verge"), socket: () => null, base: () => "http://127.0.0.1:4711" });
+    const clash = new ClashIntegration({
+      store,
+      source: new ClashSources(at, async () => { throw new Error("unused"); }),
+      dir: fakeVerge,
+      clients: () => [{ client: "Mihomo Party", endpoint: { kind: "http", host: "127.0.0.1", port, secret: "topsecret", client: "Mihomo Party" } }],
+      base: () => "http://127.0.0.1:4711",
+    });
     const app = new Hono();
     mountClash(app, { clash } as unknown as ApiDeps);
     const call = async (method: string, path: string, json?: unknown, env?: object) => {
@@ -1382,11 +1406,28 @@ describe("TUN toggle, multi-client discovery & custom loopback controller (#5280
       return { status: res.status, text: await res.text() };
     };
 
-    // Not running initially.
-    expect((await call("POST", "/clash/tun", { on: true })).status).toBe(400);
-    // Reject non-loopback / unix socket custom controllers.
+    // Auto-discovered Mihomo Party connects cleanly before Custom is set.
+    expect(JSON.parse((await call("GET", "/clash")).text)).toMatchObject({
+      running: true, client: "Mihomo Party", controller: { custom: false, address: `http://127.0.0.1:${port}`, hasSecret: false },
+    });
+
+    // Reject non-loopback, unix socket, and control-character secrets.
     expect((await call("PUT", "/clash/controller", { address: "http://10.0.0.2:9090" })).status).toBe(400);
     expect((await call("PUT", "/clash/controller", { address: "/var/run/docker.sock" })).status).toBe(400);
+    expect((await call("PUT", "/clash/controller", { address: `http://127.0.0.1:${port}`, secret: "bad\r\nX-Injected: 1" })).status).toBe(400);
+    expect((await call("PUT", "/clash/controller", { address: `http://127.0.0.1:${port}`, secret: "bad\u0000sec" })).status).toBe(400);
+    expect(store.controller()).toBeNull();
+
+    // Non-Mihomo 200 HTML port as Custom -> running: false (and does NOT fall back to Mihomo Party!).
+    const htmlView = await call("PUT", "/clash/controller", { address: `http://127.0.0.1:${htmlPort}` });
+    expect(htmlView.status).toBe(200);
+    expect(JSON.parse(htmlView.text)).toMatchObject({
+      running: false, client: null, controller: { custom: true, address: `http://127.0.0.1:${htmlPort}`, hasSecret: false },
+    });
+    // TUN toggle must refuse instead of mutating Mihomo Party behind the scenes.
+    expect((await call("POST", "/clash/tun", { on: true })).status).toBe(400);
+    expect(tun).toBe(false);
+
     // Paired phone cannot change controller; paired node can.
     expect((await call("PUT", "/clash/controller", { address: `http://127.0.0.1:${port}`, secret: "topsecret" }, markRemote({}, { deviceId: "p1", role: "phone" }))).status).toBe(403);
     const connected = await call("PUT", "/clash/controller", { address: `127.0.0.1:${port}`, secret: "topsecret" }, markRemote({}, { deviceId: "n1", role: "node" }));
@@ -1396,6 +1437,12 @@ describe("TUN toggle, multi-client discovery & custom loopback controller (#5280
       found: true, running: true, client: "Custom", tun: false,
       controller: { custom: true, address: `http://127.0.0.1:${port}`, hasSecret: true },
     });
+
+    // applyNow on Custom must NOT push Verge's clash-verge.yaml into the Custom core.
+    await call("POST", "/clash/subscriptions", { yaml: PLAIN, name: "Plain" });
+    await call("PUT", "/clash/settings", { claude: { nodes: ["HK 01"] }, openai: { nodes: [] }, direct: [], autoUpdateHours: 24,
+      templates: { domestic: { on: false, rules: null }, block: { on: false, rules: null } }, renameDefault: false, dns: { on: false, text: null }, ownRules: true, applyNow: true });
+    expect(seenPuts).toEqual([]);
 
     // Toggle TUN on (including from paired phone), then off.
     const turnedOn = await call("POST", "/clash/tun", { on: true }, markRemote({}, { deviceId: "p1", role: "phone" }));
@@ -1420,22 +1467,36 @@ describe("TUN toggle, multi-client discovery & custom loopback controller (#5280
     expect(JSON.parse(errored.text).error).toContain("tun permission denied");
     failTun = false;
 
-    // Clear custom controller -> disconnects cleanly.
+    // Clear custom controller -> returns to auto-discovered Mihomo Party cleanly.
     const cleared = await call("PUT", "/clash/controller", { address: null });
     expect(cleared.status).toBe(200);
-    expect(JSON.parse(cleared.text)).toMatchObject({ running: false, client: null, controller: { custom: false, address: null, hasSecret: false } });
+    expect(JSON.parse(cleared.text)).toMatchObject({ running: true, client: "Mihomo Party", controller: { custom: false, address: `http://127.0.0.1:${port}`, hasSecret: false } });
 
-    // Paired phone never sees a local auto-detected unix socket path.
+    // Paired phone never sees a local auto-detected unix socket path, while local & paired node do.
+    const unixSock = join(at, "mihomo.sock");
+    const unixServer: Server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (url.pathname === "/version") { res.writeHead(200).end(JSON.stringify({ version: "v1.19.12" })); return; }
+      if (url.pathname === "/configs") { res.writeHead(200).end(JSON.stringify({ mode: "rule", tun: { enable: false } })); return; }
+      if (url.pathname === "/proxies") { res.writeHead(200).end(JSON.stringify({ proxies: {} })); return; }
+      res.writeHead(200).end(JSON.stringify({ providers: {} }));
+    });
+    await new Promise<void>((ok) => unixServer.listen(unixSock, ok));
+    closers.push(() => unixServer.close());
     const unixClash = new ClashIntegration({
       store: new ClashStore(mkdtempSync(join(tmpdir(), "agentswitch-clash-unix-"))),
       source: new ClashSources(at, async () => { throw new Error("unused"); }),
       dir: join(at, "no-verge"),
-      clients: () => [{ client: "Mihomo Party", endpoint: { kind: "http", host: "127.0.0.1", port, secret: "topsecret", client: "Mihomo Party" } }],
+      socket: () => unixSock,
       base: () => "http://127.0.0.1:4711",
     });
     const unixApp = new Hono();
     mountClash(unixApp, { clash: unixClash } as unknown as ApiDeps);
-    const partyView = await (await unixApp.request("/clash")).json() as { client: string; running: boolean; controller: { custom: boolean; address: string } };
-    expect(partyView).toMatchObject({ running: true, client: "Mihomo Party", controller: { custom: false, address: `http://127.0.0.1:${port}` } });
+    const localUnix = await (await unixApp.request("/clash")).json() as { client: string; running: boolean; controller: { custom: boolean; address: string | null } };
+    const nodeUnix = await (await unixApp.request("/clash", {}, markRemote({}, { deviceId: "n1", role: "node" }))).json() as typeof localUnix;
+    const phoneUnix = await (await unixApp.request("/clash", {}, markRemote({}, { deviceId: "p1", role: "phone" }))).json() as typeof localUnix;
+    expect(localUnix).toMatchObject({ running: true, client: "Clash Verge", controller: { custom: false, address: unixSock } });
+    expect(nodeUnix).toMatchObject({ running: true, client: "Clash Verge", controller: { custom: false, address: unixSock } });
+    expect(phoneUnix).toMatchObject({ running: true, client: "Clash Verge", controller: { custom: false, address: null } });
   });
 });

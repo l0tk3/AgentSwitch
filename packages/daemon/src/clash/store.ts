@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CLASH_TEMPLATES, dnsSection, EMPTY_SETTINGS, UPDATE_HOURS, type ClashSettings, type TemplateSetting } from "./build.js";
-import { parseLoopbackController } from "./controller.js";
+import { isValidControllerSecret, parseLoopbackController } from "./controller.js";
 import { rulesFrom } from "./rules.js";
 
 const MAX_NODES = 32, MAX_DIRECT = 64;
@@ -78,7 +78,7 @@ export class ClashStore {
       const stamp = (v: { hash?: unknown; at?: unknown } | undefined) => (typeof v?.hash === "string" && typeof v.at === "number" ? { hash: v.hash, at: v.at } : null);
       const served = stamp(o.served), applied = stamp(o.applied);
       const parsedCtrl = typeof o.controller?.address === "string" ? parseLoopbackController(o.controller.address) : null;
-      const ctrlSecret = typeof o.controller?.secret === "string" && o.controller.secret.length > 0 && o.controller.secret.length <= 256 ? o.controller.secret : undefined;
+      const ctrlSecret = typeof o.controller?.secret === "string" && isValidControllerSecret(o.controller.secret) ? o.controller.secret : undefined;
       const controller = parsedCtrl ? { address: parsedCtrl.normalized, ...(ctrlSecret ? { secret: ctrlSecret } : {}) } : null;
       return { settings: cleanSettings(o.settings), ...(typeof o.token === "string" && /^[\w-]{16,64}$/.test(o.token) ? { token: o.token } : {}), ...(served ? { served } : {}), ...(applied ? { applied } : {}),
         ...(o.phone && typeof o.phone === "object" ? { phone: { on: o.phone.on === true, ...(typeof o.phone.token === "string" && /^[\w-]{16,64}$/.test(o.phone.token) ? { token: o.phone.token } : {}) } } : {}),

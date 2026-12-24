@@ -30,6 +30,12 @@ export type ClashConnection = { readonly host: string; readonly port: number; /*
 const BUILT_IN = new Set(["Direct", "Reject", "RejectDrop", "Pass", "PassRule", "Compatible", "Dns"]);
 const TIMEOUT_MS = 5_000, LOAD_TIMEOUT_MS = 20_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+/** Validates a Mihomo controller secret: printable non-empty string up to 256 chars with no CR/LF or control chars. */
+export function isValidControllerSecret(raw: string): boolean {
+  return raw.length > 0 && raw.length <= 256 && !CONTROL_CHARS.test(raw);
+}
 
 /** Strict parser for user-supplied custom controller addresses: loopback HTTP only (`http://127.0.0.1:9090`,
  *  `http://localhost:9090`, `http://[::1]:9090`, or `host:port` shorthand). Refuses non-loopback hosts, non-HTTP
@@ -76,7 +82,12 @@ export class ClashController {
 
   async status(): Promise<ClashStatus> {
     const [version, configs, proxies, sets, sources] = await Promise.all([this.get("/version"), this.get("/configs"), this.get("/proxies"), this.get("/providers/rules").catch(() => ({})), this.get("/providers/proxies").catch(() => ({}))]);
-    const all = obj(obj(proxies).proxies);
+    const ver = obj(version).version;
+    const rawProxies = obj(proxies).proxies;
+    if (typeof ver !== "string" || !ver.trim() || !isRecord(rawProxies)) {
+      throw new Error("clash: endpoint is not a mihomo controller");
+    }
+    const all = rawProxies;
     const groups: ClashGroup[] = [], nodes: string[] = [];
     for (const [name, value] of Object.entries(all)) {
       const p = obj(value);
@@ -159,7 +170,7 @@ export class ClashController {
         headers["content-type"] = "application/json";
         headers["content-length"] = String(Buffer.byteLength(data));
       }
-      if (this.target.secret) headers.authorization = `Bearer ${this.target.secret}`;
+      if (this.target.secret && isValidControllerSecret(this.target.secret)) headers.authorization = `Bearer ${this.target.secret}`;
       const base: RequestOptions = this.target.kind === "unix"
         ? { socketPath: this.target.socket }
         : { hostname: this.target.host, port: this.target.port };
@@ -180,4 +191,5 @@ export class ClashController {
   }
 }
 
-const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {});
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
+const obj = (v: unknown): Record<string, unknown> => (isRecord(v) ? v : {});

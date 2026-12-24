@@ -11,6 +11,7 @@ import { remoteCaller } from "../core/caller.js";
 import { CLASH_SERVICES, CLASH_TEMPLATES, UPDATE_HOURS } from "../clash/build.js";
 import { MAX_RULES } from "../clash/rules.js";
 import { ClashRefused, ClashSourceError, type ClashIntegration, type ClashView } from "../clash/integration.js";
+import { isValidControllerSecret } from "../clash/controller.js";
 import { parseBody, type ApiDeps } from "./shared.js";
 
 /** The addresses Clash Verge and its core fetch: open to whoever has the token, on this Mac's loopback alone. */
@@ -46,7 +47,10 @@ const SUBSCRIPTION_ID = /^[0-9a-f]{1,16}$/;
 const Select = z.object({ service: z.enum(CLASH_SERVICES), node: z.string().min(1).max(200).nullable() });
 const Phone = z.object({ on: z.boolean().optional(), renew: z.boolean().optional() }).strict();
 const Tun = z.object({ on: z.boolean() }).strict();
-const Controller = z.object({ address: z.string().max(256).nullable(), secret: z.string().max(256).nullable().optional() }).strict();
+const Controller = z.object({
+  address: z.string().max(256).nullable(),
+  secret: z.string().max(256).refine((s) => s === "" || isValidControllerSecret(s), "Controller Secret 不能包含换行或控制字符").nullable().optional(),
+}).strict();
 const Delays = z.object({ service: z.enum([...CLASH_SERVICES, "any"]), scope: z.enum(["chosen", "all"]) });
 /** A YAML answer's headers, made anew each time: the listener writes into the object it is given (a length), and a
  *  shared one answered the second request with `v is not iterable` (seen with the real listener, 2026-10-08). */
