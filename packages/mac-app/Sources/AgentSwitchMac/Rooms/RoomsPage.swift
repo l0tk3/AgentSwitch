@@ -489,7 +489,15 @@ private struct RoomsList: View {
                     }
                     if !mentions.isEmpty {
                         RoomGroupHead(title: "Mentions", count: mentionCount, hot: true, folded: $mentionsFolded)
-                        if !mentionsFolded { ForEach(mentions) { item in RoomMentionRow(item: item) { item.open(model) } } }
+                        if !mentionsFolded {
+                            let shown = mentionsExpanded || mentions.count <= Self.mentionCap ? mentions : Array(mentions.prefix(Self.mentionCap))
+                            ForEach(shown) { item in RoomMentionRow(item: item) { item.open(model) } }
+                            if mentions.count > Self.mentionCap {
+                                RoomMentionsToggleRow(expanded: mentionsExpanded, hidden: mentions.count - Self.mentionCap) {
+                                    mentionsExpanded.toggle()
+                                }
+                            }
+                        }
                     }
                     // The desk first, then the rooms the dispatch made (user #500).
                     let desks = model.rooms.filter(\.desk) + model.rooms.filter { $0.byDesk && !$0.desk }
@@ -506,8 +514,11 @@ private struct RoomsList: View {
             }
         }
         .task(id: model.attentionCount) { await model.loadAttention() }
+        .onChange(of: mentions.count <= Self.mentionCap) { _, small in if small { mentionsExpanded = false } }
     }
 
+    private static let mentionCap = 3
+    @State private var mentionsExpanded = false
     @AppStorage("rooms.fold.mentions") private var mentionsFolded = false
     @AppStorage("rooms.fold.dispatch") private var dispatchFolded = false
     @AppStorage("rooms.fold.topics") private var topicsFolded = false
@@ -613,6 +624,37 @@ private struct RoomMentionRow: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(String(preview.characters))
+    }
+}
+
+/// `Show N More` / `Show Less` row under `Mentions` when more than 3 mentions exist (#5219).
+private struct RoomMentionsToggleRow: View {
+    let expanded: Bool
+    let hidden: Int
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                LookGlyph(icon: expanded ? .chevronUp : .chevronDown, symbol: expanded ? "chevron.up" : "chevron.down", size: 9.5)
+                    .foregroundStyle(Look.ink2)
+                    .frame(width: 14)
+                Text(expanded ? "Show Less" : "Show \(hidden) More")
+                    .font(look.isClassic ? .system(size: 11.5, weight: .medium) : .system(size: 11, design: .monospaced))
+                    .foregroundStyle(Look.ink2)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, look.isClassic ? 10 : 12)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0).fill(hovering ? Look.hover : Color.clear))
+            .padding(.horizontal, look.isClassic ? 8 : 0)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 
