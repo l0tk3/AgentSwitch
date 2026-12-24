@@ -280,13 +280,13 @@ describe("bringing sessions in (Admin)", () => {
     expect(store.roomsOf("t1").map((s) => s.room.id).sort()).toEqual([room.id, other.id].sort());
   });
 
-  function org() {
+  function org(startLimit?: (terminal: string) => number | null) {
     const { store, delivery, room, states } = made();
     const started: unknown[] = [];
     const stopped: string[] = [];
     const seat = (terminal: string): SeatLive | null => (states.has(terminal) ? { state: states.get(terminal)!, card: { agent: terminal.startsWith("new") ? "codex" : "claude-code", name: terminal, cwd: `/w/${terminal}`, model: null, profile: null, mode: terminal === "t3" ? "bypassPermissions" : "default", node: null } } : null);
     const kit = new RoomKit({
-      store, seat, delivery, now: () => 10 * 3_600_000, kitWaitMs: 0,
+      store, seat, delivery, now: () => 10 * 3_600_000, kitWaitMs: 0, ...(startLimit ? { startLimit } : {}),
       org: () => ({
         profiles: async () => [{ agent: "claude-code", id: "default", name: "Default", kind: "subscription", health: { status: "healthy", checkedAt: 8 * 3_600_000, message: "" } }, { agent: "codex", id: "abc123", name: "Work", kind: "api", health: null }],
         models: async () => ({ "claude-code": [{ id: "opus", name: "Opus", description: "Opus 5.5" }], pi: [] }),
@@ -420,7 +420,7 @@ describe("bringing sessions in (Admin)", () => {
     expect(await kit.call("t1", "room_add", { agent: "codex", cwd: "/w" })).toMatchObject({ isError: true });
   });
 
-  it("seats a running session, starts new ones one level deep and four at most, in bypass unless told otherwise", async () => {
+  it("seats a running session, starts new ones without a hardcoded 4-session cap (honoring explicit startLimit), in bypass unless told otherwise", async () => {
     const { kit, store, room, states, started } = org();
     store.setCanAdd(room.id, "daemon", true);
     states.set("t8", "idle");
@@ -441,8 +441,13 @@ describe("bringing sessions in (Admin)", () => {
     expect((await kit.call("new1", "rooms", {})).text).toContain("\"重构登录模块\"");
     expect(store.setCanAdd(room.id, "new1", false).canAdd).toBe(false);
     expect(await kit.call("new1", "rooms", {})).toMatchObject({ isError: true });
-    for (let i = 0; i < 3; i++) expect((await kit.call("t1", "room_add", { agent: "codex", cwd: "/w" })).isError).toBeUndefined();
-    expect(await kit.call("t1", "room_add", { agent: "codex", cwd: "/w" })).toMatchObject({ isError: true, text: expect.stringContaining("the most you may") });
+    // No hardcoded per-agent cap: an admin can start 5+ active sessions (user #5361).
+    for (let i = 0; i < 4; i++) expect((await kit.call("t1", "room_add", { agent: "codex", cwd: "/w" })).isError).toBeUndefined();
+    // Explicit startLimit (e.g. Dispatch Desk setting) is still enforced when configured.
+    const capped = org((t) => (t === "t1" ? 2 : null));
+    capped.store.setCanAdd(capped.room.id, "daemon", true);
+    for (let i = 0; i < 2; i++) expect((await capped.kit.call("t1", "room_add", { agent: "codex", cwd: "/w" })).isError).toBeUndefined();
+    expect(await capped.kit.call("t1", "room_add", { agent: "codex", cwd: "/w" })).toMatchObject({ isError: true, text: expect.stringContaining("the most you may") });
     // A mode given is kept; bypass needs no bypass of the caller's own.
     store.setCanAdd(room.id, "ios", true);
     expect((await kit.call("t3", "room_add", { agent: "codex", cwd: "/w", mode: "manual" })).isError).toBeUndefined();

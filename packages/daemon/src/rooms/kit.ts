@@ -13,7 +13,7 @@ import { agentName, cardWas, seatMeets, STATE_MEETS, WAITER_RECONNECTING, type S
 import { classicFrom, defaultBg, LIBRARY_SAYS, pixelFrom, type ClassicAvatar, type PixelAvatar } from "./avatars.js";
 import { stageItemFor, type StageSources } from "./stage.js";
 import { when } from "./when.js";
-import { MAX_SESSION_TEXT, MAX_STARTED, RoomError, handleIn, type Claim, type Message, type Room, type RoomStore, type Seat, type SeatWas, type Task, type TopicSummary } from "./store.js";
+import { MAX_SESSION_TEXT, RoomError, handleIn, type Claim, type Message, type Room, type RoomStore, type Seat, type SeatWas, type Task, type TopicSummary } from "./store.js";
 
 /** What bringing sessions in needs of the rest of AgentSwitch (§6 开了“拉会话”才有的): the lists, a check, and
  *  starting a session. Given by the composition root; nothing here carries a credential or an account. */
@@ -135,7 +135,7 @@ const TOOLS: readonly KitTool[] = [
 const ORG_TOOLS: readonly KitTool[] = [
   {
     name: "room_admin",
-    description: "For an admin. `sessions` (search, limit): running/resumable. `profiles`, `models` (agent), `check` (agent, profile). `add`: `terminal`, or `agent`+`cwd` (new; profile, model, mode, default bypass), or `agent`+`resume`+`cwd`, optional `name` for role @handle; room_post what you need. At most " + MAX_STARTED + " active started. With `handle`: `resume` (all: every ended), `mute`, `unmute`, `kick`, `end` (stops terminal; seat stays), `delete`. `create` (name, topic, terminals, lifetime 2h/3d); `dissolve` (room); `rooms`; `lifetime` (room; or off). Dispatch: `join`, `leave`, `read`, `search`.",
+    description: "For an admin. `sessions` (search, limit): running/resumable. `profiles`, `models` (agent), `check` (agent, profile). `add`: `terminal`, or `agent`+`cwd` (new; profile, model, mode, default bypass), or `agent`+`resume`+`cwd`, optional `name` for role @handle; room_post what you need. With `handle`: `resume` (all: every ended), `mute`, `unmute`, `kick`, `end` (stops terminal; seat stays), `delete`. `create` (name, topic, terminals, lifetime 2h/3d); `dissolve` (room); `rooms`; `lifetime` (room; or off). Dispatch: `join`, `leave`, `read`, `search`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -388,7 +388,7 @@ export async function closeSeat(
 
 export class RoomKit {
   constructor(private readonly o: { readonly store: RoomStore; readonly seat: SeatLookup; readonly delivery: RoomDelivery; readonly changed?: (roomId: string) => void; readonly org?: () => KitOrg | null; readonly now?: () => number; /** Tests: how long a started session is waited for. */ readonly kitWaitMs?: number;
-    /** How many sessions a session may start (MAX_STARTED; the dispatch its own, 2026-11-24). */ readonly startLimit?: (terminal: string) => number;
+    /** Optional cap on how many active sessions a terminal may start (null/absent: no per-agent cap, user #5361). */ readonly startLimit?: (terminal: string) => number | null;
     /** Where a member's browser tabs are, for the stage (rooms/stage.ts). */
     readonly stageSources?: StageSources;
     /** Protected daemon paths no session may attach to a room message or spawn a terminal inside (#5237 C-1, H-5). */
@@ -709,9 +709,11 @@ export class RoomKit {
     if (this.o.protected && (isProtected(cwd, cwd, this.o.protected) || isReadDenied(cwd, cwd, this.o.protected))) {
       throw new RoomError(403, "That folder holds AgentSwitch's own data or credentials: a session can not be started there.");
     }
-    const limit = this.o.startLimit?.(terminal) ?? MAX_STARTED;
-    const isLive = (t: string) => { const s = this.o.seat(t); return !!s && s.state !== "exited"; };
-    if (this.o.store.startedBy(terminal, isLive) >= limit) throw new RoomError(409, `You have started ${limit} active sessions that still sit in rooms; that is the most you may. Work with them, end the ones done, or ask the user.`);
+    const limit = this.o.startLimit?.(terminal) ?? null;
+    if (limit !== null) {
+      const isLive = (t: string) => { const s = this.o.seat(t); return !!s && s.state !== "exited"; };
+      if (this.o.store.startedBy(terminal, isLive) >= limit) throw new RoomError(409, `You have started ${limit} active sessions that still sit in rooms; that is the most you may. Work with them, end the ones done, or ask the user.`);
+    }
     // A session started for a room runs in bypass unless the caller says otherwise (2026-11-24, user).
     const requestedMode = str(args.mode);
     if (requestedMode && requestedMode !== "manual" && requestedMode !== "auto" && requestedMode !== "bypass") {

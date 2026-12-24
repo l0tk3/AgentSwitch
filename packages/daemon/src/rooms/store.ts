@@ -28,8 +28,8 @@ export const MAX_SESSION_TEXT = 800;
 export const MAX_ROOMS = 100, MAX_SEATS = 16, MAX_NAME = 60, MAX_TOPIC = 300, MAX_TEXT = 16_000;
 /** §9: the pinned notes, one text every member reads and writes; a message carries this many files at most. */
 export const MAX_NOTES = 20_000, MAX_FILES = 10;
-/** §7: the rounds between sessions the user is told of, and how many sessions one session may start. */
-export const ROUNDS_LIMIT = 6, MAX_STARTED = 4;
+/** §7: the rounds between sessions the user is told of. */
+export const ROUNDS_LIMIT = 6;
 /** §9: a room's shared folder is listed this far (files, and folders deep). */
 export const MAX_LISTED = 500, MAX_DEPTH = 6;
 /** How many entries a listing of a shared folder looks at, at most, to find the newest. */
