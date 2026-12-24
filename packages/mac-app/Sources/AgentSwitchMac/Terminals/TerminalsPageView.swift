@@ -24,7 +24,8 @@ struct TerminalsPageView: View {
                 }
                 TerminalPanesArea(model: model)
                     .modifier(TerminalPaneCard(leading: model.sideClosed ? Look.panelGap : 0,
-                                               ground: model.focusedLight ? Look.ground : Color(nsColor: model.ground)))
+                                               ground: model.focusedLight ? Look.ground : Color(nsColor: model.ground),
+                                               light: model.focusedLight))
             }
             .overlay {
                 if let sheet = model.sheet { TerminalSheetView(sheet: sheet, model: model) }
@@ -39,11 +40,13 @@ struct TerminalsPageView: View {
     }
 }
 
-/// Classic rounded card chrome around `TerminalPanesArea` (matching `.sideCard`: `Look.panelRadius`, `Look.ring` 0.5pt
-/// stroke, `Look.panelGap` trailing/collapsed-leading, `2pt` bottom). Pixel stays hard square edge-to-edge (#5230).
-private struct TerminalPaneCard: ViewModifier {
+/// Classic rounded card chrome around `TerminalPanesArea` (`Look.panelRadius`, `Look.panelGap` trailing/collapsed-leading,
+/// `2pt` bottom; light-gray `Look.ring` omitted on dark terminals in Light mode to avoid jagged bright edge aliasing,
+/// kept for light Simple cards and Dark mode, #5230/#5358). Pixel stays hard square edge-to-edge.
+struct TerminalPaneCard: ViewModifier {
     let leading: CGFloat
     let ground: Color
+    let light: Bool
     @Environment(\.interfaceLook) private var look
     @Environment(\.colorScheme) private var scheme
 
@@ -51,14 +54,20 @@ private struct TerminalPaneCard: ViewModifier {
         if look.isClassic {
             let shape = RoundedRectangle(cornerRadius: Look.panelRadius, style: .continuous)
             content
+                .background(ground)
                 .clipShape(shape)
                 .background {
-                    shape.fill(ground)
+                    // Inset the shadow emitter by 0.5pt so its anti-aliased curve stays behind the clipped card
+                    // and never double-composites a rough fringe on dark terminals (#5358).
+                    shape.inset(by: 0.5)
+                        .fill(ground)
                         .shadow(color: .black.opacity(scheme == .dark ? 0.5 : 0.08), radius: scheme == .dark ? 12 : 8, y: 2)
                 }
                 .overlay {
-                    shape.strokeBorder(Look.ring, lineWidth: 0.5)
-                        .allowsHitTesting(false)
+                    if light || scheme == .dark {
+                        shape.strokeBorder(Look.ring, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .padding(.leading, leading)
                 .padding(.trailing, Look.panelGap)

@@ -28,13 +28,44 @@ struct StageCornerClip: Equatable {
         let bottom = abs(rect.maxY - area.height) <= eps
         return StageCornerClip(radius: radius, topLeft: left && top, topRight: right && top, bottomLeft: left && bottom, bottomRight: right && bottom)
     }
+
+    /// Inner padding around a pane's terminal grid: Pixel mode and standalone windows keep the compact `4pt`
+    /// top/bottom/right inset, while Classic outer card edges clear the `12pt` rounded corners so text and cell
+    /// backgrounds never crowd or alias into the curve (#5358).
+    static func stageInsets(rect: CGRect, in area: CGSize, hasHeader: Bool, compact: Bool, classic: Bool, radius: CGFloat = Look.panelRadius) -> NSEdgeInsets {
+        let base = ItemTerminalStage.inset
+        let baseLeft: CGFloat = compact ? 10 : base.left
+        guard classic, radius > 0, area.width > 0, area.height > 0 else {
+            return NSEdgeInsets(top: base.top, left: baseLeft, bottom: base.bottom, right: base.right)
+        }
+        let eps: CGFloat = 0.5
+        let outer = max(base.top, radius)
+        let leftEdge = rect.minX <= eps
+        let rightEdge = abs(rect.maxX - area.width) <= eps
+        let topEdge = !hasHeader && rect.minY <= eps
+        let bottomEdge = abs(rect.maxY - area.height) <= eps
+        return NSEdgeInsets(
+            top: topEdge ? outer : base.top,
+            left: leftEdge ? max(baseLeft, outer) : baseLeft,
+            bottom: bottomEdge ? outer : base.bottom,
+            right: rightEdge ? outer : base.right
+        )
+    }
 }
 
 final class ItemTerminalStage: NSView {
     private let screen: TerminalScreenController
-    static let inset = NSEdgeInsets(top: 4, left: 16, bottom: 4, right: 4)
-    /// The room on the screen's left: less in a pane among several.
-    var leftInset: CGFloat = ItemTerminalStage.inset.left { didSet { if leftInset != oldValue { needsLayout = true } } }
+    nonisolated static let inset = NSEdgeInsets(top: 4, left: 16, bottom: 4, right: 4)
+    /// Inner padding around the terminal grid; standalone windows and Pixel panes stay at `Self.inset`, while
+    /// Classic outer card edges clear the 12pt rounded corners cleanly (#5358).
+    var edgeInsets: NSEdgeInsets = ItemTerminalStage.inset {
+        didSet {
+            if edgeInsets.top != oldValue.top || edgeInsets.left != oldValue.left
+                || edgeInsets.bottom != oldValue.bottom || edgeInsets.right != oldValue.right {
+                needsLayout = true
+            }
+        }
+    }
     /// Outer corners to mask on the AppKit layer when hosted inside the Classic rounded pane card (#5230).
     var cornerClip: StageCornerClip = .none { didSet { if cornerClip != oldValue { applyCornerClip() } } }
 
@@ -55,8 +86,10 @@ final class ItemTerminalStage: NSView {
     override func layout() {
         super.layout()
         applyCornerClip()
-        let inset = Self.inset
-        screen.place(CGRect(x: leftInset, y: inset.top, width: bounds.width - leftInset - inset.right, height: bounds.height - inset.top - inset.bottom))
+        let inset = edgeInsets
+        screen.place(CGRect(x: inset.left, y: inset.top,
+                            width: max(0, bounds.width - inset.left - inset.right),
+                            height: max(0, bounds.height - inset.top - inset.bottom)))
     }
 
     private func applyCornerClip() {

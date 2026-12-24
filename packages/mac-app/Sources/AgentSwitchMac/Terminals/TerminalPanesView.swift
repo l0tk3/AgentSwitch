@@ -174,7 +174,8 @@ struct TerminalPaneView: View {
                     // The screen stays where it is under the record, put away (it shows no terminal then): taken out of
                     // the window and handed to a new host on the way back, it was never put in again — the pane stayed
                     // black (2026-10-07, user: 从简略模式切换到终端模式就变成黑屏了).
-                    PaneStageHost(view: state.stage, compact: model.many,
+                    PaneStageHost(view: state.stage,
+                                  edgeInsets: StageCornerClip.stageInsets(rect: placed.rect, in: areaSize, hasHeader: model.many, compact: model.many, classic: look.isClassic),
                                   cornerClip: StageCornerClip.forPane(rect: placed.rect, in: areaSize, hasHeader: model.many, classic: look.isClassic)).id(placed.id)
                         .allowsHitTesting(!record)
                 }
@@ -214,16 +215,16 @@ struct TerminalPaneView: View {
 /// A pane's screen in SwiftUI. Among several panes it sits a little closer to the pane's edge.
 private struct PaneStageHost: NSViewRepresentable {
     let view: ItemTerminalStage
-    let compact: Bool
+    let edgeInsets: NSEdgeInsets
     let cornerClip: StageCornerClip
 
     func makeNSView(context: Context) -> ItemTerminalStage {
+        view.edgeInsets = edgeInsets
         view.cornerClip = cornerClip
         return view
     }
     func updateNSView(_ view: ItemTerminalStage, context: Context) {
-        let left: CGFloat = compact ? 10 : 16
-        if view.leftInset != left { view.leftInset = left }
+        view.edgeInsets = edgeInsets
         if view.cornerClip != cornerClip { view.cornerClip = cornerClip }
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ItemTerminalStage, context: Context) -> CGSize? { proposal.replacingUnspecifiedDimensions() }
