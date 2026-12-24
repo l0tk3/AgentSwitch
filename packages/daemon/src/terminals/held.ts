@@ -13,7 +13,6 @@ import { existsSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { constants } from "node:os";
 import { dirname, join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 /** The protocol this end speaks (pty-hold.c VERSION); a holder may answer with an older one, which this end also
@@ -83,6 +82,21 @@ const frame = (type: number, payload: Buffer = Buffer.alloc(0)): Buffer => {
 
 export class HoldError extends Error {}
 
+/** Prefix length of `buf` that ends on a complete UTF-8 character boundary (holding at most 3 trailing bytes). */
+function utf8CompletePrefix(buf: Buffer): number {
+  const len = buf.length;
+  if (len === 0) return 0;
+  const min = Math.max(0, len - 3);
+  for (let i = len - 1; i >= min; i--) {
+    const b = buf[i]!;
+    if ((b & 0x80) === 0) return len;
+    if ((b & 0xc0) === 0x80) continue;
+    const need = (b & 0xe0) === 0xc0 ? 2 : (b & 0xf0) === 0xe0 ? 3 : (b & 0xf8) === 0xf0 ? 4 : 1;
+    return len - i < need ? i : len;
+  }
+  return len;
+}
+
 /** A program on a held pty, as the terminal host uses it. Data and exit that come before a listener is there wait for it. */
 export class HeldPty {
   pid = 0;
@@ -94,11 +108,13 @@ export class HeldPty {
   firstOffset = 0;
   /** Where the holder's output stood when this end connected: what is behind it was replayed. */
   caughtUpAt = 0;
-  private readonly decoder = new StringDecoder("utf8");
-  private dataListener: ((data: string) => void) | null = null;
+  /** Optional byte offset where a single incoming replay chunk crossing it is split into `[at, splitAt)` and `[splitAt, end)`. */
+  splitAt: number | null = null;
+  private pending: Buffer = Buffer.alloc(0);
+  private dataListener: ((data: string, start: number, end: number) => void) | null = null;
   private exitListener: ((e: HeldExit) => void) | null = null;
   private lostListener: ((replaced: boolean) => void) | null = null;
-  private waitingData: string[] = [];
+  private waitingData: Array<{ at: number; raw: Buffer }> = [];
   private exited: HeldExit | null = null;
   private exitTold = false;
   private detached = false;
@@ -108,8 +124,13 @@ export class HeldPty {
   constructor(private readonly sock: Socket) {}
 
   onData(cb: (data: string) => void): void {
+    this.onDataRange((data) => cb(data));
+  }
+
+  onDataRange(cb: (data: string, start: number, end: number) => void): void {
     this.dataListener = cb;
-    for (const d of this.waitingData.splice(0)) cb(d);
+    for (const item of this.waitingData.splice(0)) this.deliverRaw(item.at, item.raw);
+    if (this.exited && this.pending.length > 0) this.flushPending();
   }
 
   onExit(cb: (e: HeldExit) => void): void {
@@ -160,11 +181,8 @@ export class HeldPty {
   /** @internal */ received(type: number, p: Buffer): void {
     if (type === T.data && p.length >= 8) {
       const at = Number(p.readBigUInt64BE(0));
-      if (at > this.next) this.decoder.end();   // a gap: what was cut is not completed by what follows
-      const text = this.decoder.write(p.subarray(8));
-      this.next = at + p.length - 8;
-      if (!text) return;
-      if (this.dataListener) this.dataListener(text); else this.waitingData.push(text);
+      const raw = Buffer.from(p.subarray(8));
+      if (this.dataListener) this.deliverRaw(at, raw); else this.waitingData.push({ at, raw });
     } else if (type === T.exit && p.length >= 8) {
       // As node-pty reports an end: the code for one that exited, 0 with the signal for one a signal ended.
       const code = p.readInt32BE(0), signal = p.readInt32BE(4);
@@ -176,6 +194,41 @@ export class HeldPty {
     }
   }
 
+  private deliverRaw(at: number, raw: Buffer): void {
+    if (at > this.next) {
+      // A gap: incomplete UTF-8 bytes before the gap cannot combine with bytes after it.
+      if (this.pending.length > 0) this.flushPending();
+      this.next = at;
+    }
+    if (this.splitAt !== null && at < this.splitAt && at + raw.length > this.splitAt) {
+      const cut = this.splitAt - at;
+      this.splitAt = null;
+      this.emitSlice(at, raw.subarray(0, cut));
+      this.emitSlice(at + cut, raw.subarray(cut));
+      return;
+    }
+    if (this.splitAt !== null && at + raw.length >= this.splitAt) this.splitAt = null;
+    this.emitSlice(at, raw);
+  }
+
+  private emitSlice(at: number, raw: Buffer): void {
+    const prevLen = this.pending.length;
+    const combined = prevLen ? Buffer.concat([this.pending, raw]) : raw;
+    this.next = at + raw.length;
+    const complete = utf8CompletePrefix(combined);
+    const out = complete > 0 ? combined.subarray(0, complete).toString("utf8") : "";
+    this.pending = complete < combined.length ? Buffer.from(combined.subarray(complete)) : Buffer.alloc(0);
+    if (out) this.dataListener?.(out, at - prevLen, this.next - this.pending.length);
+  }
+
+  private flushPending(): void {
+    const tail = this.pending.toString("utf8");
+    const end = this.next;
+    const start = end - this.pending.length;
+    this.pending = Buffer.alloc(0);
+    if (tail) this.dataListener?.(tail, start, end);
+  }
+
   /** @internal */ closed(): void {
     if (this.detached || this.exited) return;
     if (this.lostListener) { this.lostListener(this.replaced); return; }
@@ -185,8 +238,7 @@ export class HeldPty {
 
   private ended_(exitCode: number, signal: number): void {
     if (this.exited) return;
-    const rest = this.decoder.end();
-    if (rest) { if (this.dataListener) this.dataListener(rest); else this.waitingData.push(rest); }
+    if (this.dataListener && this.pending.length > 0) this.flushPending();
     this.exited = { exitCode, signal };
     this.tellExit();
   }

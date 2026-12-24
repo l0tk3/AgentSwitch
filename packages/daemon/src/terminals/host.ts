@@ -491,6 +491,8 @@ type Pty = {
   resize(cols: number, rows: number): void;
   kill(signal?: string): void;
   onData(cb: (data: string) => void): unknown;
+  /** A holder's: delivers each decoded chunk with its exact holder byte range `[start, end)`. */
+  onDataRange?(cb: (data: string, start: number, end: number) => void): void;
   onExit(cb: (e: { exitCode: number }) => void): unknown;
   detach?(): void;
   /** A holder's: its connection ended without the program's end (held.ts `onLost`). */
@@ -561,10 +563,12 @@ export type KeptTerminal = {
   readonly hold: HoldPlace;
   readonly companion: Record<string, unknown> | null;
   /** Emulator modes outside xterm's serializer (DECTCEM 25, SGR mouse 1006, kitty keyboard stack): persisted so a
-   *  long-running held terminal whose ring buffer rolled past startup restores them cleanly (user #5358). */
+   *  long-running held terminal whose ring buffer rolled past startup restores them cleanly (user #5358). `modesAt` is
+   *  the holder byte offset up to which `s.term` had parsed these modes, so restore skips replaying them `< modesAt`. */
   readonly cursorHidden?: boolean;
   readonly sgrMouse?: boolean;
   readonly kitty?: readonly number[];
+  readonly modesAt?: number;
 };
 
 export class TerminalError extends Error {
@@ -1511,12 +1515,20 @@ class Session {
   killTimer: NodeJS.Timeout | null = null;
   /** The start of an escape sequence the last piece of output ended in, sent with the next piece. */
   held = "";
+  heldEnd: number | undefined = undefined;
   /** The program asked for mouse reports in SGR form. */
   sgrMouse = false;
   /** The program hid the terminal's cursor (`CSI ? 25 l`) and has not shown it again. */
   cursorHidden = false;
   /** The kitty keyboard protocol's flags, the current ones last. */
   kitty: number[] = [];
+  /** Holder byte offset up to which `term` has finished parsing (`cursorHidden`/`sgrMouse`/`kitty` reflect `< modesAt`). */
+  modesAt = 0;
+  /** True while replaying already-accounted bytes `< modesPauseUntil` after a rolled-ring restore (`#5362`). */
+  modesPaused = false;
+  modesPauseUntil: number | null = null;
+  modesBarrier = false;
+  modesResumeQueue: Array<{ data: string; start: number | undefined; end: number | undefined }> = [];
   modePersistTimer: NodeJS.Timeout | null = null;
   onModeChange: (() => void) | null = null;
   heldTimer: NodeJS.Timeout | null = null;
@@ -1531,6 +1543,7 @@ class Session {
     // Nor whether the cursor is hidden (DECTCEM, 25): watched too, so that a screen attaching later does not show and
     // blink a cursor the program hid (agy hides it from its start and draws its own; user #3763).
     const sgr = (on: boolean) => (params: (number | number[])[]) => {
+      if (this.modesPaused) return false;
       const has = (n: number) => params.some((p) => p === n || (Array.isArray(p) && p.includes(n)));
       let changed = false;
       if (has(1006) && this.sgrMouse !== on) { this.sgrMouse = on; changed = true; }
@@ -1541,21 +1554,23 @@ class Session {
     this.term.parser.registerCsiHandler({ prefix: "?", final: "h" }, sgr(true));
     this.term.parser.registerCsiHandler({ prefix: "?", final: "l" }, sgr(false));
     // A full reset (RIS, `ESC c`) or a soft one (DECSTR, `CSI ! p`) shows the cursor again.
-    const shown = () => { if (this.cursorHidden) { this.cursorHidden = false; this.onModeChange?.(); } return false; };
+    const shown = () => { if (!this.modesPaused && this.cursorHidden) { this.cursorHidden = false; this.onModeChange?.(); } return false; };
     this.term.parser.registerEscHandler({ final: "c" }, shown);
     this.term.parser.registerCsiHandler({ intermediates: "!", final: "p" }, shown);
     // The kitty keyboard protocol's flags, a stack the program pushes (`CSI > f u`), pops (`CSI < n u`) and sets
     // (`CSI = f ; m u`). Its query (`CSI ? u`) goes unanswered: xterm encodes no other key that way, so Claude Code,
     // which asks first, keeps the legacy keys.
     const num = (p: number | number[] | undefined, d: number): number => (typeof p === "number" ? p : d);
-    this.term.parser.registerCsiHandler({ prefix: ">", final: "u" }, (params) => { this.kitty.push(num(params[0], 0)); this.onModeChange?.(); return true; });
+    this.term.parser.registerCsiHandler({ prefix: ">", final: "u" }, (params) => { if (this.modesPaused) return true; this.kitty.push(num(params[0], 0)); this.onModeChange?.(); return true; });
     this.term.parser.registerCsiHandler({ prefix: "<", final: "u" }, (params) => {
+      if (this.modesPaused) return true;
       const before = this.kitty.length;
       this.kitty.splice(-Math.max(1, num(params[0], 1)));
       if (this.kitty.length !== before) this.onModeChange?.();
       return true;
     });
     this.term.parser.registerCsiHandler({ prefix: "=", final: "u" }, (params) => {
+      if (this.modesPaused) return true;
       const prev = this.kitty.join(",");
       const flags = num(params[0], 0), mode = num(params[1], 1), top = this.kitty.pop() ?? 0;
       this.kitty.push(mode === 1 ? flags : mode === 2 ? top | flags : top & ~flags);
@@ -1731,7 +1746,8 @@ export class TerminalHost {
   private wire(s: Session, proc: Pty): void {
     s.proc = proc;
     s.onModeChange = () => this.scheduleModePersist(s);
-    proc.onData((data) => this.receive(s, data));
+    if (proc.onDataRange) proc.onDataRange((data, start, end) => this.receive(s, data, start, end));
+    else proc.onData((data) => this.receive(s, data));
     proc.onExit(({ exitCode }) => this.exited(s, exitCode));
     proc.onLost?.((replaced) => this.lost(s, replaced));
     s.companion?.attach({
@@ -1790,7 +1806,8 @@ export class TerminalHost {
       profile: s.profile, browserKey: s.browserKey, given: s.given, hold: s.hold, companion: s.companion?.keep?.() ?? null,
       cursorHidden: s.cursorHidden,
       ...(s.sgrMouse ? { sgrMouse: true } : {}),
-      ...(s.kitty.length ? { kitty: [...s.kitty] } : {}),
+      ...(s.kitty.length ? { kitty: s.kitty.slice(-32) } : {}),
+      ...(s.modesAt > 0 ? { modesAt: s.modesAt } : {}),
     };
     const file = join(hold.dir, s.id, "meta.json");
     try {
@@ -1866,13 +1883,27 @@ export class TerminalHost {
     if (s.agentSessionId && s.customName) this.opts.onRename?.(s.harness, s.agentSessionId, s.customName);
     this.said(s);
     if (kept.companion && hold.companion) s.companion = hold.companion(kept.harness, kept.companion, kept);
-    // Restore emulator modes tracked outside xterm's serializer before replaying the holder's ring buffer (#5358):
-    // idempotent flags always (with legacy pre-1.5.38 agy meta.json defaulting cursorHidden = true since agy hides
-    // the hardware cursor once at startup, #3763); kitty is a stack, so restore only when byte 0 already rolled out.
+    // Restore emulator modes tracked outside xterm's serializer before replaying the holder's ring buffer (#5358, #5362):
+    // - When `held.firstOffset === 0`, byte 0..caughtUpAt replays intact so kitty stays empty (pure replay), while
+    //   idempotent `cursorHidden`/`sgrMouse` are preloaded for any subscriber attaching before replay finishes.
+    // - When `held.firstOffset > 0`, startup bytes rolled out: preload `cursorHidden`/`sgrMouse`/`kitty`, and if
+    //   `kept.modesAt` lies inside `(firstOffset, caughtUpAt]`, split replay at `modesAt` and pause mode handlers for
+    //   already-accounted bytes `< modesAt` so in-ring kitty pushes/pops are never re-applied on top of `kept.kitty`.
     s.cursorHidden = kept.cursorHidden !== undefined ? Boolean(kept.cursorHidden) : kept.harness === "agy";
     s.sgrMouse = kept.sgrMouse === true;
-    if (held.firstOffset > 0 && Array.isArray(kept.kitty)) {
-      s.kitty = kept.kitty.filter((n): n is number => typeof n === "number" && Number.isFinite(n)).slice(-32);
+    if (held.firstOffset > 0) {
+      if (Array.isArray(kept.kitty)) {
+        s.kitty = kept.kitty.filter((n): n is number => typeof n === "number" && Number.isFinite(n)).slice(-32);
+      }
+      const modesAt = typeof kept.modesAt === "number" && Number.isFinite(kept.modesAt) && kept.modesAt <= held.caughtUpAt ? kept.modesAt : null;
+      if (modesAt !== null) {
+        s.modesAt = modesAt;
+        if (modesAt > held.firstOffset) {
+          s.modesPaused = true;
+          s.modesPauseUntil = modesAt;
+          held.splitAt = modesAt;
+        }
+      }
     }
     this.sessions.set(kept.id, s);
     this.wire(s, held);
@@ -3101,6 +3132,7 @@ export class TerminalHost {
     this.sessions.delete(id);
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
+    s.modesResumeQueue.length = 0;
     this.stopRelay(s, true);
     this.stopAutoRetry(s, true);
     s.term.dispose();
@@ -3129,6 +3161,7 @@ export class TerminalHost {
         for (const pid of [...s.pending.keys()]) this.settle(s, pid, null);
         for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer]) if (t) clearTimeout(t);
         s.modePersistTimer = null;
+        s.modesResumeQueue.length = 0;
         this.stopRelay(s, true);
         this.stopAutoRetry(s, true);
         s.proc.detach();
@@ -3164,26 +3197,54 @@ export class TerminalHost {
 
   /** Output from the program, cut only between escape sequences (safeCut); a held tail goes out with the next piece,
    *  or after a moment when none comes. */
-  private receive(s: Session, data: string): void {
+  private receive(s: Session, data: string, start?: number, end?: number): void {
+    if (s.modesBarrier) {
+      s.modesResumeQueue.push({ data, start, end });
+      return;
+    }
+    if (s.modesPauseUntil !== null && start !== undefined && start >= s.modesPauseUntil) {
+      s.modesPauseUntil = null;
+      s.modesPaused = false;
+    }
     const all = s.held + data;
     if (s.heldTimer) { clearTimeout(s.heldTimer); s.heldTimer = null; }
     const cut = all.length > HOLD_LIMIT ? all.length : safeCut(all);
     s.held = all.slice(cut);
-    if (cut > 0) this.output(s, all.slice(0, cut));
+    s.heldEnd = end;
+    const chunkEnd = end !== undefined ? end - Buffer.byteLength(s.held, "utf8") : undefined;
+    if (cut > 0) this.output(s, all.slice(0, cut), chunkEnd);
+    if (s.modesPauseUntil !== null && end !== undefined && end >= s.modesPauseUntil) {
+      if (s.held) { const rest = s.held; s.held = ""; this.output(s, rest, end); }
+      s.modesPauseUntil = null;
+      s.modesBarrier = true;
+      s.term.write("", () => {
+        if (this.sessions.get(s.id) !== s) return;
+        s.modesPaused = false;
+        s.modesBarrier = false;
+        const queued = s.modesResumeQueue.splice(0);
+        for (const item of queued) this.receive(s, item.data, item.start, item.end);
+      });
+      return;
+    }
     if (s.held) {
-      s.heldTimer = setTimeout(() => { s.heldTimer = null; const rest = s.held; s.held = ""; if (rest) this.output(s, rest); }, HOLD_MS);
+      s.heldTimer = setTimeout(() => { s.heldTimer = null; const rest = s.held; const restEnd = s.heldEnd; s.held = ""; if (rest) this.output(s, rest, restEnd); }, HOLD_MS);
       s.heldTimer.unref();
     }
   }
 
-  private output(s: Session, data: string): void {
+  private output(s: Session, data: string, endOffset?: number): void {
     s.seq += 1;
     const seq = s.seq;
     s.chunks.push({ seq, data });
     s.bytes += data.length;
     while (s.bytes > this.o.bufferBytes && s.chunks.length > 1) s.bytes -= s.chunks.shift()!.data.length;
     // (The ACP driver's screen is AgentSwitch's own plain text: nothing is read off it.)
-    s.term.write(data, () => { if (seq > s.parsedSeq) s.parsedSeq = seq; if (s.acp) return; this.suggests(s); this.compactLooks(s); this.progressLooks(s); this.choiceLooks(s); });
+    s.term.write(data, () => {
+      if (seq > s.parsedSeq) s.parsedSeq = seq;
+      if (endOffset !== undefined && endOffset > s.modesAt) s.modesAt = endOffset;
+      if (s.acp) return;
+      this.suggests(s); this.compactLooks(s); this.progressLooks(s); this.choiceLooks(s);
+    });
     // Codex names its Daybreak switch on its screen when it is turned there and when a session begins with it on:
     // the word is only the cue, its server says how it stands.
     if (s.companion?.daybreak && data.includes("Daybreak")) this.daybreakLooks(s);
@@ -3216,6 +3277,7 @@ export class TerminalHost {
     console.error(`terminals: ${s.id} ${replaced ? "was taken up by a newer daemon" : "lost its holder"}; let go of here`);
     for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer]) if (t) clearTimeout(t);
     s.modePersistTimer = null;
+    s.modesResumeQueue.length = 0;
     this.stopRelay(s, true);
     this.stopAutoRetry(s, true);
     if (s.held) { const rest = s.held; s.held = ""; this.output(s, rest); }

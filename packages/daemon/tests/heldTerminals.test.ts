@@ -402,6 +402,61 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     await until(() => !b.keyContext(info.id).kittyKeys);
     expect(b.keyContext(info.id).kittyKeys).toBe(false);
   });
+
+  // Review #5362: when the ring buffer already rolled past 0 AND an in-ring kitty push/pop or post-shutdown output
+  // crosses `modesAt`, restoring via `modesAt` neither double-pushes nor drops changes emitted while the daemon was down.
+  it("does not double-push or double-pop kitty when firstOffset > 0 and kitty changes sit inside the ring or after shutdown (#5362)", async () => {
+    const smallRing = { ...holding, ringBytes: 4096 };
+    // 1) Roll ring past 0 FIRST, THEN push kitty inside the ring buffer (repro of #5362).
+    const script1 = "i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[>1u'; echo in-ring-push; read x; printf '\\033[<1u'; echo in-ring-pop; read y";
+    const a1 = host(shLauncher(script1), { holding: smallRing });
+    const t1 = await a1.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
+    const seen1: TerminalEvent[] = [];
+    a1.subscribe(t1.id, null, (e) => seen1.push(e));
+    await until(() => text(seen1).includes("in-ring-push") && a1.keyContext(t1.id).kittyKeys);
+    a1.closeAll();
+    const saved1 = JSON.parse(readFileSync(join(dir, t1.id, "meta.json"), "utf8")) as { kitty?: number[]; modesAt?: number };
+    expect(saved1.kitty).toEqual([1]);
+    expect(typeof saved1.modesAt).toBe("number");
+    expect(saved1.modesAt!).toBeGreaterThan(4096);
+
+    const b1 = host(shLauncher("unused"), { holding: smallRing });
+    expect(await b1.restore()).toBe(1);
+    const after1: TerminalEvent[] = [];
+    b1.subscribe(t1.id, null, (e) => after1.push(e));
+    await until(() => text(after1).includes("in-ring-push") && b1.keyContext(t1.id).kittyKeys);
+    // A single pop MUST clear kittyKeys (not stuck at [1] from [1, 1]).
+    b1.write(t1.id, "pop\r");
+    await until(() => text(after1).includes("in-ring-pop"));
+    await until(() => !b1.keyContext(t1.id).kittyKeys);
+    expect(b1.keyContext(t1.id).kittyKeys).toBe(false);
+    b1.closeAll();
+    const afterPopMeta = JSON.parse(readFileSync(join(dir, t1.id, "meta.json"), "utf8")) as { kitty?: number[] };
+    expect(afterPopMeta.kitty).toBeUndefined();
+  });
+
+  it("splits cross-modesAt replay chunks cleanly when output arrives while the daemon is stopped (#5362)", async () => {
+    const smallRing = { ...holding, ringBytes: 4096 };
+    // Two layers pushed before ring roll + one pop inside ring (before shutdown) + final pop emitted WHILE daemon is stopped.
+    const script2 = "printf '\\033[>1u\\033[>5u'; i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[<1u'; echo one-left; sleep 0.5; printf '\\033[<1u'; echo down-pop; read y";
+    const a2 = host(shLauncher(script2), { holding: smallRing });
+    const t2 = await a2.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
+    const seen2: TerminalEvent[] = [];
+    a2.subscribe(t2.id, null, (e) => seen2.push(e));
+    await until(() => text(seen2).includes("one-left") && a2.keyContext(t2.id).kittyKeys);
+    a2.closeAll();
+    const saved2 = JSON.parse(readFileSync(join(dir, t2.id, "meta.json"), "utf8")) as { kitty?: number[] };
+    expect(saved2.kitty).toEqual([1]);
+    // Wait until the final pop runs while no daemon is attached (crosses `modesAt` inside the replayed ring!).
+    await new Promise((r) => setTimeout(r, 800));
+    const b2 = host(shLauncher("unused"), { holding: smallRing });
+    expect(await b2.restore()).toBe(1);
+    const after2: TerminalEvent[] = [];
+    b2.subscribe(t2.id, null, (e) => after2.push(e));
+    await until(() => text(after2).includes("down-pop"));
+    await until(() => !b2.keyContext(t2.id).kittyKeys);
+    expect(b2.keyContext(t2.id).kittyKeys).toBe(false);
+  });
 });
 
 describe.skipIf(!compiler)("the holder's own door", () => {
