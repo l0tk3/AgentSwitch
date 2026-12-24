@@ -686,21 +686,19 @@ private struct RoomListRow: View {
                     .foregroundStyle(fresh || current ? Look.ink : Look.ink2).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
                 if room.pinned, !room.desk {
-                    LookGlyph(glyph: "⊤", symbol: "pin.fill", size: 10).foregroundStyle(Look.faint).rotationEffect(.degrees(look.isClassic ? 45 : 0)).help("已置顶（右键取消）")
+                    LookGlyph(glyph: "⊤", symbol: "pin.fill", size: 10).foregroundStyle(Look.faint).rotationEffect(.degrees(look.isClassic ? 45 : 0)).fixedSize().help("已置顶（右键取消）")
                 }
-                if room.paused { Text("Paused").mono(11).foregroundStyle(Look.faint) }
-                // Someone in it is at work (user #269).
+                if room.paused { Text("Paused").mono(11).foregroundStyle(Look.faint).lineLimit(1).fixedSize() }
+                // Someone in it is at work (user #269, #5235): spinner only so narrow sidebars never wrap text vertically.
                 if room.working > 0, !room.paused {
-                    HStack(spacing: 3) {
-                        BrailleSpinner(size: 11)
-                        Text("工作中").font(.system(size: 11))
-                    }
-                    .foregroundStyle(Color.signal)
-                    .help(room.working == 1 ? "1 个成员正在工作" : "\(room.working) 个成员正在工作")
+                    BrailleSpinner(size: 11)
+                        .foregroundStyle(Color.signal)
+                        .fixedSize()
+                        .help(room.working == 1 ? "1 个成员正在工作" : "\(room.working) 个成员正在工作")
                 }
                 // Sessions went many rounds without the user (§7): the mark of what waits for you, where no count stands.
-                if room.rounds != nil, room.unread == 0, !room.paused { BlinkingSquare().help("会话之间已经往返多次，没有你参与。") }
-                if room.unread > 0 { count }
+                if room.rounds != nil, room.unread == 0, !room.paused { BlinkingSquare().fixedSize().help("会话之间已经往返多次，没有你参与。") }
+                if room.unread > 0 { count.fixedSize() }
             }
             .help(String(DispatchMarkdown.preview(room.lastLine(you: youWord)).characters))
             .frame(maxWidth: .infinity, alignment: .leading)
