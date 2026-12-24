@@ -203,6 +203,9 @@ jobs:
 
   ios-app:
     name: iOS · AgentSwitchKit, simulator build
+    # Checked on PRs and branch pushes (including main); skipped on v* tag releases so GitHub macos-26 runner
+    # contention does not block publishing Mac/Linux releases while iOS ships via TestFlight (#5456).
+    if: "!startsWith(github.ref, 'refs/tags/v')"
     runs-on: macos-26
     timeout-minutes: 40
     defaults:
@@ -271,7 +274,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [daemon, secret-gate, linux-runtime, mac-tests, mac-app, ios-app, android-app]
+    needs: [daemon, secret-gate, linux-runtime, mac-tests, mac-app, android-app]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -327,7 +330,7 @@ jobs:
             one without a build: `curl -fLO https://github.com/${{ github.repository }}/releases/latest/download/agentswitch-install.sh && bash agentswitch-install.sh`
           - SHA256SUMS.txt: SHA-256 checksums for all of them.
 
-          iOS simulator compilation is checked, but this release does not include an IPA or Android APK.
+          This release does not include an iOS IPA (distributed via TestFlight) or Android APK.
           Downloading or publishing this release does not update an existing installation automatically.
           NOTES
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
