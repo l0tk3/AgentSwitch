@@ -72,6 +72,8 @@ final class PaneRecord {
     private(set) var focusRequests = 0
     /// The reply's files (docs/terminal-v0.md §4): each stands in the text as its placeholder, where it was dropped.
     private(set) var draftFiles: [DraftFile] = []
+    /// Shared attachment reuse cache for avoiding redundant `/uploads` on repeat drags (`#5378`).
+    @ObservationIgnored var attachmentCache: TerminalAttachmentCache = .shared
     /// Placeholders to type at the box's caret, once.
     private(set) var insert: InsertRequest?
 
@@ -361,28 +363,41 @@ final class PaneRecord {
 
     /// The reply typed into the terminal as it is and entered, as the keyboard would; each file's path where its
     /// placeholder stands, as a terminal types a file dragged onto it (a picture's path is a picture to the agent).
+    private struct PendingUpload: Sendable {
+        let token: String
+        let name: String
+        let isImage: Bool
+        let path: String?
+        let pasted: DispatchUploadFile?
+    }
+
     func send() {
         guard canSend, let terminal else { return }
         let text = draft
         let files = draftFiles.filter { text.contains($0.token) }
         sending = true
-        let client = client
+        let client = client()
+        let cache = attachmentCache
+        let remote = client.isRemote
+        let pathFiles = files.filter { !remote || $0.onNode }.compactMap { file in file.path.map { TerminalReplyFile(token: file.token, path: $0) } }
+        let pending = files
+            .filter { (remote && !$0.onNode) || $0.path == nil }
+            .map { PendingUpload(token: $0.token, name: $0.name, isImage: $0.isImage, path: $0.path, pasted: $0.pasted) }
         Task { [weak self] in
             defer { self?.sending = false }
             do {
                 // On this Mac a file is named by its path; another node cannot read this Mac's disk, so there every
-                // file of this Mac's is sent, as a phone sends its own (docs/mesh-v0.md §5.2) — but one from that
+                // file of this Mac's is sent (reusing cached attachments when unchanged, #5378) — while one from that
                 // node's own Files column is named by its path there (docs/files-v0.md §4).
-                let remote = client().isRemote
-                var refs = files.filter { !remote || $0.onNode }.compactMap { file in file.path.map { TerminalReplyFile(token: file.token, path: $0) } }
-                // A picture off the clipboard has no path yet: the service keeps it with the terminal's files.
-                let sent = files.filter { (remote && !$0.onNode) || $0.path == nil }
-                if !sent.isEmpty {
-                    let staged = try await client().upload(try sent.map(Self.upload))
-                    guard staged.count == sent.count else { throw DaemonError.unreachable("文件未能送达") }
-                    refs += zip(sent, staged).map { TerminalReplyFile(token: $0.token, upload: $1.id) }
+                let uploadFiles: [TerminalUploadAttachment]
+                if pending.isEmpty {
+                    uploadFiles = []
+                } else {
+                    uploadFiles = try await Task.detached {
+                        try pending.map { TerminalUploadAttachment(token: $0.token, file: try Self.upload($0)) }
+                    }.value
                 }
-                try await client().typeIntoTerminal(id: terminal, text: text, files: refs)
+                try await client.typeIntoTerminalWithReuse(id: terminal, text: text, pathFiles: pathFiles, uploadFiles: uploadFiles, cache: cache)
                 guard let self else { return }
                 if self.draft == text { self.draft = ""; self.draftFiles = []; self.hinting?.cancel(); self.closeHints() }
                 self.suggestion = nil   // it was for the message before this one
@@ -531,7 +546,7 @@ final class PaneRecord {
 
     /// A reply's file as what is sent: the picture off the clipboard, or the file read from this Mac's disk (a folder
     /// cannot be sent).
-    private static func upload(_ file: DraftFile) throws -> DispatchUploadFile {
+    private nonisolated static func upload(_ file: PendingUpload) throws -> DispatchUploadFile {
         if let pasted = file.pasted { return pasted }
         guard let path = file.path else { throw DaemonError.unreachable("\(file.name) 无法读取") }
         var folder: ObjCBool = false

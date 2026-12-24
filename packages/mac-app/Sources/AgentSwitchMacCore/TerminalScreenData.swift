@@ -200,8 +200,35 @@ extension DaemonClient {
 
     /// Files staged with `upload` moved to the terminal's own folder of attachments and their paths pasted into it, not
     /// entered (a file dropped on a terminal; Claude Code turns a picture's path into [Image #n]).
-    public func attachToTerminal(id: String, uploads: [String]) async throws {
-        _ = try await call("POST", "/terminals/\(Self.segment(id))/attach", body: try JSONEncoder().encode(["uploads": uploads]))
+    @discardableResult
+    public func attachToTerminal(id: String, uploads: [String]) async throws -> TerminalAttachReply {
+        try await attachToTerminal(id: id, items: uploads.map { .upload($0) })
+    }
+
+    /// Files attached to a terminal (`POST /terminals/:id/attach`): sends legacy `{"uploads":[...]}` whenever all items
+    /// are fresh uploads (preserving compatibility with older daemons) and `{"items":[...]}` when any item reuses a
+    /// previously stored attachment (`#5378`).
+    @discardableResult
+    public func attachToTerminal(id: String, items: [TerminalAttachItem]) async throws -> TerminalAttachReply {
+        struct UploadsBody: Encodable { let uploads: [String] }
+        struct ItemsBody: Encodable { let items: [TerminalAttachItem] }
+        struct Missing: Decodable { let code: String?; let indices: [Int]? }
+        let payload: Data
+        let plainUploads: [String] = items.compactMap { if case .upload(let id) = $0 { return id } else { return nil } }
+        if plainUploads.count == items.count {
+            payload = try JSONEncoder().encode(UploadsBody(uploads: plainUploads))
+        } else {
+            payload = try JSONEncoder().encode(ItemsBody(items: items))
+        }
+        let data = try await call("POST", "/terminals/\(Self.segment(id))/attach", body: payload,
+                                  refused: { status, body in
+                                      guard status == 409,
+                                            let missing = try? JSONDecoder().decode(Missing.self, from: body),
+                                            missing.code == "attachment-missing",
+                                            let indices = missing.indices else { return nil }
+                                      return TerminalAttachmentMissingError.indices(indices, message: DaemonClient.errorMessage(body))
+                                  })
+        return (try? JSONDecoder().decode(TerminalAttachReply.self, from: data)) ?? TerminalAttachReply()
     }
 
     /// Named keys the service encodes as the program asked (Shift+Enter).

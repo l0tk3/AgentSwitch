@@ -1148,9 +1148,22 @@ extension DaemonClient {
     /// A reply typed as it is and entered, as the keyboard would (`POST /terminals/:id/input`, not sealed): the simple
     /// view's reply box. The sealed reply (`replyToTerminal`) is the lock's.
     /// `files`: each where its placeholder stands in `text` (docs/terminal-v0.md §4).
-    public func typeIntoTerminal(id: String, text: String, files: [TerminalReplyFile] = []) async throws {
+    /// Returns optional `files[]` echoed by daemons supporting attachment reuse (`#5378`); nil on older daemons.
+    @discardableResult
+    public func typeIntoTerminal(id: String, text: String, files: [TerminalReplyFile] = []) async throws -> [TerminalInputReplyFile]? {
         struct Body: Encodable { let text: String; let seal = false; let attachments: [TerminalReplyFile] }
-        _ = try await call("POST", "/terminals/\(Self.segment(id))/input", body: try JSONEncoder().encode(Body(text: text, attachments: files)))
+        struct Reply: Decodable { let files: [TerminalInputReplyFile]? }
+        struct Missing: Decodable { let code: String?; let tokens: [String]? }
+        let data = try await call("POST", "/terminals/\(Self.segment(id))/input",
+                                  body: try JSONEncoder().encode(Body(text: text, attachments: files)),
+                                  refused: { status, body in
+                                      guard status == 409,
+                                            let missing = try? JSONDecoder().decode(Missing.self, from: body),
+                                            missing.code == "attachment-missing",
+                                            let tokens = missing.tokens else { return nil }
+                                      return TerminalAttachmentMissingError.tokens(tokens, message: DaemonClient.errorMessage(body))
+                                  })
+        return (try? JSONDecoder().decode(Reply.self, from: data))?.files
     }
 
     /// The `n`-th step of the run of work `work`, whole. Nil when the service has none (an agent read coarsely, an older

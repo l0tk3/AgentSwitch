@@ -432,23 +432,24 @@ final class TerminalScreenController: NSObject {
 
     /// At most this many files a paste (`POST /terminals/:id/attach`).
     private static let attachMax = 10
+    /// Shared attachment reuse cache for avoiding redundant `/uploads` on repeat drags/pastes (`#5378`).
+    var attachmentCache: TerminalAttachmentCache = .shared
 
-    /// `files` staged on the terminal's node, then their paths pasted into it after what was typed before (the
-    /// service moves them to the terminal's own folder of attachments). The size is this window's, as a drop's.
+    /// `files` staged on the terminal's node (or reused from `attachmentCache` when already stored there, `#5378`),
+    /// then their paths pasted into it after what was typed before. The size is this window's, as a drop's.
     private func sendFiles(_ files: [DispatchUploadFile]) {
         guard let id else { return }
         userActed()
         if files.count > Self.attachMax { note("每次最多粘贴 \(Self.attachMax) 个文件，其余的没有发送") }
         let sent = Array(files.prefix(Self.attachMax))
         let c = client()
+        let cache = attachmentCache
         Task { [weak self] in
             do {
-                let staged = try await c.upload(sent)
+                let prepared = try await c.prepareTerminalAttachments(id: id, files: sent, cache: cache)
                 guard let self, self.id == id else { return }
-                guard staged.count == sent.count else { throw DaemonError.unreachable("文件未能送达") }
-                let uploads = staged.map { $0.id }
                 if let data = self.writes.drain() { self.inOrder { try await $0.writeTerminal(id: id, data: data) } }
-                self.inOrder({ try await $0.attachToTerminal(id: id, uploads: uploads) }, failed: { [weak self] error in
+                self.inOrder({ _ in try await c.finishTerminalAttach(id: id, prepared: prepared, cache: cache) }, failed: { [weak self] error in
                     self?.note("文件未能粘贴：\((error as? DaemonError)?.reason ?? error.localizedDescription)")
                 })
             } catch {

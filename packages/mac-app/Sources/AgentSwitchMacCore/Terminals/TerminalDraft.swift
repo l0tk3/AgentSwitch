@@ -28,22 +28,32 @@ public enum TerminalDraft {
 }
 
 /// One file of a reply on the wire (`POST /terminals/:id/input` `attachments`): where it is on this Mac (`path`: a file
-/// dragged in is not copied), or what `POST /uploads` called it (`upload`: a picture off the clipboard, with no file
-/// behind it).
+/// dragged in is not copied), what `POST /uploads` called it (`upload`: a picture off the clipboard or a newly uploaded
+/// file), or a previously uploaded file reused by name and SHA-256 (`reused`, `#5378`). Mutually exclusive on the wire.
 public struct TerminalReplyFile: Encodable, Sendable, Hashable {
     public let token: String
     public let upload: String?
     public let path: String?
+    public let reused: TerminalReusedAttachment?
 
     public init(token: String, path: String) {
         self.token = token
         self.path = path
         upload = nil
+        reused = nil
     }
 
     public init(token: String, upload: String) {
         self.token = token
         self.upload = upload
+        path = nil
+        reused = nil
+    }
+
+    public init(token: String, reused: TerminalReusedAttachment) {
+        self.token = token
+        self.reused = reused
+        upload = nil
         path = nil
     }
 }
