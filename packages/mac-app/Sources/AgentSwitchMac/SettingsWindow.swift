@@ -340,7 +340,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 184, ideal: 204, max: 250)
+            .navigationSplitViewColumnWidth(min: 218, ideal: 226, max: 260)
             .toolbar(removing: .sidebarToggle)
         } detail: {
             VStack(spacing: 0) {
@@ -475,7 +475,7 @@ private struct PixelSettingsSidebar: View {
             }
             .scrollIndicators(.never)
         }
-        .frame(width: 204)
+        .frame(width: 226)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Look.deck)
     }
@@ -490,7 +490,7 @@ private struct PixelSettingsSidebarRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 PixelIconView(icon: tab.pixelIcon, color: current || hovering ? Look.ink : Look.ink2)
                     .frame(width: 14, alignment: .center)
                 Text(tab.title)
@@ -502,9 +502,10 @@ private struct PixelSettingsSidebarRow: View {
                     Text(verbatim: "[\(badge)]")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(Color.waiting)
+                        .fixedSize()
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .frame(height: 28)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(current ? Look.raised : hovering ? Look.hover : Color.clear)

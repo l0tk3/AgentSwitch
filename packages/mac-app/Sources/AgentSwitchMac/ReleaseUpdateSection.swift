@@ -27,32 +27,19 @@ struct ReleaseUpdateSection: View {
 
     var body: some View {
         Section {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("AgentSwitch \(current)")
-                    if let subtitle {
-                        Text(subtitle.text)
-                            .font(.caption)
-                            .foregroundStyle(subtitle.bad ? Color.red : Color.secondary)
-                            .lineLimit(2)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 10) {
+                    versionColumn.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 12)
+                    actionControls
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    versionColumn
+                    HStack(spacing: 10) {
+                        Spacer(minLength: 0)
+                        actionControls
                     }
                 }
-                Spacer(minLength: 12)
-                PixelSettingsLink(title: "View Releases…", destination: ReleaseCheck.releasesURL)
-                if state?.phase == "ready", let staged = state?.staged {
-                    if look.isClassic {
-                        Button("Install \(staged)…") { confirm = true }.disabled(busy || installing)
-                    } else {
-                        Button("Install \(staged)…") { confirm = true }
-                            .buttonStyle(PixelSettingsButtonStyle(prominent: true))
-                            .disabled(busy || installing)
-                    }
-                } else if let version = state?.available, state?.supported == true, !["ready", "installing"].contains(state?.phase ?? "") {
-                    Button(downloading ? "Downloading…" : "Download") { releases.prepare(version) }
-                        .disabled(busy || downloading || installing)
-                }
-                Button(busy && state?.phase != "ready" ? "Checking…" : "Check for Updates") { releases.check() }
-                    .disabled(busy || downloading || installing)
             }
             .padding(.vertical, 2)
             if let built = model.stagedUpdate {
@@ -74,6 +61,42 @@ struct ReleaseUpdateSection: View {
         }
         // Downloading, the app's model follows it every two seconds.
         .task { await releases.refresh() }
+    }
+
+    private var versionColumn: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("AgentSwitch \(current)").lineLimit(1)
+            if let subtitle {
+                Text(subtitle.text)
+                    .font(.caption)
+                    .foregroundStyle(subtitle.bad ? Color.red : Color.secondary)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionControls: some View {
+        HStack(spacing: 8) {
+            PixelSettingsLink(title: "View Releases…", destination: ReleaseCheck.releasesURL).fixedSize()
+            if state?.phase == "ready", let staged = state?.staged {
+                if look.isClassic {
+                    Button("Install \(staged)…") { confirm = true }.disabled(busy || installing).fixedSize()
+                } else {
+                    Button("Install \(staged)…") { confirm = true }
+                        .buttonStyle(PixelSettingsButtonStyle(prominent: true))
+                        .disabled(busy || installing)
+                        .fixedSize()
+                }
+            } else if let version = state?.available, state?.supported == true, !["ready", "installing"].contains(state?.phase ?? "") {
+                Button(downloading ? "Downloading…" : "Download") { releases.prepare(version) }
+                    .disabled(busy || downloading || installing)
+                    .fixedSize()
+            }
+            Button(busy && state?.phase != "ready" ? "Checking…" : "Check for Updates") { releases.check() }
+                .disabled(busy || downloading || installing)
+                .fixedSize()
+        }
     }
 
     /// Merged single subtitle line under `AgentSwitch <version>`: status/error + check timestamp (#5206).
