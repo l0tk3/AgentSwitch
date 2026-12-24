@@ -61,12 +61,38 @@ export const SERVICE: Record<ClashService, { readonly title: string; readonly ho
   // installs and change logs under x.ai.
   grok: { title: "Grok", host: "grok.com", group: "Grok", auto: "Grok自动选择", set: "as-grok", probe: "https://api.x.ai/",
     domains: ["DOMAIN-SUFFIX,x.ai", "DOMAIN-SUFFIX,grok.com"], own: /^(grok|xai|x\.ai)$/i },
-  // Antigravity CLI (1.5.17): its API (Cloud Code, Gemini, Vertex), its own sites and its updater; and Google's
-  // sign-in, which every Google service shares — with it here the sign-in leaves by the node the API does.
+  // Antigravity CLI (1.5.17+): its API (Cloud Code including `daily-cloudcode-pa`, regional `*-aiplatform`, sandbox
+  // endpoints, Gemini, Vertex), its own sites/updater, and Google's sign-in / eligibility hosts so nothing leaks to Manual (#5263).
   agy: { title: "Antigravity", host: "antigravity.google", group: "Antigravity", auto: "Antigravity自动选择", set: "as-agy", probe: "https://cloudcode-pa.googleapis.com/",
-    domains: ["DOMAIN-SUFFIX,antigravity.google", "DOMAIN-SUFFIX,antigravity.google.com", "DOMAIN-SUFFIX,cloudcode-pa.googleapis.com", "DOMAIN-SUFFIX,aicode.googleapis.com",
-      "DOMAIN-SUFFIX,businessaicode.googleapis.com", "DOMAIN-SUFFIX,generativelanguage.googleapis.com", "DOMAIN-SUFFIX,aiplatform.googleapis.com", "DOMAIN-SUFFIX,agentregistry.googleapis.com",
-      "DOMAIN-KEYWORD,antigravity-cli-auto-updater", "DOMAIN,accounts.google.com", "DOMAIN,oauth2.googleapis.com"], own: /^(antigravity|agy)$/i },
+    domains: [
+      "DOMAIN-KEYWORD,antigravity",
+      "DOMAIN-KEYWORD,cloudcode-pa",
+      "DOMAIN-KEYWORD,aiplatform.googleapis.com",
+      "DOMAIN-SUFFIX,antigravity.google",
+      "DOMAIN-SUFFIX,antigravity.google.com",
+      "DOMAIN-SUFFIX,cloudcode-pa.googleapis.com",
+      "DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com",
+      "DOMAIN-SUFFIX,aicode.googleapis.com",
+      "DOMAIN-SUFFIX,businessaicode.googleapis.com",
+      "DOMAIN-SUFFIX,autopush-aicode.sandbox.googleapis.com",
+      "DOMAIN-SUFFIX,preprod-aicode.sandbox.googleapis.com",
+      "DOMAIN-SUFFIX,staging-aicode.sandbox.googleapis.com",
+      "DOMAIN-SUFFIX,generativelanguage.googleapis.com",
+      "DOMAIN-SUFFIX,aiplatform.googleapis.com",
+      "DOMAIN-SUFFIX,agentregistry.googleapis.com",
+      "DOMAIN-SUFFIX,ai.google.dev",
+      "DOMAIN-SUFFIX,aistudio.google.com",
+      "DOMAIN-SUFFIX,alkalimakersuiteapplets.pa.googleapis.com",
+      "DOMAIN-KEYWORD,antigravity-cli-auto-updater",
+      "DOMAIN,accounts.google.com",
+      "DOMAIN,oauth2.googleapis.com",
+      "DOMAIN,oauth2.mtls.googleapis.com",
+      "DOMAIN,www.googleapis.com",
+      "DOMAIN,www.mtls.googleapis.com",
+      "DOMAIN,iamcredentials.googleapis.com",
+      "DOMAIN,sts.googleapis.com",
+      "DOMAIN,play.googleapis.com",
+    ], own: /^(antigravity|agy)$/i },
 };
 export const DIRECT_SET = "as-direct";
 /** The templates' rule sets: the domestic one in two — what a name alone decides, in front; what needs its address

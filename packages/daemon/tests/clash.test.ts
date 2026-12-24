@@ -795,6 +795,24 @@ describe("Clash Integration over HTTP", () => {
     expect(onView.groups.map((g: { name: string }) => g.name)).toContain("Media");
   });
 
+  it("routes all Antigravity API, sandbox, regional aiplatform and Google auth/eligibility hosts via as-agy (#5263)", () => {
+    const text = ruleSet("as-agy", { ...EMPTY_SETTINGS, agy: { nodes: ["🇺🇸 美国-01"] } }, []);
+    expect(text).not.toBeNull();
+    const payload = (parse(text!) as { payload: string[] }).payload;
+    expect(payload).toEqual(expect.arrayContaining([
+      "DOMAIN-KEYWORD,antigravity",
+      "DOMAIN-KEYWORD,cloudcode-pa",
+      "DOMAIN-KEYWORD,aiplatform.googleapis.com",
+      "DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com",
+      "DOMAIN-SUFFIX,cloudcode-pa.googleapis.com",
+      "DOMAIN-SUFFIX,ai.google.dev",
+      "DOMAIN-SUFFIX,aistudio.google.com",
+      "DOMAIN,oauth2.mtls.googleapis.com",
+      "DOMAIN,www.googleapis.com",
+      "DOMAIN,play.googleapis.com",
+    ]));
+  });
+
   it("fetches the subscription again when asked and when its interval has passed, and tells the core", async () => {
     const { call, calls, clash, asked, upstream, clock } = await served();
     await call("POST", "/clash/source", { link: LINK });
