@@ -5,6 +5,7 @@
  *  Every answer is plain text for an agent to read. A refusal says why, and is an answer too: the agent goes on. */
 
 import { statSync } from "node:fs";
+import { isRoomAttachmentDenied, type ProtectedPaths } from "../core/protected.js";
 import type { RoomDelivery } from "./delivery.js";
 import { leftIn, lifetimeOf } from "./lifetime.js";
 import { YOU } from "./names.js";
@@ -330,6 +331,8 @@ export class RoomKit {
     /** How many sessions a session may start (MAX_STARTED; the dispatch its own, 2026-11-24). */ readonly startLimit?: (terminal: string) => number;
     /** Where a member's browser tabs are, for the stage (rooms/stage.ts). */
     readonly stageSources?: StageSources;
+    /** Protected daemon paths no session may attach to a room message or spawn a terminal inside (#5237 C-1, H-5). */
+    readonly protected?: ProtectedPaths;
     /** More tools every terminal has, in a room or not (the password book's, vault/passwordTools.ts, user #865). */
     readonly extra?: { tools(): readonly KitTool[]; has(name: string): boolean; call(terminal: string, name: string, args: Record<string, unknown>): KitAnswer | Promise<KitAnswer> }; }) {}
 
@@ -880,6 +883,14 @@ export class RoomKit {
     const to = Array.isArray(args.to) ? args.to.filter((v): v is string => typeof v === "string") : [];
     const replyTo = int(args.reply_to);
     const files = Array.isArray(args.files) ? args.files.filter((v): v is string => typeof v === "string") : [];
+    if (this.o.protected) {
+      const folder = this.o.store.folderPath(room.id);
+      for (const f of files) {
+        if (isRoomAttachmentDenied(f, folder, this.o.protected)) {
+          throw new RoomError(403, "That path holds AgentSwitch's own data or credentials and cannot be attached.");
+        }
+      }
+    }
     const expects = args.expects === "none" || args.expects === "answer" ? args.expects : undefined;
     const task = int(args.task), topic = int(args.topic);
     const message = this.o.store.post(room.id, { from: seat.handle, text, to, files, ...(replyTo === undefined ? {} : { replyTo }), ...(expects ? { expects } : {}), ...(task === undefined ? {} : { task }), ...(topic === undefined ? {} : { topic, alsoRoom: args.also_room === true }) });

@@ -2,6 +2,7 @@
  *  daemon's config. "The model cannot edit its own guard rails" — a hard deny, never an approval. The terminals'
  *  PreToolUse floor enforces it (core/toolGuard.ts), OpenCode through static deny patterns (core/opencodeDeny.ts). */
 
+import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalPath, dataVolumeSpellings, isWithin, lineage } from "./paths.js";
@@ -58,8 +59,33 @@ export function defaultProtected(env: NodeJS.ProcessEnv = process.env): Protecte
     exempt: EXEMPT_UNDER_HOME.map((d) => canonicalPath(join(home, d))),
     // The local API's token too: an executor that read it could call the API to loosen its own approval policy. And the
     // profiles' folders: a Codex account profile keeps its ChatGPT sign-in there in a file (docs/profiles-v0.md §6.2).
-    readDenied: [gate, socket, join(home, BROWSER_PROFILES_DIR), join(home, BROWSER_STATE_DIR), join(home, "remote"), join(home, LOCAL_TOKEN_NAME), join(home, NODES_DIR), join(home, PROFILES_DIR), join(home, TERMINALS_DIR), join(home, VAULT_DIR)].map(canonicalPath),
+    // Include Clash settings/subscriptions, SQLite databases, and security configs under `$AGENTSWITCH_HOME` (#5237 H-3).
+    readDenied: [
+      gate, socket,
+      join(home, BROWSER_PROFILES_DIR), join(home, BROWSER_STATE_DIR), join(home, "remote"),
+      join(home, LOCAL_TOKEN_NAME), join(home, NODES_DIR), join(home, PROFILES_DIR),
+      join(home, TERMINALS_DIR), join(home, VAULT_DIR),
+      join(home, "clash"),
+      join(home, "agentswitch.db"), join(home, "agentswitch.db-wal"), join(home, "agentswitch.db-shm"),
+      join(home, "rooms.db"), join(home, "rooms.db-wal"), join(home, "rooms.db-shm"),
+      join(home, "assistant.db"), join(home, "routing.db"),
+      join(home, "mesh.json"), join(home, "terminals.json"), join(home, "trusted-folders.json"),
+      join(home, "push.json"), join(home, "workdir.json"), join(home, "dispatch-desk.json"),
+      join(home, "room-settings.json"), join(home, "agents.json"), join(home, "platform-memory.json"),
+    ].map(canonicalPath),
   };
+}
+
+/** True when `filePath` resolves inside AgentSwitch's protected roots or credential places, unless it genuinely lives
+ *  inside `roomFolder` (the room's own shared folder; symlinks escaping out of `roomFolder` are still caught). */
+export function isRoomAttachmentDenied(filePath: string, roomFolder: string, prot: ProtectedPaths): boolean {
+  let real: string;
+  try { real = canonicalPath(realpathSync.native(filePath)); } catch { real = canonicalPath(filePath); }
+  const chain = lineage(real);
+  const folder = canonicalPath(roomFolder);
+  if (isWithin(real, folder, chain)) return false;
+  const closed = [...(prot.readDenied ?? []), ...prot.roots];
+  return closed.some((r) => isWithin(real, r, chain));
 }
 
 /** Under `$AGENTSWITCH_HOME`: the vault (vault/key.ts `VAULT_DIR`). */

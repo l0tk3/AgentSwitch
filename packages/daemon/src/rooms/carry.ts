@@ -64,8 +64,9 @@ function portable(room: Room, avatarOf: (seat: Seat) => ReturnType<RoomStore["av
   return { ...rest, seats, claims: [], reads: {}, receipts: {} };
 }
 
-/** The room `id` as an archive. Refused when its folder and files together are more than `MAX_CARRIED`. */
-export function exportRoom(store: RoomStore, id: string, node: string, now: number = Date.now()): { readonly name: string; readonly bytes: Buffer } {
+/** The room `id` as an archive. Refused when its folder and files together are more than `MAX_CARRIED`.
+ *  `allowAttached`: optional predicate gating files referenced outside the room's own shared folder (#5237 C-1). */
+export function exportRoom(store: RoomStore, id: string, node: string, now: number = Date.now(), allowAttached?: (file: string) => boolean): { readonly name: string; readonly bytes: Buffer } {
   const room = store.get(id);
   const folder = store.folder(id);
   const messages = store.messages(id);
@@ -95,6 +96,7 @@ export function exportRoom(store: RoomStore, id: string, node: string, now: numb
   const attached: Record<string, string> = {};
   for (const m of messages) for (const file of m.files ?? []) {
     if (file.startsWith(folder + sep) || file in attached) continue;
+    if (allowAttached && !allowAttached(file)) continue;
     let stat;
     try { stat = lstatSync(file); } catch { continue; }
     if (!stat.isFile()) continue;
@@ -173,7 +175,11 @@ export function importRoom(store: RoomStore, archive: Uint8Array, now: number = 
   let missing = 0;
   const moved = kept.map((m): Message => {
     if (!m.files?.length) return m;
-    return { ...m, files: m.files.map((f) => { const now = where.get(f); if (!now) missing++; return now ?? f; }) };
+    // Never retain unmapped host paths from an untrusted archive: doing so would let a crafted zip register arbitrary
+    // local files as room attachments for later download or re-export (#5237 C-1).
+    const mapped = m.files.flatMap((f) => { const next = where.get(f); if (!next) { missing++; return []; } return [next]; });
+    const { files: _old, ...rest } = m;
+    return mapped.length ? { ...rest, files: mapped } : rest;
   });
 
   const lastSeq = Math.max(0, ...moved.map((m) => m.seq));

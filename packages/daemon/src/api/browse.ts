@@ -51,12 +51,16 @@ export class FileAudit {
   }
 }
 
-/** Who asks, as `files/browse.ts` takes it; "files-off" when it is a paired device and they may not read files. */
+/** Who asks, as `files/browse.ts` takes it; "files-off" when it is a paired device and they may not read files.
+ *  Paired devices are locked out of all `roots` (`$AGENTSWITCH_HOME`, gate home, daemon config) in addition to
+ *  `readDenied` so no internal database or config file can be read or overwritten remotely (#5237 H-3). */
 export function viewerFor(access: FileAccess, env: unknown): Viewer | "files-off" {
   const caller = remoteCaller(env);
   if (!caller) return { denied: access.denied, home: access.home, scope: null };
   const remote = access.remote();
-  return remote.on ? { denied: access.denied, home: access.home, scope: remote.scopeOf(caller.deviceId) } : "files-off";
+  if (!remote.on) return "files-off";
+  const denied = { ...access.denied, readDenied: [...(access.denied.readDenied ?? []), ...access.denied.roots] };
+  return { denied, home: access.home, scope: remote.scopeOf(caller.deviceId) };
 }
 
 const STATUS: Record<Refusal | "files-off" | "not-text" | "no-thumbnail" | "too-large", 400 | 403 | 404 | 413 | 415 | 416> = {

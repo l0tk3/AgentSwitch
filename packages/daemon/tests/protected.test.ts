@@ -73,7 +73,17 @@ describe("read-denied paths (2026-09-24)", () => {
   // read them. Before this, Claude's Read/Glob/Grep/LS were allowed everywhere.
   it("defaultProtected read-denies the gate home, the browser profiles, the shared browser's agent files and the remote listener's key", () => {
     const p = defaultProtected({ HOME: "/h", AGENTSWITCH_HOME: "/h/.as", SECRET_GATE_HOME: "/h/.sg" });
-    expect(p.readDenied).toEqual(["/h/.sg", join(GATE_PUBLIC_DIR, "gate.sock"), "/h/.as/browser-profiles", "/h/.as/browser", "/h/.as/remote", "/h/.as/local-token", "/h/.as/nodes", "/h/.as/profiles", "/h/.as/terminals", "/h/.as/vault"]);
+    expect(p.readDenied).toEqual([
+      "/h/.sg", join(GATE_PUBLIC_DIR, "gate.sock"), "/h/.as/browser-profiles", "/h/.as/browser", "/h/.as/remote",
+      "/h/.as/local-token", "/h/.as/nodes", "/h/.as/profiles", "/h/.as/terminals", "/h/.as/vault",
+      "/h/.as/clash",
+      "/h/.as/agentswitch.db", "/h/.as/agentswitch.db-wal", "/h/.as/agentswitch.db-shm",
+      "/h/.as/rooms.db", "/h/.as/rooms.db-wal", "/h/.as/rooms.db-shm",
+      "/h/.as/assistant.db", "/h/.as/routing.db",
+      "/h/.as/mesh.json", "/h/.as/terminals.json", "/h/.as/trusted-folders.json",
+      "/h/.as/push.json", "/h/.as/workdir.json", "/h/.as/dispatch-desk.json",
+      "/h/.as/room-settings.json", "/h/.as/agents.json", "/h/.as/platform-memory.json",
+    ]);
     // A held terminal's meta.json: its hook token answers for its profile's API key (terminal-v0 §10, 2026-10-31).
     expect(decideTool("Read", { file_path: "/h/.as/terminals/ab12/meta.json" }, "/w", new Set(), p).kind).toBe("deny");
     // The agents' session tokens and Playwright MCP's unredacted snapshots (docs/browser-v0.md §5 step 3).

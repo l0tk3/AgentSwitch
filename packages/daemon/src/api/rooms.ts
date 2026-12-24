@@ -6,10 +6,13 @@
  *  The screens ask again and again: every list is under a version of its content (`versionedJson`), so an unchanged
  *  room costs nothing. */
 
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename } from "node:path";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
+import { remoteCaller } from "../core/caller.js";
+import { canonicalPath, isWithin, lineage } from "../core/paths.js";
+import { isRoomAttachmentDenied } from "../core/protected.js";
 import { contentType } from "../files/names.js";
 import { readable } from "../files/browse.js";
 import { MAX_NAME, MAX_PUT, MAX_TEXT, MAX_TOPIC, RoomError, type Message, type Room, type Seat, type SeatSession, type SeatStats, type SeatWas } from "../rooms/store.js";
@@ -27,7 +30,7 @@ import { goesOnWith, isTypingOnlySayBlock, SAY_BLOCK_REASONS, type TerminalHost,
 import { asksTrust } from "../terminals/screenChoices.js";
 import { KIT_BROWSER_HARNESSES } from "../terminals/launch.js";
 import { profileModelLists } from "./profileModels.js";
-import { rangeOf } from "./browse.js";
+import { rangeOf, viewerFor } from "./browse.js";
 import { LIFETIME_MAX_MS, LIFETIME_MIN_MS } from "../rooms/lifetime.js";
 import { roomOrg } from "./roomOrg.js";
 import { closeSeat, dissolveRoom, owesHandoff } from "../rooms/kit.js";
@@ -376,7 +379,20 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   // stays as it is (user #330).
   app.get("/rooms/:id/export", (c) => {
     try {
-      const made = exportRoom(rooms, c.req.param("id"), deps.nodeName?.() ?? hostname());
+      const id = c.req.param("id");
+      const folder = rooms.folderPath(id);
+      const access = deps.fileAccess;
+      const caller = remoteCaller(c.env);
+      const remoteViewer = caller && access ? viewerFor(access, c.env) : null;
+      const allowAttached = (file: string): boolean => {
+        if (access && isRoomAttachmentDenied(file, folder, access.denied)) return false;
+        if (caller && access) {
+          if (remoteViewer === "files-off" || !remoteViewer) return false;
+          return readable(file, remoteViewer).ok;
+        }
+        return true;
+      };
+      const made = exportRoom(rooms, id, deps.nodeName?.() ?? hostname(), Date.now(), allowAttached);
       const ascii = made.name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
       return new Response(new Uint8Array(made.bytes), { status: 200, headers: {
         "content-type": "application/zip", "content-length": String(made.bytes.length), "cache-control": "no-store",
@@ -505,14 +521,51 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     return [...out];
   };
 
+  /** True when `path` resolves genuinely inside the room's own shared folder (not via a symlink escaping out). */
+  const inRoomFolder = (id: string, path: string): boolean => {
+    let real: string;
+    try { real = canonicalPath(realpathSync.native(path)); } catch { real = canonicalPath(path); }
+    return isWithin(real, canonicalPath(rooms.folderPath(id)), lineage(real));
+  };
+
+  /** Enforces `ProtectedPaths` on all external room file accesses and `FileScope`/`files-off` on remote callers (#5237 C-1). */
+  const checkExternalRoomFile = (id: string, path: string, env: unknown): void => {
+    if (inRoomFolder(id, path)) return;
+    const access = deps.fileAccess;
+    if (!access) return;
+    if (isRoomAttachmentDenied(path, rooms.folderPath(id), access.denied)) {
+      throw new RoomError(403, "这里存放 AgentSwitch 的凭据，不能打开");
+    }
+    if (remoteCaller(env)) {
+      const viewer = viewerFor(access, env);
+      if (viewer === "files-off") throw new RoomError(403, "当前节点未开启远程文件访问");
+      const got = readable(path, viewer);
+      if (!got.ok) {
+        if (got.error === "not-found") throw new RoomError(404, "这个文件已经不在了");
+        if (got.error === "folder") throw new RoomError(400, "不是文件");
+        throw new RoomError(403, got.error === "locked" ? "这里存放 AgentSwitch 的凭据，不能打开" : "没有权限访问这个文件");
+      }
+    }
+  };
+
   /** A file by its whole path: one a message came with, or one under a member's folder (docs/chatroom-v0.md §9.3) —
    *  as it really is (a link out of the folder is not followed out), and never one of AgentSwitch's credential places
    *  (the Files column's rule, files-v0 §7.3). */
-  const attachedOrMembers = (id: string, path: string): { readonly real: string; readonly size: number; readonly name: string } => {
-    try { return rooms.attachedAt(id, path); } catch (err) { if (!(err instanceof RoomError) || err.status !== 404) throw err; }
+  const attachedOrMembers = (id: string, path: string, env: unknown): { readonly real: string; readonly size: number; readonly name: string } => {
     const access = deps.fileAccess;
+    if (access && isRoomAttachmentDenied(path, rooms.folderPath(id), access.denied)) {
+      throw new RoomError(403, "这里存放 AgentSwitch 的凭据，不能打开");
+    }
+    try {
+      const got = rooms.attachedAt(id, path);
+      checkExternalRoomFile(id, got.real, env);
+      let real = got.real;
+      try { real = canonicalPath(realpathSync.native(got.real)); } catch { /* lstat succeeded */ }
+      return { ...got, real };
+    } catch (err) { if (!(err instanceof RoomError) || err.status !== 404) throw err; }
     const folders = access ? memberFolders(id) : [];
     if (!access || !folders.length) throw new RoomError(404, "房间里没有发过这个文件，它也不在成员的工作目录里");
+    checkExternalRoomFile(id, path, env);
     // AgentSwitch's own places are closed here whole (its home, the gate's, its config: `roots`), not only the
     // credentials the Files column locks: a member working in one does not open them to the room.
     const denied = { ...access.denied, readDenied: [...(access.denied.readDenied ?? []), ...access.denied.roots] };
@@ -532,7 +585,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       // A path from the folder; or, whole, one a message came with (wherever on the disk the sender had it).
       const path = c.req.query("path") ?? "";
       const id = c.req.param("id");
-      const file = path.startsWith("/") ? attachedOrMembers(id, path) : rooms.fileAt(id, path);
+      const file = path.startsWith("/") ? attachedOrMembers(id, path, c.env) : rooms.fileAt(id, path);
       // A part of it, as /files/content gives one (helper #1868: a Markdown file's preview reads up to its limit) — of
       // the file as it is once opened, and only as much of it as is there when read (review #1875: one cut short
       // meanwhile was given as "bytes 4-3/8").
@@ -889,9 +942,14 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const id = c.req.param("id");
       const said = cid === undefined ? null : rooms.sentAs(id, cid);
       if (said) return c.json({ message: said, receipts: rooms.get(id).receipts[said.seq] ?? {}, repeated: true }, 200);
-      // A file is named by where it is on this node; one that is not there is not sent.
-      const gone = (body.data.files ?? []).find((f) => !existsSync(f));
-      if (gone) return c.json({ error: `文件不存在：${gone}` }, 400);
+      // Reject protected paths before checking existence so there is neither exfiltration nor an existence oracle (#5237 C-1).
+      for (const f of body.data.files ?? []) {
+        if (deps.fileAccess && isRoomAttachmentDenied(f, rooms.folderPath(id), deps.fileAccess.denied)) {
+          return c.json({ error: "这里存放 AgentSwitch 的凭据，不能作为附件发送" }, 403);
+        }
+        if (!existsSync(f)) return c.json({ error: `文件不存在：${f}` }, 400);
+        checkExternalRoomFile(id, f, c.env);
+      }
       const message = rooms.post(id, { from: YOU, text: body.data.text, ...(body.data.files ? { files: body.data.files } : {}), ...(body.data.replyTo === undefined ? {} : { replyTo: body.data.replyTo }), ...(body.data.expects ? { expects: body.data.expects } : {}), ...(body.data.task === undefined ? {} : { task: body.data.task }), ...(body.data.topic === undefined ? {} : { topic: body.data.topic, alsoRoom: body.data.alsoRoom === true }), ...(cid === undefined ? {} : { cid }) });
       deps.roomsChanged?.(id);
       // A member at work is asked beside its turn through its own /btw, and says that answer here (§13). The message
