@@ -9,12 +9,51 @@ import Foundation
 public enum AppUpdate {
     public static let stagedDir = "next"
     public static let bundleName = "AgentSwitch.app"
+    public static let bundleIdentifier = "com.agentswitch.mac"
     public static let previousName = "prev-AgentSwitch.app"
     public static let failedName = "failed-AgentSwitch.app"
     public static let requestFile = "update-request.json"
     public static let resultFile = "update-result.json"
     /// Seconds the new bundle has to answer: first start of a new runtime, model discovery included.
     public static let healthWait = 150
+
+    /// Parsed metadata from `/usr/bin/codesign -dv --verbose=2` (H-6).
+    public struct BundleSignature: Equatable, Sendable {
+        public let identifier: String?
+        /// Non-nil when signed with a real Apple Developer team certificate (`TeamIdentifier` != `"not set"`).
+        public let teamIdentifier: String?
+        public let adhoc: Bool
+
+        public init(identifier: String?, teamIdentifier: String?, adhoc: Bool) {
+            self.identifier = identifier
+            self.teamIdentifier = teamIdentifier
+            self.adhoc = adhoc
+        }
+    }
+
+    public enum SignatureStatus: Equatable, Sendable {
+        case unsigned
+        case signed(BundleSignature)
+        case error(String)
+    }
+
+    /// Pluggable code-signature verifier: production runs `/usr/bin/codesign`, tests can simulate TeamID certs.
+    public struct CodeSignVerifier: Sendable {
+        public var inspect: @Sendable (URL) -> SignatureStatus
+        /// Returns `nil` when `codesign --verify --deep --strict` succeeds, or the failure detail otherwise.
+        public var verifyDeepStrict: @Sendable (URL) -> String?
+
+        public init(inspect: @escaping @Sendable (URL) -> SignatureStatus,
+                    verifyDeepStrict: @escaping @Sendable (URL) -> String?) {
+            self.inspect = inspect
+            self.verifyDeepStrict = verifyDeepStrict
+        }
+
+        public static let system = CodeSignVerifier(
+            inspect: { AppUpdate.inspectCodesign($0) },
+            verifyDeepStrict: { AppUpdate.verifyCodesign($0) }
+        )
+    }
 
     public static func staged(nextTo app: URL) -> URL {
         app.deletingLastPathComponent().appendingPathComponent(stagedDir).appendingPathComponent(bundleName)
@@ -81,12 +120,146 @@ public enum AppUpdate {
         }
     }
 
+    /// Validates `next/AgentSwitch.app` before swapping it in (H-6): must be a real directory (no symlink) with
+    /// `CFBundleIdentifier == com.agentswitch.mac`, and when the current app is signed, the staged bundle must pass
+    /// `codesign --verify --deep --strict`, carry the signed identifier `com.agentswitch.mac`, and match the current
+    /// app's signing trust (`TeamIdentifier` and non-adhoc status; signed builds reject unsigned/mismatched builds).
+    /// Returns `nil` when valid, or a user-facing rejection reason.
+    public static func stagedProblem(nextTo app: URL, verifier: CodeSignVerifier = .system) -> String? {
+        let fm = FileManager.default
+        let staged = staged(nextTo: app)
+        let stagedParent = staged.deletingLastPathComponent()
+        guard let parentAttrs = try? fm.attributesOfItem(atPath: stagedParent.path) else {
+            return "待安装的更新包不存在：\(staged.path)"
+        }
+        guard (parentAttrs[.type] as? FileAttributeType) == .typeDirectory else {
+            return "待安装的更新目录无效（拒绝符号链接或非目录）"
+        }
+        guard let attrs = try? fm.attributesOfItem(atPath: staged.path) else {
+            return "待安装的更新包不存在：\(staged.path)"
+        }
+        guard (attrs[.type] as? FileAttributeType) == .typeDirectory else {
+            return "待安装的更新包不是有效的应用目录（拒绝符号链接或非目录）"
+        }
+        guard isOurs(staged) else {
+            return "待安装的更新包不是 AgentSwitch（Bundle ID 不匹配）"
+        }
+
+        let currentStatus = verifier.inspect(app)
+        let stagedStatus = verifier.inspect(staged)
+
+        if case .error(let detail) = currentStatus {
+            return "无法校验当前应用代码签名：\(detail)"
+        }
+        if case .error(let detail) = stagedStatus {
+            return "无法校验更新包代码签名：\(detail)"
+        }
+
+        switch (currentStatus, stagedStatus) {
+        case (.signed(let cur), .unsigned):
+            _ = cur
+            return "当前应用已签名，拒绝安装未签名的更新包"
+        case (.signed(let cur), .signed(let next)):
+            if let verifyError = verifier.verifyDeepStrict(staged) {
+                return "更新包代码签名校验未通过：\(verifyError)"
+            }
+            guard next.identifier == bundleIdentifier else {
+                return "更新包签名标识（\(next.identifier ?? "空")）与 \(bundleIdentifier) 不一致"
+            }
+            if cur.adhoc {
+                guard next.adhoc else {
+                    let got = next.teamIdentifier ?? "未设置"
+                    return "更新包签名团队（\(got)）与当前应用（ad-hoc）不一致"
+                }
+            } else {
+                guard let expectedTeam = cur.teamIdentifier, !expectedTeam.isEmpty else {
+                    return "无法校验当前应用签名团队（TeamIdentifier 缺失）"
+                }
+                guard !next.adhoc, next.teamIdentifier == expectedTeam else {
+                    let got = next.teamIdentifier ?? (next.adhoc ? "ad-hoc" : "未设置")
+                    return "更新包签名团队（\(got)）与当前应用（\(expectedTeam)）不一致"
+                }
+            }
+            return nil
+        case (.unsigned, .signed(let next)):
+            if let verifyError = verifier.verifyDeepStrict(staged) {
+                return "更新包代码签名校验未通过：\(verifyError)"
+            }
+            guard next.identifier == bundleIdentifier else {
+                return "更新包签名标识（\(next.identifier ?? "空")）与 \(bundleIdentifier) 不一致"
+            }
+            return nil
+        case (.unsigned, .unsigned):
+            return nil
+        case (.error, _), (_, .error):
+            return "代码签名校验失败"
+        }
+    }
+
+    static func parseCodesignDisplay(status: Int32, output: String) -> SignatureStatus {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard status == 0 else {
+            if trimmed.localizedCaseInsensitiveContains("code object is not signed at all") {
+                return .unsigned
+            }
+            return .error(trimmed.isEmpty ? "codesign exited with \(status)" : trimmed)
+        }
+        var identifier: String?
+        var teamIdentifier: String?
+        var adhoc = false
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Identifier=") {
+                let value = String(line.dropFirst("Identifier=".count))
+                identifier = value.isEmpty ? nil : value
+            } else if line.hasPrefix("TeamIdentifier=") {
+                let value = String(line.dropFirst("TeamIdentifier=".count))
+                teamIdentifier = (value.isEmpty || value == "not set") ? nil : value
+            } else if line == "Signature=adhoc" {
+                adhoc = true
+            }
+        }
+        return .signed(BundleSignature(identifier: identifier, teamIdentifier: teamIdentifier, adhoc: adhoc))
+    }
+
+    private static func runCodesign(_ arguments: [String]) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    static func inspectCodesign(_ bundle: URL) -> SignatureStatus {
+        let (status, output) = runCodesign(["-dv", "--verbose=2", "--", bundle.path])
+        return parseCodesignDisplay(status: status, output: output)
+    }
+
+    static func verifyCodesign(_ bundle: URL) -> String? {
+        let (status, output) = runCodesign(["--verify", "--deep", "--strict", "--", bundle.path])
+        guard status != 0 else { return nil }
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "codesign verify exited with \(status)" : trimmed
+    }
+
     /// Moves the staged bundle in; the running one becomes prev-AgentSwitch.app (an older one there goes). Done by the
     /// running app itself: macOS lets it touch its folder, while a helper script left behind after the app quit was
     /// held by the privacy checks (2026-09-25). A failure half-way puts the running bundle back where it was.
     /// `proceed` is asked before each move: a step macOS held past the deadline must not go on to move bundles once the
     /// app has given up and started the old copy again.
-    public static func swapIn(app: URL, running: [URL], proceed: @Sendable () -> Bool = { true }) throws {
+    public static func swapIn(app: URL, running: [URL], verifier: CodeSignVerifier = .system, proceed: @Sendable () -> Bool = { true }) throws {
+        if let problem = stagedProblem(nextTo: app, verifier: verifier) {
+            throw CocoaError(.fileReadNoPermission, userInfo: [NSLocalizedDescriptionKey: problem])
+        }
         let fm = FileManager.default
         let dir = app.deletingLastPathComponent()
         let previous = dir.appendingPathComponent(previousName)
@@ -178,13 +351,18 @@ public enum AppUpdate {
         return nil
     }
 
-    /// An AgentSwitch bundle by its Info.plist (read afresh: `Bundle` keeps what it read of a path).
+    /// An AgentSwitch bundle by its Info.plist (read afresh: `Bundle` keeps what it read of a path; symlink rejected).
     static func isOurs(_ bundle: URL) -> Bool {
-        let plist = bundle.appendingPathComponent("Contents/Info.plist")
-        guard let data = try? Data(contentsOf: plist),
+        let fm = FileManager.default
+        guard (try? fm.attributesOfItem(atPath: bundle.path)[.type] as? FileAttributeType) == .typeDirectory else { return false }
+        let contents = bundle.appendingPathComponent("Contents")
+        guard (try? fm.attributesOfItem(atPath: contents.path)[.type] as? FileAttributeType) == .typeDirectory else { return false }
+        let plist = contents.appendingPathComponent("Info.plist")
+        guard (try? fm.attributesOfItem(atPath: plist.path)[.type] as? FileAttributeType) == .typeRegular,
+              let data = try? Data(contentsOf: plist),
               let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let id = info["CFBundleIdentifier"] as? String else { return false }
-        return id == "com.agentswitch.mac"
+        return id == bundleIdentifier
     }
 
     /// Which file a path is now (its device and inode), nil when there is none: a bundle moved in under a name is told

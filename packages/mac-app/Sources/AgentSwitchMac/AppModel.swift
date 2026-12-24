@@ -413,6 +413,13 @@ final class AppModel {
             writeUpdateResult(ok: false, reverted: false, from: from, to: staged, reason: problem)
             return
         }
+        // Verify staged bundle identity & code signature before stopping the running daemon/terminals (H-6).
+        let stageProblem = await Task.detached(priority: .userInitiated) { AppUpdate.stagedProblem(nextTo: app) }.value
+        if let problem = stageProblem {
+            errorMessage = problem
+            writeUpdateResult(ok: false, reverted: false, from: from, to: staged, reason: problem)
+            return
+        }
         if let problem = await AppUpdate.folderAccessProblem(app: app) {
             errorMessage = problem
             writeUpdateResult(ok: false, reverted: false, from: from, to: staged, reason: problem)

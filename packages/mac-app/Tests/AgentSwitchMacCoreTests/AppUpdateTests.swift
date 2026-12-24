@@ -263,6 +263,166 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertEqual(runtime.appBundle?.path, "/Apps/AgentSwitch.app")
         XCTAssertNil(RuntimeLayout(root: URL(fileURLWithPath: "/dev/runtime")).appBundle, "a development runtime has no bundle to update")
     }
+
+    // MARK: - H-6 bundle identity & code signature verification
+
+    private func executableBundle(_ path: String, bundleID: String = AppUpdate.bundleIdentifier, mark: String, adhocSign: Bool) throws -> URL {
+        let app = dir.appendingPathComponent(path)
+        let macOS = app.appendingPathComponent("Contents/MacOS")
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        let exe = macOS.appendingPathComponent("AgentSwitch")
+        try "#!/bin/sh\necho \(mark)\n".write(to: exe, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        let info = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": bundleID, "CFBundleExecutable": "AgentSwitch"],
+            format: .xml, options: 0
+        )
+        try info.write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try mark.write(to: app.appendingPathComponent("Contents/Resources-mark"), atomically: true, encoding: .utf8)
+        if adhocSign {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            p.arguments = ["--force", "--deep", "--sign", "-", "--identifier", bundleID, "--", app.path]
+            try p.run()
+            p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 0, "codesign ad-hoc fixture failed")
+        }
+        return app
+    }
+
+    func testSwapRejectsWrongBundleIDAndSymlinkStagedBundle() throws {
+        let app = try bundle("AgentSwitch.app", built: "2026-09-25T01:00:00Z", mark: "old")
+        // Wrong CFBundleIdentifier in staged Info.plist
+        let evil = dir.appendingPathComponent("next/AgentSwitch.app")
+        try FileManager.default.createDirectory(at: evil.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let info = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.evil.fake"], format: .xml, options: 0)
+        try info.write(to: evil.appendingPathComponent("Contents/Info.plist"))
+        XCTAssertThrowsError(try AppUpdate.swapIn(app: app, running: [])) { err in
+            XCTAssertTrue(err.localizedDescription.contains("Bundle ID"), err.localizedDescription)
+        }
+        XCTAssertEqual(mark("AgentSwitch.app"), "old")
+
+        // Symlink at next/AgentSwitch.app pointing to a valid bundle must also be rejected
+        try FileManager.default.removeItem(at: evil)
+        let target = try bundle("elsewhere/AgentSwitch.app", built: "2026-09-25T03:00:00Z", mark: "sym")
+        try FileManager.default.createSymbolicLink(at: evil, withDestinationURL: target)
+        XCTAssertThrowsError(try AppUpdate.swapIn(app: app, running: [])) { err in
+            XCTAssertTrue(err.localizedDescription.contains("符号链接"), err.localizedDescription)
+        }
+        XCTAssertEqual(mark("AgentSwitch.app"), "old")
+
+        // Symlink at next/ parent directory pointing to a valid folder must also be rejected
+        let nextDir = dir.appendingPathComponent("next")
+        try FileManager.default.removeItem(at: nextDir)
+        try FileManager.default.createSymbolicLink(at: nextDir, withDestinationURL: dir.appendingPathComponent("elsewhere"))
+        XCTAssertThrowsError(try AppUpdate.swapIn(app: app, running: [])) { err in
+            XCTAssertTrue(err.localizedDescription.contains("符号链接"), err.localizedDescription)
+        }
+        XCTAssertEqual(mark("AgentSwitch.app"), "old")
+    }
+
+    func testRealCodesignAllowsMatchingAdhocAndRejectsUnsignedOrTampered() throws {
+        let app = try executableBundle("AgentSwitch.app", mark: "old", adhocSign: true)
+
+        // Signed app rejects unsigned staged bundle
+        _ = try executableBundle("next/AgentSwitch.app", mark: "unsigned", adhocSign: false)
+        XCTAssertThrowsError(try AppUpdate.swapIn(app: app, running: [])) { err in
+            XCTAssertTrue(err.localizedDescription.contains("未签名"), err.localizedDescription)
+        }
+
+        // Signed app rejects tampered staged bundle (modified after signing -> codesign --verify --deep --strict fails)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("next/AgentSwitch.app"))
+        let tampered = try executableBundle("next/AgentSwitch.app", mark: "tampered", adhocSign: true)
+        try "injected".write(to: tampered.appendingPathComponent("Contents/Resources-mark"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try AppUpdate.swapIn(app: app, running: [])) { err in
+            XCTAssertTrue(err.localizedDescription.contains("签名校验未通过"), err.localizedDescription)
+        }
+
+        // Signed app accepts intact ad-hoc signed staged bundle with matching com.agentswitch.mac
+        try FileManager.default.removeItem(at: tampered)
+        _ = try executableBundle("next/AgentSwitch.app", mark: "new-valid", adhocSign: true)
+        try AppUpdate.swapIn(app: app, running: [])
+        XCTAssertEqual(try String(contentsOf: app.appendingPathComponent("Contents/Resources-mark"), encoding: .utf8), "new-valid")
+    }
+
+    func testTeamIdentifierPolicyEnforcesExactMatchAndFailsClosed() throws {
+        let app = try bundle("AgentSwitch.app", built: "2026-09-25T01:00:00Z", mark: "old")
+        let staged = try bundle("next/AgentSwitch.app", built: "2026-09-25T03:00:00Z", mark: "new")
+        let appPath = app.path
+        let stagedPath = staged.path
+
+        let teamA = AppUpdate.BundleSignature(identifier: AppUpdate.bundleIdentifier, teamIdentifier: "TEAMAAAAAA", adhoc: false)
+        let teamB = AppUpdate.BundleSignature(identifier: AppUpdate.bundleIdentifier, teamIdentifier: "TEAMBBBBBB", adhoc: false)
+        let adhoc = AppUpdate.BundleSignature(identifier: AppUpdate.bundleIdentifier, teamIdentifier: nil, adhoc: true)
+        let noTeam = AppUpdate.BundleSignature(identifier: AppUpdate.bundleIdentifier, teamIdentifier: nil, adhoc: false)
+        let wrongID = AppUpdate.BundleSignature(identifier: "com.evil.other", teamIdentifier: "TEAMAAAAAA", adhoc: false)
+
+        func makeVerifier(cur: AppUpdate.SignatureStatus, next: AppUpdate.SignatureStatus, verifyErr: String? = nil) -> AppUpdate.CodeSignVerifier {
+            AppUpdate.CodeSignVerifier(
+                inspect: { url in
+                    if url.path == appPath { return cur }
+                    if url.path == stagedPath { return next }
+                    return .error("unexpected path \(url.path)")
+                },
+                verifyDeepStrict: { _ in verifyErr }
+            )
+        }
+
+        // Different TeamIdentifier -> rejected
+        XCTAssertNotNil(AppUpdate.stagedProblem(nextTo: app, verifier: makeVerifier(cur: .signed(teamA), next: .signed(teamB))))
+        // Non-adhoc without TeamIdentifier on both sides must not match nil == nil -> rejected
+        XCTAssertNotNil(AppUpdate.stagedProblem(nextTo: app, verifier: makeVerifier(cur: .signed(noTeam), next: .signed(noTeam))))
+        // Downgrade from real TeamIdentifier to ad-hoc -> rejected
+        XCTAssertNotNil(AppUpdate.stagedProblem(nextTo: app, verifier: makeVerifier(cur: .signed(teamA), next: .signed(adhoc))))
+        // Downgrade from real TeamIdentifier to unsigned -> rejected
+        XCTAssertNotNil(AppUpdate.stagedProblem(nextTo: app, verifier: makeVerifier(cur: .signed(teamA), next: .unsigned)))
+        // Signed Identifier mismatch despite Info.plist matching -> rejected
+        XCTAssertNotNil(AppUpdate.stagedProblem(nextTo: app, verifier: makeVerifier(cur: .signed(teamA), next: .signed(wrongID))))
+        // Deep strict verify failure -> rejected
+        XCTAssertNotNil(AppUpdate.stagedProblem(nextTo: app, verifier: makeVerifier(cur: .signed(teamA), next: .signed(teamA), verifyErr: "a sealed resource is missing or invalid")))
+        // Codesign tool error on current or staged -> fail closed
+        XCTAssertNotNil(AppUpdate.stagedProblem(nextTo: app, verifier: makeVerifier(cur: .error("boom"), next: .signed(teamA))))
+        XCTAssertNotNil(AppUpdate.stagedProblem(nextTo: app, verifier: makeVerifier(cur: .signed(teamA), next: .error("boom"))))
+        // Matching TeamIdentifier + clean verify -> allowed, swapIn succeeds
+        let okVerifier = makeVerifier(cur: .signed(teamA), next: .signed(teamA))
+        XCTAssertNil(AppUpdate.stagedProblem(nextTo: app, verifier: okVerifier))
+        try AppUpdate.swapIn(app: app, running: [], verifier: okVerifier)
+        XCTAssertEqual(mark("AgentSwitch.app"), "new")
+    }
+
+    func testParseCodesignDisplayHandlesDeveloperIDAdhocUnsignedAndErrors() {
+        let devID = """
+        Executable=/Applications/AgentSwitch.app/Contents/MacOS/AgentSwitch
+        Identifier=com.agentswitch.mac
+        TeamIdentifier=ABC1234567
+        Authority=Developer ID Application: Example (ABC1234567)
+        """
+        XCTAssertEqual(
+            AppUpdate.parseCodesignDisplay(status: 0, output: devID),
+            .signed(.init(identifier: "com.agentswitch.mac", teamIdentifier: "ABC1234567", adhoc: false))
+        )
+
+        let adhocOut = """
+        Identifier=com.agentswitch.mac
+        Signature=adhoc
+        TeamIdentifier=not set
+        """
+        XCTAssertEqual(
+            AppUpdate.parseCodesignDisplay(status: 0, output: adhocOut),
+            .signed(.init(identifier: "com.agentswitch.mac", teamIdentifier: nil, adhoc: true))
+        )
+
+        XCTAssertEqual(
+            AppUpdate.parseCodesignDisplay(status: 1, output: "/tmp/Test.app: code object is not signed at all\n"),
+            .unsigned
+        )
+
+        if case .error(let msg) = AppUpdate.parseCodesignDisplay(status: 1, output: "No such file or directory") {
+            XCTAssertTrue(msg.contains("No such file"))
+        } else {
+            XCTFail("unexpected error output must fail closed as .error")
+        }
+    }
 }
 
 /// A `proceed` that says yes the first `yesFor` times it is asked, then no.
