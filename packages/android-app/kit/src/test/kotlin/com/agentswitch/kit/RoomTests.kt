@@ -180,6 +180,47 @@ class RoomTests {
         assertTrue(RoomText.isLong("长".repeat(800)))
     }
 
+    @Test
+    fun testRoomQuietDecodingAndExplicitNullPatch() = runTest {
+        // Older Daemon omits `quiet` -> decodes cleanly as null on both RoomInfo and RoomSummary.
+        assertNull(detail().room.quiet)
+        val decodedDetail = KitJson.decodeFromString(
+            RoomDetail.serializer(),
+            """{"room":{"id":"a","name":"登录","quiet":true},"seats":[],"messages":[]}""",
+        )
+        assertEquals(true, decodedDetail.room.quiet)
+        assertEquals(RoomQuiet.On, RoomQuiet.of(decodedDetail.room.quiet))
+
+        val decodedList = KitJson.decodeFromString(
+            RoomList.serializer(),
+            """{"rooms":[{"id":"a","name":"一","quiet":true},{"id":"b","name":"二","quiet":false},{"id":"c","name":"三"}]}""",
+        )
+        assertEquals(listOf(true, false, null), decodedList.rooms.map { it.quiet })
+        assertEquals(listOf(RoomQuiet.On, RoomQuiet.Off, RoomQuiet.Default), decodedList.rooms.map { RoomQuiet.of(it.quiet) })
+        assertEquals(listOf("Default", "On", "Off"), RoomQuiet.entries.map { it.label })
+
+        val transport = FakeTransport({ req, _ ->
+            """{"room":{"id":"a","name":"登录","paused":false}}""".toByteArray() to httpResponse(req.url)
+        })
+        val client = api(transport)
+
+        // Editing unrelated fields MUST NOT send `quiet`.
+        client.updateRoom("a", name = "新名", topic = "新主题")
+        assertEquals("""{"name":"新名","topic":"新主题"}""", String(transport.requests.last().body!!))
+        client.updateRoom("a", paused = true)
+        assertEquals("""{"paused":true}""", String(transport.requests.last().body!!))
+
+        // Tri-state override: On -> true, Off -> false, Default -> explicit JSON null!
+        client.updateRoom("a", quiet = RoomQuiet.On)
+        assertEquals("""{"quiet":true}""", String(transport.requests.last().body!!))
+        client.updateRoom("a", quiet = RoomQuiet.Off)
+        assertEquals("""{"quiet":false}""", String(transport.requests.last().body!!))
+        client.updateRoom("a", quiet = RoomQuiet.Default)
+        assertEquals("""{"quiet":null}""", String(transport.requests.last().body!!))
+        client.updateRoom("a", name = "登录", quiet = RoomQuiet.Default)
+        assertEquals("""{"name":"登录","quiet":null}""", String(transport.requests.last().body!!))
+    }
+
     fun testRoutesSendOnlyWhatIsNamedAndReadAnOldMacAsNoRooms() = runTest {
         val transport = FakeTransport({ req, _ ->
             when {

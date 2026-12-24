@@ -34,6 +34,12 @@ object ChristmasSchedule {
 
     /** Records an explicit theme choice from Settings › Appearance. */
     fun userChose(theme: AppTheme, store: ChristmasStore, now: ZonedDateTime = ZonedDateTime.now()) {
+        if (theme == AppTheme.Christmas) {
+            val previous = AppTheme.load(store.getString(AppTheme.key))
+            if (previous != AppTheme.Christmas) {
+                store.putString(lastNonHolidayKey, previous.rawValue)
+            }
+        }
         store.putString(AppTheme.key, theme.rawValue)
         if (theme != AppTheme.Christmas) {
             store.putString(lastNonHolidayKey, theme.rawValue)

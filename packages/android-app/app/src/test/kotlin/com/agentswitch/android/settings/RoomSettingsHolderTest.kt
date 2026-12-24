@@ -57,6 +57,10 @@ class RoomSettingsHolderTest {
         holder.set(Change.HoldForDraft(false), "A", write = { sent.add(Change.HoldForDraft(false)); on })
         yield()
         assertEquals(listOf<Change>(Change.HoldForDraft(false)), sent)
+        holder.set(Change.QuietMentions(true), "A", write = { sent.add(Change.QuietMentions(true)); on.copy(holdForDraft = false, quietMentions = true) })
+        until { holder.setting == null }
+        assertEquals(true, holder.settings?.quietMentions)
+        assertEquals(listOf<Change>(Change.HoldForDraft(false), Change.QuietMentions(true)), sent)
     }
 
     @Test

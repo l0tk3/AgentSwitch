@@ -38,8 +38,12 @@ internal fun LoadMacRooms() {
     // Read as the page comes and whenever the Mac (or its turn) changes.
     LaunchedEffect(mac, model.session, demo, screen) {
         if (demo && model.api == null) {
-            // `roomsettingsoff`: the switch off; `roomsettingsold`: a Mac without it.
-            holder.demo(RoomSettings(RoomSettings.SafeguardRewind.Stop, holdForDraft = when (screen) { "roomsettingsold" -> null; "roomsettingsoff" -> false; else -> true }))
+            // `roomsettingsoff`: the switches off; `roomsettingsold`: a Mac without Wait for Unsent Text.
+            holder.demo(RoomSettings(
+                RoomSettings.SafeguardRewind.Stop,
+                holdForDraft = when (screen) { "roomsettingsold" -> null; "roomsettingsoff" -> false; else -> true },
+                quietMentions = screen == "roomsettings",
+            ))
             return@LaunchedEffect
         }
         val api = model.api ?: return@LaunchedEffect
@@ -57,9 +61,7 @@ internal fun RoomsOnMacPage(open: (SettingsRoute) -> Unit) {
 
 /**
  * Settings › Rooms on Mac: the rooms' settings the Mac keeps for all its rooms (the iPhone's `RoomsSettingsSection`;
- * lead #2291, #4153) — when a member Claude's safeguard flagged goes back (user #2286), and whether messages wait while
- * an agent's input box holds text not sent (user #4150; only from a Mac that has it). Shown once read, or with what went
- * wrong reading them; not for a Mac before them.
+ * lead #2291, #4153, #5424) — Safeguard Rewind, Wait for Unsent Text, and global Reduce Interruptions default.
  */
 @Composable
 internal fun MacRoomsSection(open: (SettingsRoute) -> Unit) {
@@ -70,6 +72,7 @@ internal fun MacRoomsSection(open: (SettingsRoute) -> Unit) {
     if (holder.unsupported || (settings == null && holder.problem == null)) return
     val setting = holder.setting
     val hold = (setting as? RoomSettings.Change.HoldForDraft)?.on ?: settings?.holdForDraft
+    val quiet = (setting as? RoomSettings.Change.QuietMentions)?.on ?: settings?.quietMentions ?: false
     FormSection("Rooms on Mac", footer = hold?.let { RoomSettings.holdSays(it) }) {
         NavRow(
             "Safeguard Rewind", first = true, enabled = settings != null, monoValue = false,
@@ -78,6 +81,11 @@ internal fun MacRoomsSection(open: (SettingsRoute) -> Unit) {
         // Only from a Mac that has it (lead #4153).
         if (hold != null) ToggleRow(RoomSettings.holdWord, hold, enabled = setting == null) { on ->
             pick(model, RoomSettings.Change.HoldForDraft(on))
+        }
+    }
+    FormSection(footer = RoomSettings.quietSays(quiet)) {
+        ToggleRow(RoomSettings.quietWord, quiet, first = true, enabled = settings != null && setting == null) { on ->
+            pick(model, RoomSettings.Change.QuietMentions(on))
         }
         holder.problem?.let { NoteRow(it, color = Theme.failed) }
     }
@@ -93,6 +101,7 @@ private fun pick(model: AppModel, change: RoomSettings.Change) {
         holder.demo(when (change) {
             is RoomSettings.Change.Rewind -> now.copy(safeguardRewind = change.to)
             is RoomSettings.Change.HoldForDraft -> now.copy(holdForDraft = change.on)
+            is RoomSettings.Change.QuietMentions -> now.copy(quietMentions = change.on)
         })
         return
     }

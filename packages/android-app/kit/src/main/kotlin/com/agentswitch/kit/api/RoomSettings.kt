@@ -11,10 +11,15 @@ import kotlinx.serialization.json.booleanOrNull
 
 /**
  * `safeguardRewind`: a word this app does not know is the Mac's default (`stop`). `holdForDraft`: null from a Mac
- * before it — then there is no switch for it.
+ * before it — then there is no switch for it. `quietMentions`: global default for Reduce Interruptions in channels
+ * (#5424; defaults to `false` on older Macs that omit it).
  */
 @Serializable(with = RoomSettingsSerializer::class)
-data class RoomSettings(val safeguardRewind: SafeguardRewind = SafeguardRewind.Stop, val holdForDraft: Boolean? = null) {
+data class RoomSettings(
+    val safeguardRewind: SafeguardRewind = SafeguardRewind.Stop,
+    val holdForDraft: Boolean? = null,
+    val quietMentions: Boolean = false,
+) {
     /**
      * When a member Claude's safeguard flagged goes back to before the room's message it was answering: once the
      * safeguard has stopped its reply (`stop`, the Mac's default), or as soon as Claude Code falls back to another model
@@ -41,16 +46,19 @@ data class RoomSettings(val safeguardRewind: SafeguardRewind = SafeguardRewind.S
     sealed class Change {
         data class Rewind(val to: SafeguardRewind) : Change()
         data class HoldForDraft(val on: Boolean) : Change()
+        data class QuietMentions(val on: Boolean) : Change()
 
         internal val body: JsonObject get() = when (this) {
             is Rewind -> JsonObject(mapOf("safeguardRewind" to JsonPrimitive(to.raw)))
             is HoldForDraft -> JsonObject(mapOf("holdForDraft" to JsonPrimitive(on)))
+            is QuietMentions -> JsonObject(mapOf("quietMentions" to JsonPrimitive(on)))
         }
 
         /** Whether `settings` already are so (nothing to send). */
         fun isIn(settings: RoomSettings): Boolean = when (this) {
             is Rewind -> settings.safeguardRewind == to
             is HoldForDraft -> settings.holdForDraft == on
+            is QuietMentions -> settings.quietMentions == on
         }
     }
 
@@ -62,6 +70,14 @@ data class RoomSettings(val safeguardRewind: SafeguardRewind = SafeguardRewind.S
         fun holdSays(on: Boolean): String =
             if (on) "Messages wait while an agent's input box has text you haven't sent."
             else "Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them."
+
+        /** Reduce Interruptions (#5424). */
+        const val quietWord = "Reduce Interruptions"
+
+        /** Short description under the global Reduce Interruptions switch. */
+        fun quietSays(on: Boolean): String =
+            if (on) "Agents only @you for key decisions, blockers, or direct replies. Individual channels can override this."
+            else "Agents @you whenever they want your input. Turn on to limit @you to key decisions, blockers, or direct replies."
     }
 }
 
@@ -69,6 +85,7 @@ internal object RoomSettingsSerializer : ObjectReader<RoomSettings>("RoomSetting
     override fun read(o: JsonObject) = RoomSettings(
         safeguardRewind = RoomSettings.SafeguardRewind.of(o.lenientString("safeguardRewind")),
         holdForDraft = (o["holdForDraft"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull,
+        quietMentions = (o["quietMentions"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
     )
 }
 

@@ -135,6 +135,26 @@ class ChristmasScheduleTests {
     }
 
     @Test
+    fun upgradedDarkUserManuallyChoosingChristmasBeforeWindowRestoresDarkOnDec26() {
+        val store = MemoryStore()
+        // Simulate upgraded user from before Christmas feature: appTheme = "dark", no lastNonHolidayKey stored yet.
+        store.putString(AppTheme.key, AppTheme.Dark.rawValue)
+
+        // User manually tries Christmas before Dec 25 08:00: prior Dark theme is recorded in lastNonHolidayKey.
+        ChristmasSchedule.userChose(AppTheme.Christmas, store, at(2026, 12, 25, 1, 0, 0))
+        assertEquals("dark", store.getString(ChristmasSchedule.lastNonHolidayKey))
+        // Tapping Christmas again must NOT overwrite lastNonHolidayKey.
+        ChristmasSchedule.userChose(AppTheme.Christmas, store, at(2026, 12, 25, 2, 0, 0))
+        assertEquals("dark", store.getString(ChristmasSchedule.lastNonHolidayKey))
+
+        assertFalse(ChristmasSchedule.reconcile(store, at(2026, 12, 25, 8, 0, 0)))
+        assertEquals("dark", store.getString(ChristmasSchedule.savedThemeKey))
+
+        assertTrue(ChristmasSchedule.reconcile(store, at(2026, 12, 26, 0, 0, 0)))
+        assertEquals(AppTheme.Dark, AppTheme.load(store.getString(AppTheme.key)))
+    }
+
+    @Test
     fun nextYearTriggersFreshAutoSwitch() {
         val store = MemoryStore()
         ChristmasSchedule.userChose(AppTheme.System, store, at(2026, 12, 24, 12, 0))

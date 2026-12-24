@@ -308,6 +308,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             "roomtopiclist" -> topicList()
             "roomtopic" -> topic(3)
             "roomtopicbare" -> topic(5)
+            "roomedit" -> nav.present("roomedit:$id") { RoomEditSheet(model) }
         }
     }
 
@@ -383,7 +384,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         // Group 2: members, naming, pinning.
         addGroup(listOf(
             PixelBox.Action("Add Sessions…") { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add(id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { act { } }) } },
-            PixelBox.Action("Rename…") { nav.present("roomedit:$id") { RoomEditSheet(model) } },
+            PixelBox.Action("Channel Settings…") { nav.present("roomedit:$id") { RoomEditSheet(model) } },
             if (d.room.desk) null
             else if ((d.room.pinnedAt ?: app.rooms.rooms.firstOrNull { it.id == id }?.pinnedAt) != null) PixelBox.Action("Unpin Channel") { act { it.updateRoom(id, pinned = false); app.rooms.refresh(it) } }
             else PixelBox.Action("Pin Channel to Top") { act { it.updateRoom(id, pinned = true); app.rooms.refresh(it) } },

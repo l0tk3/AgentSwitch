@@ -485,12 +485,34 @@ object RoomFilePath {
     }
 }
 
+/** Per-channel override for Reduce Interruptions (#5424): `Default` follows global (`"quiet": null`), `On` (`true`), `Off` (`false`). */
+enum class RoomQuiet(val value: Boolean?) {
+    Default(null), On(true), Off(false);
+
+    val label: String
+        get() = when (this) {
+            Default -> "Default"
+            On -> "On"
+            Off -> "Off"
+        }
+
+    companion object {
+        fun of(quiet: Boolean?): RoomQuiet = when (quiet) {
+            null -> Default
+            true -> On
+            false -> Off
+        }
+    }
+}
+
 @Serializable
 data class RoomInfo(
     val id: String,
     val name: String = "",
     val topic: String = "",
     val paused: Boolean = false,
+    /** Per-channel Reduce Interruptions override (#5424): null follows Mac global default. */
+    val quiet: Boolean? = null,
     val createdAt: Long = 0,
     val lastSeq: Int = 0,
     val readSeq: Int = 0,
@@ -626,6 +648,8 @@ data class RoomSummary(
     val name: String = "",
     val topic: String = "",
     val paused: Boolean = false,
+    /** Per-channel Reduce Interruptions override (#5424): null follows Mac global default. */
+    val quiet: Boolean? = null,
     val createdAt: Long = 0,
     /** Seats taken, the user's among them. */
     val members: Int = 1,

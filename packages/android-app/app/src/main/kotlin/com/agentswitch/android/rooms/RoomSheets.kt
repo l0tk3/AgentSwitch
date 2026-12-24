@@ -59,12 +59,15 @@ import com.agentswitch.android.design.code
 import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
+import com.agentswitch.android.settings.LoadMacRooms
+import com.agentswitch.android.settings.Segmented
 import com.agentswitch.android.terminals.LookGlyph
 import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.android.terminals.TerminalStatusMark
 import com.agentswitch.kit.api.RoomClaim
+import com.agentswitch.kit.api.RoomQuiet
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomSessionSearch
 import com.agentswitch.kit.api.SeatCard
@@ -733,23 +736,45 @@ private fun RoomNameFields(name: String, onName: (String) -> Unit, topic: String
     }
 }
 
-/** A room's name and its topic. */
+/** A channel's name, topic, and per-channel Reduce Interruptions override (#5424). */
 @Composable
 fun RoomEditSheet(model: RoomPageModel) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf(model.detail?.room?.name ?: "") }
-    var topic by remember { mutableStateOf(model.detail?.room?.topic ?: "") }
+    LoadMacRooms()
+    val initialName = remember { model.detail?.room?.name ?: "" }
+    val initialTopic = remember { model.detail?.room?.topic ?: "" }
+    val initialQuiet = remember { RoomQuiet.of(model.detail?.room?.quiet) }
+    var name by remember { mutableStateOf(initialName) }
+    var topic by remember { mutableStateOf(initialTopic) }
+    var quiet by remember { mutableStateOf(initialQuiet) }
     var working by remember { mutableStateOf(false) }
+    val globalQuiet = app.roomSettings.settings?.quietMentions
+    val quietFooter = when (quiet) {
+        RoomQuiet.Default -> globalQuiet?.let {
+            "Follows this Mac's global setting (currently ${if (it) "On" else "Off"})."
+        } ?: "Follows this Mac's global Reduce Interruptions setting."
+        RoomQuiet.On -> "Agents only @you for key decisions, blockers, or direct replies in this channel."
+        RoomQuiet.Off -> "Agents @you normally in this channel, even when Reduce Interruptions is on globally."
+    }
     FormPage(
-        "Rename Room",
+        "Channel Settings",
         leading = { BarWord("Cancel", { nav.pop() }, color = agentInk) },
         trailing = {
             BarWord("Save", {
                 scope.launch {
+                    val nextName = name.trim().takeIf { it != initialName }
+                    val nextTopic = topic.trim().takeIf { it != initialTopic }
+                    val nextQuiet = quiet.takeIf { it != initialQuiet }
+                    if (nextName == null && nextTopic == null && nextQuiet == null) {
+                        nav.pop()
+                        return@launch
+                    }
                     working = true
-                    val done = model.run(app.api) { it.updateRoom(model.id, name = name.trim(), topic = topic.trim()) }
+                    val done = model.run(app.api) {
+                        it.updateRoom(model.id, name = nextName, topic = nextTopic, quiet = nextQuiet)
+                    }
                     working = false
                     if (done) nav.pop()
                 }
@@ -757,6 +782,12 @@ fun RoomEditSheet(model: RoomPageModel) {
         },
     ) {
         RoomNameFields(name, { name = it }, topic, { topic = it })
+        FormSection("Reduce Interruptions", footer = quietFooter) {
+            FormRow(first = true) {
+                val choices = RoomQuiet.entries
+                Segmented(choices.map { it.label }, choices.indexOf(quiet), { quiet = choices[it] })
+            }
+        }
         model.error?.let { Text(it, Modifier.padding(horizontal = Theme.Space.l, vertical = Theme.Space.m), color = Theme.failed, style = plain(13)) }
     }
 }
