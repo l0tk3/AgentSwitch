@@ -267,6 +267,15 @@ object DemoRooms {
         RoomAttentionItem(room = room, roomName = "登录", kind = "question", handle = "docs", seq = 5, text = "旧 cookie 逻辑已标成废弃，清单在共享文件夹的 `deprecations.md`。", at = ago(8)),
     )
 
+    /** Sample with >3 mentions (`roomsmany`, #5219) to verify urgent-first ordering and `Show N More` collapse. */
+    val manyAttention = listOf(
+        RoomAttentionItem(room = room, roomName = "登录", kind = "question", handle = "docs", seq = 5, text = "旧 cookie 逻辑已标成废弃，清单在 `deprecations.md`。", at = ago(8)),
+        RoomAttentionItem(room = room, roomName = "登录", kind = "blocked", task = 4, topic = 1, handle = "web", text = "联调：登录页接上真实接口：等刷新接口定下字段名", at = ago(20)),
+        RoomAttentionItem(room = room, roomName = "登录", kind = "permission", handle = "daemon", text = "Bash: npm test", at = ago(5)),
+        RoomAttentionItem(room = "cd34ef56ab", roomName = "文档整理", kind = "question", handle = "docs", seq = 12, text = "确认一下 **v1.5.34** 的发布说明是否保留旧链接", at = ago(14)),
+        RoomAttentionItem(room = desk, roomName = "调度台", kind = "question", handle = "dispatch", seq = 31, text = "是否现在切到下一个任务？", at = ago(3)),
+    )
+
     const val desk = "de5k000001"
 
     /** The dispatch desk (调度台): the user and the dispatch session; what the user says there is for it, no `@`. */

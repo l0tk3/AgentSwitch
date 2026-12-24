@@ -94,6 +94,7 @@ fun RoomsTab() {
     // Of the Mac it was held down on: another one chosen, its menu goes, and nothing of it reaches that one (review #4412).
     val api = model.api
     var held by remember(api) { mutableStateOf<RoomSummary?>(null) }
+    var mentionsExpanded by remember(api) { mutableStateOf(false) }
     fun pin(room: RoomSummary, on: Boolean) {
         if (api != null) scope.launch { store.pin(api, room.id, on)?.let { model.banner = it } }
     }
@@ -212,11 +213,22 @@ fun RoomsTab() {
                     val mentions = mentionsOf(store.attention.orEmpty(), rooms)
                     if (mentions.isNotEmpty()) {
                         item("g:mentions") { RoomGroupHead("Mentions", mentions.size, hot = true, folded = folds.mentions) { folds.mentions = !folds.mentions } }
-                        if (!folds.mentions) itemsIndexed(mentions, key = { _, m -> "m:${m.id}" }) { index, m ->
-                            MentionRow(m, index == mentions.size - 1, groupCard(index, mentions.size)) {
-                                val item = m.item
-                                if (item != null) open(item.room, RoomOpening(seq = item.seq, card = item.card, topic = item.topic))
-                                else open(m.room)
+                        if (!folds.mentions) {
+                            val slice = sliceMentions(mentions, mentionsExpanded)
+                            val totalRows = slice.shown.size + if (slice.toggleLabel != null) 1 else 0
+                            itemsIndexed(slice.shown, key = { _, m -> "m:${m.id}" }) { index, m ->
+                                MentionRow(m, index == totalRows - 1, groupCard(index, totalRows)) {
+                                    val item = m.item
+                                    if (item != null) open(item.room, RoomOpening(seq = item.seq, card = item.card, topic = item.topic))
+                                    else open(m.room)
+                                }
+                            }
+                            slice.toggleLabel?.let { label ->
+                                item("m:toggle") {
+                                    MentionsToggleRow(label, expanded = mentionsExpanded, groupCard(slice.shown.size, totalRows)) {
+                                        mentionsExpanded = !mentionsExpanded
+                                    }
+                                }
                             }
                         }
                     }
@@ -271,13 +283,34 @@ private class RoomFolds(private val settings: com.agentswitch.android.AppSetting
  *  user and nothing else waiting there. */
 internal data class Mention(val id: String, val room: String, val roomName: String, val line: String, val urgent: Boolean, val item: com.agentswitch.kit.api.RoomAttentionItem?)
 
+internal const val DEFAULT_VISIBLE_MENTIONS = 3
+
+internal data class MentionsSlice(
+    val shown: List<Mention>,
+    val hiddenCount: Int,
+    val toggleLabel: String?,
+)
+
+internal fun sliceMentions(
+    mentions: List<Mention>,
+    expanded: Boolean,
+    limit: Int = DEFAULT_VISIBLE_MENTIONS,
+): MentionsSlice {
+    if (mentions.size <= limit) return MentionsSlice(mentions, 0, null)
+    return if (expanded) {
+        MentionsSlice(mentions, 0, "Show Less")
+    } else {
+        MentionsSlice(mentions.take(limit), mentions.size - limit, "Show ${mentions.size - limit} More")
+    }
+}
+
 internal fun mentionsOf(all: List<com.agentswitch.kit.api.RoomAttentionItem>, rooms: List<RoomSummary>): List<Mention> {
     // The sessions talking among themselves is no word to the user (as the iPhone's and the Mac's).
     val attention = all.filter { it.kind != "rounds" }
     val waiting = attention.map { Mention("${it.room}:${it.kind}:${it.handle}:${it.task}:${it.seq}", it.room, it.roomName.ifEmpty { it.room }, it.line, it.urgent, it) }
     val held = attention.map { it.room }.toSet()
     val said = rooms.filter { it.forYou && it.unread > 0 && it.id !in held }.map { Mention("said|${it.id}", it.id, it.name, it.lastLine, false, null) }
-    return waiting + said
+    return (waiting + said).sortedByDescending { it.urgent }
 }
 
 /** Each group on a card that floats on the page: a grouped list's round card in the classic look, a deck with a frame
@@ -326,6 +359,31 @@ private fun MentionRow(m: Mention, last: Boolean, modifier: Modifier, open: () -
             }
         }
         if (!last) HairRule(Modifier.padding(start = 42.dp))
+    }
+}
+
+/** Bottom toggle row when `Mentions` has more than [DEFAULT_VISIBLE_MENTIONS] items (`Show N More` / `Show Less`; #5219). */
+@Composable
+private fun MentionsToggleRow(label: String, expanded: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val classic = LocalLook.current.isClassic
+    Row(
+        modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = Theme.Space.l, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            color = if (classic) Theme.signal else Theme.secondaryInk,
+            style = if (classic) plain(13, FontWeight.Medium) else mono(12),
+            maxLines = 1,
+        )
+        com.agentswitch.android.terminals.LookGlyph(
+            if (expanded) "▴" else "▾",
+            if (expanded) com.agentswitch.android.terminals.LookSymbol.ChevronUp else com.agentswitch.android.terminals.LookSymbol.ChevronDown,
+            color = if (classic) Theme.signal else Theme.secondaryInk,
+            size = 11,
+        )
     }
 }
 
