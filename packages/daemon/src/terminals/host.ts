@@ -445,6 +445,8 @@ export type TerminalHostOptions = {
   readonly fellBack?: (id: string) => void;
   /** Auto-skip Antigravity's proactive rating prompt by sending `0` (default true, user #5036/#5079). */
   readonly autoSkipAgyRating?: boolean;
+  /** Cooldown between auto-skip attempts for Antigravity's rating prompt before falling back to manual waiting (ms). */
+  readonly agyRatingRetryMs?: number;
   /** Antigravity: the latest error step of a conversation (sessions/agy.ts `agyErrors`), or null — how a turn that
    *  ended on an error is known, its status line saying `idle` all along. */
   readonly agyError?: (conversation: string) => { readonly at: number; readonly text: string } | null;
@@ -1401,10 +1403,13 @@ class Session {
   /** Main session is waiting on a terminal permission prompt (main `Notification(permission_prompt)`, timed-out main
    *  `PermissionRequest`, `PiWaiting`, or companion `waiting`). */
   mainPromptWait = false;
-  /** Antigravity CLI's bottom proactive rating prompt is currently replacing its input box (`agyRatingOnScreen`). */
+  /** Antigravity CLI's bottom proactive rating prompt is currently on screen (`agyRatingOnScreen`). */
+  agyRatingSeen = false;
+  /** True only when the rating prompt should surface `waiting` + manual Skip to the user (auto-skip off or exhausted, #5403). */
   agyRatingWait = false;
   agyRatingSkipTries = 0;
   agyRatingSkipAt = 0;
+  agyRatingTimer: NodeJS.Timeout | null = null;
   launches: { type: string; name: string; at: number }[] = [];
   /** How the last turn ended (assistant-v0 §4 "结果要提示"): the agent said it ended, or it failed (an API error the
    *  agent reported, the program exiting with an error). `line`: what to read — kept in memory only. */
@@ -1617,6 +1622,7 @@ export class TerminalHost {
       relayTimeoutMs: opts.relayTimeoutMs ?? DEFAULTS.relayTimeoutMs,
       autoRetry: opts.autoRetry ?? DEFAULTS.autoRetry,
       autoSkipAgyRating: opts.autoSkipAgyRating ?? true,
+      agyRatingRetryMs: opts.agyRatingRetryMs ?? 2_000,
       autoRetryDelayMs: opts.autoRetryDelayMs ?? DEFAULTS.autoRetryDelayMs,
       autoRetryStartMs: opts.autoRetryStartMs ?? DEFAULTS.autoRetryStartMs,
       agyErrorLookMs: opts.agyErrorLookMs ?? DEFAULTS.agyErrorLookMs,
@@ -3132,6 +3138,7 @@ export class TerminalHost {
     this.sessions.delete(id);
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
+    this.clearAgyRatingTimer(s);
     s.modesResumeQueue.length = 0;
     this.stopRelay(s, true);
     this.stopAutoRetry(s, true);
@@ -3159,8 +3166,9 @@ export class TerminalHost {
         this.persist(s);
         s.companion?.detach?.();
         for (const pid of [...s.pending.keys()]) this.settle(s, pid, null);
-        for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer]) if (t) clearTimeout(t);
+        for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
         s.modePersistTimer = null;
+        s.agyRatingTimer = null;
         s.modesResumeQueue.length = 0;
         this.stopRelay(s, true);
         this.stopAutoRetry(s, true);
@@ -3275,8 +3283,9 @@ export class TerminalHost {
    *  holder gone and forgets it), its companion's server is let go of, not stopped, and no failed turn is noted. */
   private lost(s: Session, replaced: boolean): void {
     console.error(`terminals: ${s.id} ${replaced ? "was taken up by a newer daemon" : "lost its holder"}; let go of here`);
-    for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer]) if (t) clearTimeout(t);
+    for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
     s.modePersistTimer = null;
+    s.agyRatingTimer = null;
     s.modesResumeQueue.length = 0;
     this.stopRelay(s, true);
     this.stopAutoRetry(s, true);
@@ -3297,6 +3306,7 @@ export class TerminalHost {
     if (s.killTimer) clearTimeout(s.killTimer);
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
+    this.clearAgyRatingTimer(s);
     s.exitCode = code;
     // Ending on an error by itself is a failed turn; one the service ended (close, quit) is not.
     if (code !== 0 && !s.killTimer) {
@@ -3711,9 +3721,24 @@ export class TerminalHost {
   /** Re-triggers a screen look once `agyHolding` / `working` clears so an Antigravity rating box that appeared during
    *  the post-turn error-confirmation hold is auto-skipped rather than stranding the terminal in `waiting` (#5101). */
   private retryAgyRatingSkip(s: Session): void {
-    if (s.agyRatingWait && this.o.autoSkipAgyRating && s.mainStatus !== "working" && !s.agyHolding && !this.retryBusy(s)) {
+    if (s.agyRatingSeen && this.o.autoSkipAgyRating && s.mainStatus !== "working" && !s.agyHolding && !this.retryBusy(s)) {
       this.choiceLooks(s);
     }
+  }
+
+  private clearAgyRatingTimer(s: Session): void {
+    if (s.agyRatingTimer) { clearTimeout(s.agyRatingTimer); s.agyRatingTimer = null; }
+  }
+
+  private scheduleAgyRatingCheck(s: Session): void {
+    if (s.agyRatingTimer || s.status === "exited") return;
+    const remain = Math.max(10, this.o.agyRatingRetryMs - (this.o.now() - s.agyRatingSkipAt));
+    s.agyRatingTimer = setTimeout(() => {
+      s.agyRatingTimer = null;
+      if (!this.sessions.has(s.id) || s.status === "exited") return;
+      this.choiceLooks(s);
+    }, remain + 10);
+    s.agyRatingTimer.unref();
   }
 
   /** Hard cleanup on exit/remove/detach/session switch: cancels timers and in-flight companion retry without calling
@@ -4054,24 +4079,42 @@ export class TerminalHost {
         s.codexTurnStartError = null;
       }
       const rating = s.harness === "agy" && !s.acp && s.mainStatus !== "exited" && agyRatingOnScreen(this.screenAll(s), s.agyModel);
+      // While auto-skip is enabled and still handling the rating box (either waiting on agyHolding/retryBusy/working
+      // or within the 2 auto-skip attempts + cooldown), suppress `waiting` / `choices` so the user is not notified
+      // for a prompt the daemon clears automatically (#5403). Only fall back to manual `waiting` if auto-skip is
+      // disabled or both attempts fail after cooldown.
+      let notifyRating = false;
       if (rating) {
-        // Auto-skip agy's proactive rating prompt (`0` = Skip) when not mid-turn or waiting on late error check,
-        // capped at 2 attempts with a 2 s cooldown; if it still stands, fall back to `waiting` + manual Skip (#5036, #5079).
-        if (this.o.autoSkipAgyRating && s.mainStatus !== "working" && !s.agyHolding && !this.retryBusy(s) && s.agyRatingSkipTries < 2 && this.o.now() - s.agyRatingSkipAt >= 2_000) {
-          s.agyRatingSkipTries += 1;
-          s.agyRatingSkipAt = this.o.now();
-          try { this.typed(s, "0"); } catch { /* exited */ }
+        if (this.o.autoSkipAgyRating) {
+          const canTry = s.mainStatus !== "working" && !s.agyHolding && !this.retryBusy(s);
+          const elapsed = this.o.now() - s.agyRatingSkipAt;
+          if (canTry && s.agyRatingSkipTries < 2 && elapsed >= this.o.agyRatingRetryMs) {
+            s.agyRatingSkipTries += 1;
+            s.agyRatingSkipAt = this.o.now();
+            try { this.typed(s, "0"); } catch { /* exited */ }
+            this.scheduleAgyRatingCheck(s);
+          } else if (canTry && s.agyRatingSkipTries >= 2 && elapsed >= this.o.agyRatingRetryMs) {
+            notifyRating = true;
+          } else if (canTry) {
+            this.scheduleAgyRatingCheck(s);
+          }
+        } else {
+          notifyRating = true;
         }
       } else {
         s.agyRatingSkipTries = 0;
         s.agyRatingSkipAt = 0;
+        this.clearAgyRatingTimer(s);
       }
-      if (rating !== s.agyRatingWait) {
-        s.agyRatingWait = rating;
+      const wasSeen = s.agyRatingSeen;
+      s.agyRatingSeen = rating;
+      if (notifyRating !== s.agyRatingWait) {
+        s.agyRatingWait = notifyRating;
         this.syncStatus(s);
-        if (!rating && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
       }
-      const read = this.choicesNow(s);
+      if (wasSeen && !rating && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
+      const rawRead = this.choicesNow(s);
+      const read = rating && !notifyRating && rawRead && asksAgyRating(rawRead) ? null : rawRead;
       // Opened by the person at its screen: where none stood, it came up right after they entered one of its commands
       // (`/model`) while it was not at work, or took a row of one they opened (Codex's models, then how hard the one
       // taken thinks), and nothing else was sent it since. One that stands keeps whose it is as its selection moves or
@@ -4263,9 +4306,11 @@ export class TerminalHost {
     if (prev === "working" && next !== "working") this.titleForgets(s);
     if (next === "exited") {
       s.mainPromptWait = false;
+      s.agyRatingSeen = false;
       s.agyRatingWait = false;
       s.agyRatingSkipTries = 0;
       s.agyRatingSkipAt = 0;
+      this.clearAgyRatingTimer(s);
       s.subagentWaits.clear();
       s.activity = null; s.compactFrom = null; this.progressed(s, null); this.writes(s, null);
       this.retries(s, null);
@@ -4281,9 +4326,11 @@ export class TerminalHost {
       this.retryAgyRatingSkip(s);
     } else if (next === "working") {
       s.mainPromptWait = false;
+      s.agyRatingSeen = false;
       s.agyRatingWait = false;
       s.agyRatingSkipTries = 0;
       s.agyRatingSkipAt = 0;
+      this.clearAgyRatingTimer(s);
       if (prev !== "working") {
         // If a previous agy turn ended cleanly and was waiting on its second error look, settle that look BEFORE
         // incrementing `s.turnSeq` (and before `cancelAutoRetry` releases `agyHolding`), so settling records the

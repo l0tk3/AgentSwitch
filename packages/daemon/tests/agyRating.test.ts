@@ -170,17 +170,26 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
     const agySeat = store.seat(room.id, { terminal: agy.id, was: { agent: "agy", name: "agy", cwd: tmpdir(), model: null, profile: null } });
 
     await host.hook(agy.id, hookTokenOf(host, agy.id), { event: AGY_STATUS_EVENT, payload: { agent_state: "idle", at: Date.now() } });
+    let everWaited = false;
+    let everEmittedRatingChoice = false;
+    host.subscribe(agy.id, null, (e) => {
+      if (e.type === "status" && e.status === "waiting") everWaited = true;
+      if (e.type === "choices" && e.choices?.title === "agy 在请你打分") everEmittedRatingChoice = true;
+    });
     host.write(agy.id, "agy-rating\r");
-    // Daemon automatically sends `0`, closing the rating box and returning to idle without human clicks.
+    // Daemon automatically sends `0`, closing the rating box and returning to idle without alerting the user (#5403).
     await until(() => host.get(agy.id)!.status === "idle" && host.get(agy.id)!.choices === null && host.sayBlocked(agy.id) === null && outText(agyEvents).includes("[0] Skip"));
     expect(host.sayBlocked(agy.id)).toBeNull();
+    expect(everWaited).toBe(false);
+    expect(everEmittedRatingChoice).toBe(false);
+    expect(liveSnapshot(host, Date.now(), store).waiting).toBe(0);
 
     await kit.call(lead.id, "room_post", { text: "@agy 自动跳过后立刻送达" });
     await until(() => outText(agyEvents).includes("自动跳过后立刻送达"));
     expect(store.get(room.id)!.receipts[1]?.[agySeat.handle]).toBe("delivered");
   });
 
-  it("auto-skips rating box after post-turn agyHolding error-check window clears under default autoRetry (#5101)", async () => {
+  it("auto-skips rating box after post-turn agyHolding error-check window clears under default autoRetry without waiting alert (#5101, #5403)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "as-agy-rating-hold-"));
     closers.push(() => rmSync(dir, { recursive: true, force: true }));
     const host = new TerminalHost({
@@ -194,7 +203,13 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
 
     const agy = await host.spawn({ harness: "agy", cwd: tmpdir() });
     const agyEvents: TerminalEvent[] = [];
-    host.subscribe(agy.id, null, (e) => agyEvents.push(e));
+    let everWaited = false;
+    let everEmittedRatingChoice = false;
+    host.subscribe(agy.id, null, (e) => {
+      agyEvents.push(e);
+      if (e.type === "status" && e.status === "waiting") everWaited = true;
+      if (e.type === "choices" && e.choices?.title === "agy 在请你打分") everEmittedRatingChoice = true;
+    });
     await until(() => host.get(agy.id)!.title === "fake agent");
 
     const tok = hookTokenOf(host, agy.id);
@@ -204,9 +219,35 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
     await host.hook(agy.id, tok, { event: AGY_STATUS_EVENT, payload: { agent_state: "idle", conversation_id: sid, at: Date.now() + 1 } });
     // Rating prompt appears DURING the agyErrorLookMs hold window.
     host.write(agy.id, "agy-rating\r");
-    // Once agyHolding expires, daemon must re-run choiceLooks, send `0`, and return to idle with no rating box.
+    // Once agyHolding expires, daemon must re-run choiceLooks, send `0`, and return to idle with no waiting alert.
     await until(() => host.get(agy.id)!.status === "idle" && host.get(agy.id)!.choices === null && host.sayBlocked(agy.id) === null && outText(agyEvents).includes("[0] Skip"), 3000);
     expect(host.sayBlocked(agy.id)).toBeNull();
+    expect(everWaited).toBe(false);
+    expect(everEmittedRatingChoice).toBe(false);
+  });
+
+  it("falls back to waiting + manual Skip only after both auto-skip attempts fail and cooldown elapses (#5403)", async () => {
+    const stuckLauncher: Launcher = () => ({
+      file: "sh",
+      args: ["-c", "printf \" How's the CLI experience so far? Help us improve:\\r\\n [1] Good  [2] Fine  [3] Bad  [0] Skip\\r\\n? for shortcuts\\r\\n\"; stty -echo; read x; read y; read z"],
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TERM: "xterm-256color" },
+      hooks: false,
+    });
+    const host = new TerminalHost({ launcher: stuckLauncher, choiceLookMs: 20, agyRatingRetryMs: 60 });
+    closers.push(() => host.closeAll());
+
+    const agy = await host.spawn({ harness: "agy", cwd: tmpdir(), cols: 90, rows: 20 });
+    await until(() => host.screen(agy.id).rows.some((r) => r.includes("[0] Skip")));
+    await host.hook(agy.id, hookTokenOf(host, agy.id), { event: AGY_STATUS_EVENT, payload: { agent_state: "idle", at: Date.now() } });
+    // Initially stays non-waiting while auto-skip tries 1 & 2 run.
+    expect(host.get(agy.id)!.status).not.toBe("waiting");
+    // After 2 failed attempts + cooldown (~150ms), falls back to waiting + manual Skip.
+    await until(() => host.get(agy.id)!.status === "waiting" && host.get(agy.id)!.choices?.title === "agy 在请你打分", 2000);
+    expect(host.get(agy.id)!.choices).toEqual({
+      title: "agy 在请你打分",
+      options: [{ label: "跳过", key: "0" }],
+      selected: 0,
+    });
   });
 
   it("sets waiting + sayBlocked + single Skip choice when autoSkipAgyRating is off, and delivers via look() once user skips (#2962 ①②)", async () => {
