@@ -69,8 +69,8 @@ export class ModelGate {
     readonly store: RedactionStore;
     /** The rooms a terminal sits in now (their words are its too). */
     readonly roomsOf: (terminal: string) => readonly string[];
-    /** More values the model never sees: the password book's (passwords.ts). */
-    readonly more?: () => readonly string[];
+    /** More values the model never sees: the password book's (passwords.ts), scoped to the terminal's rooms (#5237 H-9a). */
+    readonly more?: (rooms: readonly string[]) => readonly string[];
     readonly log?: (line: string) => void;
     /** Tests: how a gateway is started. */
     readonly start?: (port: number, confdir: string) => ChildProcess;
@@ -162,7 +162,7 @@ export class ModelGate {
     const up = this.o.bin !== null && await this.ensure();
     if (!up) {
       const rooms = this.o.roomsOf(scope.terminal);
-      if (!this.o.store.pairs(scope.profile, rooms, this.o.more?.() ?? []).length && !this.o.store.patterns(scope.profile, rooms).length) return null;
+      if (!this.o.store.pairs(scope.profile, rooms, this.o.more?.(rooms) ?? []).length && !this.o.store.patterns(scope.profile, rooms).length) return null;
       throw new GateDown(this.o.bin === null ? "找不到 secret-gate 程序" : "它没有启动起来（见服务日志里的 model gate 一行）");
     }
     this.scopes.set(scope.terminal, scope);
@@ -195,7 +195,9 @@ export class ModelGate {
   /** What a terminal has replaced now (for its card, and the tests). */
   pairsOf(terminal: string): Pair[] {
     const s = this.scopes.get(terminal);
-    return s ? this.o.store.pairs(s.profile, this.o.roomsOf(terminal), this.o.more?.() ?? []) : [];
+    if (!s) return [];
+    const rooms = this.o.roomsOf(terminal);
+    return this.o.store.pairs(s.profile, rooms, this.o.more?.(rooms) ?? []);
   }
 
   private send(): void {
@@ -203,14 +205,14 @@ export class ModelGate {
     if (!child?.stdin || child.stdin.destroyed) return;
     const settings = this.o.store.settings();
     const scopes: Record<string, unknown> = {};
-    const more = this.o.more?.() ?? [];
     for (const [id, s] of this.scopes) {
       const own = hostOf(s.baseUrl);
+      const rooms = this.o.roomsOf(id);
       scopes[id] = {
         hosts: [...new Set([...MODEL_HOSTS, ...settings.hosts, ...(own && own !== "127.0.0.1" && own !== "localhost" ? [own] : [])])],
         upstream: s.upstream,
-        pairs: this.o.store.pairs(s.profile, this.o.roomsOf(id), more),
-        patterns: this.o.store.patterns(s.profile, this.o.roomsOf(id)),
+        pairs: this.o.store.pairs(s.profile, rooms, this.o.more?.(rooms) ?? []),
+        patterns: this.o.store.patterns(s.profile, rooms),
         // Written down when logs are on, and this terminal is one of those picked (none picked: every one).
         log: settings.log && (settings.logTerminals.length === 0 || settings.logTerminals.includes(id)),
       };

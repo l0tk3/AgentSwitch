@@ -6,10 +6,13 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+export type DeviceRole = "node" | "phone";
+
 export type Device = {
   readonly id: string;
   readonly name: string;
   readonly platform: string;
+  readonly role?: DeviceRole;
   readonly createdAt: number;
   readonly lastSeenAt: number | null;
   readonly revokedAt: number | null;
@@ -17,7 +20,7 @@ export type Device = {
 
 /** What pairing and the remote listener need of where devices are kept. */
 export type Devices = {
-  createDevice(input: { readonly name: string; readonly platform: string; readonly tokenHash: string }): Device;
+  createDevice(input: { readonly name: string; readonly platform: string; readonly tokenHash: string; readonly role?: DeviceRole }): Device;
   getDevice(id: string): Device | undefined;
   listDevices(): Device[];
   deviceTokenHashes(): { readonly id: string; readonly tokenHash: string }[];
@@ -27,7 +30,7 @@ export type Devices = {
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS devices (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, role TEXT, token_hash TEXT NOT NULL UNIQUE,
   created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked_at INTEGER
 );`;
 
@@ -42,12 +45,14 @@ export class DeviceStore implements Devices {
     this.db = new DatabaseSync(opts.dbPath);
     this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec(SCHEMA);
+    const cols = (this.db.prepare("PRAGMA table_info(devices)").all() as Row[]).map((r) => String(r.name));
+    if (!cols.includes("role")) this.db.exec("ALTER TABLE devices ADD COLUMN role TEXT");
     this.now = opts.now ?? Date.now;
   }
 
-  createDevice(input: { readonly name: string; readonly platform: string; readonly tokenHash: string }): Device {
+  createDevice(input: { readonly name: string; readonly platform: string; readonly tokenHash: string; readonly role?: DeviceRole }): Device {
     const id = randomUUID().slice(0, 8);
-    this.db.prepare("INSERT INTO devices (id, name, platform, token_hash, created_at) VALUES (?, ?, ?, ?, ?)").run(id, input.name, input.platform, input.tokenHash, this.now());
+    this.db.prepare("INSERT INTO devices (id, name, platform, role, token_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, input.name, input.platform, input.role ?? null, input.tokenHash, this.now());
     return this.getDevice(id)!;
   }
 
@@ -79,8 +84,9 @@ export class DeviceStore implements Devices {
 }
 
 function toDevice(r: Row): Device {
+  const role = r.role === "node" || r.role === "phone" ? r.role : undefined;
   return {
-    id: String(r.id), name: String(r.name), platform: String(r.platform), createdAt: Number(r.created_at),
+    id: String(r.id), name: String(r.name), platform: String(r.platform), ...(role ? { role } : {}), createdAt: Number(r.created_at),
     lastSeenAt: r.last_seen_at === null || r.last_seen_at === undefined ? null : Number(r.last_seen_at),
     revokedAt: r.revoked_at === null || r.revoked_at === undefined ? null : Number(r.revoked_at),
   };

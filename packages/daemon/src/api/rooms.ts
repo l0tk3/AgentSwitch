@@ -942,13 +942,13 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const id = c.req.param("id");
       const said = cid === undefined ? null : rooms.sentAs(id, cid);
       if (said) return c.json({ message: said, receipts: rooms.get(id).receipts[said.seq] ?? {}, repeated: true }, 200);
-      // Reject protected paths before checking existence so there is neither exfiltration nor an existence oracle (#5237 C-1).
+      // Reject protected and out-of-scope paths before checking existence so remote callers get no existence oracle (#5237 C-1).
       for (const f of body.data.files ?? []) {
         if (deps.fileAccess && isRoomAttachmentDenied(f, rooms.folderPath(id), deps.fileAccess.denied)) {
           return c.json({ error: "这里存放 AgentSwitch 的凭据，不能作为附件发送" }, 403);
         }
-        if (!existsSync(f)) return c.json({ error: `文件不存在：${f}` }, 400);
         checkExternalRoomFile(id, f, c.env);
+        if (!existsSync(f)) return c.json({ error: `文件不存在：${f}` }, 400);
       }
       const message = rooms.post(id, { from: YOU, text: body.data.text, ...(body.data.files ? { files: body.data.files } : {}), ...(body.data.replyTo === undefined ? {} : { replyTo: body.data.replyTo }), ...(body.data.expects ? { expects: body.data.expects } : {}), ...(body.data.task === undefined ? {} : { task: body.data.task }), ...(body.data.topic === undefined ? {} : { topic: body.data.topic, alsoRoom: body.data.alsoRoom === true }), ...(cid === undefined ? {} : { cid }) });
       deps.roomsChanged?.(id);

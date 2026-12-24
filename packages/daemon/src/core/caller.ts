@@ -5,11 +5,12 @@
 const REMOTE = Symbol("agentswitch.remoteCaller");
 
 /** `platform`: what the device said it is when it paired (`ios` for a phone; a node says `macos`, `linux`, `win32`:
- *  nodes/nodes.ts `nodePlatform`). */
-export type RemoteCaller = { readonly deviceId: string; readonly platform?: string };
+ *  nodes/nodes.ts `nodePlatform`). `role`: server-assigned role when paired (takes precedence over self-reported platform, #5237 H-2). */
+export type RemoteCaller = { readonly deviceId: string; readonly platform?: string; readonly role?: "node" | "phone" };
 
-/** A paired device that is another node, not a phone: what may set this node's replacement (api/redaction.ts). */
+/** A paired device that is another node, not a phone: what may set this node's replacement (api/redaction.ts) or manage agents. */
 export function fromNode(caller: RemoteCaller): boolean {
+  if (caller.role !== undefined) return caller.role === "node";
   return caller.platform === "macos" || caller.platform === "linux" || caller.platform === "win32";
 }
 

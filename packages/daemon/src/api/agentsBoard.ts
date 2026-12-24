@@ -5,7 +5,7 @@
 
 import type { Hono } from "hono";
 import { z } from "zod";
-import { remoteCaller } from "../core/caller.js";
+import { fromNode, remoteCaller } from "../core/caller.js";
 import { parseBody } from "./shared.js";
 
 /** A board is this old at most to be the app's of now (it hands one over every few seconds while it runs). */
@@ -61,6 +61,8 @@ export function mountAgentsBoard(app: Hono<any>, now: () => number = Date.now): 
   });
 
   app.post("/agents/actions", async (c) => {
+    const caller = remoteCaller(c.env);
+    if (caller && !fromNode(caller)) return c.json({ error: "仅允许已配对节点执行代理管理操作" }, 403);
     const body = await parseBody(c, Action);
     if (!body.ok) return c.json({ error: body.error }, 400);
     // Nobody is there to do it: said now, not found out by waiting.

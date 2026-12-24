@@ -32,6 +32,7 @@ export function vaultKey(home: string, env: NodeJS.ProcessEnv = process.env, fro
     delete env.AGENTSWITCH_VAULT_STDIN;
     const line = fromStdin();
     if (line && /^[0-9a-f]{64}$/i.test(line)) return { key: Buffer.from(line, "hex"), where: "keychain" };
+    throw new Error("AGENTSWITCH_VAULT_STDIN=1 was set, but no valid 64-hex vault key arrived on stdin");
   }
   const dir = join(home, VAULT_DIR);
   mkdirSync(dir, { recursive: true, mode: 0o700 });

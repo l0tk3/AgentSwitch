@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { execFile } from "node:child_process";
@@ -9,6 +9,41 @@ import { requestInstall } from "./appUpdate.js";
 
 const exec = promisify(execFile);
 const REPO = "l0tk3/AgentSwitch";
+export const EXPECTED_MAC_BUNDLE_ID = "com.agentswitch.mac";
+export const EXPECTED_MAC_TEAM_ID = "R2MPV5FXRL";
+
+/** Verifies `codesign -dv --verbose=2` stderr output matches expected bundle Identifier and TeamIdentifier (#5237 H-6). */
+export function verifyMacSignatureInfo(stderr: string, bundleId: string = EXPECTED_MAC_BUNDLE_ID, teamId: string = EXPECTED_MAC_TEAM_ID): boolean {
+  let id: string | null = null, team: string | null = null;
+  for (const raw of stderr.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith("Identifier=")) id = line.slice("Identifier=".length).trim();
+    else if (line.startsWith("TeamIdentifier=")) team = line.slice("TeamIdentifier=".length).trim();
+  }
+  return id === bundleId && team === teamId;
+}
+
+/** Validates `tar -tvzf` verbose listing: every symlink (`l`) or hardlink (`h`) must resolve within `runtime/` (#5237 H-6). */
+export function validateTarLinks(verboseOutput: string): boolean {
+  for (const line of verboseOutput.split(/\r?\n/)) {
+    if (!line) continue;
+    const type = line[0];
+    if (type !== "l" && type !== "h") continue;
+    const sep = type === "l" ? " -> " : " link to ";
+    const idx = line.lastIndexOf(sep);
+    if (idx < 0) return false;
+    const target = line.slice(idx + sep.length).trim();
+    if (!target || target.startsWith("/")) return false;
+    // Entry path sits immediately before ` -> ` / ` link to ` after the metadata columns; locate `runtime/` prefix.
+    const before = line.slice(0, idx);
+    const start = before.indexOf("runtime/");
+    if (start < 0) return false;
+    const entry = before.slice(start);
+    const resolved = type === "l" ? posix.normalize(posix.join(posix.dirname(entry), target)) : posix.normalize(target);
+    if (resolved !== "runtime" && !resolved.startsWith("runtime/")) return false;
+  }
+  return true;
+}
 export function releaseAsset(platform: string, arch: string): string | null {
   if (platform === "darwin" && arch === "arm64") return "AgentSwitch-mac-arm64.zip";
   if (platform === "linux" && ["arm64", "x64"].includes(arch)) return `agentswitch-runtime-linux-${arch === "arm64" ? "aarch64" : "x86_64"}.tar.gz`;
@@ -93,14 +128,22 @@ export class ReleaseUpdater {
     for await (const chunk of createReadStream(archive)) hash.update(chunk);
     if (hash.digest("hex") !== offer.digest) throw new Error("安装包 SHA-256 校验失败，未安装");
     if (this.app) {
+      const zipEntries = (await exec("/usr/bin/zipinfo", ["-1", archive], { maxBuffer: 32 * 1024 * 1024 })).stdout.split("\n").filter(Boolean);
+      if (!zipEntries.length || zipEntries.some((p) => p.startsWith("/") || p.split("/").includes(".."))) throw new Error("Mac 安装包目录无效");
       await exec("/usr/bin/ditto", ["-x", "-k", archive, unpack]);
       const app = join(unpack, "AgentSwitch.app");
+      const bundleId = (await exec("/usr/bin/defaults", ["read", join(app, "Contents", "Info"), "CFBundleIdentifier"])).stdout.trim();
+      if (bundleId !== EXPECTED_MAC_BUNDLE_ID) throw new Error("Mac 安装包 Bundle ID 不匹配");
       const version = (await exec("/usr/bin/defaults", ["read", join(app, "Contents", "Info"), "CFBundleShortVersionString"])).stdout.trim();
       if (version !== offer.version) throw new Error("Mac 安装包版本不匹配");
-      await exec("/usr/bin/codesign", ["--verify", "--deep", app]);
+      await exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
+      const sig = await exec("/usr/bin/codesign", ["-dv", "--verbose=2", app]);
+      if (!verifyMacSignatureInfo(sig.stderr, EXPECTED_MAC_BUNDLE_ID, EXPECTED_MAC_TEAM_ID)) throw new Error("Mac 安装包签名身份不匹配");
     } else {
       const entries = (await exec("tar", ["-tzf", archive], { maxBuffer: 32 * 1024 * 1024 })).stdout.split("\n").filter(Boolean);
-      if (entries.some((p) => p.startsWith("/") || p.split("/").includes("..") || !p.startsWith("runtime/"))) throw new Error("安装包目录无效");
+      if (!entries.length || entries.some((p) => p.startsWith("/") || p.split("/").includes("..") || !p.startsWith("runtime/"))) throw new Error("安装包目录无效");
+      const verbose = (await exec("tar", ["-tvzf", archive], { maxBuffer: 32 * 1024 * 1024 })).stdout;
+      if (!validateTarLinks(verbose)) throw new Error("安装包包含越界链接");
       await exec("tar", ["-xzf", archive, "-C", unpack], { maxBuffer: 1024 * 1024 });
       const pkg = JSON.parse(readFileSync(join(unpack, "runtime", "daemon", "package.json"), "utf8")) as { version?: string };
       if (pkg.version !== offer.version || !existsSync(join(unpack, "runtime", "node", "bin", "node"))) throw new Error("Linux 安装包版本或内容无效");
@@ -114,7 +157,7 @@ export class ReleaseUpdater {
     try {
     if (this.app) {
       const next = join(dirname(this.app), "next");
-      mkdirSync(next, { recursive: true });
+      mkdirSync(next, { recursive: true, mode: 0o700 });
       if (existsSync(join(next, "AgentSwitch.app"))) throw new Error("节点已有待安装的本地构建，请先处理它再安装 Release");
       const partial = join(next, "AgentSwitch.release.partial");
       rmSync(partial, { recursive: true, force: true });

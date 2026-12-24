@@ -10,10 +10,11 @@ function made() {
   let at = 1_000_000;
   const app = new Hono();
   mountAgentsBoard(app, () => at);
-  const remote = markRemote({}, { deviceId: "d1" } as never);
+  const remote = markRemote({}, { deviceId: "d1", platform: "macos" });
+  const phone = markRemote({}, { deviceId: "p1", platform: "ios" });
   const call = (method: string, path: string, body?: unknown, from: object = {}) =>
     app.request(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }, from);
-  return { call, remote, pass: (ms: number) => { at += ms; } };
+  return { call, remote, phone, pass: (ms: number) => { at += ms; } };
 }
 
 describe("a node's Agents page for another node's screen", () => {
@@ -43,9 +44,12 @@ describe("a node's Agents page for another node's screen", () => {
     expect(await (await call("GET", "/agents/actions")).json()).toEqual({ actions: [] });
   });
 
-  it("refuses what is not one of the page's buttons, and keeps the app's side to this Mac", async () => {
-    const { call, remote } = made();
+  it("refuses what is not one of the page's buttons, keeps the app's side to this Mac, and blocks phone callers from POST /agents/actions", async () => {
+    const { call, remote, phone } = made();
     await call("PUT", "/agents/board", { agents: [] });
+    // Paired phone cannot trigger CLI installs/updates/restarts (#5237 M-9)
+    expect((await call("POST", "/agents/actions", { kind: "update", agent: "codex" }, phone)).status).toBe(403);
+    expect((await call("POST", "/agents/actions", { kind: "restart" }, phone)).status).toBe(403);
     // The four agents by the names the Mac app sends, and Grok's and Antigravity's rows by theirs (agents-v0 §13).
     for (const agent of ["claude-code", "codex", "opencode", "pi"]) expect((await call("POST", "/agents/actions", { kind: "clean", agent }, remote)).status).toBe(202);
     for (const extra of ["grok", "agy"]) expect((await call("POST", "/agents/actions", { kind: "update", extra }, remote)).status).toBe(202);

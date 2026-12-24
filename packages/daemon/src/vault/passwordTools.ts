@@ -39,8 +39,8 @@ export const PASSWORD_TOOLS: readonly PasswordTool[] = [
 ];
 
 export class PasswordTools {
-  /** 2FA codes asked for: each is a replacement word until it expires. */
-  private readonly asked = new Map<string, number>();
+  /** 2FA codes asked for: each is a replacement word until it expires, scoped to global (`undefined`) or its room (#5237 H-9a). */
+  private readonly asked = new Map<string, { until: number; rooms: Set<string | undefined> }>();
 
   constructor(private readonly o: {
     readonly book: () => PasswordBook | null;
@@ -60,11 +60,15 @@ export class PasswordTools {
 
   has(name: string): boolean { return PASSWORD_TOOLS.some((t) => t.name === name); }
 
-  /** The 2FA codes that are replacement words now. */
-  codes(): string[] {
+  /** The 2FA codes that are replacement words now, optionally filtered to global + `rooms` (#5237 H-9a). */
+  codes(rooms?: readonly string[]): string[] {
     const now = this.o.now?.() ?? Date.now();
-    for (const [code, until] of this.asked) if (until <= now) this.asked.delete(code);
-    return [...this.asked.keys()];
+    const out: string[] = [];
+    for (const [code, entry] of this.asked) {
+      if (entry.until <= now) { this.asked.delete(code); continue; }
+      if (!rooms || entry.rooms.has(undefined) || rooms.some((r) => entry.rooms.has(r))) out.push(code);
+    }
+    return out;
   }
 
   call(terminal: string, name: string, args: Record<string, unknown>): PasswordAnswer {
@@ -77,7 +81,10 @@ export class PasswordTools {
       const code = book.codeFor(id, rooms);
       if (!code) return { text: `No entry ${id || "(none named)"} with a two-step code in the password book this terminal may see.`, isError: true };
       // A replacement word now, for long enough to be used; the gateway told before the placeholder is given.
-      this.asked.set(code.code, (this.o.now?.() ?? Date.now()) + CODE_KEPT_MS);
+      const until = (this.o.now?.() ?? Date.now()) + CODE_KEPT_MS;
+      const prev = this.asked.get(code.code);
+      if (prev) { prev.until = Math.max(prev.until, until); prev.rooms.add(code.room); }
+      else this.asked.set(code.code, { until, rooms: new Set([code.room]) });
       this.o.changed();
       const ref = this.o.placeholder(terminal, code.code);
       if (!ref) return { text: NOT_COVERED, isError: true };

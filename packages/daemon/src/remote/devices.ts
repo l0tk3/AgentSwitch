@@ -21,9 +21,9 @@ export function hashToken(token: string): string {
 }
 
 /** A new device row for a token; only the token's hash is stored. */
-export function registerDevice(store: Devices, input: { readonly name: string; readonly platform: string }, random?: (n: number) => Buffer): { readonly device: Device; readonly token: string } {
+export function registerDevice(store: Devices, input: { readonly name: string; readonly platform: string; readonly role?: Device["role"] | undefined }, random?: (n: number) => Buffer): { readonly device: Device; readonly token: string } {
   const token = newToken(random);
-  return { device: store.createDevice({ ...input, tokenHash: hashToken(token) }), token };
+  return { device: store.createDevice({ name: input.name, platform: input.platform, tokenHash: hashToken(token), ...(input.role ? { role: input.role } : {}) }), token };
 }
 
 /** The device an `Authorization: Bearer <token>` header belongs to, or null (no header, wrong token, revoked). Every

@@ -38,9 +38,11 @@ export function newCode(random: (n: number) => Buffer = randomBytes): string {
 
 export type Redeem = "ok" | "rejected" | "rate_limited";
 
-/** What a redeemed code was: the one on the screen (and whether this node takes the way back when one is offered), or
- *  a ticket this node sent with its own pairing of another node. */
-export type Taken = { readonly kind: "code"; readonly back: boolean } | { readonly kind: "ticket" };
+export type PairingRole = "phone" | "node";
+
+/** What a redeemed code was: the one on the screen (and whether this node takes the way back when one is offered, plus
+ *  optional server-bound role), or a ticket this node sent with its own pairing of another node. */
+export type Taken = { readonly kind: "code"; readonly back: boolean; readonly role?: PairingRole } | { readonly kind: "ticket" };
 
 export type PairingOptions = { readonly now?: () => number; readonly random?: (n: number) => Buffer };
 
@@ -49,7 +51,7 @@ export type PairingOptions = { readonly now?: () => number; readonly random?: (n
 export class PairingDesk {
   private readonly now: () => number;
   private readonly random: (n: number) => Buffer;
-  private active: { readonly raw: string; readonly expiresAt: number; readonly wrong: number; readonly back: boolean } | null = null;
+  private active: { readonly raw: string; readonly expiresAt: number; readonly wrong: number; readonly back: boolean; readonly role?: PairingRole } | null = null;
   /** Tickets for the way back, raw code → when it expires. */
   private readonly tickets = new Map<string, number>();
   private attempts = new Map<string, readonly number[]>();
@@ -59,11 +61,13 @@ export class PairingDesk {
     this.random = opts.random ?? randomBytes;
   }
 
-  /** `back: false`: whoever redeems this code is not used in return, whatever it offers. */
-  issue(opts: { readonly back?: boolean } = {}): PairingCode {
+  /** `back: false`: whoever redeems this code is not used in return, whatever it offers.
+   *  `role`: optional server-bound pairing role (`"phone"` forbids node privileges & `back`; `"node"` requires a node). */
+  issue(opts: { readonly back?: boolean; readonly role?: PairingRole } = {}): PairingCode {
     const raw = newCode(this.random);
     const expiresAt = this.now() + PAIRING_TTL_MS;
-    this.active = { raw, expiresAt, wrong: 0, back: opts.back ?? true };
+    const back = opts.role === "phone" ? false : (opts.back ?? true);
+    this.active = { raw, expiresAt, wrong: 0, back, ...(opts.role ? { role: opts.role } : {}) };
     return { code: formatCode(raw), expiresAt };
   }
 
@@ -116,7 +120,7 @@ export class PairingDesk {
     const active = this.active;
     if (!active || active.expiresAt <= now) { this.active = null; return null; }
     const match = given !== null && timingSafeEqual(Buffer.from(given), Buffer.from(active.raw));
-    if (match) { this.active = null; return { kind: "code", back: active.back }; }
+    if (match) { this.active = null; return { kind: "code", back: active.back, ...(active.role ? { role: active.role } : {}) }; }
     const wrong = active.wrong + 1;
     this.active = wrong >= MAX_WRONG_ATTEMPTS ? null : { ...active, wrong };
     return null;

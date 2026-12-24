@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -8,15 +8,23 @@ import { mountClash } from "../src/api/clash.js";
 import { mountRooms } from "../src/api/rooms.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import { ClashStore } from "../src/clash/store.js";
-import { markRemote } from "../src/core/caller.js";
+import { fromNode, markRemote } from "../src/core/caller.js";
 import { defaultProtected } from "../src/core/protected.js";
 import { readable } from "../src/files/browse.js";
+import { validateTarLinks, verifyMacSignatureInfo } from "../src/files/releaseUpdate.js";
+import { createRemoteApp } from "../src/remote/app.js";
+import { DeviceStore } from "../src/remote/deviceStore.js";
+import { Presence } from "../src/remote/devices.js";
+import { PairingDesk } from "../src/remote/pairing.js";
 import { importRoom } from "../src/rooms/carry.js";
 import { RoomDelivery } from "../src/rooms/delivery.js";
 import { RoomKit } from "../src/rooms/kit.js";
 import { RoomStore } from "../src/rooms/store.js";
 import { unzip, zip } from "../src/rooms/zip.js";
 import { agentLauncher } from "../src/terminals/launch.js";
+import { vaultKey } from "../src/vault/key.js";
+import { PasswordBook } from "../src/vault/passwords.js";
+import { PasswordTools } from "../src/vault/passwordTools.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -295,5 +303,114 @@ describe("Security Boundaries: H-4 (untrusted statusLine), H-5 (room_admin bound
     expect((await app.request("/clash/sub.yaml?k=expected-token-123456")).status).toBe(200);
     const remoteRes = await app.fetch(new Request("http://localhost/clash/sub.yaml?k=expected-token-123456"), markRemote({}, { deviceId: "p1", platform: "ios" }) as never);
     expect(remoteRes.status).toBe(404);
+  });
+});
+
+describe("Security Boundaries: H-2 (pairing role), H-6 (release sig/tar), H-9a (room password scope), L-1 (vault stdin fail-closed)", () => {
+  it("H-2: phone-scoped pairing code rejects forged macos platform and binds server-side role", async () => {
+    const { asHome } = sandbox();
+    const store = new DeviceStore({ dbPath: join(asHome, "devices.db") });
+    const pairing = new PairingDesk();
+    const remote = createRemoteApp({
+      store,
+      pairing,
+      presence: new Presence(),
+      gateKey: async () => null,
+      local: { fetch: () => new Response("ok") },
+      allowSource: () => true,
+      log: () => undefined,
+    });
+    try {
+      // Phone-only code rejects forged platform: "macos"
+      const phoneCode = pairing.issue({ role: "phone" });
+      const forged = await remote.request("/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: phoneCode.code, name: "EvilPhone", platform: "macos" }),
+      });
+      expect(forged.status).toBe(401);
+      expect(store.listDevices()).toHaveLength(0);
+
+      // Phone-only code accepts ios and persists role="phone"
+      const phoneCode2 = pairing.issue({ role: "phone" });
+      const okPhone = await remote.request("/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: phoneCode2.code, name: "MyPhone", platform: "ios" }),
+      });
+      expect(okPhone.status).toBe(200);
+      const savedPhone = store.listDevices()[0]!;
+      expect(savedPhone.role).toBe("phone");
+
+      // Server-bound role takes precedence over platform string in fromNode()
+      expect(fromNode({ deviceId: "x", platform: "macos", role: "phone" })).toBe(false);
+      expect(fromNode({ deviceId: "x", platform: "ios", role: "node" })).toBe(true);
+
+      // Node-only code rejects ios
+      const nodeCode = pairing.issue({ role: "node" });
+      const badNode = await remote.request("/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: nodeCode.code, name: "FakeNode", platform: "ios" }),
+      });
+      expect(badNode.status).toBe(401);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("H-6: verifyMacSignatureInfo requires exact bundle & team ID; validateTarLinks blocks escaping symlinks/hardlinks", () => {
+    expect(verifyMacSignatureInfo("Executable=/a/AgentSwitch\nIdentifier=com.agentswitch.mac\nTeamIdentifier=R2MPV5FXRL\n")).toBe(true);
+    expect(verifyMacSignatureInfo("Identifier=com.agentswitch.mac\nTeamIdentifier=EVIL123456\n")).toBe(false);
+    expect(verifyMacSignatureInfo("Identifier=com.evil.app\nTeamIdentifier=R2MPV5FXRL\n")).toBe(false);
+    expect(verifyMacSignatureInfo("Identifier=com.agentswitch.mac\nTeamIdentifier=not set\n")).toBe(false);
+
+    // Benign internal relative symlink (like Node's bin/npm) passes
+    expect(validateTarLinks("lrwxr-xr-x 0 root wheel 0 Jan 1 00:00 runtime/node/bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js\n")).toBe(true);
+    // Absolute symlink target rejected
+    expect(validateTarLinks("lrwxr-xr-x 0 root wheel 0 Jan 1 00:00 runtime/evil -> /etc/passwd\n")).toBe(false);
+    // Relative traversal escaping runtime/ rejected
+    expect(validateTarLinks("lrwxr-xr-x 0 root wheel 0 Jan 1 00:00 runtime/evil -> ../../.ssh/authorized_keys\n")).toBe(false);
+    // Hardlink escaping runtime/ rejected
+    expect(validateTarLinks("hrw-r--r-- 0 root wheel 0 Jan 1 00:00 runtime/h link to ../outside\n")).toBe(false);
+  });
+
+  it("H-9a: room-private passwords and 2FA codes stay isolated to terminals in that room", () => {
+    const { asHome } = sandbox();
+    const key = Buffer.alloc(32, 9);
+    const book = new PasswordBook(asHome, [key], () => 1_700_000_000_000);
+    book.add({ name: "Global", account: "g", password: "global-secret-password" });
+    const roomAEntry = book.add({ name: "RoomA", account: "a", password: "room-a-only-password", totp: "JBSWY3DPEHPK3PXP" }, "roomA");
+    book.add({ name: "RoomB", account: "b", password: "room-b-only-password" }, "roomB");
+
+    expect(book.words([])).toEqual(["global-secret-password"]);
+    expect(book.words(["roomA"]).sort()).toEqual(["global-secret-password", "room-a-only-password"]);
+    expect(book.words(["roomB"]).sort()).toEqual(["global-secret-password", "room-b-only-password"]);
+    expect(book.words(["roomB"])).not.toContain("room-a-only-password");
+
+    const tools = new PasswordTools({
+      book: () => book,
+      covers: () => true,
+      placeholder: (_t, v) => `REF(${v})`,
+      roomsOf: (t) => (t === "termA" ? ["roomA"] : ["roomB"]),
+      changed: () => undefined,
+      now: () => 1_700_000_000_000,
+    });
+    const ans = tools.call("termA", "password_code", { id: roomAEntry.id });
+    expect(ans.isError).toBeUndefined();
+    expect(tools.codes(["roomA"])).toHaveLength(1);
+    expect(tools.codes(["roomB"])).toHaveLength(0);
+    expect(tools.codes([])).toHaveLength(0);
+  });
+
+  it("L-1: vaultKey fails closed when AGENTSWITCH_VAULT_STDIN=1 and stdin yields no valid key", () => {
+    const { root } = sandbox();
+    const freshHome = join(root, "fresh-vault-home");
+    const env: NodeJS.ProcessEnv = { AGENTSWITCH_VAULT_STDIN: "1" };
+    expect(() => vaultKey(freshHome, env, () => null)).toThrow(/AGENTSWITCH_VAULT_STDIN/);
+    expect(existsSync(join(freshHome, "vault", "key"))).toBe(false);
+    const env2: NodeJS.ProcessEnv = { AGENTSWITCH_VAULT_STDIN: "1" };
+    expect(() => vaultKey(freshHome, env2, () => "not-a-hex-key")).toThrow(/AGENTSWITCH_VAULT_STDIN/);
+    expect(existsSync(join(freshHome, "vault", "key"))).toBe(false);
   });
 });

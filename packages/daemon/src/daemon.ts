@@ -483,7 +483,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // The password book for the agents (vault/passwordTools.ts, user #865): its placeholders are the gateway's own, a
   // 2FA code asked for a replacement word for a while.
   let passwordTools: PasswordTools | null = null;
-  const modelGate = vault ? new ModelGate({ home: cfg.home, bin: gateBin(), store: vault, roomsOf: (t) => rooms.roomsOf(t).map((x) => x.room.id), more: () => [...(passwords?.words() ?? []), ...(passwordTools?.codes() ?? [])], log: (line) => console.error(line) }) : null;
+  const modelGate = vault ? new ModelGate({ home: cfg.home, bin: gateBin(), store: vault, roomsOf: (t) => rooms.roomsOf(t).map((x) => x.room.id), more: (r) => [...(passwords?.words(r) ?? []), ...(passwordTools?.codes(r) ?? [])], log: (line) => console.error(line) }) : null;
   passwordTools = modelGate && passwords ? new PasswordTools({ book: () => passwords, covers: (t) => modelGate.covers(t), placeholder: (t, v) => modelGate.placeholderOf(t, v),
     roomsOf: (t) => rooms.roomsOf(t).map((x) => x.room.id), changed: () => modelGate.changed() }) : null;
   const roomPolicy = new RoomPolicy(cfg.home);

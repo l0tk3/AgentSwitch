@@ -33,8 +33,10 @@ export function mountRemoteAdmin<A extends Hono>(app: A, deps: RemoteAdminDeps):
     if (!remote) return c.json({ error: "remote access is off; start the daemon with AGENTSWITCH_REMOTE=1" }, 409);
     const [addresses, gate] = await Promise.all([remote.addresses(), remote.gateKey()]);
     // `{back: false}`: whoever redeems this code is not used in return (docs/mesh-v0.md §2.2); the default is both ways.
-    const asked = await c.req.json().catch(() => null) as { back?: unknown } | null;
-    const { code, expiresAt } = remote.pairing.issue({ back: asked?.back !== false });
+    // `{role: "phone" | "node"}`: optionally binds the pairing code to a specific device role (#5237 H-2).
+    const asked = await c.req.json().catch(() => null) as { back?: unknown; role?: unknown } | null;
+    const role = asked?.role === "phone" || asked?.role === "node" ? asked.role : undefined;
+    const { code, expiresAt } = remote.pairing.issue({ back: asked?.back !== false, ...(role ? { role } : {}) });
     const { payload, link } = pairPayload({ name: remote.name, port: remote.port, fp: remote.tls.fingerprint, code, lan: addresses.lan, tailnet: addresses.tailnet, gate });
     return c.json({ code, expiresAt, link, payload });
   });

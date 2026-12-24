@@ -319,14 +319,15 @@ export class PasswordBook {
   }
 
   /** An entry's current 2FA code, when it has a seed and is one `rooms` may see. */
-  codeFor(id: string, rooms: readonly string[]): { code: string; left: number } | null {
+  codeFor(id: string, rooms: readonly string[]): { code: string; left: number; room?: string } | null {
     const e = this.entries.find((x) => x.id === id && (x.room === undefined || rooms.includes(x.room)));
-    return e?.totp ? totpNow(e.totp, this.now()) : null;
+    return e?.totp ? { ...totpNow(e.totp, this.now()), ...(e.room ? { room: e.room } : {}) } : null;
   }
 
-  /** What the model never sees of the books, the rooms' own too: every password (four characters at least, a shorter one would hit plain
-   *  text). */
-  words(): string[] {
-    return [...new Set(this.entries.map((e) => e.password).filter((p) => p.length >= 4))];
+  /** What the model never sees of the books: global passwords plus (when `rooms` is given) only those of `rooms`, so
+   *  room-private passwords never enter another room's terminal redaction scope (#5237 H-9a). */
+  words(rooms?: readonly string[]): string[] {
+    const allowed = rooms ? this.entries.filter((e) => e.room === undefined || rooms.includes(e.room)) : this.entries;
+    return [...new Set(allowed.map((e) => e.password).filter((p) => p.length >= 4))];
   }
 }

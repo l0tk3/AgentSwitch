@@ -100,8 +100,18 @@ export function createRemoteApp(deps: RemoteAppDeps): Hono<Env> {
     const body = PairBody.safeParse(await c.req.json().catch(() => null));
     const taken = body.success ? deps.pairing.take(body.data.code) : null;
     if (!body.success || !taken) return c.json(PAIR_FAILED, 401);
-    const { device, token } = registerDevice(deps.store, { name: body.data.name, platform: body.data.platform });
-    log(`remote: paired device ${device.id} "${device.name}" (${device.platform}) from ${source}`);
+    const claimsNode = body.data.platform === "macos" || body.data.platform === "linux" || body.data.platform === "win32";
+    // Server-bound pairing role enforcement (#5237 H-2):
+    // - A phone-only code rejects clients claiming a node platform or offering `back`.
+    // - A node-only code requires a node platform.
+    // - A ticket (issued by this node during mutual node pairing) always registers as a node.
+    if (taken.kind === "code" && taken.role === "phone" && (claimsNode || body.data.back)) return c.json(PAIR_FAILED, 401);
+    if (taken.kind === "code" && taken.role === "node" && !claimsNode) return c.json(PAIR_FAILED, 401);
+    const role: Device["role"] = taken.kind === "ticket" ? "node"
+      : taken.role ? taken.role
+      : claimsNode ? "node" : "phone";
+    const { device, token } = registerDevice(deps.store, { name: body.data.name, platform: body.data.platform, role });
+    log(`remote: paired device ${device.id} "${device.name}" (${device.platform}, role=${role}) from ${source}`);
     // A ticket is this node's own way back being taken: nothing more to offer. The code on the screen, redeemed by a
     // node that offers itself in return, makes the pair go both ways unless the code was issued one-way.
     if (taken.kind === "ticket") { deps.nodes?.ticketUsed(body.data.code, device.id); return c.json({ deviceId: device.id, token }); }
@@ -161,7 +171,7 @@ export function createRemoteApp(deps: RemoteAppDeps): Hono<Env> {
   // Typing, scrolling and resizing are a line a minute each (requestLog.ts).
   app.all("*", async (c) => {
     const device = c.get("device");
-    const res = await deps.local.fetch(c.req.raw, markRemote(c.env, { deviceId: device.id, platform: device.platform }));
+    const res = await deps.local.fetch(c.req.raw, markRemote(c.env, { deviceId: device.id, platform: device.platform, ...(device.role ? { role: device.role } : {}) }));
     if (c.req.method !== "GET") {
       // A refusal with what the service said of it (its own words: no request body, no credential): "→ 409" alone
       // did not say which of the half-dozen refusals of a resume it was (2026-11-22).
