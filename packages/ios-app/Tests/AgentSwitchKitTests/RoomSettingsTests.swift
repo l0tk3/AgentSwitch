@@ -30,24 +30,62 @@ final class RoomSettingsTests: XCTestCase {
         XCTAssertEqual(later.safeguardRewind, .stop)
     }
 
+    /// One-shot signal so an async test waits for a request to enter the transport instead of sleeping on a clock.
+    private actor Signal {
+        private var opened = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func fire() {
+            opened = true
+            let pending = waiters
+            waiters.removeAll()
+            pending.forEach { $0.resume() }
+        }
+        func wait() async {
+            guard !opened else { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+    }
+
     /// Review #2333: a reading begun before a change, still on its way, is not shared with the one after it — that one
     /// goes out by itself and says what is there now.
     func testAReadingIsNotSharedWithOneBegunBefore() async throws {
         let state = LockedBox("stop")
+        let gets = LockedBox(0)
+        let shared = LockedBox(false)
+        let firstIn = Signal(), secondIn = Signal(), letFirstGo = Signal(), letSecondGo = Signal()
         let transport = FakeTransport { req, _ in
             if req.httpMethod == "PUT" { state.withLock { $0 = "fallback" }; return (Data(#"{"safeguardRewind":"fallback"}"#.utf8), httpResponse(req.url)) }
             let now = state.value
-            try await Task.sleep(for: .milliseconds(300))
+            let getIndex = gets.withLock { $0 += 1; return $0 }
+            if getIndex == 1 {
+                await firstIn.fire()
+                await letFirstGo.wait()
+            } else {
+                await secondIn.fire()
+                await letSecondGo.wait()
+            }
             return (Data(#"{"safeguardRewind":"\#(now)"}"#.utf8), httpResponse(req.url))
         }
         var built = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
-        built.coalescer = ReadCoalescer()
+        built.coalescer = ReadCoalescer(joined: { _ in
+            shared.withLock { $0 = true }
+            Task {
+                await secondIn.fire()
+                await letFirstGo.fire()
+                await letSecondGo.fire()
+            }
+        })
         let api = built
         async let before = api.roomSettings()
-        try await Task.sleep(for: .milliseconds(50))
+        await firstIn.wait()
         _ = try await api.setSafeguardRewind(.fallback)
-        let after = try await api.roomSettings()
+        async let second = api.roomSettings()
+        await secondIn.wait()
+        await letFirstGo.fire()
         let first = try await before
+        await letSecondGo.fire()
+        let after = try await second
+        XCTAssertFalse(shared.value)
         XCTAssertEqual(after?.safeguardRewind, .fallback)
         XCTAssertEqual(first?.safeguardRewind, .stop)
         XCTAssertEqual(transport.requests.filter { $0.httpMethod == "GET" }.count, 2)

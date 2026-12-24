@@ -165,7 +165,7 @@ final class RoomsModelMemberTests: XCTestCase {
         try await until("read again") { m.only?.messages.last?.seq == 451 }
         XCTAssertEqual(m.selection?.count, 225)
         m.deleteSelected(asked)
-        try await until("gone") { m.only?.messages.map(\.seq) == [451] }
+        try await until("gone") { m.only?.messages.map(\.seq) == [451] && m.only?.total == 1 }
         let sent = await service.deleted
         XCTAssertEqual(sent, [Set(odd(1, 449))])
         XCTAssertNil(m.selection)
