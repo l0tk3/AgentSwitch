@@ -398,12 +398,34 @@ public struct ClashPhone: Decodable, Equatable, Sendable {
     }
 }
 
+/// Current Mihomo controller connection summary from `GET /clash` (v1.5.36); never exposes any secret.
+/// For paired phones, auto-detected local Unix socket paths are redacted (`address == nil`).
+public struct ClashControllerInfo: Decodable, Equatable, Sendable {
+    public let custom: Bool
+    public let address: String?
+    public let hasSecret: Bool
+
+    public init(custom: Bool, address: String?, hasSecret: Bool) {
+        self.custom = custom
+        self.address = address
+        self.hasSecret = hasSecret
+    }
+}
+
 public struct ClashView: Decodable, Equatable, Sendable {
-    /// Clash Verge is on this Mac; its core answers.
+    /// A Clash/Mihomo client is on this Mac; its core answers.
     public let found: Bool
     public let running: Bool
+    /// Detected/connected Clash client name (e.g. `"Clash Verge"`, `"Mihomo Party"`, `"FlClash"`, `"Custom"`),
+    /// nil when stopped or from an older Mac.
+    public let client: String?
+    /// Current controller summary; nil from an older Mac.
+    public let controller: ClashControllerInfo?
     public let version: String?
     public let tun: Bool?
+
+    /// Display name for the active Clash client, falling back to `"Clash Core"` when stopped or omitted.
+    public var clientName: String { client ?? "Clash Core" }
     public let source: ClashSource?
     /// Every node that can be used, by name.
     public let nodes: [String]
@@ -444,7 +466,7 @@ public struct ClashView: Decodable, Equatable, Sendable {
     public let groups: [ClashGroup]
 
     private enum CodingKeys: String, CodingKey {
-        case found, running, version, tun, source, nodes, subscriptions, table, together, profiles, settings, services,
+        case found, running, client, controller, version, tun, source, nodes, subscriptions, table, together, profiles, settings, services,
              templates, defaultGroup, dns, active, upToDate, fetchedAt, applyProblem, phone, manual, groups
     }
 
@@ -452,6 +474,8 @@ public struct ClashView: Decodable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         found = try c.decode(Bool.self, forKey: .found)
         running = try c.decode(Bool.self, forKey: .running)
+        client = try c.decodeIfPresent(String.self, forKey: .client)
+        controller = try c.decodeIfPresent(ClashControllerInfo.self, forKey: .controller)
         version = try c.decodeIfPresent(String.self, forKey: .version)
         tun = try c.decodeIfPresent(Bool.self, forKey: .tun)
         source = try c.decodeIfPresent(ClashSource.self, forKey: .source)
@@ -478,19 +502,19 @@ public struct ClashView: Decodable, Equatable, Sendable {
 
     public func state(_ template: ClashTemplate) -> ClashTemplateState? { templates[template.rawValue] }
 
-    /// What is still to do, in order; empty when nothing is. Said from the phone: Clash Verge is on the Mac, and
-    /// adding AgentSwitch's subscription to it is done there (the address it takes it by works on the Mac alone).
+    /// What is still to do, in order; empty when nothing is. Said from the phone: the Clash client runs on the Mac,
+    /// and adding AgentSwitch's subscription to it is done there (the address it takes it by works on the Mac alone).
     public var todo: [String] {
-        guard found else { return ["Mac 上没有找到 Clash Verge"] }
-        guard running else { return ["Mac 上的 Clash Verge 没有在运行：在 Mac 上打开它"] }
+        guard found else { return ["Mac 上没有找到 Clash 客户端"] }
+        guard running else { return ["Mac 上的 Clash 客户端没有在运行：在 Mac 上打开它"] }
         var steps: [String] = []
         if source == nil { steps.append("先在下面添加一份订阅：一条链接、一个文件，或者从 Clash Verge 导入") }
-        else if !active { steps.append("在 Mac 的 Clash Verge 里添加并切换到 AgentSwitch 订阅（Mac 上 AgentSwitch 的 Clash 页有一键添加）") }
+        else if !active { steps.append("在 Mac 的 \(clientName) 里添加并切换到 AgentSwitch 订阅（Mac 上 AgentSwitch 的 Clash 页有一键添加）") }
         else if !upToDate {
             if let applyProblem { steps.append("内核没有接受新的订阅：\(applyProblem)") }
-            else { steps.append("订阅的正文变了（分组、规则集或 DNS）：在 Mac 的 Clash Verge 里更新一次 AgentSwitch 订阅，或者等它自己来取（每小时一次）") }
+            else { steps.append("订阅的正文变了（分组、规则集或 DNS）：在 Mac 的 \(clientName) 里更新一次 AgentSwitch 订阅，或者等它自己来取（每小时一次）") }
         }
-        if tun == false { steps.append("打开 Mac 上 Clash Verge 的 TUN 模式") }
+        if tun == false { steps.append("打开上面的 TUN 模式，或在 Mac 的 \(clientName) 里启用") }
         return steps
     }
 
@@ -599,5 +623,109 @@ public enum ClashText {
         guard let state, state.live else { return ("Not in Clash", true) }
         if state.automatic { return (state.autoNow.map { "Automatic → \($0)" } ?? "Automatic", false) }
         return (state.now ?? "", false)
+    }
+}
+
+/// Shared bilingual v3 copy for Clash Integration's `How It Works` sheet (v1.5.36, #5263): defaults to English (`EN`)
+/// with an in-sheet `EN | 中文` toggle.
+public enum ClashHowItWorks {
+    public enum Language: String, CaseIterable, Identifiable, Sendable {
+        case en, zh
+        public var id: String { rawValue }
+        public var label: String { self == .en ? "EN" : "中文" }
+        public var navTitle: String { self == .en ? "How It Works" : "原理与使用说明" }
+    }
+
+    public struct Item: Equatable, Identifiable, Sendable {
+        public let id: String
+        public let title: String
+        public let body: String
+    }
+
+    public struct Section: Equatable, Identifiable, Sendable {
+        public let id: String
+        public let title: String
+        public let items: [Item]
+    }
+
+    public static let defaultLanguage: Language = .en
+
+    public static func sections(for language: Language) -> [Section] {
+        switch language {
+        case .en:
+            [
+                Section(id: "how", title: "How It Works", items: [
+                    Item(
+                        id: "engine",
+                        title: "Your Clash client runs the engine",
+                        body: "Your Clash / Mihomo client (such as Clash Verge, Mihomo Party, FlClash, etc.) hosts the `mihomo` core and macOS TUN privileges. AgentSwitch never runs a second proxy core."
+                    ),
+                    Item(
+                        id: "routing",
+                        title: "AgentSwitch controls your routing",
+                        body: "Your subscriptions stay in AgentSwitch, which compiles isolated AI routing groups (`Claude`, `OpenAI`, `Grok`, `Antigravity`), serves a local-only (`127.0.0.1`) profile URL to your Clash client, and talks directly to the running `mihomo` core via its local controller API."
+                    ),
+                ]),
+                Section(id: "notes", title: "Good to Know", items: [
+                    Item(
+                        id: "daily",
+                        title: "Manage daily routing here",
+                        body: "Switching nodes, testing delays, reloading rules (**Apply at Once**), and toggling **TUN Mode** take effect in the running `mihomo` core immediately — just leave your Clash client running quietly in the background."
+                    ),
+                    Item(
+                        id: "sync",
+                        title: "Your Clash client's window may look out of sync",
+                        body: "Live core changes don't update your Clash client's own cached UI or saved preferences. Refresh the AgentSwitch profile in your Clash client to sync its view; restarting the client restores its own saved TUN default."
+                    ),
+                    Item(
+                        id: "tun",
+                        title: "TUN toggle requires system privileges",
+                        body: "Switching **TUN Mode** from AgentSwitch requires your Clash client's privileged helper / Service Mode (or TUN permissions) to be enabled so macOS allows managing the virtual network interface."
+                    ),
+                    Item(
+                        id: "udp",
+                        title: "Strict region isolation for AI services",
+                        body: "AI service groups reject unsupported UDP instead of falling back to `Manual` (browsers automatically fall back to TCP), preventing accidental IP or region leaks."
+                    ),
+                ]),
+            ]
+        case .zh:
+            [
+                Section(id: "how", title: "工作原理", items: [
+                    Item(
+                        id: "engine",
+                        title: "你的 Clash 客户端负责运行内核",
+                        body: "Clash / Mihomo 客户端（如 Clash Verge、Mihomo Party、FlClash 等）负责托管 `mihomo` 内核与 macOS TUN 系统权限。AgentSwitch 不会另起第二个代理内核。"
+                    ),
+                    Item(
+                        id: "routing",
+                        title: "AgentSwitch 负责接管分流与调度",
+                        body: "你的机场订阅保存在 AgentSwitch 中；它负责编译按服务隔离的 AI 代理组（`Claude`、`OpenAI`、`Grok`、`Antigravity`），通过仅限本机访问（`127.0.0.1`）的订阅地址提供给 Clash 客户端，并直接通过本机控制接口与运行中的 `mihomo` 内核通信。"
+                    ),
+                ]),
+                Section(id: "notes", title: "使用注意事项", items: [
+                    Item(
+                        id: "daily",
+                        title: "日常操作都在这里完成",
+                        body: "切换节点、测延迟、立即重载规则（**Apply at Once**）以及开关 **TUN 模式**都会实时生效于运行中的 `mihomo` 内核——平时让 Clash 客户端安静在后台运行即可。"
+                    ),
+                    Item(
+                        id: "sync",
+                        title: "Clash 客户端自身界面可能显得“不同步”",
+                        body: "对运行中内核的实时改动不会写回 Clash 客户端自己的缓存界面或偏好文件。如需让客户端界面同步最新分组，在 Clash 客户端里刷新一下 AgentSwitch 订阅即可；重启 Clash 客户端会恢复它自己保存的默认 TUN 状态。"
+                    ),
+                    Item(
+                        id: "tun",
+                        title: "开关 TUN 模式需要系统权限",
+                        body: "在 AgentSwitch 中直接开关 **TUN 模式**，需要先在 Clash 客户端里启用系统权限 / Service Mode，允许 macOS 管理虚拟网卡。"
+                    ),
+                    Item(
+                        id: "udp",
+                        title: "AI 服务启用严格区域隔离",
+                        body: "AI 代理组遇到节点不支持的 UDP 流量会直接拒绝，而不是回退到 `Manual`（浏览器等客户端会自动回退 TCP），避免意外走错出口 IP 或触发区域风控。"
+                    ),
+                ]),
+            ]
+        }
     }
 }

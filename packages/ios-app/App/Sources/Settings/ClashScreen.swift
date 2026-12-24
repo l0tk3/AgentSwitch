@@ -19,6 +19,9 @@ final class ClashModel {
     }
     /// A call that fetches from the subscription service is under way.
     var fetching = false
+    /// Live TUN toggle is in flight (`POST /clash/tun`), and any inline error if the core refused it (v1.5.36).
+    var togglingTun = false
+    var tunError: String?
     var delays: [ClashService: [String: Int?]] = [:]
     var testing: Set<ClashService> = []
     var checked: [ClashCheckRow]?
@@ -45,7 +48,7 @@ final class ClashModel {
         }
         await line.run { [self] in
             switch await call.ask({ try await $0.clash() }) {
-            case .success(let now)?: view = now; done(.read)
+            case .success(let now)?: view = now; tunError = nil; done(.read)
             case .failure(let error)?: if view == nil { say(error, of: call, asking: .read) }
             case nil: return
             }
@@ -131,6 +134,35 @@ final class ClashModel {
 
     func renewPhone() { run { try await $0.setClashPhone(renew: true) } }
 
+    func setTun(on: Bool) {
+        guard !togglingTun else { return }
+        tunError = nil
+        guard let call else {
+            #if DEBUG
+            view = DemoData.clash(tun: on)
+            #endif
+            return
+        }
+        togglingTun = true
+        Task {
+            await line.run { [self] in
+                switch await call.ask({ try await $0.clashSetTun(on: on) }) {
+                case .success(let now)?:
+                    view = now
+                    tunError = nil
+                    done(.read)
+                    done(.save)
+                case .failure(let error)?:
+                    failed(error, call)
+                    tunError = error.localizedDescription
+                case nil:
+                    break
+                }
+            }
+            togglingTun = false
+        }
+    }
+
     func test(_ service: ClashService, all: Bool) {
         guard let call, !testing.contains(service) else { return }
         testing.insert(service)
@@ -205,6 +237,8 @@ struct ClashScreen: View {
     @Environment(AppModel.self) private var model
     @State private var clash = ClashModel()
     @State private var adding = false
+    @State private var showingHelp = false
+    @State private var helpLanguage: ClashHowItWorks.Language = ClashHowItWorks.defaultLanguage
     @State private var confirmRemove = false
     @State private var confirmRenewPhone = false
     @State private var showOtherPhoneLinks = false
@@ -239,7 +273,18 @@ struct ClashScreen: View {
         }
         .navigationTitle("Clash")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { if clash.fetching { ToolbarItem(placement: .topBarTrailing) { ProgressView() } } }
+        .toolbar {
+            if clash.fetching { ToolbarItem(placement: .topBarTrailing) { ProgressView() } }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    helpLanguage = ClashHowItWorks.defaultLanguage
+                    showingHelp = true
+                } label: {
+                    LookGlyph(glyph: "?", symbol: "questionmark.circle", size: 16, weight: .regular)
+                }
+                .accessibilityLabel("How It Works")
+            }
+        }
         .task {
             clash.call = clash.call ?? model.macCall
             clash.failed = { [model] in model.handle($0, of: $1) }
@@ -258,10 +303,13 @@ struct ClashScreen: View {
         }
         .refreshable { await clash.load() }
         .sheet(isPresented: $adding) { ClashSourceSheet(clash: clash) }
+        .sheet(isPresented: $showingHelp) {
+            ClashHowItWorksSheet(language: $helpLanguage)
+        }
         .confirmationDialog("移除这个订阅？", isPresented: $confirmRemove, titleVisibility: .visible) {
             Button("Remove", role: .destructive) { clash.run { try await $0.removeClashSource() } }
         } message: {
-            Text("Clash Verge 会继续用它上次取到的那一份，直到你在那里切走或删掉 AgentSwitch 订阅")
+            Text("\(clash.view?.clientName ?? "Clash 客户端") 会继续用它上次取到的那一份，直到你在那里切走或删掉 AgentSwitch 订阅")
         }
         .confirmationDialog("New Link", isPresented: $confirmRenewPhone, titleVisibility: .visible) {
             Button("New Link", role: .destructive) { clash.renewPhone() }
@@ -284,20 +332,33 @@ struct ClashScreen: View {
         case "clashsource": adding = true
         case "clashsubscription": demoSubscription = true
         case "clashallnodes": demoAllNodes = true
+        case "clashhelp": helpLanguage = .en; showingHelp = true
+        case "clashhelpzh": helpLanguage = .zh; showingHelp = true
         default: break
         }
     }
     #endif
 
-    // MARK: Clash Verge
+    // MARK: Clash Client Status & TUN
 
     private func status(_ view: ClashView) -> some View {
         Section {
-            LabeledContent("Clash Verge") {
+            LabeledContent(view.clientName) {
                 Text(view.word).mono(13).foregroundStyle(!view.found || !view.running ? Theme.failed : view.todo.isEmpty ? Theme.done : Theme.waiting)
             }
             if let version = view.version { LabeledContent("Core") { Text(version).mono(13) } }
-            if let tun = view.tun { LabeledContent("TUN") { Text(tun ? "On" : "Off").mono(13).foregroundStyle(tun ? Color.secondary : Theme.waiting) } }
+            if view.found || view.tun != nil {
+                Toggle(isOn: Binding(get: { view.tun == true }, set: { clash.setTun(on: $0) })) {
+                    HStack(spacing: Theme.Space.s) {
+                        Text("TUN Mode")
+                        if clash.togglingTun { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(!view.running || clash.togglingTun)
+                if let tunError = clash.tunError {
+                    Text(tunError).font(.footnote).foregroundStyle(Theme.failed)
+                }
+            }
             ForEach(view.todo, id: \.self) { Text($0).font(.footnote).foregroundStyle(Theme.waiting) }
         } header: {
             SectionLabel("Status")
@@ -330,13 +391,13 @@ struct ClashScreen: View {
         } header: {
             SectionLabel("Subscription")
         } footer: {
-            Text(view.source == nil ? "AgentSwitch 从这个订阅出发，加上给 Claude 和 OpenAI 单独的分组，再交给 Clash Verge，链接由 Mac 保管，这里只显示它的主机名"
+            Text(view.source == nil ? "AgentSwitch 从这个订阅出发，加上给 Claude、OpenAI 等 AI 服务的分组，再交给 \(view.clientName)，链接由 Mac 保管，这里只显示它的主机名"
                                     : "换一个订阅会忘掉为 Claude 和 OpenAI 选过的节点")
         }
     }
 
-    /// How what is made of the subscriptions reaches Clash Verge (docs/clash-v0.md §7.12): when it last fetched it
-    /// and whether AgentSwitch loads a change into the running core itself.
+    /// How what is made of the subscriptions reaches the Clash client (docs/clash-v0.md §7.12): when it last fetched
+    /// it and whether AgentSwitch loads a change into the running core itself.
     private func delivery(_ view: ClashView) -> some View {
         Section {
             if let fetched = view.fetchedAt {
@@ -349,7 +410,7 @@ struct ClashScreen: View {
         } header: {
             SectionLabel("Clash Core")
         } footer: {
-            Text("订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash Verge 每小时来取")
+            Text("订阅有改动时由 AgentSwitch 直接让内核载入，不等 \(view.clientName) 每小时来取")
         }
     }
 
@@ -464,7 +525,7 @@ struct ClashScreen: View {
             SectionLabel("Subscriptions")
         } footer: {
             Text((view.subscriptions ?? []).count > 1 ? "有多份订阅时，所有节点合在一起，分组和规则都由 AgentSwitch 生成，链接由 Mac 保管，这里只显示它的主机名"
-                 : "AgentSwitch 从订阅出发，加上给 Claude 和 OpenAI 单独的分组，再交给 Clash Verge，可以再加几份，节点合在一起用，链接由 Mac 保管，这里只显示它的主机名")
+                 : "AgentSwitch 从订阅出发，加上给 Claude、OpenAI 等 AI 服务的分组，再交给 \(view.clientName)，可以再加几份，节点合在一起用，链接由 Mac 保管，这里只显示它的主机名")
         }
     }
 
@@ -490,7 +551,7 @@ struct ClashScreen: View {
                 LabeledContent("Edit") { Text(view.dns.custom ? "Edited" : "Template").mono(13) }
             }
             if view.dns.on, view.dns.overridden {
-                Text("Clash Verge 自己的“DNS 覆写”开着：内核用的是它那一份，这里的 DNS 不起作用").font(.footnote).foregroundStyle(Theme.waiting)
+                Text("\(view.clientName) 自己的“DNS 覆写”开着：内核用的是它那一份，这里的 DNS 不起作用").font(.footnote).foregroundStyle(Theme.waiting)
             }
             if let group = view.defaultGroup, !view.ownRules {
                 Toggle("Rename \(group) to Manual", isOn: Binding(get: { view.settings.renameDefault }, set: { on in clash.change { $0.renameDefault = on } }))
@@ -498,7 +559,7 @@ struct ClashScreen: View {
         } header: {
             SectionLabel("Rules")
         } footer: {
-            Text("Only My Rules：订阅的分组和规则都不要，只留它的节点，其余走 Manual；国内模版跟着打开，规则模版打开就加进 Clash，关掉就拿走，都立刻生效，Only My Rules 和 DNS 改的是订阅正文，要 Clash Verge 重新取一次才生效")
+            Text("Only My Rules：订阅的分组和规则都不要，只留它的节点，其余走 Manual；国内模版跟着打开，规则模版打开就加进 Clash，关掉就拿走，都立刻生效，Only My Rules 和 DNS 改的是订阅正文，要 \(view.clientName) 重新取一次才生效")
         }
     }
 
@@ -656,7 +717,7 @@ private struct ClashServiceScreen: View {
     private var footer: String? {
         guard let state, !nodes.isEmpty, !allGone else { return nil }
         let groups = "Clash 里是两组：\(state.auto) 按从上到下的顺序用第一个连得上的节点；\(state.group) 决定 \(service.title) 的流量走哪里"
-        return live ? groups + "，点一行就改用那一个" : groups + "，Clash Verge 用上 AgentSwitch 订阅之后，可以在这里点选用哪一个"
+        return live ? groups + "，点一行就改用那一个" : groups + "，\(view?.clientName ?? "Clash 客户端") 用上 AgentSwitch 订阅之后，可以在这里点选用哪一个"
     }
 }
 
@@ -718,7 +779,7 @@ private struct ClashManualScreen: View {
             if let manual {
                 if !manual.live {
                     Section {
-                        Text(clash.view?.running == true ? "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选" : "Clash Verge 没有在运行")
+                        Text(clash.view?.running == true ? "\(clash.view?.clientName ?? "Clash 客户端") 还没用上 AgentSwitch 的 Manual 分组：在其中更新一次 AgentSwitch 订阅后就能在这里选" : "Clash 客户端没有在运行")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 } else {
@@ -1023,7 +1084,7 @@ private struct ClashTextScreen: View {
         switch template {
         case .domestic?: return "一行一条规则，写成“类型,内容”，例如 DOMAIN-SUFFIX,cn 或 PROCESS-NAME,WeChat；不写去向（这里的都直连），空行和 # 开头的行不算"
         case .block?: return "一行一条规则，写成“类型,内容”，例如 DOMAIN-SUFFIX,doubleclick.net；不写去向（这里的都拦截），空行和 # 开头的行不算"
-        case nil: return "这是订阅里 dns: 下面的整段内容（YAML，不含 dns: 这一行），打开开关后它会替换掉订阅自带的那一段，改完要等 Clash Verge 重新取一次订阅才生效"
+        case nil: return "这是订阅里 dns: 下面的整段内容（YAML，不含 dns: 这一行），打开开关后它会替换掉订阅自带的那一段，改完要等 \(clash.view?.clientName ?? "Clash 客户端") 重新取一次订阅才生效"
         }
     }
 
@@ -1168,5 +1229,84 @@ private struct ClashSourceSheet: View {
         let name = url.lastPathComponent
         let several = several
         use { several ? try await $0.addClashSubscription(yaml: yaml, name: name) : try await $0.setClashSource(yaml: yaml, name: name) }
+    }
+}
+
+/// Bilingual `How It Works & Good to Know` sheet for Clash Integration (v1.5.36, #5263): compact `EN | 中文`
+/// segmented toggle defaulting to English, rendering v3 copy cleanly in both Classic and Pixel themes.
+private struct ClashHowItWorksSheet: View {
+    @Binding var language: ClashHowItWorks.Language
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        NavigationStack {
+            LookForm {
+                ForEach(ClashHowItWorks.sections(for: language)) { section in
+                    Section {
+                        ForEach(section.items) { item in
+                            helpItemRow(item)
+                        }
+                    } header: {
+                        SectionLabel(section.title)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                languageBar
+            }
+            .navigationTitle(language.navTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .followsLook()
+    }
+
+    private var languageBar: some View {
+        Group {
+            if look.isClassic {
+                Picker("Language", selection: $language) {
+                    ForEach(ClashHowItWorks.Language.allCases) { lang in
+                        Text(lang.label).tag(lang)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            } else {
+                PixelSegmentedSwitch(
+                    options: ClashHowItWorks.Language.allCases.map { ($0.label, $0) },
+                    selection: $language
+                )
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background(look.isClassic ? Color(uiColor: .systemGroupedBackground) : Theme.base)
+    }
+
+    private func helpItemRow(_ item: ClashHowItWorks.Item) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(item.title)
+                .font(.system(size: 14, weight: .semibold, design: look.isClassic ? .default : .monospaced))
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            renderedBody(item.body)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func renderedBody(_ markdown: String) -> Text {
+        if let attributed = try? AttributedString(markdown: markdown) {
+            return Text(attributed)
+        }
+        return Text(markdown)
     }
 }

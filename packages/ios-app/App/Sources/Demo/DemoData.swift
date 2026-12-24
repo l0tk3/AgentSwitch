@@ -274,7 +274,9 @@ enum DemoData {
     // MARK: proxies (docs/clash-v0.md §9, docs/profiles-v0.md §4.2, docs/browser-v0.md §7.6)
 
     private static var clashObject: [String: Any] {
-        ["found": true, "running": true, "version": "v1.19.31", "mode": "rule", "tun": true,
+        ["found": true, "running": true, "client": "Clash Verge",
+         "controller": ["custom": false, "address": NSNull(), "hasSecret": false],
+         "version": "v1.19.31", "mode": "rule", "tun": true,
          "source": ["kind": "link", "name": "Mine", "host": "sub.example.net", "updatedAt": ago(5400), "nodes": 42,
                     "providers": [], "traffic": ["used": 13_207_024_435.0, "total": 107_374_182_400.0, "expire": 1_793_456_000_000.0]],
          "together": true,
@@ -345,6 +347,12 @@ enum DemoData {
         return decode(ClashView.self, object)
     }
 
+    static func clash(tun: Bool) -> ClashView {
+        var object = clashObject
+        object["tun"] = tun
+        return decode(ClashView.self, object)
+    }
+
     static let clashDelays: [ClashService: [String: Int?]] = [
         .claude: ["🇯🇵 日本家宽-01": 96, "🇯🇵 日本家宽-02": 142, "🇺🇸 美国家宽-01": 428, "🇯🇵 日本-03": 118, "🇺🇸 美国-02": nil, "🇸🇬 新加坡-01": 187],
         .openai: ["🇺🇸 美国家宽-01": 402, "🇸🇬 新加坡-01": 187],
@@ -410,7 +418,7 @@ enum DemoData {
         case "settingstopics": return [.roomsAndTopics]
         case "settingsrooms": return [.roomsOnMac]
         case "about": return [.about]
-        case "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes": return [.clash]
+        case "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "clashhelp", "clashhelpzh": return [.clash]
         case "proxybrowser": return [.proxy(.browser)]
         case "proxyprofile": return proxyProfiles["claude-code"]?.profiles.first.map { [.proxy(.profile(agent: "claude-code", profile: $0))] } ?? []
         case "mac", "offlinemac": return [.mac]

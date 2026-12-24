@@ -62,6 +62,11 @@ extension AgentSwitchAPI {
         try await send("POST", ["clash", "phone"], body: ClashPhoneChange(on: on, renew: renew), timeout: 20)
     }
 
+    /// Live TUN mode toggle in the running Mihomo core (`POST /clash/tun`, v1.5.36).
+    public func clashSetTun(on: Bool) async throws -> ClashView {
+        try await send("POST", ["clash", "tun"], body: ClashTunChange(on: on), timeout: 20)
+    }
+
     /// How long each node takes to reach the service, in ms (nil: no answer): the chosen ones, or every node.
     public func clashDelays(_ service: ClashService, all: Bool) async throws -> [String: Int?] {
         struct Answer: Decodable { let delays: [String: Int?] }
@@ -203,6 +208,10 @@ struct ClashGroupSelection: Encodable {
 struct ClashPhoneChange: Encodable {
     let on: Bool?
     let renew: Bool?
+}
+
+struct ClashTunChange: Encodable {
+    let on: Bool
 }
 
 struct NoProxy: Encodable {

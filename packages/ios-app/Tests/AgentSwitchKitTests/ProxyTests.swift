@@ -280,6 +280,71 @@ final class ProxyTests: XCTestCase {
         XCTAssertNil(empty.preferredLink(for: APIEndpoint(host: "192.168.1.20", port: 4713, kind: .lan)))
     }
 
+    /// v1.5.36 Clash light redesign (#5263): optional `client` & `controller` decoding (backward-compatible),
+    /// `POST /clash/tun` (`clashSetTun(on:)`), and bilingual `ClashHowItWorks` copy defaulting to EN.
+    func testClashClientControllerTunRouteAndHowItWorksCopy() async throws {
+        // 1) Older daemon omits `client` and `controller`: decodes cleanly and falls back to "Clash Core".
+        let legacy = try JSONDecoder().decode(ClashView.self, from: Data(Self.clash.utf8))
+        XCTAssertNil(legacy.client)
+        XCTAssertEqual(legacy.clientName, "Clash Core")
+        XCTAssertNil(legacy.controller)
+
+        // 2) v1.5.36 daemon sends detected client + redacted/custom controller info.
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Self.clash.utf8)) as? [String: Any])
+        object["client"] = "Mihomo Party"
+        object["controller"] = ["custom": false, "address": NSNull(), "hasSecret": false]
+        object["tun"] = true
+        let activePayload = try JSONSerialization.data(withJSONObject: object)
+        let active = try JSONDecoder().decode(ClashView.self, from: activePayload)
+        XCTAssertEqual(active.client, "Mihomo Party")
+        XCTAssertEqual(active.clientName, "Mihomo Party")
+        XCTAssertEqual(active.controller, ClashControllerInfo(custom: false, address: nil, hasSecret: false))
+        XCTAssertEqual(active.tun, true)
+        XCTAssertTrue(active.todo.first?.contains("Mihomo Party") == true)
+        XCTAssertFalse(active.todo.contains { $0.contains("。") })
+
+        var customObj = object
+        customObj["client"] = "Custom"
+        customObj["controller"] = ["custom": true, "address": "http://127.0.0.1:9090", "hasSecret": true]
+        let custom = try JSONDecoder().decode(ClashView.self, from: JSONSerialization.data(withJSONObject: customObj))
+        XCTAssertEqual(custom.clientName, "Custom")
+        XCTAssertEqual(custom.controller, ClashControllerInfo(custom: true, address: "http://127.0.0.1:9090", hasSecret: true))
+
+        // 3) POST /clash/tun sends exact `{"on": Bool}` and decodes updated ClashView.
+        var tunOffObj = object
+        tunOffObj["tun"] = false
+        let tunOffPayload = try JSONSerialization.data(withJSONObject: tunOffObj)
+        let transport = FakeTransport { req, _ in
+            let body = req.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let on = body?["on"] as? Bool ?? false
+            return (on ? activePayload : tunOffPayload, httpResponse(req.url))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        let enabled = try await api.clashSetTun(on: true)
+        let disabled = try await api.clashSetTun(on: false)
+        XCTAssertEqual(enabled.tun, true)
+        XCTAssertEqual(disabled.tun, false)
+        XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url?.path ?? "")" },
+                       ["POST /clash/tun", "POST /clash/tun"])
+        func body(_ n: Int) throws -> [String: Any] { try XCTUnwrap(transport.requests[n].httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }) }
+        XCTAssertEqual(Set(try body(0).keys), ["on"])
+        XCTAssertEqual(try body(0)["on"] as? Bool, true)
+        XCTAssertEqual(Set(try body(1).keys), ["on"])
+        XCTAssertEqual(try body(1)["on"] as? Bool, false)
+
+        // 4) Shared bilingual How It Works copy defaults to EN and covers both languages cleanly.
+        XCTAssertEqual(ClashHowItWorks.defaultLanguage, .en)
+        for lang in ClashHowItWorks.Language.allCases {
+            let sections = ClashHowItWorks.sections(for: lang)
+            XCTAssertEqual(sections.map(\.items.count), [2, 4])
+            for item in sections.flatMap(\.items) {
+                XCTAssertFalse(item.title.isEmpty)
+                XCTAssertFalse(item.body.isEmpty)
+                XCTAssertNotNil(try? AttributedString(markdown: item.body))
+            }
+        }
+    }
+
     func testAMacThatKeepsProxiesToItselfShowsNothing() async throws {
         for status in [403, 404] {
             let transport = FakeTransport { req, _ in (Data(#"{"error":"Clash is set up on the Mac"}"#.utf8), httpResponse(req.url, status: status)) }
