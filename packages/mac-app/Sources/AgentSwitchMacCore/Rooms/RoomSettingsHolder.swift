@@ -29,10 +29,17 @@ public enum HoldForDraft {
     }
 }
 
+/// Reduce Interruptions (#5424): global default for reducing @you mentions in channels.
+public enum QuietMentions {
+    public static let title = "Reduce Interruptions"
+    public static let says = "Only @you for major decisions, blockers, or direct replies. Individual channels can override this."
+}
+
 /// A change to one of a node's rooms' settings.
 public enum RoomSettingChange: Equatable, Sendable {
     case rewind(RoomSettings.SafeguardRewind)
     case holdForDraft(Bool)
+    case quietMentions(Bool)
 }
 
 /// The rooms' settings of a node ("" this Mac) as Settings › Channels shows and sets them (lead #2493: where the phone
@@ -70,6 +77,11 @@ public final class RoomSettingsHolder {
     public var holdForDraft: Bool? {
         if case .holdForDraft(let to)? = shown.flatMap({ changing[$0]?.to }) { return to }
         return settings?.holdForDraft
+    }
+    /// Reduce Interruptions as shown: the one on its way, else the one read; nil until read.
+    public var quietMentions: Bool? {
+        if case .quietMentions(let to)? = shown.flatMap({ changing[$0]?.to }) { return to }
+        return settings?.quietMentions
     }
     /// A change on its way on the node shown: every choice waits for its answer, one change at a time.
     public var saving: Bool { shown.flatMap { changing[$0] } != nil }
@@ -119,6 +131,13 @@ public final class RoomSettingsHolder {
         guard shown == node, changing[node] == nil, let now = settings?.holdForDraft, now != on else { return }
         if demoing { settings?.holdForDraft = on; return }
         change(.holdForDraft(on), on: node, write: write)
+    }
+
+    /// Reduce Interruptions set on node `node` with `write`: the node shown, loaded, nothing on its way.
+    public func setQuietMentions(_ on: Bool, on node: String, write: @escaping @MainActor () async throws -> RoomSettings) {
+        guard shown == node, changing[node] == nil, let now = settings?.quietMentions, now != on else { return }
+        if demoing { settings?.quietMentions = on; return }
+        change(.quietMentions(on), on: node, write: write)
     }
 
     private func change(_ to: RoomSettingChange, on node: String, write: @escaping @MainActor () async throws -> RoomSettings) {

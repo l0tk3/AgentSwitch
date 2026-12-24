@@ -862,6 +862,18 @@ struct RoomBarControls: View {
                     Button("Import Channel…") { model.importRooms() }
                     Divider()
                     Button("Edit Channel…") { model.open(.edit) }
+                    Picker("Reduce Interruptions", selection: Binding(
+                        get: { RoomQuietOverride(quiet: room.room.quiet) },
+                        set: { choice in
+                            if choice != RoomQuietOverride(quiet: room.room.quiet) {
+                                model.setQuiet(choice)
+                            }
+                        }
+                    )) {
+                        ForEach(RoomQuietOverride.allCases, id: \.self) { choice in
+                            Text(choice.title).tag(choice)
+                        }
+                    }
                     Button(room.room.paused ? "Resume Channel" : "Pause Channel") { model.setPaused(!room.room.paused) }
                     if room.room.endsAt != nil { Button("Cancel Auto-Dissolve") { model.keepRoom() } }
                     Divider()
@@ -2069,6 +2081,8 @@ private struct RoomSheet: View {
     let kind: RoomsModel.Sheet
     @State private var name = ""
     @State private var topic = ""
+    @State private var quiet: RoomQuietOverride = .inherit
+    @State private var initialQuiet: RoomQuietOverride = .inherit
     @State private var picked: [String] = []
     /// Sessions to start with the channel (user #504): the ones added, and the one being filled in.
     @State private var fresh: [RoomsModel.NewSession] = []
@@ -2090,6 +2104,7 @@ private struct RoomSheet: View {
     @State private var trustTicked = true
     @State private var trustCheck: TrustCheck?
     @State private var trustCheckedFor = ""
+    @Environment(AppModel.self) private var app
     @Environment(\.interfaceLook) private var look
 
     private var title: String {
@@ -2159,6 +2174,23 @@ private struct RoomSheet: View {
                     field("Name") { RoomField(prompt: "Channel Name", text: $name) }
                     field("Topic") { RoomField(prompt: "进来的成员先读到的一句话", text: $topic) }
                 }
+                if kind == .edit {
+                    HairRule(color: Look.line)
+                    let globalQuiet = app.roomSettings.shown == (model.nodeId ?? "") ? app.roomSettings.quietMentions : nil
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(QuietMentions.title).mono(12.5).foregroundStyle(Look.ink)
+                            Text(quiet.says(globalDefault: globalQuiet))
+                                .font(.system(size: 11.5)).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        SettingsSegments(
+                            name: QuietMentions.title,
+                            options: RoomQuietOverride.allCases.map { ($0.title, $0) },
+                            selection: $quiet
+                        )
+                    }
+                }
                 if kind != .edit {
                     if kind == .new { HairRule(color: Look.line) }
                     newSession
@@ -2197,14 +2229,21 @@ private struct RoomSheet: View {
         .frame(width: 560)
         .roomFloat()
         .onAppear {
-            if kind == .edit, let room = model.room { name = room.room.name; topic = room.room.topic }
+            if kind == .edit, let room = model.room {
+                name = room.room.name
+                topic = room.room.topic
+                let current = RoomQuietOverride(quiet: room.room.quiet)
+                quiet = current
+                initialQuiet = current
+            }
             if model.demo, let typed = RoomsDemo.folder { folder = typed }
         }
     }
 
     private func create() {
         guard ready else { return }
-        model.finish(name: name, topic: topic, picked: picked, fresh: starting)
+        let quietChange: RoomQuietOverride? = (kind == .edit && quiet != initialQuiet) ? quiet : nil
+        model.finish(name: name, topic: topic, picked: picked, fresh: starting, quiet: quietChange)
     }
 
     private var typedFolder: String { folder.trimmingCharacters(in: .whitespacesAndNewlines) }

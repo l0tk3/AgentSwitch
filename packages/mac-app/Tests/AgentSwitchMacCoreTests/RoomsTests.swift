@@ -678,4 +678,69 @@ final class RoomsTests: XCTestCase {
         XCTAssertTrue(agent.profiles[1].elsewhere)
         XCTAssertEqual(agent.profiles[1].host, "api.deepseek.com")
     }
+
+    /// Per-channel Reduce Interruptions override (#5424): decode `quiet: Bool?` (nil when absent/null),
+    /// and PATCH sends explicit `"quiet": null` for Default without emitting `quiet` on unrelated updates.
+    func testChannelQuietOverrideDecodeAndPatchEncoding() async throws {
+        let summaries = try JSONDecoder().decode([RoomSummary].self, from: Data("""
+        [{"id":"a","name":"A","topic":"","paused":false,"quiet":true,"members":2,"unread":0,"forYou":false,"last":null},
+         {"id":"b","name":"B","topic":"","paused":false,"quiet":false,"members":2,"unread":0,"forYou":false,"last":null},
+         {"id":"c","name":"C","topic":"","paused":false,"quiet":null,"members":2,"unread":0,"forYou":false,"last":null},
+         {"id":"d","name":"D","topic":"","paused":false,"members":2,"unread":0,"forYou":false,"last":null}]
+        """.utf8))
+        XCTAssertEqual(summaries.map(\.quiet), [true, false, nil, nil])
+
+        for (raw, expected): (String, Bool?) in [(#", "quiet": true"#, true), (#", "quiet": false"#, false), (#", "quiet": null"#, nil), ("", nil)] {
+            let room = try JSONDecoder().decode(Room.self, from: Data("""
+            {"room":{"id":"r1","name":"R","topic":"","paused":false\(raw),"lastSeq":0,"readSeq":0},"seats":[],"messages":[],"receipts":{}}
+            """.utf8))
+            XCTAssertEqual(room.room.quiet, expected)
+            XCTAssertEqual(RoomQuietOverride(quiet: room.room.quiet).value, expected)
+        }
+        XCTAssertEqual(RoomQuietOverride.allCases.map(\.title), ["Default", "On", "Off"])
+
+        let transport = HeaderTransport { _ in (200, #"{"ok":true}"#, [:]) }
+        let client = DaemonClient(port: 4811, transport: transport, tokenFile: TestSupport.tempDir().appendingPathComponent("none"))
+
+        // 1. Reset to Default -> explicit JSON `"quiet": null`
+        try await client.updateRoom("r1", quiet: .inherit)
+        // 2. Force On -> `"quiet": true`
+        try await client.updateRoom("r1", quiet: .on)
+        // 3. Force Off -> `"quiet": false`
+        try await client.updateRoom("r1", quiet: .off)
+        // 4. Edit other fields without quiet -> `"quiet"` key MUST be omitted
+        try await client.updateRoom("r1", name: "Renamed", topic: "New topic")
+        try await client.updateRoom("r1", paused: true)
+        try await client.updateRoom("r1", pinned: true)
+        // 5. Combined edit + reset to Default -> explicit `"quiet": null` alongside name/topic
+        try await client.updateRoom("r1", name: "Both", topic: "T", quiet: .inherit)
+
+        XCTAssertEqual(transport.requests.count, 7)
+        func jsonDict(_ index: Int) throws -> NSDictionary {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests[index].httpBody)) as? NSDictionary)
+        }
+        func rawBody(_ index: Int) throws -> String {
+            try XCTUnwrap(String(data: try XCTUnwrap(transport.requests[index].httpBody), encoding: .utf8))
+        }
+
+        let resetDict = try jsonDict(0)
+        XCTAssertEqual(Set(resetDict.allKeys as? [String] ?? []), ["quiet"])
+        XCTAssertTrue(resetDict["quiet"] is NSNull, "Default must send explicit JSON null")
+        XCTAssertTrue(try rawBody(0).contains(#""quiet":null"#))
+
+        XCTAssertEqual(try jsonDict(1), ["quiet": true])
+        XCTAssertEqual(try jsonDict(2), ["quiet": false])
+
+        for i in [3, 4, 5] {
+            let dict = try jsonDict(i)
+            XCTAssertNil(dict["quiet"], "Updating other fields must not send quiet (index \(i))")
+            XCTAssertFalse(try rawBody(i).contains("quiet"))
+        }
+
+        let bothDict = try jsonDict(6)
+        XCTAssertEqual(bothDict["name"] as? String, "Both")
+        XCTAssertEqual(bothDict["topic"] as? String, "T")
+        XCTAssertTrue(bothDict["quiet"] is NSNull)
+        XCTAssertTrue(try rawBody(6).contains(#""quiet":null"#))
+    }
 }

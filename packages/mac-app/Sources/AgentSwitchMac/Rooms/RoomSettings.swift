@@ -140,6 +140,7 @@ struct RoomSettingsView: View {
             }
             safeguard
             draftHold
+            quietMentions
         }
         .settingsForm()
         .toolbar {
@@ -221,6 +222,26 @@ struct RoomSettingsView: View {
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } header: {
                 SectionLabel("Delivery")
+            }
+        }
+    }
+
+    /// Reduce Interruptions (#5424): global default for reducing @you mentions across channels on the picked node;
+    /// individual channels can override it.
+    @ViewBuilder private var quietMentions: some View {
+        let holder = model.roomSettings
+        if holder.shown == node, let on = holder.quietMentions {
+            Section {
+                Toggle(QuietMentions.title, isOn: Binding(get: { on }, set: { want in
+                    // The node's client as it is clicked (review #2303).
+                    let client = model.client(on: node.isEmpty ? nil : node)
+                    holder.setQuietMentions(want, on: node) { try await client.setRoomSettings(quietMentions: want) }
+                }))
+                .disabled(holder.saving)
+                Text(QuietMentions.says)
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } header: {
+                SectionLabel("Mentions")
             }
         }
     }

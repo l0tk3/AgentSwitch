@@ -96,6 +96,43 @@ final class RoomSettingsHolderTests: XCTestCase {
         XCTAssertFalse(old.saving)
     }
 
+    /// Reduce Interruptions (#5424): shown optimistically, serialized with other settings, reverted on failure, and works in demo mode.
+    func testQuietMentionsSetsOneAtATimeAndRevertsOnFailure() async {
+        let holder = RoomSettingsHolder(), write = Held()
+        await holder.load("") { RoomSettings(safeguardRewind: .stop, holdForDraft: true, quietMentions: false) }
+        XCTAssertEqual(holder.quietMentions, false)
+        holder.setQuietMentions(true, on: "", write: write.call)
+        XCTAssertEqual(holder.quietMentions, true, "shown at once")
+        XCTAssertTrue(holder.saving)
+        await until(write.open == 1)
+        // Concurrent changes to other settings wait until in-flight change settles.
+        holder.set(.fallback, on: "", write: write.call)
+        holder.setHoldForDraft(false, on: "", write: write.call)
+        holder.setQuietMentions(false, on: "", write: write.call)
+        await Task.yield()
+        XCTAssertEqual(write.calls, 1)
+        write.answer(.success(RoomSettings(safeguardRewind: .stop, holdForDraft: true, quietMentions: true)))
+        await until(!holder.saving)
+        XCTAssertEqual(holder.quietMentions, true)
+        XCTAssertNil(holder.problem)
+
+        // Refused: reverts to server state and surfaces error.
+        holder.setQuietMentions(false, on: "", write: write.call)
+        await until(write.open == 1)
+        write.answer(.failure(DaemonError.http(status: 400, message: "bad request")))
+        await until(!holder.saving)
+        XCTAssertEqual(holder.quietMentions, true)
+        XCTAssertNotNil(holder.problem)
+
+        // Demo mode mutates locally without hitting the network.
+        let demo = RoomSettingsHolder()
+        demo.demo(RoomSettings(quietMentions: false))
+        demo.show("")
+        demo.setQuietMentions(true, on: "") { XCTFail("demo must not write"); return RoomSettings() }
+        XCTAssertEqual(demo.quietMentions, true)
+        XCTAssertFalse(demo.saving)
+    }
+
     func testAChangeRefusedSaysWhyAndKeepsWhatWasThere() async {
         let holder = RoomSettingsHolder(), write = Held()
         await holder.load("") { RoomSettings(safeguardRewind: .stop) }
@@ -210,5 +247,13 @@ final class RoomSettingsHolderTests: XCTestCase {
         // docs/ui-v0.md §7 and user #1793: no 。 in the Settings pages.
         XCTAssertEqual(RoomSettings.SafeguardRewind.allCases.map(\.word), ["After Stop", "On Fallback"])
         for one in RoomSettings.SafeguardRewind.allCases { XCTAssertFalse(one.says.contains("。"), one.word) }
+        XCTAssertFalse(QuietMentions.title.contains("。"))
+        XCTAssertFalse(QuietMentions.says.contains("。"))
+        for mode in RoomQuietOverride.allCases {
+            XCTAssertFalse(mode.title.contains("。"))
+            XCTAssertFalse(mode.says().contains("。"))
+            XCTAssertFalse(mode.says(globalDefault: true).contains("。"))
+            XCTAssertFalse(mode.says(globalDefault: false).contains("。"))
+        }
     }
 }

@@ -40,6 +40,28 @@ final class RoomSettingsTests: XCTestCase {
         XCTAssertEqual(transport.requests[0].httpMethod, "PUT")
     }
 
+    /// Reduce Interruptions (#5424): defaults to false on older daemons, decodes true/false, and PUT sends only `quietMentions`.
+    func testQuietMentionsDefaultsFalseAndSetsAlone() async throws {
+        XCTAssertFalse(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"safeguardRewind":"stop"}"#.utf8)).quietMentions)
+        XCTAssertFalse(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"quietMentions":false}"#.utf8)).quietMentions)
+        XCTAssertTrue(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"quietMentions":true}"#.utf8)).quietMentions)
+        XCTAssertFalse(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"quietMentions":"yes"}"#.utf8)).quietMentions)
+
+        let transport = StubTransport { _ in (200, #"{"safeguardRewind":"stop","holdForDraft":true,"quietMentions":true}"#) }
+        let set = try await DaemonClient(port: 4711, transport: transport).setRoomSettings(quietMentions: true)
+        XCTAssertEqual(set, RoomSettings(safeguardRewind: .stop, holdForDraft: true, quietMentions: true))
+        XCTAssertEqual(transport.requests[0].httpMethod, "PUT")
+        XCTAssertEqual(transport.requests[0].url?.path, "/rooms/settings")
+        let put = try JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests[0].httpBody)) as! NSDictionary
+        XCTAssertEqual(put, ["quietMentions": true], "only the field changed: nothing else written back")
+
+        let remote = DaemonClient(port: 4711, transport: transport).onNode("mini")
+        _ = try await remote.setRoomSettings(quietMentions: false)
+        XCTAssertEqual(transport.requests[1].url?.path, "/nodes/mini/rooms/settings")
+        let remotePut = try JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests[1].httpBody)) as! NSDictionary
+        XCTAssertEqual(remotePut, ["quietMentions": false])
+    }
+
     func testAWordNotKnownIsTheDefault() throws {
         XCTAssertEqual(try JSONDecoder().decode(RoomSettings.self, from: Data(#"{"safeguardRewind":"later"}"#.utf8)).safeguardRewind, .stop)
         XCTAssertEqual(try JSONDecoder().decode(RoomSettings.self, from: Data("{}".utf8)).safeguardRewind, .stop)

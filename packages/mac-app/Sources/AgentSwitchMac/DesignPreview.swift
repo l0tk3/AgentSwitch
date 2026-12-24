@@ -288,7 +288,7 @@ enum DesignPreview {
                     // With paired nodes, the node's own picked: the other way.
                     model.demoBackend?.set(nodes: true)
                     model.nodes.loadDemo(DemoData.nodeList)
-                    model.roomSettings.demo(RoomSettings(safeguardRewind: .fallback, holdForDraft: false))
+                    model.roomSettings.demo(RoomSettings(safeguardRewind: .fallback, holdForDraft: false, quietMentions: true))
                     for (tail, look) in [("", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
                         try await renderSettings(.channels, model: model, appearance: NSAppearance(named: look), height: 900, to: directory.appendingPathComponent("channel-settings-nodes\(tail).png"))
                     }

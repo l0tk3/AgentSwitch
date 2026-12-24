@@ -606,6 +606,8 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
     public let name: String
     public let topic: String
     public let paused: Bool
+    /// Per-channel override for Reduce Interruptions (#5424): true = on, false = off, nil = inherit global default.
+    public let quiet: Bool?
     public let members: Int
     public internal(set) var last: Last?
     public internal(set) var unread: Int
@@ -629,7 +631,7 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
     public internal(set) var cleared: RoomCleared?
     public var clearedSeq: Int? { cleared?.seq }
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, members, last, unread, forYou, rounds, terminals, attention, desk, byDesk, working, pinnedAt, cleared }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, quiet, members, last, unread, forYou, rounds, terminals, attention, desk, byDesk, working, pinnedAt, cleared }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -637,6 +639,7 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
         name = try c.decode(String.self, forKey: .name)
         topic = (try? c.decodeIfPresent(String.self, forKey: .topic)) ?? ""
         paused = (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? false
+        quiet = try? c.decodeIfPresent(Bool.self, forKey: .quiet)
         members = (try? c.decodeIfPresent(Int.self, forKey: .members)) ?? 0
         last = try? c.decodeIfPresent(Last.self, forKey: .last)
         unread = (try? c.decodeIfPresent(Int.self, forKey: .unread)) ?? 0
@@ -772,19 +775,69 @@ public struct RoomSettings: Decodable, Equatable, Sendable {
     /// #4153; the service's default on). nil: a service from before it, and no switch is shown. Off lets only that one
     /// wait go: a permission asked, a list of choices, a first set-up, an input box not seen still hold it.
     public var holdForDraft: Bool?
+    /// Global default for reducing @you interruptions in channels (#5424); older daemons default to false.
+    public var quietMentions: Bool
 
-    public init(safeguardRewind: SafeguardRewind = .stop, holdForDraft: Bool? = nil) {
+    public init(safeguardRewind: SafeguardRewind = .stop, holdForDraft: Bool? = nil, quietMentions: Bool = false) {
         self.safeguardRewind = safeguardRewind
         self.holdForDraft = holdForDraft
+        self.quietMentions = quietMentions
     }
 
-    private enum CodingKeys: String, CodingKey { case safeguardRewind, holdForDraft }
+    private enum CodingKeys: String, CodingKey { case safeguardRewind, holdForDraft, quietMentions }
 
     /// A word this app does not know is the service's default.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         safeguardRewind = (try? c.decodeIfPresent(SafeguardRewind.self, forKey: .safeguardRewind)) ?? .stop
         holdForDraft = try? c.decodeIfPresent(Bool.self, forKey: .holdForDraft)
+        quietMentions = (try? c.decodeIfPresent(Bool.self, forKey: .quietMentions)) ?? false
+    }
+}
+
+/// Per-channel override for Reduce Interruptions (#5424): follow the node's global setting, or force on/off.
+public enum RoomQuietOverride: String, CaseIterable, Hashable, Sendable {
+    case inherit
+    case on
+    case off
+
+    public init(quiet: Bool?) {
+        switch quiet {
+        case nil: self = .inherit
+        case true?: self = .on
+        case false?: self = .off
+        }
+    }
+
+    /// The value stored on `Room.Head` / `RoomSummary` (`nil` means follow the global default).
+    public var value: Bool? {
+        switch self {
+        case .inherit: nil
+        case .on: true
+        case .off: false
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .inherit: "Default"
+        case .on: "On"
+        case .off: "Off"
+        }
+    }
+
+    public func says(globalDefault: Bool? = nil) -> String {
+        switch self {
+        case .inherit:
+            if let globalDefault {
+                return "Follow node default (currently \(globalDefault ? "On" : "Off"))."
+            }
+            return "Follow node default (Settings › Channels)."
+        case .on:
+            return "Only @you for major decisions, blockers, or direct replies."
+        case .off:
+            return "Allow normal @you mentions in this channel."
+        }
     }
 }
 
@@ -1020,6 +1073,8 @@ public struct Room: Decodable, Equatable, Sendable {
         public let name: String
         public let topic: String
         public let paused: Bool
+        /// Per-channel override for Reduce Interruptions (#5424): true = on, false = off, nil = inherit global default.
+        public let quiet: Bool?
         public let lastSeq: Int
         public let readSeq: Int
         /// Sessions have exchanged this many messages with no word from the user (§7); nil under the limit.
@@ -1576,12 +1631,19 @@ public extension DaemonClient {
         _ = try await call("PATCH", "/rooms/\(DaemonClient.segment(id))", body: Data(#"{"endsAt":null}"#.utf8), timeout: 10)
     }
 
-    func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil, pinned: Bool? = nil) async throws {
+    func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil, pinned: Bool? = nil, quiet: RoomQuietOverride? = nil) async throws {
         var object: [String: Any] = [:]
         if let pinned { object["pinned"] = pinned }
         if let name { object["name"] = name }
         if let topic { object["topic"] = topic }
         if let paused { object["paused"] = paused }
+        if let quiet {
+            switch quiet {
+            case .inherit: object["quiet"] = NSNull()
+            case .on: object["quiet"] = true
+            case .off: object["quiet"] = false
+            }
+        }
         _ = try await call("PATCH", "/rooms/\(DaemonClient.segment(id))", body: try JSONSerialization.data(withJSONObject: object), timeout: 10)
     }
 
@@ -1663,6 +1725,11 @@ public extension DaemonClient {
     /// the settings as they are now.
     func setRoomSettings(holdForDraft: Bool) async throws -> RoomSettings {
         try decode(RoomSettings.self, try await call("PUT", "/rooms/settings", body: try JSONSerialization.data(withJSONObject: ["holdForDraft": holdForDraft]), timeout: 10))
+    }
+
+    /// Reduce Interruptions, that field alone (#5424); the settings as they are now.
+    func setRoomSettings(quietMentions: Bool) async throws -> RoomSettings {
+        try decode(RoomSettings.self, try await call("PUT", "/rooms/settings", body: try JSONSerialization.data(withJSONObject: ["quietMentions": quietMentions]), timeout: 10))
     }
 
     /// The models turned off, under one profile of an agent, for sessions a session starts.

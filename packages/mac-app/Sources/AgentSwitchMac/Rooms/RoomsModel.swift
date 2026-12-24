@@ -2130,6 +2130,12 @@ final class RoomsModel {
         act { try await $0.updateRoom(id, paused: paused) }
     }
 
+    /// Per-channel override for Reduce Interruptions (#5424): `.inherit` sends explicit `"quiet": null`.
+    func setQuiet(_ quiet: RoomQuietOverride) {
+        guard let id = selected else { return }
+        act { try await $0.updateRoom(id, quiet: quiet) }
+    }
+
     /// `Cancel Auto-Dissolve`: the room's lifetime taken off (user #252).
     func keepRoom() {
         guard let id = selected else { return }
@@ -2640,36 +2646,43 @@ final class RoomsModel {
         return problems
     }
 
-    func finish(name: String, topic: String, picked: [String], fresh: [NewSession] = []) {
+    func finish(name: String, topic: String, picked: [String], fresh: [NewSession] = [], quiet: RoomQuietOverride? = nil) {
         guard let kind = sheet else { return }
         sheet = nil
         guard !demo else { return }
         let id = selected
+        let api = client(), node = nodeId, round = resets
         Task {
             do {
                 switch kind {
                 case .new:
-                    let made = try await client().makeRoom(name: name, topic: topic, terminals: picked)
+                    let made = try await api.makeRoom(name: name, topic: topic, terminals: picked)
+                    let started = await start(fresh, in: made.room.id)
+                    guard resets == round, nodeId == node else { return }
                     selected = made.room.id
-                    let all = made.problems + (await start(fresh, in: made.room.id))
+                    let all = made.problems + started
                     problem = all.isEmpty ? nil : all.joined(separator: " ")
                 case .add:
                     guard let id else { break }
                     var problems: [String] = []
                     for terminal in picked {
-                        do { try await client().seat(terminal: terminal, in: id) } catch { problems.append(Self.say(error)) }
+                        do { try await api.seat(terminal: terminal, in: id) } catch { problems.append(Self.say(error)) }
                     }
                     problems += await start(fresh, in: id)
+                    guard resets == round, nodeId == node else { return }
                     problem = problems.isEmpty ? nil : problems.joined(separator: " ")
                 case .notes, .tasks, .files, .models, .avatar, .words, .thinking: break
                 case .edit:
                     guard let id else { break }
-                    try await client().updateRoom(id, name: name, topic: topic)
+                    try await api.updateRoom(id, name: name, topic: topic, quiet: quiet)
+                    guard resets == round, nodeId == node else { return }
                     problem = nil
                 }
             } catch {
+                guard resets == round, nodeId == node else { return }
                 self.problem = Self.say(error)
             }
+            guard resets == round, nodeId == node else { return }
             await load()
         }
     }
