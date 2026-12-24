@@ -114,13 +114,14 @@ internal fun NavRow(onClick: () -> Unit, first: Boolean = false, content: @Compo
 
 /** A row with a switch at the right: one single toggleable accessibility node carrying label and state. */
 @Composable
-internal fun SwitchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit, first: Boolean = false, enabled: Boolean = true) {
+internal fun SwitchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit, first: Boolean = false, enabled: Boolean = true, busy: Boolean = false) {
     val classic = LocalLook.current.isClassic
     FormRow(
         Modifier.toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
         first = first,
     ) {
         Text(title, Modifier.weight(1f), color = if (enabled) Theme.ink else Theme.secondaryInk, style = if (classic) plain(16) else mono(14), maxLines = 2)
+        if (busy) com.agentswitch.android.design.BrailleSpinner(color = Theme.secondaryInk)
         com.agentswitch.android.design.LookSwitch(
             checked = checked,
             onCheckedChange = null,

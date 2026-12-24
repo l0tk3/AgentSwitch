@@ -1,12 +1,21 @@
 package com.agentswitch.android.settings
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -23,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -40,6 +50,7 @@ import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BrailleSpinner
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
+import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.PixelBox
 import com.agentswitch.android.design.PixelBoxEffect
 import com.agentswitch.android.design.PlainField
@@ -80,8 +91,10 @@ fun ClashScreen() {
     var confirmRemove by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     val directAnchor = remember { BringIntoViewRequester() }
+    val coreAnchor = remember { BringIntoViewRequester() }
     val checkAnchor = remember { BringIntoViewRequester() }
     val adding = { nav.present("clash:source") { ClashSourceSheet(clash) } }
+    val openHelp = { nav.present("clash:help") { ClashHowItWorksSheet() } }
 
     LaunchedEffect(clash) {
         clash.load()
@@ -92,7 +105,9 @@ fun ClashScreen() {
                 "clashmanual" -> nav.push("clash:manual") { ClashManualScreen(clash) }
                 "clashservice" -> nav.push("clash:service:claude") { ClashServiceScreen(clash, ClashService.Claude) }
                 "clashrules" -> directAnchor.bringIntoView()
+                "clashcore" -> coreAnchor.bringIntoView()
                 "clashcheck" -> checkAnchor.bringIntoView()
+                "clashhelp" -> openHelp()
                 "clashnodes" -> nav.push("clash:nodes:claude") { ClashNodesScreen(clash, ClashService.Claude) }
                 "clashtext" -> nav.push("clash:text:domestic") { ClashTextScreen(clash, ClashTemplate.Domestic) }
                 "clashsource" -> adding()
@@ -112,14 +127,23 @@ fun ClashScreen() {
         }
     }
     PixelBoxEffect(confirmRemove, { confirmRemove = false }) {
+        val label = clash.view?.clientName ?: "Clash 客户端"
         PixelBox(
             head = "移除这个订阅？", tone = PixelBox.Tone.Red,
-            message = "Clash Verge 会继续用它上次取到的那一份，直到你在那里切走或删掉 AgentSwitch 订阅",
+            message = "$label 会继续用它上次取到的那一份，直到你在那里切走或删掉 AgentSwitch 订阅",
             actions = listOf(PixelBox.Action("Remove", PixelBox.Action.Role.Destructive) { clash.run { it.removeClashSource() } }),
         )
     }
 
-    ProxyPage("Clash", "Settings", scroll = scroll, trailing = { if (clash.fetching) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
+    ProxyPage(
+        "Clash",
+        "Settings",
+        scroll = scroll,
+        trailing = {
+            if (clash.fetching) BrailleSpinner(Modifier.padding(end = 6.dp))
+            ClashHelpButton(openHelp)
+        },
+    ) {
         clash.error?.let { message ->
             FormSection { FormRow(first = true) { ErrorText(message, { clash.error = null }, Modifier.weight(1f)) } }
         }
@@ -132,7 +156,7 @@ fun ClashScreen() {
                 ClashProxyGroupsSection(clash, view)
                 RulesSection(clash, view)
                 DirectSection(clash, view, directAnchor)
-                DeliverySection(clash, view)
+                DeliverySection(clash, view, coreAnchor)
                 view.phone?.let { PhoneSection(clash, it, model.connection.endpoint) }
                 RoutingSection(clash, view, checkAnchor)
             }
@@ -142,13 +166,37 @@ fun ClashScreen() {
     }
 }
 
-// MARK: Clash Verge
+@Composable
+private fun ClashHelpButton(onClick: () -> Unit) {
+    val classic = LocalLook.current.isClassic
+    Box(
+        Modifier
+            .heightIn(min = 44.dp)
+            .width(40.dp)
+            .semantics { contentDescription = "How It Works" }
+            .clickable(role = Role.Button, onClickLabel = "How It Works", onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (classic) {
+            Box(
+                Modifier.size(22.dp).border(1.5.dp, Theme.signal, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("?", color = Theme.signal, style = plain(13, FontWeight.SemiBold), maxLines = 1)
+            }
+        } else {
+            Text("[?]", color = Theme.ink, style = mono(13, FontWeight.SemiBold), maxLines = 1)
+        }
+    }
+}
+
+// MARK: Clash client status
 
 @Composable
 private fun StatusSection(view: ClashView) {
     FormSection("Status") {
         ValueRow(
-            "Clash Verge", view.word, first = true,
+            view.clientName, view.word, first = true,
             color = if (!view.found || !view.running) Theme.failed else if (view.todo.isEmpty()) Theme.done else Theme.waiting,
         )
         view.version?.let { ValueRow("Core", it) }
@@ -225,18 +273,28 @@ internal fun MenuRow(label: String, value: String, choices: List<Pair<String, ()
 
 // MARK: Clash core delivery
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DeliverySection(clash: ClashModel, view: ClashView) {
+private fun DeliverySection(clash: ClashModel, view: ClashView, anchor: BringIntoViewRequester) {
     FormSection(
         "Clash Core",
         footer = "订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash Core 每小时来取",
+        modifier = Modifier.bringIntoViewRequester(anchor),
     ) {
-        view.fetchedAt?.let { ValueRow("Last Fetched", relativeTime(it), first = true) }
+        SwitchRow(
+            "TUN Mode",
+            view.tun == true,
+            { on -> clash.setTun(on) },
+            first = true,
+            enabled = view.running && !clash.togglingTun,
+            busy = clash.togglingTun,
+        )
+        clash.tunError?.takeIf { it.isNotEmpty() }?.let { FormNote(it, Theme.waiting) }
+        view.fetchedAt?.let { ValueRow("Last Fetched", relativeTime(it)) }
         SwitchRow(
             "Apply Changes at Once",
             view.settings.applyNow,
             { on -> clash.change { it.copy(applyNow = on) } },
-            first = view.fetchedAt == null,
         )
         view.applyProblem?.takeIf { it.isNotEmpty() }?.let { FormNote(it, Theme.waiting) }
     }
@@ -271,7 +329,7 @@ private fun RulesSection(clash: ClashModel, view: ClashView) {
             Text("Edit", color = Theme.ink, style = plain(16), maxLines = 1)
             Text(if (view.dns.custom) "Edited" else "Template", Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1)
         }
-        if (view.dns.on && view.dns.overridden) FormNote("Clash Verge 自己的“DNS 覆写”开着：内核用的是它那一份，这里的 DNS 不起作用", Theme.waiting)
+        if (view.dns.on && view.dns.overridden) FormNote("${view.clientName} 自己的“DNS 覆写”开着：内核用的是它那一份，这里的 DNS 不起作用", Theme.waiting)
         val group = view.defaultGroup
         if (group != null && !view.ownRules) {
             SwitchRow("Rename $group to Manual", settings.renameDefault, { on -> clash.change { it.copy(renameDefault = on) } })

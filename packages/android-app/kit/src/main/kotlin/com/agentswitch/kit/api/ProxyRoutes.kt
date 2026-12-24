@@ -80,6 +80,10 @@ suspend fun AgentSwitchAPI.setClashPhone(on: Boolean? = null, renew: Boolean? = 
     return send("POST", listOf("clash", "phone"), body, JsonObject.serializer(), ClashView.serializer(), timeout = 20.seconds)
 }
 
+/** Toggle TUN mode live in the running Clash core (`POST /clash/tun`, v1.5.36). */
+suspend fun AgentSwitchAPI.setClashTun(on: Boolean): ClashView =
+    send("POST", listOf("clash", "tun"), JsonObject(mapOf("on" to JsonPrimitive(on))), JsonObject.serializer(), ClashView.serializer(), timeout = 20.seconds)
+
 @Serializable
 private class ClashDelaysAnswer(val delays: Map<String, Int?>)
 

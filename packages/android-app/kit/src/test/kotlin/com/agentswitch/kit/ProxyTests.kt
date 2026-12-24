@@ -397,4 +397,38 @@ class ProxyTests {
         assertNull(rows[0].seen)
         assertEquals(listOf("DOMAIN-SUFFIX,cn", "", "GEOIP,CN"), ClashText.lines("DOMAIN-SUFFIX,cn\r\nGEOIP,CN"))
     }
+
+    @Test
+    fun testClientControllerFieldsAndLiveTunRoute() = runTest {
+        // Older daemon without client/controller decodes cleanly with `Clash Core` fallback.
+        val legacy = decodeClash()
+        assertNull(legacy.client)
+        assertNull(legacy.controller)
+        assertEquals("Clash Core", legacy.clientName)
+
+        // Modern v1.5.36 daemon with client and controller summary.
+        val modern = decodeClash {
+            it.with("client", JsonPrimitive("Mihomo Party"))
+                .with("controller", JsonObject(mapOf("custom" to JsonPrimitive(true), "address" to JsonPrimitive("http://127.0.0.1:9090"), "hasSecret" to JsonPrimitive(true))))
+        }
+        assertEquals("Mihomo Party", modern.client)
+        assertEquals("Mihomo Party", modern.clientName)
+        assertEquals(ClashController(custom = true, address = "http://127.0.0.1:9090", hasSecret = true), modern.controller)
+
+        // Blank client falls back to `Clash Core`.
+        val blankClient = decodeClash { it.with("client", JsonPrimitive("  ")) }
+        assertEquals("Clash Core", blankClient.clientName)
+
+        // POST /clash/tun sends `{"on": true|false}` and returns updated ClashView.
+        val transport = FakeTransport({ req, _ ->
+            val on = req.jsonBody?.get("on")?.jsonPrimitive?.booleanOrNull ?: false
+            KitJson.encodeToString(ClashView.serializer(), modern.copy(tun = on)).toByteArray() to httpResponse(req.url)
+        })
+        val client = api(transport)
+        assertEquals(true, client.setClashTun(true).tun)
+        assertEquals(false, client.setClashTun(false).tun)
+        assertEquals(listOf("POST /clash/tun", "POST /clash/tun"), transport.requests.map { "${it.method} ${it.path}" })
+        assertEquals(true, transport.requests[0].jsonBody?.get("on")?.jsonPrimitive?.booleanOrNull)
+        assertEquals(false, transport.requests[1].jsonBody?.get("on")?.jsonPrimitive?.booleanOrNull)
+    }
 }

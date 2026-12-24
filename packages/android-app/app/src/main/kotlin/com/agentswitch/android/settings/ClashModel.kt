@@ -21,6 +21,7 @@ import com.agentswitch.kit.api.selectClash
 import com.agentswitch.kit.api.selectClashGroup
 import com.agentswitch.kit.api.selectClashManual
 import com.agentswitch.kit.api.setClashPhone
+import com.agentswitch.kit.api.setClashTun
 import com.agentswitch.kit.support.KitJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -80,9 +81,12 @@ class ClashModel(
         private set
     var testingAll by mutableStateOf(false)
         private set
+    var togglingTun by mutableStateOf(false)
+        private set
+    var tunError by mutableStateOf<String?>(null)
 
     /** Something of the page's own is under way: a poll leaves it alone. */
-    val busy: Boolean get() = fetching || testing.isNotEmpty() || testingAll || checking || writing > 0
+    val busy: Boolean get() = fetching || testing.isNotEmpty() || testingAll || checking || togglingTun || writing > 0
 
     /** The changes asked for, how many of them are not answered yet, and the one being sent. */
     private var sent = 0
@@ -220,6 +224,33 @@ class ClashModel(
     fun setPhone(on: Boolean) = run { it.setClashPhone(on = on) }
 
     fun renewPhone() = run { it.setClashPhone(renew = true) }
+
+    /** Toggle TUN mode live in the running Clash core (`POST /clash/tun`, v1.5.36); surfaces refusals inline. */
+    fun setTun(on: Boolean) {
+        val api = api
+        if (api == null) {
+            if (demo) {
+                tunError = null
+                view = view?.copy(tun = on)
+            }
+            return
+        }
+        if (togglingTun) return
+        togglingTun = true
+        tunError = null
+        scope.launch {
+            try {
+                write { api.setClashTun(on) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failed(e)
+                tunError = e.message ?: e.javaClass.simpleName
+            } finally {
+                togglingTun = false
+            }
+        }
+    }
 
     fun test(service: ClashService, all: Boolean) {
         val api = api ?: return

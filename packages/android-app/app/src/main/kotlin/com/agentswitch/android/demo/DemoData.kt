@@ -448,7 +448,9 @@ object DemoData {
     val clashObject: JsonObject
         get() = json(
             mapOf(
-                "found" to true, "running" to true, "version" to "v1.19.31", "mode" to "rule", "tun" to true,
+                "found" to true, "running" to true, "client" to "Clash Verge",
+                "controller" to mapOf("custom" to false, "address" to null, "hasSecret" to false),
+                "version" to "v1.19.31", "mode" to "rule", "tun" to true,
                 "source" to mapOf(
                     "kind" to "link", "name" to "Mine", "host" to "sub.example.net", "updatedAt" to ago(5400), "nodes" to 42,
                     "providers" to emptyList<Any?>(), "traffic" to mapOf("used" to 13_207_024_435.0, "total" to 107_374_182_400.0, "expire" to 1_793_456_000_000.0),
@@ -570,7 +572,7 @@ object DemoData {
 
     /** Where 设置 opens for a demo screen. */
     fun settingsPath(screen: String?): List<DemoSettingsRoute> = when (screen) {
-        "clash", "clashmanual", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes" -> listOf(DemoSettingsRoute.Clash)
+        "clash", "clashmanual", "clashservice", "clashrules", "clashcore", "clashcheck", "clashhelp", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes" -> listOf(DemoSettingsRoute.Clash)
         "proxybrowser" -> listOf(DemoSettingsRoute.ProxyBrowser)
         "proxyprofile" -> ownedProxyProfiles.firstOrNull()?.let { listOf(DemoSettingsRoute.ProxyProfile(it.first, it.second)) } ?: emptyList()
         "mac", "offlinemac" -> listOf(DemoSettingsRoute.Mac)

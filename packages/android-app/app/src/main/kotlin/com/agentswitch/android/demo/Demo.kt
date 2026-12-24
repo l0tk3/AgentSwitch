@@ -170,7 +170,7 @@ object Demo {
     )
     private val settingsScreens = setOf(
         "settings", "mac", "offlinemac", "sessions", "transcript", "transcriptfiles", "clash", "clashmanual", "clashservice",
-        "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile",
+        "clashrules", "clashcore", "clashcheck", "clashhelp", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile",
         "passwords", "password", "passwordedit", "about", "licenses", "license",
         // Settings › Rooms on Mac & Rooms & Topics (lead #4153, Batch 1C).
         "roomsettings", "roomsettingsoff", "roomsettingsold", "safeguardrewind", "settingstopics",

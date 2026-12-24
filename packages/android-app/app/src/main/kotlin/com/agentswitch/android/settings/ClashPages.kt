@@ -181,8 +181,8 @@ internal fun ClashManualScreen(clash: ClashModel) {
         if (manual == null || !manual.live) {
             FormSection {
                 FormNote(
-                    if (view?.running == true) "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选"
-                    else "Clash Verge 没有在运行",
+                    if (view?.running == true) "${view.clientName} 还没用上 AgentSwitch 的 Manual 分组：在 Clash 客户端里更新一次 AgentSwitch 订阅后就能在这里选"
+                    else "${view?.clientName ?: "Clash 客户端"} 没有在运行",
                     color = Theme.waiting,
                     first = true,
                 )
@@ -474,7 +474,7 @@ internal fun ClashTextScreen(clash: ClashModel, template: ClashTemplate?) {
     val help = when (template) {
         ClashTemplate.Domestic -> "一行一条规则，写成“类型,内容”，例如 DOMAIN-SUFFIX,cn 或 PROCESS-NAME,WeChat；不写去向（这里的都直连），空行和 # 开头的行不算"
         ClashTemplate.Block -> "一行一条规则，写成“类型,内容”，例如 DOMAIN-SUFFIX,doubleclick.net；不写去向（这里的都拦截），空行和 # 开头的行不算"
-        null -> "这是订阅里 dns: 下面的整段内容（YAML，不含 dns: 这一行），打开开关后它会替换掉订阅自带的那一段，改完要等 Clash Verge 重新取一次订阅才生效"
+        null -> "这是订阅里 dns: 下面的整段内容（YAML，不含 dns: 这一行），打开开关后它会替换掉订阅自带的那一段，改完要等 Clash 客户端重新取一次订阅才生效"
     }
 
     LaunchedEffect(Unit) {
@@ -534,6 +534,133 @@ internal fun ClashTextScreen(clash: ClashModel, template: ClashTemplate?) {
         if (custom) {
             FormSection {
                 FormButton("Use Built-In", { keep(null) }, first = true, enabled = !saving, destructive = true)
+            }
+        }
+    }
+}
+
+/** Bilingual (EN / 中文) v3 copy for Clash Integration's `How It Works` sheet (v1.5.36). */
+internal object ClashHowItWorksCopy {
+    data class Item(val title: String, val body: String)
+    data class Section(val heading: String, val items: List<Item>)
+    data class Content(val title: String, val sections: List<Section>)
+
+    val en = Content(
+        title = "How It Works",
+        sections = listOf(
+            Section(
+                heading = "How It Works",
+                items = listOf(
+                    Item(
+                        "Your Clash client runs the engine",
+                        "Your Clash / Mihomo client (such as Clash Verge, Mihomo Party, FlClash, etc.) hosts the mihomo core and macOS TUN privileges. AgentSwitch never runs a second proxy core.",
+                    ),
+                    Item(
+                        "AgentSwitch controls your routing",
+                        "Your subscriptions stay in AgentSwitch, which compiles isolated AI routing groups (Claude, OpenAI, Grok, Antigravity), serves a local-only (127.0.0.1) profile URL to your Clash client, and talks directly to the running mihomo core via its local controller API.",
+                    ),
+                ),
+            ),
+            Section(
+                heading = "Good to Know",
+                items = listOf(
+                    Item(
+                        "Manage daily routing here",
+                        "Switching nodes, testing delays, reloading rules (Apply at Once), and toggling TUN Mode take effect in the running mihomo core immediately — just leave your Clash client running quietly in the background.",
+                    ),
+                    Item(
+                        "Your Clash client's window may look out of sync",
+                        "Live core changes don't update your Clash client's own cached UI or saved preferences. Refresh the AgentSwitch profile in your Clash client to sync its view; restarting the client restores its own saved TUN default.",
+                    ),
+                    Item(
+                        "TUN toggle requires system privileges",
+                        "Switching TUN Mode from AgentSwitch requires your Clash client's privileged helper / Service Mode (or TUN permissions) to be enabled so macOS allows managing the virtual network interface.",
+                    ),
+                    Item(
+                        "Strict region isolation for AI services",
+                        "AI service groups reject unsupported UDP instead of falling back to Manual (browsers automatically fall back to TCP), preventing accidental IP or region leaks.",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    val zh = Content(
+        title = "原理与使用说明",
+        sections = listOf(
+            Section(
+                heading = "工作原理",
+                items = listOf(
+                    Item(
+                        "你的 Clash 客户端负责运行内核",
+                        "Clash / Mihomo 客户端（如 Clash Verge、Mihomo Party、FlClash 等）负责托管 mihomo 内核与 macOS TUN 系统权限。AgentSwitch 不会另起第二个代理内核。",
+                    ),
+                    Item(
+                        "AgentSwitch 负责接管分流与调度",
+                        "你的机场订阅保存在 AgentSwitch 中；它负责编译按服务隔离的 AI 代理组（Claude、OpenAI、Grok、Antigravity），通过仅限本机访问（127.0.0.1）的订阅地址提供给 Clash 客户端，并直接通过本机控制接口与运行中的 mihomo 内核通信。",
+                    ),
+                ),
+            ),
+            Section(
+                heading = "使用注意事项",
+                items = listOf(
+                    Item(
+                        "日常操作都在这里完成",
+                        "切换节点、测延迟、立即重载规则（Apply at Once）以及开关 TUN 模式都会实时生效于运行中的 mihomo 内核——平时让 Clash 客户端安静在后台运行即可。",
+                    ),
+                    Item(
+                        "Clash 客户端自身界面可能显得“不同步”",
+                        "对运行中内核的实时改动不会写回 Clash 客户端自己的缓存界面或偏好文件。如需让客户端界面同步最新分组，在 Clash 客户端里刷新一下 AgentSwitch 订阅即可；重启 Clash 客户端会恢复它自己保存的默认 TUN 状态。",
+                    ),
+                    Item(
+                        "开关 TUN 模式需要系统权限",
+                        "在 AgentSwitch 中直接开关 TUN 模式，需要先在 Clash 客户端里启用系统权限 / Service Mode，允许 macOS 管理虚拟网卡。",
+                    ),
+                    Item(
+                        "AI 服务启用严格区域隔离",
+                        "AI 代理组遇到节点不支持的 UDP 流量会直接拒绝，而不是回退到 Manual（浏览器等客户端会自动回退 TCP），避免意外走错出口 IP 或触发区域风控。",
+                    ),
+                ),
+            ),
+        ),
+    )
+}
+
+/** Bilingual (`EN | 中文`, defaulting to `EN`) sheet explaining how AgentSwitch + Clash core cooperate (v1.5.36). */
+@Composable
+internal fun ClashHowItWorksSheet() {
+    val back = rememberBack()
+    var lang by remember { mutableStateOf(0) }
+    val content = if (lang == 0) ClashHowItWorksCopy.en else ClashHowItWorksCopy.zh
+
+    ProxyPage(content.title, "", leading = { BarWord("Done", back) }) {
+        Segmented(
+            labels = listOf("EN", "中文"),
+            selected = lang,
+            onSelect = { lang = it },
+            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+        )
+        for (section in content.sections) {
+            FormSection(section.heading) {
+                section.items.forEachIndexed { index, item ->
+                    FormRow(first = index == 0) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                item.title,
+                                color = Theme.ink,
+                                style = plain(15, androidx.compose.ui.text.font.FontWeight.SemiBold),
+                            )
+                            Text(
+                                item.body,
+                                color = Theme.secondaryInk,
+                                style = plain(14),
+                            )
+                        }
+                    }
+                }
             }
         }
     }

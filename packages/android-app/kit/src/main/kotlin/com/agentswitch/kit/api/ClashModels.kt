@@ -487,11 +487,23 @@ data class ClashGroup(
     val members: List<String> = emptyList(),
 )
 
+/** Current Clash controller connection summary (v1.5.36; never contains secrets). */
+@Serializable
+data class ClashController(
+    val custom: Boolean = false,
+    val address: String? = null,
+    val hasSecret: Boolean = false,
+)
+
 @Serializable
 data class ClashView(
-    /** Clash Verge is on this Mac; its core answers. */
+    /** A supported Clash client is on this Mac; its core answers. */
     val found: Boolean,
     val running: Boolean,
+    /** Detected/connected Clash client name (v1.5.36, e.g. `Clash Verge`, `Mihomo Party`, `FlClash`); null on older Macs or when stopped. */
+    val client: String? = null,
+    /** Current controller connection summary (v1.5.36); null on older Macs. */
+    val controller: ClashController? = null,
     val version: String? = null,
     val tun: Boolean? = null,
     val source: ClashSource? = null,
@@ -512,10 +524,10 @@ data class ClashView(
     /** The subscription's default group, which can be called `Manual`; null: it has none such, or has a `Manual`. */
     val defaultGroup: String? = null,
     val dns: ClashDNSState,
-    /** The core runs the subscription AgentSwitch makes; it is the one made now (else Clash Verge fetches it again). */
+    /** The core runs the subscription AgentSwitch makes; it is the one made now (else the Clash client fetches it again). */
     val active: Boolean,
     val upToDate: Boolean,
-    /** When Clash Verge last fetched it (ms since 1970); null: not since the service started. */
+    /** When the Clash client last fetched it (ms since 1970); null: not since the service started. */
     @Serializable(with = WholeNumber::class) val fetchedAt: Long? = null,
     /** With `applyNow` on: what the core said of the subscription it would not load; null when loaded or older Mac. */
     val applyProblem: String? = null,
@@ -526,6 +538,9 @@ data class ClashView(
     /** Additional live `Selector` groups from the running core; empty on older Macs. */
     val groups: List<ClashGroup> = emptyList(),
 ) {
+    /** Display name for the detected Clash client, falling back to `Clash Core` on older Macs or when stopped. */
+    val clientName: String get() = client?.takeIf { it.isNotBlank() } ?: "Clash Core"
+
     /** The Mac keeps several subscriptions (§10); one that does not has the one, replaced or removed. */
     val keepsSeveral: Boolean get() = subscriptions != null
 
@@ -537,23 +552,24 @@ data class ClashView(
     fun state(template: ClashTemplate): ClashTemplateState? = templates[template.rawValue]
 
     /**
-     * What is still to do, in order; empty when nothing is. Said from the phone: Clash Verge is on the Mac, and
+     * What is still to do, in order; empty when nothing is. Said from the phone: the Clash client is on the Mac, and
      * adding AgentSwitch's subscription to it is done there (the address it takes it by works on the Mac alone).
      */
     val todo: List<String>
         get() {
-            if (!found) return listOf("Mac 上没有找到 Clash Verge")
-            if (!running) return listOf("Mac 上的 Clash Verge 没有在运行：在 Mac 上打开它")
+            val label = client?.takeIf { it.isNotBlank() } ?: "Clash 客户端"
+            if (!found) return listOf("Mac 上没有找到运行中的 $label")
+            if (!running) return listOf("Mac 上的 $label 没有在运行：在 Mac 上打开它")
             val steps = mutableListOf<String>()
             if (source == null) steps.add("先在下面给一个订阅：一条链接、一个文件，或者从 Clash Verge 导入")
-            else if (!active) steps.add("在 Mac 的 Clash Verge 里添加并切换到 AgentSwitch 订阅（Mac 上 AgentSwitch 的 Clash 页有一键添加）")
+            else if (!active) steps.add("在 Mac 的 $label 里添加并切换到 AgentSwitch 订阅（Mac 上 AgentSwitch 的 Clash 页有一键添加）")
             else if (!upToDate) {
                 steps.add(
                     applyProblem?.takeIf { it.isNotEmpty() }?.let { "内核没有接受新的订阅：$it" }
-                        ?: "订阅的正文变了（分组、规则集或 DNS）：在 Mac 的 Clash Verge 里更新一次 AgentSwitch 订阅，或者等它自己来取（每小时一次）",
+                        ?: "订阅的正文变了（分组、规则集或 DNS）：在 Mac 的 $label 里更新一次 AgentSwitch 订阅，或者等它自己来取（每小时一次）",
                 )
             }
-            if (tun == false) steps.add("打开 Mac 上 Clash Verge 的 TUN 模式")
+            if (tun == false) steps.add("打开 Mac 上 $label 的 TUN 模式")
             return steps
         }
 

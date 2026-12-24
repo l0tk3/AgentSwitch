@@ -160,4 +160,43 @@ class ClashModelTest {
             assertEquals(null, clash.error)
         }
     }
+
+    @Test
+    fun setTunUpdatesStateAndSurfacesRefusalInline() {
+        val mac = Keeping(refused = setOf(2))
+        keeping(mac) { clash ->
+            clash.setTun(false)
+            settle()
+            mac.hold.complete(Unit)
+            until { !clash.togglingTun }
+            assertEquals(null, clash.tunError)
+
+            // Refused toggle surfaces inline in `tunError` and releases `togglingTun`.
+            clash.setTun(true)
+            settle()
+            until { !clash.togglingTun }
+            assertEquals("refused 2", clash.tunError)
+
+            // Next successful toggle clears `tunError`.
+            clash.setTun(false)
+            settle()
+            until { !clash.togglingTun }
+            assertEquals(null, clash.tunError)
+        }
+    }
+
+    @Test
+    fun howItWorksCopyHasCompleteBilingualSections() {
+        for (content in listOf(ClashHowItWorksCopy.en, ClashHowItWorksCopy.zh)) {
+            assertEquals(2, content.sections.size)
+            assertEquals(2, content.sections[0].items.size)
+            assertEquals(4, content.sections[1].items.size)
+            for (section in content.sections) {
+                for (item in section.items) {
+                    assertFalse(item.title.isBlank())
+                    assertFalse(item.body.isBlank())
+                }
+            }
+        }
+    }
 }
