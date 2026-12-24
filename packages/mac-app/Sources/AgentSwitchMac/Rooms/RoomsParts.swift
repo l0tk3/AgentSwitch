@@ -1012,6 +1012,13 @@ struct RoomMemberCard: View {
     /// `Continue As` (user #503): the profiles its session could go on under, and going on under one; empty: none.
     var continueChoices: [AgentProfile] = []
     var continueAs: (AgentProfile) -> Void = { _ in }
+    /// Live model & effort controls on the card when the seat's terminal supports `sets` (#5259/#5260).
+    var modelOptions: [TerminalModelOption] = []
+    var baseModels: [TerminalModelOption] = []
+    var effortLevels: [String] = []
+    var changingSettings: Bool = false
+    var setModel: ((String) -> Void)? = nil
+    var setEffort: ((String) -> Void)? = nil
     @State private var renaming = false
     @State private var newName = ""
     @Environment(\.interfaceLook) private var look
@@ -1031,8 +1038,22 @@ struct RoomMemberCard: View {
             }
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
                 if let card = seat.card {
+                    let canSwitch = seat.here && seat.terminal != nil && card.sets == true
+                    let modelDisplay = RecordDisplay.modelLabel(card.model, in: modelOptions + baseModels)
+                    let modelLock = canSwitch ? (Self.settingLock(harness: card.agent, state: seat.state, whileWorking: false) ?? (modelOptions.isEmpty ? "还没有读到它的模型列表。" : nil)) : nil
+                    let effortDisplay = card.effort.map(TerminalEffort.name)
+                    let effortLock = canSwitch ? Self.settingLock(harness: card.agent, state: seat.state, whileWorking: card.agent == "claude-code") : nil
                     line("Agent", HarnessName.display(card.agent))
-                    if let model = card.model { line("Model", ModelName.display(model)) }
+                    if canSwitch {
+                        modelRow(card: card, display: modelDisplay ?? "Model", lock: modelLock)
+                    } else if let modelDisplay {
+                        line("Model", modelDisplay)
+                    }
+                    if canSwitch && !effortLevels.isEmpty {
+                        effortRow(card: card, display: effortDisplay ?? "Default", lock: effortLock)
+                    } else if let effortDisplay {
+                        line("Effort", effortDisplay)
+                    }
                     line("Profile", card.profile ?? "Default")
                     line("Node", card.node ?? "This Node")
                     line("Folder", DisplayPath.short(card.cwd, home: home), mono: true)
@@ -1207,6 +1228,91 @@ struct RoomMemberCard: View {
         GridRow {
             Text(label).mono(12).foregroundStyle(Look.faint).gridColumnAlignment(.leading)
             Text(value).font(.system(size: 12, design: mono ? .monospaced : .default)).foregroundStyle(color).lineLimit(1).truncationMode(.middle).help(help ?? value)
+        }
+    }
+
+    @ViewBuilder
+    private func modelRow(card: SeatCard, display: String, lock: String?) -> some View {
+        GridRow {
+            Text("Model").mono(12).foregroundStyle(Look.faint).gridColumnAlignment(.leading)
+            if lock == nil, !changingSettings, let setModel {
+                MenuButton(entries: { modelMenuEntries(card: card, choose: setModel) }, help: "Model") {
+                    HStack(spacing: 4) {
+                        Text(display).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                        LookGlyph(glyph: "▾", symbol: "chevron.down", size: 9).foregroundStyle(Look.ink2)
+                    }
+                    .foregroundStyle(Look.ink)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 4) {
+                    if changingSettings { BrailleSpinner() }
+                    Text(display).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                }
+                .foregroundStyle(Look.faint)
+                .help(lock ?? display)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func effortRow(card: SeatCard, display: String, lock: String?) -> some View {
+        GridRow {
+            Text("Effort").mono(12).foregroundStyle(Look.faint).gridColumnAlignment(.leading)
+            if lock == nil, !changingSettings, let setEffort {
+                MenuButton(entries: { effortMenuEntries(card: card, choose: setEffort) }, help: TerminalEffort.word(card.agent)) {
+                    HStack(spacing: 4) {
+                        Text(display).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                        LookGlyph(glyph: "▾", symbol: "chevron.down", size: 9).foregroundStyle(Look.ink2)
+                    }
+                    .foregroundStyle(Look.ink)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 4) {
+                    if changingSettings { BrailleSpinner() }
+                    Text(display).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                }
+                .foregroundStyle(Look.faint)
+                .help(lock ?? display)
+            }
+        }
+    }
+
+    private func modelMenuEntries(card: SeatCard, choose: @escaping (String) -> Void) -> [MenuEntry] {
+        let entry = { (option: TerminalModelOption) in
+            MenuEntry(title: option.name, checked: RecordDisplay.isCurrent(option, model: card.model), action: { choose(option.id) })
+        }
+        let older = modelOptions.filter(\.older)
+        return modelOptions.filter { !$0.older }.map(entry)
+            + (older.isEmpty ? [] : [.separator, MenuEntry(title: "Older", symbol: "clock", children: older.map(entry))])
+            + (card.agent == "claude-code" ? [.separator, MenuEntry(title: "Claude Code 会把它记成新会话的默认模型", enabled: false)]
+                : card.agent == "grok" ? [.separator, MenuEntry(title: "Grok 会把它记成新会话的默认模型", enabled: false)]
+                : card.agent == "agy" ? [.separator, MenuEntry(title: "Antigravity 会把它记成新会话的默认模型", enabled: false)] : [])
+    }
+
+    private func effortMenuEntries(card: SeatCard, choose: @escaping (String) -> Void) -> [MenuEntry] {
+        effortLevels.map { level in
+            MenuEntry(title: TerminalEffort.name(level), checked: card.effort == level, action: { choose(level) })
+        }
+    }
+
+    static func settingLock(harness: String, state: SeatState?, whileWorking: Bool) -> String? {
+        switch state {
+        case .idle:
+            return RecordDisplay.locked(harness: harness, status: "idle", waiting: false, whileWorking: whileWorking, sets: true)
+        case .busy:
+            return RecordDisplay.locked(harness: harness, status: "working", waiting: false, whileWorking: whileWorking, sets: true)
+        case .waiting:
+            return RecordDisplay.locked(harness: harness, status: "waiting", waiting: true, whileWorking: whileWorking, sets: true)
+        case .exited:
+            return RecordDisplay.locked(harness: harness, status: "exited", waiting: false, whileWorking: whileWorking, sets: true)
+        case .reconnecting, .limited, .signedOut, .blocked, .error, .offline:
+            return "当前状态（\(state?.word ?? "")）下暂不可切换。"
+        case nil:
+            return "当前状态未知，暂不可切换。"
         }
     }
 }

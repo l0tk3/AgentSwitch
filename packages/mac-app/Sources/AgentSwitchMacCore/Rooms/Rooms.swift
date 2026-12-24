@@ -152,20 +152,29 @@ public struct SeatCard: Decodable, Equatable, Sendable {
     public let name: String
     public let cwd: String
     public let model: String?
+    public let effort: String?
     public let profile: String?
+    public let profileId: String?
     public let color: String?
     public let mode: String?
     public let node: String?
+    /// Whether the running terminal supports live model and effort switching (`a5f9fd11`, #5259); nil from older daemons.
+    public let sets: Bool?
 
-    public init(agent: String, name: String, cwd: String, model: String? = nil, profile: String? = nil, color: String? = nil, mode: String? = nil, node: String? = nil) {
+    public init(agent: String, name: String, cwd: String, model: String? = nil, effort: String? = nil,
+                profile: String? = nil, profileId: String? = nil, color: String? = nil, mode: String? = nil,
+                node: String? = nil, sets: Bool? = nil) {
         self.agent = agent
         self.name = name
         self.cwd = cwd
         self.model = model
+        self.effort = effort
         self.profile = profile
+        self.profileId = profileId
         self.color = color
         self.mode = mode
         self.node = node
+        self.sets = sets
     }
 
     public var profileColor: ProfileColor? { color.flatMap(ProfileColor.init(rawValue:)) }

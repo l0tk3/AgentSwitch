@@ -501,4 +501,30 @@ final class SessionRecordTests: XCTestCase {
         XCTAssertNil(RecordDisplay.modelLabel(nil, in: options))
         XCTAssertNil(RecordDisplay.modelLabel("", in: options))
     }
+
+    /// Regression test for `#5259` / `#5260`: `SeatCard` decodes `effort`, `profileId`, `sets` (and stays backward
+    /// compatible when omitted), and `TerminalInfo` decodes `modelNow` so bottom bar & header don't fall back to "Model".
+    func testSeatCardExtendedFieldsAndTerminalInfoModelNowDecode() throws {
+        let richCard = try JSONDecoder().decode(SeatCard.self, from: Data(#"""
+        {"agent":"agy","name":"worker","cwd":"/work","model":"gemini-4-neon-high","effort":"xhigh","profile":"Work","profileId":"p1","sets":true}
+        """#.utf8))
+        XCTAssertEqual(richCard.model, "gemini-4-neon-high")
+        XCTAssertEqual(richCard.effort, "xhigh")
+        XCTAssertEqual(richCard.profileId, "p1")
+        XCTAssertEqual(richCard.sets, true)
+
+        let legacyCard = try JSONDecoder().decode(SeatCard.self, from: Data(#"""
+        {"agent":"claude-code","name":"old","cwd":"/work"}
+        """#.utf8))
+        XCTAssertNil(legacyCard.effort)
+        XCTAssertNil(legacyCard.profileId)
+        XCTAssertNil(legacyCard.sets)
+
+        let term = try JSONDecoder().decode(TerminalInfo.self, from: Data(#"""
+        {"id":"t1","harness":"agy","cwd":"/work","modelNow":"gemini-4-neon-high","effort":"xhigh","name":"agy","status":"idle","createdAt":1,"sets":true}
+        """#.utf8))
+        XCTAssertNil(term.model)
+        XCTAssertEqual(term.modelNow, "gemini-4-neon-high")
+        XCTAssertEqual(RecordDisplay.model(now: nil ?? term.modelNow, record: nil, started: term.model), "gemini-4-neon-high")
+    }
 }

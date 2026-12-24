@@ -813,6 +813,10 @@ final class RoomsModel {
         selected = nil
         error = nil
         problem = nil
+        models = [:]
+        efforts = [:]
+        profileModels = [:]
+        seatChanging = []
         draft = ""
         drafts = [:]
         sheet = nil
@@ -2409,7 +2413,84 @@ final class RoomsModel {
 
     func loadTerminals() {
         guard !demo else { return }
-        Task { if let list = try? await client().terminals() { terminals = list.terminals.filter { $0.status != "exited" } } }
+        let node = nodeId
+        let ask = client()
+        Task {
+            guard let list = try? await ask.terminals(), nodeId == node else { return }
+            terminals = list.terminals.filter { $0.status != "exited" }
+            models = list.models
+            efforts = list.efforts
+            profileModels = list.profileModels
+        }
+    }
+
+    /// Handles whose model or effort change request is currently in flight (#5259).
+    private(set) var seatChanging: Set<String> = []
+
+    /// Base model options for a room seat's agent and profile (before Daybreak filtering).
+    func seatBaseModels(for seat: RoomSeat, running: TerminalInfo? = nil) -> [TerminalModelOption] {
+        guard let agent = seat.card?.agent else { return [] }
+        let profileId = seat.card?.profileId ?? running?.profileId ?? "default"
+        return profileModels[agent]?[profileId]?.models ?? models[agent] ?? []
+    }
+
+    /// Offered model options for a room seat, respecting Codex Daybreak when running info is loaded.
+    func seatModelOptions(for seat: RoomSeat, running: TerminalInfo? = nil) -> [TerminalModelOption] {
+        TerminalDaybreak.offered(seatBaseModels(for: seat, running: running), on: running?.daybreak)
+    }
+
+    /// Thinking/effort levels for a room seat's current model.
+    func seatEffortLevels(for seat: RoomSeat, running: TerminalInfo? = nil) -> [String] {
+        guard let agent = seat.card?.agent else { return [] }
+        let base = seatBaseModels(for: seat, running: running)
+        let current = seat.card?.model ?? running?.modelNow ?? running?.model
+        return TerminalEffort.levels(models: [agent: base], any: efforts, harness: agent, current: current)
+    }
+
+    /// Live-switches a seated member's model directly from its member card (#5259).
+    func setSeatModel(_ modelId: String, seat handle: String) {
+        guard !demo, let seat = room?.seat(handle), seat.here, let terminalId = seat.terminal, seat.card?.sets == true else { return }
+        guard seatChanging.insert(handle).inserted else { return }
+        let ask = client(), node = nodeId, roomId = selected
+        Task {
+            defer { seatChanging.remove(handle) }
+            do {
+                try await ask.setTerminalModel(id: terminalId, model: modelId)
+                if nodeId == node, selected == roomId {
+                    problem = nil
+                    await load()
+                    loadTerminals()
+                }
+            } catch {
+                if nodeId == node, selected == roomId {
+                    let message = Self.say(error)
+                    problem = RecordDisplay.refusal(message) ?? message
+                }
+            }
+        }
+    }
+
+    /// Live-switches a seated member's thinking/effort level directly from its member card (#5259).
+    func setSeatEffort(_ level: String, seat handle: String) {
+        guard !demo, let seat = room?.seat(handle), seat.here, let terminalId = seat.terminal, seat.card?.sets == true else { return }
+        guard seatChanging.insert(handle).inserted else { return }
+        let ask = client(), node = nodeId, roomId = selected
+        Task {
+            defer { seatChanging.remove(handle) }
+            do {
+                try await ask.setTerminalEffort(id: terminalId, effort: level)
+                if nodeId == node, selected == roomId {
+                    problem = nil
+                    await load()
+                    loadTerminals()
+                }
+            } catch {
+                if nodeId == node, selected == roomId {
+                    let message = Self.say(error)
+                    problem = RecordDisplay.refusal(message) ?? message
+                }
+            }
+        }
     }
 
     // MARK: the stage (user #368)

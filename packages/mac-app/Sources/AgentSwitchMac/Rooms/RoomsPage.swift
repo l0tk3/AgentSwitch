@@ -1140,7 +1140,13 @@ struct RoomView: View {
                                openTerminal: seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.named(mark) { model.chooseAvatar(handle) } },
                                messages: { model.named(mark) { model.showOnly(handle) } }, rewindSeen: { model.named(mark) { model.rewindSeen(handle) } }, filesBack: { model.named(mark) { model.card = nil; model.lookAtFilesBack(handle) } },
                                continueChoices: running.map { model.continueChoices($0) } ?? [],
-                               continueAs: { profile in if let running { model.named(mark) { model.continueAs(seat: handle, terminal: running, profile: profile) } } })
+                               continueAs: { profile in if let running { model.named(mark) { model.continueAs(seat: handle, terminal: running, profile: profile) } } },
+                               modelOptions: model.seatModelOptions(for: seat, running: running),
+                               baseModels: model.seatBaseModels(for: seat, running: running),
+                               effortLevels: model.seatEffortLevels(for: seat, running: running),
+                               changingSettings: model.seatChanging.contains(handle),
+                               setModel: { id in model.named(mark) { model.setSeatModel(id, seat: handle) } },
+                               setEffort: { level in model.named(mark) { model.setSeatEffort(level, seat: handle) } })
                     .padding(.top, 10).padding(.trailing, 18)
                     .onAppear { model.loadTerminals(); model.loadProfiles() }
             }

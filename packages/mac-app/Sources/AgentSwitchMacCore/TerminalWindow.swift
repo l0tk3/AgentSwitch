@@ -14,6 +14,8 @@ public struct TerminalInfo: Decodable, Equatable, Sendable, Identifiable {
     public let cwd: String
     public let workdir: String
     public let model: String?
+    /// The model it runs on now, once reported (`model` is what it was started with; #5260).
+    public let modelNow: String?
     /// The thinking level it was started at, when one was chosen.
     public let effort: String?
     /// How it asks now, in its own word, once anything has said (`mode` is what it was started with).
@@ -71,11 +73,11 @@ public struct TerminalInfo: Decodable, Equatable, Sendable, Identifiable {
     public private(set) var restartPending = false
 
     private enum CodingKeys: String, CodingKey {
-        case id, harness, cwd, workdir, model, effort, modeNow, suggestion, meter, sets, daybreak, mode, name, customName, status, cols, rows, createdAt, exitCode, agentSessionId, resumedFrom, forked,
+        case id, harness, cwd, workdir, model, modelNow, effort, modeNow, suggestion, meter, sets, daybreak, mode, name, customName, status, cols, rows, createdAt, exitCode, agentSessionId, resumedFrom, forked,
              permissions, subagents, profile, device, outdated, restartPending
     }
 
-    public init(id: String, harness: String, cwd: String, workdir: String? = nil, model: String? = nil, mode: String? = nil,
+    public init(id: String, harness: String, cwd: String, workdir: String? = nil, model: String? = nil, modelNow: String? = nil, mode: String? = nil,
                 name: String, customName: Bool = false, status: String, cols: Int? = nil, rows: Int? = nil, createdAt: Int64 = 0,
                 exitCode: Int? = nil, agentSessionId: String? = nil, resumedFrom: String? = nil, forked: Bool = false,
                 permissions: [TerminalRequest] = [], subagents: [TerminalSubagent] = [], effort: String? = nil, modeNow: String? = nil,
@@ -90,6 +92,7 @@ public struct TerminalInfo: Decodable, Equatable, Sendable, Identifiable {
         self.cwd = cwd
         self.workdir = workdir.flatMap { $0.isEmpty ? nil : $0 } ?? cwd
         self.model = model.flatMap { $0.isEmpty ? nil : $0 }
+        self.modelNow = modelNow.flatMap { $0.isEmpty ? nil : $0 }
         self.mode = mode.flatMap { $0.isEmpty ? nil : $0 }
         self.name = name
         self.customName = customName
@@ -112,6 +115,7 @@ public struct TerminalInfo: Decodable, Equatable, Sendable, Identifiable {
                   cwd: (try? c.decodeIfPresent(String.self, forKey: .cwd)) ?? "",
                   workdir: (try? c.decodeIfPresent(String.self, forKey: .workdir)) ?? nil,
                   model: (try? c.decodeIfPresent(String.self, forKey: .model)) ?? nil,
+                  modelNow: (try? c.decodeIfPresent(String.self, forKey: .modelNow)) ?? nil,
                   mode: (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? nil,
                   name: (try? c.decodeIfPresent(String.self, forKey: .name)) ?? "",
                   customName: (try? c.decodeIfPresent(Bool.self, forKey: .customName)) ?? false,

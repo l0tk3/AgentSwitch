@@ -260,7 +260,7 @@ struct TerminalRecordPane: View {
 
     private func header(_ info: TerminalInfo, _ record: PaneRecord) -> some View {
         let baseModels = model.profileModels[info.harness]?[info.profileId ?? "default"]?.models ?? model.models[info.harness] ?? []
-        let modelName = RecordDisplay.modelLabel(RecordDisplay.model(now: record.modelNow, record: record.usage?.model, started: info.model), in: baseModels)
+        let modelName = RecordDisplay.modelLabel(RecordDisplay.model(now: record.modelNow ?? info.modelNow, record: record.usage?.model, started: info.model), in: baseModels)
         return HStack(alignment: .top, spacing: 12) {
         // The mark alone, no frame round it (user #535).
         AgentLogo(harness: info.harness, size: 34, bare: true).padding(.top, 4)
@@ -831,7 +831,7 @@ private struct RecordDock: View {
         // How it asks: what its stream or screen said last, else its record's word, else what it was started with.
         let raw = RecordDisplay.modeNow(now: record.modeNow ?? info?.modeNow, record: record.mode, started: info?.mode)
         let mode = RecordDisplay.mode(raw) ?? raw?.capitalized
-        let current = RecordDisplay.model(now: record.modelNow, record: record.usage?.model, started: info?.model)
+        let current = RecordDisplay.model(now: record.modelNow ?? info?.modelNow, record: record.usage?.model, started: info?.model)
         let profileId = info?.profileId ?? "default"
         let baseModels = model.profileModels[harness]?[profileId]?.models ?? model.models[harness] ?? []
         let levels = TerminalEffort.levels(models: [harness: baseModels], any: model.efforts, harness: harness, current: current)
@@ -937,7 +937,7 @@ private struct RecordDock: View {
     /// Why the model it is on cannot run as Codex's Daybreak switch stands; nil when it can, or where there is no switch.
     private func daybreakClash(_ info: TerminalInfo?, _ record: PaneRecord) -> String? {
         guard let on = record.daybreakNow ?? info?.daybreak else { return nil }
-        let current = RecordDisplay.model(now: record.modelNow, record: record.usage?.model, started: info?.model)
+        let current = RecordDisplay.model(now: record.modelNow ?? info?.modelNow, record: record.usage?.model, started: info?.model)
         let options = model.models[info?.harness ?? record.agent] ?? []
         let option = options.first { RecordDisplay.isCurrent($0, model: current) }
         return TerminalDaybreak.clash(model: option, on: on, name: RecordDisplay.modelLabel(current, in: options))
