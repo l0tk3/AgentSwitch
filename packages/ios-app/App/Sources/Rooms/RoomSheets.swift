@@ -203,7 +203,7 @@ private struct SeatCardPage: View {
                 Section {
                     if let card = seat.card {
                         line("Agent", RoomArt.agentName(card.agent))
-                        line("Model", card.model.map(ModelName.display) ?? "Default")
+                        seatModelAndEffortRows(seat, card: card)
                         line("Profile", card.profile ?? "Default")
                         line("Node", card.node ?? app.profile?.name ?? "Mac")
                         line("Folder", app.files.home.map { MacPath.short(card.cwd, home: $0) } ?? MacPath.tilde(card.cwd), code: true)
@@ -304,8 +304,12 @@ private struct SeatCardPage: View {
         .navigationTitle("@\(handle)")
         .onAppear { if mark == nil { mark = model.membersMoved } }
         .navigationBarTitleDisplayMode(.inline)
-        // The node's running sessions, fresh, for one brought from another node to be given.
-        .task { if model.detail?.seat(handle)?.carried == true { await app.refreshTerminals() } }
+        // The node's running sessions, fresh, for one brought from another node or live model/effort menus (#5259).
+        .task {
+            if model.detail?.seat(handle)?.carried == true || app.terminals.list == nil {
+                await app.refreshTerminals()
+            }
+        }
         .sheet(isPresented: Binding(get: { filesBack != nil }, set: { if !$0 { filesBack = nil } })) {
             if let shown = filesBack {
                 FilesBackPage(handle: handle, files: shown.files, put: { force in
@@ -412,6 +416,88 @@ private struct SeatCardPage: View {
         defer { busy = false }
         said = nil
         await run(work)
+    }
+
+    /// Model & Effort rows on a seat card (#5259/#5260): display prefers matching `TerminalModelOption.name` (e.g.
+    /// `Gemini 4 Neon`), and becomes an interactive menu calling `setTerminalModel`/`setTerminalEffort` when `card.sets == true`.
+    @ViewBuilder
+    private func seatModelAndEffortRows(_ seat: RoomSeat, card: SeatCard) -> some View {
+        let liveInfo = seat.here ? seat.terminal.flatMap { id in app.terminals.terminals.first { $0.id == id } } : nil
+        let profileId = card.profileId ?? liveInfo?.profile?.id
+        let options = TerminalDaybreak.offered(app.terminals.list?.offeredModels(for: card.agent, profile: profileId) ?? [], on: liveInfo?.daybreak)
+        let activeModel = card.model ?? liveInfo?.modelNow ?? liveInfo?.model
+        let activeEffort = card.effort ?? liveInfo?.effort
+        let modelDisplay = RecordDisplay.modelLabel(activeModel, in: options) ?? "Default"
+        let levels = EffortDisplay.levels(app.terminals.list, harness: card.agent, current: activeModel, profile: profileId)
+        let effortWord = EffortDisplay.word(card.agent)
+
+        if seat.canSwitchModelLive, let terminalId = seat.terminal, !options.isEmpty {
+            LabeledContent("Model") {
+                Menu {
+                    ForEach(options.filter { !$0.older }) { option in
+                        seatModelChoice(option, current: activeModel, terminalId: terminalId)
+                    }
+                    let older = options.filter(\.older)
+                    if !older.isEmpty {
+                        Menu("Older", systemImage: "clock") {
+                            ForEach(older) { option in seatModelChoice(option, current: activeModel, terminalId: terminalId) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(modelDisplay).lineLimit(1)
+                        LookGlyph(glyph: "▾", symbol: "chevron.down", size: 10)
+                    }
+                    .foregroundStyle(seat.canPickModelNow && !busy ? (look.isClassic ? Theme.signal : Theme.ink) : Theme.secondaryInk)
+                }
+                .disabled(busy || !seat.canPickModelNow)
+            }
+        } else {
+            line("Model", modelDisplay)
+        }
+
+        if seat.canSwitchModelLive, let terminalId = seat.terminal, !levels.isEmpty {
+            LabeledContent(effortWord) {
+                Menu {
+                    ForEach(levels, id: \.self) { level in
+                        Button {
+                            Task {
+                                await act {
+                                    _ = try await $0.setTerminalEffort(terminalId, effort: level)
+                                    await app.refreshTerminals()
+                                }
+                            }
+                        } label: {
+                            if activeEffort == level { Label(EffortDisplay.name(level), systemImage: "checkmark") }
+                            else { Text(EffortDisplay.name(level)) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(activeEffort.map(EffortDisplay.name) ?? "Default").lineLimit(1)
+                        LookGlyph(glyph: "▾", symbol: "chevron.down", size: 10)
+                    }
+                    .foregroundStyle(seat.canPickEffortNow && !busy ? (look.isClassic ? Theme.signal : Theme.ink) : Theme.secondaryInk)
+                }
+                .disabled(busy || !seat.canPickEffortNow)
+            }
+        } else if let activeEffort {
+            line(effortWord, EffortDisplay.name(activeEffort))
+        }
+    }
+
+    private func seatModelChoice(_ option: TerminalModelOption, current: String?, terminalId: String) -> some View {
+        Button {
+            Task {
+                await act {
+                    _ = try await $0.setTerminalModel(terminalId, model: option.id)
+                    await app.refreshTerminals()
+                }
+            }
+        } label: {
+            if RecordDisplay.isCurrent(option, model: current) { Label(option.name, systemImage: "checkmark") }
+            else { Text(option.name) }
+        }
     }
 
     /// Out and its terminal closed; with work unfinished it is asked for its handover note first, unless `now`.

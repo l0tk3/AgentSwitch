@@ -731,8 +731,9 @@ struct TerminalPage: View {
     /// Why the model it is on cannot run as the switch stands (nil: it can, or there is no switch).
     private var daybreakClash: String? {
         guard let on = daybreak, page.status != .exited else { return nil }
-        let option = (model.terminals.list?.offeredModels(for: page.harness, profile: listed.profile?.id) ?? []).first { RecordDisplay.isCurrent($0, model: currentModel) }
-        return TerminalDaybreak.clash(model: option, on: on, name: currentModel.map(ModelName.display))
+        let options = model.terminals.list?.offeredModels(for: page.harness, profile: listed.profile?.id) ?? []
+        let option = options.first { RecordDisplay.isCurrent($0, model: currentModel) }
+        return TerminalDaybreak.clash(model: option, on: on, name: RecordDisplay.modelLabel(currentModel, in: options))
     }
 
     /// `Daybreak On ▾`: on, off — the one it stands at checked — and what turning it does beyond this session. Codex
@@ -773,8 +774,10 @@ struct TerminalPage: View {
     private var modelMenu: some View {
         let resting = page.status == .idle && page.permissions.isEmpty
         let word = EffortDisplay.word(page.harness)
+        let options = model.terminals.list?.offeredModels(for: page.harness, profile: listed.profile?.id) ?? []
         let offer = TerminalModelMenu.offer(harness: page.harness, sets: listed.sets, exited: page.status == .exited, resting: resting,
-                                            options: model.terminals.list?.offeredModels(for: page.harness, profile: listed.profile?.id) ?? [], daybreak: daybreak)
+                                            options: options, daybreak: daybreak)
+        let label = RecordDisplay.modelLabel(currentModel, in: options) ?? "Model"
         return Menu {
             switch offer {
             case .ended:
@@ -805,7 +808,7 @@ struct TerminalPage: View {
         } label: {
             HStack(spacing: 3) {
                 if page.changingModel { BrailleSpinner(color: .secondary) }
-                Text([currentModel.map(ModelName.display) ?? "Model", slidesEffort ? nil : currentEffort.map(EffortDisplay.name)].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
+                Text([label, slidesEffort ? nil : currentEffort.map(EffortDisplay.name)].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
                 LookGlyph(glyph: "▾", symbol: "chevron.down", size: 10)
             }
             .mono(12, weight: .medium)

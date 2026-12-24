@@ -100,10 +100,17 @@ public struct SeatCard: Decodable, Sendable, Hashable {
     public let mode: String?
     /// The node it runs on; nil: the one asked.
     public let node: String?
+    /// Current thinking/effort level (e.g. `xhigh`), when set or reported (#5259/#5260).
+    public let effort: String?
+    /// Profile id (`default` or custom id) for per-profile model lists (#5259).
+    public let profileId: String?
+    /// Whether the running terminal supports live model/effort switching (#5259).
+    public let sets: Bool?
 
-    private enum CodingKeys: String, CodingKey { case agent, name, cwd, model, profile, color, mode, node }
+    private enum CodingKeys: String, CodingKey { case agent, name, cwd, model, profile, color, mode, node, effort, profileId, sets }
 
-    public init(agent: String, name: String, cwd: String, model: String? = nil, profile: String? = nil, color: ProfileColor? = nil, mode: String? = nil, node: String? = nil) {
+    public init(agent: String, name: String, cwd: String, model: String? = nil, profile: String? = nil, color: ProfileColor? = nil, mode: String? = nil, node: String? = nil,
+                effort: String? = nil, profileId: String? = nil, sets: Bool? = nil) {
         self.agent = agent
         self.name = name
         self.cwd = cwd
@@ -112,6 +119,9 @@ public struct SeatCard: Decodable, Sendable, Hashable {
         self.color = color
         self.mode = mode
         self.node = node
+        self.effort = effort
+        self.profileId = profileId
+        self.sets = sets
     }
 
     public init(from decoder: Decoder) throws {
@@ -124,6 +134,9 @@ public struct SeatCard: Decodable, Sendable, Hashable {
         color = (try? c.decodeIfPresent(String.self, forKey: .color)).flatMap { $0 }.flatMap(ProfileColor.init(rawValue:))
         mode = (try? c.decodeIfPresent(String.self, forKey: .mode)).flatMap { $0 }
         node = (try? c.decodeIfPresent(String.self, forKey: .node)).flatMap { $0 }
+        effort = (try? c.decodeIfPresent(String.self, forKey: .effort)).flatMap { $0 }
+        profileId = (try? c.decodeIfPresent(String.self, forKey: .profileId)).flatMap { $0 }
+        sets = (try? c.decodeIfPresent(Bool.self, forKey: .sets)).flatMap { $0 }
     }
 }
 
@@ -196,6 +209,15 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     public var needsResume: Bool { !isUser && here && kit == false && state != .exited }
     /// Brought with the room from another node and still without a session here: nothing to resume, one to give.
     public var carried: Bool { !isUser && here && from != nil && terminal == nil }
+    /// Whether this seat's card exposes live Model / Effort switching menus (#5259).
+    public var canSwitchModelLive: Bool { here && terminal != nil && card?.sets == true && state != .exited }
+    /// Model switch is enabled only while idle; Effort switch is also enabled while `busy` for Claude Code (#5259).
+    public var canPickModelNow: Bool { canSwitchModelLive && state == .idle }
+    public var canPickEffortNow: Bool {
+        guard canSwitchModelLive, let card else { return false }
+        if state == .idle { return true }
+        return state == .busy && TerminalModelMenu.levelTakenWhileWorking(harness: card.agent, sets: card.sets) == true
+    }
 
     /// What the user has to do for a seat without the Kit.
     public static let noKitSays = "这个会话在 Chat Room 上线之前就已开着，身上没有 Chatroom Kit：它不能在房间里发言，也不会被消息唤醒。请将它恢复一次（记录不丢）。"

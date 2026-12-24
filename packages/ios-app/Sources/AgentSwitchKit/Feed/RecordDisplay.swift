@@ -260,4 +260,12 @@ extension RecordDisplay {
         guard let model else { return false }
         return option.id == model || option.name == ModelName.display(model)
     }
+
+    /// Display name for the active model: prefers the matching `TerminalModelOption.name` (e.g. `Gemini 4 Neon` for
+    /// agy's representative variant id `gemini-4-neon-high`), falling back to `ModelName.display` (#5258).
+    public static func modelLabel(_ model: String?, in options: [TerminalModelOption]) -> String? {
+        guard let model else { return nil }
+        if let option = options.first(where: { isCurrent($0, model: model) }) { return option.name }
+        return ModelName.display(model)
+    }
 }

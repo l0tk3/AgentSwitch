@@ -621,4 +621,17 @@ final class RecordTests: XCTestCase {
         XCTAssertEqual(RecordFile(path: "/a/b.py", kind: "").kindWord, nil)
         XCTAssertEqual(items[1].files, [])
     }
+
+    /// #5258: representative variant IDs (e.g. `agy`'s `gemini-4-neon-high`) prefer the matching offer's `.name`
+    /// (`Gemini 4 Neon`) so the bottom bar doesn't show `Gemini 4 Neon High · XHigh`, falling back to `ModelName.display`.
+    func testModelLabelPrefersMatchingOfferName() {
+        let options = [
+            TerminalModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"]),
+            TerminalModelOption(id: "claude-opus-5-5", name: "Opus 5.5"),
+        ]
+        XCTAssertEqual(RecordDisplay.modelLabel("gemini-4-neon-high", in: options), "Gemini 4 Neon")
+        XCTAssertEqual(RecordDisplay.modelLabel("claude-opus-5-5", in: options), "Opus 5.5")
+        XCTAssertEqual(RecordDisplay.modelLabel("claude-sonnet-4-6", in: options), "Sonnet 4.6")
+        XCTAssertNil(RecordDisplay.modelLabel(nil, in: options))
+    }
 }

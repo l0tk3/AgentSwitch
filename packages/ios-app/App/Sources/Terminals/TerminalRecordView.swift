@@ -163,13 +163,15 @@ struct TerminalRecordView: View {
     }
 
     private var header: some View {
+        let options = model.terminals.list?.offeredModels(for: terminal.harness, profile: terminal.profile?.id) ?? []
+        let activeModel = RecordDisplay.model(now: page.modelNow ?? terminal.modelNow, record: record.usage?.model, started: terminal.model)
         // The agent's mark beside its name, alone with no frame round it (the Mac's and Android's, user #535).
-        HStack(alignment: .top, spacing: 12) {
+        return HStack(alignment: .top, spacing: 12) {
         AgentLogo(harness: terminal.harness, size: 34).padding(.top, 4)
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             Text(MessageDisplay.readable(page.name)).font(.title3.weight(.semibold)).textSelection(.enabled)
             Text([ModelName.harness(terminal.harness),
-                  RecordDisplay.model(now: page.modelNow ?? terminal.modelNow, record: record.usage?.model, started: terminal.model).map(ModelName.display),
+                  RecordDisplay.modelLabel(activeModel, in: options),
                   git].compactMap { $0 }.joined(separator: " · "))
                 .mono(12).foregroundStyle(.secondary).lineLimit(1)
             Text(PathDisplay.short(terminal.workdir)).mono(12).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)

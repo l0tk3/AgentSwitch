@@ -836,6 +836,41 @@ final class RoomTests: XCTestCase {
         XCTAssertEqual(small.hidden, 0)
     }
 
+    /// SeatCard live switching metadata (#5259/#5260): decodes effort/profileId/sets (nil on older daemons) and gates
+    /// Model (idle only) vs Effort (idle, plus busy for Claude Code).
+    func testSeatCardDecodesEffortProfileSetsAndGatesSwitching() throws {
+        func seat(_ json: String) throws -> RoomSeat { try JSONDecoder().decode(RoomSeat.self, from: Data(json.utf8)) }
+
+        // Older daemon omits effort/profileId/sets
+        let legacy = try seat(#"{"handle":"a","kind":"session","terminal":"t1","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"state":"idle","card":{"agent":"agy","name":"a","cwd":"/p","model":"gemini-4-neon-high","mode":"auto"}}"#)
+        XCTAssertNil(legacy.card?.effort)
+        XCTAssertNil(legacy.card?.profileId)
+        XCTAssertNil(legacy.card?.sets)
+        XCTAssertFalse(legacy.canSwitchModelLive)
+
+        // Idle agy with sets: true -> can pick both model & effort
+        let agyIdle = try seat(#"{"handle":"a","kind":"session","terminal":"t1","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"state":"idle","card":{"agent":"agy","name":"a","cwd":"/p","model":"gemini-4-neon-high","effort":"xhigh","profileId":"default","sets":true,"mode":"auto"}}"#)
+        XCTAssertEqual(agyIdle.card?.effort, "xhigh")
+        XCTAssertEqual(agyIdle.card?.profileId, "default")
+        XCTAssertEqual(agyIdle.card?.sets, true)
+        XCTAssertTrue(agyIdle.canSwitchModelLive && agyIdle.canPickModelNow && agyIdle.canPickEffortNow)
+
+        // Busy agy -> neither model nor effort allowed
+        let agyBusy = try seat(#"{"handle":"a","kind":"session","terminal":"t1","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"state":"busy","card":{"agent":"agy","name":"a","cwd":"/p","model":"gemini-4-neon-high","effort":"xhigh","sets":true}}"#)
+        XCTAssertTrue(agyBusy.canSwitchModelLive)
+        XCTAssertFalse(agyBusy.canPickModelNow)
+        XCTAssertFalse(agyBusy.canPickEffortNow)
+
+        // Busy Claude Code -> model disabled, effort still allowed; waiting Claude Code -> both disabled
+        let claudeBusy = try seat(#"{"handle":"c","kind":"session","terminal":"t2","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"state":"busy","card":{"agent":"claude-code","name":"c","cwd":"/p","model":"claude-opus-5-5","effort":"high","sets":true}}"#)
+        XCTAssertFalse(claudeBusy.canPickModelNow)
+        XCTAssertTrue(claudeBusy.canPickEffortNow)
+
+        let claudeWaiting = try seat(#"{"handle":"c","kind":"session","terminal":"t2","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"state":"waiting","card":{"agent":"claude-code","name":"c","cwd":"/p","model":"claude-opus-5-5","effort":"high","sets":true}}"#)
+        XCTAssertFalse(claudeWaiting.canPickModelNow)
+        XCTAssertFalse(claudeWaiting.canPickEffortNow)
+    }
+
     /// Lead #2553: a message read in pieces (words, `code`, `@names`) first had no piece with both ends of a `**`
     /// around a code span or a mention, and showed the asterisks. Read whole, mentions standing in.
     func testBoldAroundCodeOrAMentionCloses() {
