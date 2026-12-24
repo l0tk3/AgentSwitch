@@ -1908,18 +1908,34 @@ export class RoomStore {
       } catch { /* not a room */ }
     }
     this.rooms = rooms;
-    for (const room of [...rooms.values()]) this.mergeDeskDispatch(room);
+    for (const room of [...rooms.values()]) this.mergeLegacyDispatch(room);
     return this.rooms;
   }
 
-  /** Merges departed `dispatch-2`/`dispatch-3`… seats created by earlier dispatch replacements in a desk room back into
-   *  the single `dispatch` handle so historical messages keep one name (#5471). */
-  private mergeDeskDispatch(room: Room): void {
-    if (!room.desk) return;
+  /** Merges legacy `dispatch-2`/`dispatch-3`… seats created by earlier dispatch replacements (in 调度台, Dispatch-created
+   *  rooms, or older rooms Dispatch joined) back into the single `dispatch` handle so history keeps one name (#5471, #5474). */
+  private mergeLegacyDispatch(room: Room): void {
+    const isDispatchSeat = (s: Seat): boolean =>
+      s.kind === "session" && (
+        room.desk === true
+          ? s.canAdd && (s.handle === "dispatch" || /^dispatch-\d+$/.test(s.handle))
+          : s.was?.name === "dispatch" && (room.byDesk === true || /(?:^|[\\/])Dispatch$/.test(s.was.cwd))
+      );
     const target = room.seats.find((s) => s.kind === "session" && s.handle === "dispatch");
-    if (!target) return;
-    const stale = new Set(room.seats.filter((s) => s !== target && s.kind === "session" && s.left !== undefined && s.canAdd && /^dispatch-\d+$/.test(s.handle)).map((s) => s.handle));
-    if (!stale.size) return;
+    if (!target || !isDispatchSeat(target)) return;
+    const dups = room.seats.filter((s) =>
+      s !== target &&
+      /^dispatch-\d+$/.test(s.handle) &&
+      isDispatchSeat(s) &&
+      (room.desk === true ? s.left !== undefined : true),
+    );
+    if (!dups.length) return;
+    const stale = new Set(dups.map((s) => s.handle));
+    // If an active `dispatch-2` replaced an ended/departed `dispatch` in an older non-desk room, keep the newest live
+    // seat's terminal/session/state on `dispatch` while preserving admin (`canAdd`) if any merged seat had it.
+    const liveDups = dups.filter((s) => s.left === undefined).sort((a, b) => b.joinedAt - a.joinedAt);
+    const winner = liveDups.length && (target.left !== undefined || liveDups[0]!.joinedAt >= target.joinedAt) ? liveDups[0]! : target;
+    const keepCanAdd = target.canAdd || dups.some((s) => s.canAdd);
     const to = (h: string): string => (stale.has(h) ? "dispatch" : h);
     const uniq = (list: readonly string[]): string[] => [...new Set(list.map(to))];
     const msgs = this.messages(room.id);
@@ -1949,7 +1965,11 @@ export class RoomStore {
     );
     const receipts: Record<string, Record<string, Receipt>> = {};
     for (const [seq, of] of Object.entries(room.receipts)) {
-      const kept = Object.fromEntries(Object.entries(of).filter(([h]) => !stale.has(h)));
+      const kept: Record<string, Receipt> = {};
+      for (const [h, r] of Object.entries(of)) {
+        if (h === winner.handle) kept.dispatch = r;
+        else if (h !== "dispatch" && !stale.has(h)) kept[h] = r;
+      }
       if (Object.keys(kept).length) receipts[seq] = kept;
     }
     const renames: Record<string, string> = {};
@@ -1971,9 +1991,12 @@ export class RoomStore {
       };
       if (Object.keys(next).length) topics[k] = next;
     }
+    const mergedTarget: Seat = winner === target
+      ? { ...target, canAdd: keepCanAdd, addedBy: to(target.addedBy), ...(target.muted ? { muted: { ...target.muted, by: to(target.muted.by) } } : {}) }
+      : { ...winner, handle: "dispatch", face: target.face ?? winner.face, canAdd: keepCanAdd, addedBy: to(winner.addedBy), ...(winner.muted ? { muted: { ...winner.muted, by: to(winner.muted.by) } } : {}) };
     const seats = room.seats
       .filter((s) => !stale.has(s.handle))
-      .map((s) => ({ ...s, addedBy: to(s.addedBy), ...(s.muted ? { muted: { ...s.muted, by: to(s.muted.by) } } : {}) }));
+      .map((s) => (s === target ? mergedTarget : { ...s, addedBy: to(s.addedBy), ...(s.muted ? { muted: { ...s.muted, by: to(s.muted.by) } } : {}) }));
     const stage = room.stage?.map((s) => ({ ...s, by: to(s.by), ...(s.handle ? { handle: to(s.handle) } : {}) }));
     this.all().set(room.id, { ...room, stats, reads });
     this.save({

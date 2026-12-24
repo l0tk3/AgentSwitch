@@ -322,9 +322,23 @@ export class DispatchDesk {
     await this.o.ask("PATCH", `/terminals/${encodeURIComponent(id)}`, { name: DESK_HANDLE_NAME }).catch(() => null);
     const was: SeatWas = { agent: s.agent, name: DESK_HANDLE_NAME, cwd: this.folder(), model: str(t.model) || s.model, profile: str(obj(t.profile).name) || null };
     if (seat) {
+      const oldTerminal = seat.terminal;
       const replaceInPlace = fresh || !sameAgent;
       if (replaceInPlace || seat.terminal !== id) {
         try { this.o.rooms.rebind(seat.room, seat.handle, id, was, replaceInPlace ? { fresh: true } : undefined); } catch { /* followed already */ }
+      }
+      // Carry the replacement over to other rooms where the previous dispatch actively sat as `@dispatch` so `byDesk`
+      // channels keep `@dispatch` as admin and never accumulate `dispatch-2` (#5471, #5474).
+      if (replaceInPlace && oldTerminal && oldTerminal !== id) {
+        for (const other of this.o.rooms.list()) {
+          if (other.id === room) continue;
+          const carried = other.seats.find((x) => x.kind === "session" && x.left === undefined && x.handle === DESK_HANDLE_NAME && x.terminal === oldTerminal);
+          if (!carried) continue;
+          try {
+            this.o.rooms.rebind(other.id, carried.handle, id, was, { fresh: true });
+            this.o.changed?.(other.id);
+          } catch { /* taken meanwhile */ }
+        }
       }
     } else if (this.o.rooms.get(room).seats.some((x) => x.kind === "session" && x.handle === DESK_HANDLE_NAME && x.left !== undefined)) {
       this.o.rooms.rebind(room, DESK_HANDLE_NAME, id, was, { fresh: true, revive: true });

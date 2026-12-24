@@ -472,6 +472,79 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     expect(reloaded.get(deskRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "you"]);
     expect(reloaded.get(deskRoom.id).seats.find((x) => x.handle === "dispatch")?.left).toBeUndefined();
     expect(reloaded.messages(deskRoom.id).every((m) => m.from === "dispatch" || m.from === "you")).toBe(true);
+
+    // 6. Legacy non-desk rooms (`byDesk` with active `dispatch-2` beside ended `dispatch`, and ordinary room where
+    // Dispatch left & rejoined) are also healed into a single `@dispatch` on load (#5474).
+    const oldHome = mkdtempSync(join(tmpdir(), "desk-old-rooms-"));
+    const oldStore = new RoomStore(oldHome);
+    const dispatchCwd = join(work, "Dispatch");
+    const byDeskRoom = oldStore.create({ name: "Proj", topic: "p", byDesk: true });
+    oldStore.seat(byDeskRoom.id, { terminal: "old-d1", was: { agent: "claude-code", name: "dispatch", cwd: dispatchCwd, model: null, profile: null }, canAdd: true });
+    const bm1 = oldStore.post(byDeskRoom.id, { from: "dispatch", text: "旧调度建群消息" });
+    // Simulate new dispatch joining as `dispatch-2` beside ended `dispatch`
+    oldStore.seat(byDeskRoom.id, { terminal: "new-d2", was: { agent: "agy", name: "dispatch", cwd: dispatchCwd, model: null, profile: null }, canAdd: false });
+    const bm2 = oldStore.post(byDeskRoom.id, { from: "dispatch-2", text: "新调度补位消息" });
+    expect(oldStore.get(byDeskRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "dispatch-2", "you"]);
+
+    const joinedRoom = oldStore.create({ name: "Dev", topic: "d" });
+    oldStore.seat(joinedRoom.id, { terminal: "old-d1", was: { agent: "claude-code", name: "dispatch", cwd: dispatchCwd, model: null, profile: null }, canAdd: false });
+    const jm1 = oldStore.post(joinedRoom.id, { from: "dispatch", text: "旧调度插话" });
+    oldStore.unseat(joinedRoom.id, "dispatch");
+    oldStore.seat(joinedRoom.id, { terminal: "new-d2", was: { agent: "agy", name: "dispatch", cwd: dispatchCwd, model: null, profile: null }, canAdd: false });
+    const jm2 = oldStore.post(joinedRoom.id, { from: "dispatch", text: "新调度插话" });
+    expect(oldStore.get(joinedRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "dispatch-2", "you"]);
+
+    const healedOld = new RoomStore(oldHome);
+    expect(healedOld.get(byDeskRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "you"]);
+    expect(healedOld.get(byDeskRoom.id).seats.find((x) => x.handle === "dispatch")).toMatchObject({ terminal: "new-d2", canAdd: true });
+    expect(healedOld.messages(byDeskRoom.id).find((m) => m.seq === bm1.seq)?.from).toBe("dispatch");
+    expect(healedOld.messages(byDeskRoom.id).find((m) => m.seq === bm2.seq)?.from).toBe("dispatch");
+    expect(healedOld.get(joinedRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "you"]);
+    expect(healedOld.get(joinedRoom.id).seats.find((x) => x.handle === "dispatch")).toMatchObject({ terminal: "new-d2", canAdd: false });
+    expect(healedOld.messages(joinedRoom.id).find((m) => m.seq === jm1.seq)?.from).toBe("dispatch");
+    expect(healedOld.messages(joinedRoom.id).find((m) => m.seq === jm2.seq)?.from).toBe("dispatch");
+
+    // 7. Replacing Dispatch carries `@dispatch` over into `byDesk` rooms, and `room_admin join` reuses departed/ended `@dispatch` in place.
+    const prop = made();
+    const ps = await prop.desk.apply({ ...prop.desk.settings(), on: true, agent: "claude-code" });
+    const propProject = prop.rooms.create({ name: "Sub", topic: "s", byDesk: true });
+    prop.rooms.seat(propProject.id, { terminal: "t1", was: { agent: "claude-code", name: "dispatch", cwd: ps.folder, model: null, profile: null }, canAdd: true });
+    const pm1 = prop.rooms.post(propProject.id, { from: "dispatch", text: "子群原调度" });
+    Object.assign(DESK_HANDOFF, { waitMs: 20, pollMs: 10 });
+    try {
+      await prop.desk.replace();
+    } finally { Object.assign(DESK_HANDOFF, kept); }
+    expect(prop.rooms.get(propProject.id).seats.filter((x) => x.kind === "session")).toHaveLength(1);
+    expect(prop.rooms.get(propProject.id).seats.find((x) => x.handle === "dispatch")).toMatchObject({ terminal: "t2", canAdd: true });
+    expect(prop.rooms.messages(propProject.id).find((m) => m.seq === pm1.seq)?.from).toBe("dispatch");
+
+    // `room_admin leave` then `join` by the replaced dispatch rebinds `@dispatch` in place without creating `dispatch-2`.
+    const visitRoom = prop.rooms.create({ name: "Visit", topic: "v" });
+    prop.rooms.seat(visitRoom.id, { terminal: "t1", was: { agent: "claude-code", name: "dispatch", cwd: ps.folder, model: null, profile: null }, canAdd: false });
+    const vm1 = prop.rooms.post(visitRoom.id, { from: "dispatch", text: "离开前的话" });
+    prop.rooms.unseat(visitRoom.id, "dispatch");
+    const joinKit = new RoomKit({
+      store: prop.rooms,
+      kitWaitMs: 0,
+      seat: (t) => (t === "t2" ? { state: "idle", card: { agent: "claude-code", name: "dispatch", cwd: ps.folder, model: "opus", profile: null } } as never : null),
+      delivery: { look: () => undefined, waiterState: () => "none" } as unknown as RoomDelivery,
+      org: () => ({} as never),
+    });
+    const joinedRes = await joinKit.call("t2", "room_admin", { action: "join", room: visitRoom.id });
+    expect(joinedRes.isError).toBeUndefined();
+    expect(joinedRes.text).toContain("as @dispatch, a member");
+    expect(prop.rooms.get(visitRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "you"]);
+    expect(prop.rooms.get(visitRoom.id).seats.find((x) => x.handle === "dispatch")).toMatchObject({ terminal: "t2", canAdd: false });
+    expect(prop.rooms.messages(visitRoom.id).find((m) => m.seq === vm1.seq)?.from).toBe("dispatch");
+
+    // Security check: `room_admin join` must NOT inherit `canAdd: true` from an unrelated kicked admin named `dispatch`.
+    const alienRoom = prop.rooms.create({ name: "Alien", topic: "a" });
+    prop.rooms.seat(alienRoom.id, { terminal: "alien1", was: { agent: "claude-code", name: "dispatch", cwd: "/tmp/other-project", model: null, profile: null }, canAdd: true });
+    prop.rooms.unseat(alienRoom.id, "dispatch");
+    const alienJoin = await joinKit.call("t2", "room_admin", { action: "join", room: alienRoom.id });
+    expect(alienJoin.isError).toBeUndefined();
+    expect(prop.rooms.get(alienRoom.id).seats.find((x) => x.terminal === "t2")?.canAdd).toBe(false);
+
     expect(asked.filter((a) => a.path === "/terminals").length).toBeGreaterThanOrEqual(4);
     expect(existsSync(join(home, "rooms.db"))).toBe(true);
   });

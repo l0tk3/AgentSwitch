@@ -631,9 +631,17 @@ export class RoomKit {
         if (room.seats.some((s) => s.terminal === terminal && s.left === undefined)) return `You sit in "${room.name}" already. Name the room ("${room.id}") in each call.`;
         const live = this.o.seat(terminal);
         const was = live ? cardWas(live.card) : desk.seat.was!;
-        const seat = this.o.store.seat(room.id, { terminal, was, canAdd: false, by: desk.seat.handle });
+        // Reuse an earlier `@dispatch` seat in this room (departed after `leave` or left behind by a replaced dispatch)
+        // in place so joining never renames historical messages to `dispatch-2` (#5471, #5474).
+        const prior = room.seats.find((s) => s.kind === "session" && s.handle === desk.seat.handle);
+        const priorLive = prior?.terminal ? this.o.seat(prior.terminal) : null;
+        const priorIsDesk = Boolean(prior && (room.byDesk || (!prior.canAdd && prior.was?.name === desk.seat.handle && Boolean(desk.seat.was?.cwd) && prior.was.cwd === desk.seat.was?.cwd)));
+        const canRebindPrior = Boolean(prior && priorIsDesk && (prior.left !== undefined || !priorLive || priorLive.state === "exited"));
+        const seat = canRebindPrior
+          ? this.o.store.rebind(room.id, prior!.handle, terminal, was, { fresh: true, revive: true })
+          : this.o.store.seat(room.id, { terminal, was, canAdd: false, by: desk.seat.handle });
         this.o.changed?.(room.id);
-        return `You sit in "${room.name}" (${room.id}) now as @${seat.handle}, a member (not its admin): room_post there to speak, naming the room ("${room.id}") in each call. room_admin read gives what was said before you came.`;
+        return `You sit in "${room.name}" (${room.id}) now as @${seat.handle}, ${seat.canAdd ? "an admin" : "a member (not its admin)"}: room_post there to speak, naming the room ("${room.id}") in each call. room_admin read gives what was said before you came.`;
       }
       case "dissolve": {
         const { room, seat: me } = this.where(terminal, str(args.room));
