@@ -309,6 +309,15 @@ object RecordDisplay {
         if (model == null) return false
         return option.id == model || option.name == ModelName.display(model)
     }
+
+    /**
+     * Display name for the running model (#5258): prefers the matching offered option's `name`
+     * (e.g. `Gemini 4 Neon` when `gemini-4-neon-high` is a family's representative id), falling back to [ModelName.display].
+     */
+    fun modelDisplay(model: String?, options: List<TerminalModelOption>): String? {
+        if (model == null) return null
+        return options.firstOrNull { isCurrent(it, model) }?.name ?: ModelName.display(model)
+    }
 }
 
 /** The line under the reply box (docs/simple-view-v0.md §5.25): how full the context is, and the allowances. */

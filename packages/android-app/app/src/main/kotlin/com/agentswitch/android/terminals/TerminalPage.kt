@@ -154,7 +154,6 @@ import com.agentswitch.kit.design.PixelArt
 import com.agentswitch.kit.design.PixelIcon
 import com.agentswitch.kit.feed.EffortDisplay
 import com.agentswitch.kit.feed.LinkAction
-import com.agentswitch.kit.feed.ModelName
 import com.agentswitch.kit.feed.RecordDisplay
 import com.agentswitch.kit.feed.ScreenLink
 import com.agentswitch.kit.feed.SlashCommand
@@ -580,7 +579,9 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
     val daybreak: Boolean? = page.daybreakNow ?: listed.daybreak
     val activeProfileId = listed.profile?.id ?: "default"
     val keyModels = model.terminals.list?.profileModelList(page.harness, activeProfileId)
+    val modelOptions = keyModels?.models ?: model.terminals.list?.models?.get(page.harness) ?: emptyList()
     val currentModel = RecordDisplay.model(now = page.modelNow ?: listed.modelNow, record = record.usage?.model, started = listed.model)
+    val currentModelDisplay = RecordDisplay.modelDisplay(currentModel, modelOptions)
     val currentEffort = EffortDisplay.level(asked = page.effortAsked, record = record.usage?.effort, started = listed.effort)
     val levelTaken = TerminalModelMenu.levelTakenWhileWorking(page.harness, listed.sets)
     val effortLevels = EffortDisplay.levelsCurrent(model.terminals.list, page.harness, currentModel, activeProfileId)
@@ -590,7 +591,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
     val daybreakClash: String? = run {
         val on = daybreak
         if (on == null || keyModels != null || page.status == TerminalStatus.Exited) null
-        else TerminalDaybreak.clash(model.terminals.list?.models?.get(page.harness)?.firstOrNull { RecordDisplay.isCurrent(it, currentModel) }, on, currentModel?.let(ModelName::display))
+        else TerminalDaybreak.clash(model.terminals.list?.models?.get(page.harness)?.firstOrNull { RecordDisplay.isCurrent(it, currentModel) }, on, currentModelDisplay)
     }
 
     fun modelAction(option: TerminalModelOption) = PixelBox.Action((if (RecordDisplay.isCurrent(option, currentModel)) "✓ " else "") + option.name) {
@@ -603,8 +604,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
     }
 
     fun openModelMenu(anchor: Rect) {
-        val options = keyModels?.models ?: model.terminals.list?.models?.get(page.harness) ?: emptyList()
-        val offer = TerminalModelMenu.offer(page.harness, listed.sets, page.status == TerminalStatus.Exited, resting, options, if (keyModels != null) null else daybreak)
+        val offer = TerminalModelMenu.offer(page.harness, listed.sets, page.status == TerminalStatus.Exited, resting, modelOptions, if (keyModels != null) null else daybreak)
         val word = EffortDisplay.word(page.harness)
         val wide = 320.dp
         menu = when (offer) {
@@ -800,6 +800,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
                     androidx.compose.runtime.CompositionLocalProvider(LocalOpenMacFile provides { file -> hideKeyboard(); presentMacFiles(start = file.folder, file = file.path) }) {
                         TerminalRecordView(
                             page, record, listed, model.terminals.git[workdir]?.said, verbose, openTerminal = { show(TerminalViewMode.Terminal) },
+                            modelName = currentModelDisplay,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -821,7 +822,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
             onSendSealed = { scope.launch { if (canSendNow()) send(reply.text.toString(), sealed = true) } },
             onPlus = { openPlusMenu(it) }, onImages = if (sealing) null else ({ uris -> takeOffered(uris) }),
             onSuggest = { text -> reply.become(text, text.length); focusReply() },
-            modelLabel = listOfNotNull(currentModel?.let(ModelName::display) ?: "Model", if (slidesEffort) null else currentEffort?.let(EffortDisplay::name)).joinToString(" · "),
+            modelLabel = listOfNotNull(currentModelDisplay ?: "Model", if (slidesEffort) null else currentEffort?.let(EffortDisplay::name)).joinToString(" · "),
             mode = RecordDisplay.mode(record.mode) ?: RecordDisplay.mode(listed.mode) ?: listed.mode.replaceFirstChar { it.uppercase() },
             onModelMenu = { openModelMenu(it) },
             effort = if (!slidesEffort) null else EffortLine(

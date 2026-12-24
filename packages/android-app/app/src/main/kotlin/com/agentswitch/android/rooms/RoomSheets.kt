@@ -32,7 +32,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -56,6 +59,7 @@ import com.agentswitch.android.design.code
 import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
+import com.agentswitch.android.terminals.LookGlyph
 import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.ProfileDot
@@ -63,8 +67,10 @@ import com.agentswitch.android.terminals.TerminalStatusMark
 import com.agentswitch.kit.api.RoomClaim
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomSessionSearch
+import com.agentswitch.kit.api.SeatCard
 import com.agentswitch.kit.api.SeatState
 import com.agentswitch.kit.api.TerminalInfo
+import com.agentswitch.kit.api.TerminalModelOption
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.createRoom
 import com.agentswitch.kit.api.endSeat
@@ -76,11 +82,16 @@ import com.agentswitch.kit.api.setSeatMuted
 import com.agentswitch.kit.api.seat
 import com.agentswitch.kit.api.setRoomNotes
 import com.agentswitch.kit.api.setSeat
+import com.agentswitch.kit.api.setTerminalEffort
+import com.agentswitch.kit.api.setTerminalModel
 import com.agentswitch.kit.api.unseat
 import com.agentswitch.kit.api.updateRoom
-import com.agentswitch.kit.feed.ModelName
+import com.agentswitch.kit.feed.EffortDisplay
+import com.agentswitch.kit.feed.RecordDisplay
+import com.agentswitch.kit.api.TerminalModelMenu
 import com.agentswitch.kit.support.PathDisplay
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 // What comes up over a room (docs/chatroom-v0.md §10): its members and a member's card, the sessions to bring in (and
@@ -187,6 +198,30 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
     seat.card?.color?.let { ProfileDot(it) }
 }
 
+/** Pure rules for live Model & Effort menus on a room member's card (#5259, #5260). */
+internal object SeatCardModelControls {
+    fun canLiveSet(seat: RoomSeat, card: SeatCard): Boolean =
+        seat.here && seat.terminal != null && card.sets == true && seat.state != SeatState.Exited && !seat.waitsForSession
+
+    fun canEditModel(seat: RoomSeat, card: SeatCard, options: List<TerminalModelOption>): Boolean =
+        canLiveSet(seat, card) && options.isNotEmpty() && seat.state == SeatState.Idle && seat.asks == null
+
+    fun canEditEffort(seat: RoomSeat, card: SeatCard, levels: List<String>): Boolean {
+        if (!canLiveSet(seat, card) || levels.isEmpty() || seat.asks != null) return false
+        if (seat.state == SeatState.Idle) return true
+        val whileWorking = TerminalModelMenu.levelTakenWhileWorking(card.agent, card.sets)
+        return whileWorking == true && seat.state == SeatState.Busy
+    }
+
+    fun modelDisplay(card: SeatCard, options: List<TerminalModelOption>): String =
+        RecordDisplay.modelDisplay(card.model, options) ?: "Default"
+
+    fun effortDisplay(card: SeatCard): String =
+        card.effort?.takeIf { it.isNotEmpty() }?.let(EffortDisplay::name) ?: "Default"
+}
+
+private data class SeatPickerMenu(val head: String?, val anchor: Rect, val actions: List<PixelBox.Action>)
+
 /**
  * A member's card (§1 名片): its agent, model, profile, node, folder, how it asks, its state and who seated it; the
  * Chatroom Kit's one switch (§6), off for good for a session another session started; and what can be done with it.
@@ -204,9 +239,19 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
     var confirmEnd by remember { mutableStateOf(false) }
     var confirmResetAvatar by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<String?>(null) }
+    var pickerMenu by remember { mutableStateOf<SeatPickerMenu?>(null) }
+    // Ensure terminal model/effort offers are loaded so Model displays canonical names and live pickers work (#5259, #5260).
+    LaunchedEffect(seat?.terminal, app.api) {
+        if (seat?.here == true && seat.terminal != null && app.terminals.list == null) {
+            app.refreshTerminals()
+        }
+    }
     // By its name: not once that may be another's.
     suspend fun run(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit): Boolean = model.run(app.api, drawn, work)
     fun act(work: suspend (com.agentswitch.kit.api.AgentSwitchAPI) -> Unit) { scope.launch { busy = true; run(work); busy = false } }
+    PixelBoxEffect(pickerMenu, { pickerMenu = null }) { menu ->
+        PixelBox(head = menu.head, cancel = null, anchor = menu.anchor, width = 264.dp, actions = menu.actions)
+    }
     PixelBoxEffect(confirmResetAvatar, { confirmResetAvatar = false }) {
         PixelBox(
             "把 @$handle 的头像恢复成默认？", PixelBox.Tone.Red, "像素风格回到它的方块脸，Classic 风格回到名字的首字母。",
@@ -262,8 +307,112 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                 first = false
             }
             seat.card?.let { c ->
+                val terminalList = app.terminals.list
+                val profileId = c.profileId ?: "default"
+                val modelOptions = terminalList?.profileModelList(c.agent, profileId)?.models
+                    ?: terminalList?.models?.get(c.agent)
+                    ?: emptyList()
+                val effortLevels = EffortDisplay.levelsCurrent(terminalList, c.agent, c.model, profileId)
+                val liveSet = SeatCardModelControls.canLiveSet(seat, c)
+                val canEditModel = !busy && SeatCardModelControls.canEditModel(seat, c, modelOptions)
+                val canEditEffort = !busy && SeatCardModelControls.canEditEffort(seat, c, effortLevels)
+                val modelDisplay = SeatCardModelControls.modelDisplay(c, modelOptions)
+                val effortWord = EffortDisplay.word(c.agent)
+                val terminalId = seat.terminal
+
+                fun pickModel(option: TerminalModelOption) {
+                    val tid = terminalId ?: return
+                    scope.launch {
+                        busy = true
+                        val ok = run { it.setTerminalModel(tid, option.id) }
+                        busy = false
+                        if (ok) {
+                            delay(600)
+                            model.refresh(app.api)
+                            app.terminals.refreshList(app.api)
+                        }
+                    }
+                }
+
+                fun pickEffort(level: String) {
+                    val tid = terminalId ?: return
+                    scope.launch {
+                        busy = true
+                        val ok = run { it.setTerminalEffort(tid, level) }
+                        busy = false
+                        if (ok) {
+                            delay(600)
+                            model.refresh(app.api)
+                            app.terminals.refreshList(app.api)
+                        }
+                    }
+                }
+
                 line("Agent", RoomArt.agentName(c.agent))
-                line("Model", c.model?.let(ModelName::display) ?: "Default")
+                if (liveSet && modelOptions.isNotEmpty()) {
+                    var modelBounds by remember { mutableStateOf(Rect.Zero) }
+                    fun openModelPicker(anchor: Rect) {
+                        val older = modelOptions.filter { it.older }
+                        fun action(opt: TerminalModelOption) = PixelBox.Action((if (RecordDisplay.isCurrent(opt, c.model)) "✓ " else "") + opt.name) { pickModel(opt) }
+                        val rows = modelOptions.filter { !it.older }.map(::action) +
+                            if (older.isEmpty()) emptyList() else listOf(
+                                PixelBox.Action("Older ▸") { pickerMenu = SeatPickerMenu("Older", anchor, older.map(::action)) },
+                            )
+                        pickerMenu = SeatPickerMenu("Model", anchor, rows)
+                    }
+                    FormRow(
+                        Modifier.onGloballyPositioned { modelBounds = it.boundsInRoot() },
+                        first = first,
+                        onClick = if (canEditModel) ({ openModelPicker(modelBounds) }) else null,
+                    ) {
+                        Text("Model", color = Theme.ink, style = plain(16), maxLines = 1)
+                        Text(
+                            modelDisplay,
+                            Modifier.weight(1f),
+                            color = if (canEditModel) Theme.ink else Theme.secondaryInk,
+                            style = plain(16),
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            overflow = TextOverflow.MiddleEllipsis,
+                        )
+                        LookGlyph("▾", LookSymbol.ChevronDown, color = if (canEditModel) Theme.secondaryInk else Theme.inkDim, size = 12)
+                    }
+                    first = false
+                } else {
+                    line("Model", modelDisplay)
+                }
+                if (c.effort != null || (liveSet && effortLevels.isNotEmpty())) {
+                    val effortDisplay = SeatCardModelControls.effortDisplay(c)
+                    if (liveSet && effortLevels.isNotEmpty()) {
+                        var effortBounds by remember { mutableStateOf(Rect.Zero) }
+                        fun openEffortPicker(anchor: Rect) {
+                            val rows = effortLevels.map { level ->
+                                PixelBox.Action((if (level == c.effort) "✓ " else "") + EffortDisplay.name(level)) { pickEffort(level) }
+                            }
+                            pickerMenu = SeatPickerMenu(effortWord, anchor, rows)
+                        }
+                        FormRow(
+                            Modifier.onGloballyPositioned { effortBounds = it.boundsInRoot() },
+                            first = first,
+                            onClick = if (canEditEffort) ({ openEffortPicker(effortBounds) }) else null,
+                        ) {
+                            Text(effortWord, color = Theme.ink, style = plain(16), maxLines = 1)
+                            Text(
+                                effortDisplay,
+                                Modifier.weight(1f),
+                                color = if (canEditEffort) Theme.ink else Theme.secondaryInk,
+                                style = plain(16),
+                                textAlign = TextAlign.End,
+                                maxLines = 1,
+                                overflow = TextOverflow.MiddleEllipsis,
+                            )
+                            LookGlyph("▾", LookSymbol.ChevronDown, color = if (canEditEffort) Theme.secondaryInk else Theme.inkDim, size = 12)
+                        }
+                        first = false
+                    } else {
+                        line(effortWord, effortDisplay)
+                    }
+                }
                 line("Profile", c.profile ?: "Default")
                 line("Node", c.node ?: app.profile?.name ?: "Mac")
                 line("Folder", PathDisplay.short(c.cwd), mono = true)

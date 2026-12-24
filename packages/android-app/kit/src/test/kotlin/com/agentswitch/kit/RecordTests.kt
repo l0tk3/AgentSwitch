@@ -740,6 +740,18 @@ class RecordTests {
         assertNull(RecordFile(path = "/a/b.py", kind = "").kindWord)
         assertEquals(emptyList(), items[1].files)
     }
+
+    @Test
+    fun testModelDisplayPrefersMatchingOptionNameOverIdFallback() {
+        val options = listOf(
+            TerminalModelOption(id = "gemini-4-neon-high", name = "Gemini 4 Neon", efforts = listOf("low", "medium", "high", "xhigh")),
+            TerminalModelOption(id = "opus", name = "Opus 5.5"),
+        )
+        assertEquals("Gemini 4 Neon", RecordDisplay.modelDisplay("gemini-4-neon-high", options))
+        assertEquals("Opus 5.5", RecordDisplay.modelDisplay("claude-opus-5-5", options))
+        assertEquals("GPT-6 Luna", RecordDisplay.modelDisplay("gpt-6-luna", options))
+        assertNull(RecordDisplay.modelDisplay(null, options))
+    }
 }
 
 private fun <T> kotlinx.serialization.json.Json.encodeToJsonElementOf(value: T): JsonObject = when (value) {

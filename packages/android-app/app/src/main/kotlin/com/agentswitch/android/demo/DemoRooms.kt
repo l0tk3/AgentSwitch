@@ -71,12 +71,12 @@ object DemoRooms {
         RoomSeat(
             handle = "daemon", terminal = "a1b2c3d4", face = daemonFace,
             avatar = RoomAvatar(avatars.art[1].avatar, ClassicAvatar(id = "e1", emoji = "🦊", bg = 6)), joinedAt = ago(299), canAdd = true, stateName = "busy", kit = true,
-            card = SeatCard(agent = "claude-code", name = "daemon", cwd = "$repo/packages/daemon", model = "claude-opus-5-5", profile = "Work", colorName = "mint", mode = "default"),
+            card = SeatCard(agent = "claude-code", name = "daemon", cwd = "$repo/packages/daemon", model = "claude-opus-5-5", effort = "high", profile = "Work", colorName = "mint", mode = "default", sets = true),
         ),
         RoomSeat(
             handle = "web", terminal = "t2", face = webFace,
             avatar = RoomAvatar(avatars.faces[4].avatar, ClassicAvatar(id = "e2", emoji = "🐼", bg = 5)), joinedAt = ago(298), stateName = "idle", kit = true,
-            card = SeatCard(agent = "codex", name = "web", cwd = "$repo/packages/web", model = "gpt-6-luna", mode = "auto"),
+            card = SeatCard(agent = "codex", name = "web", cwd = "$repo/packages/web", model = "gpt-6-luna", effort = "medium", mode = "auto", sets = true),
         ),
         RoomSeat(
             handle = "docs", terminal = "t3", face = docsFace, joinedAt = ago(120), addedBy = "daemon", byAgent = true, stateName = "exited", kit = true,

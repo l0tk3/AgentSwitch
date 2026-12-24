@@ -80,7 +80,7 @@ import kotlinx.coroutines.launch
  * (the page's shell owns them on Android): putting the keyboard away on a tap in the record.
  */
 @Composable
-fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, terminal: TerminalInfo, git: String?, verbose: Boolean, openTerminal: () -> Unit, modifier: Modifier = Modifier) {
+fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, terminal: TerminalInfo, git: String?, verbose: Boolean, openTerminal: () -> Unit, modelName: String? = null, modifier: Modifier = Modifier) {
     val model = LocalAppModel.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
@@ -135,7 +135,7 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
             contentPadding = PaddingValues(horizontal = Theme.Space.l, vertical = Theme.Space.m),
             verticalArrangement = Arrangement.spacedBy(Theme.Space.l),
         ) {
-            item(key = "header") { Header(page, record, terminal, git) }
+            item(key = "header") { Header(page, record, terminal, git, modelName) }
             record.error?.let { error -> item(key = "error") { Text(error, color = Theme.failed, style = plain(13)) } }
             if (record.more) {
                 item(key = "earlier") {
@@ -231,7 +231,7 @@ private suspend fun LazyListState.scrollToEnd(animate: Boolean) {
 }
 
 @Composable
-private fun Header(page: TerminalPageModel, record: SessionRecordModel, terminal: TerminalInfo, git: String?) {
+private fun Header(page: TerminalPageModel, record: SessionRecordModel, terminal: TerminalInfo, git: String?, modelName: String? = null) {
     // The agent's logo as its own program draws it, beside its name (the Mac's, user #590).
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
     // The mark alone, no frame round it (the Mac's, user #535).
@@ -241,7 +241,7 @@ private fun Header(page: TerminalPageModel, record: SessionRecordModel, terminal
         Text(
             listOfNotNull(
                 ModelName.harness(terminal.harness),
-                RecordDisplay.model(page.modelNow ?: terminal.modelNow, record.usage?.model, terminal.model)?.let { ModelName.display(it) },
+                modelName ?: RecordDisplay.model(page.modelNow ?: terminal.modelNow, record.usage?.model, terminal.model)?.let { ModelName.display(it) },
                 git,
             ).joinToString(" · "),
             color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis,

@@ -101,13 +101,18 @@ data class SeatCard(
     val name: String = "",
     val cwd: String = "",
     val model: String? = null,
+    val effort: String? = null,
     /** The profile's name; null: the Mac's own (`Default`). */
     val profile: String? = null,
+    /** The profile's id (for looking up profile-scoped model offers); null from older servers. */
+    val profileId: String? = null,
     @SerialName("color") val colorName: String? = null,
     /** How it asks, in its agent's own word. */
     val mode: String? = null,
     /** The node it runs on; null: the one asked. */
     val node: String? = null,
+    /** Whether the running terminal supports direct model/effort changes; null from older servers. */
+    val sets: Boolean? = null,
 ) {
     val color: ProfileColor? get() = ProfileColor.entries.firstOrNull { it.rawValue == colorName }
 }
