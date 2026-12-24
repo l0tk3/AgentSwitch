@@ -797,6 +797,19 @@ final class RoomTests: XCTestCase {
         XCTAssertEqual(String(RoomMarkdown.attributed("看 [Image #1] ", lineStart: true).characters), "看 [Image #1] ")
     }
 
+    /// Room list & mentions preview (#5186): renders inline Markdown (`**bold**`, `*italic*`, `` `code` ``),
+    /// flattens newlines, and strips `.link` attributes so tapping a list row never triggers an external link.
+    func testPreviewMarkdownRendersInlineAndStripsLinks() {
+        let preview = RoomMarkdown.preview("第一行 **重要**\n见 `GET /clash`、*斜体*、[验证报告](https://example.com/a) 和 https://example.com/b")
+        let plain = String(preview.characters)
+        XCTAssertEqual(plain, "第一行 重要 见 GET /clash、斜体、验证报告 和 https://example.com/b")
+        XCTAssertFalse(plain.contains("**") || plain.contains("`") || plain.contains("\n"))
+        XCTAssertTrue(preview.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true && String(preview[$0.range].characters) == "重要" })
+        XCTAssertTrue(preview.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true && String(preview[$0.range].characters) == "GET /clash" })
+        XCTAssertTrue(preview.runs.contains { $0.inlinePresentationIntent?.contains(.emphasized) == true && String(preview[$0.range].characters) == "斜体" })
+        XCTAssertTrue(preview.runs.allSatisfy { $0.link == nil }, "preview must strip every .link attribute")
+    }
+
     /// Lead #2553: a message read in pieces (words, `code`, `@names`) first had no piece with both ends of a `**`
     /// around a code span or a mention, and showed the asterisks. Read whole, mentions standing in.
     func testBoldAroundCodeOrAMentionCloses() {

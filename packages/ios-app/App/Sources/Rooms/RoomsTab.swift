@@ -316,7 +316,7 @@ private struct RoomMentionRow: View {
             Text("@").font(.system(size: 15, weight: .semibold, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Theme.waiting).frame(width: 16)
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.room).font(.system(size: 15.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
-                Text(item.line).font(.system(size: 13.5)).foregroundStyle(item.urgent ? Theme.waiting : .secondary).lineLimit(2)
+                Text(RoomWords.preview(item.line, size: 13.5)).font(.system(size: 13.5)).foregroundStyle(item.urgent ? Theme.waiting : .secondary).lineLimit(2)
             }
             Spacer(minLength: 6)
             LookGlyph.onward().foregroundStyle(Theme.inkDim)
@@ -374,7 +374,7 @@ private struct RoomListRow: View {
                 }
                 if room.unread > 0 { count }
             }
-            Text(room.lastLine).font(.system(size: 13.5)).foregroundStyle(.secondary).lineLimit(1)
+            Text(RoomWords.preview(room.lastLine, size: 13.5)).font(.system(size: 13.5)).foregroundStyle(.secondary).lineLimit(1)
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.vertical, room.desk ? 13 : 11)

@@ -209,6 +209,7 @@ struct ClashScreen: View {
     @State private var confirmRenewPhone = false
     @State private var newDirect = ""
     #if DEBUG
+    @State private var demoService = false
     @State private var demoNodes = false
     @State private var demoText = false
     @State private var demoSubscription = false
@@ -224,14 +225,12 @@ struct ClashScreen: View {
                 // A Mac that keeps several subscriptions (§10) lists them; one that does not has its one, as before.
                 if view.keepsSeveral { subscriptions(view) } else { subscription(view) }
                 if view.source != nil {
-                    delivery(view)
-                    if let manual = view.manual { ClashManualSection(clash: clash, view: view, manual: manual) }
-                    if !view.groups.isEmpty { selectorGroups(view) }
-                    ForEach(ClashService.allCases, id: \.self) { ClashServiceSection(clash: clash, view: view, service: $0) }
+                    proxyGroups(view)
                     rules(view)
                     direct(view)
-                    routing(view)
+                    delivery(view)
                     if let phone = view.phone { onPhone(phone) }
+                    routing(view)
                 }
             } else if clash.loaded {
                 Section { Text("这台 Mac 上的 AgentSwitch 还不能从手机管理 Clash：在 Mac 上更新 AgentSwitch").foregroundStyle(.secondary) }
@@ -249,6 +248,7 @@ struct ClashScreen: View {
             #endif
         }
         #if DEBUG
+        .navigationDestination(isPresented: $demoService) { ClashServiceScreen(clash: clash, service: .claude) }
         .navigationDestination(isPresented: $demoNodes) { ClashNodesScreen(clash: clash, service: .claude) }
         .navigationDestination(isPresented: $demoText) { ClashTextScreen(clash: clash, template: .domestic) }
         .navigationDestination(isPresented: $demoSubscription) { ClashSubscriptionScreen(clash: clash, id: clash.view?.subscriptions?.first?.id ?? "") }
@@ -275,7 +275,7 @@ struct ClashScreen: View {
         let screen = UserDefaults.standard.string(forKey: "uiDemoScreen")
         try? await Task.sleep(for: .milliseconds(300))
         switch screen {
-        case "clashservice": reader.scrollTo("clash-service-openai", anchor: .bottom)
+        case "clashservice": demoService = true
         case "clashrules": reader.scrollTo("clash-direct", anchor: .bottom)
         case "clashcheck": reader.scrollTo("clash-check", anchor: .bottom)
         case "clashnodes": demoNodes = true
@@ -352,10 +352,26 @@ struct ClashScreen: View {
         }
     }
 
-    /// Any live `Selector` proxy groups from the subscription outside AgentSwitch's own per-service groups and `Manual`
-    /// (#5045): tap to pick the active node, search, and test delays.
-    private func selectorGroups(_ view: ClashView) -> some View {
+    /// Unified `Proxy Groups` card (#5186): `Manual` (when present) → per-service groups (`Claude`, `OpenAI`, `Grok`,
+    /// `Antigravity`) → remaining live `Selector` groups, each a compact single-line row leading to its picker screen.
+    private func proxyGroups(_ view: ClashView) -> some View {
         Section {
+            if let manual = view.manual {
+                let summary = ClashText.manualSummary(manual, running: view.running)
+                NavigationLink { ClashManualScreen(clash: clash) } label: {
+                    LabeledContent("Manual") {
+                        Text(summary.text).mono(13).foregroundStyle(summary.warning ? Theme.waiting : Color.secondary).lineLimit(1)
+                    }
+                }
+            }
+            ForEach(ClashService.allCases, id: \.self) { service in
+                let summary = ClashText.serviceSummary(view, service)
+                NavigationLink { ClashServiceScreen(clash: clash, service: service) } label: {
+                    LabeledContent(service.title) {
+                        Text(summary.text).mono(13).foregroundStyle(summary.warning ? Theme.waiting : Color.secondary).lineLimit(1)
+                    }
+                }
+            }
             ForEach(view.groups) { group in
                 NavigationLink { ClashGroupScreen(clash: clash, name: group.name) } label: {
                     LabeledContent(group.name) {
@@ -366,7 +382,7 @@ struct ClashScreen: View {
         } header: {
             SectionLabel("Proxy Groups")
         } footer: {
-            Text("订阅里可手动切换的分组，点进去选择节点")
+            Text("点一行查看或切换该分组的当前节点")
         }
     }
 
@@ -522,53 +538,73 @@ struct ClashScreen: View {
     }
 }
 
-/// A service's own way out: what its group uses now — the automatic group or one node, picked by a tap — over the
-/// nodes chosen for it in their order.
-private struct ClashServiceSection: View {
+/// One service's proxy group (`Claude`, `OpenAI`, `Grok`, `Antigravity`; #5186): pick `Automatic` or one of its
+/// chosen nodes, swipe to remove, test delays from the toolbar, or jump into `Manage Nodes`.
+private struct ClashServiceScreen: View {
     let clash: ClashModel
-    let view: ClashView
     let service: ClashService
     @Environment(\.interfaceLook) private var look
 
-    private var state: ClashServiceState? { view.state(service) }
-    private var nodes: [String] { view.settings[service].nodes }
+    private var view: ClashView? { clash.view }
+    private var state: ClashServiceState? { view?.state(service) }
+    private var nodes: [String] { view?.settings[service].nodes ?? [] }
     private var live: Bool { state?.live ?? false }
     private var delays: [String: Int?] { clash.delays[service] ?? [:] }
+    private var allGone: Bool { !nodes.isEmpty && (state.map { s in nodes.allSatisfy(s.missing.contains) } ?? false) }
 
     var body: some View {
-        Section {
-            if let state, state.live {
-                row(title: "Automatic", detail: state.autoNow.map { "→ \($0)" } ?? "", chosen: state.automatic, gone: false) { clash.select(service, node: nil) }
-            }
-            ForEach(nodes, id: \.self) { node in
-                row(title: node, detail: ClashText.delay(delays[node]), chosen: live ? state?.now == node : nil, gone: state?.missing.contains(node) ?? false) {
-                    clash.select(service, node: node)
+        LookForm {
+            if allGone {
+                Section {
+                    Text("选的节点在现在这个订阅里都没有了（标着 Gone）：\(service.title) 的流量将被拒绝，请在 Manage Nodes 里重新选几个；用不着的向左滑拿掉")
+                        .font(.footnote).foregroundStyle(Theme.waiting)
+                }
+            } else if nodes.isEmpty {
+                Section {
+                    Text("没有选节点：\(service.title) 的流量照订阅里原有的规则走，点下方 Manage Nodes 选几个")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .onDelete { offsets in
-                let gone = offsets.map { nodes[$0] }
-                clash.change { $0[service].nodes.removeAll(where: gone.contains) }
+            if live || !nodes.isEmpty {
+                Section {
+                    if let state, state.live {
+                        ClashRadioRow(title: "Automatic", detail: state.autoNow.map { "→ \($0)" } ?? "", chosen: state.automatic, disabled: false) {
+                            clash.select(service, node: nil)
+                        }
+                    }
+                    ForEach(nodes, id: \.self) { node in
+                        serviceNodeRow(node)
+                    }
+                    .onDelete { offsets in
+                        let gone = offsets.map { nodes[$0] }
+                        clash.change { $0[service].nodes.removeAll(where: gone.contains) }
+                    }
+                } footer: {
+                    if let note = footer { Text(note) }
+                }
             }
-            NavigationLink { ClashNodesScreen(clash: clash, service: service) } label: {
-                LabeledContent("Nodes") { Text(nodes.isEmpty ? "None" : "\(nodes.count)").mono(13) }
+            Section {
+                NavigationLink { ClashNodesScreen(clash: clash, service: service) } label: {
+                    LabeledContent("Manage Nodes") { Text(nodes.isEmpty ? "None" : "\(nodes.count)").mono(13) }
+                }
             }
-            HStack {
-                Button("Test") { clash.test(service, all: false) }.disabled(clash.testing.contains(service) || nodes.isEmpty || !view.running)
-                Spacer()
-                if clash.testing.contains(service) { ProgressView() }
+        }
+        .navigationTitle(service.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if clash.testing.contains(service) { ProgressView() } else {
+                    Button("Test") { clash.test(service, all: false) }.disabled(nodes.isEmpty || view?.running != true)
+                }
             }
-            .id("clash-service-\(service.rawValue)")
-        } header: {
-            SectionLabel("Separate Proxy for \(service.title)")
-        } footer: {
-            Text(footer)
         }
     }
 
-    /// One way out: its mark (a ring, or `< >` / `<x>`; none while the core has no such group yet), its name, and
-    /// what there is to say of it on the right.
-    private func row(title: String, detail: String, chosen: Bool?, gone: Bool, pick: @escaping () -> Void) -> some View {
-        Button(action: pick) {
+    private func serviceNodeRow(_ node: String) -> some View {
+        let gone = state?.missing.contains(node) ?? false
+        let chosen: Bool? = live ? state?.now == node : nil
+        let detail = ClashText.delay(delays[node])
+        return Button { clash.select(service, node: node) } label: {
             HStack(spacing: Theme.Space.s) {
                 if let chosen {
                     if look.isClassic {
@@ -577,7 +613,7 @@ private struct ClashServiceSection: View {
                         Text(chosen ? "<x>" : "< >").mono(13).foregroundStyle(chosen ? Theme.ink : Color.secondary)
                     }
                 }
-                Text(title).lineLimit(1).foregroundStyle(Theme.ink)
+                Text(node).lineLimit(1).foregroundStyle(Theme.ink)
                 Spacer(minLength: Theme.Space.s)
                 if gone { Text("Gone").mono(12).foregroundStyle(Theme.waiting) }
                 Text(detail).mono(12).foregroundStyle(detail == "Timeout" ? Theme.waiting : Color.secondary).lineLimit(1)
@@ -586,10 +622,8 @@ private struct ClashServiceSection: View {
         .disabled(chosen == nil || gone)
     }
 
-    private var footer: String {
-        guard let state else { return "" }
-        if nodes.isEmpty { return "没有选节点：\(service.title) 的流量照订阅里原有的规则走，在 Nodes 里选几个" }
-        if nodes.allSatisfy(state.missing.contains) { return "选的节点在现在这个订阅里都没有了（标着 Gone）：\(service.title) 的流量将被拒绝，请在 Nodes 里重新选几个；用不着的向左滑拿掉" }
+    private var footer: String? {
+        guard let state, !nodes.isEmpty, !allGone else { return nil }
         let groups = "Clash 里是两组：\(state.auto) 按从上到下的顺序用第一个连得上的节点；\(state.group) 决定 \(service.title) 的流量走哪里"
         return live ? groups + "，点一行就改用那一个" : groups + "，Clash Verge 用上 AgentSwitch 订阅之后，可以在这里点选用哪一个"
     }
@@ -621,85 +655,60 @@ private struct ClashRadioRow: View {
     }
 }
 
-/// AgentSwitch's own `Manual` group (only its rules; user #300): quick Automatic toggle, active node, and link to
-/// search and pick from every node with delay testing.
-private struct ClashManualSection: View {
-    let clash: ClashModel
-    let view: ClashView
-    let manual: ClashManual
-
-    var body: some View {
-        Section {
-            if !manual.live {
-                Text(view.running ? "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选" : "Clash Verge 没有在运行")
-                    .font(.footnote).foregroundStyle(.secondary)
-            } else {
-                ClashRadioRow(title: "Automatic", detail: manual.autoNow.map { "→ \($0)" } ?? "", chosen: manual.automatic, disabled: false) {
-                    clash.selectManual(node: nil)
-                }
-                if !manual.automatic, let now = manual.now {
-                    ClashRadioRow(title: now, detail: ClashText.delay(clash.allDelays[now]), chosen: true, disabled: false) {
-                        clash.selectManual(node: now)
-                    }
-                }
-                NavigationLink { ClashManualScreen(clash: clash) } label: {
-                    LabeledContent("Choose Node") { Text(ClashText.nodes(manual.nodes.count)).mono(13) }
-                }
-                HStack {
-                    Button("Test All") { clash.testAll() }.disabled(clash.testingAll || !view.running)
-                    Spacer()
-                    if clash.testingAll { ProgressView() }
-                }
-            }
-        } header: {
-            SectionLabel("Manual")
-        } footer: {
-            Text("其余流量走的 Manual 分组，可切到 Automatic 或指定节点")
-        }
-    }
-}
-
-/// Full picker for AgentSwitch's `Manual` group: Automatic + searchable list of all nodes + delay testing.
+/// Full picker for AgentSwitch's `Manual` group: Automatic + node list (searchable when >8 items) + toolbar `Test All`.
 private struct ClashManualScreen: View {
     let clash: ClashModel
     @State private var query = ""
 
     private var manual: ClashManual? { clash.view?.manual }
+    private var searchable: Bool { (manual?.nodes.count ?? 0) > 8 }
     private var shown: [String] {
         let nodes = manual?.nodes ?? []
-        let asked = query.trimmingCharacters(in: .whitespaces)
+        let asked = searchable ? query.trimmingCharacters(in: .whitespaces) : ""
         return asked.isEmpty ? nodes : nodes.filter { $0.localizedCaseInsensitiveContains(asked) }
     }
 
     var body: some View {
-        LookForm {
-            if let manual {
-                Section {
-                    ClashRadioRow(title: "Automatic", detail: manual.autoNow.map { "→ \($0)" } ?? "", chosen: manual.automatic, disabled: !manual.live) {
-                        clash.selectManual(node: nil)
+        form
+            .navigationTitle("Manual")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if clash.testingAll { ProgressView() } else {
+                        Button("Test All") { clash.testAll() }.disabled(clash.view?.running != true)
                     }
                 }
-                Section {
-                    ForEach(shown, id: \.self) { node in
-                        ClashRadioRow(title: node, detail: ClashText.delay(clash.allDelays[node]), chosen: manual.now == node, disabled: !manual.live) {
-                            clash.selectManual(node: node)
+            }
+    }
+
+    @ViewBuilder
+    private var form: some View {
+        let list = LookForm {
+            if let manual {
+                if !manual.live {
+                    Section {
+                        Text(clash.view?.running == true ? "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选" : "Clash Verge 没有在运行")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Section {
+                        ClashRadioRow(title: "Automatic", detail: manual.autoNow.map { "→ \($0)" } ?? "", chosen: manual.automatic, disabled: false) {
+                            clash.selectManual(node: nil)
                         }
                     }
-                } header: {
-                    SectionLabel(ClashText.nodes(shown.count))
+                    Section {
+                        ForEach(shown, id: \.self) { node in
+                            ClashRadioRow(title: node, detail: ClashText.delay(clash.allDelays[node]), chosen: manual.now == node, disabled: false) {
+                                clash.selectManual(node: node)
+                            }
+                        }
+                    } header: {
+                        SectionLabel(ClashText.nodes(shown.count))
+                    }
                 }
             }
         }
-        .searchable(text: $query, prompt: "Search")
-        .navigationTitle("Manual")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if clash.testingAll { ProgressView() } else {
-                    Button("Test All") { clash.testAll() }.disabled(clash.view?.running != true)
-                }
-            }
-        }
+        if searchable { list.searchable(text: $query, prompt: "Search") } else { list }
     }
 }
 

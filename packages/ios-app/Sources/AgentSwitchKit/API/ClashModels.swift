@@ -544,4 +544,22 @@ public enum ClashText {
     public static func origin(_ source: ClashSource) -> String {
         source.kind == "link" ? (source.host ?? source.name) : source.name
     }
+
+    /// Single-line status summary for `Manual` in the unified `Proxy Groups` list (#5186).
+    public static func manualSummary(_ manual: ClashManual, running: Bool) -> (text: String, warning: Bool) {
+        guard manual.live else { return (running ? "Not in Clash" : "", running) }
+        if manual.automatic { return (manual.autoNow.map { "Automatic → \($0)" } ?? "Automatic", false) }
+        return (manual.now ?? "", false)
+    }
+
+    /// Single-line status summary for a `ClashService` in the unified `Proxy Groups` list (#5186).
+    public static func serviceSummary(_ view: ClashView, _ service: ClashService) -> (text: String, warning: Bool) {
+        let nodes = view.settings[service].nodes
+        let state = view.state(service)
+        if nodes.isEmpty { return ("Default", false) }
+        if let state, nodes.allSatisfy(state.missing.contains) { return ("Gone", true) }
+        guard let state, state.live else { return ("Not in Clash", true) }
+        if state.automatic { return (state.autoNow.map { "Automatic → \($0)" } ?? "Automatic", false) }
+        return (state.now ?? "", false)
+    }
 }

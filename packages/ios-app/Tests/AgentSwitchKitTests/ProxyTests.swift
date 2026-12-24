@@ -215,6 +215,35 @@ final class ProxyTests: XCTestCase {
         XCTAssertEqual(try body(3)["on"] as? Bool, false)
         XCTAssertEqual(Set(try body(4).keys), ["renew"])
         XCTAssertEqual(try body(4)["renew"] as? Bool, true)
+
+        // Unified Proxy Groups single-line summaries (#5186)
+        XCTAssertEqual(ClashText.manualSummary(manual, running: true).text, "Automatic → 🇯🇵 日本家宽-01")
+        XCTAssertFalse(ClashText.manualSummary(manual, running: true).warning)
+        let manualPicked = ClashManual(live: true, now: "🇺🇸 美国-01", autoNow: nil, auto: "自动选择", members: ["自动选择", "🇺🇸 美国-01"])
+        XCTAssertEqual(ClashText.manualSummary(manualPicked, running: true).text, "🇺🇸 美国-01")
+        let manualOffline = ClashManual(live: false, now: nil, autoNow: nil, auto: "自动选择", members: [])
+        XCTAssertEqual(ClashText.manualSummary(manualOffline, running: true).text, "Not in Clash")
+        XCTAssertTrue(ClashText.manualSummary(manualOffline, running: true).warning)
+        XCTAssertEqual(ClashText.manualSummary(manualOffline, running: false).text, "")
+
+        XCTAssertEqual(ClashText.serviceSummary(view, .claude).text, "Automatic → 🇯🇵 日本家宽-01")
+        XCTAssertEqual(ClashText.serviceSummary(view, .openai).text, "Default")
+        XCTAssertEqual(ClashText.serviceSummary(view, .grok).text, "🇺🇸 美国-01")
+        XCTAssertEqual(ClashText.serviceSummary(view, .agy).text, "Default")
+        var allGoneObj = object
+        var allGoneSettings = try XCTUnwrap(allGoneObj["settings"] as? [String: Any])
+        allGoneSettings["claude"] = ["nodes": ["gone"]]
+        allGoneObj["settings"] = allGoneSettings
+        let allGoneView = try JSONDecoder().decode(ClashView.self, from: JSONSerialization.data(withJSONObject: allGoneObj))
+        XCTAssertEqual(ClashText.serviceSummary(allGoneView, .claude).text, "Gone")
+        XCTAssertTrue(ClashText.serviceSummary(allGoneView, .claude).warning)
+        var notLiveObj = object
+        var notLiveSettings = try XCTUnwrap(notLiveObj["settings"] as? [String: Any])
+        notLiveSettings["openai"] = ["nodes": ["🇺🇸 美国-01"]]
+        notLiveObj["settings"] = notLiveSettings
+        let notLiveView = try JSONDecoder().decode(ClashView.self, from: JSONSerialization.data(withJSONObject: notLiveObj))
+        XCTAssertEqual(ClashText.serviceSummary(notLiveView, .openai).text, "Not in Clash")
+        XCTAssertTrue(ClashText.serviceSummary(notLiveView, .openai).warning)
     }
 
     func testAMacThatKeepsProxiesToItselfShowsNothing() async throws {

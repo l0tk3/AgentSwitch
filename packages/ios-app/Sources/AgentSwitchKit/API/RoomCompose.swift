@@ -265,6 +265,18 @@ public enum RoomMarkdown {
         return out
     }
 
+    /// Single/two-line list preview: flattens newlines, parses inline Markdown (`**bold**`, `*italic*`, `` `code` ``),
+    /// and strips every `.link` attribute so tapping a row never opens an external link (#5186).
+    public static func preview(_ s: String) -> AttributedString {
+        let flat = s.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        var out = attributed(flat, lineStart: false)
+        for r in out.runs where r.link != nil { out[r.range].link = nil }
+        return out
+    }
+
     /// `# Title` → `Title`.
     static func headingRest(_ line: Substring) -> Substring? {
         let hashes = line.prefix { $0 == "#" }

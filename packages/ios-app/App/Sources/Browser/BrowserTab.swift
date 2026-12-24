@@ -145,10 +145,10 @@ struct BrowserTab: View {
                 } label: {
                     HStack(spacing: 8) {
                         if look.isClassic {
-                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 13, weight: .medium))
+                            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                .font(.system(size: 16))
                                 .foregroundStyle(selected ? Theme.signal : Color.secondary)
-                                .frame(width: 16)
+                                .frame(width: 18)
                         } else {
                             Text(selected ? "■" : "□").mono(11).foregroundStyle(selected ? Theme.signal : Color.secondary).frame(width: 14)
                         }

@@ -10,7 +10,7 @@ enum ProxyTarget: Hashable {
 
     var title: String {
         switch self {
-        case .browser: return "Browser"
+        case .browser: return "Shared Browser"
         case .profile(let agent, let profile): return profile.isDefault ? "\(ModelName.harness(agent)) · \(profile.name)" : profile.name
         }
     }
@@ -62,29 +62,39 @@ struct ProxiesSection: View {
     let overview: ProxiesOverview
 
     var body: some View {
-        Section {
-            if let clash = overview.clash {
+        if let clash = overview.clash {
+            Section {
                 NavigationLink(value: SettingsRoute.clash) {
                     LabeledContent("Clash") { Text(clash.word).mono(13).foregroundStyle(clash.todo.isEmpty ? Color.secondary : Theme.waiting) }
                 }
+            } header: {
+                SectionLabel("Clash")
             }
-            if let browser = overview.browser {
+        }
+        if let browser = overview.browser {
+            Section {
                 NavigationLink(value: SettingsRoute.proxy(.browser)) {
-                    LabeledContent("Browser") { Text(browser.way).mono(13).lineLimit(1) }
+                    LabeledContent("Shared Browser") { Text(browser.way).mono(13).lineLimit(1) }
                 }
+            } header: {
+                SectionLabel("Shared Browser")
             }
-            ForEach(overview.owned) { item in
-                NavigationLink(value: SettingsRoute.proxy(.profile(agent: item.agent, profile: item.profile))) {
-                    HStack(spacing: Theme.Space.s) {
-                        if let color = item.profile.color { ProfileDot(color: color) }
-                        Text(item.profile.isDefault ? "\(ModelName.harness(item.agent)) · \(item.profile.name)" : item.profile.name).lineLimit(1)
-                        Spacer(minLength: Theme.Space.s)
-                        Text(item.profile.way).mono(13).foregroundStyle(.secondary).lineLimit(1)
+        }
+        if !overview.owned.isEmpty {
+            Section {
+                ForEach(overview.owned) { item in
+                    NavigationLink(value: SettingsRoute.proxy(.profile(agent: item.agent, profile: item.profile))) {
+                        HStack(spacing: Theme.Space.s) {
+                            if let color = item.profile.color { ProfileDot(color: color) }
+                            Text(item.profile.isDefault ? "\(ModelName.harness(item.agent)) · \(item.profile.name)" : item.profile.name).lineLimit(1)
+                            Spacer(minLength: Theme.Space.s)
+                            Text(item.profile.way).mono(13).foregroundStyle(.secondary).lineLimit(1)
+                        }
                     }
                 }
+            } header: {
+                SectionLabel("Agent Profiles")
             }
-        } header: {
-            SectionLabel("Proxies")
         }
     }
 }

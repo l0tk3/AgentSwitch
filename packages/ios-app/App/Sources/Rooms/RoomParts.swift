@@ -249,6 +249,17 @@ enum RoomWords {
         return run
     }
 
+    /// Compact inline Markdown preview for room list & mentions rows: strips `.link` and flattens newlines (#5186).
+    static func preview(_ text: String, size: CGFloat) -> AttributedString {
+        var run = RoomMarkdown.preview(text)
+        for r in run.runs where r.inlinePresentationIntent?.contains(.code) == true {
+            let bold = r.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+            run[r.range].font = .system(size: size - 1, weight: bold ? .bold : .regular, design: .monospaced)
+            run[r.range].backgroundColor = Theme.code
+        }
+        return run
+    }
+
     /// `known`: the room's numbers, `#1572` written alone a link to it (RoomRefs), not in code. Read as Markdown whole,
     /// each mention standing in as one character meanwhile (RoomText.markingMentions): a `**` around a code span or a
     /// `@name` closes (lead #2553).
