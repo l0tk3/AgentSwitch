@@ -484,6 +484,14 @@ object DemoData {
                 ),
                 "templates" to mapOf("domestic" to mapOf("on" to true, "custom" to false, "count" to 169), "block" to mapOf("on" to false, "custom" to false, "count" to 27)),
                 "defaultGroup" to "节点选择", "dns" to mapOf("on" to false, "custom" to false, "overridden" to false), "active" to true, "upToDate" to true, "install" to "", "fetchedAt" to ago(1800),
+                "manual" to mapOf(
+                    "live" to true, "now" to "Manual自动选择", "autoNow" to "🇯🇵 日本家宽-01", "auto" to "Manual自动选择",
+                    "members" to listOf("Manual自动选择", "🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇯🇵 日本-03", "🇺🇸 美国家宽-01", "🇺🇸 美国-02", "🇸🇬 新加坡-01", "🇸🇬 新加坡-02", "🇬🇧 英国-01", "🇩🇪 德国-01", "🇰🇷 韩国-01"),
+                ),
+                "groups" to listOf(
+                    mapOf("name" to "Media", "now" to "🇯🇵 日本家宽-02", "members" to listOf("🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇸🇬 新加坡-01", "🇺🇸 美国家宽-01")),
+                ),
+                "phone" to mapOf("on" to true, "listening" to true, "links" to listOf(mapOf("kind" to "lan", "url" to "http://192.168.1.5:4713/clash/sub"))),
             ),
         ) as JsonObject
 
@@ -554,7 +562,7 @@ object DemoData {
 
     /** Where 设置 opens for a demo screen. */
     fun settingsPath(screen: String?): List<DemoSettingsRoute> = when (screen) {
-        "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes" -> listOf(DemoSettingsRoute.Clash)
+        "clash", "clashmanual", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes" -> listOf(DemoSettingsRoute.Clash)
         "proxybrowser" -> listOf(DemoSettingsRoute.ProxyBrowser)
         "proxyprofile" -> ownedProxyProfiles.firstOrNull()?.let { listOf(DemoSettingsRoute.ProxyProfile(it.first, it.second)) } ?: emptyList()
         "mac", "offlinemac" -> listOf(DemoSettingsRoute.Mac)

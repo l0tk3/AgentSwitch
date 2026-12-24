@@ -337,14 +337,15 @@ private fun Chooser(model: AppModel) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (LocalLook.current.isClassic) {
+                    val ring = androidx.compose.foundation.shape.CircleShape
                     Box(
                         Modifier
-                            .size(12.dp)
-                            .then(
-                                if (selected) Modifier.background(Theme.signal, androidx.compose.foundation.shape.CircleShape)
-                                else Modifier.border(1.5.dp, Theme.inkDim, androidx.compose.foundation.shape.CircleShape),
-                            ),
-                    )
+                            .size(14.dp)
+                            .border(1.5.dp, if (selected) Theme.signal else Theme.inkDim, ring),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (selected) Box(Modifier.size(6.dp).background(Theme.signal, ring))
+                    }
                 } else {
                     Text(if (selected) "■" else "□", Modifier.width(14.dp), color = if (selected) Theme.signal else Theme.secondaryInk, style = mono(11))
                 }

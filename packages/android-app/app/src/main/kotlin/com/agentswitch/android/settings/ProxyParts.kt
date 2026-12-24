@@ -197,5 +197,5 @@ internal fun SwipeRow(onDelete: () -> Unit, content: @Composable () -> Unit) {
                 Text("Delete", color = Color.White, style = plain(15), maxLines = 1)
             }
         },
-    ) { Box(Modifier.fillMaxWidth().background(Theme.raised)) { content() } }
+    ) { Box(Modifier.fillMaxWidth().background(Theme.panel)) { content() } }
 }

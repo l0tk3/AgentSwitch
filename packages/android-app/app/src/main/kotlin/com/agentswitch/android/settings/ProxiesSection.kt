@@ -71,7 +71,7 @@ sealed class ProxyTarget {
 
     val title: String
         get() = when (this) {
-            Browser -> "Browser"
+            Browser -> "Shared Browser"
             is Profile -> if (profile.isDefault) "${ModelName.harness(agent)} · ${profile.name}" else profile.name
         }
 
@@ -166,40 +166,40 @@ internal fun ProxiesPage() {
 }
 
 /**
- * Settings › Proxies section: one row for Clash, one for the shared browser, one for each profile — each with where
- * it stands in a word, and behind each the page that changes it.
+ * Settings › Proxies sections (#5186, aligned 1:1 with iOS): split into three clear groups — `Clash`,
+ * `Shared Browser`, and `Agent Profiles` — each rendered only when non-empty.
  */
 @Composable
 fun ProxiesSection(overview: ProxiesOverview) {
     val nav = LocalNav.current
     if (overview.isEmpty) return
 
-    FormSection(
-        "Proxies",
-    ) {
-        var first = true
-        overview.clash?.let { clash ->
-            NavRow({ nav.openClash() }, first = first) {
+    overview.clash?.let { clash ->
+        FormSection("Clash") {
+            NavRow({ nav.openClash() }, first = true) {
                 Text("Clash", color = Theme.ink, style = plain(16), maxLines = 1)
                 Spacer(Modifier.weight(1f))
                 Text(clash.word, color = if (clash.todo.isEmpty()) Theme.secondaryInk else Theme.waiting, style = mono(13), maxLines = 1)
             }
-            first = false
         }
-        overview.browser?.let { browser ->
-            NavRow({ nav.openProxy(ProxyTarget.Browser) }, first = first) {
-                Text("Browser", color = Theme.ink, style = plain(16), maxLines = 1)
+    }
+    overview.browser?.let { browser ->
+        FormSection("Shared Browser") {
+            NavRow({ nav.openProxy(ProxyTarget.Browser) }, first = true) {
+                Text("Shared Browser", color = Theme.ink, style = plain(16), maxLines = 1)
                 Text(browser.way, Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            first = false
         }
-        for (item in overview.owned) {
-            NavRow({ nav.openProxy(ProxyTarget.Profile(item.agent, item.profile)) }, first = first) {
-                item.profile.color?.let { ProfileDot(it) }
-                Text(if (item.profile.isDefault) "${ModelName.harness(item.agent)} · ${item.profile.name}" else item.profile.name, color = Theme.ink, style = plain(16), maxLines = 1)
-                Text(item.profile.way, Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (overview.owned.isNotEmpty()) {
+        FormSection("Agent Profiles") {
+            overview.owned.forEachIndexed { i, item ->
+                NavRow({ nav.openProxy(ProxyTarget.Profile(item.agent, item.profile)) }, first = i == 0) {
+                    item.profile.color?.let { ProfileDot(it) }
+                    Text(if (item.profile.isDefault) "${ModelName.harness(item.agent)} · ${item.profile.name}" else item.profile.name, color = Theme.ink, style = plain(16), maxLines = 1)
+                    Text(item.profile.way, Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
-            first = false
         }
     }
 }

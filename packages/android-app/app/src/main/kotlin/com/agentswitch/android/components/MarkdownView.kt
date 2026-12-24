@@ -55,9 +55,15 @@ val LocalMarkdownFileLinks = compositionLocalOf { false }
 
 /**
  * Inline runs as an `AnnotatedString`: bold, italic, strikethrough, code (mono, on the `wash`) and links (clickable,
- * in `linkColor`, calling `onLink`).
+ * in `linkColor`, calling `onLink`). Pass [linkable] = false for list previews so link spans do not intercept row taps.
  */
-fun inlineAnnotated(text: InlineText, onLink: (String) -> Unit, linkColor: Color, wash: Color): AnnotatedString = buildAnnotatedString {
+fun inlineAnnotated(
+    text: InlineText,
+    onLink: (String) -> Unit,
+    linkColor: Color,
+    wash: Color,
+    linkable: Boolean = true,
+): AnnotatedString = buildAnnotatedString {
     for (run in text.runs) {
         val style = SpanStyle(
             fontWeight = if (run.bold) FontWeight.Bold else null,
@@ -67,7 +73,7 @@ fun inlineAnnotated(text: InlineText, onLink: (String) -> Unit, linkColor: Color
             textDecoration = if (run.strikethrough) TextDecoration.LineThrough else null,
         )
         val url = run.link
-        if (url != null) {
+        if (linkable && url != null) {
             val link = LinkAnnotation.Url(
                 url,
                 TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)),

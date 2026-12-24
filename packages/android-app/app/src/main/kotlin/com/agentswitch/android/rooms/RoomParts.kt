@@ -327,6 +327,51 @@ object RoomWords {
         withLink(link) { body() }
     }
 
+    /**
+     * Inline Markdown for list previews (`RoomListRow`, `MentionRow`; #5186): flattens newlines and renders bold,
+     * italic, strikethrough and inline code while stripping clickable `LinkAnnotation` spans so taps open the row.
+     */
+    fun preview(text: String, classic: Boolean, ink: Color, base: Color, signal: Color, code: Color): AnnotatedString {
+        val flat = text.replace(NEWLINES, " ")
+        return buildAnnotatedString {
+            val words = ArrayList<InlineRun>()
+            fun flush() {
+                if (words.isEmpty()) return
+                append(inlineAnnotated(InlineText.of(words), {}, signal, code, linkable = false))
+                words.clear()
+            }
+            for (run in RoomMarkdown.message(flat, emptySet())) {
+                when (run) {
+                    is RoomRun.Words -> words += run.run
+                    is RoomRun.Code -> {
+                        flush()
+                        val style = SpanStyle(
+                            fontFamily = Fonts.mono, fontSize = 12.sp, background = code,
+                            fontWeight = if (run.bold) FontWeight.Bold else null,
+                            fontStyle = if (run.italic) FontStyle.Italic else null,
+                            textDecoration = if (run.strikethrough) TextDecoration.LineThrough else null,
+                        )
+                        withStyle(style) { append(run.text) }
+                    }
+                    is RoomRun.Mention -> {
+                        flush()
+                        val me = run.name == RoomSeat.you
+                        val style = if (classic) {
+                            SpanStyle(fontWeight = if (run.bold) FontWeight.Bold else FontWeight.Medium, color = if (me) Color.White else signal, background = if (me) signal else Color.Unspecified)
+                        } else {
+                            SpanStyle(fontFamily = Fonts.mono, fontSize = 12.sp, fontWeight = if (run.bold) FontWeight.Bold else FontWeight.SemiBold, color = if (me) base else ink, background = if (me) ink else Color.Unspecified)
+                        }
+                        val looks = style.copy(fontStyle = if (run.italic) FontStyle.Italic else null, textDecoration = if (run.strikethrough) TextDecoration.LineThrough else null)
+                        withStyle(looks) { append(if (me) " @${run.name} " else "@${run.name}") }
+                    }
+                }
+            }
+            flush()
+        }
+    }
+
+    private val NEWLINES = Regex("[\\r\\n]+")
+
     fun text(text: String, handles: Set<String>, classic: Boolean, ink: Color, base: Color, signal: Color, code: Color, onLink: (String) -> Unit = {}, known: RoomRefs.Known? = null): AnnotatedString = buildAnnotatedString {
         val words = ArrayList<InlineRun>()
         fun flush() {

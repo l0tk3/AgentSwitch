@@ -320,9 +320,9 @@ private fun MentionRow(m: Mention, last: Boolean, modifier: Modifier, open: () -
             Text("@", Modifier.width(16.dp), color = Theme.waiting, style = if (classic) plain(16) else mono(15), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(m.roomName, color = Theme.ink, style = plain(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // Its words as Markdown, as the room shows them (no backticks left bare).
+                // Its words as inline Markdown (stripped of clickable links so tapping always opens the row).
                 val ink = if (m.urgent) Theme.waiting else Theme.secondaryInk
-                Text(RoomWords.text(m.line, emptySet(), classic, ink, Theme.base, Theme.signal, Theme.code), color = ink, style = plain(13), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(RoomWords.preview(m.line, classic, ink, Theme.base, Theme.signal, Theme.code), color = ink, style = plain(13), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
         if (!last) HairRule(Modifier.padding(start = 42.dp))
@@ -358,8 +358,8 @@ private fun RoomListRow(room: RoomSummary, index: Int, last: Boolean, modifier: 
                 if (room.attention > 0) AttentionCount(room.attention)
                 if (room.unread > 0) UnreadCount(room.unread, room.forYou)
             }
-            // Its words as Markdown, as the room shows them (no backticks left bare).
-            Text(RoomWords.text(room.lastLine, emptySet(), classic, Theme.secondaryInk, Theme.base, Theme.signal, Theme.code), color = Theme.secondaryInk, style = plain(13), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // Its words as inline Markdown (stripped of clickable links so tapping always opens the row).
+            Text(RoomWords.preview(room.lastLine, classic, Theme.secondaryInk, Theme.base, Theme.signal, Theme.code), color = Theme.secondaryInk, style = plain(13), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (!last) HairRule(Modifier.padding(start = Theme.Space.l))
     }

@@ -79,7 +79,6 @@ fun ClashScreen() {
     val clash = remember(api) { ClashModel(model.scope, api, { model.handle(it, api) }, demo) }
     var confirmRemove by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
-    val openaiAnchor = remember { BringIntoViewRequester() }
     val directAnchor = remember { BringIntoViewRequester() }
     val checkAnchor = remember { BringIntoViewRequester() }
     val adding = { nav.present("clash:source") { ClashSourceSheet(clash) } }
@@ -90,7 +89,8 @@ fun ClashScreen() {
         if (demo) {
             delay(300)
             when (screen) {
-                "clashservice" -> openaiAnchor.bringIntoView()
+                "clashmanual" -> nav.push("clash:manual") { ClashManualScreen(clash) }
+                "clashservice" -> nav.push("clash:service:claude") { ClashServiceScreen(clash, ClashService.Claude) }
                 "clashrules" -> directAnchor.bringIntoView()
                 "clashcheck" -> checkAnchor.bringIntoView()
                 "clashnodes" -> nav.push("clash:nodes:claude") { ClashNodesScreen(clash, ClashService.Claude) }
@@ -119,7 +119,7 @@ fun ClashScreen() {
         )
     }
 
-    ProxyPage("Clash", "Settings", scroll = scroll, trailing = { if (clash.fetching) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
+    ProxyPage("Clash", "Proxies", scroll = scroll, trailing = { if (clash.fetching) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
         clash.error?.let { message ->
             FormSection { FormRow(first = true) { ErrorText(message, { clash.error = null }, Modifier.weight(1f)) } }
         }
@@ -129,16 +129,12 @@ fun ClashScreen() {
             // A Mac that keeps several subscriptions (§10) lists them; one that does not has its one, as before.
             if (view.keepsSeveral) SubscriptionsSection(clash, view, adding) else SubscriptionSection(clash, view, adding = adding, remove = { confirmRemove = true })
             if (view.source != null) {
-                for (service in ClashService.entries) {
-                    ClashServiceSection(clash, view, service, anchor = if (service == ClashService.Openai) openaiAnchor else null)
-                }
-                view.manual?.let { ClashManualSection(clash, view, it) }
-                if (view.groups.isNotEmpty()) ClashGroupsSection(clash, view.groups)
-                DeliverySection(clash, view)
+                ClashProxyGroupsSection(clash, view)
                 RulesSection(clash, view)
                 DirectSection(clash, view, directAnchor)
-                RoutingSection(clash, view, checkAnchor)
+                DeliverySection(clash, view)
                 view.phone?.let { PhoneSection(clash, it) }
+                RoutingSection(clash, view, checkAnchor)
             }
         } else if (clash.loaded) {
             FormSection { FormNote("这台 Mac 上的 AgentSwitch 还不能从手机管理 Clash：在 Mac 上更新 AgentSwitch", first = true) }
@@ -235,13 +231,14 @@ private fun DeliverySection(clash: ClashModel, view: ClashView) {
         "Clash Core",
         footer = "订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash Core 每小时来取",
     ) {
-        view.fetchedAt?.let { ValueRow("Fetched", relativeTime(it), first = true) }
+        view.fetchedAt?.let { ValueRow("Last Fetched", relativeTime(it), first = true) }
         SwitchRow(
             "Apply Changes at Once",
             view.settings.applyNow,
             { on -> clash.change { it.copy(applyNow = on) } },
             first = view.fetchedAt == null,
         )
+        view.applyProblem?.takeIf { it.isNotEmpty() }?.let { FormNote(it, Theme.waiting) }
     }
 }
 

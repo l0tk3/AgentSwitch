@@ -5,7 +5,6 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,12 +14,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -78,44 +73,229 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 
-/**
- * A service's own way out: what its group uses now — the automatic group or one node, picked by a tap — over the
- * nodes chosen for it in their order. A node is taken away by swiping its row to the left.
- */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-internal fun ClashServiceSection(clash: ClashModel, view: ClashView, service: ClashService, anchor: BringIntoViewRequester? = null) {
-    val nav = com.agentswitch.android.LocalNav.current
-    val state = view.state(service)
-    val nodes = view.settings[service].nodes
-    val live = state?.live ?: false
-    val delays = clash.delays[service] ?: emptyMap()
-    val testing = service in clash.testing
+/** Compact single-line summary helpers for the unified Clash › Proxy Groups card (#5186, aligned 1:1 with iOS). */
+internal object ClashGroupSummary {
+    data class Row(val text: String, val warning: Boolean = false)
 
-    FormSection("Separate Proxy for ${service.title}", footer = serviceFooter(view, service)) {
+    fun manual(manual: ClashManual): Row = when {
+        !manual.live -> Row("Not in Clash")
+        manual.automatic -> Row(manual.autoNow?.let { "Automatic → $it" } ?: "Automatic")
+        else -> Row(manual.now ?: "")
+    }
+
+    fun service(view: ClashView, service: ClashService): Row {
+        val nodes = view.settings[service].nodes
+        val state = view.state(service)
+        if (nodes.isEmpty()) return Row("Default")
+        if (state != null && nodes.all { it in state.missing }) return Row("Gone", warning = true)
+        if (state == null || !state.live) return Row("Not in Clash")
+        if (state.automatic) return Row(state.autoNow?.let { "Automatic → $it" } ?: "Automatic")
+        return Row(state.now ?: "")
+    }
+
+    fun group(group: ClashGroup): Row = Row(group.now ?: "")
+}
+
+/**
+ * Unified `Proxy Groups` card on Clash home (#5186): `Manual` → all `ClashService` entries → remaining live `Selector`
+ * groups, every entry a compact single-line `NavRow` leading to its dedicated secondary picker screen.
+ */
+@Composable
+internal fun ClashProxyGroupsSection(clash: ClashModel, view: ClashView) {
+    val nav = com.agentswitch.android.LocalNav.current
+    FormSection("Proxy Groups") {
         var first = true
-        if (state != null && state.live) {
-            ServiceRow("Automatic", state.autoNow?.let { "→ $it" } ?: "", chosen = state.automatic, gone = false, first = true) { clash.select(service, null) }
+        view.manual?.let { manual ->
+            val summary = ClashGroupSummary.manual(manual)
+            NavRow({ nav.push("clash:manual") { ClashManualScreen(clash) } }, first = first) {
+                Text("Manual", color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    summary.text,
+                    Modifier.weight(1f),
+                    color = if (summary.warning) Theme.waiting else Theme.secondaryInk,
+                    style = mono(13),
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             first = false
         }
-        nodes.forEachIndexed { i, node ->
-            val isFirst = first && i == 0
-            SwipeRow({ clash.removeNode(service, node) }) {
+        for (service in ClashService.entries) {
+            val summary = ClashGroupSummary.service(view, service)
+            NavRow({ nav.push("clash:service:${service.rawValue}") { ClashServiceScreen(clash, service) } }, first = first) {
+                Text(service.title, color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    summary.text,
+                    Modifier.weight(1f),
+                    color = if (summary.warning) Theme.waiting else Theme.secondaryInk,
+                    style = mono(13),
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            first = false
+        }
+        for (group in view.groups) {
+            val summary = ClashGroupSummary.group(group)
+            NavRow({ nav.push("clash:group:${group.name}") { ClashGroupScreen(clash, group.name) } }, first = first) {
+                Text(group.name, color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    summary.text,
+                    Modifier.weight(1f),
+                    color = Theme.secondaryInk,
+                    style = mono(13),
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            first = false
+        }
+    }
+}
+
+/**
+ * Dedicated picker for AgentSwitch's `Manual` group (#5186, aligned 1:1 with iOS): `Automatic` radio row, searchable
+ * node list when `>8` items, and top-bar `Test All`.
+ */
+@Composable
+internal fun ClashManualScreen(clash: ClashModel) {
+    var query by remember { mutableStateOf("") }
+    val view = clash.view
+    val manual = view?.manual
+    val nodes = manual?.nodes ?: emptyList()
+    val asked = query.trim()
+    val shown = remember(nodes, asked) {
+        if (asked.isEmpty()) nodes else nodes.filter { it.contains(asked, ignoreCase = true) }
+    }
+
+    ProxyPage(
+        "Manual", "Clash",
+        trailing = {
+            if (clash.testingAll) BrailleSpinner(Modifier.padding(horizontal = 12.dp))
+            else BarWord("Test All", { clash.testAll() }, enabled = view?.running == true && manual?.live == true)
+        },
+    ) {
+        if (manual == null || !manual.live) {
+            FormSection {
+                FormNote(
+                    if (view?.running == true) "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选"
+                    else "Clash Verge 没有在运行",
+                    color = Theme.waiting,
+                    first = true,
+                )
+            }
+        } else {
+            FormSection {
                 ServiceRow(
-                    node, ClashText.delay(delays, node), chosen = if (live) state?.now == node else null,
-                    gone = state?.missing?.contains(node) ?: false, first = isFirst,
-                ) { clash.select(service, node) }
+                    "Automatic",
+                    manual.autoNow?.let { "→ $it" } ?: "",
+                    chosen = manual.automatic,
+                    gone = false,
+                    first = true,
+                ) { clash.selectManual(null) }
+            }
+            if (nodes.size > 8) {
+                SearchField(query, { query = it })
+            }
+            FormSection(ClashText.nodes(shown.size)) {
+                if (shown.isEmpty()) {
+                    FormNote(if (nodes.isEmpty()) "No Nodes" else "No Matches", Theme.secondaryInk, first = true)
+                } else {
+                    shown.forEachIndexed { i, node ->
+                        ServiceRow(
+                            node,
+                            ClashText.delay(clash.allDelays, node),
+                            chosen = manual.now == node,
+                            gone = false,
+                            first = i == 0,
+                        ) { clash.selectManual(node) }
+                    }
+                }
             }
         }
-        NavRow({ nav.push("clash:nodes:${service.rawValue}") { ClashNodesScreen(clash, service) } }, first = first && nodes.isEmpty()) {
-            Text("Nodes", color = Theme.ink, style = plain(16), maxLines = 1)
-            Text(if (nodes.isEmpty()) "None" else "${nodes.size}", Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1)
+    }
+}
+
+/**
+ * Dedicated screen for one `ClashService` (`Claude`, `OpenAI`, `Grok`, `Antigravity`; #5186, aligned 1:1 with iOS):
+ * top warning when all chosen nodes are gone or guidance when none chosen, `Automatic` + chosen nodes (radio select,
+ * swipe-to-remove, delay, `Gone` badge), `Manage Nodes` link to [ClashNodesScreen], and top-bar `Test`.
+ */
+@Composable
+internal fun ClashServiceScreen(clash: ClashModel, service: ClashService) {
+    val nav = com.agentswitch.android.LocalNav.current
+    val view = clash.view
+    val state = view?.state(service)
+    val nodes = view?.settings?.get(service)?.nodes ?: emptyList()
+    val delays = clash.delays[service] ?: emptyMap()
+    val testing = service in clash.testing
+    val allGone = nodes.isNotEmpty() && state != null && nodes.all { it in state.missing }
+
+    ProxyPage(
+        service.title, "Clash",
+        trailing = {
+            if (testing) BrailleSpinner(Modifier.padding(horizontal = 12.dp))
+            else BarWord("Test", { clash.test(service, all = false) }, enabled = !testing && nodes.isNotEmpty() && view?.running == true)
+        },
+    ) {
+        if (allGone) {
+            FormSection {
+                FormNote(
+                    "选的节点在现在这个订阅里都没有了（标着 Gone），此服务流量将被拒绝，请在 Manage Nodes 里重新选择；用不着的向左滑拿掉",
+                    Theme.waiting,
+                    first = true,
+                )
+            }
+        } else if (nodes.isEmpty()) {
+            FormSection {
+                FormNote(
+                    "没有选节点：${service.title} 的流量照订阅里原有的规则走，在 Manage Nodes 里选几个",
+                    Theme.secondaryInk,
+                    first = true,
+                )
+            }
         }
-        val canTest = !testing && nodes.isNotEmpty() && view.running
-        FormRow(if (anchor != null) Modifier.bringIntoViewRequester(anchor) else Modifier, onClick = if (canTest) ({ clash.test(service, all = false) }) else null) {
-            Text("Test", color = if (canTest) Theme.ink else Theme.inkDim, style = plain(16), maxLines = 1)
-            Spacer(Modifier.weight(1f))
-            if (testing) BrailleSpinner()
+        FormSection {
+            var first = true
+            if (state != null && state.live && nodes.isNotEmpty()) {
+                ServiceRow(
+                    "Automatic",
+                    state.autoNow?.let { "→ $it" } ?: "",
+                    chosen = state.automatic,
+                    gone = false,
+                    first = true,
+                ) { clash.select(service, null) }
+                first = false
+            }
+            nodes.forEachIndexed { i, node ->
+                val isFirst = first && i == 0
+                SwipeRow({ clash.removeNode(service, node) }) {
+                    ServiceRow(
+                        node,
+                        ClashText.delay(delays, node),
+                        chosen = if (state != null && state.live) state.now == node else null,
+                        gone = state?.missing?.contains(node) ?: false,
+                        first = isFirst,
+                    ) { clash.select(service, node) }
+                }
+            }
+            NavRow(
+                { nav.push("clash:nodes:${service.rawValue}") { ClashNodesScreen(clash, service) } },
+                first = first && nodes.isEmpty(),
+            ) {
+                Text("Manage Nodes", color = Theme.ink, style = plain(16), maxLines = 1)
+                Text(
+                    if (nodes.isEmpty()) "None" else "${nodes.size}",
+                    Modifier.weight(1f),
+                    color = Theme.secondaryInk,
+                    style = mono(13),
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -131,107 +311,6 @@ private fun ServiceRow(title: String, detail: String, chosen: Boolean?, gone: Bo
         Text(title, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (gone) Text("Gone", color = Theme.waiting, style = mono(12))
         Text(detail, color = if (detail == "Timeout") Theme.waiting else Theme.secondaryInk, style = mono(12), maxLines = 1)
-    }
-}
-
-private fun serviceFooter(view: ClashView, service: ClashService): String {
-    val state = view.state(service) ?: return ""
-    val nodes = view.settings[service].nodes
-    if (nodes.isEmpty()) return "没有选节点：${service.title} 的流量照订阅里原有的规则走，在 Nodes 里选几个"
-    if (nodes.all { it in state.missing }) {
-        return "选的节点在现在这个订阅里都没有了（标着 Gone），此服务流量将被拒绝，请在 Nodes 里重新选择节点；用不着的向左滑拿掉"
-    }
-    return "此服务只走所选节点；不支持的 UDP 会被拒绝，不会转到默认出口，浏览器通常会回退 TCP"
-}
-
-/**
- * AgentSwitch's own `Manual` group (when only its rules are used): choose Automatic or a node directly,
- * with inline search when there are more than 8 nodes and a `Test All Nodes` trigger.
- */
-@Composable
-internal fun ClashManualSection(clash: ClashModel, view: ClashView, manual: ClashManual) {
-    var query by remember { mutableStateOf("") }
-    val asked = query.trim()
-    val shown = remember(manual.nodes, asked) {
-        if (asked.isEmpty()) manual.nodes else manual.nodes.filter { it.contains(asked, ignoreCase = true) }
-    }
-    val listScroll = rememberScrollState()
-    LaunchedEffect(asked) { listScroll.scrollTo(0) }
-
-    FormSection("Manual") {
-        if (!manual.live) {
-            FormNote(
-                if (view.running) "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选"
-                else "Clash Verge 没有在运行",
-                color = Theme.waiting,
-                first = true,
-            )
-        } else {
-            ServiceRow(
-                "Automatic",
-                manual.autoNow?.let { "→ $it" } ?: "",
-                chosen = manual.automatic,
-                gone = false,
-                first = true,
-            ) { clash.selectManual(null) }
-            if (manual.nodes.size > 8) {
-                FormRow {
-                    if (LocalLook.current.isClassic) LookSymbolIcon(LookSymbol.Magnifier, side = 15.dp, color = Theme.secondaryInk)
-                    else com.agentswitch.android.design.PixelIconView(com.agentswitch.kit.design.PixelIcon.searchInline, tier = com.agentswitch.kit.design.PixelIcon.Tier.Inline, color = Theme.secondaryInk)
-                    PlainField(query, { query = it }, Modifier.weight(1f), placeholder = "Search Nodes", style = plain(15))
-                    if (query.isNotEmpty()) {
-                        Text("×", Modifier.clickable(role = Role.Button, onClickLabel = "clear") { query = "" }.padding(horizontal = 6.dp), color = Theme.secondaryInk, style = mono(15))
-                    }
-                }
-            }
-            if (shown.isEmpty()) {
-                FormNote(if (manual.nodes.isEmpty()) "No Nodes" else "No Matches", color = Theme.secondaryInk)
-            } else {
-                val listMod = if (shown.size > 8) Modifier.fillMaxWidth().heightIn(max = 320.dp).verticalScroll(listScroll) else Modifier.fillMaxWidth()
-                Column(listMod) {
-                    shown.forEach { node ->
-                        ServiceRow(
-                            node,
-                            ClashText.delay(clash.allDelays, node),
-                            chosen = manual.now == node,
-                            gone = false,
-                            first = false,
-                        ) { clash.selectManual(node) }
-                    }
-                }
-            }
-            val canTest = !clash.testingAll && view.running
-            FormRow(onClick = if (canTest) ({ clash.testAll() }) else null) {
-                Text("Test All Nodes", color = if (canTest) Theme.ink else Theme.inkDim, style = plain(16), maxLines = 1)
-                Spacer(Modifier.weight(1f))
-                if (clash.testingAll) BrailleSpinner()
-            }
-        }
-    }
-}
-
-/**
- * Additional live `Selector` groups from the running core (custom groups, or subscription `Manual` when not using own
- * rules): each opens [ClashGroupScreen] to pick a member and test node delays.
- */
-@Composable
-internal fun ClashGroupsSection(clash: ClashModel, groups: List<ClashGroup>) {
-    val nav = com.agentswitch.android.LocalNav.current
-    FormSection("Proxy Groups") {
-        groups.forEachIndexed { i, group ->
-            NavRow({ nav.push("clash:group:${group.name}") { ClashGroupScreen(clash, group.name) } }, first = i == 0) {
-                Text(group.name, color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    group.now ?: "",
-                    Modifier.weight(1f),
-                    color = Theme.secondaryInk,
-                    style = mono(13),
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
     }
 }
 
@@ -294,7 +373,7 @@ internal fun ClashNodesScreen(clash: ClashModel, service: ClashService) {
     val showEdit = chosen.size > 1 || editing
 
     ProxyPage(
-        "${service.title} Nodes", "Clash",
+        "${service.title} Nodes", service.title,
         trailing = {
             if (testing) BrailleSpinner(Modifier.padding(horizontal = 12.dp)) else BarWord("Test All", { clash.test(service, all = true) }, enabled = view?.running == true)
         },
@@ -345,7 +424,7 @@ private fun ChosenGroup(showEdit: Boolean, editing: Boolean, toggle: () -> Unit,
         }
         val classic = com.agentswitch.android.design.LocalLook.current.isClassic
         androidx.compose.foundation.layout.Column(
-            if (classic) Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp)).background(Theme.raised)
+            if (classic) Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp)).background(Theme.panel)
             else Modifier.fillMaxWidth().deck(),
             content = content,
         )
