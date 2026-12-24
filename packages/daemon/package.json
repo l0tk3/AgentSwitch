@@ -1,6 +1,6 @@
 {
   "name": "agentswitch-daemon",
-  "version": "1.5.34",
+  "version": "1.5.35",
   "private": true,
   "type": "module",
   "description": "AgentSwitch daemon: terminals, Chat Room, the shared browser, profiles and the nodes' mesh",
