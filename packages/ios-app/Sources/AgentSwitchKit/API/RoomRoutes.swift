@@ -9,7 +9,31 @@ import Foundation
 public struct RoomsUnsupported: Error, Equatable { public init() {} }
 
 private struct CreateRoomBody: Encodable { let name: String; let topic: String?; let terminals: [String]? }
-private struct UpdateRoomBody: Encodable { let name: String?; let topic: String?; let paused: Bool?; var pinned: Bool? = nil }
+/// Only what changes is sent (the daemon's `PATCH /rooms/:id` schema is `.strict()`);
+/// resetting `quiet` to `.inherit` (Default) explicitly encodes `"quiet": null` (user #5424).
+private struct UpdateRoomBody: Encodable {
+    let name: String?
+    let topic: String?
+    let paused: Bool?
+    var pinned: Bool? = nil
+    var quiet: RoomQuietMode? = nil
+
+    private enum CodingKeys: String, CodingKey { case name, topic, paused, pinned, quiet }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(topic, forKey: .topic)
+        try c.encodeIfPresent(paused, forKey: .paused)
+        try c.encodeIfPresent(pinned, forKey: .pinned)
+        switch quiet {
+        case .inherit: try c.encodeNil(forKey: .quiet)
+        case .on: try c.encode(true, forKey: .quiet)
+        case .off: try c.encode(false, forKey: .quiet)
+        case nil: break
+        }
+    }
+}
 /// `{"endsAt": null}`: the date taken away, the room kept.
 private struct NoEndBody: Encodable {
     private enum CodingKeys: String, CodingKey { case endsAt }
@@ -222,8 +246,8 @@ extension AgentSwitchAPI {
     }
 
     @discardableResult
-    public func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil, pinned: Bool? = nil) async throws -> RoomSummary {
-        (try await send("PATCH", ["rooms", id], body: UpdateRoomBody(name: name, topic: topic, paused: paused, pinned: pinned)) as SummaryReply).room
+    public func updateRoom(_ id: String, name: String? = nil, topic: String? = nil, paused: Bool? = nil, pinned: Bool? = nil, quiet: RoomQuietMode? = nil) async throws -> RoomSummary {
+        (try await send("PATCH", ["rooms", id], body: UpdateRoomBody(name: name, topic: topic, paused: paused, pinned: pinned, quiet: quiet)) as SummaryReply).room
     }
 
     public func deleteRoom(_ id: String) async throws {

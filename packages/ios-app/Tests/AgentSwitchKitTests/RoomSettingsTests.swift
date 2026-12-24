@@ -148,6 +148,59 @@ final class RoomSettingsTests: XCTestCase {
         XCTAssertEqual(writes, 0)
     }
 
+    /// Reduce Interruptions (user #5424): decodes optional `quietMentions` (older Mac defaults to `false`) and sends only its own field on `PUT`.
+    func testReduceInterruptions() async throws {
+        let transport = FakeTransport { req, n in
+            let reply = [
+                #"{"safeguardRewind":"stop","holdForDraft":true,"quietMentions":true}"#,
+                #"{"safeguardRewind":"stop","holdForDraft":true,"quietMentions":false}"#,
+                #"{"safeguardRewind":"stop","holdForDraft":true}"#,
+            ][n]
+            return (Data(reply.utf8), httpResponse(req.url))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        let read = try await api.roomSettings()
+        XCTAssertEqual(read, RoomSettings(safeguardRewind: .stop, holdForDraft: true, quietMentions: true))
+        let set = try await api.setQuietMentions(false)
+        XCTAssertEqual(set, RoomSettings(safeguardRewind: .stop, holdForDraft: true, quietMentions: false))
+        XCTAssertEqual(transport.requests[1].httpBody.map { String(decoding: $0, as: UTF8.self) }, #"{"quietMentions":false}"#)
+        // Older daemon without `quietMentions`: defaults to `false`.
+        let older = try await api.roomSettings()
+        XCTAssertEqual(older, RoomSettings(safeguardRewind: .stop, holdForDraft: true, quietMentions: false))
+        XCTAssertEqual(older?.quietMentions, false)
+    }
+
+    /// Reduce Interruptions shares the single in-flight slot on a Mac, rolls back on failure, and clears error on retry.
+    @MainActor func testReduceInterruptionsIsOneChangeWithOtherSettings() async {
+        let turn = MacTurn(), holder = RoomSettingsHolder(turn: turn)
+        await holder.load("A") { RoomSettings(holdForDraft: true, quietMentions: false) }
+        XCTAssertEqual(holder.quietMentions, false)
+        let put = Gate<RoomSettings>()
+        var rewinds = 0, holds = 0, failures = 0
+        holder.setQuietMentions(true, on: "A", write: { try await put.wait() }, failed: { _ in failures += 1 })
+        await put.reached()
+        XCTAssertEqual(holder.quietMentions, true, "optimistic while saving")
+        XCTAssertTrue(holder.saving)
+        holder.set(.fallback, on: "A", write: { rewinds += 1; return RoomSettings(safeguardRewind: .fallback) })
+        holder.setHoldForDraft(false, on: "A", write: { holds += 1; return RoomSettings(holdForDraft: false) })
+        put.fail(Refused())
+        while holder.saving { await Task.yield() }
+        XCTAssertEqual(rewinds, 0)
+        XCTAssertEqual(holds, 0)
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(holder.quietMentions, false, "rolled back on error")
+        XCTAssertNotNil(holder.problem)
+
+        holder.setQuietMentions(true, on: "A", write: { RoomSettings(holdForDraft: true, quietMentions: true) })
+        while holder.saving { await Task.yield() }
+        XCTAssertEqual(holder.quietMentions, true)
+        XCTAssertNil(holder.problem)
+        XCTAssertTrue(holder.isShowing("A"))
+        XCTAssertFalse(holder.isShowing("B"))
+        turn.next()
+        XCTAssertFalse(holder.isShowing("A"), "previous turn's settings do not bleed across Mac switch")
+    }
+
     // MARK: - the holder (review #2329, #2330, #2331)
 
     private struct Refused: Error {}

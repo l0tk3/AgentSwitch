@@ -12,31 +12,56 @@ public struct RoomSettings: Codable, Equatable, Sendable {
     public enum Change: Equatable, Sendable {
         case safeguardRewind(SafeguardRewind)
         case holdForDraft(Bool)
+        case quietMentions(Bool)
     }
 
     public var safeguardRewind: SafeguardRewind
     /// Wait for Unsent Text (user #4150, lead #4153): a message waits while the agent's input box has text not sent.
     /// Nil from a Mac before it, which has no such choice.
     public var holdForDraft: Bool?
+    /// Reduce Interruptions (user #5424): global default asking agents in channels to only `@you` for key decisions,
+    /// blockers, or direct replies; individual channels can override via `room.quiet`. Older Macs omit it -> `false`.
+    public var quietMentions: Bool
 
-    public init(safeguardRewind: SafeguardRewind = .stop, holdForDraft: Bool? = nil) {
+    public init(safeguardRewind: SafeguardRewind = .stop, holdForDraft: Bool? = nil, quietMentions: Bool = false) {
         self.safeguardRewind = safeguardRewind
         self.holdForDraft = holdForDraft
+        self.quietMentions = quietMentions
     }
 
-    private enum CodingKeys: String, CodingKey { case safeguardRewind, holdForDraft }
+    private enum CodingKeys: String, CodingKey { case safeguardRewind, holdForDraft, quietMentions }
 
     /// A word this app does not know is the Mac's default, as the Mac's app takes it.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         safeguardRewind = (try? c.decodeIfPresent(SafeguardRewind.self, forKey: .safeguardRewind)) ?? .stop
         holdForDraft = (try? c.decodeIfPresent(Bool.self, forKey: .holdForDraft)) ?? nil
+        quietMentions = (try? c.decodeIfPresent(Bool.self, forKey: .quietMentions)) ?? false
     }
 
     /// What Wait for Unsent Text does, on or off (lead #4153, #4160: the same words on the Mac and both phones).
     public static func holdSays(_ on: Bool) -> String {
         on ? "Messages wait while an agent's input box has text you haven't sent."
            : "Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them."
+    }
+
+    /// What Reduce Interruptions does globally (user #5424).
+    public static let quietSays = "Ask agents in channels to only @you for key decisions, blockers, or direct replies. Individual channels can override this."
+
+    /// What a channel's 3-state Reduce Interruptions choice does (user #5424).
+    public static func channelQuietSays(_ mode: RoomQuietMode, global: Bool?) -> String {
+        switch mode {
+        case .inherit:
+            switch global {
+            case true?: "Follows global default (currently On): agents only @you for key decisions, blockers, or direct replies."
+            case false?: "Follows global default (currently Off): agents @you normally."
+            case nil: "Follows the global default in Settings › Rooms on Mac."
+            }
+        case .on:
+            "Always on for this channel: agents only @you for key decisions, blockers, or direct replies."
+        case .off:
+            "Always off for this channel: agents @you normally."
+        }
     }
 }
 
@@ -59,6 +84,11 @@ extension AgentSwitchAPI {
     /// Wait for Unsent Text, set: that field alone, the Mac keeps the others as they are.
     public func setHoldForDraft(_ on: Bool) async throws -> RoomSettings {
         try await send("PUT", ["rooms", "settings"], body: ["holdForDraft": on])
+    }
+
+    /// Reduce Interruptions, set: that field alone, the Mac keeps the others as they are (user #5424).
+    public func setQuietMentions(_ on: Bool) async throws -> RoomSettings {
+        try await send("PUT", ["rooms", "settings"], body: ["quietMentions": on])
     }
 }
 
@@ -95,6 +125,13 @@ public final class RoomSettingsHolder {
         if case .holdForDraft(let to)? = change { return to }
         return settings?.holdForDraft
     }
+    /// Reduce Interruptions as shown: the way being set, else as read; nil: not read yet (user #5424).
+    public var quietMentions: Bool? {
+        if case .quietMentions(let to)? = change { return to }
+        return settings?.quietMentions
+    }
+    /// True when the holder's current `settings`/`unsupported` state belongs to `mac` in the active `MacTurn`.
+    public func isShowing(_ mac: String) -> Bool { shown?.ticket == turn.ticket && shown?.mac == mac }
     /// A change of either on its way to the Mac shown: both wait for its answer.
     public var saving: Bool { change != nil }
     private var change: RoomSettings.Change? { shown.flatMap { changing[$0.mac]?.to } }
@@ -141,6 +178,13 @@ public final class RoomSettingsHolder {
                                 failed: @escaping @MainActor (Error) -> Void = { _ in }) {
         guard let now = settings?.holdForDraft, now != on else { return }
         change(.holdForDraft(on), on: mac, write: write, failed: failed)
+    }
+
+    /// Reduce Interruptions set on Mac `mac` with `write`, as `set` (user #5424).
+    public func setQuietMentions(_ on: Bool, on mac: String, write: @escaping @MainActor () async throws -> RoomSettings,
+                                 failed: @escaping @MainActor (Error) -> Void = { _ in }) {
+        guard let now = settings, now.quietMentions != on else { return }
+        change(.quietMentions(on), on: mac, write: write, failed: failed)
     }
 
     private func change(_ to: RoomSettings.Change, on mac: String, write: @escaping @MainActor () async throws -> RoomSettings,

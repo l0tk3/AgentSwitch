@@ -285,11 +285,25 @@ struct RoomPage: View {
             .followsLook()
         }
         .sheet(isPresented: $editing) {
-            RoomEditSheet(name: detail?.room.name ?? "", topic: detail?.room.topic ?? "") { name, topic in
-                await model.run(app.api) { try await $0.updateRoom(model.id, name: name, topic: topic) }
-            }
-            .followsLook()
+            editSheet(detail)
         }
+    }
+
+    private func editSheet(_ detail: RoomDetail?) -> some View {
+        let mac = model.mac ?? app.profile?.fingerprint
+        let globalQuiet = mac.map { app.rooms.settings.isShowing($0) ? app.rooms.settings.quietMentions : nil } ?? app.rooms.settings.quietMentions
+        return RoomEditSheet(name: detail?.room.name ?? "", topic: detail?.room.topic ?? "", quiet: detail?.room.quietMode ?? .inherit, globalQuiet: globalQuiet) { name, topic, quiet in
+            guard name != nil || topic != nil || quiet != nil else { return nil }
+            let ok = await model.run(app.api) { try await $0.updateRoom(model.id, name: name, topic: topic, quiet: quiet) }
+            return ok ? nil : (model.error ?? "Not connected to Mac")
+        }
+        .task {
+            guard let api = model.here(app.api), let mac else { return }
+            if !app.rooms.settings.isShowing(mac) || (app.rooms.settings.settings == nil && !app.rooms.settings.unsupported) {
+                await app.rooms.settings.load(mac) { try await api.roomSettings() }
+            }
+        }
+        .followsLook()
     }
 
     private func pageWithSecondarySheets<V: View>(_ content: V, detail: RoomDetail?) -> some View {
@@ -592,7 +606,7 @@ struct RoomPage: View {
         Button("Files", systemImage: "folder") { files = true }
         Button("Passwords", systemImage: "key") { passwords = true }
         Button("Add Sessions…", systemImage: "plus") { adding = true }
-        Button("Rename…", systemImage: "pencil") { editing = true }
+        Button("Channel Settings…", systemImage: "slider.horizontal.3") { editing = true }
         // To another paired Mac, as a new room; this one is left as it is (user #328, #330).
         if !app.otherMacs.isEmpty {
             Menu("Move to Node", systemImage: "arrow.right.square") {

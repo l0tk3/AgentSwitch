@@ -805,41 +805,100 @@ struct RoomSessionsSheet: View {
     }
 }
 
-/// A room's name and its topic.
+/// A channel's name, topic, and per-channel Reduce Interruptions override (user #5424).
 struct RoomEditSheet: View {
-    @State var name: String
-    @State var topic: String
-    /// True once the Mac has them.
-    let save: (String, String) async -> Bool
+    @State private var name: String
+    @State private var topic: String
+    @State private var quiet: RoomQuietMode
+    /// Snapshot captured when the sheet opens so only actually changed fields are sent on `PATCH /rooms/:id`.
+    @State private var baseline: (name: String, topic: String, quiet: RoomQuietMode)
+    let globalQuiet: Bool?
+    /// Nil once saved on the Mac; error message otherwise.
+    let save: (_ name: String?, _ topic: String?, _ quiet: RoomQuietMode?) async -> String?
     @Environment(\.interfaceLook) private var look
     @Environment(\.dismiss) private var dismiss
     @State private var working = false
+    @State private var saveError: String?
+
+    init(name: String, topic: String, quiet: RoomQuietMode = .inherit, globalQuiet: Bool? = nil,
+         save: @escaping (_ name: String?, _ topic: String?, _ quiet: RoomQuietMode?) async -> String?) {
+        _name = State(initialValue: name)
+        _topic = State(initialValue: topic)
+        _quiet = State(initialValue: quiet)
+        _baseline = State(initialValue: (name, topic, quiet))
+        self.globalQuiet = globalQuiet
+        self.save = save
+    }
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
+    private var trimmedTopic: String { topic.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasChanges: Bool {
+        trimmedName != baseline.name || trimmedTopic != baseline.topic || quiet != baseline.quiet
+    }
 
     var body: some View {
         NavigationStack {
             LookForm {
-                Section(label: "Room") {
+                Section(label: "Channel") {
                     TextField("Name", text: $name).autocorrectionDisabled()
                     TextField("Topic", text: $topic, prompt: Text("一句话，进来的成员先读到"), axis: .vertical).lineLimit(1...3)
                 }
+                quietSection
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .principal) { Text("Rename Room").font(.headline) }
+                ToolbarItem(placement: .principal) { Text("Channel Settings").font(.headline) }
                 ToolbarItem(placement: .cancellationAction) {
                     Button { dismiss() } label: { if look.isClassic { Text("Cancel") } else { Text("Cancel").mono(15) } }
                         .tint(look.isClassic ? Theme.signal : Theme.ink)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        Task { working = true; let done = await save(name.trimmingCharacters(in: .whitespaces), topic.trimmingCharacters(in: .whitespacesAndNewlines)); working = false; if done { dismiss() } }
-                    } label: { if look.isClassic { Text("Save").fontWeight(.semibold) } else { Text("Save").mono(15, weight: .medium) } }
+                    Button { commit() } label: {
+                        if look.isClassic { Text("Save").fontWeight(.semibold) } else { Text("Save").mono(15, weight: .medium) }
+                    }
                     .tint(look.isClassic ? Theme.signal : Theme.ink)
-                    .disabled(working || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(working || trimmedName.isEmpty || !hasChanges)
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+    }
+
+    private var quietSection: some View {
+        Section {
+            if look.isClassic {
+                Picker("Reduce Interruptions", selection: $quiet) {
+                    ForEach(RoomQuietMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            } else {
+                PixelSegmentedSwitch(
+                    options: RoomQuietMode.allCases.map { ($0.label, $0) },
+                    selection: $quiet
+                )
+            }
+        } header: {
+            SectionLabel("Reduce Interruptions")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(RoomSettings.channelQuietSays(quiet, global: globalQuiet))
+                if let saveError { Text(saveError).foregroundStyle(Theme.failed) }
+            }
+        }
+    }
+
+    private func commit() {
+        let nameOut: String? = trimmedName != baseline.name ? trimmedName : nil
+        let topicOut: String? = trimmedTopic != baseline.topic ? trimmedTopic : nil
+        let quietOut: RoomQuietMode? = quiet != baseline.quiet ? quiet : nil
+        guard nameOut != nil || topicOut != nil || quietOut != nil else { dismiss(); return }
+        saveError = nil
+        working = true
+        Task {
+            let problem = await save(nameOut, topicOut, quietOut)
+            working = false
+            if let problem { saveError = problem } else { dismiss() }
+        }
     }
 }
 

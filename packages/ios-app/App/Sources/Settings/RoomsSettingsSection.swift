@@ -2,7 +2,8 @@ import AgentSwitchKit
 import SwiftUI
 
 /// 设置 › Rooms: when a member Claude's safeguard flagged goes back (user #2286), as the Mac's room page sets it — kept on
-/// the Mac for all its rooms — and Wait for Unsent Text (user #4150), not shown for a Mac without it. Shown once read, or with what went wrong reading it; not for a Mac before them.
+/// the Mac for all its rooms — Wait for Unsent Text (user #4150), not shown for a Mac without it, and Reduce Interruptions
+/// (user #5424), global default for channel `@you` mentions. Shown once read, or with what went wrong reading it; not for a Mac before them.
 struct RoomsSettingsSection: View {
     @Environment(AppModel.self) private var model
     let holder: RoomSettingsHolder
@@ -25,7 +26,20 @@ struct RoomsSettingsSection: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if let on = holder.holdForDraft { Text(RoomSettings.holdSays(on)) }
-                    if let problem = holder.problem { Text(problem).foregroundStyle(Theme.failed) }
+                    if holder.quietMentions == nil, let problem = holder.problem { Text(problem).foregroundStyle(Theme.failed) }
+                }
+            }
+            if let quiet = holder.quietMentions {
+                Section {
+                    Toggle("Reduce Interruptions", isOn: Binding(get: { quiet }, set: { setQuiet($0) }))
+                        .disabled(holder.saving)
+                } header: {
+                    SectionLabel("Mentions")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(RoomSettings.quietSays)
+                        if let problem = holder.problem { Text(problem).foregroundStyle(Theme.failed) }
+                    }
                 }
             }
         }
@@ -40,6 +54,16 @@ struct RoomsSettingsSection: View {
             return
         }
         holder.setHoldForDraft(on, on: mac, write: { try await call.api.setHoldForDraft(on) }) { [model] error in model.handle(error, of: call) }
+    }
+
+    private func setQuiet(_ on: Bool) {
+        guard let call = model.macCall, let mac = model.profile?.fingerprint else {
+            #if DEBUG
+            if var demo = holder.settings { demo.quietMentions = on; holder.demo(demo) }
+            #endif
+            return
+        }
+        holder.setQuietMentions(on, on: mac, write: { try await call.api.setQuietMentions(on) }) { [model] error in model.handle(error, of: call) }
     }
 }
 

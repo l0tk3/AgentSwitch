@@ -1517,4 +1517,74 @@ final class RoomTests: XCTestCase {
         XCTAssertEqual(try body(0) as NSDictionary, ["topic": 10, "owner": "web"] as NSDictionary)
         XCTAssertEqual(try body(1) as NSDictionary, ["topic": 10] as NSDictionary)   // no title: the service takes its first message's
     }
+
+    /// Per-channel Reduce Interruptions (`room.quiet`, user #5424): decodes optional `quiet` on both detail and summary
+    /// (older daemon / unset -> `nil`), and `PATCH /rooms/:id` encodes explicit `null` for Default while omitting `quiet`
+    /// when editing other fields.
+    func testChannelQuietModeDecodingAndUpdateEncoding() async throws {
+        let listJSON = #"""
+        {"rooms":[
+          {"id":"r-default","name":"默认","topic":"","paused":false,"createdAt":1,"members":2,"faces":[],"unread":0,"forYou":false},
+          {"id":"r-null","name":"空值","topic":"","paused":false,"quiet":null,"createdAt":1,"members":2,"faces":[],"unread":0,"forYou":false},
+          {"id":"r-on","name":"安静","topic":"","paused":false,"quiet":true,"createdAt":1,"members":2,"faces":[],"unread":0,"forYou":false},
+          {"id":"r-off","name":"正常","topic":"","paused":false,"quiet":false,"createdAt":1,"members":2,"faces":[],"unread":0,"forYou":false}]}
+        """#
+        let list = try JSONDecoder().decode(RoomList.self, from: Data(listJSON.utf8))
+        XCTAssertEqual(list.rooms.map(\.quiet), [nil, nil, true, false])
+        XCTAssertEqual(list.rooms.map(\.quietMode), [.inherit, .inherit, .on, .off])
+
+        let detailOn = try JSONDecoder().decode(RoomDetail.self, from: Data(#"""
+        {"room":{"id":"r-on","name":"安静","topic":"","paused":false,"quiet":true,"createdAt":1,"createdBy":"you","lastSeq":0,"readSeq":0},"seats":[],"messages":[],"receipts":{}}
+        """#.utf8))
+        let detailOff = try JSONDecoder().decode(RoomDetail.self, from: Data(#"""
+        {"room":{"id":"r-off","name":"正常","topic":"","paused":false,"quiet":false,"createdAt":1,"createdBy":"you","lastSeq":0,"readSeq":0},"seats":[],"messages":[],"receipts":{}}
+        """#.utf8))
+        let detailDefault = try JSONDecoder().decode(RoomDetail.self, from: Data(Self.room.utf8))
+        XCTAssertEqual(detailOn.room.quiet, true)
+        XCTAssertEqual(detailOn.room.quietMode, .on)
+        XCTAssertEqual(detailOff.room.quiet, false)
+        XCTAssertEqual(detailOff.room.quietMode, .off)
+        XCTAssertNil(detailDefault.room.quiet)
+        XCTAssertEqual(detailDefault.room.quietMode, .inherit)
+
+        XCTAssertEqual(RoomQuietMode.allCases.map(\.label), ["Default", "On", "Off"])
+        XCTAssertEqual(RoomQuietMode.allCases.map(\.quiet), [nil, true, false])
+        XCTAssertTrue(RoomSettings.channelQuietSays(.inherit, global: true).contains("currently On"))
+        XCTAssertTrue(RoomSettings.channelQuietSays(.inherit, global: false).contains("currently Off"))
+        XCTAssertTrue(RoomSettings.channelQuietSays(.inherit, global: nil).contains("Settings"))
+
+        let transport = FakeTransport { req, _ in
+            return (Data(#"{"room":{"id":"r1","name":"频道","topic":"","paused":false,"createdAt":1,"members":2,"faces":[],"unread":0,"forYou":false}}"#.utf8), httpResponse(req.url))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        func raw(_ i: Int) -> String { String(decoding: transport.requests[i].httpBody ?? Data(), as: UTF8.self) }
+        func json(_ i: Int) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests[i].httpBody)) as? [String: Any])
+        }
+
+        // Default -> explicit JSON `"quiet": null`.
+        _ = try await api.updateRoom("r1", quiet: .inherit)
+        XCTAssertEqual(raw(0), #"{"quiet":null}"#)
+        XCTAssertTrue(try json(0)["quiet"] is NSNull)
+        // On / Off -> boolean.
+        _ = try await api.updateRoom("r1", quiet: .on)
+        XCTAssertEqual(raw(1), #"{"quiet":true}"#)
+        _ = try await api.updateRoom("r1", quiet: .off)
+        XCTAssertEqual(raw(2), #"{"quiet":false}"#)
+        // Editing other fields alone MUST NOT emit `"quiet"`.
+        _ = try await api.updateRoom("r1", name: "新名", topic: "新主题")
+        let other = try json(3)
+        XCTAssertNil(other["quiet"])
+        XCTAssertFalse(other.keys.contains("quiet"))
+        XCTAssertEqual(other as NSDictionary, ["name": "新名", "topic": "新主题"] as NSDictionary)
+        _ = try await api.updateRoom("r1", paused: false)
+        XCTAssertFalse(try json(4).keys.contains("quiet"))
+        _ = try await api.updateRoom("r1", pinned: true)
+        XCTAssertFalse(try json(5).keys.contains("quiet"))
+        // Combined edit with reset to Default keeps explicit null alongside other fields.
+        _ = try await api.updateRoom("r1", name: "合改", quiet: .inherit)
+        let combined = try json(6)
+        XCTAssertEqual(combined["name"] as? String, "合改")
+        XCTAssertTrue(combined["quiet"] is NSNull)
+    }
 }

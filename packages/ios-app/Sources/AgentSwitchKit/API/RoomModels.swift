@@ -731,11 +731,49 @@ public enum RoomReceipt: String, Sendable, Hashable {
     }
 }
 
+/// Per-channel Reduce Interruptions override (`room.quiet`, user #5424):
+/// `.inherit` follows the Mac's global setting (decoded from absent/`null`; encoded as explicit JSON `null` on `PATCH`),
+/// `.on` forces quiet mode on (`true`), and `.off` forces it off (`false`).
+public enum RoomQuietMode: String, CaseIterable, Hashable, Sendable {
+    case inherit
+    case on
+    case off
+
+    public init(quiet: Bool?) {
+        switch quiet {
+        case nil: self = .inherit
+        case true?: self = .on
+        case false?: self = .off
+        }
+    }
+
+    /// Raw `room.quiet` value (`nil` = inherit global default).
+    public var quiet: Bool? {
+        switch self {
+        case .inherit: nil
+        case .on: true
+        case .off: false
+        }
+    }
+
+    /// User-facing label (`Default` / `On` / `Off`).
+    public var label: String {
+        switch self {
+        case .inherit: "Default"
+        case .on: "On"
+        case .off: "Off"
+        }
+    }
+}
+
 public struct RoomInfo: Decodable, Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
     public let topic: String
     public let paused: Bool
+    /// Per-channel Reduce Interruptions override (user #5424); `nil` follows the global default.
+    public let quiet: Bool?
+    public var quietMode: RoomQuietMode { RoomQuietMode(quiet: quiet) }
     public let createdAt: Int64
     public let lastSeq: Int
     public let readSeq: Int
@@ -751,10 +789,11 @@ public struct RoomInfo: Decodable, Sendable, Hashable, Identifiable {
     /// When its messages were cleared, and up to which (Clear Messages, user #4555); nil: never.
     public internal(set) var cleared: RoomCleared?
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, lastSeq, readSeq, rounds, roundsLimit, desk, endsAt, cleared }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, quiet, createdAt, lastSeq, readSeq, rounds, roundsLimit, desk, endsAt, cleared }
 
-    public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, lastSeq: Int = 0, readSeq: Int = 0, rounds: Int? = nil, roundsLimit: Int = 6, desk: Bool = false, endsAt: Int64? = nil, cleared: RoomCleared? = nil) {
+    public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, lastSeq: Int = 0, readSeq: Int = 0, rounds: Int? = nil, roundsLimit: Int = 6, desk: Bool = false, endsAt: Int64? = nil, cleared: RoomCleared? = nil, quiet: Bool? = nil) {
         self.cleared = cleared
+        self.quiet = quiet
         self.endsAt = endsAt
         self.desk = desk
         self.rounds = rounds
@@ -774,6 +813,7 @@ public struct RoomInfo: Decodable, Sendable, Hashable, Identifiable {
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         topic = (try? c.decode(String.self, forKey: .topic)) ?? ""
         paused = (try? c.decode(Bool.self, forKey: .paused)) ?? false
+        quiet = (try? c.decodeIfPresent(Bool.self, forKey: .quiet)).flatMap { $0 }
         createdAt = (try? c.decode(Int64.self, forKey: .createdAt)) ?? 0
         lastSeq = (try? c.decode(Int.self, forKey: .lastSeq)) ?? 0
         readSeq = (try? c.decode(Int.self, forKey: .readSeq)) ?? 0
@@ -1303,6 +1343,9 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
     public let name: String
     public let topic: String
     public let paused: Bool
+    /// Per-channel Reduce Interruptions override (user #5424); `nil` follows the global default.
+    public let quiet: Bool?
+    public var quietMode: RoomQuietMode { RoomQuietMode(quiet: quiet) }
     public let createdAt: Int64
     /// Seats taken, the user's among them.
     public let members: Int
@@ -1328,11 +1371,12 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
     /// When its messages were cleared, and up to which (Clear Messages, user #4555); nil: never.
     public internal(set) var cleared: RoomCleared?
 
-    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, createdAt, members, faces, last, unread, forYou, rounds, tasks, attention, desk, endsAt, pinnedAt, cleared }
+    private enum CodingKeys: String, CodingKey { case id, name, topic, paused, quiet, createdAt, members, faces, last, unread, forYou, rounds, tasks, attention, desk, endsAt, pinnedAt, cleared }
 
     public init(id: String, name: String, topic: String = "", paused: Bool = false, createdAt: Int64 = 0, members: Int = 1, faces: [Sitter] = [], last: Last? = nil, unread: Int = 0, forYou: Bool = false, rounds: Int? = nil,
-                tasks: RoomTaskCounts = RoomTaskCounts(), attention: Int = 0, desk: Bool = false, endsAt: Int64? = nil, pinnedAt: Int64? = nil, cleared: RoomCleared? = nil) {
+                tasks: RoomTaskCounts = RoomTaskCounts(), attention: Int = 0, desk: Bool = false, endsAt: Int64? = nil, pinnedAt: Int64? = nil, cleared: RoomCleared? = nil, quiet: Bool? = nil) {
         self.cleared = cleared
+        self.quiet = quiet
         self.pinnedAt = pinnedAt
         self.endsAt = endsAt
         self.desk = desk
@@ -1357,6 +1401,7 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         topic = (try? c.decode(String.self, forKey: .topic)) ?? ""
         paused = (try? c.decode(Bool.self, forKey: .paused)) ?? false
+        quiet = (try? c.decodeIfPresent(Bool.self, forKey: .quiet)).flatMap { $0 }
         createdAt = (try? c.decode(Int64.self, forKey: .createdAt)) ?? 0
         members = (try? c.decode(Int.self, forKey: .members)) ?? 1
         faces = (try? c.decode([Sitter].self, forKey: .faces)) ?? []
