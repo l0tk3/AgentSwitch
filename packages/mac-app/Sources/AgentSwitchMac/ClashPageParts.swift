@@ -1047,7 +1047,7 @@ struct ClashControllerCard: View {
     let view: ClashView
     let saving: Bool
     let error: String?
-    let onSave: (String?, String??) -> Void
+    let onSave: (String?, String??) async -> Bool
 
     @State private var addressInput = ""
     @State private var secretInput = ""
@@ -1093,6 +1093,7 @@ struct ClashControllerCard: View {
                     .foregroundStyle(Look.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                 ClashField(prompt: "http://127.0.0.1:9090", text: $addressInput, mono: true, submit: save)
+                    .disabled(saving)
                     .onChange(of: addressInput) { _, _ in localValidationError = nil }
                 HStack(spacing: 8) {
                     SecureField(info?.hasSecret == true ? "Secret saved (leave blank to keep)" : "Secret (optional)", text: $secretInput)
@@ -1103,7 +1104,7 @@ struct ClashControllerCard: View {
                         .padding(.vertical, 5)
                         .grounded(Look.raised, radius: Look.controlRadius)
                         .framed(Look.line, radius: Look.controlRadius)
-                        .disabled(clearSecret)
+                        .disabled(saving || clearSecret)
                         .onSubmit(save)
                     if info?.hasSecret == true {
                         Toggle("Clear Secret", isOn: $clearSecret)
@@ -1111,6 +1112,7 @@ struct ClashControllerCard: View {
                             .font(.system(size: 12))
                             .foregroundStyle(Look.ink2)
                             .fixedSize()
+                            .disabled(saving)
                     }
                 }
                 if let msg = localValidationError ?? error {
@@ -1146,7 +1148,9 @@ struct ClashControllerCard: View {
     }
 
     private func save() {
+        guard !saving else { return }
         let trimmed = addressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         if let invalid = ClashText.validateLoopbackAddress(trimmed) {
             localValidationError = invalid
             return
@@ -1160,16 +1164,23 @@ struct ClashControllerCard: View {
         } else {
             secretParam = nil // omit key to preserve saved secret
         }
-        onSave(trimmed.isEmpty ? nil : trimmed, secretParam)
-        secretInput = ""
-        clearSecret = false
+        Task {
+            if await onSave(trimmed, secretParam) {
+                secretInput = ""
+                clearSecret = false
+            }
+        }
     }
 
     private func resetToAuto() {
+        guard !saving else { return }
         localValidationError = nil
-        addressInput = ""
-        secretInput = ""
-        clearSecret = false
-        onSave(nil, .some(nil))
+        Task {
+            if await onSave(nil, .some(nil)) {
+                addressInput = ""
+                secretInput = ""
+                clearSecret = false
+            }
+        }
     }
 }

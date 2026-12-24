@@ -15,6 +15,58 @@ final class ClashRedesignTests: XCTestCase {
         XCTAssertEqual(ClashHowItWorksPopover.goodToKnowZH.count, 4)
     }
 
+    func testNodeSwitchResetsInFlightFlagsAndGuardsABARace() {
+        var state = ClashNodeSessionState(node: nil)
+        let genA = state.generation
+
+        // Simulate every in-flight operation running on node A (local).
+        state.loaded = .demo
+        state.error = "err"
+        state.tunError = "tun err"
+        state.controllerError = "ctrl err"
+        state.togglingTun = true
+        state.savingController = true
+        state.fetching = true
+        state.testing = [.claude, .agy]
+        state.testingAll = true
+        state.checking = true
+        state.delays = [.claude: ["A": 100]]
+        state.allDelays = ["A": 100]
+        state.checked = ClashView.demoCheck
+
+        // Same-node sync must be a no-op (preserve in-flight state and generation).
+        XCTAssertFalse(state.syncNode(nil))
+        XCTAssertTrue(state.isCurrent(genA))
+        XCTAssertTrue(state.togglingTun)
+
+        // Switching A -> B resets all in-flight flags & cached state and invalidates genA.
+        XCTAssertTrue(state.syncNode("mini"))
+        let genB = state.generation
+        XCTAssertFalse(state.isCurrent(genA))
+        XCTAssertTrue(state.isCurrent(genB))
+        XCTAssertNil(state.loaded)
+        XCTAssertNil(state.error)
+        XCTAssertNil(state.tunError)
+        XCTAssertNil(state.controllerError)
+        XCTAssertFalse(state.togglingTun)
+        XCTAssertFalse(state.savingController)
+        XCTAssertFalse(state.fetching)
+        XCTAssertTrue(state.testing.isEmpty)
+        XCTAssertFalse(state.testingAll)
+        XCTAssertFalse(state.checking)
+        XCTAssertTrue(state.delays.isEmpty)
+        XCTAssertTrue(state.allDelays.isEmpty)
+        XCTAssertNil(state.checked)
+
+        // Switching B -> A increments generation again so stale genA tasks from before cannot clobber new A state.
+        XCTAssertTrue(state.syncNode(nil))
+        let genA2 = state.generation
+        XCTAssertNotEqual(genA, genA2)
+        XCTAssertFalse(state.isCurrent(genA))
+        XCTAssertFalse(state.isCurrent(genB))
+        XCTAssertTrue(state.isCurrent(genA2))
+    }
+
     func testClashOptionBV2RendersInClassicAndPixelLightAndDark() throws {
         let model = AppModel()
         let shotsDir = ProcessInfo.processInfo.environment["AGENTSWITCH_CLASH_SHOTS"]

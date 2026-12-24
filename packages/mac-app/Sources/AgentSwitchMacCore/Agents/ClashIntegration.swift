@@ -419,6 +419,7 @@ public struct ClashView: Decodable, Equatable, Sendable {
     public let found: Bool
     public let running: Bool
     public let version: String?
+    public let mode: String?
     public let tun: Bool?
     /// Detected/connected Clash client name (e.g. "Clash Verge", "Mihomo Party", "FlClash", "Custom"); nil when stopped or from older daemon.
     public let client: String?
@@ -482,6 +483,12 @@ public struct ClashView: Decodable, Equatable, Sendable {
     public var clientDisplayName: String {
         if let client, !client.isEmpty { return client }
         return "Clash Core"
+    }
+
+    /// Human-readable routing mode label (e.g. "Rule", "Global", "Direct"); nil when omitted or empty.
+    public var modeDisplayName: String? {
+        guard let raw = mode?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw.prefix(1).uppercased() + raw.dropFirst().lowercased()
     }
 
     /// Whether AgentSwitch's `Manual` card starts expanded (it is always the first card when present).

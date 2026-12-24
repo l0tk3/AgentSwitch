@@ -570,7 +570,7 @@ struct ClashProxyGroupsPane: View {
         activeDelay: Int??,
         detail: String,
         disabled: Bool,
-        onToggle: @escaping @MainActor (Bool) -> Void
+        onToggle: @escaping (Bool) -> Void
     ) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
@@ -594,7 +594,8 @@ struct ClashProxyGroupsPane: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            Toggle("", isOn: Binding(get: { isAutomatic }, set: onToggle))
+            // Closure form (not bound ref `set: onToggle`): Swift 6.3.3 / Xcode 26.6 crashes in IRGen emitting the @isolated(any) reabstraction thunk for `Binding(get:set:)` (#5068).
+            Toggle("", isOn: Binding(get: { isAutomatic }, set: { onToggle($0) }))
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)

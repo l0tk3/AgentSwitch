@@ -96,7 +96,57 @@ struct ClashActions {
     var setPhone: (Bool) -> Void = { _ in }
     var renewPhone: () -> Void = {}
     var setTun: (Bool) -> Void = { _ in }
-    var setController: (String?, String??) -> Void = { _, _ in }
+    var setController: (String?, String??) async -> Bool = { _, _ in false }
+}
+
+/// Node-scoped transient state for `ClashIntegrationView`, reset atomically on node switch with a monotonic
+/// generation counter so stale in-flight tasks from a previous node (including A -> B -> A switches) cannot
+/// overwrite state or leave/clear active in-flight flags (#5327).
+struct ClashNodeSessionState {
+    var activeNode: String?
+    private(set) var generation: Int = 0
+    var loaded: ClashView?
+    var error: String?
+    var tunError: String?
+    var controllerError: String?
+    var togglingTun = false
+    var savingController = false
+    var fetching = false
+    var delays: [ClashService: [String: Int?]] = [:]
+    var testing: Set<ClashService> = []
+    var allDelays: [String: Int?] = [:]
+    var testingAll = false
+    var checked: [ClashCheckRow]?
+    var checking = false
+
+    init(node: String? = nil) {
+        self.activeNode = node
+    }
+
+    @discardableResult
+    mutating func syncNode(_ next: String?) -> Bool {
+        guard activeNode != next else { return false }
+        activeNode = next
+        generation &+= 1
+        loaded = nil
+        error = nil
+        tunError = nil
+        controllerError = nil
+        togglingTun = false
+        savingController = false
+        fetching = false
+        delays = [:]
+        testing = []
+        allDelays = [:]
+        testingAll = false
+        checked = nil
+        checking = false
+        return true
+    }
+
+    func isCurrent(_ gen: Int) -> Bool {
+        generation == gen
+    }
 }
 
 /// What is being edited in the sheet — a rule template's rules or the DNS template's text — as it was when the sheet
@@ -131,20 +181,8 @@ struct ClashIntegrationView: View {
     var node: String?
 
     private var client: DaemonClient { model.client(on: node) }
-    @State private var loaded: ClashView?
-    @State private var error: String?
-    @State private var tunError: String?
-    @State private var controllerError: String?
-    @State private var togglingTun = false
-    @State private var savingController = false
-    @State private var fetching = false
-    @State private var delays: [ClashService: [String: Int?]] = [:]
-    @State private var testing: Set<ClashService> = []
-    @State private var allDelays: [String: Int?] = [:]
-    @State private var testingAll = false
+    @State private var session: ClashNodeSessionState
     @State private var editing: ClashEditing?
-    @State private var checked: [ClashCheckRow]?
-    @State private var checking = false
     @State private var section: ClashSection
     @State private var selectedGroup: ClashGroupTab?
     @State private var showingHowItWorks: Bool
@@ -160,12 +198,13 @@ struct ClashIntegrationView: View {
         self.shown = shown
         self.demo = demo
         self.node = node
+        _session = State(initialValue: ClashNodeSessionState(node: node))
         _section = State(initialValue: initialSection)
         _selectedGroup = State(initialValue: initialGroup)
         _showingHowItWorks = State(initialValue: initialHowItWorks)
     }
 
-    private var view: ClashView? { loaded ?? demo }
+    private var view: ClashView? { session.loaded ?? demo }
 
     var body: some View {
         Group {
@@ -180,10 +219,10 @@ struct ClashIntegrationView: View {
                 }
             } else {
                 VStack(spacing: 10) {
-                    if error == nil { ClashInlineSpinner() }
-                    Text(error ?? "Reading Clash status…")
+                    if session.error == nil { ClashInlineSpinner() }
+                    Text(session.error ?? "Reading Clash status…")
                         .font(.system(size: 13))
-                        .foregroundStyle(error == nil ? Look.ink2 : Color.failed)
+                        .foregroundStyle(session.error == nil ? Look.ink2 : Color.failed)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -197,19 +236,21 @@ struct ClashIntegrationView: View {
             .environment(\.interfaceLook, look)
         }
         .onChange(of: node) { _, _ in
-            loaded = nil
-            error = nil
-            tunError = nil
-            controllerError = nil
-            checked = nil
-            delays = [:]
-            allDelays = [:]
+            syncNodeIfChanged()
         }
         .task(id: "\(shown)|\(node ?? "")") {
+            syncNodeIfChanged()
             while shown, !Task.isCancelled {
                 await load()
                 try? await Task.sleep(for: .seconds(3))
             }
+        }
+    }
+
+    private func syncNodeIfChanged() {
+        if session.syncNode(node) {
+            editing = nil
+            selectedGroup = nil
         }
     }
 
@@ -222,7 +263,7 @@ struct ClashIntegrationView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 8)
 
-            if let err = tunError ?? error {
+            if let err = session.tunError ?? session.error {
                 HStack(alignment: .top, spacing: 6) {
                     Text(err)
                         .font(.system(size: 11))
@@ -230,8 +271,8 @@ struct ClashIntegrationView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button {
-                        tunError = nil
-                        error = nil
+                        session.tunError = nil
+                        session.error = nil
                     } label: {
                         LookGlyph(icon: .close, symbol: "xmark", size: 9).foregroundStyle(Color.failed)
                     }
@@ -283,13 +324,13 @@ struct ClashIntegrationView: View {
                     .font(.system(size: 13, weight: .semibold, design: look.isClassic ? .default : .monospaced))
                     .foregroundStyle(Look.ink)
                 Spacer(minLength: 4)
-                if togglingTun { ClashInlineSpinner() }
+                if session.togglingTun { ClashInlineSpinner() }
                 Toggle("", isOn: Binding(get: { tunOn }, set: { actions.setTun($0) }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .tint(Color.ok)
-                    .disabled(!view.running || togglingTun)
+                    .disabled(!view.running || session.togglingTun)
             }
 
             HStack(spacing: 5) {
@@ -311,7 +352,8 @@ struct ClashIntegrationView: View {
                 }
             }
 
-            let metaLine = ([view.running ? "Rule" : "Stopped", view.version.map { "mihomo \($0)" }].compactMap { $0 }).joined(separator: " · ")
+            let modeLabel = view.running ? (view.modeDisplayName ?? "Running") : "Stopped"
+            let metaLine = ([modeLabel, view.version.map { "mihomo \($0)" }].compactMap { $0 }).joined(separator: " · ")
             Text(metaLine)
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(Look.faint)
@@ -476,10 +518,10 @@ struct ClashIntegrationView: View {
                 view: view,
                 delays: effectiveServiceDelays,
                 allDelays: effectiveAllDelays,
-                testing: testing,
-                testingAll: testingAll,
+                testing: session.testing,
+                testingAll: session.testingAll,
                 checkRows: effectiveCheckRows,
-                checking: checking,
+                checking: session.checking,
                 actions: actions,
                 openSubscriptions: { section = .subscriptions },
                 openDiagnostics: { section = .diagnostics },
@@ -488,7 +530,7 @@ struct ClashIntegrationView: View {
         case .nodes:
             sectionScroll(title: "All Nodes") {
                 if view.source != nil, view.table != nil {
-                    ClashNodesCard(view: view, delays: effectiveAllDelays, testing: testingAll, actions: actions)
+                    ClashNodesCard(view: view, delays: effectiveAllDelays, testing: session.testingAll, actions: actions)
                 } else {
                     sectionPlaceholder("Add a subscription first to browse and enable/disable individual nodes.") {
                         section = .subscriptions
@@ -498,26 +540,27 @@ struct ClashIntegrationView: View {
         case .diagnostics:
             sectionScroll(title: "Diagnostics") {
                 if view.running {
-                    ClashCheckCard(rows: effectiveCheckRows, checking: checking, actions: actions)
+                    ClashCheckCard(rows: effectiveCheckRows, checking: session.checking, actions: actions)
                 } else {
                     ClashStatusLines(view: view, error: nil)
                 }
                 ClashControllerCard(
                     view: view,
-                    saving: savingController,
-                    error: controllerError,
+                    saving: session.savingController,
+                    error: session.controllerError,
                     onSave: actions.setController
                 )
+                .id(node ?? "")
             }
         case .subscriptions:
             sectionScroll(title: view.keepsSeveral ? "Subscriptions" : "Subscription") {
-                if !view.todo.isEmpty || error != nil {
-                    ClashStatusLines(view: view, error: error)
+                if !view.todo.isEmpty || session.error != nil {
+                    ClashStatusLines(view: view, error: session.error)
                 }
                 ForEach(view.listed) { sub in
-                    ClashSubscriptionCard(subscription: sub, view: view, fetching: fetching, actions: actions)
+                    ClashSubscriptionCard(subscription: sub, view: view, fetching: session.fetching, actions: actions)
                 }
-                ClashAddCard(view: view, fetching: fetching, actions: actions)
+                ClashAddCard(view: view, fetching: session.fetching, actions: actions)
             }
         case .rules:
             sectionScroll(title: "Routing & Rules") {
@@ -579,7 +622,7 @@ struct ClashIntegrationView: View {
     // MARK: - Demo & Live Data Helpers
 
     private var effectiveCheckRows: [ClashCheckRow]? {
-        if let checked { return checked }
+        if let checked = session.checked { return checked }
         #if DEBUG
         return demo == nil ? nil : ClashView.demoCheck
         #else
@@ -588,7 +631,7 @@ struct ClashIntegrationView: View {
     }
 
     private var effectiveAllDelays: [String: Int?] {
-        if !allDelays.isEmpty { return allDelays }
+        if !session.allDelays.isEmpty { return session.allDelays }
         #if DEBUG
         return demo == nil ? [:] : ClashView.demoDelays
         #else
@@ -597,7 +640,7 @@ struct ClashIntegrationView: View {
     }
 
     private var effectiveServiceDelays: [ClashService: [String: Int?]] {
-        if !delays.isEmpty { return delays }
+        if !session.delays.isEmpty { return session.delays }
         #if DEBUG
         guard demo != nil else { return [:] }
         return Dictionary(uniqueKeysWithValues: ClashService.allCases.map { ($0, ClashView.demoDelays) })
@@ -637,36 +680,43 @@ struct ClashIntegrationView: View {
     private var several: Bool { view?.keepsSeveral ?? false }
 
     private func setTun(_ on: Bool) {
-        guard !togglingTun, demo == nil else { return }
-        togglingTun = true
-        tunError = nil
-        let targetNode = node
+        guard !session.togglingTun, demo == nil else { return }
+        session.togglingTun = true
+        session.tunError = nil
+        let gen = session.generation
         let api = client
         Task {
             do {
                 let updated = try await api.setClashTun(on)
-                if node == targetNode { loaded = updated; tunError = nil }
+                guard session.isCurrent(gen) else { return }
+                session.loaded = updated
+                session.tunError = nil
             } catch {
-                if node == targetNode { tunError = said(error) }
+                guard session.isCurrent(gen) else { return }
+                session.tunError = said(error)
             }
-            if node == targetNode { togglingTun = false }
+            session.togglingTun = false
         }
     }
 
-    private func setController(_ address: String?, _ secret: String??) {
-        guard !savingController, demo == nil else { return }
-        savingController = true
-        controllerError = nil
-        let targetNode = node
+    private func setController(_ address: String?, _ secret: String??) async -> Bool {
+        guard !session.savingController, demo == nil else { return false }
+        session.savingController = true
+        session.controllerError = nil
+        let gen = session.generation
         let api = client
-        Task {
-            do {
-                let updated = try await api.setClashController(address: address, secret: secret)
-                if node == targetNode { loaded = updated; controllerError = nil }
-            } catch {
-                if node == targetNode { controllerError = said(error) }
-            }
-            if node == targetNode { savingController = false }
+        do {
+            let updated = try await api.setClashController(address: address, secret: secret)
+            guard session.isCurrent(gen) else { return false }
+            session.loaded = updated
+            session.controllerError = nil
+            session.savingController = false
+            return true
+        } catch {
+            guard session.isCurrent(gen) else { return false }
+            session.controllerError = said(error)
+            session.savingController = false
+            return false
         }
     }
 
@@ -678,63 +728,71 @@ struct ClashIntegrationView: View {
     }
 
     private func testAll() {
-        guard !testingAll, demo == nil else { return }
-        testingAll = true
-        let targetNode = node
+        guard !session.testingAll, demo == nil else { return }
+        session.testingAll = true
+        let gen = session.generation
         let api = client
         Task {
             do {
                 let got = try await api.clashDelays()
-                if node == targetNode { allDelays = got; error = nil }
+                guard session.isCurrent(gen) else { return }
+                session.allDelays = got
+                session.error = nil
             } catch {
-                if node == targetNode { self.error = said(error) }
+                guard session.isCurrent(gen) else { return }
+                session.error = said(error)
             }
-            if node == targetNode { testingAll = false }
+            session.testingAll = false
         }
     }
 
     private func check() {
-        guard !checking, demo == nil else { return }
-        checking = true
-        let targetNode = node
+        guard !session.checking, demo == nil else { return }
+        session.checking = true
+        let gen = session.generation
         let api = client
         Task {
             do {
                 let rows = try await api.checkClash()
-                if node == targetNode { checked = rows; error = nil }
+                guard session.isCurrent(gen) else { return }
+                session.checked = rows
+                session.error = nil
             } catch {
-                if node == targetNode { self.error = said(error) }
+                guard session.isCurrent(gen) else { return }
+                session.error = said(error)
             }
-            if node == targetNode { checking = false }
+            session.checking = false
         }
     }
 
     private func edit(_ template: ClashTemplate) {
-        let targetNode = node
+        let gen = session.generation
         let api = client
         Task {
             do {
                 let rules = try await api.clashTemplate(template)
-                guard node == targetNode else { return }
+                guard session.isCurrent(gen) else { return }
                 editing = ClashEditing(template: template, text: rules.rules.joined(separator: "\n"), custom: rules.custom)
-                error = nil
+                session.error = nil
             } catch {
-                if node == targetNode { self.error = said(error) }
+                guard session.isCurrent(gen) else { return }
+                session.error = said(error)
             }
         }
     }
 
     private func editDNS() {
-        let targetNode = node
+        let gen = session.generation
         let api = client
         Task {
             do {
                 let dns = try await api.clashDNS()
-                guard node == targetNode else { return }
+                guard session.isCurrent(gen) else { return }
                 editing = ClashEditing(template: nil, text: dns.text, custom: dns.custom)
-                error = nil
+                session.error = nil
             } catch {
-                if node == targetNode { self.error = said(error) }
+                guard session.isCurrent(gen) else { return }
+                session.error = said(error)
             }
         }
     }
@@ -742,72 +800,85 @@ struct ClashIntegrationView: View {
     private func saveEdited(_ template: ClashTemplate?, text: String?) async -> String? {
         guard var next = view?.settings else { return "还没有读到设置。" }
         if let template { next.templates[template].rules = text.map(ClashText.lines) } else { next.dns.text = text }
+        let gen = session.generation
+        let api = client
         do {
-            loaded = try await client.saveClash(next)
-            error = nil
+            let saved = try await api.saveClash(next)
+            guard session.isCurrent(gen) else { return nil }
+            session.loaded = saved
+            session.error = nil
             return nil
-        } catch { return said(error) }
+        } catch {
+            guard session.isCurrent(gen) else { return nil }
+            return said(error)
+        }
     }
 
     private func load() async {
-        let targetNode = node
+        let gen = session.generation
         let api = client
         do {
             let got = try await api.clash()
-            guard node == targetNode else { return }
-            loaded = got
-            error = nil
+            guard session.isCurrent(gen) else { return }
+            session.loaded = got
+            session.error = nil
         } catch {
-            if node == targetNode, loaded == nil { self.error = said(error) }
+            if session.isCurrent(gen), session.loaded == nil { session.error = said(error) }
         }
     }
 
     private func run(_ work: @escaping (DaemonClient) async throws -> ClashView) {
         guard demo == nil else { return }
-        let targetNode = node
+        let gen = session.generation
         let api = client
         Task {
             do {
                 let got = try await work(api)
-                if node == targetNode { loaded = got; error = nil }
+                guard session.isCurrent(gen) else { return }
+                session.loaded = got
+                session.error = nil
             } catch {
-                if node == targetNode { self.error = said(error) }
+                guard session.isCurrent(gen) else { return }
+                session.error = said(error)
             }
         }
     }
 
     private func fetch(_ work: @escaping (DaemonClient) async throws -> ClashView) {
-        guard !fetching, demo == nil else { return }
-        fetching = true
-        let targetNode = node
+        guard !session.fetching, demo == nil else { return }
+        session.fetching = true
+        let gen = session.generation
         let api = client
         Task {
             do {
                 let got = try await work(api)
-                if node == targetNode { loaded = got; error = nil }
+                guard session.isCurrent(gen) else { return }
+                session.loaded = got
+                session.error = nil
             } catch {
-                if node == targetNode { self.error = said(error) }
+                guard session.isCurrent(gen) else { return }
+                session.error = said(error)
             }
-            if node == targetNode { fetching = false }
+            session.fetching = false
         }
     }
 
     private func test(_ service: ClashService, all: Bool) {
-        guard !testing.contains(service), demo == nil else { return }
-        testing.insert(service)
-        let targetNode = node
+        guard !session.testing.contains(service), demo == nil else { return }
+        session.testing.insert(service)
+        let gen = session.generation
         let api = client
         Task {
             do {
                 let tried = try await api.clashDelays(service, all: all)
-                if node == targetNode {
-                    delays[service] = (delays[service] ?? [:]).merging(tried) { _, new in new }
-                    error = nil
-                }
+                guard session.isCurrent(gen) else { return }
+                session.delays[service] = (session.delays[service] ?? [:]).merging(tried) { _, new in new }
+                session.error = nil
             } catch {
-                if node == targetNode { self.error = said(error) }
+                guard session.isCurrent(gen) else { return }
+                session.error = said(error)
             }
-            if node == targetNode { testing.remove(service) }
+            session.testing.remove(service)
         }
     }
 
@@ -818,7 +889,7 @@ struct ClashIntegrationView: View {
         panel.message = "A Clash subscription file (YAML)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard let text = try? String(contentsOf: url, encoding: .utf8), text.utf8.count < 8_000_000 else {
-            error = "这个文件读不了，或者太大了。"
+            session.error = "这个文件读不了，或者太大了。"
             return
         }
         let name = url.lastPathComponent, several = several
@@ -883,7 +954,7 @@ struct ClashTextEditor: View {
 extension ClashView {
     /// Rich Clash demo for Option B v2 previews (Classic & Pixel, Light & Dark).
     static let demo: ClashView = try! JSONDecoder().decode(ClashView.self, from: Data("""
-    {"found":true,"running":true,"version":"v1.19.31","tun":true,"client":"Clash Verge",
+    {"found":true,"running":true,"version":"v1.19.31","mode":"rule","tun":true,"client":"Clash Verge",
      "controller":{"custom":false,"address":"http://127.0.0.1:9097","hasSecret":false},
      "active":true,"upToDate":true,"fetchedAt":1791463123000,
      "source":{"kind":"link","name":"sub.example.com","host":"sub.example.com","updatedAt":1791462000000,"nodes":42,

@@ -228,12 +228,19 @@ final class ClashIntegrationTests: XCTestCase {
         let legacy = try view(base)
         XCTAssertNil(legacy.client)
         XCTAssertNil(legacy.controller)
+        XCTAssertNil(legacy.mode)
+        XCTAssertNil(legacy.modeDisplayName)
         XCTAssertEqual(legacy.clientDisplayName, "Clash Core")
 
-        let modern = try view(base + #","client":"Mihomo Party","controller":{"custom":true,"address":"http://127.0.0.1:9090","hasSecret":true}"#)
+        let modern = try view(base + #","mode":"global","client":"Mihomo Party","controller":{"custom":true,"address":"http://127.0.0.1:9090","hasSecret":true}"#)
+        XCTAssertEqual(modern.mode, "global")
+        XCTAssertEqual(modern.modeDisplayName, "Global")
         XCTAssertEqual(modern.client, "Mihomo Party")
         XCTAssertEqual(modern.clientDisplayName, "Mihomo Party")
         XCTAssertEqual(modern.controller, ClashControllerInfo(custom: true, address: "http://127.0.0.1:9090", hasSecret: true))
+
+        let directMode = try view(base + #","mode":"DIRECT""#)
+        XCTAssertEqual(directMode.modeDisplayName, "Direct")
 
         // Proxy group tabs order: Manual -> AI services -> live Selector groups
         let withTabs = try view(base + #","manual":{"live":true,"now":"A","autoNow":"A","auto":"Auto","members":["Auto","A"]},"groups":[{"name":"Streaming","now":"B","members":["B"]}]"#)
