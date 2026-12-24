@@ -55,14 +55,13 @@ struct GeneralView: View {
                         Button("Open Folder") { open(model.paths.logsDir) }
                     }
                 }
+                .help(model.shortPath(model.paths.logsDir))
                 LabeledContent("Data") {
                     Button("Open Folder") { open(model.paths.agentswitchHome) }
                 }
+                .help(model.shortPath(model.paths.agentswitchHome))
             } header: {
                 SectionLabel("Logs & Data")
-            } footer: {
-                Footer("日志位于 \(model.shortPath(model.paths.logsDir))，数据位于 \(model.shortPath(model.paths.agentswitchHome))")
-                    .textSelection(.enabled)
             }
 
             Section {
@@ -85,9 +84,6 @@ struct GeneralView: View {
                 }
             } header: {
                 SectionLabel("Version")
-            } footer: {
-                Footer("内置运行时位于 \(model.shortPath(model.paths.runtime.root))")
-                    .textSelection(.enabled)
             }
         }
         .settingsForm()
@@ -97,7 +93,7 @@ struct GeneralView: View {
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.open(url)
         } else {
-            model.errorMessage = "\(model.shortPath(url)) 不存在"
+            model.errorMessage = "\(model.shortPath(url)) does not exist"
         }
     }
 }
@@ -246,18 +242,17 @@ struct NetworkSettingsView: View {
         Form {
             Section {
                 Toggle("Allow iPhone", isOn: Binding(get: { model.remoteEnabled }, set: { model.setRemoteAccess($0) }))
+                    .help("Disabling disconnects iPhone access while keeping paired devices; toggling restarts the service")
             } header: {
                 SectionLabel("iPhone")
-            } footer: {
-                Footer("关闭后 iPhone 无法连接或配对，已配对的设备保留，切换时服务将重启")
             }
 
             PushSection()
 
             Section {
-                portField("Local", $local, help: "供网页控制台和本应用使用")
-                portField("Remote", $remote, help: "供已配对的 iPhone 使用（HTTPS）")
-                portField("OpenCode", $opencode, help: "服务常驻使用的 OpenCode 实例")
+                portField("Local", $local, help: "Used by the web console and this app")
+                portField("Remote", $remote, help: "Used by paired iPhones over HTTPS; iPhones outside the LAN need re-pairing after a port change")
+                portField("OpenCode", $opencode, help: "Used by the managed OpenCode daemon instance")
                 ForEach(portProblems, id: \.self) { problem in
                     HStack(spacing: 6) {
                         StatusDot(level: .warning)
@@ -267,8 +262,8 @@ struct NetworkSettingsView: View {
             } header: {
                 SectionLabel("Ports")
             } footer: {
-                HStack(alignment: .top, spacing: 8) {
-                    Footer("更改远程端口后，局域网内的 iPhone 自动发现新端口；在局域网外使用的 iPhone 需重新扫码")
+                HStack(alignment: .center, spacing: 8) {
+                    Spacer()
                     Button("Reset") { fill(.defaults) }
                     if look.isClassic {
                         Button("Save & Restart") { if let draft { save(draft) } }
@@ -287,7 +282,7 @@ struct NetworkSettingsView: View {
         .onChange(of: model.ports) { _, ports in fill(ports) }
     }
 
-    private var portProblems: [String] { draft?.problems() ?? ["端口必须是数字"] }
+    private var portProblems: [String] { draft?.problems() ?? ["Ports must be numbers"] }
 
     private func save(_ next: PortSettings) {
         // The service the save began with, fixed now: what is counted and ended is on the old port (review #4099).

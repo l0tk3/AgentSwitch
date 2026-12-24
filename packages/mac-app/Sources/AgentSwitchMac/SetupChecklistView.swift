@@ -27,10 +27,6 @@ struct SetupChecklistSection: View {
                 Spacer()
                 if !todo.isEmpty { Text("\(todo.count) Left").font(.callout).foregroundStyle(.secondary) }
             }
-        } footer: {
-            if todo.contains(where: { if case .login = $0.action { return true } else { return false } }) {
-                Footer("登录在“终端”中完成，返回此窗口后自动重新检测。")
-            }
         }
     }
 }

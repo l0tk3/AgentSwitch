@@ -78,4 +78,27 @@ final class RedactionRemoteTests: XCTestCase {
         XCTAssertNil(RedactionRemote.problem(DaemonError.http(status: 400, message: "too short")), "a refusal says its own words")
         XCTAssertNil(RedactionRemote.problem(DaemonError.http(status: 404, message: "没有这个房间。")), "a room that is not there is not an old node")
     }
+
+    /// Redaction › Logs › Terminals multi-select helper (#5201).
+    func testTerminalSelectionToggleSummaryAndStatus() {
+        let terminals = [
+            TerminalInfo(id: "t1", harness: "claude-code", cwd: "/Users/me/a", name: "Alpha", status: "working"),
+            TerminalInfo(id: "t2", harness: "codex", cwd: "/Users/me/b", name: "Beta", status: "waiting"),
+            TerminalInfo(id: "t3", harness: "agy", cwd: "/Users/me/c", name: "", status: "idle"),
+        ]
+        var picked: [String] = []
+        XCTAssertEqual(RedactionTerminalSelection.summary(picked: picked, terminals: terminals), "All Terminals")
+        picked = RedactionTerminalSelection.toggling("t1", in: picked)
+        XCTAssertEqual(picked, ["t1"])
+        XCTAssertEqual(RedactionTerminalSelection.summary(picked: picked, terminals: terminals), "Alpha")
+        picked = RedactionTerminalSelection.toggling("t2", in: picked)
+        XCTAssertEqual(picked, ["t1", "t2"])
+        XCTAssertEqual(RedactionTerminalSelection.summary(picked: picked, terminals: terminals), "Alpha, Beta")
+        picked = RedactionTerminalSelection.toggling("t3", in: picked)
+        XCTAssertEqual(RedactionTerminalSelection.summary(picked: picked, terminals: terminals), "Alpha, Beta +1")
+        picked = RedactionTerminalSelection.toggling("t2", in: picked)
+        XCTAssertEqual(picked, ["t1", "t3"])
+        XCTAssertEqual(RedactionTerminalSelection.summary(picked: picked, terminals: terminals), "Alpha, t3")
+        XCTAssertEqual(["working", "waiting", "exited", "idle"].map(RedactionTerminalSelection.statusLabel), ["Working", "Waiting", "Exited", "Ready"])
+    }
 }

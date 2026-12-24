@@ -9,7 +9,7 @@ struct PairingView: View {
 
     var body: some View {
         if !model.remoteEnabled {
-            EmptyPage(title: "iPhone Off", symbol: "iphone.slash", message: "配对和使用 iPhone 需要打开此连接") {
+            EmptyPage(title: "iPhone Off", symbol: "iphone.slash", message: "Turn on iPhone access to pair and connect") {
                 Button("Turn On") { model.setRemoteAccess(true) }
             }
         } else if !model.daemonReady {
@@ -26,8 +26,6 @@ struct PairingView: View {
                     Section {
                         Label("Paired \(paired.name) (\(platformName(paired.platform)))", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
-                    } footer: {
-                        Footer("如非本人设备，请在「Nodes」中移除")
                     }
                 }
                 if let problem = session.problem {
@@ -46,8 +44,6 @@ struct PairingView: View {
                         if let gate = payload.gate { LabeledContent("Gateway Key", value: "\(gate.keypair) · \(gate.publicKey.prefix(12))…") }
                     } header: {
                         SectionLabel("QR Contents")
-                    } footer: {
-                        Footer("仅包含地址、证书指纹和公钥，不含密码")
                     }
                     .textSelection(.enabled)
                 }
@@ -104,7 +100,7 @@ struct PairingCodeView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("No Pairing Code").font(.title3.weight(.semibold))
-                        Text("生成后使用 iPhone 扫描").foregroundStyle(.secondary)
+                        Text("Generate a code and scan with iPhone").foregroundStyle(.secondary)
                     }
                 }
                 if look.isClassic {
@@ -115,9 +111,9 @@ struct PairingCodeView: View {
                             .disabled(session.busy)
                         if session.pairing != nil {
                             Button("Copy Link") { session.copyLink() }
-                                .help("仅复制到这台 Mac，不同步到其他设备；配对码过期时自动清除")
+                                .help("Copies to this Mac only; clears automatically when the code expires")
                             Button("Copy for Another Mac") { session.copyLink(shared: true) }
-                                .help("经通用剪贴板同步到登录同一 Apple ID 的设备，供另一台 Mac 粘贴；配对码过期时自动清除")
+                                .help("Copies via Universal Clipboard to another Mac signed in to the same Apple ID")
                         }
                         if session.busy { ProgressView().controlSize(.small) }
                     }
@@ -130,13 +126,13 @@ struct PairingCodeView: View {
                                 .disabled(session.busy)
                             if session.pairing != nil {
                                 Button("Copy Link") { session.copyLink() }
-                                    .help("仅复制到这台 Mac，不同步到其他设备；配对码过期时自动清除")
+                                    .help("Copies to this Mac only; clears automatically when the code expires")
                             }
                             if session.busy { ProgressView().controlSize(.small) }
                         }
                         if session.pairing != nil {
                             Button("Copy for Another Mac") { session.copyLink(shared: true) }
-                                .help("经通用剪贴板同步到登录同一 Apple ID 的设备，供另一台 Mac 粘贴；配对码过期时自动清除")
+                                .help("Copies via Universal Clipboard to another Mac signed in to the same Apple ID")
                         }
                     }
                 }

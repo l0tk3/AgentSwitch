@@ -27,7 +27,34 @@ struct ReleaseUpdateSection: View {
 
     var body: some View {
         Section {
-            LabeledContent("AgentSwitch", value: current)
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AgentSwitch \(current)")
+                    if let subtitle {
+                        Text(subtitle.text)
+                            .font(.caption)
+                            .foregroundStyle(subtitle.bad ? Color.red : Color.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 12)
+                PixelSettingsLink(title: "View Releases…", destination: ReleaseCheck.releasesURL)
+                if state?.phase == "ready", let staged = state?.staged {
+                    if look.isClassic {
+                        Button("Install \(staged)…") { confirm = true }.disabled(busy || installing)
+                    } else {
+                        Button("Install \(staged)…") { confirm = true }
+                            .buttonStyle(PixelSettingsButtonStyle(prominent: true))
+                            .disabled(busy || installing)
+                    }
+                } else if let version = state?.available, state?.supported == true, !["ready", "installing"].contains(state?.phase ?? "") {
+                    Button(downloading ? "Downloading…" : "Download") { releases.prepare(version) }
+                        .disabled(busy || downloading || installing)
+                }
+                Button(busy && state?.phase != "ready" ? "Checking…" : "Check for Updates") { releases.check() }
+                    .disabled(busy || downloading || installing)
+            }
+            .padding(.vertical, 2)
             if let built = model.stagedUpdate {
                 LabeledContent("New Build") {
                     HStack(spacing: 8) {
@@ -36,38 +63,31 @@ struct ReleaseUpdateSection: View {
                     }
                 }
             }
-            if let available = state?.available { LabeledContent("Available", value: available) }
-            HStack {
-                Button(busy && state?.phase != "ready" ? "Checking…" : "Check for Updates") { releases.check() }
-                    .disabled(busy || downloading || installing)
-                if let version = state?.available, state?.supported == true, !["ready", "installing"].contains(state?.phase ?? "") {
-                    Button(downloading ? "Downloading…" : "Download") { releases.prepare(version) }
-                        .disabled(busy || downloading || installing)
-                }
-                if state?.phase == "ready", state?.staged != nil {
-                    if look.isClassic {
-                        Button("Install \(state?.staged ?? "")…") { confirm = true }.disabled(busy || installing)
-                    } else {
-                        Button("Install \(state?.staged ?? "")…") { confirm = true }
-                            .buttonStyle(PixelSettingsButtonStyle(prominent: true))
-                            .disabled(busy || installing)
-                    }
-                }
-                PixelSettingsLink(title: "View Releases…", destination: ReleaseCheck.releasesURL)
-            }
-            if let line { Text(line.text).foregroundStyle(line.bad ? Color.red : Color.secondary) }
-            if let checkedAt, problem == nil { Text("检查于 " + checkedAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary) }
             Toggle("Check for Updates Automatically", isOn: Binding(get: { releases.autoCheck }, set: { releases.autoCheck = $0 }))
         } header: {
             SectionLabel("App Updates")
         }
-        .confirmationDialog("安装 AgentSwitch \(state?.staged ?? "")？", isPresented: $confirm) {
+        .confirmationDialog("Install AgentSwitch \(state?.staged ?? "")?", isPresented: $confirm) {
             Button("Install & Restart") { if let staged = state?.staged { releases.install(staged) } }
         } message: {
             Text(ReleaseUpdates.confirmText)
         }
         // Downloading, the app's model follows it every two seconds.
         .task { await releases.refresh() }
+    }
+
+    /// Merged single subtitle line under `AgentSwitch <version>`: status/error + check timestamp (#5206).
+    private var subtitle: (text: String, bad: Bool)? {
+        if let line {
+            if !line.bad, let checkedAt {
+                return ("\(line.text) · Checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))", false)
+            }
+            return line
+        }
+        if let checkedAt, problem == nil {
+            return ("Checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))", false)
+        }
+        return nil
     }
 
     /// One line under the buttons: what the service is doing, what it found, or what went wrong.
@@ -77,13 +97,13 @@ struct ReleaseUpdateSection: View {
         if let error = state.error { return (error, true) }
         if state.phase == "checked", !state.supported, let reason = state.reason { return (reason, true) }
         switch state.phase {
-        case "downloading": return ("正在下载并校验安装包…", false)
-        case "ready": return ("安装包 \(state.staged ?? "") 已校验，等待确认安装", false)
-        case "installing": return ("正在安装，AgentSwitch 稍后会重新启动…", false)
-        case "checked": return (state.available.map { "有新版本 \($0)" } ?? "当前已是最新版本", false)
+        case "downloading": return ("Downloading and verifying update…", false)
+        case "ready": return ("Update \(state.staged ?? "") verified and ready to install", false)
+        case "installing": return ("Installing update, AgentSwitch will restart shortly…", false)
+        case "checked": return (state.available.map { "Version \($0) available" } ?? "Up to Date", false)
         default: break
         }
-        if let last = state.last, !last.ok { return (last.reverted ? "上次更新到 \(last.version) 失败，已恢复原版本" : "上次更新到 \(last.version) 失败", true) }
+        if let last = state.last, !last.ok { return (last.reverted ? "Last update to \(last.version) failed and was reverted" : "Last update to \(last.version) failed", true) }
         return nil
     }
 }

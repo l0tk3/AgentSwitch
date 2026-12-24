@@ -29,8 +29,6 @@ struct EnvironmentView: View {
                 StatusRow(label: "Engine", line: BrowserEngineText.environment(engine))
             } header: {
                 SectionLabel("Browser")
-            } footer: {
-                Footer(BrowserEngineText.environmentHint)
             }
             .task { engine = try? await model.client.browserEngine(check: false) }
 
@@ -41,10 +39,9 @@ struct EnvironmentView: View {
                         Button("Full Disk Access") { openPrivacyPane("Privacy_AllFiles") }
                     }
                 }
+                .help("Grant file access when projects live in Desktop, Documents, or Downloads")
             } header: {
                 SectionLabel("File Access")
-            } footer: {
-                Footer("项目位于桌面、文稿或下载文件夹时，需要为 AgentSwitch 授权，否则任务无法读取文件，建议将 AgentSwitch 放在“应用程序”文件夹中")
             }
 
             Section {
@@ -70,7 +67,7 @@ struct EnvironmentView: View {
             } header: {
                 SectionLabel("PATH")
             } footer: {
-                if let note = model.loginPath?.note { Footer("无法从登录 shell 读取 PATH：\(note)") }
+                if let note = model.loginPath?.note { Footer("Couldn’t read PATH from login shell: \(note)") }
             }
         }
         .settingsForm()
@@ -95,8 +92,8 @@ struct EnvironmentView: View {
 
     private var networkFooter: String? {
         switch model.tailscale?.state {
-        case .notInstalled: return "未安装 Tailscale 时，iPhone 仅可在同一局域网内连接，在 Mac 和 iPhone 上登录同一 Tailscale 账户并重新配对后，可在局域网外使用"
-        case .stopped: return "打开并登录 Tailscale 后，iPhone 可在局域网外连接"
+        case .notInstalled: return "Without Tailscale, iPhone connects on the same LAN only. Sign in to the same Tailscale account on Mac and iPhone to connect remotely."
+        case .stopped: return "Open and sign in to Tailscale to connect from outside your LAN."
         default: return nil
         }
     }

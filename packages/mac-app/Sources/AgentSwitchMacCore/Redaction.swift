@@ -119,3 +119,30 @@ public extension DaemonClient {
         return try decode(Answer.self, try await call("DELETE", path, timeout: 30)).removed
     }
 }
+
+/// Multi-select terminal log filter helper for Settings › Redaction (#5201).
+public enum RedactionTerminalSelection {
+    /// Toggles `id` in `picked` without duplicates; empty list represents "All Terminals".
+    public static func toggling(_ id: String, in picked: [String]) -> [String] {
+        picked.contains(id) ? picked.filter { $0 != id } : picked + [id]
+    }
+
+    /// Compact summary shown on the Terminals trigger button.
+    public static func summary(picked: [String], terminals: [TerminalInfo]) -> String {
+        guard !picked.isEmpty else { return "All Terminals" }
+        let names = picked.map { id in
+            terminals.first { $0.id == id }.map { $0.name.isEmpty ? $0.id : $0.name } ?? id
+        }
+        return names.count <= 2 ? names.joined(separator: ", ") : "\(names[0]), \(names[1]) +\(names.count - 2)"
+    }
+
+    /// Short English status word for a terminal row inside the picker popover.
+    public static func statusLabel(_ status: String) -> String {
+        switch status {
+        case "working": return "Working"
+        case "waiting": return "Waiting"
+        case "exited": return "Exited"
+        default: return "Ready"
+        }
+    }
+}

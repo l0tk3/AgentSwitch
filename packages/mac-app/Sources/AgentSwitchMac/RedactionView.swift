@@ -8,6 +8,7 @@ import SwiftUI
 /// sides, and their cleaning.
 struct RedactionView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.interfaceLook) private var look
     /// Another node's settings (2026-11-28, user #89-#91: the paired nodes' too); nil: this Mac's. Its logs stay there:
     /// they hold the text as it was before the words were replaced, and are not shown here.
     var node: String? = nil
@@ -21,6 +22,7 @@ struct RedactionView: View {
     @State private var logs: [RedactLog] = []
     /// The terminals running now, to pick which are written down.
     @State private var terminals: [TerminalInfo] = []
+    @State private var pickingTerminals = false
     @State private var logDir = ""
     @State private var cleanDays = 3
 
@@ -47,7 +49,7 @@ struct RedactionView: View {
             }
         }
         .task {
-            if let d = RedactionDemo.current { state = d.state; logs = d.logs; logDir = "/demo"; said = d.said; return }
+            if let d = RedactionDemo.current { state = d.state; logs = d.logs; terminals = d.terminals; logDir = "/demo"; said = d.said; return }
             await load()
         }
     }
@@ -62,12 +64,12 @@ struct RedactionView: View {
                 Toggle("Replace This Computer's Name", isOn: bind(\.host, "host"))
             }
             if !s.gateway && s.settings.enabled {
-                Text(node == nil ? "这台机器上没有找到网关程序，终端照常启动、不经过网关" : "这个节点上没有找到网关程序，它的终端照常启动、不经过网关").foregroundStyle(.orange)
+                Text(node == nil ? "Gateway binary not found on this Mac. New terminals will launch without redaction." : "Gateway binary not found on this node. Its terminals will launch without redaction.").foregroundStyle(.orange)
             }
         } header: {
             SectionLabel("Model Traffic")
         } footer: {
-            if !s.settings.enabled { Footer("已关闭：新开的终端不经过网关，替换词和各房间的替换词都不可用") }
+            if !s.settings.enabled { Footer("Disabled: new terminals bypass the gateway and word replacement is inactive") }
         }
     }
 
@@ -121,11 +123,11 @@ struct RedactionView: View {
         Section {
             Toggle("Keep Logs", isOn: bind(\.log, "log"))
             if s.settings.log { LabeledContent("Terminals") { logPicker(s.settings.logTerminals) } }
-            Stepper("保留 \(s.settings.keepDays) 天", value: Binding(get: { s.settings.keepDays }, set: { d in Task { await patch(["keepDays": d]) } }), in: 0...365)
+            Stepper(s.settings.keepDays == 1 ? "Keep for 1 Day" : "Keep for \(s.settings.keepDays) Days", value: Binding(get: { s.settings.keepDays }, set: { d in Task { await patch(["keepDays": d]) } }), in: 0...365)
             ForEach(logs) { l in
                 HStack(spacing: 10) {
                     Text(l.day).monospacedDigit()
-                    Text("终端 \(l.terminal)").foregroundStyle(.secondary)
+                    Text("Terminal \(l.terminal)").foregroundStyle(.secondary)
                     Spacer()
                     Button("Before (\(size(l.before)))") { openLog(l, side: "before") }.buttonStyle(.borderless).disabled(l.before == 0)
                     Button("After (\(size(l.after)))") { openLog(l, side: "after") }.buttonStyle(.borderless).disabled(l.after == 0)
@@ -134,7 +136,7 @@ struct RedactionView: View {
             HStack(spacing: 10) {
                 Button("Clean All") { Task { await clean(nil) } }.disabled(logs.isEmpty).fixedSize()
                 Spacer()
-                Text("清理 \(cleanDays) 天前的").monospacedDigit()
+                Text(cleanDays == 1 ? "Older Than 1 Day" : "Older Than \(cleanDays) Days").monospacedDigit()
                 Stepper("", value: $cleanDays, in: 1...365).labelsHidden().fixedSize()
                 Button("Clean Older") { Task { await clean(cleanDays) } }.disabled(logs.isEmpty).fixedSize()
             }
@@ -143,32 +145,50 @@ struct RedactionView: View {
         }
     }
 
-    /// Which terminals are written down: all, or the ones ticked (user #595). The running ones by name and folder; one
-    /// picked that is not running now stays ticked by its id.
+    /// Which terminals are written down: all, or the ones ticked (user #595, #5201). Opens a non-auto-closing
+    /// multi-select popover showing Agent + terminal name + folder/status so users can pick several at once.
     private func logPicker(_ picked: [String]) -> some View {
-        let set = Set(picked)
-        let others = picked.filter { id in !terminals.contains { $0.id == id } }
-        // Toggles, not labelled buttons: a menu shows a toggle's tick; a Label's image was left out (user #912).
-        let names = picked.map { id in terminals.first { $0.id == id }.map { $0.name.isEmpty ? $0.id : $0.name } ?? id }
-        return Menu {
-            Toggle("All Terminals", isOn: Binding(get: { picked.isEmpty }, set: { _ in Task { await patch(["logTerminals": [String]()]) } }))
-            Divider()
-            ForEach(terminals, id: \.id) { t in
-                let on = set.contains(t.id)
-                Toggle("\(t.name.isEmpty ? t.id : t.name) · \(DisplayPath.short(t.workdir, home: NSHomeDirectory()))", isOn: Binding(get: { on }, set: { _ in
-                    let next = on ? picked.filter { $0 != t.id } : picked + [t.id]
-                    Task { await patch(["logTerminals": next]) }
-                }))
-            }
-            ForEach(others, id: \.self) { id in
-                Toggle(id, isOn: Binding(get: { true }, set: { _ in Task { await patch(["logTerminals": picked.filter { $0 != id }]) } }))
-            }
+        let label = RedactionTerminalSelection.summary(picked: picked, terminals: terminals)
+        return Button {
+            pickingTerminals.toggle()
         } label: {
-            Text(picked.isEmpty ? "All Terminals" : names.count <= 2 ? names.joined(separator: ", ") : "\(names[0]), \(names[1]) +\(names.count - 2)")
-                .lineLimit(1).truncationMode(.tail).frame(maxWidth: 260)
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(look.isClassic ? .body : .system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? Color.accentColor : Look.ink)
+                    .lineLimit(1).truncationMode(.tail)
+                LookGlyph(icon: .chevronDown, symbol: "chevron.down", size: 10)
+                    .foregroundStyle(look.isClassic ? Color.accentColor : Look.ink2)
+            }
+            .padding(.horizontal, look.isClassic ? 0 : 8)
+            .frame(minHeight: look.isClassic ? nil : 24)
+            .background(look.isClassic ? Color.clear : Look.ground)
+            .overlay {
+                if !look.isClassic { Rectangle().strokeBorder(Look.line, lineWidth: 1) }
+            }
+            .frame(maxWidth: 260, alignment: .trailing)
+            .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton).fixedSize()
-        .task { if RedactionDemo.current == nil { terminals = (try? await client.terminals().terminals) ?? [] } }
+        .buttonStyle(.plain)
+        .popover(isPresented: $pickingTerminals, arrowEdge: .bottom) {
+            RedactionTerminalPopover(
+                picked: picked,
+                terminals: terminals,
+                selectAll: { Task { await patch(["logTerminals": [String]()]) } },
+                toggle: { id in
+                    let next = RedactionTerminalSelection.toggling(id, in: picked)
+                    Task { await patch(["logTerminals": next]) }
+                },
+                dismiss: { pickingTerminals = false }
+            )
+        }
+        .task {
+            if RedactionDemo.current == nil { terminals = (try? await client.terminals().terminals) ?? [] }
+        }
+        .onChange(of: pickingTerminals) { _, open in
+            guard open, RedactionDemo.current == nil else { return }
+            Task { terminals = (try? await client.terminals().terminals) ?? [] }
+        }
     }
 
     private func size(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
@@ -215,13 +235,122 @@ struct RedactionView: View {
     }
 
     private func clean(_ days: Int?) async {
-        do { let n = try await client.cleanRedactLogs(olderThan: days); said = "已删除 \(n) 个日志文件"; await load() } catch { said = explain(error) }
+        do { let n = try await client.cleanRedactLogs(olderThan: days); said = n == 1 ? "Deleted 1 log file" : "Deleted \(n) log files"; await load() } catch { said = explain(error) }
     }
 
     /// A day's log shown where it is kept, in the Finder (user #398: 点击打开存储位置 而不是点击直接打开日志).
     private func openLog(_ l: RedactLog, side: String) {
         let url = URL(fileURLWithPath: logDir).appendingPathComponent(l.terminal).appendingPathComponent("\(l.day).\(side).jsonl")
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+}
+
+/// Non-auto-closing multi-select popover for Redaction › Logs › Terminals (#5201): shows Agent, terminal name,
+/// workdir, and status for every terminal plus `All Terminals` at top.
+private struct RedactionTerminalPopover: View {
+    let picked: [String]
+    let terminals: [TerminalInfo]
+    let selectAll: () -> Void
+    let toggle: (String) -> Void
+    let dismiss: () -> Void
+    @Environment(\.interfaceLook) private var look
+
+    private var pickedSet: Set<String> { Set(picked) }
+    private var others: [String] { picked.filter { id in !terminals.contains { $0.id == id } } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Log Terminals").mono(12.5, weight: .semibold).foregroundStyle(Look.ink)
+                Spacer()
+                Text(picked.isEmpty ? "All" : "\(picked.count) Selected")
+                    .font(.system(size: 11.5)).foregroundStyle(Look.ink2)
+                Button("Done", action: dismiss).buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.signal)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            HairRule(color: Look.line)
+            Button(action: selectAll) {
+                HStack(spacing: 8) {
+                    LookChoice(on: picked.isEmpty, multi: true, size: 12)
+                        .foregroundStyle(picked.isEmpty ? Color.signal : Look.ink2)
+                    Text("All Terminals").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.ink)
+                    Spacer()
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            HairRule(color: Look.line)
+            if terminals.isEmpty, others.isEmpty {
+                Text("No running terminals").font(.system(size: 12)).foregroundStyle(Look.ink2)
+                    .padding(.horizontal, 12).padding(.vertical, 14)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(terminals, id: \.id) { t in
+                            let on = pickedSet.contains(t.id)
+                            Button { toggle(t.id) } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    LookChoice(on: on, multi: true, size: 12)
+                                        .foregroundStyle(on ? Color.signal : Look.ink2)
+                                        .padding(.top, 2)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            AgentSprite(harness: t.harness)
+                                            Text(t.name.isEmpty ? t.id : t.name)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(Look.ink)
+                                                .lineLimit(1).truncationMode(.tail)
+                                            Spacer(minLength: 6)
+                                            Text(TerminalListText.agentName(t.harness))
+                                                .font(.system(size: 11)).foregroundStyle(Look.ink2).fixedSize()
+                                            Text(RedactionTerminalSelection.statusLabel(t.status))
+                                                .font(.system(size: 10.5, weight: .medium))
+                                                .foregroundStyle(statusColor(t.status))
+                                                .fixedSize()
+                                        }
+                                        Text(DisplayPath.short(t.workdir, home: NSHomeDirectory()))
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(Look.faint)
+                                            .lineLimit(1).truncationMode(.middle)
+                                    }
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(on ? Color.signal.opacity(look.isClassic ? 0.08 : 0.12) : Color.clear)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        ForEach(others, id: \.self) { id in
+                            Button { toggle(id) } label: {
+                                HStack(spacing: 8) {
+                                    LookChoice(on: true, multi: true, size: 12).foregroundStyle(Color.signal)
+                                    Text(id).font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.ink).lineLimit(1)
+                                    Spacer()
+                                    Text("Ended").font(.system(size: 11)).foregroundStyle(Look.faint)
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+        .frame(width: 360)
+        .background(Look.panel)
+    }
+
+    private func statusColor(_ status: String) -> Color {
+        switch status {
+        case "working": return Color.busy
+        case "waiting": return Color.waiting
+        case "exited": return Look.faint
+        default: return Color.ok
+        }
     }
 }
 
@@ -243,7 +372,7 @@ extension RedactionState {
 
 /// Sample data for the design preview (`-designPreviewOnly redaction`): no service is asked.
 enum RedactionDemo {
-    struct Data { let state: RedactionState; let logs: [RedactLog]; let rooms: [RoomSummary]; let roomWords: [RedactWord]; let said: String? }
+    struct Data { let state: RedactionState; let logs: [RedactLog]; let rooms: [RoomSummary]; let roomWords: [RedactWord]; let said: String?; var terminals: [TerminalInfo] = [] }
     nonisolated(unsafe) static var current: Data?
 
     static func make() -> Data? {
@@ -270,6 +399,11 @@ enum RedactionDemo {
              {"id":"r2","value":"falcon-[0-9]{4,}","restore":true,"regex":true,"addedAt":0}]
             """)
         else { return nil }
-        return Data(state: state, logs: logs, rooms: rooms, roomWords: roomWords, said: "「A」少于 6 个字符，换回时没法和普通文字区分：只替换，不还原（模型看到它，你看到的也是它）")
+        let demoTerminals = [
+            TerminalInfo(id: "3f9a2c1b", harness: "claude-code", cwd: "/Users/me/Projects/AgentSwitch", name: "Fix Login Redirect", status: "working"),
+            TerminalInfo(id: "7d01e4aa", harness: "codex", cwd: "/Users/me/Projects/demo-app", name: "API Schema Update", status: "idle"),
+            TerminalInfo(id: "9c12ab04", harness: "agy", cwd: "/Users/me/AgentSwitch/Dispatch", name: "Dispatch", status: "waiting"),
+        ]
+        return Data(state: state, logs: logs, rooms: rooms, roomWords: roomWords, said: "“A” is shorter than 6 characters and cannot be distinguished when restoring: replace only.", terminals: demoTerminals)
     }
 }
