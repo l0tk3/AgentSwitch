@@ -121,6 +121,9 @@ export type Seat = {
    *  it said kept; the node it sat on, when it came, and the avatar its session had there. Gone when a session of
    *  this node takes the seat over (`rebind`). */
   readonly imported?: SeatImported;
+  /** True once this seat received a quiet-mode ON prompt in this channel: persists across restarts so turning quiet
+   *  OFF later emits an explicit channel-scoped reset overriding history (#5424). */
+  readonly quietSeen?: true;
 };
 
 export type SeatImported = { readonly node: string; readonly at: number; readonly avatar?: Avatar };
@@ -277,6 +280,8 @@ export type Room = {
   readonly createdBy: string;
   /** Messages are written and not given (§2 暂停). */
   readonly paused: boolean;
+  /** Per-channel override for reducing @you interruptions (#5424): `true` = quiet ON, `false` = quiet OFF, absent = inherit global setting. */
+  readonly quiet?: boolean;
   /** The dispatch desk (调度台, 2026-11-24): the one room of the user and the dispatch session. Listed first; what the
    *  user says there is for the dispatch whether or not it is named. */
   readonly desk?: true;
@@ -794,18 +799,32 @@ export class RoomStore {
     return room;
   }
 
-  update(id: string, o: { readonly name?: string; readonly topic?: string; readonly paused?: boolean; readonly roundsLimit?: number; readonly endsAt?: number | null; readonly pinned?: boolean }): Room {
+  update(id: string, o: { readonly name?: string; readonly topic?: string; readonly paused?: boolean; readonly quiet?: boolean | null; readonly roundsLimit?: number; readonly endsAt?: number | null; readonly pinned?: boolean }): Room {
     const room = this.get(id);
     const name = o.name === undefined ? room.name : clean(o.name, MAX_NAME);
     if (!name) throw new RoomError(400, "房间要有名字");
     if (typeof o.endsAt === "number" && room.desk) throw new RoomError(409, "调度台不会自己解散。");
     const roundsLimit = o.roundsLimit === undefined ? room.roundsLimit : Math.min(Math.max(Math.floor(o.roundsLimit), 2), 100);
     // A new end, or none: told again before it (`endsTold` goes).
-    const { endsAt: _endsAt, endsTold: _endsTold, pinnedAt: _pinnedAt, ...rest } = room;
+    const { endsAt: _endsAt, endsTold: _endsTold, pinnedAt: _pinnedAt, quiet: _quiet, ...rest } = room;
     const pin = o.pinned === undefined ? (room.pinnedAt === undefined ? {} : { pinnedAt: room.pinnedAt }) : o.pinned ? { pinnedAt: room.pinnedAt ?? this.now() } : {};
     const ends = o.endsAt === undefined ? (room.endsAt === undefined ? {} : { endsAt: room.endsAt, ...(room.endsTold ? { endsTold: true as const } : {}) })
       : o.endsAt === null ? {} : { endsAt: o.endsAt };
-    return this.save({ ...rest, ...ends, ...pin, name, topic: o.topic === undefined ? room.topic : clean(o.topic, MAX_TOPIC), paused: o.paused ?? room.paused, roundsLimit });
+    const quiet = o.quiet === undefined ? (room.quiet === undefined ? {} : { quiet: room.quiet }) : o.quiet === null ? {} : { quiet: o.quiet };
+    return this.save({ ...rest, ...ends, ...pin, ...quiet, name, topic: o.topic === undefined ? room.topic : clean(o.topic, MAX_TOPIC), paused: o.paused ?? room.paused, roundsLimit });
+  }
+
+  /** Records whether a seat last received quiet-mode ON in this channel; no-op when unchanged (#5424). */
+  noteQuiet(id: string, handle: string, on: boolean): void {
+    const room = this.all().get(id);
+    if (!room) return;
+    const idx = room.seats.findIndex((s) => s.handle === handle && s.left === undefined);
+    if (idx < 0) return;
+    const seat = room.seats[idx]!;
+    if (Boolean(seat.quietSeen) === on) return;
+    const { quietSeen: _q, ...base } = seat;
+    const nextSeat: Seat = on ? { ...base, quietSeen: true } : base;
+    this.save({ ...room, seats: room.seats.map((s, i) => (i === idx ? nextSeat : s)) });
   }
 
   /** The room has been told that it ends at its `endsAt`. */
@@ -1882,7 +1901,7 @@ export class RoomStore {
       const state = (t: Task): string => (t.state === "todo" ? "to do" : t.state);
       put("README.md", [
         `# ${room.name}`, "", room.topic || "(no topic)", "",
-        "This folder is the room's own record, kept by AgentSwitch as the room changes. Do not edit these files: they are written over.", "",
+        "This folder is the channel's own record, auto-updated as the channel changes. Do not edit these files: they are overwritten.", "",
         "- `log.md` — everything said in the room, oldest first.",
         "- `tasks.md` — the topics with a status: who does what, how far.",
         "- `notes.md` — the pinned notes: what was agreed.",
@@ -1991,6 +2010,7 @@ function seatFrom(v: unknown): Seat | null {
     ...(num(o.left) ? { left: o.left } : {}), ...(was ? { was } : {}), ...(str(o.starter) ? { starter: o.starter } : {}),
     ...(o.preexisting === true ? { preexisting: true as const } : {}),
     ...(muted ? { muted } : {}), ...(session ? { session } : {}), ...(rewound ? { rewound } : {}), ...(imported ? { imported } : {}),
+    ...(o.quietSeen === true ? { quietSeen: true as const } : {}),
   };
 }
 
@@ -2047,7 +2067,7 @@ export function roomFrom(v: unknown): Room | null {
   return {
     ...(stage.length ? { stage } : {}),
     id: o.id, name: o.name, topic: str(o.topic) ? o.topic : "", createdAt: num(o.createdAt) ? o.createdAt : 0, createdBy: str(o.createdBy) ? o.createdBy : YOU,
-    paused: o.paused === true, ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), ...(num(o.pinnedAt) ? { pinnedAt: o.pinnedAt } : {}), ...(num(o.endsAt) && o.desk !== true ? { endsAt: o.endsAt, ...(o.endsTold === true ? { endsTold: true as const } : {}) } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, readSeq: num(o.readSeq) ? o.readSeq : 0,
+    paused: o.paused === true, ...(typeof o.quiet === "boolean" ? { quiet: o.quiet } : {}), ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), ...(num(o.pinnedAt) ? { pinnedAt: o.pinnedAt } : {}), ...(num(o.endsAt) && o.desk !== true ? { endsAt: o.endsAt, ...(o.endsTold === true ? { endsTold: true as const } : {}) } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, readSeq: num(o.readSeq) ? o.readSeq : 0,
     roundsLimit: num(o.roundsLimit) ? o.roundsLimit : ROUNDS_LIMIT, roundsFrom: num(o.roundsFrom) ? o.roundsFrom : 0, receipts,
     notes: n && str(n.text) && num(n.at) ? { text: n.text, at: n.at, by: str(n.by) ? n.by : YOU } : null,
     tasks, lastTask: Math.max(num(o.lastTask) ? o.lastTask : 0, ...tasks.map((t) => t.n)), claims, stats, taskStats: statsFrom(o.taskStats), readsFrom: num(o.readsFrom) ? o.readsFrom : (num(o.lastSeq) ? o.lastSeq : 0), reads: Object.fromEntries(Object.entries((o.reads ?? {}) as Record<string, unknown>).filter(([seq, v]) => /^\d+$/.test(seq) && Array.isArray(v)).map(([seq, v]) => [seq, (v as unknown[]).filter(str)])), renames: Object.fromEntries(Object.entries((o.renames ?? {}) as Record<string, unknown>).filter((e): e is [string, string] => str(e[1]))),

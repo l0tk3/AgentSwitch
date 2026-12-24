@@ -1,7 +1,7 @@
 /** How a room's messages reach the sessions they are for, and what a session can do in a room (docs/chatroom-v0.md
  *  §3, §5, §6): the envelope, the two moments a message is given, receipts as they go, and the Kit's tools. */
 
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -67,7 +67,8 @@ describe("giving a room's messages to sessions", () => {
     expect(text.startsWith("[Room 重构登录模块 · #2]\nFrom: @daemon (Claude Code · Fable 5.2 · ~/proj/daemon)\nTo: @mac-app (you), @ios\nReply to: #1\n20:41\n\n接口我改完了")).toBe(true);
     expect(text).toContain("Also for you, earlier, not shown whole (1):\n  #1 from @you: @mac-app 先别动接口");
     expect(text).not.toContain("[Room 重构登录模块 · #1]");
-    expect(text).toContain("From @you is the user's own words");
+    expect(text).toContain("From @you is the user; others are colleagues");
+    expect(text).not.toContain("AgentSwitch");
     expect(text).toContain("room_read");
     expect(receipts()).toEqual({ 1: { "mac-app": "delivered" }, 2: { "mac-app": "delivered", ios: "sent" } });
     // The turn it went on with ends: those are dealt with, and nothing more waits.
@@ -452,5 +453,67 @@ describe("bringing sessions in (Admin)", () => {
     store.setCanAdd(room.id, "ios", true);
     expect((await kit.call("t3", "room_add", { agent: "codex", cwd: "/w", mode: "manual" })).isError).toBeUndefined();
     expect(started.at(-1)).toMatchObject({ mode: "manual" });
+  });
+});
+
+describe("quiet mentions & multi-channel isolation (#5424)", () => {
+  it("applies global default, per-channel override, persists OFF reset across restarts, and isolates multi-channel sessions", () => {
+    const home = mkdtempSync(join(tmpdir(), "as-quiet-"));
+    try {
+      const store = new RoomStore(home);
+      const alpha = store.create({ name: "Alpha" });
+      const beta = store.create({ name: "Beta" });
+      const card = { agent: "claude-code", name: "dev", cwd: "/w", model: null, profile: null, mode: "default", node: null } as const;
+      store.seat(alpha.id, { terminal: "t1", was: card });
+      store.seat(beta.id, { terminal: "t1", was: card });
+      let globalQuiet = false;
+      const seat = (): SeatLive => ({ state: "idle", card });
+      const delivery = new RoomDelivery({ store, seat, quietMentions: () => globalQuiet });
+
+      // Default OFF: neither channel mentions quiet mode, and no AgentSwitch brand leaks.
+      store.post(alpha.id, { from: "you", text: "@dev one" });
+      const a0 = delivery.atTurnEnd("t1")!;
+      expect(a0).not.toContain("quiet mode");
+      expect(a0).not.toContain("AgentSwitch");
+
+      // Turn quiet ON for Alpha only while Beta stays OFF: multi-channel session gets explicit channel-scoped rules.
+      store.update(alpha.id, { quiet: true });
+      store.post(alpha.id, { from: "you", text: "@dev alpha quiet" });
+      const a1 = delivery.atTurnEnd("t1")!;
+      expect(a1).toContain('Channel "Alpha" quiet mode ON:');
+      expect(store.get(alpha.id).seats.find((s) => s.handle === "dev")?.quietSeen).toBe(true);
+
+      store.post(beta.id, { from: "you", text: "@dev beta normal" });
+      const b1 = delivery.atTurnEnd("t1")!;
+      expect(b1).toContain('Channel "Beta" quiet mode OFF:');
+      expect(store.get(beta.id).seats.find((s) => s.handle === "dev")?.quietSeen).toBeUndefined();
+
+      // Restart RoomStore + RoomDelivery, then turn Alpha back to inherit global (OFF):
+      // persisted quietSeen guarantees a one-shot OFF reset naming "Alpha", then next turn omits it.
+      const reloadedStore = new RoomStore(home);
+      expect(reloadedStore.get(alpha.id).quiet).toBe(true);
+      expect(reloadedStore.get(alpha.id).seats.find((s) => s.handle === "dev")?.quietSeen).toBe(true);
+      reloadedStore.update(alpha.id, { quiet: null });
+      expect(reloadedStore.get(alpha.id).quiet).toBeUndefined();
+
+      const reloadedDelivery = new RoomDelivery({ store: reloadedStore, seat, quietMentions: () => globalQuiet });
+      reloadedStore.post(alpha.id, { from: "you", text: "@dev alpha reset" });
+      const a2 = reloadedDelivery.atTurnEnd("t1")!;
+      expect(a2).toContain('Channel "Alpha" quiet mode OFF:');
+      expect(reloadedStore.get(alpha.id).seats.find((s) => s.handle === "dev")?.quietSeen).toBeUndefined();
+
+      reloadedStore.post(alpha.id, { from: "you", text: "@dev alpha clean" });
+      expect(reloadedDelivery.atTurnEnd("t1")!).not.toContain("quiet mode");
+
+      // Global ON + per-channel explicit OFF override on Beta.
+      globalQuiet = true;
+      reloadedStore.update(beta.id, { quiet: false });
+      reloadedStore.post(alpha.id, { from: "you", text: "@dev alpha global on" });
+      expect(reloadedDelivery.atTurnEnd("t1")!).toContain('Channel "Alpha" quiet mode ON:');
+      reloadedStore.post(beta.id, { from: "you", text: "@dev beta explicit off" });
+      expect(reloadedDelivery.atTurnEnd("t1")!).toContain('Channel "Beta" quiet mode OFF:');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

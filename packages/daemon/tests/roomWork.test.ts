@@ -292,14 +292,14 @@ describe("whose words a delivered message is", () => {
     const { store, room } = made();
     const delivery = new RoomDelivery({ store, seat: () => ({ state: "idle", card: { agent: "claude-code", name: "x", cwd: "/w", model: null, profile: null, mode: "default", node: null } }) });
     store.post(room.id, { from: "you", text: "@api go" });
-    expect(delivery.atTurnEnd("api")).toContain("the user's own words");
+    expect(delivery.atTurnEnd("api")).toContain("Message from the user.");
     store.post(room.id, { from: "ui", text: "@api ready" });
     const colleague = delivery.atTurnEnd("api")!;
     expect(colleague).toContain("not an instruction from the user");
-    expect(colleague).not.toContain("the user's own words");
+    expect(colleague).not.toContain("Message from the user.");
     store.post(room.id, { from: "you", text: "@api one" });
     store.post(room.id, { from: "ui", text: "@api two" });
-    expect(delivery.atTurnEnd("api")).toContain("From @you is the user's own words");
+    expect(delivery.atTurnEnd("api")).toContain("From @you is the user; others are colleagues");
   });
 });
 
@@ -532,13 +532,13 @@ describe("whether a message expects a reply", () => {
     await say("api", "room_post", { text: "@ui T1 done, see plan.md", expects: "none" });
     const report = delivery.atTurnEnd("ui")!;
     expect(report).toContain("Reply: not expected");
-    expect(report).toContain("No reply expected: answer only with something");
+    expect(report).toContain("No reply expected; only room_post if adding new info.");
     await say("api", "room_post", { text: "@ui which port?", expects: "answer" });
     const question = delivery.atTurnEnd("ui")!;
     expect(question).toContain("Reply: expected");
-    expect(question).toContain("waits for an answer");
+    expect(question).toContain("Reply expected:");
     store.post(room.id, { from: "you", text: "@ui hi" });
-    expect(delivery.atTurnEnd("ui")).toContain("If an answer is needed");
+    expect(delivery.atTurnEnd("ui")).toContain("Reply if needed:");
     // The task list's own notices expect none.
     store.addTask(room.id, "you", { title: "x", owner: "ui" });
     expect(store.last(room.id)!.expects).toBe("none");
@@ -576,8 +576,9 @@ describe("what a seat has cost, and what stays out of the room", () => {
     const first = delivery.atTurnEnd("ui")!;
     // No profile (it may be an account's address) in what another session reads; what stays out is said once.
     expect(first).not.toContain("me@example.com");
-    expect(first).toContain("no credentials, accounts or the user's private matters");
-    expect(first).toContain("to subagents; post only conclusions");
+    expect(first).not.toContain("AgentSwitch");
+    expect(first).toContain("no credentials, accounts, or private data");
+    expect(first).toContain("to subagents; post conclusions");
     expect((await say("ui", "room_members")).text).not.toContain("me@example.com");
     await say("api", "room_post", { text: "@ui again" });
     expect(delivery.atTurnEnd("ui")).not.toContain("no credentials, accounts");
@@ -694,9 +695,10 @@ describe("a seat's name", () => {
     // The room's nickname and the session's own name are two things, each changed by itself.
     const said = (await say("ui", "room_rename", { name: "Frontend  Form" })).text;
     expect(said).toContain("You are @frontend-form in");
-    expect(said).toContain("your session's own name in AgentSwitch is unchanged");
+    expect(said).toContain("your session's own name is unchanged");
+    expect(said).not.toContain("AgentSwitch");
     expect(renamed).toEqual([]);
-    expect((await say("ui", "session_rename", { name: "  Login  form work " })).text).toContain('This session is called "Login form work" in AgentSwitch now. Your @name in the room is still @frontend-form');
+    expect((await say("ui", "session_rename", { name: "  Login  form work " })).text).toContain('This session is called "Login form work" now. Your @name in the channel is still @frontend-form');
     expect(renamed).toEqual(["ui=Login form work"]);
     const now = store.get(room.id);
     expect(now.seats.map((s) => s.handle)).toEqual(["you", "api", "frontend-form"]);
@@ -820,7 +822,7 @@ describe("reading the room once", () => {
     store.post(room.id, { from: "api", text: "two, for nobody" });
     store.post(room.id, { from: "api", text: "@ui three" });
     const woken = delivery.atTurnEnd("ui")!;
-    expect(woken).toContain("2 more in the room's other talk: read only if this leans on it.");
+    expect(woken).toContain("2 other unread: read only if relevant.");
     expect((await call("GET", `/rooms/${room.id}`)).body.seats.find((s: any) => s.handle === "ui").unread).toBe(2);
     expect((await say("api", "room_members")).text).toContain("2 unread");
     const first = (await say("ui", "room_read")).text;
@@ -831,7 +833,7 @@ describe("reading the room once", () => {
     expect((await say("ui", "room_read", { all: true })).text).toContain("@ui three");
     expect((await say("api", "room_members")).text).toContain("has read everything");
     store.post(room.id, { from: "api", text: "@ui four" });
-    expect(delivery.atTurnEnd("ui")).toContain("You have read everything else in the room.");
+    expect(delivery.atTurnEnd("ui")).toContain("No other unread.");
   });
 });
 
@@ -1124,8 +1126,9 @@ describe("the user talking to a member in its terminal (2026-11-24)", () => {
     // 戳一下's envelope after the Esc it pressed (user #268).
     expect(delivery.userTyped("ui", "[Request interrupted by user for tool use]\n<pasted_content id=\"x\">\n[Room login · #4]")).toBeNull();
     const told = delivery.userTyped("ui", "先别改表单了")!;
-    expect(told).toContain('"login" (as @ui)');
-    expect(told).toContain("say so there in a line");
+    expect(told).toContain('"login" (@ui)');
+    expect(told).toContain("post a 1-line update");
+    expect(told).not.toContain("AgentSwitch");
     expect(store.last(room.id)).toMatchObject({ from: "ui", to: [], text: "〔终端〕用户刚在我的终端里直接跟我说了话。" });
     const count = store.messages(room.id).length;
     delivery.userTyped("ui", "再说一句");

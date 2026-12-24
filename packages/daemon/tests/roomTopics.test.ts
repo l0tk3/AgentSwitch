@@ -93,12 +93,12 @@ describe("topics (user #568: 类似飞书的 topic 机制)", () => {
     await kit.call("t2", "room_post", { text: "@lead 回调地址谁管？", topic: 1 });
     await kit.call("t2", "room_post", { text: "@lead 今晚谁值班？" });
     const woken = delivery.atTurnEnd("t1")!;
-    expect(woken).toContain("回调地址谁管？ [in topic #1: answer there, room_post { topic: 1 }]");
-    expect(woken).toContain("Answer in the room, not the terminal");
+    expect(woken).toContain("回调地址谁管？ [in topic #1: reply via room_post { topic: 1 }]");
+    expect(woken).toContain("use room_post (@ recipients), not the terminal");
     // A report in a topic is not taken for a question (review #1968).
     await kit.call("t2", "room_post", { text: "@lead 回调改好了", topic: 1, expects: "none" });
     await kit.call("t2", "room_post", { text: "@lead 明早发版" });
-    expect(delivery.atTurnEnd("t1")!).toContain("回调改好了 [in topic #1: no reply expected; anything to add goes there, room_post { topic: 1 }]");
+    expect(delivery.atTurnEnd("t1")!).toContain("回调改好了 [in topic #1: no reply expected; only add via room_post { topic: 1 }]");
   });
 
   it("are read in their topic by a session, and the room's pages show their first message with how far they went", async () => {
@@ -109,10 +109,10 @@ describe("topics (user #568: 类似飞书的 topic 机制)", () => {
     // Who it was given to is told it is in a topic and where to answer.
     const woken = delivery.atTurnEnd("t1")!;
     expect(woken).toContain("Topic: #1");
-    expect(woken).toContain("Answer in its topic: room_post { topic: 1 }");
+    expect(woken).toContain("in topic #1 (room_post { topic: 1 }");
     // What it asks others about it stays there too (user #1952).
-    expect(woken).toContain("What you ask or hand on to others about it goes in the topic too");
-    expect(woken).not.toContain("Answer in the room, not the terminal");
+    expect(woken).toContain("keep follow-ups there");
+    expect(woken).not.toContain("use room_post (@ recipients), not the terminal");
     store.post(room.id, { from: "you", text: "今晚别动 main" });
     const page = (await kit.call("t1", "room_read", { before: 99 })).text;
     expect(page).toContain("[topic: 2 replies, last @web: room_read { topic: 1 }]");
@@ -138,7 +138,7 @@ describe("tasks as topics (user #568: 任务即话题)", () => {
     expect(task.topic).toBe(root.seq);
     expect(root).toMatchObject({ from: "you", to: ["web"], task: task.n, text: "@web 登录页\n\n回调地址改到新域名" });
     // The one it was given to is told to split it and hand parts to subagents.
-    expect(delivery.atTurnEnd("t2")).toContain(`#${root.seq} is yours to do: break it into steps`);
+    expect(delivery.atTurnEnd("t2")).toContain(`Task #${root.seq} is yours: split independent steps to subagents in parallel`);
     store.setTask(room.id, "web", 1, { state: "doing" });
     const line = store.last(room.id)!;
     expect(line).toMatchObject({ from: "web", to: [], topic: root.seq, task: 1, text: "〔状态〕→ 进行中 · web" });

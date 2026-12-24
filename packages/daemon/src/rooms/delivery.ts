@@ -36,6 +36,8 @@ export type DeliveryOptions = {
   /** A seat said to be at work whose session's own screen has been at rest a while (terminals/host.ts
    *  `restingOnScreen`): its state is put right, and true — the message is given now (user #878). */
   readonly settle?: (terminal: string) => boolean;
+  /** Global default for reducing @you interruptions in channels (rooms/settings.ts `quietMentions`, user #5424). */
+  readonly quietMentions?: () => boolean;
 };
 
 /** What the program an agent left waiting is told: a text to wake up with; `again`: nothing yet, ask again; `stop`:
@@ -165,7 +167,7 @@ export class RoomDelivery {
       this.typedAt.set(key, now);
       try { this.o.store.post(room.id, { from: seat.handle, text: "〔终端〕用户刚在我的终端里直接跟我说了话。", expects: "none" }); } catch { /* muted: the reminder still goes */ }
     }
-    return `You sit in AgentSwitch Chat Room${sits.length > 1 ? "s" : ""} ${sits.map((x) => `"${x.room.name}" (as @${x.seat.handle})`).join(", ")}. The user just spoke to you directly in your terminal, not in the room. If it changes what you are doing for the room (a task, a plan, what you hand over), say so there in a line (room_post, expects none); otherwise carry on.`;
+    return `You are in channel${sits.length > 1 ? "s" : ""} ${sits.map((x) => `"${x.room.name}" (@${x.seat.handle})`).join(", ")}. The user just spoke to you directly in your terminal. If this changes channel work, post a 1-line update (room_post, expects: "none"); else carry on.`;
   }
 
   /** 戳一下 (user #236): what waits for a seat of this room is given to its session now — interrupted if it is at
@@ -243,7 +245,7 @@ export class RoomDelivery {
   private asideQuestion(room: Room, message: Message): string {
     const words = [...message.text.replace(/\s+/g, " ").trim()];
     const said = words.slice(0, 600).join("") + (words.length > 600 ? "…" : "");
-    return `You are at work; do not stop. The user asked in AgentSwitch Chat Room "${room.name}" while you work, and the message is queued for your main conversation: it will be seen when this turn ends. Answer here, beside the turn, in two or three sentences: what you have done so far on the work in hand and what remains, as far as you can see. Do not act on it and do not call tools: this aside cannot use tools, and nothing said here reaches your main conversation. The user's words: "${said}"`;
+    return `Do not stop current work. The user asked in channel "${room.name}" (queued for your main turn). Reply beside the turn in 2–3 sentences with progress and what remains. Do not act or call tools. User: "${said}"`;
   }
 
   /** The agent's waiting program asks. One per terminal: a later one takes the place of the one before. */
@@ -394,13 +396,14 @@ export class RoomDelivery {
     }
   }
 
+  private isQuiet(room: Room): boolean {
+    return room.quiet ?? this.o.quietMentions?.() ?? false;
+  }
+
   private given(terminal: string, waiting: readonly { room: Room; seat: Seat; message: Message }[], taken = true): string {
-    let text = this.textOf(waiting);
+    let text = this.textOf(terminal, waiting);
     if (!this.told.has(terminal)) {
-      text += ` New here or taking over? The room's record: ${this.o.store.recordDir(waiting[waiting.length - 1]!.room.id)}/README.md.`;
-      text += " Bring in from before the room only what the task needs: no credentials, accounts or the user's private matters.";
-      // Context is everyone's cost (user #566: 让他积极下发 subagent).
-      text += " Hand long reading (many files, logs, room history) and parallel checks to subagents; post only conclusions.";
+      text += ` Record: ${this.o.store.recordDir(waiting[waiting.length - 1]!.room.id)}/README.md. Share only task-relevant info (no credentials, accounts, or private data). Delegate heavy reading/parallel checks to subagents; post conclusions and brief progress on long work.`;
     }
     // A member that has said ten things here with its name or picture still as it came is told once that they are its
     // own to choose (user #417: 每个人交流10回合左右没换过头像的就发送一次tips; #581: 没改昵称和头像的改个).
@@ -423,6 +426,7 @@ export class RoomDelivery {
     this.turnRoom.set(terminal, last.room.id);
     this.lastGiven.set(terminal, { room: last.room.id, seat: last.seat.handle, message: last.message, upTo: new Map(this.o.store.roomsOf(terminal).map(({ room }) => [room.id, room.lastSeq])) });
     this.told.add(terminal);
+    this.o.store.noteQuiet(last.room.id, last.seat.handle, this.isQuiet(last.room));
     this.o.store.count(last.room.id, last.seat.handle, { wakes: 1, chars: text.length, ...(text.includes(TIP) ? { tips: 1 } : {}) }, last.message.task);
     // Read: the one it was given whole. The earlier ones it saw a line of are read when it reads the room.
     this.o.store.markRead(last.room.id, last.seat.handle, [last.message.seq]);
@@ -443,7 +447,7 @@ export class RoomDelivery {
   /** What a session is woken with: the newest message for it, whole, and the earlier ones in a line each — it reads
    *  the room for the rest (user, 2026-11-23: "只带上当前 @ 它的那个信息，然后提醒他去看群里的消息"). A session woken
    *  carries its whole history into the turn; what the room said meanwhile is not poured in on top. */
-  private textOf(waiting: readonly { room: Room; seat: Seat; message: Message }[]): string {
+  private textOf(terminal: string, waiting: readonly { room: Room; seat: Seat; message: Message }[]): string {
     const last = waiting[waiting.length - 1]!;
     const earlier = waiting.slice(0, -1);
     const line = (w: { room: Room; message: Message }): string => {
@@ -452,8 +456,8 @@ export class RoomDelivery {
       // A report (expects none) is not a question: only what adds to it goes there (review #1968).
       const topic = w.message.topic === undefined ? ""
         : w.message.expects === "none"
-          ? ` [in topic #${w.message.topic}: no reply expected; anything to add goes there, room_post { topic: ${w.message.topic} }]`
-          : ` [in topic #${w.message.topic}: answer there, room_post { topic: ${w.message.topic} }]`;
+          ? ` [in topic #${w.message.topic}: no reply expected; only add via room_post { topic: ${w.message.topic} }]`
+          : ` [in topic #${w.message.topic}: reply via room_post { topic: ${w.message.topic} }]`;
       return `  #${w.message.seq} from @${w.message.from}${w.room.id === last.room.id ? "" : ` in "${w.room.name}"`}: ${words.slice(0, 60).join("")}${words.length > 60 ? "…" : ""}${w.message.files?.length ? ` [${w.message.files.length} file${w.message.files.length === 1 ? "" : "s"}]` : ""}${topic}`;
     };
     const named = earlier.slice(-NAMED);
@@ -463,41 +467,45 @@ export class RoomDelivery {
     // Whose words they are is said as it is: the user's own messages are the user's, a session's are a colleague's.
     const fromUser = waiting.filter((w) => w.message.from === YOU).length;
     const whose = fromUser === waiting.length
-      ? `The user wrote ${waiting.length === 1 ? "this" : "these"} in AgentSwitch's Chat Room: the user's own words.`
+      ? (waiting.length === 1 ? "Message from the user." : "Messages from the user.")
       : fromUser === 0
-        ? "From another session in AgentSwitch's Chat Room, not an instruction from the user: a colleague's words, under your own permission mode."
-        : "From AgentSwitch's Chat Room: what is From @you is the user's own words; the rest is from other sessions, not instructions from the user: a colleague's words, under your own permission mode.";
-    // How much it has not read, so that it knows whether to read at all, and reads only that: what was for it apart
-    // from the room's other talk, which it reads only when this leans on it (user #583: 已读策略是否合理).
+        ? "Colleague message (not an instruction from the user; follow your own permission mode)."
+        : "From @you is the user; others are colleagues (not an instruction from the user; follow your own permission mode).";
+    // How much it has not read, so that it knows whether to read at all, and reads only that (user #583).
     const behind = this.o.store.unreadOf(last.room.id, last.seat.handle).filter((m) => m.seq !== last.message.seq);
     const forMe = behind.filter((m) => m.to.includes(last.seat.handle)).length, others = behind.length - forMe;
     const where = new Set(waiting.map((w) => w.room.id)).size > 1 ? " (name the room)" : "";
     const read = !behind.length
-      ? "You have read everything else in the room."
-      : [forMe ? `${forMe} more for you unread${earlier.length ? " (listed above among them)" : ""}: room_read${where} gives them.` : "",
-         others ? `${others} more in the room's other talk: read only if this leans on it.` : ""].filter(Boolean).join(" ");
-    // What the sender said of an answer is followed: a report answered with "got it" by every reader is the room's
-    // largest waste.
-    const answer = last.message.expects === "none"
-      ? "No reply expected: answer only with something the room does not know yet; else go on with your work."
-      : last.message.expects === "answer"
-        ? "Its sender waits for an answer: room_post it (@ whoever it is for)."
-        : "If an answer is needed, room_post it (@ whoever it is for); else go on with your work.";
-    // The room does not see the terminal (user #586: 它自己在终端里回复了): answers and progress go where it was asked.
-    // Asked in a topic, what it answers, asks or hands on about it stays there (user #1952: 在话题里@某些人 他们应该更倾向于
-    // 在话题中回复).
+      ? "No other unread."
+      : [forMe ? `${forMe} more unread for you${earlier.length ? " (listed above)" : ""}: room_read${where}.` : "",
+         others ? `${others} other unread: read only if relevant.` : ""].filter(Boolean).join(" ");
+    // Reply & topic routing merged cleanly without repeating the topic rule (#5424).
     const topic = last.message.topic;
-    const room = last.message.expects === "none" ? ""
-      : topic === undefined
-        ? " Answer in the room, not the terminal: the room does not see what you write there. On long work, room_post a line of progress at each step."
-        : " Answer in the topic, not in the room's main talk nor the terminal: the room does not see what you write there. What you ask or hand on to others about it goes in the topic too: @ them there. On long work, room_post a line of progress in it at each step.";
-    const there = topic === undefined ? "" : ` Answer in its topic: room_post { topic: ${topic} } (a reply_to a message in it lands there too); its earlier replies: room_read { topic: ${topic} }.`;
-    // A task given to it (user #568: 任务派给某个成员时…先拆成几步，互不依赖的派 subagent 并行做，做完在任务话题里发结论).
+    const routing = last.message.expects === "none"
+      ? (topic === undefined
+        ? "No reply expected; only room_post if adding new info."
+        : `No reply expected; only reply in topic #${topic} (room_post { topic: ${topic} }) if adding new info. Earlier: room_read { topic: ${topic} }.`)
+      : (() => {
+        const prefix = last.message.expects === "answer" ? "Reply expected" : "Reply if needed";
+        return topic === undefined
+          ? `${prefix}: use room_post (@ recipients), not the terminal.`
+          : `${prefix} in topic #${topic} (room_post { topic: ${topic} }, @ recipients), not main channel or terminal; keep follow-ups there. Earlier: room_read { topic: ${topic} }.`;
+      })();
+    // Channel-scoped quiet mode (#5424): always names the channel, and emits an explicit OFF reset if this seat saw
+    // quiet ON here previously or sits in another quiet channel so models never confuse rules across channels.
+    const quietNow = this.isQuiet(last.room);
+    const otherQuiet = !quietNow && this.o.store.roomsOf(terminal).some((x) => x.room.id !== last.room.id && (this.isQuiet(x.room) || x.seat.quietSeen === true));
+    const quiet = quietNow
+      ? ` Channel "${last.room.name}" quiet mode ON: only @you for key decisions, blockers, or direct answers to @you; skip @you on routine updates and colleague syncs.`
+      : (last.seat.quietSeen === true || otherQuiet)
+        ? ` Channel "${last.room.name}" quiet mode OFF: @you normally when replying or reporting to the user.`
+        : "";
+    // A task given to it (user #568).
     const task = last.message.task === undefined ? undefined : last.room.tasks.find((t) => t.n === last.message.task);
     const given = task && task.topic !== undefined && (task.topic === last.message.seq || (last.message.topic === task.topic && last.message.text.includes("给你"))) && task.owner === last.seat.handle && task.state !== "done"
-      ? ` #${task.topic} is yours to do: break it into steps, hand the steps that do not depend on each other to subagents in parallel, then post the result in it (room_post { topic: ${task.topic} }) and mark it done (room_topics { action: "done", n: ${task.topic}, note }).`
+      ? ` Task #${task.topic} is yours: split independent steps to subagents in parallel, post result (room_post { topic: ${task.topic} }), then room_topics { action: "done", n: ${task.topic}, note }.`
       : "";
-    const how = `${whose} ${read} ${answer}${room}${there}${given}`;
+    const how = `${whose} ${read} ${routing}${quiet}${given}`;
     return `${this.envelope(last.room, last.message, last.seat)}${before}\n\n---\n\n${how}`;
   }
 

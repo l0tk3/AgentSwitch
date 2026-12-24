@@ -5,16 +5,22 @@
  *    soon as Claude Code falls back to another model on the flag, and still when the safeguard stops one it could not
  *    fall back from.
  *  - `holdForDraft` (user #4150): a message waits while the member's input box has text not sent (as before). Off: it is
- *    typed in after that text, and both are sent as one. */
+ *    typed in after that text, and both are sent as one.
+ *  - `quietMentions` (user #5424): global default for reducing @you interruptions in channels (channels may override
+ *    individually with `room.quiet`). */
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const SAFEGUARD_REWIND = ["stop", "fallback"] as const;
 export type SafeguardRewind = (typeof SAFEGUARD_REWIND)[number];
-export type RoomSettingsView = { readonly safeguardRewind: SafeguardRewind; readonly holdForDraft: boolean };
+export type RoomSettingsView = {
+  readonly safeguardRewind: SafeguardRewind;
+  readonly holdForDraft: boolean;
+  readonly quietMentions: boolean;
+};
 
-const DEFAULTS: RoomSettingsView = { safeguardRewind: "stop", holdForDraft: true };
+const DEFAULTS: RoomSettingsView = { safeguardRewind: "stop", holdForDraft: true, quietMentions: false };
 
 export class RoomSettings {
   private readonly file: string;
@@ -31,7 +37,11 @@ export class RoomSettings {
       if (read && typeof read === "object" && !Array.isArray(read)) raw = read as Record<string, unknown>;
     } catch { /* none set yet */ }
     const rewind = SAFEGUARD_REWIND.find((v) => v === raw.safeguardRewind) ?? DEFAULTS.safeguardRewind;
-    return (this.held = { safeguardRewind: rewind, holdForDraft: typeof raw.holdForDraft === "boolean" ? raw.holdForDraft : DEFAULTS.holdForDraft });
+    return (this.held = {
+      safeguardRewind: rewind,
+      holdForDraft: typeof raw.holdForDraft === "boolean" ? raw.holdForDraft : DEFAULTS.holdForDraft,
+      quietMentions: typeof raw.quietMentions === "boolean" ? raw.quietMentions : DEFAULTS.quietMentions,
+    });
   }
 
   set(change: Partial<RoomSettingsView>): RoomSettingsView {

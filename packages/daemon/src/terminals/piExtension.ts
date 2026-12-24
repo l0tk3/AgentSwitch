@@ -142,7 +142,7 @@ function room(pi: Pi, messages = true): void {
         if (now === known) continue;
         known = now;
         try { pi.unregisterMcpServer!(SERVER); } catch { /* it was not registered */ }
-        if (now) pi.registerMcpServer!(SERVER, { command: node, args: [script], env: { AGENTSWITCH_TERMINAL_ID: id, AGENTSWITCH_TERMINAL_URL: url, AGENTSWITCH_TERMINAL_HOOK_TOKEN: token }, exposure: "direct", description: "AgentSwitch's Chat Room: talk with the other sessions in the rooms you sit in." });
+        if (now) pi.registerMcpServer!(SERVER, { command: node, args: [script], env: { AGENTSWITCH_TERMINAL_ID: id, AGENTSWITCH_TERMINAL_URL: url, AGENTSWITCH_TERMINAL_HOOK_TOKEN: token }, exposure: "direct", description: "Channel tools: talk with other sessions in your channels." });
       } catch { await sleep(4000); }
     }
   })();

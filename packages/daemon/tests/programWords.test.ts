@@ -62,7 +62,7 @@ describe("a room's message typed into a terminal, come back as its prompt", () =
     expect(typed).toHaveLength(1);
     advance(5 * 60_000);
     expect(delivery.userTyped("t1", `<some-new-wrapper>\n${typed[0]}`)).toBeNull();
-    expect(delivery.userTyped("t1", `你刚收到的：\n${typed[0]!.split("\n")[0]}`)).toContain("You sit in AgentSwitch Chat Room");
+    expect(delivery.userTyped("t1", `你刚收到的：\n${typed[0]!.split("\n")[0]}`)).toContain('You are in channel "login" (@dev)');
   });
 
   it.each(["refused", "failed"])("is not looked for when it was not given: %s", async (how) => {
@@ -70,6 +70,6 @@ describe("a room's message typed into a terminal, come back as its prompt", () =
     store.post(room.id, { from: "you", text: "@dev 看一下" });
     delivery.look();
     await settled();
-    expect(delivery.userTyped("t1", `这条怎么没到：\n${typed[0]!.split("\n")[0]}`)).toContain("You sit in AgentSwitch Chat Room");
+    expect(delivery.userTyped("t1", `这条怎么没到：\n${typed[0]!.split("\n")[0]}`)).toContain('You are in channel "login" (@dev)');
   });
 });

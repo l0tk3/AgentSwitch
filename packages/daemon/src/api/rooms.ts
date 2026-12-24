@@ -177,7 +177,7 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
 
 const Create = z.object({ name: z.string().max(MAX_NAME * 4), topic: z.string().max(MAX_TOPIC * 4).optional(), terminals: z.array(z.string().min(1).max(100)).max(16).optional() }).strict();
 // `endsAt`: the room's lifetime (rooms/lifetime.ts, user #252) — null takes it off; a time sets it (5 minutes to 30 days on).
-const Update = z.object({ name: z.string().max(MAX_NAME * 4).optional(), topic: z.string().max(MAX_TOPIC * 4).optional(), paused: z.boolean().optional(), roundsLimit: z.number().int().min(2).max(100).optional(), endsAt: z.number().int().nullable().optional(), pinned: z.boolean().optional() }).strict();
+const Update = z.object({ name: z.string().max(MAX_NAME * 4).optional(), topic: z.string().max(MAX_TOPIC * 4).optional(), paused: z.boolean().optional(), quiet: z.boolean().nullable().optional(), roundsLimit: z.number().int().min(2).max(100).optional(), endsAt: z.number().int().nullable().optional(), pinned: z.boolean().optional() }).strict();
 const ClearRoom = z.object({ after: z.number().int().min(0).optional() }).strict();
 const AddSeat = z.object({ terminal: z.string().min(1).max(100), canAdd: z.boolean().optional() }).strict();
 const SetSeat = z.object({ canAdd: z.boolean().optional(), muted: z.boolean().optional(), name: z.string().min(1).max(100).optional(), rewindSeen: z.literal(true).optional() }).strict()
@@ -267,7 +267,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     const unread = rooms.unread(room.id);
     const seats = room.seats.filter((s) => s.left === undefined);
     return {
-      ...clearedOf(room), id: room.id, name: room.name, topic: room.topic, paused: room.paused, createdAt: room.createdAt,
+      ...clearedOf(room), id: room.id, name: room.name, topic: room.topic, paused: room.paused, ...(room.quiet === undefined ? {} : { quiet: room.quiet }), createdAt: room.createdAt,
       ...(room.desk ? { desk: true } : {}),
       ...(room.byDesk ? { byDesk: true } : {}),
       ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }),
@@ -294,7 +294,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   };
 
   const whole = (room: Room, messages: readonly Message[]) => ({
-    room: { id: room.id, name: room.name, topic: room.topic, paused: room.paused, ...(room.desk ? { desk: true } : {}), ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }), createdAt: room.createdAt, createdBy: room.createdBy, lastSeq: room.lastSeq, readSeq: room.readSeq, ...clearedOf(room), rounds: roundsOf(room), roundsLimit: room.roundsLimit },
+    room: { id: room.id, name: room.name, topic: room.topic, paused: room.paused, ...(room.quiet === undefined ? {} : { quiet: room.quiet }), ...(room.desk ? { desk: true } : {}), ...(room.endsAt === undefined ? {} : { endsAt: room.endsAt }), createdAt: room.createdAt, createdBy: room.createdBy, lastSeq: room.lastSeq, readSeq: room.readSeq, ...clearedOf(room), rounds: roundsOf(room), roundsLimit: room.roundsLimit },
     seats: seatsOf(room), messages, topics: rooms.topicsOf(room.id), threads: rooms.threadsOf(room.id), receipts: room.receipts, stage: room.stage ?? [], notes: room.notes, folder: rooms.folder(room.id), tasks: room.tasks, taskStats: room.taskStats, claims: rooms.claims(room.id), reads: room.reads,
   });
 
@@ -356,11 +356,12 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   app.get("/rooms/settings", (c) => (deps.roomSettings ? c.json(deps.roomSettings.get()) : c.json({ error: "not available" }, 503)));
   app.put("/rooms/settings", async (c) => {
     if (!deps.roomSettings) return c.json({ error: "not available" }, 503);
-    const body = await parseBody(c, z.object({ safeguardRewind: z.enum(SAFEGUARD_REWIND).optional(), holdForDraft: z.boolean().optional() }).strict()
-      .refine((b) => b.safeguardRewind !== undefined || b.holdForDraft !== undefined, "nothing to change"));
+    const body = await parseBody(c, z.object({ safeguardRewind: z.enum(SAFEGUARD_REWIND).optional(), holdForDraft: z.boolean().optional(), quietMentions: z.boolean().optional() }).strict()
+      .refine((b) => b.safeguardRewind !== undefined || b.holdForDraft !== undefined || b.quietMentions !== undefined, "nothing to change"));
     if (!body.ok) return c.json({ error: body.error }, 400);
     return c.json(deps.roomSettings.set({ ...(body.data.safeguardRewind === undefined ? {} : { safeguardRewind: body.data.safeguardRewind }),
-      ...(body.data.holdForDraft === undefined ? {} : { holdForDraft: body.data.holdForDraft }) }));
+      ...(body.data.holdForDraft === undefined ? {} : { holdForDraft: body.data.holdForDraft }),
+      ...(body.data.quietMentions === undefined ? {} : { quietMentions: body.data.quietMentions }) }));
   });
 
   app.post("/rooms", async (c) => {
@@ -643,7 +644,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         const left = o.endsAt - Date.now();
         if (left < LIFETIME_MIN_MS - 60_000 || left > LIFETIME_MAX_MS + 60_000) return c.json({ error: "自动解散的时间要在 5 分钟到 30 天之后。" }, 400);
       }
-      const room = rooms.update(c.req.param("id"), { ...(o.name === undefined ? {} : { name: o.name }), ...(o.topic === undefined ? {} : { topic: o.topic }), ...(o.paused === undefined ? {} : { paused: o.paused }), ...(o.roundsLimit === undefined ? {} : { roundsLimit: o.roundsLimit }), ...(o.endsAt === undefined ? {} : { endsAt: o.endsAt }), ...(o.pinned === undefined ? {} : { pinned: o.pinned }) });
+      const room = rooms.update(c.req.param("id"), { ...(o.name === undefined ? {} : { name: o.name }), ...(o.topic === undefined ? {} : { topic: o.topic }), ...(o.paused === undefined ? {} : { paused: o.paused }), ...(o.quiet === undefined ? {} : { quiet: o.quiet }), ...(o.roundsLimit === undefined ? {} : { roundsLimit: o.roundsLimit }), ...(o.endsAt === undefined ? {} : { endsAt: o.endsAt }), ...(o.pinned === undefined ? {} : { pinned: o.pinned }) });
       deps.roomsChanged?.(room.id);
       return c.json({ room: summary(room) });
     } catch (err) { return refused(c, err); }

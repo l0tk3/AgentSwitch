@@ -23,7 +23,7 @@ describe("what a session said in its terminal after the room woke it (user #586:
     const { store, room, delivery } = made();
     store.post(room.id, { from: "you", text: "@web 登录为什么失败" });
     const given = delivery.atTurnEnd("t1");
-    expect(given).toContain("Answer in the room, not the terminal");
+    expect(given).toContain("use room_post (@ recipients), not the terminal");
     const m = delivery.turnSaid("t1", "回调地址写错了，\n已改好。");
     expect(m).toMatchObject({ from: "web", to: ["you"], replyTo: 1, relayed: true, text: "回调地址写错了，\n已改好。" });
     // Read back as it was written.

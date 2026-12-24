@@ -24,7 +24,7 @@ const token = process.env.AGENTSWITCH_TERMINAL_HOOK_TOKEN ?? "";
 
 type Rpc = { readonly jsonrpc?: string; readonly id?: string | number; readonly method?: string; readonly params?: Record<string, unknown> };
 
-const AWAY = "AgentSwitch's Chat Room did not answer (its service may be restarting). Try again in a moment.";
+const AWAY = "Channel service did not answer (it may be restarting). Try again in a moment.";
 /** A watch is held by the service for minutes; a call is answered at once. */
 const WATCH_WAIT_MS = 7 * 60_000, CALL_WAIT_MS = 60_000, RETRY_MS = 4000;
 /** A service that does not know this terminal (yet: it is starting again and has not taken its terminals up) is asked
@@ -183,7 +183,7 @@ async function answer(m: Rpc): Promise<void> {
       return;
     }
     case "tools/call": {
-      if (outside) { reply({ content: [{ type: "text", text: "AgentSwitch's Chat Room is there only in an AgentSwitch terminal." }], isError: true }); return; }
+      if (outside) { reply({ content: [{ type: "text", text: "Channel tools are only available inside a managed terminal." }], isError: true }); return; }
       const name = String(m.params?.name ?? "");
       const had = browserLink ? await browserLink.catch(() => null) : null;
       if (had && had !== "none" && had.tools.some((t) => t.name === name)) {
@@ -194,7 +194,7 @@ async function answer(m: Rpc): Promise<void> {
       }
       try {
         const res = await ask({ op: "call", name, args: m.params?.arguments && typeof m.params.arguments === "object" ? m.params.arguments : {} }, CALL_WAIT_MS);
-        if (res.status !== 200) { reply({ content: [{ type: "text", text: typeof res.body.error === "string" ? `AgentSwitch's Chat Room: ${res.body.error}` : AWAY }], isError: true }); return; }
+        if (res.status !== 200) { reply({ content: [{ type: "text", text: typeof res.body.error === "string" ? `Channel: ${res.body.error}` : AWAY }], isError: true }); return; }
         reply({ content: [{ type: "text", text: String(res.body.text ?? "") }], ...(res.body.isError === true ? { isError: true } : {}) });
       } catch { reply({ content: [{ type: "text", text: AWAY }], isError: true }); }
       return;
@@ -208,7 +208,7 @@ async function answer(m: Rpc): Promise<void> {
  *  Antigravity's mcp_config.json: neither takes a server for one start), a start outside an AgentSwitch terminal has
  *  a server with no tools instead of one that fails. */
 const outside = !url || !id || !token;
-if (outside && !process.argv.includes("--quiet-outside")) { process.stderr.write("AgentSwitch's Chatroom Kit runs inside an AgentSwitch terminal.\n"); process.exit(1); }
+if (outside && !process.argv.includes("--quiet-outside")) { process.stderr.write("Channel tools run inside a managed terminal.\n"); process.exit(1); }
 const lines = createInterface({ input: process.stdin });
 lines.on("line", (line) => {
   if (!line.trim()) return;

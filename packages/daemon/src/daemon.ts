@@ -505,7 +505,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // it — not only once its Kit has spoken since this service started (user #878: across an update the Kit's server of
   // a resting session had stopped asking, and it was never woken again).
   const roomDelivery: RoomDelivery = new RoomDelivery({ store: rooms, seat: (terminal) => roomSeat(terminal), home: homedir(), push: (terminal, text) => roomSay(terminal, text), poke: (terminal, text) => roomPoke(terminal, text), aside: (terminal, question) => roomAside(terminal, question),
-    settle: (terminal) => roomSettle(terminal) });
+    settle: (terminal) => roomSettle(terminal), quietMentions: () => roomSettings.get().quietMentions });
   let roomAsk: Ask | null = null;
   // The new dispatch (api/dispatchDesk.ts): a session at the 调度台 room; it may start more sessions than an admin.
   const dispatchDesk = new DispatchDesk({ home: cfg.home, rooms, ask: (method, path, body) => (roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } })), changed: () => roomDelivery.look() });

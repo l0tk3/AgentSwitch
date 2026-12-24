@@ -51,7 +51,7 @@ const ROOM_ARG = { type: "string", description: "Room name or id; only if you si
 const TOOLS: readonly KitTool[] = [
   {
     name: "room_post",
-    description: `Post in an AgentSwitch Chat Room; the user reads it too. @name (or \`to\`) wakes those members; no @ wakes nobody. At most ${MAX_SESSION_TEXT} chars: the conclusion, what you need, paths; longer goes in a shared-folder file (room_info files). \`topic\` n: in #n's topic (its people only; \`also_room\`: the room too). No credentials or the user's private matters.`,
+    description: `Post in a channel (user sees it too). @name or \`to\` wakes members; no @ wakes nobody. Max ${MAX_SESSION_TEXT} chars (longer → shared folder via room_info files). \`topic\` n: post in topic #n (\`also_room\`: main channel too). No credentials or private data.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -525,7 +525,7 @@ export class RoomKit {
         const now = this.o.store.rename(room.id, seat.handle, target.handle, typeof args.name === "string" ? args.name : "");
         this.o.changed?.(room.id);
         const who = target === seat ? "You are" : `@${was} is`;
-        return now.handle === was ? `${who} @${was} already.` : `${who} @${now.handle} in "${room.name}" now (was @${was}; that name still reaches ${target === seat ? "you" : "it"}). A room's nickname only: ${target === seat ? "your session's own name in AgentSwitch is unchanged (room_update session_rename changes that)" : "its session's own name is unchanged"}.`;
+        return now.handle === was ? `${who} @${was} already.` : `${who} @${now.handle} in "${room.name}" now (was @${was}; that name still reaches ${target === seat ? "you" : "it"}). A channel nickname only: ${target === seat ? "your session's own name is unchanged (room_update session_rename changes that)" : "its session's own name is unchanged"}.`;
       }
       case "close_topic": {
         const asked = int(args.topic);
@@ -545,7 +545,7 @@ export class RoomKit {
         const org = this.o.org?.();
         if (!org) throw new RoomError(409, "Sessions can not be renamed from here on this service.");
         await org.rename(terminal, wanted);
-        return `This session is called "${wanted}" in AgentSwitch now. Your @name in the room is still @${seat.handle} (room_update rename changes that).`;
+        return `This session is called "${wanted}" now. Your @name in the channel is still @${seat.handle} (room_update rename changes that).`;
       }
       case "avatar": {
         const change: { pixel?: PixelAvatar; classic?: ClassicAvatar } = {};
@@ -707,7 +707,7 @@ export class RoomKit {
     }
     if (!agent || !cwd) throw new RoomError(400, "room_admin add needs `terminal` (a running session), or `agent` and `cwd` (a new session; with `resume` an existing one).");
     if (this.o.protected && (isProtected(cwd, cwd, this.o.protected) || isReadDenied(cwd, cwd, this.o.protected))) {
-      throw new RoomError(403, "That folder holds AgentSwitch's own data or credentials: a session can not be started there.");
+      throw new RoomError(403, "That folder holds protected application data or credentials: a session can not be started there.");
     }
     const limit = this.o.startLimit?.(terminal) ?? null;
     if (limit !== null) {
@@ -989,7 +989,7 @@ export class RoomKit {
       const folder = this.o.store.folderPath(room.id);
       for (const f of files) {
         if (isRoomAttachmentDenied(f, folder, this.o.protected)) {
-          throw new RoomError(403, "That path holds AgentSwitch's own data or credentials and cannot be attached.");
+          throw new RoomError(403, "That path holds protected application data or credentials and cannot be attached.");
         }
       }
     }

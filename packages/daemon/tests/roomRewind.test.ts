@@ -453,26 +453,28 @@ describe("when a flagged member goes back (user #2286)", () => {
     const app = new Hono();
     mountRooms(app, { rooms: new RoomStore(home), roomSettings: new RoomSettings(home) } as unknown as ApiDeps);
     const put = (body: unknown) => app.request("/rooms/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    expect(await (await app.request("/rooms/settings")).json()).toEqual({ safeguardRewind: "stop", holdForDraft: true });
+    expect(await (await app.request("/rooms/settings")).json()).toEqual({ safeguardRewind: "stop", holdForDraft: true, quietMentions: false });
     const set = await put({ safeguardRewind: "fallback" });
-    expect([set.status, await set.json()]).toEqual([200, { safeguardRewind: "fallback", holdForDraft: true }]);
-    expect(new RoomSettings(home).get()).toEqual({ safeguardRewind: "fallback", holdForDraft: true });
-    expect(JSON.parse(readFileSync(join(home, "room-settings.json"), "utf8"))).toEqual({ safeguardRewind: "fallback", holdForDraft: true });
+    expect([set.status, await set.json()]).toEqual([200, { safeguardRewind: "fallback", holdForDraft: true, quietMentions: false }]);
+    expect(new RoomSettings(home).get()).toEqual({ safeguardRewind: "fallback", holdForDraft: true, quietMentions: false });
+    expect(JSON.parse(readFileSync(join(home, "room-settings.json"), "utf8"))).toEqual({ safeguardRewind: "fallback", holdForDraft: true, quietMentions: false });
     expect((await put({ safeguardRewind: "never" })).status).toBe(400);
     expect((await put({ safeguardRewind: "stop", more: 1 })).status).toBe(400);
     expect((await put({ safeguardRewind: "stop" })).status).toBe(200);
     expect(new RoomSettings(home).get().safeguardRewind).toBe("stop");
     // Whether a draft holds a message (user #4150): a change of one leaves the other as it is, and is kept.
     await put({ safeguardRewind: "fallback" });
-    expect(await (await put({ holdForDraft: false })).json()).toEqual({ safeguardRewind: "fallback", holdForDraft: false });
-    expect(await (await put({ safeguardRewind: "stop" })).json()).toEqual({ safeguardRewind: "stop", holdForDraft: false });
-    expect(new RoomSettings(home).get()).toEqual({ safeguardRewind: "stop", holdForDraft: false });
+    expect(await (await put({ holdForDraft: false })).json()).toEqual({ safeguardRewind: "fallback", holdForDraft: false, quietMentions: false });
+    expect(await (await put({ quietMentions: true })).json()).toEqual({ safeguardRewind: "fallback", holdForDraft: false, quietMentions: true });
+    expect(await (await put({ safeguardRewind: "stop" })).json()).toEqual({ safeguardRewind: "stop", holdForDraft: false, quietMentions: true });
+    expect(new RoomSettings(home).get()).toEqual({ safeguardRewind: "stop", holdForDraft: false, quietMentions: true });
     expect((await put({ holdForDraft: "no" })).status).toBe(400);
+    expect((await put({ quietMentions: "yes" })).status).toBe(400);
     expect((await put({})).status).toBe(400);
     // A file that holds no object is as none set (review #2295).
     for (const bad of ["null", "[]", "3", "{"]) {
       writeFileSync(join(home, "room-settings.json"), bad);
-      expect(new RoomSettings(home).get()).toEqual({ safeguardRewind: "stop", holdForDraft: true });
+      expect(new RoomSettings(home).get()).toEqual({ safeguardRewind: "stop", holdForDraft: true, quietMentions: false });
     }
   });
 });
