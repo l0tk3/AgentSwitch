@@ -9,6 +9,8 @@ final class EditorLinkTests: XCTestCase {
                        "vscode://file/Users/me/work/app")
         XCTAssertEqual(EditorLink.url(editor: .cursor, path: "/Users/me/work/app", remote: false, sshHost: "ignored")?.absoluteString,
                        "cursor://file/Users/me/work/app")
+        XCTAssertEqual(EditorLink.url(editor: .antigravity, path: "/Users/me/work/app", remote: false, sshHost: nil)?.absoluteString,
+                       "antigravity://file/Users/me/work/app")
     }
 
     func testAFolderOnAnotherNodeOpensOverSSHByItsHost() {
@@ -16,6 +18,8 @@ final class EditorLinkTests: XCTestCase {
                        "vscode://vscode-remote/ssh-remote+dellarch/home/me/work/app")
         XCTAssertEqual(EditorLink.url(editor: .windsurf, path: "/srv/x", remote: true, sshHost: " me@10.0.0.2 ")?.absoluteString,
                        "windsurf://vscode-remote/ssh-remote+me@10.0.0.2/srv/x")
+        XCTAssertEqual(EditorLink.url(editor: .antigravity, path: "/home/me/work/app", remote: true, sshHost: "dellarch")?.absoluteString,
+                       "antigravity://vscode-remote/ssh-remote+dellarch/home/me/work/app")
     }
 
     func testAnotherNodeWithoutAValidHostHasNoLink() {
@@ -46,6 +50,9 @@ final class EditorLinkTests: XCTestCase {
         XCTAssertEqual(CodeEditor.load(defaults), .vscode)
         defaults.set("cursor", forKey: CodeEditor.key)
         XCTAssertEqual(CodeEditor.load(defaults), .cursor)
+        defaults.set("antigravity", forKey: CodeEditor.key)
+        XCTAssertEqual(CodeEditor.load(defaults), .antigravity)
+        XCTAssertEqual([CodeEditor.antigravity.label, CodeEditor.antigravity.short], ["Antigravity", "Antigravity"])
         defaults.set("emacs", forKey: CodeEditor.key)
         XCTAssertEqual(CodeEditor.load(defaults), .vscode)
     }

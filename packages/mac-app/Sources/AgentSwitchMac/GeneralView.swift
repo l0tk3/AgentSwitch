@@ -193,11 +193,11 @@ struct TerminalsSettingsView: View {
         Form {
             Section {
                 if look.isClassic {
-                    Picker("Open Folders In", selection: $editor) {
+                    Picker("External Editor", selection: $editor) {
                         ForEach(CodeEditor.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
                     }
                 } else {
-                    LabeledContent("Open Folders In") {
+                    LabeledContent("External Editor") {
                         PixelDropdownMenu(
                             options: CodeEditor.allCases.map { ($0.label, $0.rawValue) },
                             selection: $editor,

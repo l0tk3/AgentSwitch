@@ -5,7 +5,7 @@ import Foundation
 /// of its forks: they take the same `<scheme>://file/<path>` and `<scheme>://vscode-remote/ssh-remote+<host>/<path>`
 /// links, the second with their own Remote - SSH.
 public enum CodeEditor: String, CaseIterable, Sendable {
-    case vscode, cursor, windsurf, vscodium
+    case vscode, cursor, windsurf, vscodium, antigravity
 
     /// Where the choice is kept (this Mac's own defaults).
     public static let key = "terminal.editor"
@@ -16,6 +16,7 @@ public enum CodeEditor: String, CaseIterable, Sendable {
         case .cursor: "Cursor"
         case .windsurf: "Windsurf"
         case .vscodium: "VSCodium"
+        case .antigravity: "Antigravity"
         }
     }
 
