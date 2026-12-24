@@ -29,6 +29,25 @@ final class CertificatePinTests: XCTestCase {
         XCTAssertEqual(CertificatePin.evaluate(trust: t, pinned: fixtureFingerprint), .accept)
         XCTAssertEqual(CertificatePin.evaluate(trust: t, pinned: String(repeating: "a", count: 64)), .reject(seen: fixtureFingerprint))
     }
+
+    func testPinnedTrustDelegateRefusesHTTPRedirect() throws {
+        let delegate = PinnedTrustDelegate(fingerprint: fixtureFingerprint)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let original = URLRequest(url: try XCTUnwrap(URL(string: "https://127.0.0.1:4713/me")))
+        let next = URLRequest(url: try XCTUnwrap(URL(string: "https://evil.example/steal")))
+        let response = try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(original.url), statusCode: 302, httpVersion: "HTTP/1.1",
+                                                     headerFields: ["Location": "https://evil.example/steal"]))
+        let task = session.dataTask(with: original)
+        let exp = expectation(description: "redirect callback invoked")
+        let forwarded = LockedBox<URLRequest?>(next)
+        delegate.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: next) { chosen in
+            forwarded.withLock { $0 = chosen }
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1)
+        XCTAssertNil(forwarded.withLock { $0 }, "PinnedTrustDelegate must disable automatic HTTP redirects")
+    }
 }
 
 #if os(macOS)
@@ -47,20 +66,42 @@ final class PinnedTransportTLSTests: XCTestCase {
 
     private static let serverScript = #"""
     import http.server, ssl, sys
+    leaked = []
     class H(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/healthz":
-                code, body = 200, b'{"ok":true}'
-            elif self.path == "/me":
-                ok = self.headers.get("Authorization") == "Bearer good"
-                code, body = (200, b'{"deviceId":"d1"}') if ok else (401, b'{"error":"unauthorized"}')
-            else:
-                code, body = 404, b'{"error":"not found"}'
+        def _reply(self, code, body, headers=None):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
+        def do_GET(self):
+            if self.path == "/healthz":
+                self._reply(200, b'{"ok":true}')
+            elif self.path == "/me":
+                ok = self.headers.get("Authorization") == "Bearer good"
+                self._reply(*( (200, b'{"deviceId":"d1"}') if ok else (401, b'{"error":"unauthorized"}') ))
+            elif self.path == "/redirect":
+                self._reply(302, b'{"moved":true}', {"Location": "/leaked"})
+            elif self.path == "/leaked":
+                leaked.append(self.headers.get("Authorization") or "")
+                self._reply(200, b'{"leaked":true}')
+            elif self.path == "/leaked-count":
+                self._reply(200, ('{"count":' + str(len(leaked)) + '}').encode())
+            else:
+                self._reply(404, b'{"error":"not found"}')
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or "0")
+            if n > 0:
+                self.rfile.read(n)
+            if self.path == "/redirect":
+                self._reply(307, b'{"moved":true}', {"Location": "/leaked"})
+            elif self.path == "/leaked":
+                leaked.append(self.headers.get("Authorization") or "")
+                self._reply(200, b'{"leaked":true}')
+            else:
+                self._reply(404, b'{"error":"not found"}')
         def log_message(self, *args):
             pass
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
@@ -126,6 +167,36 @@ final class PinnedTransportTLSTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? APIError, .pinMismatch(seen: fp))
         }
+    }
+
+    func testPinnedTransportDoesNotFollowHTTPRedirects() async throws {
+        let (endpoint, fp) = try startServer()
+        let transport = PinnedSessionTransport(fingerprint: fp)
+
+        // 1) send() receives 302 directly without following Location: /leaked
+        var getReq = URLRequest(url: endpoint.url(["redirect"]))
+        getReq.setValue("Bearer good", forHTTPHeaderField: "Authorization")
+        let (_, getResp) = try await transport.send(getReq)
+        XCTAssertEqual(getResp.statusCode, 302)
+
+        // 2) upload() (with per-task UploadProgress delegate) receives 307 directly without following
+        let file = try XCTUnwrap(dir).appendingPathComponent("payload.bin")
+        try Data("hello".utf8).write(to: file)
+        var postReq = URLRequest(url: endpoint.url(["redirect"]))
+        postReq.httpMethod = "POST"
+        postReq.setValue("Bearer good", forHTTPHeaderField: "Authorization")
+        let (_, postResp) = try await transport.upload(postReq, fromFile: file) { _ in }
+        XCTAssertEqual(postResp.statusCode, 307)
+
+        // 3) stream() receives 302 directly without following
+        let (streamResp, stream) = try await transport.stream(getReq)
+        XCTAssertEqual(streamResp.statusCode, 302)
+        for try await _ in stream {}
+
+        // Confirm /leaked was never hit by any of the three calls
+        let (countData, _) = try await transport.send(URLRequest(url: endpoint.url(["leaked-count"])))
+        struct LeakedCount: Decodable { let count: Int }
+        XCTAssertEqual(try JSONDecoder().decode(LeakedCount.self, from: countData).count, 0)
     }
 }
 #endif

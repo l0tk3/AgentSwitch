@@ -208,4 +208,10 @@ private final class UploadProgress: NSObject, URLSessionTaskDelegate, @unchecked
         guard totalBytesExpectedToSend > 0 else { return }
         progress(min(1, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
     }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
 }

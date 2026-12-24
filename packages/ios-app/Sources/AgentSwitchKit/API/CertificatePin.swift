@@ -44,10 +44,11 @@ public enum CertificatePin {
     }
 }
 
-/// URLSession delegate that accepts a server only when its leaf certificate matches the paired fingerprint.
+/// URLSession delegate that accepts a server only when its leaf certificate matches the paired fingerprint, and
+/// refuses automatic HTTP redirects so a 3xx can never silently replay bearer credentials or jump hosts/schemes.
 /// Every other challenge gets default handling; a mismatch cancels the connection and is remembered per host so the
 /// transport can report it as a pin failure rather than a generic network error.
-public final class PinnedTrustDelegate: NSObject, URLSessionDelegate, Sendable {
+public final class PinnedTrustDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     public let fingerprint: String
     private let mismatches = LockedBox<[String: String]>([:])
 
@@ -70,6 +71,12 @@ public final class PinnedTrustDelegate: NSObject, URLSessionDelegate, Sendable {
             mismatches.withLock { $0[host] = seen ?? "" }
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask,
+                           willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                           completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
     /// The fingerprint a host presented on its last rejected handshake, cleared on read.
