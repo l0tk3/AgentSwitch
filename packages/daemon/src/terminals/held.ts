@@ -9,7 +9,7 @@
  *  own memory (one terminal's runaway job is the only one the kernel's OOM killer takes). */
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { constants } from "node:os";
 import { dirname, join } from "node:path";
@@ -47,11 +47,17 @@ export type HoldPlace = { readonly socket: string; readonly token: string };
 
 export type HeldExit = { readonly exitCode: number; readonly signal: number };
 
+/** macOS launchd-managed spawner (`pty-hold --spawner <socket> <tokenFile>`, #5471): launches `pty-hold` outside
+ *  AgentSwitch.app's kernel coalition so updates/quits never leave a macOS 27 "Running in Background" ghost Dock icon. */
+export type HoldSpawner = { readonly socket: string; readonly tokenFile: string };
+
 /** How holders are started on this machine. */
 export type Holding = {
   readonly binary: string;
   /** systemd-run's scope (Linux under systemd); false: started detached, in a session of its own. */
   readonly scope: boolean;
+  /** Optional launchd-managed spawner socket + token file (`AGENTSWITCH_PTY_SPAWNER` / `AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE`). */
+  readonly spawner?: HoldSpawner;
   readonly ringBytes: number;
 };
 
@@ -61,7 +67,10 @@ export function holding(o: { binary?: string; ringBytes: number; env?: NodeJS.Pr
   if (!existsSync(binary)) return null;
   const env = o.env ?? process.env;
   const scope = process.platform === "linux" && Boolean(env.XDG_RUNTIME_DIR) && spawnSync("systemd-run", ["--user", "--version"], { stdio: "ignore", env }).status === 0;
-  return { binary, scope, ringBytes: o.ringBytes };
+  const spawnerSock = env.AGENTSWITCH_PTY_SPAWNER?.trim();
+  const spawnerTokenFile = env.AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE?.trim();
+  const spawner = spawnerSock && spawnerTokenFile ? { socket: spawnerSock, tokenFile: spawnerTokenFile } : undefined;
+  return { binary, scope, ...(spawner ? { spawner } : {}), ringBytes: o.ringBytes };
 }
 
 /** The spec on the holder's stdin: fields ended by NUL (pty-hold.c). */
@@ -300,9 +309,69 @@ export function attachHeld(place: HoldPlace, from = 0): Promise<HeldPty> {
   });
 }
 
+class SpawnerUnavailable extends Error {}
+
+/** Asks the launchd-managed `pty-hold --spawner` service to spawn `pty-hold <holdSocket>` outside the app's coalition (#5471).
+ *  Throws `SpawnerUnavailable` if the spawner cannot be reached so `startHeld` can fall back cleanly to direct spawn. */
+function spawnViaSpawner(spawner: HoldSpawner, holdSocket: string, rawSpec: Buffer): Promise<string> {
+  if (Buffer.byteLength(spawner.socket) > MAX_SOCKET_PATH) return Promise.reject(new SpawnerUnavailable("spawner socket path too long"));
+  let token: string;
+  try {
+    token = readFileSync(spawner.tokenFile, "utf8").replace(/[\r\n]+$/, "");
+  } catch (err) {
+    return Promise.reject(new SpawnerUnavailable(`spawner token unreadable: ${(err as Error).message}`));
+  }
+  if (!token || token.includes("\0")) return Promise.reject(new SpawnerUnavailable("spawner token invalid"));
+  const payload = Buffer.concat([Buffer.from(`${token}\0${holdSocket}\0`, "utf8"), rawSpec]);
+  const hdr = Buffer.alloc(4);
+  hdr.writeUInt32BE(payload.length, 0);
+  return new Promise((resolve, reject) => {
+    const sock = createConnection(spawner.socket);
+    let connected = false;
+    let out = "";
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      fn();
+    };
+    const timer = setTimeout(() => done(() => reject(new HoldError("the holder spawner did not answer"))), START_TIMEOUT_MS);
+    timer.unref();
+    sock.on("connect", () => {
+      connected = true;
+      sock.write(hdr);
+      sock.write(payload);
+    });
+    sock.on("data", (d: Buffer) => {
+      out += d.toString("utf8");
+      const nl = out.indexOf("\n");
+      if (nl >= 0) done(() => resolve(out.slice(0, nl)));
+    });
+    sock.on("error", (err: NodeJS.ErrnoException) => {
+      done(() => reject(!connected ? new SpawnerUnavailable(`cannot reach spawner: ${err.message}`) : new HoldError(`spawner error: ${err.message}`)));
+    });
+    sock.on("close", () => {
+      if (!settled) done(() => reject(new HoldError("the holder spawner closed without answering")));
+    });
+  });
+}
+
 /** Starts a holder for `spec` at `place` and connects. Rejects with the holder's reason when the program cannot start. */
 export async function startHeld(h: Holding, place: HoldPlace, spec: HeldSpec, unit: string): Promise<HeldPty> {
   if (Buffer.byteLength(place.socket) > MAX_SOCKET_PATH) throw new HoldError(`the holder's socket path is too long: ${place.socket}`);
+  const rawSpec = specBytes(place.token, spec);
+  if (h.spawner) {
+    try {
+      const said = await spawnViaSpawner(h.spawner, place.socket, rawSpec);
+      if (!said.startsWith("ready ")) throw new HoldError(said.replace(/^error /, ""));
+      return attachHeld(place, 0);
+    } catch (err) {
+      if (!(err instanceof SpawnerUnavailable)) throw err;
+      console.error(`terminals: holder spawner unavailable (${err.message}); falling back to direct spawn`);
+    }
+  }
   const [cmd, args] = h.scope
     ? ["systemd-run", ["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, `--slice=${SLICE}`, "--", h.binary, place.socket]] as const
     : [h.binary, [place.socket]] as const;
@@ -320,7 +389,7 @@ export async function startHeld(h: Holding, place: HoldPlace, spec: HeldSpec, un
     // (`close`, not `exit`: what it said last may be read only after its exit is known, and the reason would be lost.)
     child.on("close", (code) => { if (!out.includes("\n")) { clearTimeout(timer); reject(new HoldError(`the holder did not start (${code}): ${err.trim()}`)); } });
     child.stdin!.on("error", () => undefined);
-    child.stdin!.end(specBytes(place.token, spec));
+    child.stdin!.end(rawSpec);
   });
   // The holder lives on its own: this process neither waits for it nor keeps its pipes.
   child.stdout!.destroy(); child.stderr!.destroy();

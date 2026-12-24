@@ -28,6 +28,7 @@
 
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#include <mach-o/dyld.h>
 #include <util.h>
 #else
 #define _GNU_SOURCE
@@ -35,6 +36,7 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -49,6 +51,10 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #define VERSION 1
 #define MAGIC "agentswitch-pty-hold 1"
@@ -392,8 +398,306 @@ static void exec_with_path(const char *file, char *const argv[], char *const env
   errno = saved;
 }
 
+/* ---- spawner mode (`pty-hold --spawner <socket> <token_file>`, #5471)
+ * Runs under launchd on macOS outside AgentSwitch.app's Mach coalition so updating or quitting the app never leaves a
+ * macOS 27 "Running in Background" ghost Dock icon whose termination kills kept sessions. Each authenticated request
+ * double-forks this same binary as `pty-hold <hold_sock>` so holders inherit launchd's coalition and survive restarts
+ * of both AgentSwitch.app and the spawner itself. */
+
+static volatile sig_atomic_t spawner_stop = 0;
+static void on_spawner_term(int sig) { (void)sig; spawner_stop = 1; }
+
+static int resolve_self_exe(const char *argv0, char *out, size_t out_sz) {
+  char raw[PATH_MAX];
+#if defined(__APPLE__)
+  uint32_t sz = (uint32_t)sizeof raw;
+  if (_NSGetExecutablePath(raw, &sz) == 0 && realpath(raw, out) != NULL) return 0;
+#else
+  ssize_t n = readlink("/proc/self/exe", raw, sizeof raw - 1);
+  if (n > 0) {
+    raw[n] = '\0';
+    if (realpath(raw, out) != NULL) return 0;
+  }
+#endif
+  if (argv0 && realpath(argv0, out) != NULL) return 0;
+  if (argv0 && strlen(argv0) < out_sz) { strcpy(out, argv0); return 0; }
+  return -1;
+}
+
+static int read_spawner_token(const char *path, char *out, size_t out_sz) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return -1;
+  struct stat st;
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) { close(fd); return -1; }
+  size_t len = 0;
+  for (;;) {
+    ssize_t r = read(fd, out + len, out_sz - 1 - len);
+    if (r < 0) { if (errno == EINTR) continue; close(fd); return -1; }
+    if (r == 0) break;
+    len += (size_t)r;
+    if (len >= out_sz - 1) { close(fd); return -1; }
+  }
+  close(fd);
+  while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) len--;
+  out[len] = '\0';
+  if (len == 0 || memchr(out, '\0', len) != NULL) return -1;
+  return 0;
+}
+
+static int peer_same_uid(int fd) {
+#if defined(__APPLE__)
+  uid_t euid = (uid_t)-1;
+  gid_t egid = (gid_t)-1;
+  return getpeereid(fd, &euid, &egid) == 0 && euid == geteuid();
+#elif defined(SO_PEERCRED)
+  struct ucred cr;
+  socklen_t len = sizeof cr;
+  return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) == 0 && cr.uid == geteuid();
+#else
+  (void)fd;
+  return 1;
+#endif
+}
+
+static int read_exact_deadline(int fd, unsigned char *dst, size_t n, long long deadline) {
+  size_t got = 0;
+  while (got < n) {
+    long long rem = deadline - now_ms();
+    if (rem <= 0) return -1;
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    int pr = poll(&p, 1, (int)(rem > 1000 ? 1000 : rem));
+    if (pr < 0) { if (errno == EINTR) { if (spawner_stop) return -1; continue; } return -1; }
+    if (pr == 0) continue;
+    ssize_t r = read(fd, dst + got, n - got);
+    if (r < 0) { if (errno == EINTR || errno == EAGAIN) continue; return -1; }
+    if (r == 0) return -1;
+    got += (size_t)r;
+  }
+  return 0;
+}
+
+static void write_reply_line(int fd, const char *line) {
+  size_t len = strlen(line), off = 0;
+  long long deadline = now_ms() + 2000;
+  while (off < len) {
+    long long rem = deadline - now_ms();
+    if (rem <= 0) return;
+    struct pollfd p = { .fd = fd, .events = POLLOUT };
+    int pr = poll(&p, 1, (int)rem);
+    if (pr <= 0) { if (pr < 0 && errno == EINTR) continue; return; }
+    ssize_t w = write(fd, line + off, len - off);
+    if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; return; }
+    off += (size_t)w;
+  }
+}
+
+static void handle_spawner_client(int fd, const char *self_exe, const char *spawner_token) {
+  if (!peer_same_uid(fd)) { write_reply_line(fd, "error wrong user\n"); return; }
+  nonblock(fd);
+  long long req_deadline = now_ms() + 5000;
+  unsigned char hdr[4];
+  if (read_exact_deadline(fd, hdr, sizeof hdr, req_deadline) < 0) { write_reply_line(fd, "error bad request\n"); return; }
+  uint32_t payload_len = get32(hdr);
+  if (payload_len < 4 || payload_len > MAX_SPEC + 512) { write_reply_line(fd, "error request too large\n"); return; }
+  unsigned char *buf = malloc(payload_len);
+  if (!buf) { write_reply_line(fd, "error out of memory\n"); return; }
+  if (read_exact_deadline(fd, buf, payload_len, req_deadline) < 0) {
+    free(buf);
+    write_reply_line(fd, "error request truncated\n");
+    return;
+  }
+  /* Wire: <token>\0<hold_sock>\0<spec_bytes...> */
+  unsigned char *nul1 = memchr(buf, 0, payload_len);
+  if (!nul1) { free(buf); write_reply_line(fd, "error bad request\n"); return; }
+  size_t tok_len = (size_t)(nul1 - buf);
+  if (!same(buf, tok_len, spawner_token)) { free(buf); write_reply_line(fd, "error bad token\n"); return; }
+  unsigned char *sock_ptr = nul1 + 1;
+  size_t after_tok = payload_len - (tok_len + 1);
+  unsigned char *nul2 = memchr(sock_ptr, 0, after_tok);
+  if (!nul2) { free(buf); write_reply_line(fd, "error bad request\n"); return; }
+  size_t sock_len = (size_t)(nul2 - sock_ptr);
+  struct sockaddr_un check_un;
+  if (sock_len == 0 || sock_len >= sizeof check_un.sun_path || sock_ptr[0] != '/' ||
+      memchr(sock_ptr, '\n', sock_len) != NULL || memchr(sock_ptr, '\r', sock_len) != NULL) {
+    free(buf);
+    write_reply_line(fd, "error bad socket path\n");
+    return;
+  }
+  char hold_sock[sizeof check_un.sun_path];
+  memcpy(hold_sock, sock_ptr, sock_len);
+  hold_sock[sock_len] = '\0';
+  unsigned char *spec_ptr = nul2 + 1;
+  size_t spec_n = payload_len - (size_t)(spec_ptr - buf);
+  if (spec_n == 0 || spec_n > MAX_SPEC) { free(buf); write_reply_line(fd, "error bad spec\n"); return; }
+
+  int in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 };
+  if (pipe(in_pipe) < 0 || pipe(out_pipe) < 0) {
+    if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+    free(buf);
+    write_reply_line(fd, "error no pipe\n");
+    return;
+  }
+  cloexec(in_pipe[0]); cloexec(in_pipe[1]);
+  cloexec(out_pipe[0]); cloexec(out_pipe[1]);
+
+  pid_t p1 = fork();
+  if (p1 < 0) {
+    close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]);
+    free(buf);
+    write_reply_line(fd, "error fork failed\n");
+    return;
+  }
+  if (p1 == 0) {
+    pid_t p2 = fork();
+    if (p2 == 0) {
+      if (dup2(in_pipe[0], 0) < 0 || dup2(out_pipe[1], 1) < 0) _exit(127);
+      int dn = open("/dev/null", O_RDWR);
+      if (dn >= 0) { dup2(dn, 2); if (dn > 2) close(dn); }
+      (void)setsid();
+      signal(SIGTERM, SIG_DFL);
+      signal(SIGINT, SIG_DFL);
+      signal(SIGHUP, SIG_DFL);
+      signal(SIGPIPE, SIG_DFL);
+      execl(self_exe, self_exe, hold_sock, (char *)NULL);
+      const char *msg = "error cannot exec pty-hold\n";
+      (void)!write(1, msg, strlen(msg));
+      _exit(127);
+    }
+    _exit(p2 < 0 ? 1 : 0);
+  }
+  close(in_pipe[0]);
+  close(out_pipe[1]);
+  while (waitpid(p1, NULL, 0) < 0 && errno == EINTR) {}
+
+  int in_fd = in_pipe[1], out_fd = out_pipe[0];
+  nonblock(in_fd);
+  nonblock(out_fd);
+  size_t in_off = 0, out_len = 0;
+  char reply[512];
+  long long spawn_deadline = now_ms() + 10000;
+  int have_line = 0;
+  while (out_fd >= 0 && !have_line) {
+    long long rem = spawn_deadline - now_ms();
+    if (rem <= 0) break;
+    struct pollfd pfds[2];
+    int nf = 0, i_in = -1, i_out = -1;
+    if (in_fd >= 0) { pfds[nf] = (struct pollfd){ .fd = in_fd, .events = POLLOUT }; i_in = nf++; }
+    pfds[nf] = (struct pollfd){ .fd = out_fd, .events = POLLIN }; i_out = nf++;
+    int pr = poll(pfds, (nfds_t)nf, (int)(rem > 500 ? 500 : rem));
+    if (pr < 0) { if (errno == EINTR) continue; break; }
+    if (pr == 0) continue;
+    if (i_in >= 0 && (pfds[i_in].revents & (POLLOUT | POLLERR | POLLHUP))) {
+      ssize_t w = write(in_fd, spec_ptr + in_off, spec_n - in_off);
+      if (w > 0) {
+        in_off += (size_t)w;
+        if (in_off >= spec_n) { close(in_fd); in_fd = -1; }
+      } else if (w < 0 && errno != EAGAIN && errno != EINTR) {
+        close(in_fd); in_fd = -1;
+      }
+    }
+    if (pfds[i_out].revents & (POLLIN | POLLHUP | POLLERR)) {
+      ssize_t r = read(out_fd, reply + out_len, sizeof reply - 1 - out_len);
+      if (r > 0) {
+        out_len += (size_t)r;
+        reply[out_len] = '\0';
+        char *nl = memchr(reply, '\n', out_len);
+        if (nl) { nl[1] = '\0'; have_line = 1; break; }
+        if (out_len >= sizeof reply - 1) { reply[sizeof reply - 2] = '\n'; reply[sizeof reply - 1] = '\0'; have_line = 1; break; }
+      } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+        close(out_fd); out_fd = -1;
+      }
+    }
+  }
+  if (in_fd >= 0) close(in_fd);
+  if (out_fd >= 0) close(out_fd);
+  free(buf);
+  write_reply_line(fd, have_line ? reply : "error holder did not answer\n");
+}
+
+static int run_spawner(const char *argv0, const char *spawner_sock, const char *token_path) {
+  /* Ensure stdio fds 0..2 are occupied so listen/client/pipe fds are always >= 3 (safe for dup2 in child). */
+  for (int fd = 0; fd <= 2; fd++) {
+    if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
+      int dn = open("/dev/null", O_RDWR);
+      if (dn >= 0 && dn != fd) { dup2(dn, fd); close(dn); }
+    }
+  }
+  signal(SIGHUP, SIG_IGN);
+  signal(SIGPIPE, SIG_IGN);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_spawner_term;
+  sigaction(SIGTERM, &sa, NULL);
+  sigaction(SIGINT, &sa, NULL);
+
+  char self_exe[PATH_MAX];
+  if (resolve_self_exe(argv0, self_exe, sizeof self_exe) < 0) {
+    fprintf(stderr, "pty-hold --spawner: cannot resolve own executable\n");
+    return 1;
+  }
+  char spawner_token[257];
+  if (read_spawner_token(token_path, spawner_token, sizeof spawner_token) < 0) {
+    fprintf(stderr, "pty-hold --spawner: cannot read token file %s\n", token_path);
+    return 1;
+  }
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sun_family = AF_UNIX;
+  if (strlen(spawner_sock) >= sizeof addr.sun_path) {
+    fprintf(stderr, "pty-hold --spawner: socket path too long\n");
+    return 1;
+  }
+  strcpy(addr.sun_path, spawner_sock);
+  int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (probe >= 0 && connect(probe, (struct sockaddr *)&addr, sizeof addr) == 0) {
+    close(probe);
+    fprintf(stderr, "pty-hold --spawner: another spawner is already listening on %s\n", spawner_sock);
+    return 1;
+  }
+  if (probe >= 0) close(probe);
+  unlink(spawner_sock);
+  int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (lfd < 0) { fprintf(stderr, "pty-hold --spawner: socket failed\n"); return 1; }
+  mode_t old = umask(077);
+  if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+    umask(old); close(lfd);
+    fprintf(stderr, "pty-hold --spawner: bind failed: %s\n", strerror(errno));
+    return 1;
+  }
+  umask(old);
+  chmod(spawner_sock, 0600);
+  struct stat bound_st;
+  int have_bound = lstat(spawner_sock, &bound_st) == 0;
+  if (listen(lfd, 16) < 0) {
+    close(lfd); unlink(spawner_sock);
+    fprintf(stderr, "pty-hold --spawner: listen failed\n");
+    return 1;
+  }
+  nonblock(lfd);
+  cloexec(lfd);
+
+  while (!spawner_stop) {
+    struct pollfd p = { .fd = lfd, .events = POLLIN };
+    int pr = poll(&p, 1, 1000);
+    if (pr < 0) { if (errno == EINTR) continue; break; }
+    if (pr == 0 || !(p.revents & POLLIN)) continue;
+    int cfd = accept(lfd, NULL, NULL);
+    if (cfd < 0) continue;
+    cloexec(cfd);
+    handle_spawner_client(cfd, self_exe, spawner_token);
+    close(cfd);
+  }
+  close(lfd);
+  struct stat now_st;
+  if (have_bound && lstat(spawner_sock, &now_st) == 0 && now_st.st_dev == bound_st.st_dev && now_st.st_ino == bound_st.st_ino) {
+    unlink(spawner_sock);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
-  if (argc != 2) { fprintf(stderr, "usage: pty-hold <socket>   (the spec on stdin)\n"); return 2; }
+  if (argc == 4 && strcmp(argv[1], "--spawner") == 0) return run_spawner(argv[0], argv[2], argv[3]);
+  if (argc != 2) { fprintf(stderr, "usage: pty-hold <socket>   (the spec on stdin)\n       pty-hold --spawner <socket> <token-file>\n"); return 2; }
   sock_path = argv[1];
   signal(SIGHUP, SIG_IGN);
   signal(SIGPIPE, SIG_IGN);

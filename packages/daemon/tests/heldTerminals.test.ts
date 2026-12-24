@@ -3,12 +3,12 @@
  *  daemon does — the same terminal, its screen, its hook token, its input; output made meanwhile not lost; an end
  *  meanwhile seen; a holder that is gone forgotten. No model is called; no systemd scope is made (`scope: false`). */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { attachHeld, HoldError, specBytes, startHeld, type Holding } from "../src/terminals/held.js";
+import { attachHeld, HoldError, holding as probeHolding, specBytes, startHeld, type Holding } from "../src/terminals/held.js";
 import { endLeftHeld, goesOnWith, TerminalHost, type Launcher, type TerminalEvent, type TerminalHostOptions } from "../src/terminals/host.js";
 import { HOOK_SCRIPT } from "../src/terminals/launch.js";
 
@@ -471,4 +471,80 @@ describe.skipIf(!compiler)("the holder's own door", () => {
     expect(() => specBytes("t", { file: "a\0b", args: [], cwd: "/", env: {}, cols: 1, rows: 1, ringBytes: 4096 })).toThrow(/NUL/);
     await expect(attachHeld({ socket: `/tmp/${"x".repeat(120)}`, token: "t" })).rejects.toThrow(/too long/);
   });
+});
+
+describe.skipIf(!compiler)("pty-hold --spawner (out-of-coalition holder spawner, #5471)", () => {
+  const spawners: ChildProcess[] = [];
+  afterEach(async () => {
+    for (const sp of spawners.splice(0)) {
+      if (sp.exitCode === null && sp.signalCode === null) sp.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        if (sp.exitCode !== null || sp.signalCode !== null) { resolve(); return; }
+        sp.once("exit", () => resolve());
+        setTimeout(() => { try { sp.kill("SIGKILL"); } catch { /* gone */ } resolve(); }, 2000).unref();
+      });
+    }
+  });
+
+  it("spawns holders via authenticated spawner socket, survives spawner SIGTERM, rejects wrong tokens, and falls back when unreachable", async () => {
+    const d = mkdtempSync(join(base, "sp"));
+    const spawnerSock = join(d, "spawner.sock");
+    const tokenFile = join(d, "spawner.token");
+    writeFileSync(tokenFile, "spawner-secret-token-123456\n", { mode: 0o600 });
+
+    const sp = spawn(binary, ["--spawner", spawnerSock, tokenFile], { stdio: ["ignore", "ignore", "pipe"] });
+    spawners.push(sp);
+    await until(() => existsSync(spawnerSock));
+    expect(statSync(spawnerSock).mode & 0o777).toBe(0o600);
+
+    // `holding()` picks up AGENTSWITCH_PTY_SPAWNER & AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE from env.
+    const h = probeHolding({ binary, ringBytes: 65536, env: { AGENTSWITCH_PTY_SPAWNER: spawnerSock, AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE: tokenFile } });
+    expect(h?.spawner).toEqual({ socket: spawnerSock, tokenFile });
+
+    // Rejects wrong spawner token without falling back.
+    const badTokenFile = join(d, "bad.token");
+    writeFileSync(badTokenFile, "wrong-token\n", { mode: 0o600 });
+    await expect(startHeld({ ...h!, spawner: { socket: spawnerSock, tokenFile: badTokenFile } }, { socket: join(d, "bad.sock"), token: "t" }, {
+      file: "sh", args: ["-c", "echo hi"], cwd: tmpdir(), env: { PATH: "/usr/bin:/bin" }, cols: 80, rows: 24, ringBytes: 65536,
+    }, "unused")).rejects.toThrow(/bad token/);
+
+    // Spawns a real holder through the spawner; I/O works.
+    const place = { socket: join(d, "h1.sock"), token: "holder-token" };
+    const held = await startHeld(h!, place, {
+      file: "sh", args: ["-c", "echo ready-via-spawner; read line; echo echoed:$line; read end"], cwd: tmpdir(), env: { PATH: "/usr/bin:/bin" }, cols: 80, rows: 24, ringBytes: 65536,
+    }, "unused");
+    let out = "";
+    held.onData((chunk) => { out += chunk; });
+    await until(() => out.includes("ready-via-spawner"));
+    const childPid = held.pid;
+    expect(alive(childPid)).toBe(true);
+
+    // Stop the spawner cleanly with SIGTERM: its socket is unlinked, exit code is 0, and the spawned holder+program survive!
+    const exited = new Promise<number | null>((resolve) => sp.once("exit", (code) => resolve(code)));
+    sp.kill("SIGTERM");
+    expect(await exited).toBe(0);
+    expect(existsSync(spawnerSock)).toBe(false);
+    expect(alive(childPid)).toBe(true);
+
+    // Re-attaching to the holder still works after the spawner is gone.
+    held.detach();
+    const again = await attachHeld(place, 0);
+    let out2 = "";
+    again.onData((chunk) => { out2 += chunk; });
+    again.write("ping\r");
+    await until(() => out2.includes("echoed:ping"));
+    again.kill("SIGKILL");
+    await until(() => !existsSync(place.socket));
+
+    // When the spawner socket is unreachable (already stopped), startHeld falls back to direct spawn.
+    const fallbackPlace = { socket: join(d, "h2.sock"), token: "fb-token" };
+    const fb = await startHeld(h!, fallbackPlace, {
+      file: "sh", args: ["-c", "echo fallback-ok; read end"], cwd: tmpdir(), env: { PATH: "/usr/bin:/bin" }, cols: 80, rows: 24, ringBytes: 65536,
+    }, "unused");
+    let fbOut = "";
+    fb.onData((chunk) => { fbOut += chunk; });
+    await until(() => fbOut.includes("fallback-ok"));
+    fb.kill("SIGKILL");
+    await until(() => !existsSync(fallbackPlace.socket));
+  }, 15_000);
 });
