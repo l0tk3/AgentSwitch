@@ -274,6 +274,7 @@ private struct RoomsColumns: View {
     /// The list of rooms on the left (not on the Dispatch page, which has the one room).
     var list = true
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
     /// The list's width, dragged at its right edge and kept (user #468: 侧边栏应该也做成可拉伸的).
     @AppStorage("rooms.listWidth") private var listWidth = Double(RoomsListEdge.width)
     /// The columns' width, for whether the members' list fits beside the room.
@@ -321,6 +322,9 @@ private struct RoomsColumns: View {
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .background(alignment: .top) {
+            if appTheme.isChristmas { ChristmasSnowfallBand(height: 96, density: 34) }
+        }
         // The bar's Members button is the Chat Room page's (the Dispatch page has none).
         .onChange(of: membersFit, initial: true) { _, fit in
             guard list else { return }
@@ -926,6 +930,7 @@ struct RoomView: View {
     let home: String
     var showTerminal: (String) -> Void = { _ in }
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
     /// The page seen or not, handed to the table's rows by hand: hosted apart, they would think themselves always seen
     /// and keep the typing dots moving (review #1756).
     @Environment(\.onScreen) private var onScreen
@@ -1297,7 +1302,7 @@ struct RoomView: View {
         var h = Hasher()
         let m = row.message
         h.combine(m.text); h.combine(m.files); h.combine(m.deleted); h.combine(m.rewound); h.combine(m.replyTo)
-        h.combine(row.continues); h.combine(row.answers); h.combine(tight); h.combine(scale); h.combine(look.rawValue)
+        h.combine(row.continues); h.combine(row.answers); h.combine(tight); h.combine(scale); h.combine(look.rawValue); h.combine(appTheme.rawValue)
         h.combine(model.openedMessages.contains("\(room.room.id)#\(m.seq)"))
         h.combine(room.receipts(of: m.seq).filter { RoomText.failed($0.receipt) }.count)
         if !model.onThisMac { h.combine(m.files.filter { model.picture($0) != nil }.count) }
@@ -1367,7 +1372,7 @@ struct RoomView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { typingRowsHeight = $0 })
         }
         // The table's rows are hosted apart: what the page knows goes down to them by hand.
-        return AnyView(view.frame(maxWidth: .infinity, alignment: .topLeading).environment(\.interfaceLook, look).environment(\.youWord, youWord).environment(\.onScreen, onScreen)
+        return AnyView(view.frame(maxWidth: .infinity, alignment: .topLeading).environment(\.interfaceLook, look).environment(\.appTheme, appTheme).environment(\.youWord, youWord).environment(\.onScreen, onScreen)
             .environment(\.roomNumbers, RoomNumbers(room, also: model.topicThread)).environment(\.openURL, numberLinks))
     }
 
@@ -1720,6 +1725,7 @@ private struct RoomWriter: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .grounded(Look.raised, radius: 17)
+                    .christmasSnowdrift(radius: Look.bubbleRadius, compact: true)
                     .framed(Look.line, radius: 17)
                     .sunk()
                 Button { model.send() } label: {
@@ -1970,6 +1976,7 @@ private struct RoomMembers: View {
     @Bindable var model: RoomsModel
     let room: Room
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1993,7 +2000,7 @@ private struct RoomMembers: View {
                         Text("还没有会话。").font(.system(size: 12)).foregroundStyle(Look.faint).padding(.horizontal, 12).padding(.top, 10)
                     }
                 }
-                .padding(.top, 4)
+                .padding(.top, appTheme.isChristmas ? 10 : 4)
                 .padding(.bottom, 10)
             }
         }

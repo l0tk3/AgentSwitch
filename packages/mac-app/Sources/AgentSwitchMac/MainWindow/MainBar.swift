@@ -69,17 +69,28 @@ private struct MainWindowLayout: View {
     var files: FilesColumn?
     @AppStorage(NodeStrip.hiddenKey) private var stripHidden = false
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         GeometryReader { proxy in
             let side = sideEdge(windowWidth: proxy.size.width)
             VStack(spacing: 0) {
-                MainBar(state: state, head: head, actions: actions, nodes: model.nodes.nodes,
-                        ownName: model.nodes.list?.own.name ?? model.remote?.name ?? "This Mac", files: files)
-                    .environment(model)
-                    .frame(height: state.barHeight)
-                    .background(BarGround(side: side))
+                VStack(spacing: 0) {
+                    MainBar(state: state, head: head, actions: actions, nodes: model.nodes.nodes,
+                            ownName: model.nodes.list?.own.name ?? model.remote?.name ?? "This Mac", files: files)
+                        .environment(model)
+                        .frame(height: state.barHeight)
+                        .background(BarGround(side: side))
+                    if appTheme.isChristmas {
+                        ChristmasFairyLightsStrip()
+                    }
+                }
+                .background(alignment: .top) {
+                    if appTheme.isChristmas {
+                        ChristmasSnowfallBand(height: state.barHeight + (look.isClassic ? 14 : 8), density: 22)
+                    }
+                }
                 // The bar's edge, while there is an outline to draw (BarRule).
                 BarRule(shown: !look.isClassic && (side > 0 || filesDocked(proxy.size.width)))
                 // Another node's pages: whose they are, said across the window, with the way back.
@@ -223,6 +234,7 @@ struct MainBar: View {
     var ownName = "This Mac"
     var files: FilesColumn?
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
 
     var body: some View {
         ZStack {
@@ -245,6 +257,10 @@ struct MainBar: View {
                     ToolbarPixelButton(rows: PixelArt.toolbarList, help: state.page.hasList ? "List ⌘B" : "No List on This Page",
                                        enabled: state.page.hasList, action: actions.toggleList)
                     NodeChoice(state: state, nodes: nodes, ownName: ownName, actions: actions)
+                    if appTheme.isChristmas {
+                        ChristmasBarPill()
+                            .padding(.leading, 4)
+                    }
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).maxX } action: { startsEnd = $0 }
                 // The start gives way first (review #3481: a long node's name pushed the title onto Files and + out of

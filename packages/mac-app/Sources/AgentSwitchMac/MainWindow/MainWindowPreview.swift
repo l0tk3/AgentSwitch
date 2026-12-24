@@ -118,6 +118,64 @@ enum MainWindowPreview {
         try await shot(model: model, page: .rooms, system: light, size: showcaseSize, to: directory.appendingPathComponent("showcase-rooms-\(look)\(shade).png"))
     }
 
+    /// `-designPreviewOnly christmas`: real SwiftUI Christmas theme screenshots across Classic Light/Dark, Pixel Light/Dark
+    /// (Rooms), Terminals Simple View (Classic Light), and Settings › Appearance (Classic Light).
+    static func renderChristmas(model: AppModel, into directory: URL) async throws {
+        let keptArgs = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        func setPreview(look: InterfaceLook, theme: AppTheme) {
+            UserDefaults.standard.setVolatileDomain(
+                keptArgs.merging([InterfaceLook.key: look.rawValue, AppTheme.key: theme.rawValue]) { _, new in new },
+                forName: UserDefaults.argumentDomain
+            )
+        }
+        defer {
+            UserDefaults.standard.setVolatileDomain(keptArgs, forName: UserDefaults.argumentDomain)
+            RoomsDemo.instead = nil
+            showcaseTerminals = nil
+        }
+
+        let light = NSAppearance(named: .aqua)
+        let dark = NSAppearance(named: .darkAqua)
+        let roomSize = NSSize(width: 1440, height: 900)
+        let termSize = NSSize(width: 1360, height: 920)
+        RoomsDemo.instead = .showcase
+
+        // 1–4. Rooms across Classic Light/Dark and Pixel Light/Dark.
+        for (look, lookName) in [(InterfaceLook.classic, "classic"), (.pixel, "pixel")] {
+            setPreview(look: look, theme: .christmas)
+            try await shot(model: model, page: .rooms, system: light, size: roomSize,
+                           to: directory.appendingPathComponent("rooms-\(lookName)-light.png"))
+            try await shot(model: model, page: .rooms, system: dark, size: roomSize,
+                           to: directory.appendingPathComponent("rooms-\(lookName)-dark.png"))
+        }
+
+        // 5. Terminals Simple View in Classic Light (winter sky + snowflakes + snowdrift caps + crimson accent).
+        setPreview(look: .classic, theme: .christmas)
+        let terminals = TerminalsPagePreview.demoModel()
+        let host = NSHostingView(rootView: TerminalsPageView(model: terminals))
+        host.sizingOptions = []
+        showcaseTerminals = host
+        let termState = state(on: .terminals)
+        let termBrowser = BrowserPageModel(service: { BrowserDemoService(empty: true) }, state: termState, defaults: nil)
+        let (termWindow, _) = makeWindow(model: model, state: termState, page: .terminals, system: light, size: termSize, browser: termBrowser)
+        MainWindowController.dress(termWindow, for: .terminals, system: light, record: true, theme: .christmas)
+        try await DesignPreview.settle()
+        let putBack = TerminalsPagePreview.stageShowcase(terminals)
+        defer { putBack() }
+        try await DesignPreview.settle()
+        try await DesignPreview.settle()
+        try DesignPreview.write(termWindow.contentView?.superview ?? termWindow.contentView!,
+                                to: directory.appendingPathComponent("terminals-record-classic-light.png"))
+        terminals.stop()
+        termBrowser.stop()
+        termWindow.close()
+        showcaseTerminals = nil
+
+        // 6. Settings › Appearance in Classic Light (Theme: System / Light / Dark / Christmas).
+        try await DesignPreview.renderSettings(.appearance, model: model, appearance: light,
+                                               to: directory.appendingPathComponent("settings-appearance-classic-light.png"))
+    }
+
     /// `-designPreviewOnly topics` (user #568): the topics' design on a made-up room — the talk with the topics'
     /// feet, a topic open at the side, a task's topic, the task board; in light and dark.
     static func renderTopics(model: AppModel, into directory: URL) async throws {
@@ -478,7 +536,7 @@ enum MainWindowPreview {
         let (window, container) = makeWindow(model: model, state: state, page: from, system: system, browser: browser)
         try await DesignPreview.settle()
         state.show(page)
-        MainWindowController.dress(window, for: page, system: system, theme: .system)
+        MainWindowController.dress(window, for: page, system: system, theme: AppTheme.current.isChristmas ? .christmas : .system)
         container.show(page)
         if page == .browser {
             browser.setActive(shown: true, visible: true)
@@ -525,7 +583,7 @@ enum MainWindowPreview {
         window.setContentSize(size)
         state.barHeight = max(28, window.frame.height - window.contentLayoutRect.height)
         state.lightsEnd = window.standardWindowButton(.zoomButton)?.frame.maxX ?? 70
-        MainWindowController.dress(window, for: page, system: system, theme: .system)
+        MainWindowController.dress(window, for: page, system: system, theme: AppTheme.current.isChristmas ? .christmas : .system)
         container.show(page)
         return (window, container)
     }

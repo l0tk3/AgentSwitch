@@ -31,6 +31,11 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Passwords) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "christmas" {
+                    try await MainWindowPreview.renderChristmas(model: model, into: directory)
+                    FileHandle.standardError.write(Data("design preview (Christmas) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "holdterminals" {
                     // Settings › General › Terminals: Keep Terminals Running off, on and applied, just turned on, just turned off.
                     for (name, applied, chosen) in [("off", false, false), ("on", true, true), ("turned-on", false, true), ("turned-off", true, false)] {
@@ -520,6 +525,7 @@ enum DesignPreview {
             .environment(model)
             .environment(navigation)
             .environment(\.interfaceLook, InterfaceLook.current)
+            .environment(\.appTheme, AppTheme.current)
             .background(Color(nsColor: .windowBackgroundColor))
         let host = NSHostingView(rootView: root)
         host.appearance = appearance
@@ -537,6 +543,7 @@ enum DesignPreview {
         let root = MenuContentView()
             .environment(model)
             .environment(\.interfaceLook, InterfaceLook.current)
+            .environment(\.appTheme, AppTheme.current)
             .background(Color(nsColor: .windowBackgroundColor))
         let host = NSHostingView(rootView: root)
         host.appearance = appearance
@@ -555,8 +562,8 @@ enum DesignPreview {
     private static var tall: Bool { UserDefaults.standard.bool(forKey: "designPreviewTall") }
 
     /// One page in the settings window.
-    private static func renderSettings(_ tab: SettingsTab, place: AgentPlace = .list, deskNode: String? = nil, health: [String: ProfileHealth] = [:], model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
-                                       height: CGFloat? = nil, to file: URL) async throws {
+    static func renderSettings(_ tab: SettingsTab, place: AgentPlace = .list, deskNode: String? = nil, health: [String: ProfileHealth] = [:], model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
+                               height: CGFloat? = nil, to file: URL) async throws {
         let navigation = SettingsNavigation(wizardStore: SetupWizardStore(defaults: nil))
         navigation.tab = tab
         navigation.agents.go(place)

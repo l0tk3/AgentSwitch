@@ -155,7 +155,7 @@ struct KeySquare: View {
 
 extension Color {
     /// A shaded picture's hard shadow: a step off the ground.
-    static func shadedShadow(dark: Bool) -> Color { Color(nsColor: .rgb(dark ? 0x2C2A28 : 0xCFC9BC)) }
+    static func shadedShadow(dark: Bool) -> Color { Color(nsColor: .pixelShadowValue(dark: dark)) }
 }
 
 /// The app's mark in a state: the shaded picture (§9) with a block running along its nearest lane while busy (a fading

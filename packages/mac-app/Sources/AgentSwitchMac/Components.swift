@@ -10,20 +10,34 @@ import SwiftUI
 
 extension Color {
     /// The one signal color: selection, the brand mark, the primary action (and the system controls' tint). The
-    /// system's accent in the classic look.
+    /// system's accent in the classic look, or festive crimson under `AppTheme.christmas`.
     static let signal = Color(nsColor: NSColor(name: "AgentSwitchSignal") { appearance in
-        InterfaceLook.current.isClassic ? .controlAccentColor : .rgb(appearance.isDark ? 0xFF2E88 : 0xE0106E)
+        let classic = InterfaceLook.current.isClassic
+        if AppTheme.current.isChristmas {
+            return .rgb(appearance.isDark ? (classic ? 0xE5484D : 0xFF4757) : (classic ? 0xC82834 : 0xC81E38))
+        }
+        return classic ? .controlAccentColor : .rgb(appearance.isDark ? 0xFF2E88 : 0xE0106E)
     })
     /// The tint of the app's controls: the signal.
     static let brand = signal
     /// Status colors, only ever for status and never alone (always with a shape or a word). In the classic look work
     /// under way is the accent's colour, as the system's own progress is.
     static let busy = Color(nsColor: NSColor(name: "AgentSwitchBusy") { appearance in
-        InterfaceLook.current.isClassic ? .controlAccentColor : .rgb(appearance.isDark ? 0x2EE6FF : 0x0086A8)
+        let classic = InterfaceLook.current.isClassic
+        if AppTheme.current.isChristmas {
+            return .rgb(appearance.isDark ? (classic ? 0xE5484D : 0x5EE07E) : (classic ? 0xC82834 : 0x1E874B))
+        }
+        return classic ? .controlAccentColor : .rgb(appearance.isDark ? 0x2EE6FF : 0x0086A8)
     })
-    static let waiting = Color(nsColor: .dynamic(light: 0xC27400, dark: 0xFFB000, classicLight: 0xFF9500, classicDark: 0xFF9F0A, name: "AgentSwitchWaiting"))
-    static let ok = Color(nsColor: .dynamic(light: 0x3F8F00, dark: 0x9BE22D, classicLight: 0x34C759, classicDark: 0x30D158, name: "AgentSwitchOK"))
-    static let failed = Color(nsColor: .dynamic(light: 0xD7261B, dark: 0xFF4A3D, classicLight: 0xFF3B30, classicDark: 0xFF453A, name: "AgentSwitchFailed"))
+    static let waiting = Color(nsColor: .dynamic(light: 0xC27400, dark: 0xFFB000, classicLight: 0xFF9500, classicDark: 0xFF9F0A,
+                                                 christmasLight: 0xB87000, christmasDark: 0xFFB000, christmasClassicLight: 0xC47F00, christmasClassicDark: 0xF5B942,
+                                                 name: "AgentSwitchWaiting"))
+    static let ok = Color(nsColor: .dynamic(light: 0x3F8F00, dark: 0x9BE22D, classicLight: 0x34C759, classicDark: 0x30D158,
+                                            christmasLight: 0x1E874B, christmasDark: 0x5EE07E, christmasClassicLight: 0x1E874B, christmasClassicDark: 0x34C77B,
+                                            name: "AgentSwitchOK"))
+    static let failed = Color(nsColor: .dynamic(light: 0xD7261B, dark: 0xFF4A3D, classicLight: 0xFF3B30, classicDark: 0xFF453A,
+                                                christmasLight: 0xD9381E, christmasDark: 0xFF5A36, christmasClassicLight: 0xD9381E, christmasClassicDark: 0xFF5A36,
+                                                name: "AgentSwitchFailed"))
     /// A profile's colour (docs/profiles-v0.md §3.2): who a terminal runs as, never a state.
     static func profile(_ color: ProfileColor) -> Color {
         Color(nsColor: .dynamic(light: color.light, dark: color.dark, name: "AgentSwitchProfile\(color.title)"))
@@ -32,9 +46,13 @@ extension Color {
     static let attention = waiting
     /// Faint ink: section headers, timestamps, ids, hollow squares, empty meter cells.
     /// Pixel dark/light and Classic light lifted for >= 4.5:1 WCAG AA legibility on ground/panel/sidebar.
-    static let inkDim = Color(nsColor: .dynamic(light: 0x6E6960, dark: 0x7E7B75, classicLight: 0x6E6E73, classicDark: 0x6C6C72, name: "AgentSwitchInkDim"))
+    static let inkDim = Color(nsColor: .dynamic(light: 0x6E6960, dark: 0x7E7B75, classicLight: 0x6E6E73, classicDark: 0x6C6C72,
+                                                christmasLight: 0x697788, christmasDark: 0x73877A, christmasClassicLight: 0x6B7D90, christmasClassicDark: 0x73877A,
+                                                name: "AgentSwitchInkDim"))
     /// A pixel mark's 1-pixel hard shadow.
-    static let pixelShadow = Color(nsColor: .dynamic(light: 0xCFC9BC, dark: 0x2C2A28, name: "AgentSwitchPixelShadow"))
+    static let pixelShadow = Color(nsColor: .dynamic(light: 0xCFC9BC, dark: 0x2C2A28,
+                                                     christmasLight: 0xBBC9DA, christmasDark: 0x0D1510,
+                                                     name: "AgentSwitchPixelShadow"))
 }
 
 extension NSAppearance {
@@ -46,11 +64,27 @@ extension NSColor {
         NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
     }
 
-    /// A colour by the appearance (light, dark) and by the look: the classic look's where it has its own, else the
-    /// pixel look's. Asked at every draw, so a change of the look shows as soon as the views are drawn again.
-    static func dynamic(light: UInt32, dark: UInt32, classicLight: UInt32? = nil, classicDark: UInt32? = nil, name: String) -> NSColor {
+    static func pixelShadowValue(dark: Bool) -> NSColor {
+        if AppTheme.current.isChristmas {
+            return .rgb(dark ? 0x0D1510 : 0xBBC9DA)
+        }
+        return .rgb(dark ? 0x2C2A28 : 0xCFC9BC)
+    }
+
+    /// A colour by the appearance (light, dark), by the look, and optionally overridden under `AppTheme.christmas`:
+    /// asked at every draw so look/theme changes show as soon as views redraw.
+    static func dynamic(light: UInt32, dark: UInt32, classicLight: UInt32? = nil, classicDark: UInt32? = nil,
+                        christmasLight: UInt32? = nil, christmasDark: UInt32? = nil,
+                        christmasClassicLight: UInt32? = nil, christmasClassicDark: UInt32? = nil,
+                        name: String) -> NSColor {
         NSColor(name: name) { appearance in
             let classic = InterfaceLook.current.isClassic
+            if AppTheme.current.isChristmas {
+                if appearance.isDark {
+                    return .rgb(classic ? (christmasClassicDark ?? classicDark ?? dark) : (christmasDark ?? dark))
+                }
+                return .rgb(classic ? (christmasClassicLight ?? classicLight ?? light) : (christmasLight ?? light))
+            }
             return .rgb(appearance.isDark ? (classic ? classicDark ?? dark : dark) : (classic ? classicLight ?? light : light))
         }
     }

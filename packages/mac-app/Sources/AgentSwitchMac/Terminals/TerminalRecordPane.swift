@@ -13,6 +13,7 @@ struct TerminalRecordPane: View {
     let model: TerminalsModel
     let focused: Bool
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
     @State private var changes: ChangesRequest?
     /// The reader is at the record's end (`RecordEnd`): `↓ Latest` is away.
     @State private var atEnd = true
@@ -229,7 +230,12 @@ struct TerminalRecordPane: View {
             .task(id: "\(info?.id ?? "")|\(room != nil && onScreen)") { browser.follow(terminal: info?.id, client: model.client, on: room != nil && onScreen) }
         }
         .onDisappear { browser.stop() }
-        .background(Look.ground)
+        .background {
+            ZStack(alignment: .top) {
+                Look.ground
+                if appTheme.isChristmas { ChristmasSnowfallBand(height: 96, density: 28) }
+            }
+        }
         // Files dropped anywhere on the record are the reply's (on a terminal's screen they are typed at once).
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
             guard info != nil, info?.status != "exited" else { return false }
@@ -787,6 +793,7 @@ private struct RecordDock: View {
                 }
             }
             .grounded(Look.panel, radius: radius)
+            .christmasSnowdrift(radius: radius)
             .framed(Look.line, radius: radius)
             .lifted()
             // A hairline and the faintest lift: a soft shadow all round before (2026-11-11).

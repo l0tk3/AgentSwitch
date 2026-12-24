@@ -308,6 +308,7 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(SettingsNavigation.self) private var navigation
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
     @State private var pixelBar = SettingsPixelBar()
 
     var body: some View {
@@ -344,9 +345,18 @@ struct SettingsView: View {
             .toolbar(removing: .sidebarToggle)
         } detail: {
             VStack(spacing: 0) {
+                if appTheme.isChristmas {
+                    ChristmasFairyLightsStrip()
+                        .background(ChristmasWinterSky(height: 18))
+                }
                 ErrorBanner()
                 page(navigation.tab)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .top) {
+                        if appTheme.isChristmas {
+                            ChristmasSnowfallBand(height: 36, density: 20)
+                        }
+                    }
             }
             // Every page has something in the toolbar: a page with nothing there had a lower bar, with the window's
             // lights and its title somewhere else than on the pages with a button (user #401).
@@ -391,11 +401,20 @@ struct SettingsView: View {
                     .padding(.horizontal, 24)
                 }
                 .frame(height: 44)
+                .background(alignment: .top) {
+                    if appTheme.isChristmas { ChristmasWinterSky(height: 44) }
+                }
+                if appTheme.isChristmas {
+                    ChristmasFairyLightsStrip()
+                }
                 HairRule(color: Look.line)
                 ErrorBanner()
                 page(navigation.tab)
                     .id(navigation.tab)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(alignment: .top) {
+                        if appTheme.isChristmas { ChristmasSnowfallBand(height: 72, density: 22) }
+                    }
             }
             .background(Look.ground)
         }

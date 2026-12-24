@@ -24,6 +24,7 @@ struct RoomFaceView: View {
     var side: CGFloat = 26
     var cell: CGFloat = 4
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
 
     var body: some View {
         let classic = look.isClassic
@@ -51,6 +52,12 @@ struct RoomFaceView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: classic ? side / 2 : 0, style: .continuous))
+        // Holiday Santa hat perched on every member avatar (hidden below 18pt, clear of top-right `↺`).
+        .overlay(alignment: .top) {
+            if appTheme.isChristmas, side >= 18 {
+                ChristmasSantaHat(side: side, classic: classic)
+            }
+        }
         // Taken back on Claude's safeguard (user #288): marked until the user has seen it on its card.
         .overlay(alignment: .topTrailing) {
             if let r = seat?.rewound, r.marked {
@@ -268,6 +275,7 @@ struct RoomMessageRow: View {
     private var expanded: Bool { actions.opened ?? openedHere }
     private func toggleExpanded() { if let set = actions.setOpened { set(!expanded) } else { openedHere.toggle() } }
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
     /// How tightly messages are laid (user #548: 群聊信息密度很大，有没有什么排版能让它好看一些).
     @AppStorage(RoomLayout.key) private var layoutWord = RoomLayout.standard.rawValue
     private var layout: RoomLayout { RoomLayout(rawValue: layoutWord) ?? .standard }
@@ -407,7 +415,7 @@ struct RoomMessageRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, classic ? 18 : 14)
-        .padding(.top, row.continues ? (classic ? 2 : 1) : tight ? (classic ? 4 : 6) : classic ? 7 : 9)
+        .padding(.top, (row.continues ? (classic ? 2 : 1) : tight ? (classic ? 4 : 6) : classic ? 7 : 9) + (!row.continues && appTheme.isChristmas ? 6 : 0))
         .padding(.bottom, classic ? 2 : 3)
         // Lit (its topic open, a search's find): in the classic look a round card a little in from the edges, not a
         // square band across the page (user #729: 这个直角也改一下).
@@ -1037,6 +1045,7 @@ struct RoomMemberCard: View {
     @State private var renaming = false
     @State private var newName = ""
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1051,6 +1060,7 @@ struct RoomMemberCard: View {
                 }
                 .frame(width: 12, height: 12, alignment: .trailing)
             }
+            .padding(.top, appTheme.isChristmas ? 6 : 0)
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
                 if let card = seat.card {
                     let canSwitch = seat.here && seat.terminal != nil && card.sets == true

@@ -96,6 +96,11 @@ final class MainWindowTests: XCTestCase {
         UserDefaults.standard.set(AppTheme.dark.rawValue, forKey: AppTheme.key)
         XCTAssertEqual(AppTheme.current, .dark)
         XCTAssertTrue(MainPage.allCases.allSatisfy(\.alwaysDark))
+
+        UserDefaults.standard.set(AppTheme.christmas.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.current, .christmas)
+        XCTAssertEqual(MainPage.allCases.filter(\.alwaysDark), [.terminals])
+        XCTAssertTrue(MainPage.followSystem)
     }
 
     // MARK: activity

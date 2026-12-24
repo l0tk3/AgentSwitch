@@ -51,12 +51,12 @@ public enum MainPage: String, CaseIterable, Sendable {
     /// dimmed in place elsewhere.
     public var hasList: Bool { self == .terminals || self == .browser }
 
-    /// The pages drawn dark whatever the system's look. Under `Theme: Dark`, every page stays dark; under `System` or
-    /// `Light`, non-terminal pages follow the theme while a raw terminal pane keeps its own dark canvas.
+    /// The pages drawn dark whatever the system's look. Under `Theme: Dark`, every page stays dark; under `System`,
+    /// `Light`, or `Christmas`, non-terminal pages follow the theme while a raw terminal pane keeps its own dark canvas.
     public var alwaysDark: Bool {
         switch AppTheme.current {
         case .dark: return true
-        case .light, .system: return self == .terminals
+        case .light, .system, .christmas: return self == .terminals
         }
     }
 
@@ -75,10 +75,10 @@ public enum MainPage: String, CaseIterable, Sendable {
     }
 }
 
-/// App-wide colour scheme preference (`Theme: System / Light / Dark` in Settings › General).
+/// App-wide colour scheme preference (`Theme: System / Light / Dark / Christmas` in Settings › Appearance).
 /// Migrates transparently from legacy `pagesFollowSystem` (`false` → `.dark`, `true`/unset → `.system`).
 public enum AppTheme: String, CaseIterable, Sendable {
-    case system, light, dark
+    case system, light, dark, christmas
 
     public static let key = "appTheme"
     public static let changed = Notification.Name("AgentSwitchAppThemeChanged")
@@ -88,8 +88,11 @@ public enum AppTheme: String, CaseIterable, Sendable {
         case .system: return "System"
         case .light: return "Light"
         case .dark: return "Dark"
+        case .christmas: return "Christmas"
         }
     }
+
+    public var isChristmas: Bool { self == .christmas }
 
     public static func load(_ raw: String?, defaults: UserDefaults = .standard) -> AppTheme {
         if let raw, let theme = AppTheme(rawValue: raw) { return theme }

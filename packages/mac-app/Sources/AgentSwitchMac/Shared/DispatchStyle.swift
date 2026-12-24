@@ -12,19 +12,31 @@ import SwiftUI
 /// The page's colours, dark / light (ui-v0 §7.3; the panel and raised greys from the demo).
 enum Look {
     static let ground = Color(nsColor: .dispatchGround)
-    static let ink = Color(nsColor: .dynamic(light: 0x151413, dark: 0xECEAE4, classicLight: 0x1D1D1F, classicDark: 0xEDEDF0, name: "AgentSwitchDispatchInk"))
-    static let ink2 = Color(nsColor: .dynamic(light: 0x524E48, dark: 0xACA9A2, classicLight: 0x4A4A4F, classicDark: 0xA2A2A8, name: "AgentSwitchDispatchInk2"))
+    static let ink = Color(nsColor: .dynamic(light: 0x151413, dark: 0xECEAE4, classicLight: 0x1D1D1F, classicDark: 0xEDEDF0,
+                                             christmasLight: 0x151B22, christmasDark: 0xECEAE4, christmasClassicLight: 0x17202A, christmasClassicDark: 0xEEF2EE,
+                                             name: "AgentSwitchDispatchInk"))
+    static let ink2 = Color(nsColor: .dynamic(light: 0x524E48, dark: 0xACA9A2, classicLight: 0x4A4A4F, classicDark: 0xA2A2A8,
+                                              christmasLight: 0x485564, christmasDark: 0xA0B2A6, christmasClassicLight: 0x485869, christmasClassicDark: 0xA0B2A6,
+                                              name: "AgentSwitchDispatchInk2"))
     static let faint = Color.inkDim
     static let line = Color(nsColor: .barEdge)
     /// A card's ground.
-    static let panel = Color(nsColor: .dynamic(light: 0xF3F1EC, dark: 0x121212, classicLight: 0xF7F8FA, classicDark: 0x17181C, name: "AgentSwitchDispatchPanel"))
+    static let panel = Color(nsColor: .dynamic(light: 0xF3F1EC, dark: 0x121212, classicLight: 0xF7F8FA, classicDark: 0x17181C,
+                                               christmasLight: 0xF9FBFD, christmasDark: 0x101A15, christmasClassicLight: 0xFFFFFF, christmasClassicDark: 0x15201A,
+                                               name: "AgentSwitchDispatchPanel"))
     /// What you said: a raised box (the signal colour is not for text backgrounds).
-    static let raised = Color(nsColor: .dynamic(light: 0xEAE7E0, dark: 0x1F1F1F, classicLight: 0xE9EBF0, classicDark: 0x1F2025, name: "AgentSwitchDispatchRaised"))
-    static let hover = Color(nsColor: .dynamic(light: 0xEFEDE7, dark: 0x1A1A1A, classicLight: 0xE1E4EB, classicDark: 0x24252B, name: "AgentSwitchDispatchHover"))
+    static let raised = Color(nsColor: .dynamic(light: 0xEAE7E0, dark: 0x1F1F1F, classicLight: 0xE9EBF0, classicDark: 0x1F2025,
+                                                christmasLight: 0xDFE8F2, christmasDark: 0x192720, christmasClassicLight: 0xE2EAF3, christmasClassicDark: 0x1C2B23,
+                                                name: "AgentSwitchDispatchRaised"))
+    static let hover = Color(nsColor: .dynamic(light: 0xEFEDE7, dark: 0x1A1A1A, classicLight: 0xE1E4EB, classicDark: 0x24252B,
+                                               christmasLight: 0xE0E9F3, christmasDark: 0x17251E, christmasClassicLight: 0xDCE6F1, christmasClassicDark: 0x203228,
+                                               name: "AgentSwitchDispatchHover"))
     /// What you said, as its ground: the raised box of the pixel look; in the classic look a wash of the ink under
     /// ink text — as both agents' own desktop apps set a user's message (about 5% of the text's colour), no longer the
     /// accent's bubble with white text (docs/ui-v0.md §8, 2026-10-07).
-    static let said = Color(nsColor: .dynamic(light: 0xEDEAE3, dark: 0x151515, classicLight: 0xE9EBF0, classicDark: 0x1F2025, name: "AgentSwitchDispatchSaid"))
+    static let said = Color(nsColor: .dynamic(light: 0xEDEAE3, dark: 0x151515, classicLight: 0xE9EBF0, classicDark: 0x1F2025,
+                                              christmasLight: 0xE7EEF6, christmasDark: 0x131F19, christmasClassicLight: 0xE8EFF7, christmasClassicDark: 0x1A2821,
+                                              name: "AgentSwitchDispatchSaid"))
 
     /// The highest thinking level's own colour (docs/terminal-v0.md §1 “滑块”, 2026-10-07): violet, and the deeper blue
     /// its line begins in. Nothing else is this colour.
@@ -76,14 +88,22 @@ enum Look {
     /// 不够一体化，和终端有些割裂) —, with the bar, the rail and the status bar drawn on it and no lines between; a side
     /// column (a page's list, Files, a room's members) is a card a step lighter that floats over it with round
     /// corners (`sideCard`). `sidebar` is such a card's ground; `chrome` what the put-away rail comes out on.
-    static let chrome = Color(nsColor: .dynamic(light: 0xF1F2F6, dark: 0x191A1E, name: "AgentSwitchClassicChrome"))
-    static let sidebar = Color(nsColor: .dynamic(light: 0xF1F2F6, dark: 0x191A1E, name: "AgentSwitchClassicSidebar"))
+    static let chrome = Color(nsColor: .dynamic(light: 0xF1F2F6, dark: 0x191A1E,
+                                                christmasLight: 0xEBF1F8, christmasDark: 0x131C17, christmasClassicLight: 0xEBF1F8, christmasClassicDark: 0x131C17,
+                                                name: "AgentSwitchClassicChrome"))
+    static let sidebar = Color(nsColor: .dynamic(light: 0xF1F2F6, dark: 0x191A1E,
+                                                 christmasLight: 0xEBF1F8, christmasDark: 0x131C17, christmasClassicLight: 0xEBF1F8, christmasClassicDark: 0x131C17,
+                                                 name: "AgentSwitchClassicSidebar"))
     /// The pixel look's side columns (docs/ui-v0.md §9.2, user #621: 还是没有做出来和classic模式一样的层次感): a deck a
     /// clear step off the window's ground, between it and what is raised on it (`raised`, a row chosen); in the
     /// classic look the classic card's own ground.
-    static let deck = Color(nsColor: .dynamic(light: 0xF2F0EB, dark: 0x141414, classicLight: 0xF1F2F6, classicDark: 0x191A1E, name: "AgentSwitchPixelDeck"))
+    static let deck = Color(nsColor: .dynamic(light: 0xF2F0EB, dark: 0x141414, classicLight: 0xF1F2F6, classicDark: 0x191A1E,
+                                              christmasLight: 0xE8EFF7, christmasDark: 0x0E1612, christmasClassicLight: 0xEBF1F8, christmasClassicDark: 0x131C17,
+                                              name: "AgentSwitchPixelDeck"))
     /// The faint ring around a floating card.
-    static let ring = Color(nsColor: .dynamic(light: 0xD2D6DF, dark: 0x2A2B31, name: "AgentSwitchClassicRing"))
+    static let ring = Color(nsColor: .dynamic(light: 0xD2D6DF, dark: 0x2A2B31,
+                                              christmasLight: 0xC2D2E2, christmasDark: 0x2C4035, christmasClassicLight: 0xC2D2E2, christmasClassicDark: 0x2C4035,
+                                              name: "AgentSwitchClassicRing"))
 
     /// The classic look's corners (§8.1): a control's or a row's, a card's or a floating box's, a bubble's or the
     /// input's, the content panel's.
@@ -95,6 +115,53 @@ enum Look {
     static let panelRadius: CGFloat = 12
     /// The room between the content panel and the window's edge, and between two panels.
     static let panelGap: CGFloat = 8
+}
+
+/// Named colour tokens for Christmas decorative accents (kept here so views hold zero raw hex literals).
+enum ChristmasPalette {
+    // Winter sky wash
+    static let skyTopLight = Color(nsColor: .rgb(0xD2E3F4))
+    static let skyMidLight = Color(nsColor: .rgb(0xE6F0FA))
+    static let skyTopDark = Color(nsColor: .rgb(0x162A20))
+    static let skyMidDark = Color(nsColor: .rgb(0x0F1E17))
+
+    // Snowflakes
+    static let snowWhite = Color.white
+    static let snowOutlineLight = Color(nsColor: .rgb(0x8FB0D0))
+    static let snowFrostLight = Color(nsColor: .rgb(0x7BA3CB))
+    static let snowMintDark = Color(nsColor: .rgb(0xDDF4EA))
+
+    // Fairy lights
+    static let wireLight = Color(nsColor: .rgb(0x3B526B))
+    static let wireDark = Color(nsColor: .rgb(0xA8C0B4))
+    static let bulbsLight: [Color] = [
+        Color(nsColor: .rgb(0xC82834)),
+        Color(nsColor: .rgb(0xD98A00)),
+        Color(nsColor: .rgb(0x1E874B)),
+        Color(nsColor: .rgb(0x5A8EC4)),
+    ]
+    static let bulbsDark: [Color] = [
+        Color(nsColor: .rgb(0xE5484D)),
+        Color(nsColor: .rgb(0xF5B942)),
+        Color(nsColor: .rgb(0x34C77B)),
+        Color(nsColor: .rgb(0xE8F3FF)),
+    ]
+
+    // Snowdrift caps
+    static let driftLight = Color.white
+    static let driftShadowLight = Color(nsColor: .rgb(0x8EB0D2))
+    static let driftDark = Color(nsColor: .rgb(0xEEF6F2))
+
+    // Santa hats (Classic vector & Pixel 12×8 sprite)
+    static let hatRedLight = Color(nsColor: .rgb(0xEE3E4B))
+    static let hatRedDark = Color(nsColor: .rgb(0xB81724))
+    static let hatHighlight = Color(nsColor: .rgb(0xFF8B94))
+    static let hatFur = Color(nsColor: .rgb(0xFAF8F2))
+    static let hatFurShade = Color(nsColor: .rgb(0xD9D4C8))
+    static let pixelHatRed = Color(nsColor: .rgb(0xF03E4B))
+    static let pixelHatDark = Color(nsColor: .rgb(0xB31926))
+    static let pixelHatFur = Color(nsColor: .rgb(0xFAF8F2))
+    static let pixelHatShade = Color(nsColor: .rgb(0xDBD5C7))
 }
 
 extension StatusLevel {
@@ -153,6 +220,7 @@ private struct SideCard: ViewModifier {
     let trailing: CGFloat
     let bottom: CGFloat
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
@@ -160,6 +228,9 @@ private struct SideCard: ViewModifier {
             let shape = RoundedRectangle(cornerRadius: Look.panelRadius, style: .continuous)
             content
                 .background(Look.sidebar)
+                .overlay(alignment: .top) {
+                    if appTheme.isChristmas { ChristmasSnowdriftCap() }
+                }
                 .clipShape(shape)
                 .overlay(shape.strokeBorder(Look.ring, lineWidth: 0.5))
                 .shadow(color: .black.opacity(scheme == .dark ? 0.5 : 0.08), radius: scheme == .dark ? 12 : 8, y: 2)

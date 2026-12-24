@@ -77,6 +77,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var signalSources: [DispatchSourceSignal] = []
     private var lookObserver: NSObjectProtocol?
     private var themeObserver: NSObjectProtocol?
+    private var christmasTimer: Timer?
+    private var christmasObservers: [NSObjectProtocol] = []
     /// The last page shown in a profile's browser that its window was brought forward for (`LiveSnapshot.Shown.at`).
     private var lastShownAt: Double?
     private var shutdownDone = false
@@ -192,7 +194,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lookObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { DockIcon.follow() }
         }
-        // Theme (System / Light / Dark) applies across Settings, Passwords, Menu Bar and Main Window immediately.
+        // Theme (System / Light / Dark / Christmas) applies across Settings, Passwords, Menu Bar and Main Window immediately.
+        reconcileChristmas(post: false)
+        startChristmasSchedule()
         applyTheme()
         themeObserver = NotificationCenter.default.addObserver(forName: AppTheme.changed, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyTheme() }
@@ -264,14 +268,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Applies Theme (System / Light / Dark) to `NSApp.appearance` so Settings, Passwords, Menu Bar and Main Window follow.
+    /// Applies Theme (System / Light / Dark / Christmas) to `NSApp.appearance` so Settings, Passwords, Menu Bar and Main Window follow.
     private func applyTheme() {
         guard !Self.previewOnly else { return }
         switch AppTheme.current {
-        case .system: NSApp.appearance = nil
+        case .system, .christmas: NSApp.appearance = nil
         case .light: NSApp.appearance = NSAppearance(named: .aqua)
         case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
+    }
+
+    private func startChristmasSchedule() {
+        guard !Self.previewOnly else { return }
+        scheduleChristmasTimer()
+        let onCheck: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reconcileChristmas(post: true)
+                self?.scheduleChristmasTimer()
+            }
+        }
+        christmasObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: onCheck))
+        christmasObservers.append(NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main, using: onCheck))
+        christmasObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: onCheck))
+    }
+
+    private func reconcileChristmas(post: Bool) {
+        guard !Self.previewOnly else { return }
+        if ChristmasSchedule.reconcile(), post {
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+        }
+    }
+
+    private func scheduleChristmasTimer() {
+        christmasTimer?.invalidate()
+        let next = ChristmasSchedule.nextBoundary(after: Date())
+        let fireAt = max(next.addingTimeInterval(0.5), Date().addingTimeInterval(1))
+        let timer = Timer(fire: fireAt, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reconcileChristmas(post: true)
+                self?.scheduleChristmasTimer()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        christmasTimer = timer
     }
 
     /// Started by macOS at login (the open-application event says so), not by the user.
@@ -462,6 +501,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func quit() {
         guard !quitting else { return }
         quitting = true
+        christmasTimer?.invalidate()
+        christmasTimer = nil
         Task {
             await model.shutdown()
             shutdownDone = true

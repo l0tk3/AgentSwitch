@@ -98,7 +98,7 @@ struct GeneralView: View {
     }
 }
 
-/// Settings › Appearance: visual look (`Pixel` / `Classic`), theme (`System` / `Light` / `Dark`), and conversation text size.
+/// Settings › Appearance: visual look (`Pixel` / `Classic`), theme (`System` / `Light` / `Dark` / `Christmas`), and conversation text size.
 struct AppearanceSettingsView: View {
     @Environment(\.interfaceLook) private var look
     @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
@@ -108,6 +108,7 @@ struct AppearanceSettingsView: View {
         Binding(
             get: { AppTheme.load(themeRaw.isEmpty ? nil : themeRaw) },
             set: { next in
+                ChristmasSchedule.userChose(next)
                 themeRaw = next.rawValue
                 NotificationCenter.default.post(name: AppTheme.changed, object: nil)
             }
@@ -151,7 +152,7 @@ struct AppearanceSettingsView: View {
                         PixelSegmentedSwitch(
                             options: AppTheme.allCases.map { ($0.label, $0) },
                             selection: themeBinding,
-                            segmentWidth: 74
+                            segmentWidth: 78
                         )
                     }
                     LabeledContent("Text Size") {

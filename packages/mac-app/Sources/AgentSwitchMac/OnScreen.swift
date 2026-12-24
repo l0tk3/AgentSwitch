@@ -19,16 +19,19 @@ extension View {
 
 private struct FollowsWindow: ViewModifier {
     @State private var seen = true
-    /// The look (docs/ui-v0.md §8): every root hands it down, and is built afresh when it changes, so that what is
-    /// drawn by the look — the shared marks, buttons, labels, the colours — is drawn again at once.
+    /// The look (docs/ui-v0.md §8) and theme (`System` / `Light` / `Dark` / `Christmas`): every root hands them down,
+    /// and is built afresh when either changes, so that shared marks, buttons, labels, and colours redraw at once.
     @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
+    @AppStorage(AppTheme.key) private var themeRaw = ""
 
     func body(content: Content) -> some View {
         let look = InterfaceLook.load(appearance)
+        let theme = AppTheme.load(themeRaw.isEmpty ? nil : themeRaw)
         content
             .environment(\.onScreen, seen)
             .environment(\.interfaceLook, look)
-            .id(look)
+            .environment(\.appTheme, theme)
+            .id("\(look.rawValue)|\(theme.rawValue)")
             .background(SeenProbe { seen = $0 })
     }
 }
@@ -36,6 +39,8 @@ private struct FollowsWindow: ViewModifier {
 extension EnvironmentValues {
     /// The interface's look, pixel or classic (docs/ui-v0.md §8), from the window's root (`followsWindow()`).
     @Entry var interfaceLook = InterfaceLook.classic
+    /// The app-wide colour theme (`System` / `Light` / `Dark` / `Christmas`), from the window's root (`followsWindow()`).
+    @Entry var appTheme = AppTheme.system
 }
 
 /// An empty view in the wrapped view's place that reports when it starts or stops being seen.

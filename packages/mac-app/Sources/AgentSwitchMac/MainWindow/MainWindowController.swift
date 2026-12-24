@@ -381,11 +381,12 @@ final class MainWindowController: NSObject {
         observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.closed() }
         })
-        // Theme: System / Light / Dark changed in Settings: the page shown is dressed again at once.
+        // Theme: System / Light / Dark / Christmas changed in Settings: the page shown is dressed again at once.
         observers.append(center.addObserver(forName: AppTheme.changed, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let window = self.window else { return }
                 Self.dress(window, for: self.state.page, record: self.terminals?.head.light ?? false)
+                window.contentView?.needsDisplay = true
             }
         })
         for (name, key) in [(NSWindow.didBecomeKeyNotification, true), (NSWindow.didResignKeyNotification, false)] {
@@ -610,7 +611,7 @@ final class MainWindowController: NSObject {
         window.appearance = switch theme {
         case .dark: NSAppearance(named: .darkAqua)
         case .light: NSAppearance(named: .aqua)
-        case .system: system
+        case .system, .christmas: system
         }
         window.backgroundColor = (page == .terminals && !record) ? .terminalWindowGround : .dispatchGround
     }
