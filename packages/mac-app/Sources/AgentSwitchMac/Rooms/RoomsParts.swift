@@ -492,9 +492,9 @@ struct RoomMessageRow: View {
                     .foregroundStyle(Look.faint)
                 }
                 .buttonStyle(.plain)
-                .help(quoted.deleted ? "跳到 #\(quoted.seq)" : "跳到 #\(quoted.seq)：" + RoomText.quoteHead(quoted.text, handles: handles))
+                .help(quoted.deleted ? "跳到 #\(quoted.seq)" : "跳到 #\(quoted.seq)：" + String(DispatchMarkdown.preview(RoomText.quoteHead(quoted.text, handles: handles)).characters))
             }
-            if actions.inRoom { RoomAsideLabel(word: "群里", help: "这条在群里也看得到；在这里回的只在这里，除非勾上“同时发送到群”") }
+            if actions.inRoom { RoomAsideLabel(word: "Channel", help: "这条在群里也看得到；在这里回的只在这里，除非勾上“同时发送到群”") }
             if message.aside { RoomAsideLabel() }
             if message.relayed { RoomAsideLabel(word: "转自终端", help: "它这一轮没在群里回，这是它在终端里最后说的话，替它发到群里") }
             // Said in the room about a topic being worked on, not in it (user #837): which, and a click opens it.
@@ -515,7 +515,7 @@ struct RoomMessageRow: View {
                 if quoted.deleted {
                     Text("已删除").font(.system(size: Look.scaled(12))).italic().foregroundStyle(Look.faint)
                 } else {
-                    Text(RoomText.quoteHead(quoted.text, handles: handles)).font(.system(size: Look.scaled(12))).foregroundStyle(Look.faint).truncationMode(.tail)
+                    Text(DispatchMarkdown.preview(RoomText.quoteHead(quoted.text, handles: handles))).font(.system(size: Look.scaled(12))).foregroundStyle(Look.faint).truncationMode(.tail)
                 }
             }
             .lineLimit(1)
@@ -1467,6 +1467,7 @@ struct RoomAsideLabel: View {
             .padding(.horizontal, 5).padding(.vertical, 1)
             .grounded(look.isClassic ? Look.raised : Color.clear, radius: 4)
             .framed(Look.line, radius: look.isClassic ? 4 : 0)
+            .fixedSize()
             .help(help)
     }
 }

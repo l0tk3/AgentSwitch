@@ -36,13 +36,13 @@ struct RoomTopicClosedRow: View {
             HStack(spacing: 8) {
                 LookGlyph(icon: .check, symbol: "checkmark.circle.fill", size: 12).foregroundStyle(Color.ok)
                 if let task = peek.task {
-                    Text(task.title).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.ink2).lineLimit(1).fixedSize()
+                    Text(DispatchMarkdown.preview(task.title)).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.ink2).lineLimit(1).fixedSize()
                 } else {
                     RoomFaceView(seat: room.seat(message.from), side: 16, cell: 2.4)
-                    Text(RoomText.quoteHead(message.text, handles: Set(room.seats.map(\.handle)))).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.ink2).lineLimit(1)
+                    Text(DispatchMarkdown.preview(RoomText.quoteHead(message.text, handles: Set(room.seats.map(\.handle))))).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.ink2).lineLimit(1)
                         .frame(maxWidth: 220, alignment: .leading)
                 }
-                Text("结论：" + conclusion).font(.system(size: 12.5)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
+                Text(DispatchMarkdown.preview("结论：" + conclusion)).font(.system(size: 12.5)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
                 Spacer(minLength: 6)
                 Text(verbatim: "\(peek.replies) 条回复 · 已结").font(.system(size: 11.5)).foregroundStyle(Look.faint).fixedSize()
                 LookGlyph(icon: .chevronRight, symbol: "chevron.right", size: 10).foregroundStyle(Look.faint)
@@ -175,8 +175,8 @@ struct RoomTopicReplyLine: View {
             HStack(spacing: 6) {
                 RoomFaceView(seat: room?.seat(reply.from), side: 16, cell: 2.4)
                 Text(reply.from == Room.you ? youWord : reply.from).font(.system(size: 12, weight: .semibold)).foregroundStyle(Look.ink2).fixedSize()
-                // Its Markdown as it reads (`code`, **bold**), not its marks.
-                Text(DispatchMarkdown.markdown(words, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) ?? AttributedString(words))
+                // Its Markdown as it reads (`code`, **bold**), links stripped so clicking opens the topic (#5333).
+                Text(DispatchMarkdown.preview(words))
                     .font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineLimit(1).truncationMode(.tail)
             }
             .padding(.horizontal, 6).padding(.vertical, 2.5)
@@ -196,11 +196,18 @@ struct RoomFromTopicLine: View {
     /// Sent to the room as well; else said in the topic alone.
     var also = true
     var open: () -> Void = {}
+    private var label: AttributedString {
+        var out = AttributedString("回复了话题「")
+        out.append(DispatchMarkdown.preview(title))
+        out.append(AttributedString(also ? "」· 同时发到群" : "」"))
+        return out
+    }
+
     var body: some View {
         Button(action: open) {
             HStack(spacing: 5) {
                 LookGlyph(icon: .arrowTurnDownRight, symbol: "arrow.turn.down.right", size: 10)
-                Text(also ? "回复了话题「\(title)」· 同时发到群" : "回复了话题「\(title)」").font(.system(size: 11.5)).lineLimit(1)
+                Text(label).font(.system(size: 11.5)).lineLimit(1)
             }
             .foregroundStyle(Look.faint)
         }
@@ -287,7 +294,7 @@ struct RoomTopicPanel: View {
                         }
                         .padding(.horizontal, 18).padding(.vertical, 8)
                         ForEach(rows.dropFirst()) { row in
-                            // An answer said in the room, or a reply sent there as well: marked 群里.
+                            // An answer said in the room, or a reply sent there as well: marked Channel (#5333).
                             let m = row.message
                             RoomMessageRow(row: row, room: thread, actions: RoomRowActions(card: model.opensCard(you: false), lit: model.topicLit == row.id, threadRoot: n, inRoom: m.topic == nil || m.alsoRoom).withFiles(of: model, inTopic: true))
                                 .id(row.id)
@@ -320,7 +327,7 @@ struct RoomTopicPanel: View {
                         .buttonStyle(.plain).help("回到话题列表")
                 }
                 Text("话题").mono(12, weight: .semibold).foregroundStyle(Look.faint)
-                Text(RoomTopicPeek.title(root, n: head, room: room)).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Look.ink).lineLimit(1)
+                Text(DispatchMarkdown.preview(RoomTopicPeek.title(root, n: head, room: room))).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Look.ink).lineLimit(1)
                 Spacer(minLength: 4)
                 if !isThread {
                     let following = peek?.following ?? false
@@ -417,7 +424,7 @@ struct RoomTopicPanel: View {
     private func closedLine(_ closed: RoomTopicInfo.Closed) -> some View {
         HStack(spacing: 6) {
             LookGlyph(icon: .check, symbol: "checkmark.circle.fill", size: 11).foregroundStyle(Color.ok)
-            Text("已结：" + closed.text).font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(2)
+            Text(DispatchMarkdown.preview("已结：" + closed.text)).font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(2)
             Spacer(minLength: 4)
             Button { model.closeTopic("") } label: { Text("重新打开").font(.system(size: 11.5)).foregroundStyle(Color.signal) }.buttonStyle(.plain)
         }

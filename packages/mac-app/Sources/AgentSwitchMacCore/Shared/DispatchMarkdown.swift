@@ -45,13 +45,18 @@ public enum DispatchMarkdown {
         return out
     }
 
-    /// Single-line inline Markdown preview for list rows (mentions, room summaries): flattens line breaks, parses
-    /// inline emphasis/code, and strips all `.link` attributes so clicking the row never opens an external URL (#5186).
+    /// Single-line inline Markdown preview for list rows (mentions, room summaries, topic previews): flattens line
+    /// breaks, closes dangling inline code/bold delimiters on truncated (`…`) strings, parses inline emphasis/code,
+    /// and strips all `.link` attributes so clicking the row never opens an external URL (#5186, #5333).
     public static func preview(_ text: String) -> AttributedString {
-        let flat = text
+        var flat = text
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
+        if flat.hasSuffix("…") {
+            if flat.components(separatedBy: "`").count % 2 == 0 { flat += "`" }
+            if flat.replacingOccurrences(of: "`[^`]*`", with: "", options: .regularExpression).components(separatedBy: "**").count % 2 == 0 { flat += "**" }
+        }
         var out = inline(flat)
         for run in out.runs where run.link != nil {
             out[run.range].link = nil

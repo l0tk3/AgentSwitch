@@ -272,5 +272,19 @@ final class DispatchMarkdownTests: XCTestCase {
         XCTAssertEqual(String(cjk.characters), "@you 模型加好了（expiresAt）")
         XCTAssertEqual(cjk.runs.filter { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }.map { String(cjk[$0.range].characters) }, ["模型"])
         XCTAssertEqual(cjk.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }.map { String(cjk[$0.range].characters) }, ["expiresAt"])
+
+        // Topic titles truncated by daemon (`…`) inside inline code or bold close cleanly without raw marks (#5333).
+        let cutCode = DispatchMarkdown.preview("@agy 请审 `next-1.5.35` 顶部 `20e25…")
+        XCTAssertEqual(String(cutCode.characters), "@agy 请审 next-1.5.35 顶部 20e25…")
+        XCTAssertEqual(cutCode.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }.map { String(cutCode[$0.range].characters) }, ["next-1.5.35", "20e25…"])
+
+        let cutBold = DispatchMarkdown.preview("修 **关键问题…")
+        XCTAssertEqual(String(cutBold.characters), "修 关键问题…")
+        XCTAssertEqual(cutBold.runs.filter { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }.map { String(cutBold[$0.range].characters) }, ["关键问题…"])
+
+        // `**` inside an unclosed truncated code span must not spawn a bogus trailing `**`.
+        let codeWithStars = DispatchMarkdown.preview("check `a ** b…")
+        XCTAssertEqual(String(codeWithStars.characters), "check a ** b…")
+        XCTAssertEqual(codeWithStars.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }.map { String(codeWithStars[$0.range].characters) }, ["a ** b…"])
     }
 }

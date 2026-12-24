@@ -169,7 +169,7 @@ private struct RoomTopicCard: View {
                 }
                 Text(TimeText.at(Date(timeIntervalSince1970: Double(topic.last.at) / 1000))).font(.system(size: 11.5)).foregroundStyle(Look.faint)
             }
-            Text(topic.task?.title ?? topic.title)
+            Text(DispatchMarkdown.preview(topic.task?.title ?? topic.title))
                 .font(.system(size: 14, weight: .semibold)).foregroundStyle(Look.ink).lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if !topic.recent.isEmpty {
@@ -367,7 +367,7 @@ private struct RoomTopicListRow: View {
                     Rectangle().fill(news ? Color.signal : Color.clear).frame(width: 5, height: 5).padding(.top, 6)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title).font(.system(size: 13, weight: news ? .semibold : .regular)).foregroundStyle(item.info.closed == nil ? Look.ink : Look.ink2)
+                    Text(DispatchMarkdown.preview(item.title)).font(.system(size: 13, weight: news ? .semibold : .regular)).foregroundStyle(item.info.closed == nil ? Look.ink : Look.ink2)
                         .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                     HStack(spacing: 6) {
                         if let task = item.task {
@@ -375,12 +375,16 @@ private struct RoomTopicListRow: View {
                             if let owner = task.owner { Text("@" + owner).font(.system(size: 11)).foregroundStyle(Look.ink2).fixedSize() }
                         }
                         if item.thread {
-                            // Said in the room, every one of it (the panel's 群里 on each).
-                            RoomAsideLabel(word: "群里", help: "一串回复：每条都在群里说的，大家都看得到")
+                            // Said in the room, every one of it (the panel's Channel badge on each, #5333).
+                            RoomAsideLabel(word: "Channel", help: "一串回复：每条都在群里说的，大家都看得到")
                         } else if item.info.following, item.task == nil {
                             LookGlyph(icon: .bellFilled, symbol: "bell.fill", size: 10).foregroundStyle(Look.faint)
                         }
-                        Text(line).font(.system(size: 11.5)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.tail)
+                        if let closed = item.info.closed {
+                            Text(DispatchMarkdown.preview("结论：" + closed.text)).font(.system(size: 11.5)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.tail)
+                        } else {
+                            Text(line).font(.system(size: 11.5)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.tail)
+                        }
                     }
                 }
             }
