@@ -7,7 +7,7 @@ import { CODEX_COPYABLE, codexAuthProblem, DEFAULT_PROFILE } from "../profiles/s
 import { z } from "zod";
 import { checkedProxy, ExitError, ExitPool } from "../browser/exits.js";
 import { remoteCaller } from "../core/caller.js";
-import { apiAddress, PROFILE_AGENTS, PROFILE_COLORS, ProfileError, WIRE_AGENTS, type ProfileAgent, type ProfileProxy } from "../profiles/store.js";
+import { apiAddress, PROFILE_AGENTS, PROFILE_COLORS, ProfileError, WIRE_AGENTS, type ProfileAgent, type ProfileProxy, type ProfileStore } from "../profiles/store.js";
 import { SessionKeyError } from "../browser/sessionKey.js";
 import { WIRES } from "../core/wire.js";
 import { ApiKeyError } from "../profiles/apiKeys.js";
@@ -337,6 +337,23 @@ export function profileOfKey(key: string): { agent: ProfileAgent; id: string } |
   const at = key.lastIndexOf(".");
   const agent = PROFILE_AGENTS.find((a) => a === key.slice(0, at));
   return agent && at > 0 ? { agent, id: key.slice(at + 1) } : null;
+}
+
+/** Whether `key` resolves to a profile that owns a browser of its own (docs/profiles-v0.md §5.5): every non-Default
+ *  profile (including API-only ones like agy/opencode/pi that keep no separate agent home folder), Default for Claude
+ *  Code / Codex, or any profile with its own proxy. */
+export function profileBrowserSpec(
+  profiles: Pick<ProfileStore, "homeOf" | "proxyOf" | "kindOf">,
+  key: string,
+): { readonly proxy: ProfileProxy | null } | null {
+  const p = profileOfKey(key);
+  if (!p) return null;
+  const hasOwn =
+    (["claude-code", "codex"].includes(p.agent) && p.id === DEFAULT_PROFILE)
+    || (p.id !== DEFAULT_PROFILE && profiles.kindOf(p.agent, p.id) !== null)
+    || profiles.homeOf(p.agent, p.id) !== null
+    || profiles.proxyOf(p.agent, p.id) !== null;
+  return hasOwn ? { proxy: profiles.proxyOf(p.agent, p.id) } : null;
 }
 
 /** What something about to start under profile `id` is given of its way out: for a profile without a proxy of its

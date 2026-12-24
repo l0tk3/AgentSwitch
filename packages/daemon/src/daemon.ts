@@ -116,7 +116,7 @@ import { exitLookup } from "./browser/exit.js";
 import { ExitPool } from "./browser/exits.js";
 import { claudeSignedIn, codexSignedIn } from "./terminals/signIn.js";
 import { ProfileBrowsers } from "./browser/fleet.js";
-import { exitKey, profileOfKey } from "./api/profiles.js";
+import { exitKey, profileBrowserSpec, profileOfKey } from "./api/profiles.js";
 import { DEFAULT_DIRECT } from "./util/directRules.js";
 import type { BrowserHost } from "./browser/host.js";
 import { removeOwnBrowserFiles, sharedBrowser, sweepOwnBrowserFiles } from "./browser/setup.js";
@@ -412,7 +412,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
           zone: () => { const p = profileOfKey(key); return p ? profiles.all()[p.agent].profiles.find((x) => x.id === p.id)?.exit?.timezone ?? null : null; },
           // Its sign-in to claude.ai, when the profile keeps a session key (docs/profiles-v0.md §3.4).
           launched: async () => { const p = profileOfKey(key); if (p) await sessionKeys.launched(p.agent, p.id); } } }), exits,
-        (key) => { const p = profileOfKey(key); return p && ((["claude-code", "codex"].includes(p.agent) && p.id === DEFAULT_PROFILE) || profiles.homeOf(p.agent, p.id) || profiles.proxyOf(p.agent, p.id)) ? { proxy: profiles.proxyOf(p.agent, p.id) } : null; },
+        (key) => profileBrowserSpec(profiles, key),
         (key) => removeOwnBrowserFiles(cfg.home, key))
     : undefined;
   // Browser folders of profiles removed before a removal took them along (setup.ts): any profile still listed keeps its.

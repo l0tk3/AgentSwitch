@@ -13,7 +13,8 @@ import { Hono } from "hono";
 import { mountBrowser, mountProfileBrowsers } from "../src/api/browser.js";
 import { LocalAuth } from "../src/api/localAuth.js";
 import { listenLocal } from "../src/daemon.js";
-import { exitKey, profileOfKey } from "../src/api/profiles.js";
+import { exitKey, profileBrowserSpec, profileOfKey } from "../src/api/profiles.js";
+import { ProfileStore } from "../src/profiles/store.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import { markRemote } from "../src/core/caller.js";
 import { ProfileBrowsers } from "../src/browser/fleet.js";
@@ -228,6 +229,20 @@ describe("a profile's own browser", () => {
     expect(exitKey("claude-code", "abc123def0")).toBe("claude-code.abc123def0");
     expect(profileOfKey("claude-code.abc123def0")).toEqual({ agent: "claude-code", id: "abc123def0" });
     expect([profileOfKey("nobody.abc123def0"), profileOfKey("claude-code"), profileOfKey("")]).toEqual([null, null, null]);
+  });
+
+  it("includes non-Default API-only profiles (e.g. agy/opencode/pi) that have no agent home folder or proxy (#5298)", () => {
+    const home = mkdtempSync(join(tmpdir(), "agentswitch-profile-spec-"));
+    const store = new ProfileStore({ home, userHome: home });
+    const agy = store.create("agy", "cwork_agy", "api", { key: "sealed:test" });
+    const oc = store.create("opencode", "oc_key", "api", { key: "sealed:test", baseUrl: "https://api.example.com/v1", model: "gpt-4o" });
+    expect(store.homeOf("agy", agy.id)).toBeNull();
+    expect(store.proxyOf("agy", agy.id)).toBeNull();
+    expect(profileBrowserSpec(store, exitKey("agy", agy.id))).toEqual({ proxy: null });
+    expect(profileBrowserSpec(store, exitKey("opencode", oc.id))).toEqual({ proxy: null });
+    expect(profileBrowserSpec(store, exitKey("agy", "default"))).toBeNull();
+    expect(profileBrowserSpec(store, exitKey("agy", "deadbeef00"))).toBeNull();
+    expect(profileBrowserSpec(store, exitKey("claude-code", "default"))).toEqual({ proxy: null });
   });
 });
 
