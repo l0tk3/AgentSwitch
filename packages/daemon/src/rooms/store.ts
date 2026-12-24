@@ -497,8 +497,8 @@ export class RoomStore {
     const last = name.normalize("NFC").split(/[\\/]/).pop() ?? "";
     const clean = last.replace(/[\0\n\r:]/g, " ").replace(/^[.\s]+/, "").trim().slice(0, 120) || "file";
     const ext = extname(clean), stem = clean.slice(0, clean.length - ext.length);
-    // The same picture put again (pasted twice): the one there is, not another copy beside it (user #1708).
-    const same = sameIn(folder, bytes, ext);
+    // The same file put again (a picture of any name, or a document of the same name family): reuse it (user #1708, #5378).
+    const same = sameIn(folder, bytes, ext, undefined, clean);
     if (same !== null) return { path: join(folder, same), name: same, size: bytes.length };
     let as = clean;
     for (let n = 2; existsSync(join(folder, as)); n++) as = `${stem}-${n}${ext}`;

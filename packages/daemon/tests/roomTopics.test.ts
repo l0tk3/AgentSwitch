@@ -29,9 +29,14 @@ describe("a room's shared folder through the service", () => {
     const one = store.putFile(room.id, "pasted.png", Buffer.from("same"));
     expect(store.putFile(room.id, "pasted-20261214-231150.png", Buffer.from("same"))).toEqual(one);
     expect(store.putFile(room.id, "pasted.png", Buffer.from("else")).name).toBe("pasted-2.png");
-    // Pictures only (review #1731).
-    expect(store.putFile(room.id, "alpha.md", Buffer.from("同一段")).name).toBe("alpha.md");
+    // Different names of the same bytes stay distinct (review #1731); same name + bytes reuses without -2/-3 (#5378).
+    const alpha = store.putFile(room.id, "alpha.md", Buffer.from("同一段"));
+    expect(alpha.name).toBe("alpha.md");
     expect(store.putFile(room.id, "beta.md", Buffer.from("同一段")).name).toBe("beta.md");
+    expect(store.putFile(room.id, "alpha.md", Buffer.from("同一段"))).toEqual(alpha);
+    const alphaV2 = store.putFile(room.id, "alpha.md", Buffer.from("改过"));
+    expect(alphaV2.name).toBe("alpha-2.md");
+    expect(store.putFile(room.id, "alpha.md", Buffer.from("改过"))).toEqual(alphaV2);
   });
 });
 

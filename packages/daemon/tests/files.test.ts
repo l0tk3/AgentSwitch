@@ -1,10 +1,12 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { sweepDir } from "../src/files/artifacts.js";
 import { contentType, safeName } from "../src/files/names.js";
-import { moveFile, Uploads } from "../src/files/uploads.js";
+import { moveFile, reuseIn, Uploads } from "../src/files/uploads.js";
+import { sameNameFamily } from "../src/util/sameFile.js";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "agentswitch-files-"));
 
@@ -16,6 +18,7 @@ describe("names", () => {
     expect(safeName("")).toBe("file");
     expect(safeName("x".repeat(300) + ".txt").length).toBeLessThanOrEqual(120);
     expect(safeName("截图 2026-09-21.png")).toBe("截图 2026-09-21.png");
+    expect(safeName("cafe\u0301.md")).toBe("caf\u00e9.md");
   });
   it("names content types", () => {
     expect(contentType("a.PNG")).toBe("image/png");
@@ -48,13 +51,67 @@ describe("uploads", () => {
     const other = u.moveToDir([u.stage("pasted-1.png", Buffer.from("else"), "image/png").id, u.stage("same.txt", Buffer.from("same"), "text/plain").id], dir);
     expect(other.map((x) => x.name)).toEqual(["pasted-1-2.png", "same.txt"]);
     expect(readdirSync(dir).sort()).toEqual(["pasted-1-2.png", "pasted-1.png", "same.txt"]);
-    // Pictures only: two notes of the same bytes are two files the user named (review #1731).
+    // Different names of the same bytes remain two distinct files (review #1731).
     expect(u.moveToDir([u.stage("a.md", Buffer.from(""), "text/markdown").id, u.stage("b.md", Buffer.from(""), "text/markdown").id], dir).map((x) => x.name)).toEqual(["a.md", "b.md"]);
+    // Same non-picture file sent again reuses the existing copy instead of stacking -2/-3 (#5378).
+    const docV1 = u.moveToDir([u.stage("spec.md", Buffer.from("v1"), "text/markdown").id], dir);
+    expect(docV1.map((x) => x.name)).toEqual(["spec.md"]);
+    expect(u.moveToDir([u.stage("spec.md", Buffer.from("v1"), "text/markdown").id], dir).map((x) => x.name)).toEqual(["spec.md"]);
+    // Edited content under the same name gets -2 without clobbering v1; repeating v2 reuses -2 instead of making -3.
+    expect(u.moveToDir([u.stage("spec.md", Buffer.from("v2"), "text/markdown").id], dir).map((x) => x.name)).toEqual(["spec-2.md"]);
+    expect(u.moveToDir([u.stage("spec.md", Buffer.from("v2"), "text/markdown").id], dir).map((x) => x.name)).toEqual(["spec-2.md"]);
+    // Repeating v1 again still prefers exact spec.md.
+    expect(u.moveToDir([u.stage("spec.md", Buffer.from("v1"), "text/markdown").id], dir).map((x) => x.name)).toEqual(["spec.md"]);
+    // User-named spec-2.md with v1 bytes does NOT merge into spec.md (different stem), nor does other.md with v2.
+    expect(u.moveToDir([u.stage("other.md", Buffer.from("v2"), "text/markdown").id], dir).map((x) => x.name)).toEqual(["other.md"]);
+    const reportDir = join(tmp(), "attach-report");
+    expect(u.moveToDir([u.stage("report.md", Buffer.from("A"), "text/markdown").id], reportDir).map((x) => x.name)).toEqual(["report.md"]);
+    expect(u.moveToDir([u.stage("report-2.md", Buffer.from("A"), "text/markdown").id], reportDir).map((x) => x.name)).toEqual(["report-2.md"]);
+    // Spaces normalized to dashes, NFD normalized to NFC, and extensionless files all deduplicate cleanly.
+    expect(u.moveToDir([u.stage("my notes.pdf", Buffer.from("%PDF"), "application/pdf").id], reportDir).map((x) => x.name)).toEqual(["my-notes.pdf"]);
+    expect(u.moveToDir([u.stage("my notes.pdf", Buffer.from("%PDF"), "application/pdf").id], reportDir).map((x) => x.name)).toEqual(["my-notes.pdf"]);
+    expect(u.moveToDir([u.stage("Makefile", Buffer.from("all:"), "application/octet-stream").id], reportDir).map((x) => x.name)).toEqual(["Makefile"]);
+    expect(u.moveToDir([u.stage("Makefile", Buffer.from("all:"), "application/octet-stream").id], reportDir).map((x) => x.name)).toEqual(["Makefile"]);
+    expect(u.moveToDir([u.stage("cafe\u0301.md", Buffer.from("hi"), "text/markdown").id], reportDir).map((x) => x.name)).toEqual(["caf\u00e9.md"]);
+    expect(u.moveToDir([u.stage("caf\u00e9.md", Buffer.from("hi"), "text/markdown").id], reportDir).map((x) => x.name)).toEqual(["caf\u00e9.md"]);
     // A name with a space there (put by something else) is not typed into a terminal: a one-word copy beside it.
     writeFileSync(join(dir, "my img.png"), "shot");
     expect(u.moveToDir([u.stage("pasted.png", Buffer.from("shot"), "image/png").id], dir).map((x) => x.name)).toEqual(["pasted.png"]);
     // Where names keep their spaces, it is the one there.
     expect(u.moveToDir([u.stage("again.png", Buffer.from("shot"), "image/png").id], dir, false).map((x) => x.name)).toEqual(["my img.png"]);
+  });
+
+  it("sameNameFamily matches exact name and freeName -2/-3 copies only", () => {
+    expect(sameNameFamily("spec.md", "spec.md")).toBe(true);
+    expect(sameNameFamily("spec-2.md", "spec.md")).toBe(true);
+    expect(sameNameFamily("spec-10.md", "spec.md")).toBe(true);
+    expect(sameNameFamily("spec-1.md", "spec.md")).toBe(false);
+    expect(sameNameFamily("spec-02.md", "spec.md")).toBe(false);
+    expect(sameNameFamily("spec.md", "spec-2.md")).toBe(false);
+    expect(sameNameFamily("other.md", "spec.md")).toBe(false);
+    expect(sameNameFamily("Makefile-2", "Makefile")).toBe(true);
+    expect(sameNameFamily("Makefile-2.txt", "Makefile")).toBe(false);
+    expect(sameNameFamily("cafe\u0301-2.md", "caf\u00e9.md")).toBe(true);
+  });
+
+  it("reuseIn verifies exact filename and sha256 strictly inside dir without following symlinks (#5378)", () => {
+    const dir = join(tmp(), "attach");
+    const outside = join(tmp(), "secret.txt");
+    const u = new Uploads(join(tmp(), "uploads"));
+    const body = Buffer.from("unchanged payload");
+    const digest = createHash("sha256").update(body).digest("hex");
+    const [placed] = u.moveToDir([u.stage("report.pdf", body, "application/pdf").id], dir);
+    expect(reuseIn(dir, placed!.name, digest)).toMatchObject({ name: "report.pdf", path: placed!.path, size: body.length, type: "application/pdf" });
+    expect(reuseIn(dir, placed!.name, "0".repeat(64))).toBeNull();
+    expect(reuseIn(dir, "missing.pdf", digest)).toBeNull();
+    expect(reuseIn(dir, "../secret.txt", digest)).toBeNull();
+    expect(reuseIn(dir, ".hidden", digest)).toBeNull();
+    writeFileSync(join(dir, "has space.txt"), body);
+    expect(reuseIn(dir, "has space.txt", digest, true)).toBeNull();
+    expect(reuseIn(dir, "has space.txt", digest, false)?.name).toBe("has space.txt");
+    writeFileSync(outside, body);
+    symlinkSync(outside, join(dir, "link.txt"));
+    expect(reuseIn(dir, "link.txt", digest)).toBeNull();
   });
 
   it("sweeps stale staging dirs", () => {

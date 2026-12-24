@@ -23,7 +23,7 @@ const TYPES: Record<string, string> = {
 
 /** Basename only, no control characters or path separators, never a dotfile, bounded length. */
 export function safeName(raw: string): string {
-  const base = basename(raw.replace(/\\/g, "/")).replace(/[\u0000-\u001f\u007f/]/g, "_").trim();
+  const base = basename(raw.normalize("NFC").replace(/\\/g, "/")).replace(/[\u0000-\u001f\u007f/]/g, "_").trim();
   const noDot = base.startsWith(".") ? "_" + base.slice(1) : base;
   if (!noDot) return "file";
   if (noDot.length <= MAX_NAME_LENGTH) return noDot;

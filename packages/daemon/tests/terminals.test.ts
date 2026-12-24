@@ -3,6 +3,7 @@
  *  answered from the API, audit, delete. No model is called. */
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -2529,6 +2530,119 @@ describe("terminals over HTTP", () => {
     expect((await call("DELETE", `/terminals/${id}`)).status).toBe(200);
   });
 
+  it("reuses unchanged terminal attachments by name + sha256 on /input and /attach without re-uploading or -2 suffixes (#5378)", async () => {
+    const { base, token, call } = await start();
+    const created = await call("POST", "/terminals", { harness: "claude-code", cwd: tmpdir() });
+    const id = created.json.terminal.id as string;
+    const events = follow(base, token, id);
+    const screen = () => events.filter((e) => e.event === "snapshot" || e.event === "output").map((e) => e.data.data).join("");
+    await until(() => screen().includes("fake agent ready"));
+
+    const stageBytes = async (name: string, bytes: Buffer) => {
+      const form = new FormData();
+      form.append("file", new Blob([new Uint8Array(bytes)], { type: "application/octet-stream" }), name);
+      return ((await (await fetch(`${base}/uploads`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: form })).json()) as { files: { id: string }[] }).files[0]!.id;
+    };
+    const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+
+    // Turn 1: upload a non-picture document via /input -> response reports placed files for client cache.
+    const docBytes = Buffer.from("# Spec v1\nhello");
+    const docId = await stageBytes("my spec.md", docBytes);
+    const turn1 = await call("POST", `/terminals/${id}/input`, {
+      text: "先看 [File #1]", seal: false,
+      attachments: [{ token: "[File #1]", upload: docId }],
+    });
+    const docPath = join(tmpdir(), "agentswitch-attach", id, "my-spec.md");
+    expect(turn1.status).toBe(200);
+    expect(turn1.json).toMatchObject({
+      ok: true, attached: 1,
+      files: [{ token: "[File #1]", name: "my-spec.md", path: docPath, size: docBytes.length }],
+    });
+    await until(() => screen().includes(`got: 先看 ${docPath}`));
+
+    // Turn 2: reuse via name + sha256 with ZERO upload -> types exact same path, no -2 file created.
+    const turn2 = await call("POST", `/terminals/${id}/input`, {
+      text: "再看 [File #1]", seal: false,
+      attachments: [{ token: "[File #1]", reused: { name: "my-spec.md", sha256: sha(docBytes) } }],
+    });
+    expect(turn2.status).toBe(200);
+    expect(turn2.json).toMatchObject({
+      ok: true, attached: 1,
+      files: [{ token: "[File #1]", name: "my-spec.md", path: docPath, size: docBytes.length }],
+    });
+    await until(() => screen().includes(`got: 再看 ${docPath}`));
+    expect(existsSync(join(tmpdir(), "agentswitch-attach", id, "my-spec-2.md"))).toBe(false);
+
+    // Mixed turn where reused file was swept on disk: 409 attachment-missing BEFORE consuming staged upload!
+    rmSync(docPath);
+    const extraBytes = Buffer.from("second file");
+    const extraId = await stageBytes("extra.txt", extraBytes);
+    const missing = await call("POST", `/terminals/${id}/input`, {
+      text: "看 [File #1] 和 [File #2]", seal: false,
+      attachments: [
+        { token: "[File #1]", reused: { name: "my-spec.md", sha256: sha(docBytes) } },
+        { token: "[File #2]", upload: extraId },
+      ],
+    });
+    expect(missing.status).toBe(409);
+    expect(missing.json).toMatchObject({ code: "attachment-missing", tokens: ["[File #1]"] });
+    // Retry: only re-upload the missing file; the previously staged extraId is still intact and usable.
+    const docRetryId = await stageBytes("my spec.md", docBytes);
+    const retried = await call("POST", `/terminals/${id}/input`, {
+      text: "看 [File #1] 和 [File #2]", seal: false,
+      attachments: [
+        { token: "[File #1]", upload: docRetryId },
+        { token: "[File #2]", upload: extraId },
+      ],
+    });
+    expect(retried.status).toBe(200);
+    const extraPath = join(tmpdir(), "agentswitch-attach", id, "extra.txt");
+    await until(() => screen().includes(`got: 看 ${docPath} 和 ${extraPath}`));
+
+    // Validation rejects traversal, spaces, dotfiles, bad sha256, and combined upload+reused.
+    for (const bad of [
+      { token: "[File #1]", reused: { name: "../x.md", sha256: sha(docBytes) } },
+      { token: "[File #1]", reused: { name: ".env", sha256: sha(docBytes) } },
+      { token: "[File #1]", reused: { name: "a b.md", sha256: sha(docBytes) } },
+      { token: "[File #1]", reused: { name: "my-spec.md", sha256: "not-a-hash" } },
+      { token: "[File #1]", upload: "abcd1234ef56", reused: { name: "my-spec.md", sha256: sha(docBytes) } },
+    ]) {
+      expect((await call("POST", `/terminals/${id}/input`, { text: "看 [File #1]", attachments: [bad] })).status, JSON.stringify(bad)).toBe(400);
+    }
+
+    // /attach reports reusable: true, preserves mixed items order, and returns 409 without consuming staged uploads.
+    const thirdBytes = Buffer.from("third");
+    const thirdId = await stageBytes("third.txt", thirdBytes);
+    const att1 = await call("POST", `/terminals/${id}/attach`, {
+      items: [
+        { reused: { name: "my-spec.md", sha256: sha(docBytes) } },
+        { upload: thirdId },
+      ],
+    });
+    expect(att1.status).toBe(200);
+    expect(att1.json.reusable).toBe(true);
+    const thirdPath = join(tmpdir(), "agentswitch-attach", id, "third.txt");
+    expect((att1.json.files as { path: string }[]).map((f) => f.path)).toEqual([docPath, thirdPath]);
+
+    // Missing reused item in /attach returns 409 with indices and leaves staged upload intact.
+    rmSync(thirdPath);
+    const fourthBytes = Buffer.from("fourth");
+    const fourthId = await stageBytes("fourth.txt", fourthBytes);
+    const attMiss = await call("POST", `/terminals/${id}/attach`, {
+      items: [
+        { upload: fourthId },
+        { reused: { name: "third.txt", sha256: sha(thirdBytes) } },
+      ],
+    });
+    expect(attMiss.status).toBe(409);
+    expect(attMiss.json).toMatchObject({ code: "attachment-missing", indices: [1] });
+    const attRetry = await call("POST", `/terminals/${id}/attach`, { uploads: [fourthId] });
+    expect(attRetry.status).toBe(200);
+    expect(attRetry.json.reusable).toBe(true);
+
+    expect((await call("DELETE", `/terminals/${id}`)).status).toBe(200);
+  });
+
   it("takes no reply while an agent that has no session yet shows a list of its own: the folder question is answered by a row (2026-11-10)", async () => {
     const { call, cwd } = await start();
     const id = (await call("POST", "/terminals", { harness: "claude-code", cwd })).json.terminal.id as string;
@@ -2744,6 +2858,20 @@ describe("terminals over HTTP", () => {
     expect(off.status).toBe(403);
     expect(await off.json()).toMatchObject({ code: "files-off" });
     expect((await daemon.api.request(`/files?path=${encodeURIComponent(cwd)}`, {}, phone)).status).toBe(403);
+    // Even with files-off, a paired device may still upload and reuse attachments inside this terminal's own attachDir (#5378).
+    const upForm = new FormData();
+    const upBytes = Buffer.from("remote-doc");
+    upForm.append("file", new Blob([new Uint8Array(upBytes)], { type: "text/plain" }), "doc.txt");
+    const upRes = await daemon.api.request("/uploads", { method: "POST", body: upForm }, phone);
+    expect(upRes.status).toBe(200);
+    const upId = ((await upRes.json()) as { files: { id: string }[] }).files[0]!.id;
+    expect((await req(`/terminals/${id}/input`, { text: "传 [File #1]", seal: false, attachments: [{ token: "[File #1]", upload: upId }] })).status).toBe(200);
+    const reusedRes = await req(`/terminals/${id}/input`, {
+      text: "再传 [File #1]", seal: false,
+      attachments: [{ token: "[File #1]", reused: { name: "doc.txt", sha256: createHash("sha256").update(upBytes).digest("hex") } }],
+    });
+    expect(reusedRes.status).toBe(200);
+    expect(await reusedRes.json()).toMatchObject({ ok: true, attached: 1, files: [{ token: "[File #1]", name: "doc.txt" }] });
     // This node's own screens still may, and never AgentSwitch's own credential places.
     expect((await daemon.api.request(`/files?path=${encodeURIComponent(cwd)}`)).status).toBe(200);
     writeFileSync(join(home, "local-token"), "t");

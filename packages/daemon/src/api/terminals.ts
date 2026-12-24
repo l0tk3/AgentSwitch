@@ -15,6 +15,7 @@ import { remoteCaller } from "../core/caller.js";
 import { SSE_HEARTBEAT_MS } from "../core/limits.js";
 import type { TerminalAudit } from "../terminals/audit.js";
 import { attachable } from "../files/browse.js";
+import { reuseIn, type Attachment } from "../files/uploads.js";
 import { viewerFor } from "./browse.js";
 import type { ElsewhereCheck } from "../terminals/elsewhere.js";
 import { BG_RUNNING_ACTIONS, BG_RUNNING_NOTICE, BG_STOPPED_ACTIONS, checkPicks, CLAUDE_BG_ID, goesOnWith, MAX_OTHER, PERMISSION_MODES, RETRY_TEXT, TERMINAL_HARNESSES, TerminalError, type QuestionPick, type TerminalEvent, type TerminalHarness, type TerminalHost, CLAUDE_MODES, isAgentCommand } from "../terminals/host.js";
@@ -110,7 +111,18 @@ function shown(t: TerminalInfo, forRoom: string | null = null) {
 const MAX_INPUT = 20_000;
 /** Sessions' folders whose git is shown: the most recently used ones, at most this many (the terminals' always). */
 const GIT_FOLDERS = 60;
-const Attach = z.object({ uploads: z.array(z.string().min(1).max(64)).min(1).max(10) });
+const ReusedAttachment = z.object({
+  name: z.string().min(1).max(120).regex(/^[^./\\\x00-\x1f\x7f\s][^/\\\x00-\x1f\x7f\s]*$/, "a one-word filename"),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/, "a sha256 hex digest"),
+});
+const AttachItem = z.object({
+  upload: z.string().min(1).max(64).optional(),
+  reused: ReusedAttachment.optional(),
+}).refine((a) => (a.upload !== undefined) !== (a.reused !== undefined), "one of upload, reused");
+const Attach = z.object({
+  uploads: z.array(z.string().min(1).max(64)).min(1).max(10).optional(),
+  items: z.array(AttachItem).min(1).max(10).optional(),
+}).refine((a) => (a.uploads !== undefined) !== (a.items !== undefined), "one of uploads, items");
 const Size = { cols: z.number().int().min(20).max(500), rows: z.number().int().min(5).max(300) };
 /** A model id goes to the agent as `--model <id>`: never one that could read as a flag. */
 const ModelId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,199}$/, "not a model id");
@@ -131,7 +143,9 @@ const Input = z.object({
     upload: z.string().min(1).max(64).optional(),
     // No control character: nothing in it could end the paste or enter a line.
     path: z.string().min(2).max(4096).regex(/^\/[^\x00-\x1f\x7f]*$/, "an absolute path").optional(),
-  }).refine((a) => (a.upload === undefined) !== (a.path === undefined), "one of upload, path")).max(10).default([]),
+    // Already placed in this terminal's attachment folder on an earlier turn (verified by name + sha256, #5378).
+    reused: ReusedAttachment.optional(),
+  }).refine((a) => [a.upload, a.path, a.reused].filter((x) => x !== undefined).length === 1, "one of upload, path, reused")).max(10).default([]),
 });
 /** Retry of a failed turn: the session and the failure the screen showed. */
 const RetryFailed = z.object({ session: SessionId.nullable(), failedAt: z.number() }).strict();
@@ -1246,6 +1260,21 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
         if (why) return c.json({ error: `文件不存在：${p}` }, 400);
       }
     }
+    const reusedTokens = used.filter((t) => byToken.get(t)!.reused !== undefined);
+    const reusedFiles: Attachment[] = [];
+    if (reusedTokens.length) {
+      const dir = attachDir(id);
+      const missingReused: string[] = [];
+      for (const t of reusedTokens) {
+        const ref = byToken.get(t)!.reused!;
+        const found = reuseIn(dir, ref.name, ref.sha256, true);
+        if (found) reusedFiles.push(found);
+        else missingReused.push(t);
+      }
+      if (missingReused.length) {
+        return c.json({ error: "附件已不在缓存中，请重新上传", code: "attachment-missing", tokens: missingReused }, 409);
+      }
+    }
     const staged = used.filter((t) => byToken.get(t)!.upload !== undefined);
     let moved: { name: string; path: string; size: number }[] = [];
     if (staged.length) {
@@ -1253,9 +1282,17 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       catch (err) { return c.json({ error: (err as Error).message }, 400); }
     }
     const sized = (p: string): number => { try { const st = statSync(p); return st.isFile() ? st.size : 0; } catch { return 0; } };
-    const files = [...moved, ...local.map((t) => ({ name: byToken.get(t)!.path!.split("/").pop() ?? "", path: byToken.get(t)!.path!, size: sized(byToken.get(t)!.path!) }))];
+    const files = [...moved, ...reusedFiles, ...local.map((t) => ({ name: byToken.get(t)!.path!.split("/").pop() ?? "", path: byToken.get(t)!.path!, size: sized(byToken.get(t)!.path!) }))];
     // Typed as a terminal types a dropped file: one word, whatever is in its name.
-    const path = new Map([...staged.map((t, i): [string, string] => [t, moved[i]!.path]), ...local.map((t): [string, string] => [t, droppedPath(byToken.get(t)!.path!)])]);
+    const path = new Map([
+      ...staged.map((t, i): [string, string] => [t, moved[i]!.path]),
+      ...reusedTokens.map((t, i): [string, string] => [t, reusedFiles[i]!.path]),
+      ...local.map((t): [string, string] => [t, droppedPath(byToken.get(t)!.path!)]),
+    ]);
+    const placed = [
+      ...staged.map((t, i) => ({ token: t, name: moved[i]!.name, path: moved[i]!.path, size: moved[i]!.size })),
+      ...reusedTokens.map((t, i) => ({ token: t, name: reusedFiles[i]!.name, path: reusedFiles[i]!.path, size: reusedFiles[i]!.size })),
+    ];
     // A pi just started puts what is entered back into its box and sends nothing ("Startup is still in progress"):
     // it is written once pi takes it (host.ts `takesInput`; docs/terminal-v0.md §3).
     await host.takesInput(id);
@@ -1286,8 +1323,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     // What was typed and entered shows on the record's screens until the record itself holds it.
     if (body.data.submit) host.replied(id, text, files.length);
     audit.record({ terminal: id, action: "input", via: via(c), detail: { length: body.data.text.length, files: files.length, bytes: files.reduce((n, f) => n + f.size, 0) } });
-    // `sealed`: always none now; older screens read the field.
-    return c.json({ ok: true, sealed: 0, attached: files.length });
+    // `sealed`: always none now; older screens read the field. `files`: placed/reused uploads for client cache (#5378).
+    return c.json({ ok: true, sealed: 0, attached: files.length, ...(placed.length ? { files: placed } : {}) });
   });
 
   // Retry of a failed turn, a route of its own and not a field of `/input` (review #4301): a service that does not know
@@ -1317,14 +1354,42 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const info = host.get(id);
     if (!info) return c.json({ error: "not found" }, 404);
     if (info.status === "exited") return c.json({ error: `terminal ${id} has ended` }, 409);
-    let files;
-    try { files = attachTo(id, body.data.uploads); }
-    catch (err) { return c.json({ error: (err as Error).message }, 400); }
+    let files: Attachment[];
+    if (body.data.items) {
+      const dir = attachDir(id);
+      const reusedByIdx = new Map<number, Attachment>();
+      const missingIndices: number[] = [];
+      const uploadIndices: number[] = [];
+      const uploadIds: string[] = [];
+      for (const [i, item] of body.data.items.entries()) {
+        if (item.reused) {
+          const found = reuseIn(dir, item.reused.name, item.reused.sha256, true);
+          if (found) reusedByIdx.set(i, found);
+          else missingIndices.push(i);
+        } else if (item.upload) {
+          uploadIndices.push(i);
+          uploadIds.push(item.upload);
+        }
+      }
+      if (missingIndices.length) {
+        return c.json({ error: "附件已不在缓存中，请重新上传", code: "attachment-missing", indices: missingIndices }, 409);
+      }
+      let moved: Attachment[] = [];
+      if (uploadIds.length) {
+        try { moved = attachTo(id, uploadIds); }
+        catch (err) { return c.json({ error: (err as Error).message }, 400); }
+      }
+      const movedByIdx = new Map(uploadIndices.map((idx, k) => [idx, moved[k]!]));
+      files = body.data.items.map((_, i) => reusedByIdx.get(i) ?? movedByIdx.get(i)!);
+    } else {
+      try { files = attachTo(id, body.data.uploads!); }
+      catch (err) { return c.json({ error: (err as Error).message }, 400); }
+    }
     try {
       host.write(id, replyBytes(`${files.map((f) => f.path).join(" ")} `, host.bracketedPaste(id), false));
     } catch (err) { return failed(c, err); }
     audit.record({ terminal: id, action: "attach", via: via(c), detail: { count: files.length, bytes: files.reduce((n, f) => n + f.size, 0) } });
-    return c.json({ files });
+    return c.json({ files, reusable: true });
   });
 
   // What `/` offers on the phone: the agent's slash commands in the terminal's folder (read afresh: a command file

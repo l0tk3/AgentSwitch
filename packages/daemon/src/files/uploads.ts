@@ -1,11 +1,11 @@
 /** Upload staging: each upload gets its own directory under $AGENTSWITCH_HOME/uploads/<id>/<name>,
  *  then `moveInto` relocates the chosen ones into a task's <cwd>/in/. Stale staging dirs are swept. */
 
-import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { extname, join } from "node:path";
 import { sameIn } from "../util/sameFile.js";
-import { contentType, safeName } from "./names.js";
+import { contentType, MAX_FILE_BYTES, MAX_NAME_LENGTH, safeName } from "./names.js";
 
 export type Attachment = {
   readonly name: string;
@@ -54,9 +54,9 @@ export class Uploads {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     return found.map(({ id, name, size }) => {
       const wanted = dashes ? name.replace(/\s+/g, "-") : name;
-      // The same picture sent again (pasted twice): the one already there — of a name this would give, one word when
-      // the names are (review #1731).
-      const same = sameIn(dir, readFileSync(join(this.dir, id, name)), extname(wanted), dashes ? (n) => !/\s/.test(n) : undefined);
+      // The same file sent again (a picture of any name, or a document of the same name family): reuse the one already
+      // there — of a name this would give, one word when the names are (user #1708, #5378; review #1731).
+      const same = sameIn(dir, readFileSync(join(this.dir, id, name)), extname(wanted), dashes ? (n) => !/\s/.test(n) : undefined, wanted);
       if (same !== null) {
         rmSync(join(this.dir, id), { recursive: true, force: true });
         return { name: same, path: join(dir, same), size, type: contentType(same) };
@@ -68,6 +68,28 @@ export class Uploads {
     });
   }
 
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** An attachment already placed in `dir` matching exact filename `name` and `sha256`. Never follows symlinks or
+ *  escapes `dir`. Returns its Attachment record, or null when missing, changed, or invalid (#5378). */
+export function reuseIn(dir: string, name: string, sha256: string, dashes = true): Attachment | null {
+  if (!name || name.length > MAX_NAME_LENGTH || name.startsWith(".") || name === "." || name === ".." || /[/\\\x00-\x1f\x7f]/.test(name)) {
+    return null;
+  }
+  if (dashes && /\s/.test(name)) return null;
+  if (!SHA256_HEX.test(sha256)) return null;
+  try { if (!lstatSync(dir).isDirectory()) return null; } catch { return null; }
+  const at = join(dir, name);
+  let st;
+  try { st = lstatSync(at); } catch { return null; }
+  if (!st.isFile() || st.size > MAX_FILE_BYTES) return null;
+  let actual: Buffer;
+  try { actual = createHash("sha256").update(readFileSync(at)).digest(); } catch { return null; }
+  const expected = Buffer.from(sha256, "hex");
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+  return { name, path: at, size: st.size, type: contentType(name) };
 }
 
 /** A file moved, also to another file system: a terminal's attachments go to the system's temporary folder, which on
