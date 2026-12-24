@@ -367,14 +367,18 @@ struct RoomMessageRow: View {
                 if message.deleted {
                     Text("这条消息已删除").font(.system(size: Look.scaled(13))).italic().foregroundStyle(Look.faint)
                 } else {
-                    if let digest, !expanded {
-                        RoomMessageText(text: digest.lead, handles: handles, size: 13, tinted: false, bold: true, lineSpacing: 3)
-                            .opacity(message.rewound ? 0.55 : 1)
-                    } else {
-                        RoomMessageText(text: message.text, handles: handles, size: tight ? 13 : classic ? 13 : 13.5, fold: long && !expanded ? foldLines : nil,
-                                        tinted: !tight, lineSpacing: tight ? 3 : 4)
-                            .opacity(message.rewound ? 0.55 : 1)
+                    Group {
+                        if let digest, !expanded {
+                            RoomMessageText(text: digest.lead, handles: handles, size: 13, tinted: false, bold: true, lineSpacing: 3)
+                                .opacity(message.rewound ? 0.55 : 1)
+                        } else {
+                            RoomMessageText(text: message.text, handles: handles, size: tight ? 13 : classic ? 13 : 13.5, fold: long && !expanded ? foldLines : nil,
+                                            tinted: !tight, lineSpacing: tight ? 3 : 4)
+                                .opacity(message.rewound ? 0.55 : 1)
+                        }
                     }
+                    // WeChat-style right-click (#5410): default to the message menu unless clicking inside selected text.
+                    .background(RoomMessageContextAnchor(active: actions.chosen == nil))
                     if message.rewound {
                         Text("已退回 · 它退回到这之前了，不记得说过这条").font(.system(size: 11.5)).foregroundStyle(Look.faint)
                     }
