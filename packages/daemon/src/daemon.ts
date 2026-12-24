@@ -650,7 +650,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     roomEnding = true;
     const ask = roomAsk;
     void endRooms(rooms, async (id) => {
-      const res = await ask("DELETE", `/rooms/${id}`);
+      const res = await ask("DELETE", `/rooms/${id}?deleteSessions=1`);
       if (res.status >= 300) throw new Error(`dissolving refused (${res.status})`);
     }, Date.now(), () => roomDelivery.look()).finally(() => { roomEnding = false; });
   }, ROOM_ENDS_MS);

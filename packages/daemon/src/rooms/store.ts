@@ -103,6 +103,9 @@ export type Seat = {
   readonly byAgent: boolean;
   /** The terminal of the session that started it, when one did. */
   readonly starter?: string;
+  /** True when an admin brought an already-existing conversation into the room via `resume`: auto-dissolve must never
+   *  delete its preexisting session transcript. */
+  readonly preexisting?: true;
   /** When it left; its handle and face stay with what it said. */
   readonly left?: number;
   readonly was?: SeatWas;
@@ -826,9 +829,13 @@ export class RoomStore {
   }
 
   /** The sessions a terminal's session started that still sit in a room. */
-  startedBy(terminal: string): number {
+  startedBy(terminal: string, isLive?: (terminal: string) => boolean): number {
     const found = new Set<string>();
-    for (const room of this.all().values()) for (const s of room.seats) if (s.starter === terminal && s.left === undefined && s.terminal) found.add(s.terminal);
+    for (const room of this.all().values()) {
+      for (const s of room.seats) {
+        if (s.starter === terminal && s.left === undefined && s.terminal && (!isLive || isLive(s.terminal))) found.add(s.terminal);
+      }
+    }
     return found.size;
   }
 
@@ -849,10 +856,37 @@ export class RoomStore {
   /** The sessions started for this room (an admin's `add` of a new one) that still sit here and in no other room:
    *  what dissolving the room ends with it. */
   startedFor(id: string): string[] {
+    return this.startedSeatsFor(id).flatMap((t) => (t.terminal ? [t.terminal] : []));
+  }
+
+  /** Richer view of `startedFor`: includes both still-running and already-`end`ed agent-started seats in this room
+   *  (excluding any whose terminal or session still sits in another room), with `ownSession` false for seats brought in
+   *  via `resume` of a preexisting conversation so auto-dissolve never deletes user-owned transcripts. */
+  startedSeatsFor(id: string): { readonly terminal?: string; readonly session?: { readonly agent: string; readonly id: string }; readonly ownSession: boolean }[] {
     const room = this.get(id);
-    const elsewhere = new Set<string>();
-    for (const other of this.all().values()) if (other.id !== id) for (const s of other.seats) if (s.left === undefined && s.terminal) elsewhere.add(s.terminal);
-    return room.seats.flatMap((s) => (s.starter && s.left === undefined && s.terminal && !elsewhere.has(s.terminal) ? [s.terminal] : []));
+    const elsewhereTerminals = new Set<string>();
+    const elsewhereSessions = new Set<string>();
+    for (const other of this.all().values()) {
+      if (other.id === id) continue;
+      for (const s of other.seats) {
+        if (s.left !== undefined) continue;
+        if (s.terminal) elsewhereTerminals.add(s.terminal);
+        if (s.session?.id && s.was?.agent) elsewhereSessions.add(`${s.was.agent}:${s.session.id}`);
+      }
+    }
+    const out: { readonly terminal?: string; readonly session?: { readonly agent: string; readonly id: string }; readonly ownSession: boolean }[] = [];
+    for (const s of room.seats) {
+      if (!s.starter || s.left !== undefined) continue;
+      if (s.terminal && elsewhereTerminals.has(s.terminal)) continue;
+      const sessKey = s.session?.id && s.was?.agent ? `${s.was.agent}:${s.session.id}` : null;
+      if (sessKey && elsewhereSessions.has(sessKey)) continue;
+      out.push({
+        ...(s.terminal ? { terminal: s.terminal } : {}),
+        ...(s.session?.id && s.was?.agent ? { session: { agent: s.was.agent, id: s.session.id } } : {}),
+        ownSession: !s.preexisting,
+      });
+    }
+    return out;
   }
 
   remove(id: string): void {
@@ -867,7 +901,7 @@ export class RoomStore {
   // ---- seats
 
   /** A session takes a seat. One that sat here before takes its old seat again, name and face as they were. */
-  seat(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly byAgent?: boolean; readonly starter?: string }): Seat {
+  seat(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly byAgent?: boolean; readonly starter?: string; readonly preexisting?: boolean }): Seat {
     const room = this.get(id);
     const old = room.seats.find((s) => s.terminal === o.terminal);
     if (old && old.left === undefined) throw new RoomError(409, `这个会话已经在房间里了（@${old.handle}）`);
@@ -875,7 +909,7 @@ export class RoomStore {
     const byAgent = o.byAgent ?? old?.byAgent ?? false;
     if (old) {
       const { left: _left, ...rest } = old;
-      const back: Seat = { ...rest, member: newMember(), joinedAt: this.now(), addedBy: o.by ?? YOU, was: o.was, byAgent, canAdd: byAgent && o.by !== undefined && o.by !== YOU ? false : (o.canAdd ?? old.canAdd), ...(o.starter ? { starter: o.starter } : {}) };
+      const back: Seat = { ...rest, member: newMember(), joinedAt: this.now(), addedBy: o.by ?? YOU, was: o.was, byAgent, canAdd: byAgent && o.by !== undefined && o.by !== YOU ? false : (o.canAdd ?? old.canAdd), ...(o.starter ? { starter: o.starter } : {}), ...(o.preexisting ? { preexisting: true as const } : {}) };
       this.save({ ...room, seats: room.seats.map((s) => (s === old ? back : s)) });
       return back;
     }
@@ -888,12 +922,29 @@ export class RoomStore {
     return this.seatNew(id, o, handle, byAgent);
   }
 
-  private seatNew(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly starter?: string }, handle: string, byAgent: boolean): Seat {
+  private seatNew(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly starter?: string; readonly preexisting?: boolean }, handle: string, byAgent: boolean): Seat {
     const room = this.get(id);
     const face = faceOf(handle, room.seats.flatMap((s) => (s.face && s.left === undefined ? [s.face] : [])));
-    const seat: Seat = { member: newMember(), handle, kind: "session", terminal: o.terminal, face, joinedAt: this.now(), addedBy: o.by ?? YOU, canAdd: byAgent ? false : (o.canAdd ?? false), byAgent, was: o.was, ...(o.starter ? { starter: o.starter } : {}) };
+    const seat: Seat = { member: newMember(), handle, kind: "session", terminal: o.terminal, face, joinedAt: this.now(), addedBy: o.by ?? YOU, canAdd: byAgent ? false : (o.canAdd ?? false), byAgent, was: o.was, ...(o.starter ? { starter: o.starter } : {}), ...(o.preexisting ? { preexisting: true as const } : {}) };
     this.save({ ...room, seats: [...room.seats, seat] });
     return seat;
+  }
+
+  /** Releases in-progress tasks, file claims, stage items and pending receipts for a seat whose terminal was ended
+   *  while keeping the seat present in the room (so it stays visible as Ended and can be resumed; #5331). */
+  seatEnded(id: string, handle: string, by: string = YOU): void {
+    const room = this.get(id);
+    const seat = this.seatOf(room, handle);
+    if (seat.kind === "user") throw new RoomError(400, "你自己的席位不能结束");
+    this.manager(room, by, seat);
+    const tasks = room.tasks.map((t) => (t.owner === seat.handle && t.state === "doing" ? (({ owner: _owner, ...rest }) => ({ ...rest, state: "todo" as const, updatedAt: this.now() }))(t) : t));
+    this.save({
+      ...room,
+      receipts: without(room.receipts, seat.handle),
+      tasks,
+      claims: room.claims.filter((c) => c.handle !== seat.handle),
+      ...(room.stage ? { stage: room.stage.filter((s) => s.handle !== seat.handle) } : {}),
+    });
   }
 
   /** A seat leaves (the user, or an admin kicking it). What was on its way to it is dropped: nobody is there to take

@@ -3,11 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
-import { DESK_HANDOFF, DESK_NAME, DispatchDesk, mountDispatchDesk } from "../src/api/dispatchDesk.js";
+import { DESK_HANDOFF, DESK_NAME, DEFAULT_INSTRUCTIONS, DispatchDesk, mountDispatchDesk } from "../src/api/dispatchDesk.js";
 import { markRemote } from "../src/core/caller.js";
 import type { Ask } from "../src/api/roomOrg.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import { saveWorkdir } from "../src/files/workdir.js";
+import { RoomDelivery } from "../src/rooms/delivery.js";
+import { dissolveRoom, RoomKit } from "../src/rooms/kit.js";
 import { RoomStore } from "../src/rooms/store.js";
 import { loadTrustedFolders } from "../src/terminals/trustedFolders.js";
 
@@ -150,5 +152,119 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     expect(w.status).toBe(200);
     expect((await w.json() as { text: string }).text).toBe("# 远端规矩");
     expect((await app.request("/dispatch/desk/replace", { method: "POST" }, mac)).status).toBe(409);
+  });
+
+  it("supports default role naming on add, keeps seat on end without consuming active quota, and deletes room-owned sessions on auto-dissolve (#5331)", async () => {
+    const { home, rooms } = made();
+    expect(DEFAULT_INSTRUCTIONS).toContain("小任务优先开 Topic");
+    expect(DEFAULT_INSTRUCTIONS).toContain("默认按职责给成员改名");
+    expect(DEFAULT_INSTRUCTIONS).toContain("一并结束并删除会话记录");
+
+    const liveState = new Map<string, { state: "idle" | "exited"; name: string; agent: string }>();
+    liveState.set("disp", { state: "idle", name: "Dispatch", agent: "claude-code" });
+    const renamed: [string, string][] = [];
+    const stopped: [string, boolean][] = [];
+    const deletedSessions: [string, string][] = [];
+    let seq = 0;
+
+    const kit = new RoomKit({
+      store: rooms,
+      kitWaitMs: 0,
+      seat: (t) => {
+        const s = liveState.get(t);
+        if (!s) return null;
+        return { state: s.state, card: { agent: s.agent, name: s.name, cwd: home, model: "opus", profile: null } } as never;
+      },
+      delivery: { look: () => undefined, waiterState: () => "none" } as unknown as RoomDelivery,
+      org: () => ({
+        profiles: async () => [],
+        models: async () => ({}),
+        sessions: async () => ({ running: [], resumable: [] }),
+        check: async () => ({ status: "ok", checkedAt: 0, message: "ok" }),
+        start: async (req) => {
+          const id = `h${++seq}`;
+          liveState.set(id, { state: "idle", name: "Worktop", agent: req.agent });
+          return id;
+        },
+        resume: async (req) => {
+          const id = `h${++seq}`;
+          liveState.set(id, { state: "idle", name: "Worktop", agent: req.agent });
+          return { id };
+        },
+        rename: async (t, name) => { renamed.push([t, name]); },
+        stop: async (t, transcript = false) => {
+          stopped.push([t, transcript]);
+          const s = liveState.get(t);
+          if (!s || s.state === "exited") return false;
+          // Simulate resumed terminal returning 409 on ?transcript=1
+          if (transcript && t === "h4") return false;
+          s.state = "exited";
+          return true;
+        },
+        deleteSession: async (agent, sessionId) => { deletedSessions.push([agent, sessionId]); return true; },
+      }),
+    });
+
+    const room = rooms.create({ name: "Temp Audit", topic: "Check heat" });
+    rooms.seat(room.id, { terminal: "disp", was: { agent: "claude-code", name: "Dispatch", cwd: home, model: "opus", profile: null }, canAdd: true });
+    // 1. Add fresh helper with role `name`: renamed immediately in room and terminal.
+    const added1 = await kit.call("disp", "room_admin", { action: "add", room: room.id, agent: "claude-code", cwd: home, name: "heat-audit" });
+    expect(added1.isError).toBeUndefined();
+    expect(added1.text).toContain("@heat-audit");
+    expect(renamed).toContainEqual(["h1", "heat-audit"]);
+    rooms.note(room.id, "heat-audit", { id: "sess-fresh-ended", cwd: home });
+
+    // 2. End helper: terminal stops, seat stays in room (left === undefined), and active quota drops back to 0.
+    const ended1 = await kit.call("disp", "room_admin", { action: "end", room: room.id, handle: "heat-audit" });
+    expect(ended1.isError).toBeUndefined();
+    expect(ended1.text).toContain("stays in");
+    expect(rooms.get(room.id).seats.find((s) => s.handle === "heat-audit")?.left).toBeUndefined();
+    expect(rooms.startedBy("disp", (t) => liveState.get(t)?.state !== "exited")).toBe(0);
+
+    // 3. Add second fresh helper (stays running), third preexisting resumed helper (must NOT have transcript deleted),
+    // and fourth fresh helper that was ended then resumed inside the room (simulating 409 on ?transcript=1).
+    await kit.call("disp", "room_admin", { action: "add", room: room.id, agent: "codex", cwd: home, name: "live-helper" });
+    rooms.note(room.id, "live-helper", { id: "sess-fresh-live", cwd: home });
+
+    await kit.call("disp", "room_admin", { action: "add", room: room.id, agent: "claude-code", cwd: home, resume: "user-old-sess", name: "old-helper" });
+    rooms.note(room.id, "old-helper", { id: "user-old-sess", cwd: home });
+
+    await kit.call("disp", "room_admin", { action: "add", room: room.id, agent: "agy", cwd: home, name: "resumed-own" });
+    rooms.note(room.id, "resumed-own", { id: "sess-resumed-own", cwd: home });
+
+    // User-owned seat in room must never be stopped or deleted.
+    liveState.set("u1", { state: "idle", name: "UserTerm", agent: "claude-code" });
+    rooms.seat(room.id, { terminal: "u1", was: { agent: "claude-code", name: "UserTerm", cwd: home, model: "opus", profile: null }, byAgent: false });
+    rooms.note(room.id, "userterm", { id: "user-own-sess", cwd: home });
+
+    // 4. Auto-dissolve (`deleteSessions: true`):
+    // - h1 (fresh, already ended): deletes `sess-fresh-ended` via deleteSession
+    // - h2 (fresh, live): stopped with transcript=true
+    // - h3 (preexisting resumed): stopped with transcript=false, session NOT deleted
+    // - h4 (fresh, ?transcript=1 returns false): stopped with transcript=false + `sess-resumed-own` deleted via deleteSession
+    // - u1 (user seat): untouched
+    await dissolveRoom(
+      rooms,
+      async (t, transcript = false) => {
+        stopped.push([t, transcript]);
+        const s = liveState.get(t);
+        if (!s || s.state === "exited") return false;
+        if (transcript && t === "h4") return false;
+        s.state = "exited";
+        return true;
+      },
+      room.id,
+      { deleteSessions: true, deleteSession: async (agent, id) => { deletedSessions.push([agent, id]); return true; } },
+    );
+
+    expect(stopped).toContainEqual(["h2", true]);
+    expect(stopped).toContainEqual(["h3", false]);
+    expect(stopped).toContainEqual(["h4", true]);
+    expect(stopped).toContainEqual(["h4", false]);
+    expect(stopped.some(([t]) => t === "u1")).toBe(false);
+    expect(deletedSessions).toEqual([
+      ["claude-code", "sess-fresh-ended"],
+      ["agy", "sess-resumed-own"],
+    ]);
   });
 });

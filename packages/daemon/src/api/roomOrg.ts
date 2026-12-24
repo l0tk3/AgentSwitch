@@ -115,5 +115,9 @@ export function roomOrg(ask: Ask, policy?: RoomPolicy): KitOrg {
       const res = await ask("DELETE", `/terminals/${encodeURIComponent(terminal)}${transcript ? "?transcript=1" : ""}`).catch(() => null);
       return !!res && res.status < 300;
     },
+    async deleteSession(agent, sessionId) {
+      const res = await ask("DELETE", `/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(sessionId)}`).catch(() => null);
+      return !!res && res.status < 300;
+    },
   };
 }

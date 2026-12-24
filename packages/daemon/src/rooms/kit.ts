@@ -34,6 +34,8 @@ export type KitOrg = {
   rename(terminal: string, name: string): Promise<void>;
   /** Ends a terminal; `transcript`: its conversation's record goes with it. Whether it was there to end. */
   stop(terminal: string, transcript?: boolean): Promise<boolean>;
+  /** Deletes a persisted session record (used when an expired temporary room cleans up already-ended sessions). */
+  deleteSession?(agent: string, sessionId: string): Promise<boolean>;
   resume(req: { readonly agent: string; readonly cwd: string; readonly session: string; readonly profile?: string; readonly model?: string; readonly effort?: string; readonly mode?: string }): Promise<{ readonly id: string }>;
 };
 
@@ -133,7 +135,7 @@ const TOOLS: readonly KitTool[] = [
 const ORG_TOOLS: readonly KitTool[] = [
   {
     name: "room_admin",
-    description: "For an admin. `sessions` (search, limit): running and resumable. `profiles`, `models` (agent), `check` (agent, profile). `add`: `terminal` (running), or `agent` + `cwd` (new; profile, model, mode, default bypass), or `agent` + `resume` + `cwd`; it joins knowing nothing, so room_post it what you need. Split work only when each part's handover is clear and none waits on another. At most " + MAX_STARTED + " started. With `handle`: `resume` (all: every ended), `mute`, `unmute`, `kick`, `end` (one a session started; conversation kept), `delete`. `create` (name, topic, terminals, lifetime 2h/3d); `dissolve` (room); `rooms`; `lifetime` (room; or off). Dispatch only: `join`, `leave`, `read` (room, after, limit), `search` (search, room, limit).",
+    description: "For an admin. `sessions` (search, limit): running/resumable. `profiles`, `models` (agent), `check` (agent, profile). `add`: `terminal`, or `agent`+`cwd` (new; profile, model, mode, default bypass), or `agent`+`resume`+`cwd`, optional `name` for role @handle; room_post what you need. At most " + MAX_STARTED + " active started. With `handle`: `resume` (all: every ended), `mute`, `unmute`, `kick`, `end` (stops terminal; seat stays), `delete`. `create` (name, topic, terminals, lifetime 2h/3d); `dissolve` (room); `rooms`; `lifetime` (room; or off). Dispatch: `join`, `leave`, `read`, `search`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -231,11 +233,37 @@ export function resumeOf(seat: Seat): { agent: string; cwd: string; session: str
 /** A room dissolved (解散, 2026-11-24, user #230): gone with its messages and shared folder; the sessions started for
  *  it that sit in no other room are ended (their conversations kept, to be resumed); sessions that were running before
  *  they were brought in go on. The ended terminals. */
-export async function dissolveRoom(store: RoomStore, stop: (terminal: string) => Promise<boolean>, id: string): Promise<string[]> {
-  const started = store.startedFor(id);
+export async function dissolveRoom(
+  store: RoomStore,
+  stop: (terminal: string, transcript?: boolean) => Promise<boolean>,
+  id: string,
+  opts?: { readonly deleteSessions?: boolean; readonly deleteSession?: (agent: string, sessionId: string) => Promise<boolean> },
+): Promise<string[]> {
+  const targets = store.startedSeatsFor(id);
   store.remove(id);
   const ended: string[] = [];
-  for (const t of started) if (await stop(t).catch(() => false)) ended.push(t);
+  const purge = opts?.deleteSessions === true;
+  for (const target of targets) {
+    let closed = false;
+    if (target.terminal) {
+      if (purge && target.ownSession) {
+        closed = await stop(target.terminal, true).catch(() => false);
+        if (!closed) {
+          // Terminal may have been resumed inside this room (409 on ?transcript=1) or already ended earlier:
+          // stop cleanly without transcript flag, then delete the room-owned session record directly.
+          const stopped = await stop(target.terminal, false).catch(() => false);
+          if (stopped) ended.push(target.terminal);
+          if (target.session) await opts?.deleteSession?.(target.session.agent, target.session.id).catch(() => false);
+        } else {
+          ended.push(target.terminal);
+        }
+      } else {
+        if (await stop(target.terminal, false).catch(() => false)) ended.push(target.terminal);
+      }
+    } else if (purge && target.ownSession && target.session) {
+      await opts?.deleteSession?.(target.session.agent, target.session.id).catch(() => false);
+    }
+  }
   return ended;
 }
 
@@ -290,12 +318,15 @@ export function owesHandoff(room: Room, seat: Seat, live: boolean): boolean {
  *  first asked for it, in the room, and ended once its note is written or `HANDOFF.waitMs` has gone by — in the
  *  background: the caller is told "handing over" at once. */
 export async function closeSeat(o: { readonly store: RoomStore; readonly stop: (terminal: string, transcript: boolean) => Promise<boolean>; readonly changed?: (roomId: string) => void; readonly look?: () => void; readonly now?: () => number },
-  roomId: string, handle: string, by: string, transcript: boolean, handoff: boolean): Promise<"closed" | "gone" | "handing over"> {
+  roomId: string, handle: string, by: string, transcript: boolean, handoff: boolean, keepSeat = false): Promise<"closed" | "gone" | "handing over"> {
   const room = o.store.get(roomId);
   const seat = room.seats.find((x) => x.handle === handle);
   if (!seat) throw new RoomError(404, `There is no @${handle} in this room.`);
   const finish = async (): Promise<boolean> => {
-    if (o.store.get(roomId).seats.find((x) => x.handle === handle)?.left === undefined) o.store.unseat(roomId, handle, by);
+    if (o.store.get(roomId).seats.find((x) => x.handle === handle)?.left === undefined) {
+      if (keepSeat) o.store.seatEnded(roomId, handle, by);
+      else o.store.unseat(roomId, handle, by);
+    }
     const ended = seat.terminal ? await o.stop(seat.terminal, transcript) : false;
     o.changed?.(roomId);
     o.look?.();
@@ -624,27 +655,34 @@ export class RoomKit {
     const { room, seat: me } = this.where(terminal, str(args.room));
     if (!me.canAdd) throw new RoomError(403, NOT_ALLOWED);
     if (me.muted) throw new RoomError(403, `@${me.handle} is muted by @${me.muted.by}: it can not manage the room until it is unmuted.`);
-    const running = str(args.terminal), agent = str(args.agent), cwd = str(args.cwd), resume = str(args.resume);
-    const sit = (target: string, started: boolean): string => {
+    const running = str(args.terminal), agent = str(args.agent), cwd = str(args.cwd), resume = str(args.resume), wantedName = str(args.name);
+    const sit = async (target: string, started: boolean, preexisting = false): Promise<string> => {
       const live = this.liveOf(target);
       if (!live) throw new RoomError(404, `There is no running session with terminal id ${target}. See \`sessions\`.`);
       if (live.state === "exited") throw new RoomError(409, "That session has ended; resume it instead (room_admin add with `agent`, `resume`, `cwd`).");
       if (live.attachedBg) throw new RoomError(409, "Claude 后台查看终端不能加入群聊");
       const was = cardWas(live.card);
-      const seat = this.o.store.seat(room.id, { terminal: target, was, by: me.handle, ...(started ? { byAgent: true, starter: terminal } : {}) });
+      let seat = this.o.store.seat(room.id, { terminal: target, was, by: me.handle, ...(started ? { byAgent: true, starter: terminal, ...(preexisting ? { preexisting: true } : {}) } : {}) });
+      if (wantedName) {
+        try {
+          seat = this.o.store.rename(room.id, me.handle, seat.handle, wantedName);
+          if (started) await org.rename(target, wantedName).catch(() => undefined);
+        } catch { /* keep auto-assigned handle if wantedName is invalid or collides */ }
+      }
       this.o.changed?.(room.id);
       return `@${seat.handle} now sits in "${room.name}" (${[agentName(was.agent), was.model, was.cwd].filter(Boolean).join(" · ")}; ${seatMeets(live)}). It knows nothing of your task yet: room_post an @${seat.handle} message that says what you need.`;
     };
     if (running) {
       if (running === terminal) throw new RoomError(400, "That is you; you already sit here.");
-      return sit(running, false);
+      return await sit(running, false);
     }
     if (!agent || !cwd) throw new RoomError(400, "room_admin add needs `terminal` (a running session), or `agent` and `cwd` (a new session; with `resume` an existing one).");
     if (this.o.protected && (isProtected(cwd, cwd, this.o.protected) || isReadDenied(cwd, cwd, this.o.protected))) {
       throw new RoomError(403, "That folder holds AgentSwitch's own data or credentials: a session can not be started there.");
     }
     const limit = this.o.startLimit?.(terminal) ?? MAX_STARTED;
-    if (this.o.store.startedBy(terminal) >= limit) throw new RoomError(409, `You have started ${limit} sessions that still sit in rooms; that is the most you may. Work with them, end the ones done, or ask the user.`);
+    const isLive = (t: string) => { const s = this.o.seat(t); return !!s && s.state !== "exited"; };
+    if (this.o.store.startedBy(terminal, isLive) >= limit) throw new RoomError(409, `You have started ${limit} active sessions that still sit in rooms; that is the most you may. Work with them, end the ones done, or ask the user.`);
     // A session started for a room runs in bypass unless the caller says otherwise (2026-11-24, user).
     const requestedMode = str(args.mode);
     if (requestedMode && requestedMode !== "manual" && requestedMode !== "auto" && requestedMode !== "bypass") {
@@ -653,7 +691,7 @@ export class RoomKit {
     const mode = requestedMode || "bypass";
     const profile = str(args.profile), model = str(args.model);
     const started = await org.start({ agent, cwd, ...(profile ? { profile } : {}), ...(model ? { model } : {}), ...(mode ? { mode } : {}), ...(resume ? { resume } : {}) });
-    const said = sit(started, true);
+    const said = await sit(started, true, Boolean(resume));
     // A session that has started is in the room once its Kit has asked for its tools. One that does not within a
     // little while is most often stopped at a question of its agent's own that only the user can answer (Claude
     // Code's "do you trust this folder", in a folder it was never in): said as it is, not "idle, gets the message
@@ -700,12 +738,19 @@ export class RoomKit {
         if (target.canAdd) throw new RoomError(403, "Only the user may end or delete an admin.");
         if (!target.terminal) throw new RoomError(409, `@${target.handle} has no terminal.`);
         const live = this.o.seat(target.terminal);
+        const keepSeat = action === "end";
         const how = await closeSeat({ store: this.o.store, stop: (t, transcript) => org.stop(t, transcript), changed: (r) => this.o.changed?.(r), look: () => this.o.delivery.look(), ...(this.o.now ? { now: this.o.now } : {}) },
-          room.id, target.handle, me.handle, action === "delete", target.left === undefined && owesHandoff(room, target, !!live && live.state !== "exited"));
+          room.id, target.handle, me.handle, action === "delete", target.left === undefined && owesHandoff(room, target, !!live && live.state !== "exited"), keepSeat);
         if (how === "handing over") return `@${target.handle} holds unfinished tasks: it was asked to write its handover note first, and is ${action === "delete" ? "deleted" : "ended"} once it has (at most ${Math.round(HANDOFF.waitMs / 60_000) || 1} min). Nothing more to do.`;
         const ended = how === "closed";
+        if (keepSeat) {
+          const where = target.left === undefined ? `stays in "${room.name}"` : `is out of "${room.name}"`;
+          return ended
+            ? `@${target.handle} is ended: its terminal closed while it ${where}; its conversation is kept and can be resumed.`
+            : `@${target.handle} ${where}; its terminal was not there to close any more (already closed, or the service started again since).`;
+        }
         return ended
-          ? `@${target.handle} is ${action === "delete" ? "deleted" : "ended"}: out of "${room.name}", its terminal closed${action === "delete" ? " and its conversation's record deleted" : "; its conversation is kept and can be resumed"}.`
+          ? `@${target.handle} is deleted: out of "${room.name}", its terminal closed and its conversation's record deleted.`
           : `@${target.handle} is out of "${room.name}"; its terminal was not there to close any more (already closed, or the service started again since).`;
       }
       case "kick": {

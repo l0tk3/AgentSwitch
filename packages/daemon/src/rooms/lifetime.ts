@@ -51,7 +51,7 @@ export async function endRooms(store: RoomStore, end: EndRoom, now: number, chan
       continue;
     }
     if (!room.endsTold && room.endsAt - now <= ENDS_TOLD_MS) {
-      store.post(room.id, { from: YOU, text: `〔自动解散〕这个房间 ${leftIn(room.endsAt - now)}后解散：为它新开的会话会一起结束（对话记录留着），被拉进来的会话不受影响。要留着它，在房间的 ⋯ 菜单里取消自动解散。`, expects: "none" });
+      store.post(room.id, { from: YOU, text: `〔自动解散〕这个房间 ${leftIn(room.endsAt - now)}后解散：为它新开的会话会一起结束并删除会话记录，被拉进来的会话不受影响。要留着它，在房间的 ⋯ 菜单里取消自动解散。`, expects: "none" });
       store.toldEnds(room.id);
       changed?.(room.id);
     }

@@ -678,7 +678,13 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     try {
       const id = c.req.param("id");
       const org = deps.callLocal ? roomOrg(deps.callLocal) : null;
-      const ended = await dissolveRoom(rooms, (t) => (org ? org.stop(t) : Promise.resolve(false)), id);
+      const deleteSessions = !remoteCaller(c.env) && c.req.query("deleteSessions") === "1";
+      const ended = await dissolveRoom(
+        rooms,
+        (t, transcript) => (org ? org.stop(t, transcript) : Promise.resolve(false)),
+        id,
+        { deleteSessions, ...(org?.deleteSession ? { deleteSession: (a, s) => org.deleteSession!(a, s) } : {}) },
+      );
       // Its own password book goes with it (user #416).
       deps.passwords?.dropRoom(id);
       deps.roomsChanged?.(id);
