@@ -112,7 +112,8 @@ public enum SetupChecklist {
             case .ready:
                 return SetupItem(id: harness.rawValue, title: harness.title, state: .done, status: status)
             case .notLoggedIn:
-                return SetupItem(id: harness.rawValue, title: harness.title, state: .todo, status: status, action: .login(harness))
+                // Default being signed out is normal (users may use API keys or another profile) and is not a setup blocker (#5201).
+                return SetupItem(id: harness.rawValue, title: harness.title, state: .done, status: "Installed")
             case .missing:
                 if installing.contains(harness) {
                     return SetupItem(id: harness.rawValue, title: harness.title, state: .working, status: "Installing")

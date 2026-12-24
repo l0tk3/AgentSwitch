@@ -51,7 +51,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .general: return "General"
         case .appearance: return "Appearance"
-        case .agents: return "Agents"
+        case .agents: return "Agents & Profiles"
         case .desk: return "Dispatch"
         case .channels: return "Channels"
         case .terminals: return "Terminals"

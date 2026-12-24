@@ -134,12 +134,15 @@ final class SetupChecklistTests: XCTestCase {
             harnesses: [report(.claude), report(.codex, binary: false), report(.opencode, loggedIn: false)],
             devices: [revoked], tailscale: .notInstalled,
             workDir: .known(WorkDirSettings(path: "/Users/me/AgentSwitch", defaultPath: nil, problem: "不能写入"))))
-        XCTAssertEqual(SetupChecklist.unmet(items), 5)
+        // Signed-out Default is normal (API key / other profile) and is not counted as an unmet setup item (#5201).
+        XCTAssertEqual(SetupChecklist.unmet(items), 4)
         let actions = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.action) })
         XCTAssertEqual(actions["claude"], .some(nil))
         XCTAssertEqual(actions["codex"], .installAgent(.codex))
         XCTAssertNil(items.first { $0.id == "codex" }?.detail, "a button, not a command to copy")
-        XCTAssertEqual(actions["opencode"], .login(.opencode))
+        XCTAssertEqual(actions["opencode"], .some(nil))
+        XCTAssertEqual(items.first { $0.id == "opencode" }?.state, .done)
+        XCTAssertEqual(items.first { $0.id == "opencode" }?.status, "Installed")
         XCTAssertEqual(actions["phone"], .pair)
         XCTAssertEqual(actions["tailscale"], .installTailscale)
         XCTAssertEqual(actions["workdir"], .chooseWorkDir)

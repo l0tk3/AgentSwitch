@@ -173,8 +173,6 @@ private struct AgentOverviewRow: View {
                             if look.isClassic { ProgressView().controlSize(.small) }
                             else { BrailleSpinner().foregroundStyle(Look.ink2) }
                         }
-                    } else if row.update == nil, let word = row.signIn {
-                        Text(word).mono(12).foregroundStyle(.secondary)
                     }
                 }
                 .contentShape(Rectangle())

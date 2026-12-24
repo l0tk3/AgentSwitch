@@ -120,7 +120,7 @@ final class AgentSettingsStateTests: XCTestCase {
         XCTAssertNil(navigation.agents.node)
         XCTAssertEqual(navigation.title, "Codex")
         navigation.select(.agents)
-        XCTAssertEqual(navigation.title, "Agents", "clicked again, it is the list")
+        XCTAssertEqual(navigation.title, "Agents & Profiles", "clicked again, it is the list")
         navigation.agents.go(.agent("codex"))
         navigation.select(.general)
         XCTAssertEqual(navigation.title, "General")

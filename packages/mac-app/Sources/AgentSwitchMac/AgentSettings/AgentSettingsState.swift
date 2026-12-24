@@ -50,7 +50,7 @@ final class AgentSettingsState {
     /// The header's words: the page this is, and the one its back button goes to.
     var title: String {
         switch place {
-        case .list: "Agents"
+        case .list: "Agents & Profiles"
         case .agent(let id): ProfileAgent.named(id).title
         case .profile(let agent, let id): profile(agent, id)?.name ?? "Profile"
         case .addons: "Add-Ons"
@@ -59,7 +59,7 @@ final class AgentSettingsState {
     var backTitle: String? {
         switch place {
         case .list: nil
-        case .agent: "Agents"
+        case .agent: "Agents & Profiles"
         case .profile(let agent, _), .addons(let agent): ProfileAgent.named(agent).title
         }
     }

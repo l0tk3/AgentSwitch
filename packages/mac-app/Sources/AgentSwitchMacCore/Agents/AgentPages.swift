@@ -75,9 +75,9 @@ public struct AgentOverview: Equatable, Sendable, Identifiable {
         }
         guard let installed else { return AgentOverview(id: id, title: title, level: .off, detail: count ?? "Unknown", signIn: nil, update: nil) }
         guard installed else { return AgentOverview(id: id, title: title, level: .off, detail: "Not Installed", signIn: nil, update: nil) }
-        let word = profiles.flatMap { signIn($0, signedIn: signedIn) }
-        return AgentOverview(id: id, title: title, level: attention || update != nil || word == signedOut ? .warning : .ok,
-                             detail: [version ?? "Installed", count].compactMap { $0 }.joined(separator: " · "), signIn: word, update: update)
+        // Overview rows show install & update status only; per-profile sign-in/API key lives inside each agent (#5201).
+        return AgentOverview(id: id, title: title, level: attention || update != nil ? .warning : .ok,
+                             detail: [version ?? "Installed", count].compactMap { $0 }.joined(separator: " · "), signIn: nil, update: update)
     }
 
     static let signedOut = "Signed Out"

@@ -34,8 +34,16 @@ final class AgentPagesTests: XCTestCase {
         let b = board([AgentReport(agent: .claude, installs: [install(.claude, .stable, "2.1.291"), install(.claude, .pinned, "2.1.280")])], use: ["claude-code": "pinned:2.1.280"])
         let one = row("claude-code", b, profiles(own), signedIn: true)
         XCTAssertEqual(one.detail, "2.1.280 · 1 Profile")
-        XCTAssertEqual(one.signIn, "Signed In")
+        XCTAssertNil(one.signIn)
         XCTAssertEqual(one.level, .ok)
+        // Default being signed out or paying by API key never adds an overview label or amber warning (#5201).
+        let signedOutRow = row("claude-code", b, profiles(own), signedIn: false)
+        XCTAssertNil(signedOutRow.signIn)
+        XCTAssertEqual(signedOutRow.level, .ok)
+        let relay = AgentProfile(id: "r", name: "Relay", kind: "api")
+        let apiRow = row("claude-code", b, profiles(own, relay, current: "r"), signedIn: false)
+        XCTAssertNil(apiRow.signIn)
+        XCTAssertEqual(apiRow.level, .ok)
         XCTAssertEqual(row("claude-code", b, profiles(own, AgentProfile(id: "a", name: "A"))).detail, "2.1.280 · 2 Profiles")
         XCTAssertEqual(row("claude-code", b, nil).detail, "2.1.280")
     }
