@@ -47,4 +47,43 @@ final class ReleaseOfferTests: XCTestCase {
         // No full stop anywhere (user #1793).
         for text in [checked.text, downloading.text, ready.text, failed.text, refused.text] { XCTAssertFalse(text.contains("。"), text) }
     }
+
+    func testDownloadProgressFormattingAndFallback() throws {
+        let half = try state(#"{"current":"1.5.39","supported":true,"phase":"downloading","available":"1.5.40","progress":{"stage":"downloading","downloaded":26214400,"total":52428800}}"#)
+        XCTAssertEqual(half.progress?.fraction, 0.5)
+        XCTAssertEqual(half.progress?.percent, 50)
+        let halfLine = ReleaseOffer.line(half, offered: "1.5.40", problem: nil)
+        XCTAssertEqual(halfLine.text, "正在下载 AgentSwitch 1.5.40 · 50% · 25.0 / 50.0 MB")
+        XCTAssertEqual(halfLine.progress, half.progress)
+        XCTAssertEqual(ReleaseOffer.englishProgressSummary(half.progress!), "Downloading update · 50% (25.0 / 50.0 MB)")
+
+        let unknownTotal = try state(#"{"current":"1.5.39","supported":true,"phase":"downloading","available":"1.5.40","progress":{"stage":"downloading","downloaded":3145728}}"#)
+        XCTAssertNil(unknownTotal.progress?.fraction)
+        XCTAssertNil(unknownTotal.progress?.percent)
+        XCTAssertEqual(ReleaseOffer.line(unknownTotal, offered: "1.5.40", problem: nil).text, "正在下载 AgentSwitch 1.5.40 · 3.0 MB")
+        XCTAssertEqual(ReleaseOffer.englishProgressSummary(unknownTotal.progress!), "Downloading update · 3.0 MB")
+
+        let verifying = try state(#"{"current":"1.5.39","supported":true,"phase":"downloading","available":"1.5.40","progress":{"stage":"verifying","downloaded":52428800,"total":52428800}}"#)
+        XCTAssertEqual(verifying.progress?.isVerifying, true)
+        XCTAssertEqual(verifying.progress?.fraction, 1.0)
+        XCTAssertEqual(ReleaseOffer.line(verifying, offered: "1.5.40", problem: nil).text, "正在校验 AgentSwitch 1.5.40")
+        XCTAssertEqual(ReleaseOffer.englishProgressSummary(verifying.progress!), "Verifying package…")
+
+        let starting = try state(#"{"current":"1.5.39","supported":true,"phase":"downloading","available":"1.5.40","progress":{"stage":"downloading","downloaded":0}}"#)
+        XCTAssertEqual(ReleaseOffer.line(starting, offered: "1.5.40", problem: nil).text, "正在下载 AgentSwitch 1.5.40")
+        XCTAssertEqual(ReleaseOffer.englishProgressSummary(starting.progress!), "Downloading update…")
+
+        let legacy = try state(#"{"current":"1.5.39","supported":true,"phase":"downloading","available":"1.5.40"}"#)
+        XCTAssertNil(legacy.progress)
+        XCTAssertEqual(ReleaseOffer.line(legacy, offered: "1.5.40", problem: nil).text, "正在下载并校验 AgentSwitch 1.5.40")
+
+        // Clamped against overrun or negative input.
+        let overrun = NodeReleaseUpdate.Progress(stage: "downloading", downloaded: 200, total: 100)
+        XCTAssertEqual(overrun.fraction, 1.0)
+        XCTAssertEqual(overrun.percent, 100)
+        XCTAssertEqual(ReleaseOffer.progressSummary(overrun), "100% · 100 B / 100 B")
+        for s in [halfLine.text, ReleaseOffer.line(unknownTotal, offered: "1.5.40", problem: nil).text, ReleaseOffer.line(verifying, offered: "1.5.40", problem: nil).text, ReleaseOffer.line(starting, offered: "1.5.40", problem: nil).text] {
+            XCTAssertFalse(s.contains("。"), s)
+        }
+    }
 }

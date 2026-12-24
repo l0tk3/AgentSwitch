@@ -22,7 +22,19 @@ struct NodeUpdateSheet: View {
                 if let available = state.available { LabeledContent("Available", value: available) }
                 if let reason = state.reason { Text(reason).foregroundStyle(.secondary) }
                 if let error = state.error { Text(error).foregroundStyle(.red) }
-                if state.phase == "downloading" { Text("正在节点上下载并校验安装包…") }
+                if state.phase == "downloading" {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let progress = state.progress {
+                            let summary = ReleaseOffer.progressSummary(progress)
+                            Text(progress.isVerifying
+                                 ? "正在节点上校验安装包…"
+                                 : summary.isEmpty ? "正在节点上下载安装包…" : "正在节点上下载安装包 · \(summary)")
+                        } else {
+                            Text("正在节点上下载并校验安装包…")
+                        }
+                        ReleaseProgressBar(progress: state.progress, height: 6)
+                    }
+                }
                 if state.phase == "ready" { Text("安装包校验完成，等待确认安装。") }
                 if let last = state.last, !last.ok { Text(last.reverted ? "上次更新失败，已回滚。" : "上次更新失败，请检查节点服务。").foregroundStyle(.red) }
             }
@@ -48,7 +60,15 @@ struct NodeUpdateSheet: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled else { break }
-                if installing || state?.phase == "downloading" { await refresh() }
+                if installing { await refresh() }
+            }
+        }
+        .task(id: state?.phase == "downloading") {
+            guard state?.phase == "downloading" else { return }
+            while !Task.isCancelled, state?.phase == "downloading" {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { break }
+                await refresh()
             }
         }
     }

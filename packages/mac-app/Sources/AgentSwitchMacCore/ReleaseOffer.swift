@@ -31,6 +31,58 @@ public enum ReleaseOffer {
         public let actionable: Bool
         /// Downloading or installing: a spinner instead of the buttons.
         public let busy: Bool
+        /// Live download/verify progress while `phase == "downloading"` (#5406).
+        public let progress: NodeReleaseUpdate.Progress?
+
+        public init(text: String, bad: Bool, actionable: Bool, busy: Bool, progress: NodeReleaseUpdate.Progress? = nil) {
+            self.text = text
+            self.bad = bad
+            self.actionable = actionable
+            self.busy = busy
+            self.progress = progress
+        }
+    }
+
+    /// Compact byte formatting (`12.4 MB`, `512 KB`, `0 B`) without locale drift.
+    public static func byteText(_ bytes: Int64) -> String {
+        let clamped = max(0, bytes)
+        let mb = Double(clamped) / (1024 * 1024)
+        if mb >= 1 { return String(format: "%.1f MB", mb) }
+        let kb = Double(clamped) / 1024
+        if kb >= 1 { return String(format: "%.0f KB", kb) }
+        return "\(clamped) B"
+    }
+
+    /// Short Chinese progress text for the strip, menu bar, and remote node sheet (#5406).
+    public static func progressSummary(_ progress: NodeReleaseUpdate.Progress) -> String {
+        if progress.isVerifying { return "正在校验" }
+        if let total = progress.total, total > 0, let percent = progress.percent {
+            let dl = min(max(0, progress.downloaded), total)
+            let totMB = Double(total) / (1024 * 1024)
+            if totMB >= 1 {
+                let dlMB = Double(dl) / (1024 * 1024)
+                return String(format: "%d%% · %.1f / %.1f MB", percent, dlMB, totMB)
+            }
+            return "\(percent)% · \(byteText(dl)) / \(byteText(total))"
+        }
+        if progress.downloaded > 0 { return byteText(progress.downloaded) }
+        return ""
+    }
+
+    /// Short English status line for Settings › General › App Updates (#5406).
+    public static func englishProgressSummary(_ progress: NodeReleaseUpdate.Progress) -> String {
+        if progress.isVerifying { return "Verifying package…" }
+        if let total = progress.total, total > 0, let percent = progress.percent {
+            let dl = min(max(0, progress.downloaded), total)
+            let totMB = Double(total) / (1024 * 1024)
+            if totMB >= 1 {
+                let dlMB = Double(dl) / (1024 * 1024)
+                return String(format: "Downloading update · %d%% (%.1f / %.1f MB)", percent, dlMB, totMB)
+            }
+            return "Downloading update · \(percent)% (\(byteText(dl)) / \(byteText(total)))"
+        }
+        if progress.downloaded > 0 { return "Downloading update · \(byteText(progress.downloaded))" }
+        return "Downloading update…"
     }
 
     /// `problem`: what the last `Update…` got back, when it was refused.
@@ -38,6 +90,14 @@ public enum ReleaseOffer {
         if let problem { return Line(text: "AgentSwitch \(version) 没能更新：\(problem)", bad: true, actionable: true, busy: false) }
         switch state?.phase {
         case "downloading":
+            if let progress = state?.progress {
+                if progress.isVerifying {
+                    return Line(text: "正在校验 AgentSwitch \(version)", bad: false, actionable: false, busy: true, progress: progress)
+                }
+                let summary = progressSummary(progress)
+                let text = summary.isEmpty ? "正在下载 AgentSwitch \(version)" : "正在下载 AgentSwitch \(version) · \(summary)"
+                return Line(text: text, bad: false, actionable: false, busy: true, progress: progress)
+            }
             return Line(text: "正在下载并校验 AgentSwitch \(version)", bad: false, actionable: false, busy: true)
         case "ready" where state?.staged == version:
             return Line(text: "AgentSwitch \(version) 已下载并校验，可以安装", bad: false, actionable: true, busy: false)

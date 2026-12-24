@@ -22,7 +22,11 @@ struct UpdateStrip: View {
                     .truncationMode(.middle)
                     .help(line.text)
                 Spacer(minLength: 12)
-                if !line.busy {
+                if line.busy, releases.state?.phase == "downloading" {
+                    ReleaseProgressBar(progress: line.progress, height: 4)
+                        .frame(width: 96)
+                        .layoutPriority(1)
+                } else if !line.busy {
                     Button { releases.update() } label: { BracketLabel(word: releases.readyToInstall ? "Install…" : "Update…") }
                         .buttonStyle(BracketButtonStyle(role: .primary, size: 12))
                         .disabled(!line.actionable || releases.busy)

@@ -42,6 +42,10 @@ struct ReleaseUpdateSection: View {
                 }
             }
             .padding(.vertical, 2)
+            if downloading {
+                ReleaseProgressBar(progress: state?.progress, height: 5)
+                    .padding(.vertical, 2)
+            }
             if let built = model.stagedUpdate {
                 LabeledContent("New Build") {
                     HStack(spacing: 8) {
@@ -102,7 +106,7 @@ struct ReleaseUpdateSection: View {
     /// Merged single subtitle line under `AgentSwitch <version>`: status/error + check timestamp (#5206).
     private var subtitle: (text: String, bad: Bool)? {
         if let line {
-            if !line.bad, let checkedAt {
+            if !line.bad, !downloading, !installing, let checkedAt {
                 return ("\(line.text) · Checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))", false)
             }
             return line
@@ -120,7 +124,9 @@ struct ReleaseUpdateSection: View {
         if let error = state.error { return (error, true) }
         if state.phase == "checked", !state.supported, let reason = state.reason { return (reason, true) }
         switch state.phase {
-        case "downloading": return ("Downloading and verifying update…", false)
+        case "downloading":
+            if let progress = state.progress { return (ReleaseOffer.englishProgressSummary(progress), false) }
+            return ("Downloading and verifying update…", false)
         case "ready": return ("Update \(state.staged ?? "") verified and ready to install", false)
         case "installing": return ("Installing update, AgentSwitch will restart shortly…", false)
         case "checked": return (state.available.map { "Version \($0) available" } ?? "Up to Date", false)
@@ -128,5 +134,38 @@ struct ReleaseUpdateSection: View {
         }
         if let last = state.last, !last.ok { return (last.reverted ? "Last update to \(last.version) failed and was reverted" : "Last update to \(last.version) failed", true) }
         return nil
+    }
+}
+
+/// Linear download progress bar shared by Settings › App Updates, the main window's update strip, the menu bar, and
+/// the remote node update sheet (#5406). Determinate when total bytes are known; indeterminate otherwise.
+struct ReleaseProgressBar: View {
+    let progress: NodeReleaseUpdate.Progress?
+    var height: CGFloat = 4
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        if let fraction = progress?.fraction {
+            let clamped = min(1, max(0, fraction))
+            GeometryReader { geo in
+                let radius: CGFloat = look.isClassic ? height / 2 : 0
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(Look.line.opacity(look.isClassic ? 0.65 : 0.9))
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(Color.signal)
+                        .frame(width: min(geo.size.width, max(clamped > 0 ? height : 0, geo.size.width * clamped)))
+                }
+            }
+            .frame(height: height)
+            .animation(.linear(duration: 0.25), value: clamped)
+            .accessibilityValue(progress?.isVerifying == true ? "Verifying" : "\(Int((clamped * 100).rounded()))%")
+        } else {
+            ProgressView()
+                .progressViewStyle(.linear)
+                .controlSize(.small)
+                .tint(Color.signal)
+                .frame(height: max(height, 4))
+        }
     }
 }

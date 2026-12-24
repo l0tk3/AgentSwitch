@@ -173,6 +173,10 @@ struct MenuContentView: View {
                     releaseButton(line).padding(.leading, look.isClassic ? 18 : 0)
                 }
             }
+            if line.busy, model.releases.state?.phase == "downloading" {
+                ReleaseProgressBar(progress: line.progress, height: 4)
+                    .padding(.leading, look.isClassic ? 18 : 0)
+            }
             if !line.busy {
                 HStack(spacing: 14) {
                     Button("Skip This Version") { model.releases.skip() }

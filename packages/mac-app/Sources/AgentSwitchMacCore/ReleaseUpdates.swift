@@ -218,12 +218,12 @@ public final class ReleaseUpdates {
         }
     }
 
-    /// Every two seconds while the package is being downloaded and verified.
+    /// Every 0.5 s while the package is being downloaded and verified so progress bars update smoothly (#5406).
     private func followIfDownloading() {
         guard state?.phase == "downloading", following == nil else { return }
         following = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: .milliseconds(500))
                 guard await self?.followed() == true else { return }
             }
         }
