@@ -114,7 +114,8 @@ struct TerminalsTab: View {
             .padding(.horizontal, Theme.Space.l)
             .padding(.vertical, Theme.Space.m)
         }
-        .background { ZStack { Theme.base; Scanlines() }.ignoresSafeArea() }
+        .background { ChristmasPageBackground() }
+        .christmasTopAtmosphere()
         .safeAreaInset(edge: .top, spacing: 0) { HairRule() }
         .navigationTitle("Terminals")
         .navigationBarTitleDisplayMode(.inline)

@@ -59,6 +59,7 @@ struct PixelSegmentedSwitch<Selection: Hashable>: View {
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
+        let tight = options.count >= 4
         HStack(spacing: 0) {
             ForEach(Array(options.enumerated()), id: \.offset) { idx, option in
                 if idx > 0 {
@@ -69,11 +70,12 @@ struct PixelSegmentedSwitch<Selection: Hashable>: View {
                     if !on { selection = option.value }
                 } label: {
                     Text(option.title)
-                        .font(.system(size: compact ? 12.5 : 13, weight: .regular, design: .monospaced))
+                        .font(.system(size: tight ? 11.5 : (compact ? 12.5 : 13), weight: .regular, design: .monospaced))
                         .lineLimit(1)
+                        .minimumScaleFactor(tight ? 0.8 : 1)
                         .foregroundStyle(on ? Theme.base : Theme.secondaryInk)
                         .frame(maxWidth: .infinity, minHeight: compact ? 28 : 32)
-                        .padding(.horizontal, compact ? 8 : 10)
+                        .padding(.horizontal, tight ? 4 : (compact ? 8 : 10))
                         .background(on ? Theme.ink : Theme.base)
                         .contentShape(Rectangle())
                 }

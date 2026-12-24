@@ -28,22 +28,27 @@ public enum InterfaceLook: String, CaseIterable, Sendable {
     public var isClassic: Bool { self == .classic }
 }
 
-/// App-wide colour scheme preference (`Theme: System / Light / Dark` in Settings › Appearance).
+/// App-wide colour scheme preference (`Theme: System / Light / Dark / Christmas` in Settings › Appearance).
 public enum AppTheme: String, CaseIterable, Sendable {
-    case system, light, dark
+    case system, light, dark, christmas
 
-    /// Where the theme is kept (UserDefaults; `-appTheme light|dark|system` on the command line overrides one run).
+    /// Where the theme is kept (UserDefaults; `-appTheme light|dark|system|christmas` on the command line overrides one run).
     public static let key = "appTheme"
 
     public static func load(_ raw: String?) -> AppTheme { raw.flatMap(AppTheme.init(rawValue:)) ?? .system }
 
-    public static var current: AppTheme { load(UserDefaults.standard.string(forKey: key)) }
+    public static func load(from defaults: UserDefaults) -> AppTheme { load(defaults.string(forKey: key)) }
+
+    public static var current: AppTheme { load(from: .standard) }
+
+    public var isChristmas: Bool { self == .christmas }
 
     public var label: String {
         switch self {
         case .system: return "System"
         case .light: return "Light"
         case .dark: return "Dark"
+        case .christmas: return "Christmas"
         }
     }
 }

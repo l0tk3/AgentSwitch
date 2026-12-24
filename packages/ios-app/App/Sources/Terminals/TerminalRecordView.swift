@@ -145,7 +145,8 @@ struct TerminalRecordView: View {
                 }
             }
         }
-        .background(Theme.base)
+        .background { ChristmasPageBackground(scanlines: false) }
+        .christmasTopAtmosphere()
         .sheet(item: $changes) { request in
             if let session = terminal.agentSessionId {
                 ChangesSheet(harness: terminal.harness, session: session, work: request.work)

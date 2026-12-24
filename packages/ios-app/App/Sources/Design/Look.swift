@@ -12,6 +12,8 @@ import UIKit
 extension EnvironmentValues {
     /// The look the views under this draw in.
     @Entry var interfaceLook = InterfaceLook.classic
+    /// The active colour theme (`System`, `Light`, `Dark`, or `Christmas`).
+    @Entry var appTheme = AppTheme.system
 }
 
 /// The root of a screen: the look kept in the settings handed down, the system's blue as the tint in the classic look
@@ -24,7 +26,7 @@ private struct FollowsLook: ViewModifier {
 
     private static func applyWindowStyle(_ theme: AppTheme) {
         let style: UIUserInterfaceStyle = switch theme {
-        case .system: .unspecified
+        case .system, .christmas: .unspecified
         case .light: .light
         case .dark: .dark
         }
@@ -40,16 +42,17 @@ private struct FollowsLook: ViewModifier {
         let look = InterfaceLook.load(raw)
         let theme = AppTheme.load(themeRaw)
         let preferredScheme: ColorScheme? = switch theme {
-        case .system: nil
+        case .system, .christmas: nil
         case .light: .light
         case .dark: .dark
         }
         content
             .environment(\.interfaceLook, look)
+            .environment(\.appTheme, theme)
             .preferredColorScheme(preferredScheme)
             .tint(look.isClassic ? Theme.signal : nil)
             .modifier(LookToggleModifier())
-            .id(look)
+            .id("\(look.rawValue)|\(theme.isChristmas)")
             .onChange(of: scenePhase, initial: true) { _, phase in
                 if phase == .active {
                     HomeIcon.follow(look)
@@ -223,6 +226,7 @@ private struct Deck: ViewModifier {
     func body(content: Content) -> some View {
         if look.isClassic {
             content.background(Theme.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .christmasSnowdrift(radius: 12, compact: true)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .padding(.horizontal, Theme.Space.l)
         } else {
@@ -249,10 +253,20 @@ private struct Lifted: ViewModifier {
 struct LookForm<Content: View>: View {
     @ViewBuilder var content: Content
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
 
     var body: some View {
         if look.isClassic {
-            Form { content }
+            if appTheme.isChristmas {
+                Form {
+                    Group { content }
+                        .listRowBackground(Theme.panel)
+                }
+                .scrollContentBackground(.hidden)
+                .background { ChristmasPageBackground(scanlines: false) }
+            } else {
+                Form { content }
+            }
         } else {
             List {
                 Group { content }
@@ -264,7 +278,7 @@ struct LookForm<Content: View>: View {
             // Off the screen's edges, as `deck()` and the classic card are: square, on a crisp deck with hard shadow.
             .contentMargins(.horizontal, Theme.Space.l, for: .scrollContent)
             .scrollContentBackground(.hidden)
-            .background { Theme.base.ignoresSafeArea() }
+            .background { ChristmasPageBackground(scanlines: false) }
         }
     }
 }
@@ -274,7 +288,10 @@ struct LookForm<Content: View>: View {
 /// `Theme.pixelShadow` hard shadow — matching `deck()` and Android's `FormSection`.
 private struct PixelFormRowSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> PixelFormRowMarkerView { PixelFormRowMarkerView() }
-    func updateUIView(_ uiView: PixelFormRowMarkerView, context: Context) { uiView.syncDeck() }
+    func updateUIView(_ uiView: PixelFormRowMarkerView, context: Context) {
+        uiView.backgroundColor = UIColor(Theme.deck)
+        uiView.syncDeck()
+    }
 }
 
 private final class PixelFormRowMarkerView: UIView {

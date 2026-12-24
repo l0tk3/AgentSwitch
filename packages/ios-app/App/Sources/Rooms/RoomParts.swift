@@ -21,16 +21,20 @@ struct RoomFaceView: View {
     var handle: String? = nil
     /// Taken back on Claude's safeguard or by a recall (user #288): an orange `↺` until the user has seen it on its card.
     var rewound = false
+    /// Whether to wear a Santa hat when `AppTheme.christmas` is active (disabled on raw avatar-library template cells).
+    var showHat = true
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
 
     private static let fallback = RoomFace(rows: ["#.#.#", ".###.", "##.##", ".###.", "#.#.#"], color: 5)
 
-    init(face: RoomFace?, you: Bool = false, side: CGFloat = 26, avatar: RoomAvatar? = nil, handle: String? = nil) {
+    init(face: RoomFace?, you: Bool = false, side: CGFloat = 26, avatar: RoomAvatar? = nil, handle: String? = nil, showHat: Bool = true) {
         self.face = face
         self.you = you
         self.side = side
         self.avatar = avatar
         self.handle = handle
+        self.showHat = showHat
     }
 
     /// A seat's own: its face, its avatars, its handle (`you` for the user's).
@@ -40,8 +44,14 @@ struct RoomFaceView: View {
     }
 
     var body: some View {
-        drawn.overlay(alignment: .topTrailing) {
-            if rewound {
+        drawn
+            .overlay(alignment: .top) {
+                if showHat, appTheme.isChristmas, side >= 18 {
+                    ChristmasSantaHat(side: side, classic: look.isClassic)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if rewound {
                 if look.isClassic {
                     Text("↺").font(.system(size: max(side * 0.32, 8), weight: .bold)).foregroundStyle(.white)
                         .frame(width: max(side * 0.44, 11), height: max(side * 0.44, 11))

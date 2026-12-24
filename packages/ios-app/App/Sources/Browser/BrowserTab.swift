@@ -17,6 +17,7 @@ struct BrowserTab: View {
     @Environment(AppModel.self) private var model
     /// The classic look writes a group's label without the slashes (docs/ui-v0.md §8).
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
     @State private var path = NavigationPath()
     @State private var creating = false
     @State private var menuFor: RowMenu?
@@ -63,11 +64,13 @@ struct BrowserTab: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, 1)
-            .background { ZStack { Theme.base; Scanlines() }.ignoresSafeArea() }
+            .background { ChristmasPageBackground() }
+            .christmasTopAtmosphere()
             .safeAreaInset(edge: .top, spacing: 0) { HairRule() }
             .navigationTitle("Browser")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ChristmasToolbarBadge(active: appTheme.isChristmas)
                 ToolbarItem(placement: .principal) {
                     if look.isClassic {
                         MacTabTitle(title: "Browser")

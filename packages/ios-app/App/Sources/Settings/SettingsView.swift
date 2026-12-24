@@ -41,6 +41,7 @@ enum SettingsRoute: Hashable {
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var lock
+    @Environment(\.appTheme) private var appTheme
     @State private var confirmForget = false
     @State private var addingMac = false
     @State private var path: [SettingsRoute] = SettingsView.initialPath
@@ -60,8 +61,12 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             form
+            .christmasTopAtmosphere()
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ChristmasToolbarBadge(active: appTheme.isChristmas)
+            }
             .navigationDestination(for: SettingsRoute.self) { route in destination(route) }
             .confirmationDialog("移除「\(model.profile?.name ?? "Mac")」？", isPresented: $confirmForget, titleVisibility: .visible) {
                 Button("Remove", role: .destructive) { model.forget() }
@@ -224,6 +229,13 @@ private struct AppearanceSection: View {
         textStep == 0 ? "Default" : (textStep > 0 ? "+\(textStep)" : "\(textStep)")
     }
 
+    private var themeSelection: Binding<String> {
+        Binding(
+            get: { themeRaw },
+            set: { next in ChristmasSchedule.userChose(AppTheme.load(next)) }
+        )
+    }
+
     var body: some View {
         Section {
             if look.isClassic {
@@ -233,7 +245,7 @@ private struct AppearanceSection: View {
                 .pickerStyle(.segmented)
                 // The Live Activity showing now is drawn again in the look chosen.
                 .onChange(of: raw) { model.syncLive() }
-                Picker("Theme", selection: $themeRaw) {
+                Picker("Theme", selection: themeSelection) {
                     ForEach(AppTheme.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
                 }
                 .pickerStyle(.segmented)
@@ -249,7 +261,7 @@ private struct AppearanceSection: View {
                 .onChange(of: raw) { model.syncLive() }
                 PixelSegmentedSwitch(
                     options: AppTheme.allCases.map { ($0.label, $0.rawValue) },
-                    selection: $themeRaw
+                    selection: themeSelection
                 )
                 HStack(spacing: 12) {
                     Text("Text Size").mono(14).foregroundStyle(Theme.ink)

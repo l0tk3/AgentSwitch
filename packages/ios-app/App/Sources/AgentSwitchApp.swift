@@ -12,11 +12,20 @@ struct AgentSwitchApp: App {
     /// The device's push token comes to it (Live/PushTokens.swift).
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
+    private static var isDemo: Bool {
+        #if DEBUG
+        return UserDefaults.standard.bool(forKey: "uiDemo")
+        #else
+        return false
+        #endif
+    }
+
     init() {
         #if DEBUG
         // The sample screens touch nothing real (review #1150).
-        if UserDefaults.standard.bool(forKey: "uiDemo") { return }
+        if Self.isDemo { return }
         #endif
+        ChristmasSchedule.reconcile()
         FileCache.clear()   // downloaded files are for looking at now, not kept on the phone
     }
 
@@ -99,6 +108,23 @@ struct AgentSwitchApp: App {
                         model.openRoom(room, at: topic == nil && seq == nil && card == nil ? nil : RoomRoute.Open(seq: seq, card: card, topic: topic))
                     }
                 }
+                .task {
+                    guard !Self.isDemo else { return }
+                    ChristmasSchedule.reconcile()
+                    while !Task.isCancelled {
+                        let boundary = ChristmasSchedule.nextBoundary(after: Date())
+                        let delay = min(max(1, boundary.timeIntervalSinceNow + 0.5), 3600)
+                        try? await Task.sleep(for: .seconds(delay))
+                        guard !Task.isCancelled else { break }
+                        ChristmasSchedule.reconcile()
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                    if !Self.isDemo { ChristmasSchedule.reconcile() }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+                    if !Self.isDemo { ChristmasSchedule.reconcile() }
+                }
                 #if DEBUG
                 // Simulator has no camera: `simctl launch <dev> com.agentswitch.ios -pairLink 'agentswitch://pair?p=…'`.
                 .task { if let link = UserDefaults.standard.string(forKey: "pairLink") { model.receivePairingLink(link) } }
@@ -138,6 +164,7 @@ struct AgentSwitchApp: App {
                 lock.lockIfEnabled(); model.inFront = false; model.wentBehind = true; model.sceneBehind = true
                 model.holdForCard(); model.tellFront(); model.wentBackground()
             case .active:
+                if !Self.isDemo { ChristmasSchedule.reconcile() }
                 model.inFront = true; model.sceneBehind = false; model.resume(); model.tellFront()
                 // lead #2363: what the card's extension left in the app group, into the app's own log.
                 Task.detached(priority: .utility) { LiveTrail.relay() }

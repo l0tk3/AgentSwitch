@@ -136,6 +136,7 @@ struct RoomTopicFoot: View {
     let detail: RoomDetail
     let open: () -> Void
     @Environment(\.interfaceLook) private var look
+    @Environment(\.appTheme) private var appTheme
 
     var body: some View {
         Button(action: open) {
@@ -172,7 +173,9 @@ struct RoomTopicFoot: View {
                 LookGlyph.onward().foregroundStyle(Theme.inkDim)
             }
             }
-            .padding(.horizontal, 9).padding(.vertical, 6)
+            .padding(.horizontal, 9)
+            .padding(.top, appTheme.isChristmas ? 9 : 6)
+            .padding(.bottom, 6)
             .background {
                 if look.isClassic { RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.raised.opacity(0.7)) }
                 else { Rectangle().fill(Theme.raised).overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1)) }
@@ -493,7 +496,8 @@ struct RoomTopicPage: View {
                 thread(detail)
             } else { Spacer(minLength: 0) }
         }
-        .background { ZStack { Theme.base; if !look.isClassic { Scanlines() } }.ignoresSafeArea() }
+        .background { ChristmasPageBackground() }
+        .christmasTopAtmosphere()
         .safeAreaInset(edge: .bottom, spacing: 0) { writer }
         // What was said above the box goes with the page; the words and files stay in the box (lead #3215).
         .onDisappear { model.sendError = nil }

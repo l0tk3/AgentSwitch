@@ -363,7 +363,8 @@ struct RoomPage: View {
         // `#1572` in what is said, a link to it (lead #1582).
         .environment(\.roomRefs, refsKnown(detail))
         .modifier(RoomRefTaps { go(to: $0) })
-        .background { ZStack { Theme.base; if !look.isClassic { Scanlines() } }.ignoresSafeArea() }
+        .background { ChristmasPageBackground() }
+        .christmasTopAtmosphere()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let detail, model.choice.picks != nil {
                 RoomPickBar(model: model, detail: detail)
@@ -1645,6 +1646,7 @@ struct RoomMessageRow: View {
     @State private var pullSeen = PullSeen()
     /// `-uiDemoScreen roomswipe`: held pulled.
     @State private var held: CGFloat = 0
+    @Environment(\.appTheme) private var appTheme
     private var swipe: CGFloat { panned.offset + held }
     private static let swipeAnswers = ReplySwipe.answers
 
@@ -1680,7 +1682,7 @@ struct RoomMessageRow: View {
             }
             .offset(x: swipe)
             .padding(.horizontal, 14)
-            .padding(.top, row.continues ? (look.isClassic ? 3 : 2) : 12)
+            .padding(.top, row.continues ? (look.isClassic ? 3 : 2) : (appTheme.isChristmas ? 15 : 12))
             .padding(.bottom, 2)
             .overlay(alignment: .trailing) { if swipe < 0 { swipeArrow } }
             // Following the finger as it is; let go, it springs back.
@@ -1959,6 +1961,7 @@ private struct RoomWriter: View {
             .padding(.trailing, 3)
             .padding(.vertical, 3)
             .grounded(look.isClassic ? Theme.panel : Color.clear, radius: look.isClassic ? 21 : 0)
+            .christmasSnowdrift(radius: 21, compact: true)
             .framed(Theme.line, radius: look.isClassic ? 21 : 0)
         }
         .padding(.horizontal, Theme.Space.l)

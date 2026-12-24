@@ -23,8 +23,11 @@ final class InterfaceLookTests: XCTestCase {
         XCTAssertEqual(AppTheme.load("system"), .system)
         XCTAssertEqual(AppTheme.load("light"), .light)
         XCTAssertEqual(AppTheme.load("dark"), .dark)
+        XCTAssertEqual(AppTheme.load("christmas"), .christmas)
+        XCTAssertTrue(AppTheme.christmas.isChristmas)
+        XCTAssertFalse(AppTheme.system.isChristmas)
         XCTAssertEqual(AppTheme.key, "appTheme")
-        XCTAssertEqual(AppTheme.allCases.map(\.label), ["System", "Light", "Dark"])
+        XCTAssertEqual(AppTheme.allCases.map(\.label), ["System", "Light", "Dark", "Christmas"])
     }
 
     func testTheClassicLookHasItsOwnWordForAFewShortWords() {
