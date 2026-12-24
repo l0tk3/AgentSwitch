@@ -1,8 +1,12 @@
-/** mihomo's controller over its unix socket (docs/clash-v0.md §1, §7.3): what is running — its mode, whether TUN is
- *  on, its groups, its node sets and rule sets — and what needs no reload: which member a group uses, one node set or
- *  one rule set read again, how long a node takes to answer. */
+/** mihomo's controller over its unix socket or loopback HTTP API (docs/clash-v0.md §1, §7.3): what is running — its
+ *  mode, whether TUN is on, its groups, its node sets and rule sets — and what needs no reload: which member a group
+ *  uses, toggling TUN, one node set or one rule set read again, how long a node takes to answer. */
 
-import { request } from "node:http";
+import { request, type RequestOptions } from "node:http";
+
+export type ClashEndpoint =
+  | { readonly kind: "unix"; readonly socket: string; readonly secret?: string | undefined; readonly client?: string | undefined }
+  | { readonly kind: "http"; readonly host: string; readonly port: number; readonly secret?: string | undefined; readonly client?: string | undefined };
 
 export type ClashGroup = { readonly name: string; readonly type: string; readonly now: string | null; readonly members: readonly string[] };
 export type ClashStatus = {
@@ -25,9 +29,50 @@ export type ClashConnection = { readonly host: string; readonly port: number; /*
 
 const BUILT_IN = new Set(["Direct", "Reject", "RejectDrop", "Pass", "PassRule", "Compatible", "Dns"]);
 const TIMEOUT_MS = 5_000, LOAD_TIMEOUT_MS = 20_000;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+/** Strict parser for user-supplied custom controller addresses: loopback HTTP only (`http://127.0.0.1:9090`,
+ *  `http://localhost:9090`, `http://[::1]:9090`, or `host:port` shorthand). Refuses non-loopback hosts, non-HTTP
+ *  schemes, credentials in URL, paths, queries, fragments, and unix sockets to prevent SSRF. */
+export function parseLoopbackController(raw: string): { readonly host: string; readonly port: number; readonly normalized: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let u: URL;
+  try { u = new URL(candidate); } catch { return null; }
+  if (u.protocol !== "http:" || u.username || u.password || (u.pathname && u.pathname !== "/") || u.search || u.hash) return null;
+  const bareHost = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!LOOPBACK_HOSTS.has(bareHost)) return null;
+  if (!u.port || !/^\d{1,5}$/.test(u.port)) return null;
+  const port = Number(u.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+  const shownHost = bareHost === "::1" ? "[::1]" : bareHost;
+  return { host: bareHost, port, normalized: `http://${shownHost}:${port}` };
+}
+
+/** Parser for `external-controller` read from a local Clash/Mihomo client's config file: also maps wildcard binds
+ *  (`:9090`, `0.0.0.0:9090`, `[::]:9090`) to `127.0.0.1:<port>`, while refusing any non-local remote host. */
+export function parseConfigController(raw: string): { readonly host: string; readonly port: number; readonly normalized: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  if (/^:\d{1,5}$/.test(trimmed)) return parseLoopbackController(`127.0.0.1${trimmed}`);
+  const wildcard = /^(?:http:\/\/)?(?:0\.0\.0\.0|\[::\]|::):(\d{1,5})\/?$/i.exec(trimmed);
+  if (wildcard) return parseLoopbackController(`127.0.0.1:${wildcard[1]}`);
+  return parseLoopbackController(trimmed);
+}
+
+/** Safe display label for a controller endpoint (never includes a secret). */
+export function endpointAddress(endpoint: ClashEndpoint): string {
+  if (endpoint.kind === "unix") return endpoint.socket;
+  return `http://${endpoint.host === "::1" ? "[::1]" : endpoint.host}:${endpoint.port}`;
+}
 
 export class ClashController {
-  constructor(private readonly socket: string) {}
+  private readonly target: ClashEndpoint;
+
+  constructor(target: string | ClashEndpoint) {
+    this.target = typeof target === "string" ? { kind: "unix", socket: target } : target;
+  }
 
   async status(): Promise<ClashStatus> {
     const [version, configs, proxies, sets, sources] = await Promise.all([this.get("/version"), this.get("/configs"), this.get("/proxies"), this.get("/providers/rules").catch(() => ({})), this.get("/providers/proxies").catch(() => ({}))]);
@@ -73,6 +118,11 @@ export class ClashController {
     await this.send("PUT", `/proxies/${encodeURIComponent(group)}`, { name: node });
   }
 
+  /** Toggle TUN mode live in the running core (`PATCH /configs {"tun":{"enable":bool}}`). */
+  async setTun(enable: boolean): Promise<void> {
+    await this.send("PATCH", "/configs", { tun: { enable } });
+  }
+
   /** One rule set read again from where it comes from; nothing else is reloaded and no connection is closed. */
   async refreshRuleSet(name: string): Promise<void> {
     await this.send("PUT", `/providers/rules/${encodeURIComponent(name)}`);
@@ -104,7 +154,16 @@ export class ClashController {
   private send(method: string, path: string, body?: unknown, timeout: number = TIMEOUT_MS): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const data = body === undefined ? null : JSON.stringify(body);
-      const req = request({ socketPath: this.socket, method, path, headers: data ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(data)) } : {}, timeout }, (res) => {
+      const headers: Record<string, string> = {};
+      if (data) {
+        headers["content-type"] = "application/json";
+        headers["content-length"] = String(Buffer.byteLength(data));
+      }
+      if (this.target.secret) headers.authorization = `Bearer ${this.target.secret}`;
+      const base: RequestOptions = this.target.kind === "unix"
+        ? { socketPath: this.target.socket }
+        : { hostname: this.target.host, port: this.target.port };
+      const req = request({ ...base, method, path, headers, timeout }, (res) => {
         const parts: Buffer[] = [];
         res.on("data", (c: Buffer) => parts.push(c));
         res.on("end", () => {

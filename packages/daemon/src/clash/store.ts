@@ -7,13 +7,16 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CLASH_TEMPLATES, dnsSection, EMPTY_SETTINGS, UPDATE_HOURS, type ClashSettings, type TemplateSetting } from "./build.js";
+import { parseLoopbackController } from "./controller.js";
 import { rulesFrom } from "./rules.js";
 
 const MAX_NODES = 32, MAX_DIRECT = 64;
+export type StoredController = { readonly address: string; readonly secret?: string | undefined };
 /** `served`: the subscription as Clash Verge last fetched it — its fingerprint and when. */
 type State = { settings: ClashSettings; token?: string; served?: { hash: string; at: number };
   /** The subscription AgentSwitch last loaded into the core itself (§7.12): its fingerprint and when. */ applied?: { hash: string; at: number };
-  /** The address phones take the subscription by (§12): off by default until switched on (#5237 H-1), and its token. */ phone?: { on: boolean; token?: string } };
+  /** The address phones take the subscription by (§12): off by default until switched on (#5237 H-1), and its token. */ phone?: { on: boolean; token?: string };
+  /** Optional user-configured loopback HTTP Mihomo controller override (address + secret). */ controller?: StoredController };
 const MAX_DNS = 64 * 1024;
 
 export class ClashStore {
@@ -56,6 +59,13 @@ export class ClashStore {
 
   setApplied(hash: string, at: number): void { this.write({ ...this.read(), applied: { hash, at } }); }
 
+  controller(): StoredController | null { return this.read().controller ?? null; }
+
+  setController(next: StoredController | null): void {
+    const { controller: _old, ...rest } = this.read();
+    this.write(next ? { ...rest, controller: next } : rest);
+  }
+
   save(next: ClashSettings): ClashSettings {
     const settings = cleanSettings(next);
     this.write({ ...this.read(), settings });
@@ -64,11 +74,15 @@ export class ClashStore {
 
   private read(): State {
     try {
-      const o = JSON.parse(readFileSync(this.file, "utf8")) as { settings?: unknown; token?: unknown; phone?: { on?: unknown; token?: unknown }; served?: { hash?: unknown; at?: unknown }; applied?: { hash?: unknown; at?: unknown } };
+      const o = JSON.parse(readFileSync(this.file, "utf8")) as { settings?: unknown; token?: unknown; phone?: { on?: unknown; token?: unknown }; served?: { hash?: unknown; at?: unknown }; applied?: { hash?: unknown; at?: unknown }; controller?: { address?: unknown; secret?: unknown } };
       const stamp = (v: { hash?: unknown; at?: unknown } | undefined) => (typeof v?.hash === "string" && typeof v.at === "number" ? { hash: v.hash, at: v.at } : null);
       const served = stamp(o.served), applied = stamp(o.applied);
+      const parsedCtrl = typeof o.controller?.address === "string" ? parseLoopbackController(o.controller.address) : null;
+      const ctrlSecret = typeof o.controller?.secret === "string" && o.controller.secret.length > 0 && o.controller.secret.length <= 256 ? o.controller.secret : undefined;
+      const controller = parsedCtrl ? { address: parsedCtrl.normalized, ...(ctrlSecret ? { secret: ctrlSecret } : {}) } : null;
       return { settings: cleanSettings(o.settings), ...(typeof o.token === "string" && /^[\w-]{16,64}$/.test(o.token) ? { token: o.token } : {}), ...(served ? { served } : {}), ...(applied ? { applied } : {}),
-        ...(o.phone && typeof o.phone === "object" ? { phone: { on: o.phone.on === true, ...(typeof o.phone.token === "string" && /^[\w-]{16,64}$/.test(o.phone.token) ? { token: o.phone.token } : {}) } } : {}) };
+        ...(o.phone && typeof o.phone === "object" ? { phone: { on: o.phone.on === true, ...(typeof o.phone.token === "string" && /^[\w-]{16,64}$/.test(o.phone.token) ? { token: o.phone.token } : {}) } } : {}),
+        ...(controller ? { controller } : {}) };
     } catch { return { settings: EMPTY_SETTINGS }; }
   }
 

@@ -9,11 +9,12 @@ import { appliedConfig, AUTO_GROUP, buildConfig, chosen, CLASH_SERVICES, CLASH_T
 import { phoneApp, phoneConfig, type PhoneApp } from "./phone.js";
 import { rulesFrom } from "./rules.js";
 import { observe, type CheckDeps, type Observed } from "./check.js";
-import { ClashController, type ClashStatus } from "./controller.js";
+import { anyClashClientFound, discoverClashClients, type ClashClientTarget } from "./clients.js";
+import { ClashController, endpointAddress, parseLoopbackController, type ClashStatus } from "./controller.js";
 import { ClashSourceError, type SourceInfo } from "./source.js";
 import { type ClashSources, type NodeRow, type SourceFrom, type Subscription } from "./sources.js";
 import { cleanSettings, type ClashStore } from "./store.js";
-import { vergeOwnDns, vergeProfileLink, vergeProfileText, vergeProfiles, vergeRuntime, vergeSocket, type VergeProfile } from "./verge.js";
+import { vergeOwnDns, vergeProfileLink, vergeProfileText, vergeProfiles, vergeRuntime, type VergeProfile } from "./verge.js";
 
 export type ClashServiceView = {
   /** Its two groups by the names they have in Clash. */
@@ -26,8 +27,12 @@ export type ClashServiceView = {
   readonly missing: readonly string[];
 };
 export type ClashView = {
-  /** Clash Verge is on this Mac; its core answers. */
+  /** A Clash/Mihomo client is found on this Mac; its core answers. */
   readonly found: boolean; readonly running: boolean;
+  /** Detected/connected Clash client name (e.g. "Clash Verge", "Mihomo Party", "FlClash", "Custom"), null if not running. */
+  readonly client: string | null;
+  /** Controller connection summary (never exposes any secret). */
+  readonly controller: { readonly custom: boolean; readonly address: string | null; readonly hasSecret: boolean };
   readonly version?: string; readonly mode?: string; readonly tun?: boolean;
   /** The subscription worked from; null: none given yet. */
   readonly source: (SourceInfo & { readonly traffic?: { readonly used: number; readonly total: number; readonly expire: number | null } }) | null;
@@ -93,9 +98,11 @@ export type ClashOptions = {
   readonly source: ClashSources;
   /** Where this service listens on this Mac (`http://127.0.0.1:<port>`). */
   readonly base: () => string;
-  /** Clash Verge's folder, and the socket of its core (tests give their own). */
+  /** Clash Verge's folder, home dir for multi-client discovery, and socket/clients overrides (tests give their own). */
   readonly dir?: string;
+  readonly home?: string;
   readonly socket?: () => string | null;
+  readonly clients?: () => readonly ClashClientTarget[];
   readonly now?: () => number;
   /** The routing check's ways of looking (tests give their own). */
   readonly check?: Partial<CheckDeps>;
@@ -129,8 +136,8 @@ export class ClashIntegration {
   // ---- for the screens
 
   async view(): Promise<ClashView> {
-    const status = await this.status();
-    return this.shown(status);
+    const live = await this.activeController();
+    return this.shown(live?.status ?? null, live?.target ?? null);
   }
 
   /** The nodes, the direct addresses, the update interval: kept, and what lives in sets is the core's at once. */
@@ -156,10 +163,11 @@ export class ClashIntegration {
     const saved = this.o.store.save(cleanSettings({ ...said, ...keep }));
     // The one interval an app from before §10 sets is every subscription's.
     if (saved.autoUpdateHours !== was.autoUpdateHours) this.o.source.setAllHours(saved.autoUpdateHours);
-    const status = await this.status();
-    await this.push(status, false);
+    const live = await this.activeController();
+    await this.push(live, false);
     await this.apply();
-    return this.shown(await this.status());
+    const after = await this.activeController();
+    return this.shown(after?.status ?? null, after?.target ?? null);
   }
 
   /** A template's rules as they are in use, for editing: the user's own if it was edited, else the built-in ones. */
@@ -240,9 +248,10 @@ export class ClashIntegration {
 
   /** What the subscriptions are changed: the core takes what it can at once. */
   private async changed(): Promise<ClashView> {
-    await this.push(await this.status(), true);
+    await this.push(await this.activeController(), true);
     await this.apply();
-    return this.shown(await this.status());
+    const after = await this.activeController();
+    return this.shown(after?.status ?? null, after?.target ?? null);
   }
 
   /** The settings as they count: with several subscriptions the groups and rules are AgentSwitch's (§10). */
@@ -265,8 +274,9 @@ export class ClashIntegration {
 
   /** The routing check: a connection of each kind sent through the core, and what the core did with it. */
   async check(): Promise<{ readonly rows: readonly ClashCheckRow[] }> {
-    const controller = this.controller(), status = await this.status();
-    if (!controller || !status) throw new ClashRefused("Clash Verge 没有在运行");
+    const live = await this.activeController();
+    if (!live) throw new ClashRefused("Clash 客户端没有在运行");
+    const { controller, status } = live;
     const port = this.o.check?.port ?? status.proxyPort;
     if (!port) throw new ClashRefused("Clash 没有开代理端口，没法从这里发连接去试");
     const settings = this.settings(), enabled = this.enabled(), document = this.document() ?? {};
@@ -306,35 +316,63 @@ export class ClashIntegration {
     return this.view();
   }
 
-  /** A service's group uses `node` from now on; null: its automatic group. */
-  /** A node of `Manual` picked (null: `自动选择`), as Clash Verge's own list would: at once, no file changed. */
+  /** Toggle TUN mode live in the running core (`PATCH /configs {"tun":{"enable":on}}`). */
+  async setTun(on: boolean): Promise<ClashView> {
+    const live = await this.activeController();
+    if (!live) throw new ClashRefused("Clash 客户端没有在运行");
+    try {
+      await live.controller.setTun(on);
+    } catch (err) {
+      throw new ClashRefused(`无法切换 TUN 模式：${coreSaid(err)}`);
+    }
+    const after = await live.controller.status().catch(() => null);
+    if (!after || after.tun !== on) {
+      throw new ClashRefused(on ? "无法开启 TUN 模式：请先在 Clash 客户端启用系统权限 / Service Mode" : "无法关闭 TUN 模式：请检查 Clash 客户端权限或状态");
+    }
+    return this.shown(after, live.target);
+  }
+
+  /** Set or clear a custom loopback HTTP Mihomo controller override (never allows non-loopback hosts or unix paths). */
+  async setController(input: { readonly address: string | null; readonly secret?: string | null | undefined }): Promise<ClashView> {
+    const raw = input.address?.trim() ?? "";
+    if (!raw) {
+      this.o.store.setController(null);
+      return this.view();
+    }
+    const parsed = parseLoopbackController(raw);
+    if (!parsed) throw new ClashRefused("Controller 地址仅支持本机回环 HTTP（如 http://127.0.0.1:9090）");
+    const prev = this.o.store.controller();
+    const secret = input.secret === undefined ? prev?.secret : (input.secret?.trim() ? input.secret.trim() : undefined);
+    this.o.store.setController({ address: parsed.normalized, ...(secret ? { secret } : {}) });
+    return this.view();
+  }
+
+  /** A node of `Manual` picked (null: `自动选择`), as the Clash client's own list would: at once, no file changed. */
   async selectManual(node: string | null): Promise<ClashView> {
-    const view = this.shown(await this.status()).manual;
-    const controller = this.controller();
-    if (!controller || !view?.live) throw new ClashRefused("Clash Verge 还没有用上 AgentSwitch 的 Manual 分组");
+    const live = await this.activeController();
+    const view = this.shown(live?.status ?? null, live?.target ?? null).manual;
+    if (!live || !view?.live) throw new ClashRefused("Clash 客户端还没有用上 AgentSwitch 的 Manual 分组");
     const pick = node ?? AUTO_GROUP;
     if (!view.members.includes(pick)) throw new ClashRefused("Manual 分组里没有这个节点");
-    await controller.select(DEFAULT_GROUP, pick).catch(() => { throw new ClashRefused("Manual 分组里没有这个节点"); });
+    await live.controller.select(DEFAULT_GROUP, pick).catch(() => { throw new ClashRefused("Manual 分组里没有这个节点"); });
     return this.view();
   }
 
   /** Picks a member of any live `Selector` group in the running core (#5045). */
   async selectGroup(group: string, choice: string): Promise<ClashView> {
-    const status = await this.status();
-    const controller = this.controller();
-    const found = status?.groups.find((g) => g.name === group && g.type === "Selector");
-    if (!controller || !found) throw new ClashRefused("Clash Verge 中没有可切换的这个分组");
+    const live = await this.activeController();
+    const found = live?.status.groups.find((g) => g.name === group && g.type === "Selector");
+    if (!live || !found) throw new ClashRefused("Clash 客户端中没有可切换的这个分组");
     if (!found.members.includes(choice)) throw new ClashRefused("这个分组里没有这个节点");
-    await controller.select(group, choice).catch(() => { throw new ClashRefused("这个分组里没有这个节点"); });
+    await live.controller.select(group, choice).catch(() => { throw new ClashRefused("这个分组里没有这个节点"); });
     return this.view();
   }
 
   async select(service: ClashService, node: string | null): Promise<ClashView> {
-    const status = await this.status();
-    const view = this.shown(status).services[service];
-    const controller = this.controller();
-    if (!controller || !view.live) throw new ClashRefused("Clash Verge 还没有用上 AgentSwitch 的这一组");
-    await controller.select(view.group, node ?? view.auto).catch(() => { throw new ClashRefused("这一组里没有这个节点"); });
+    const live = await this.activeController();
+    const view = this.shown(live?.status ?? null, live?.target ?? null).services[service];
+    if (!live || !view.live) throw new ClashRefused("Clash 客户端还没有用上 AgentSwitch 的这一组");
+    await live.controller.select(view.group, node ?? view.auto).catch(() => { throw new ClashRefused("这一组里没有这个节点"); });
     return this.view();
   }
 
@@ -347,8 +385,9 @@ export class ClashIntegration {
   }
 
   private async delaysOf(names: readonly string[], own: string | null, probe: string): Promise<Record<string, number | null>> {
-    const controller = this.controller(), status = await this.status();
-    if (!controller || !status) throw new ClashRefused("Clash Verge 没有在运行");
+    const live = await this.activeController();
+    if (!live) throw new ClashRefused("Clash 客户端没有在运行");
+    const { controller, status } = live;
     const setOf = (node: string): string | null => (own && status.nodeSets[own]?.includes(node) ? own : Object.keys(status.nodeSets).find((set) => status.nodeSets[set]!.includes(node)) ?? null);
     const out: Record<string, number | null> = {};
     await Promise.all(names.map(async (node) => {
@@ -429,13 +468,38 @@ export class ClashIntegration {
     return this.made;
   }
 
-  private controller(): ClashController | null {
-    const socket = this.o.socket ? this.o.socket() : vergeSocket(this.o.dir);
-    return socket ? new ClashController(socket) : null;
+  private candidates(): ClashClientTarget[] {
+    const custom = this.o.store.controller();
+    const customTarget: ClashClientTarget[] = [];
+    if (custom) {
+      const parsed = parseLoopbackController(custom.address);
+      if (parsed) {
+        customTarget.push({
+          client: "Custom",
+          endpoint: { kind: "http", host: parsed.host, port: parsed.port, ...(custom.secret ? { secret: custom.secret } : {}), client: "Custom" },
+          runtime: () => vergeRuntime(this.o.dir),
+        });
+      }
+    }
+    if (this.o.clients) return [...customTarget, ...this.o.clients()];
+    if (this.o.socket) {
+      const sock = this.o.socket();
+      return sock
+        ? [...customTarget, { client: "Clash Verge", endpoint: { kind: "unix", socket: sock, client: "Clash Verge" }, runtime: () => vergeRuntime(this.o.dir), ownDns: () => vergeOwnDns(this.o.dir) }]
+        : customTarget;
+    }
+    return discoverClashClients({ home: this.o.home, vergeDir: this.o.dir, custom });
   }
 
-  private async status(): Promise<ClashStatus | null> {
-    try { return (await this.controller()?.status()) ?? null; } catch { return null; }
+  private async activeController(): Promise<{ readonly target: ClashClientTarget; readonly controller: ClashController; readonly status: ClashStatus } | null> {
+    for (const target of this.candidates()) {
+      const controller = new ClashController(target.endpoint);
+      try {
+        const status = await controller.status();
+        return { target, controller, status };
+      } catch { /* try next candidate */ }
+    }
+    return null;
   }
 
   private enabled(): Record<ClashService, boolean> {
@@ -450,7 +514,7 @@ export class ClashIntegration {
     this.updating = (async () => {
       try {
         any = await this.o.source.refreshDue();
-        if (any) { await this.push(await this.status(), true); await this.apply(); }
+        if (any) { await this.push(await this.activeController(), true); await this.apply(); }
       } finally { this.updating = null; }
     })();
     await this.updating;
@@ -462,7 +526,7 @@ export class ClashIntegration {
     this.updating ??= (async () => {
       try {
         await this.o.source.refresh(id);
-        await this.push(await this.status(), true);
+        await this.push(await this.activeController(), true);
         await this.apply();
       } finally { this.updating = null; }
     })();
@@ -472,9 +536,9 @@ export class ClashIntegration {
   /** The core takes what is its to take without a reload: the rule sets and AgentSwitch's node sets, and — when the
    *  subscription itself was fetched again — the node sets it gets from AgentSwitch's copy. Only a core that runs
    *  AgentSwitch's subscription has them; one that does not is left alone. */
-  private async push(status: ClashStatus | null, fetched: boolean): Promise<void> {
-    const controller = this.controller();
-    if (!controller || !status || !(DIRECT_SET in status.ruleSets)) return;
+  private async push(live: { readonly controller: ClashController; readonly status: ClashStatus } | null, fetched: boolean): Promise<void> {
+    if (!live || !(DIRECT_SET in live.status.ruleSets)) return;
+    const { controller, status } = live;
     const quiet = (p: Promise<void>): Promise<void> => p.catch(() => undefined);
     await Promise.all([
       ...RULE_SETS.filter((name) => name in status.ruleSets).map((name) => quiet(controller.refreshRuleSet(name))),
@@ -485,7 +549,7 @@ export class ClashIntegration {
   }
 
   /** With `applyNow` on (§7.12): a core that runs AgentSwitch's subscription, but not the one made now, is given the
-   *  one made now — the configuration Clash Verge made for it with this routing in place of its own. Clash Verge is
+   *  one made now — the configuration the Clash client made for it with this routing in place of its own. The client is
    *  not told and none of its files is written: it fetches the same text within the hour and they agree again. A
    *  core that does not run AgentSwitch's subscription is left alone; a text the core refuses is not offered twice. */
   private async apply(): Promise<void> {
@@ -495,17 +559,18 @@ export class ClashIntegration {
   }
 
   private async applyOnce(): Promise<void> {
-    const controller = this.controller(), status = await this.status(), made = this.build();
-    if (!controller || !status || !made) return;
+    const live = await this.activeController(), made = this.build();
+    if (!live || !made) return;
+    const { controller, status, target } = live;
     const seen = running({ enabled: this.enabled(), groups: groupsIn(made.config) }, status);
     if (!seen.active) return;
     const now = (this.o.now ?? Date.now)(), served = this.o.store.served(), applied = this.o.store.applied();
     if (seen.current && (!served || served.hash === made.hash || applied?.hash === made.hash)) return;
     if (this.refused?.hash === made.hash || (applied?.hash === made.hash && now - applied.at < APPLY_AGAIN_MS)) return;
-    const runtime = vergeRuntime(this.o.dir);
+    const runtime = target.runtime?.() ?? vergeRuntime(this.o.dir);
     if (!runtime) return;
     try {
-      await controller.load(stringify(appliedConfig(runtime, made.config, vergeOwnDns(this.o.dir)), { lineWidth: 0 }));
+      await controller.load(stringify(appliedConfig(runtime, made.config, target.ownDns?.() ?? false), { lineWidth: 0 }));
       this.o.store.setApplied(made.hash, now);
       this.refused = null;
     } catch (err) {
@@ -513,8 +578,12 @@ export class ClashIntegration {
     }
   }
 
-  private shown(status: ClashStatus | null): ClashView {
+  private shown(status: ClashStatus | null, target: ClashClientTarget | null = null): ClashView {
     const profiles = vergeProfiles(this.o.dir);
+    const custom = this.o.store.controller();
+    const found = this.o.socket || this.o.clients
+      ? profiles !== null || custom !== null || status !== null
+      : anyClashClientFound({ home: this.o.home, vergeDir: this.o.dir, custom }) || status !== null;
     const settings = this.settings(), nodes = this.nodes(), info = this.o.source.info();
     const document = this.document() ?? {};
     const enabled = this.enabled();
@@ -543,7 +612,9 @@ export class ClashIntegration {
     const groups = status ? status.groups.filter((g) => g.type === "Selector" && g.members.length > 0 && !managed.has(g.name)).map((g) => ({ name: g.name, now: g.now, members: g.members })) : [];
     return {
       phone,
-      found: profiles !== null, running: status !== null,
+      found, running: status !== null,
+      client: status ? (target?.client ?? "Mihomo") : null,
+      controller: { custom: custom !== null, address: custom?.address ?? (target ? endpointAddress(target.endpoint) : null), hasSecret: Boolean(custom?.secret) },
       ...(status ? { version: status.version, mode: status.mode, tun: status.tun } : {}),
       source: info ? { ...info, ...(traffic ? { traffic } : {}) } : null,
       nodes: nodes.map((n) => n.name),
@@ -556,7 +627,7 @@ export class ClashIntegration {
       defaultGroup: info ? defaultGroup(document, settings) : null,
       manual,
       groups,
-      dns: { on: settings.dns.on, custom: settings.dns.text !== null, overridden: vergeOwnDns(this.o.dir) },
+      dns: { on: settings.dns.on, custom: settings.dns.text !== null, overridden: target ? (target.ownDns?.() ?? false) : vergeOwnDns(this.o.dir) },
       active: state.active, upToDate: state.current, install, fetchedAt: served?.at ?? null,
       applyProblem: settings.applyNow && made && this.refused?.hash === made.hash ? this.refused.text : null,
     };

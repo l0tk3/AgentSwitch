@@ -45,6 +45,8 @@ const NodeOff = z.object({ name: z.string().min(1).max(400), off: z.boolean() })
 const SUBSCRIPTION_ID = /^[0-9a-f]{1,16}$/;
 const Select = z.object({ service: z.enum(CLASH_SERVICES), node: z.string().min(1).max(200).nullable() });
 const Phone = z.object({ on: z.boolean().optional(), renew: z.boolean().optional() }).strict();
+const Tun = z.object({ on: z.boolean() }).strict();
+const Controller = z.object({ address: z.string().max(256).nullable(), secret: z.string().max(256).nullable().optional() }).strict();
 const Delays = z.object({ service: z.enum([...CLASH_SERVICES, "any"]), scope: z.enum(["chosen", "all"]) });
 /** A YAML answer's headers, made anew each time: the listener writes into the object it is given (a length), and a
  *  shared one answered the second request with `v is not iterable` (seen with the real listener, 2026-10-08). */
@@ -53,8 +55,13 @@ const yaml = (more: Record<string, string> = {}): Record<string, string> => ({ "
 export function mountClash(app: Hono<any>, deps: ApiDeps): void {
   const clash: ClashIntegration | undefined = deps.clash;
   if (!clash) return;
-  /** The page as its caller may have it: a phone without the address Clash Verge fetches by. */
-  const shown = (c: Context, view: ClashView): ClashView => (remoteCaller(c.env) ? { ...view, install: "" } : view);
+  /** The page as its caller may have it: a phone without the address Clash fetches by or local unix socket paths. */
+  const shown = (c: Context, view: ClashView): ClashView => {
+    const caller = remoteCaller(c.env);
+    if (!caller) return view;
+    const hideSocket = caller.role !== "node" && !view.controller.custom && view.controller.address?.startsWith("/");
+    return { ...view, install: "", ...(hideSocket ? { controller: { ...view.controller, address: null } } : {}) };
+  };
   /** What the subscription service or Clash said no to is the answer; anything else is this service's fault. */
   const said = async <T extends object>(c: Context, work: () => Promise<T>): Promise<Response> => {
     try { return c.json(await work()); }
@@ -145,6 +152,20 @@ export function mountClash(app: Hono<any>, deps: ApiDeps): void {
   app.post("/clash/phone", async (c) => {
     const body = await parseBody(c, Phone);
     return body.ok ? page(c, () => clash.setPhone(body.data)) : c.json({ error: body.error }, 400);
+  });
+
+  // Live TUN mode toggle in the running Mihomo core (#5280 / #5304).
+  app.post("/clash/tun", async (c) => {
+    const body = await parseBody(c, Tun);
+    return body.ok ? page(c, () => clash.setTun(body.data.on)) : c.json({ error: body.error }, 400);
+  });
+
+  // Custom loopback HTTP Mihomo controller override (local Mac or paired node only, never paired phone).
+  app.put("/clash/controller", async (c) => {
+    const caller = remoteCaller(c.env);
+    if (caller && caller.role !== "node") return c.json({ error: "only local or paired node can change controller" }, 403);
+    const body = await parseBody(c, Controller);
+    return body.ok ? page(c, () => clash.setController(body.data)) : c.json({ error: body.error }, 400);
   });
 
   // ---- what Clash Verge and its core fetch

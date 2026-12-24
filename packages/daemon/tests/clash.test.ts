@@ -15,7 +15,8 @@ import type { ApiDeps } from "../src/api/shared.js";
 import { appliedConfig, BUILT_IN, buildSubscription, defaultGroup, directGroup, directRule, dnsSection, dnsText, EMPTY_SETTINGS, groupNames, nodeSet, RULE_SETS, ruleSet, running, type ClashSettings } from "../src/clash/build.js";
 import { looksUp, ruleLine, rulesFrom } from "../src/clash/rules.js";
 import { observe, parseTrace } from "../src/clash/check.js";
-import { ClashController } from "../src/clash/controller.js";
+import { discoverClashClients } from "../src/clash/clients.js";
+import { ClashController, parseConfigController, parseLoopbackController } from "../src/clash/controller.js";
 import { ClashIntegration, parseTraffic } from "../src/clash/integration.js";
 import { ClashSource, ClashSourceError, providerSlug, type Fetched, type SourceNode } from "../src/clash/source.js";
 import { ClashSources } from "../src/clash/sources.js";
@@ -1298,5 +1299,143 @@ rules: [ "MATCH,Theirs" ]
     const replaced = (await call("POST", "/clash/source", { link: B })).json;
     expect([replaced.subscriptions.map((s: any) => s.name), replaced.settings.claude.nodes]).toEqual([["b.example"], []]);
     expect((await call("DELETE", "/clash/source")).json.subscriptions).toEqual([]);
+  });
+});
+
+describe("TUN toggle, multi-client discovery & custom loopback controller (#5280 #5304)", () => {
+  it("strictly validates loopback-only custom controllers and maps wildcard config binds", () => {
+    expect(parseLoopbackController("127.0.0.1:9090")).toEqual({ host: "127.0.0.1", port: 9090, normalized: "http://127.0.0.1:9090" });
+    expect(parseLoopbackController("http://localhost:9097/")).toEqual({ host: "localhost", port: 9097, normalized: "http://localhost:9097" });
+    expect(parseLoopbackController("http://[::1]:9090")).toEqual({ host: "::1", port: 9090, normalized: "http://[::1]:9090" });
+    for (const bad of [
+      "", "http://192.168.1.5:9090", "http://example.com:9090", "https://127.0.0.1:9090",
+      "http://user:pw@127.0.0.1:9090", "http://127.0.0.1:9090/configs", "http://127.0.0.1:9090?x=1",
+      "http://0.0.0.0:9090", ":9090", "/var/run/docker.sock", "http://127.0.0.1:99999", "http://127.0.0.1",
+    ]) expect(parseLoopbackController(bad), bad).toBeNull();
+    expect(parseConfigController(":9090")).toEqual({ host: "127.0.0.1", port: 9090, normalized: "http://127.0.0.1:9090" });
+    expect(parseConfigController("0.0.0.0:9095")).toEqual({ host: "127.0.0.1", port: 9095, normalized: "http://127.0.0.1:9095" });
+    expect(parseConfigController("10.0.0.2:9090")).toBeNull();
+  });
+
+  it("auto-discovers Mihomo Party, FlClash, Clash Nyanpasu and standalone Mihomo configs read-only", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "agentswitch-clash-clients-"));
+    const mk = (rel: string, content: string) => {
+      const full = join(fakeHome, rel);
+      mkdirSync(join(full, ".."), { recursive: true });
+      writeFileSync(full, content);
+    };
+    mk("Library/Application Support/mihomo-party/work/config.yaml", "external-controller: 127.0.0.1:19091\nsecret: party-sec\n");
+    mk("Library/Application Support/com.follow.clash/config.yaml", "external-controller: :19092\nsecret: fl-sec\n");
+    mk("Library/Application Support/io.github.libnyanpasu.clash-nyanpasu/clash-config.yaml", "external-controller: 0.0.0.0:19093\n");
+    mk(".config/mihomo/config.yaml", "external-controller: 127.0.0.1:19091\n"); // duplicate endpoint of Mihomo Party
+    const found = discoverClashClients({
+      home: fakeHome,
+      vergeDir: join(fakeHome, "no-verge"),
+      uid: 999999,
+      custom: { address: "http://127.0.0.1:19099", secret: "custom-sec" },
+    });
+    expect(found.map((c) => [c.client, c.endpoint])).toEqual([
+      ["Custom", { kind: "http", host: "127.0.0.1", port: 19099, secret: "custom-sec", client: "Custom" }],
+      ["Mihomo Party", { kind: "http", host: "127.0.0.1", port: 19091, secret: "party-sec", client: "Mihomo Party" }],
+      ["FlClash", { kind: "http", host: "127.0.0.1", port: 19092, secret: "fl-sec", client: "FlClash" }],
+      ["Clash Nyanpasu", { kind: "http", host: "127.0.0.1", port: 19093, client: "Clash Nyanpasu" }],
+    ]);
+  });
+
+  it("toggles TUN over loopback HTTP with Bearer auth, enforces custom controller bounds, and never leaks secrets", async () => {
+    let tun = false;
+    let ignoreTun = false;
+    let failTun = false;
+    const seenAuth: string[] = [];
+    const server: Server = createServer((req, res) => {
+      const auth = String(req.headers.authorization ?? "");
+      seenAuth.push(auth);
+      if (auth !== "Bearer topsecret") { res.writeHead(401).end(JSON.stringify({ message: "unauthorized" })); return; }
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/version") { res.writeHead(200).end(JSON.stringify({ version: "v1.19.12" })); return; }
+      if (req.method === "GET" && url.pathname === "/configs") { res.writeHead(200).end(JSON.stringify({ mode: "rule", "mixed-port": 7897, tun: { enable: tun } })); return; }
+      if (req.method === "GET" && url.pathname === "/proxies") { res.writeHead(200).end(JSON.stringify({ proxies: {} })); return; }
+      if (req.method === "GET" && (url.pathname === "/providers/rules" || url.pathname === "/providers/proxies")) { res.writeHead(200).end(JSON.stringify({ providers: {} })); return; }
+      if (req.method === "PATCH" && url.pathname === "/configs") {
+        let body = ""; req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          if (failTun) { res.writeHead(400).end(JSON.stringify({ message: "tun permission denied" })); return; }
+          const parsed = JSON.parse(body) as { tun?: { enable?: boolean } };
+          if (!ignoreTun && typeof parsed.tun?.enable === "boolean") tun = parsed.tun.enable;
+          res.writeHead(204).end();
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    closers.push(() => server.close());
+    const port = (server.address() as import("node:net").AddressInfo).port;
+
+    const at = mkdtempSync(join(tmpdir(), "agentswitch-clash-tun-"));
+    const store = new ClashStore(at);
+    const clash = new ClashIntegration({ store, source: new ClashSources(at, async () => { throw new Error("unused"); }), dir: join(at, "no-verge"), socket: () => null, base: () => "http://127.0.0.1:4711" });
+    const app = new Hono();
+    mountClash(app, { clash } as unknown as ApiDeps);
+    const call = async (method: string, path: string, json?: unknown, env?: object) => {
+      const res = await app.request(path, { method, ...(json !== undefined ? { headers: { "content-type": "application/json" }, body: JSON.stringify(json) } : {}) }, env);
+      return { status: res.status, text: await res.text() };
+    };
+
+    // Not running initially.
+    expect((await call("POST", "/clash/tun", { on: true })).status).toBe(400);
+    // Reject non-loopback / unix socket custom controllers.
+    expect((await call("PUT", "/clash/controller", { address: "http://10.0.0.2:9090" })).status).toBe(400);
+    expect((await call("PUT", "/clash/controller", { address: "/var/run/docker.sock" })).status).toBe(400);
+    // Paired phone cannot change controller; paired node can.
+    expect((await call("PUT", "/clash/controller", { address: `http://127.0.0.1:${port}`, secret: "topsecret" }, markRemote({}, { deviceId: "p1", role: "phone" }))).status).toBe(403);
+    const connected = await call("PUT", "/clash/controller", { address: `127.0.0.1:${port}`, secret: "topsecret" }, markRemote({}, { deviceId: "n1", role: "node" }));
+    expect(connected.status).toBe(200);
+    expect(connected.text).not.toContain("topsecret");
+    expect(JSON.parse(connected.text)).toMatchObject({
+      found: true, running: true, client: "Custom", tun: false,
+      controller: { custom: true, address: `http://127.0.0.1:${port}`, hasSecret: true },
+    });
+
+    // Toggle TUN on (including from paired phone), then off.
+    const turnedOn = await call("POST", "/clash/tun", { on: true }, markRemote({}, { deviceId: "p1", role: "phone" }));
+    expect(turnedOn.status).toBe(200);
+    expect(JSON.parse(turnedOn.text).tun).toBe(true);
+    expect(seenAuth.every((a) => a === "Bearer topsecret")).toBe(true);
+    const turnedOff = await call("POST", "/clash/tun", { on: false });
+    expect(turnedOff.status).toBe(200);
+    expect(JSON.parse(turnedOff.text).tun).toBe(false);
+
+    // Core silently ignoring TUN enable -> clear Service Mode guidance.
+    ignoreTun = true;
+    const ignored = await call("POST", "/clash/tun", { on: true });
+    expect(ignored.status).toBe(400);
+    expect(JSON.parse(ignored.text).error).toContain("Service Mode");
+    ignoreTun = false;
+
+    // Core error on PATCH /configs -> surfaced cleanly.
+    failTun = true;
+    const errored = await call("POST", "/clash/tun", { on: true });
+    expect(errored.status).toBe(400);
+    expect(JSON.parse(errored.text).error).toContain("tun permission denied");
+    failTun = false;
+
+    // Clear custom controller -> disconnects cleanly.
+    const cleared = await call("PUT", "/clash/controller", { address: null });
+    expect(cleared.status).toBe(200);
+    expect(JSON.parse(cleared.text)).toMatchObject({ running: false, client: null, controller: { custom: false, address: null, hasSecret: false } });
+
+    // Paired phone never sees a local auto-detected unix socket path.
+    const unixClash = new ClashIntegration({
+      store: new ClashStore(mkdtempSync(join(tmpdir(), "agentswitch-clash-unix-"))),
+      source: new ClashSources(at, async () => { throw new Error("unused"); }),
+      dir: join(at, "no-verge"),
+      clients: () => [{ client: "Mihomo Party", endpoint: { kind: "http", host: "127.0.0.1", port, secret: "topsecret", client: "Mihomo Party" } }],
+      base: () => "http://127.0.0.1:4711",
+    });
+    const unixApp = new Hono();
+    mountClash(unixApp, { clash: unixClash } as unknown as ApiDeps);
+    const partyView = await (await unixApp.request("/clash")).json() as { client: string; running: boolean; controller: { custom: boolean; address: string } };
+    expect(partyView).toMatchObject({ running: true, client: "Mihomo Party", controller: { custom: false, address: `http://127.0.0.1:${port}` } });
   });
 });
