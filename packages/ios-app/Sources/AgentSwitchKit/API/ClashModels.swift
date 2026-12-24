@@ -358,6 +358,44 @@ public struct ClashPhone: Decodable, Equatable, Sendable {
     public let listening: Bool
     public let links: [Link]
     public let problem: String?
+
+    /// Picks the best subscription link for the phone's current connection to this Mac (#5210):
+    /// 1. Exact host match against `endpoint.host` (case-insensitive, IPv6 brackets stripped)
+    /// 2. Same network kind (`tailnet` if `endpoint.kind == .tailnet` or Tailscale host; else `lan`)
+    /// 3. Fallback to first link.
+    public func preferredLink(for endpoint: APIEndpoint?) -> Link? {
+        guard !links.isEmpty else { return nil }
+        if let endpoint {
+            let currentHost = Self.normalizeHost(endpoint.host)
+            if !currentHost.isEmpty, let exact = links.first(where: { Self.normalizeHost($0.host) == currentHost }) {
+                return exact
+            }
+            let wantKind = (endpoint.kind == .tailnet || Self.isTailscaleHost(currentHost)) ? "tailnet" : "lan"
+            if let sameKind = links.first(where: { $0.kind == wantKind }) {
+                return sameKind
+            }
+        }
+        return links.first
+    }
+
+    /// Remaining links outside the auto-selected primary link, preserving server order (#5210).
+    public func otherLinks(excluding primary: Link?) -> [Link] {
+        guard let primary else { return links }
+        return links.filter { $0.id != primary.id }
+    }
+
+    private static func normalizeHost(_ host: String) -> String {
+        host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+    }
+
+    private static func isTailscaleHost(_ normalizedHost: String) -> Bool {
+        if normalizedHost.hasSuffix(".ts.net") || normalizedHost.hasPrefix("fd7a:115c:a1e0:") { return true }
+        let parts = normalizedHost.split(separator: ".")
+        if parts.count == 4, parts[0] == "100", let second = Int(parts[1]), (64...127).contains(second) { return true }
+        return false
+    }
 }
 
 public struct ClashView: Decodable, Equatable, Sendable {

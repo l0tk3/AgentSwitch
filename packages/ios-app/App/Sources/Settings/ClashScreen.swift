@@ -207,6 +207,7 @@ struct ClashScreen: View {
     @State private var adding = false
     @State private var confirmRemove = false
     @State private var confirmRenewPhone = false
+    @State private var showOtherPhoneLinks = false
     @State private var newDirect = ""
     #if DEBUG
     @State private var demoService = false
@@ -386,22 +387,52 @@ struct ClashScreen: View {
         }
     }
 
-    /// The subscription for phones' own Stash or Clash (§12): switched on or off, handed to the app at the Mac's
-    /// address at home or its Tailscale one, or rotated to a new link.
+    /// The subscription for phones' own Stash or Clash (§12, #5210): auto-picks the link matching the phone's current
+    /// connection to this Mac, folding any other addresses behind `Other Addresses`.
     private func onPhone(_ phone: ClashPhone) -> some View {
-        Section {
+        let primary = phone.preferredLink(for: model.connection.endpoint)
+        let others = phone.otherLinks(excluding: primary)
+        return Section {
             Toggle("Serve to Stash and Clash", isOn: Binding(get: { phone.on }, set: { clash.setPhone(on: $0) }))
             if let problem = phone.problem { Text(problem).font(.footnote).foregroundStyle(Theme.waiting) }
-            ForEach(phone.links) { link in
+            if let primary {
                 Button {
-                    if let url = link.install { UIApplication.shared.open(url) }
+                    if let url = primary.install { UIApplication.shared.open(url) }
                 } label: {
-                    LabeledContent("Add to Stash · \(link.title)") {
-                        if !link.host.isEmpty { Text(link.host).mono(12).foregroundStyle(.secondary).lineLimit(1) }
+                    LabeledContent("Add to Stash") {
+                        Text(primary.title).mono(13).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .foregroundStyle(Theme.ink)
-                .contextMenu { Button("Copy Link") { UIPasteboard.general.string = link.url } }
+                .contextMenu { Button("Copy Link") { UIPasteboard.general.string = primary.url } }
+            }
+            if !others.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showOtherPhoneLinks.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Other Addresses").foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(others.count)").mono(12).foregroundStyle(.secondary)
+                        LookGlyph(glyph: showOtherPhoneLinks ? "▾" : "▸", symbol: showOtherPhoneLinks ? "chevron.down" : "chevron.right", size: 11)
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if showOtherPhoneLinks {
+                    ForEach(others) { link in
+                        Button {
+                            if let url = link.install { UIApplication.shared.open(url) }
+                        } label: {
+                            LabeledContent("Add to Stash · \(link.title)") {
+                                if !link.host.isEmpty { Text(link.host).mono(12).foregroundStyle(.secondary).lineLimit(1) }
+                            }
+                        }
+                        .foregroundStyle(Theme.ink)
+                        .contextMenu { Button("Copy Link") { UIPasteboard.general.string = link.url } }
+                    }
+                }
             }
             if phone.on, phone.listening {
                 Button("New Link…") { confirmRenewPhone = true }
@@ -409,7 +440,7 @@ struct ClashScreen: View {
         } header: {
             SectionLabel("Phones")
         } footer: {
-            Text(phone.on ? "点一行直接导入到本机 Stash，长按可复制订阅链接" : "打开后可把这份订阅提供给手机上的 Stash 或 Clash 使用")
+            Text(phone.on ? "已按当前连接网络自动匹配地址，点 Add to Stash 直接导入，长按可复制链接" : "打开后可把这份订阅提供给手机上的 Stash 或 Clash 使用")
         }
     }
 

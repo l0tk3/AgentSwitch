@@ -6,8 +6,7 @@ import SwiftUI
 enum SettingsRoute: Hashable {
     case mac, sessions
     case session(SessionSummary)
-    /// Proxies: overview page, the Clash page, and a proxy's form (the shared browser's or a profile's).
-    case proxies
+    /// Clash Integration and a proxy's form (used by ProfilesScreen and Shared Browser).
     case clash
     case proxy(ProxyTarget)
     /// Profiles (user #888): the list, a profile's page, what it has installed.
@@ -45,8 +44,8 @@ struct SettingsView: View {
     @State private var confirmForget = false
     @State private var addingMac = false
     @State private var path: [SettingsRoute] = SettingsView.initialPath
-    /// What the Mac has of proxies; read again when coming back from one of their pages.
-    @State private var proxies = ProxiesOverview()
+    /// Clash status on this Mac; read again when coming back from the Clash page.
+    @State private var clash: ClashView?
     /// The rooms' settings on the Mac (lead #2291): kept with the rooms, past this page (review #2331).
     private var roomSettings: RoomSettingsHolder { model.rooms.settings }
 
@@ -70,18 +69,18 @@ struct SettingsView: View {
                 Text(model.macs.servers.count > 1 ? "将切换到其他已配对的 Mac" : "之后需要重新扫码配对")
             }
             .sheet(isPresented: $addingMac) { AddMacSheet() }
-            .task(id: Shown(ticket: model.rooms.turn.ticket, connected: connected)) { await loadProxies(); await loadRoomSettings() }
-            .refreshable { await loadProxies(); await loadRoomSettings() }
-            // Back from a proxy's page: what it changed is on its row.
+            .task(id: Shown(ticket: model.rooms.turn.ticket, connected: connected)) { await loadClash(); await loadRoomSettings() }
+            .refreshable { await loadClash(); await loadRoomSettings() }
+            // Back from Clash: what it changed is on its row.
             // Another Mac: none of this one's pages stay open (review #1149: Storage would clear the other's).
             // The turn, not the certificate: one paired again is a new connection, which the open pages do not have.
             .onChange(of: model.rooms.turn.ticket) {
                 path = []
-                proxies = ProxiesOverview()
+                clash = nil
                 if let mac = model.profile?.fingerprint { roomSettings.show(mac) }
             }
             .onChange(of: path) { old, new in
-                if new.count < old.count, new.isEmpty || new.last == .proxies { Task { await loadProxies() } }
+                if new.count < old.count, new.isEmpty { Task { await loadClash() } }
             }
         }
     }
@@ -94,11 +93,11 @@ struct SettingsView: View {
                 Section {
                     NavigationLink("Passwords", value: SettingsRoute.passwords)
                     NavigationLink("Profiles", value: SettingsRoute.profiles)
-                    if !proxies.isEmpty {
-                        NavigationLink(value: SettingsRoute.proxies) {
-                            LabeledContent("Proxies") {
-                                Text(proxies.summary).mono(13)
-                                    .foregroundStyle(proxies.clash?.todo.isEmpty == false ? Theme.waiting : Theme.secondaryInk)
+                    if let clash {
+                        NavigationLink(value: SettingsRoute.clash) {
+                            LabeledContent("Clash") {
+                                Text(clash.word).mono(13)
+                                    .foregroundStyle(clash.todo.isEmpty ? Theme.secondaryInk : Theme.waiting)
                             }
                         }
                     }
@@ -162,7 +161,6 @@ struct SettingsView: View {
             if let profile = model.profile { MacDetailsView(profile: profile) }
         case .sessions: SessionsView()
         case .session(let session): SessionTranscriptView(session: session)
-        case .proxies: ProxiesPage(overview: proxies, refresh: { await loadProxies() })
         case .clash: ClashScreen()
         case .proxy(let target): ProxyFormView(target: target)
         case .profiles: ProfilesView()
@@ -184,16 +182,15 @@ struct SettingsView: View {
 
     private struct Shown: Hashable { let ticket: Int; let connected: Bool }
 
-    private func loadProxies() async {
+    private func loadClash() async {
         guard let call = model.macCall else {
             #if DEBUG
-            proxies = DemoData.proxies
+            clash = DemoData.clash
             #endif
             return
         }
         guard connected else { return }
-        let last = proxies
-        if case .success(let now)? = await call.ask({ await ProxiesOverview.load($0, keeping: last) }) { proxies = now }
+        if case .success(let now)? = await call.ask({ try await $0.clash() }), let now { clash = now }
     }
 
     private func loadRoomSettings() async {
@@ -357,20 +354,6 @@ private struct FeedbackSection: View {
 }
 
 // MARK: - settings subpages (Batch 1C)
-
-private struct ProxiesPage: View {
-    let overview: ProxiesOverview
-    let refresh: () async -> Void
-
-    var body: some View {
-        LookForm {
-            ProxiesSection(overview: overview)
-        }
-        .refreshable { await refresh() }
-        .navigationTitle("Proxies")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
 
 private struct RoomsOnMacPage: View {
     let holder: RoomSettingsHolder

@@ -246,6 +246,40 @@ final class ProxyTests: XCTestCase {
         XCTAssertTrue(ClashText.serviceSummary(notLiveView, .openai).warning)
     }
 
+    /// ClashPhone auto-selects the subscription link matching the phone's current connection (#5210).
+    func testClashPhonePreferredLinkMatchesCurrentConnection() throws {
+        let phone = try JSONDecoder().decode(ClashPhone.self, from: Data(#"""
+        {"on":true,"listening":true,"problem":null,"links":[
+          {"kind":"lan","url":"http://192.168.1.20:4714/clash/phone.yaml?k=a"},
+          {"kind":"lan","url":"http://10.0.0.5:4714/clash/phone.yaml?k=a"},
+          {"kind":"tailnet","url":"http://100.64.0.2:4714/clash/phone.yaml?k=a"}]}
+        """#.utf8))
+
+        // 1) Exact host match wins even when multiple LAN addresses exist
+        let exact = phone.preferredLink(for: APIEndpoint(host: "10.0.0.5", port: 4713, kind: .lan))
+        XCTAssertEqual(exact?.host, "10.0.0.5")
+        XCTAssertEqual(phone.otherLinks(excluding: exact).map(\.host), ["192.168.1.20", "100.64.0.2"])
+
+        // 2) Tailscale endpoint kind or Tailscale host (`100.x` / `.ts.net`) picks tailnet link
+        let tsByKind = phone.preferredLink(for: APIEndpoint(host: "100.99.1.8", port: 4713, kind: .tailnet))
+        XCTAssertEqual(tsByKind?.kind, "tailnet")
+        XCTAssertEqual(tsByKind?.host, "100.64.0.2")
+        let tsByMagicDNS = phone.preferredLink(for: APIEndpoint(host: "mac-mini.tail123.ts.net", port: 4713, kind: .lan))
+        XCTAssertEqual(tsByMagicDNS?.kind, "tailnet")
+
+        // 3) LAN / Bonjour endpoint picks LAN link
+        let lanMatch = phone.preferredLink(for: APIEndpoint(host: "mac-mini.local", port: 4713, kind: .bonjour))
+        XCTAssertEqual(lanMatch?.kind, "lan")
+        XCTAssertEqual(lanMatch?.host, "192.168.1.20")
+
+        // 4) Nil endpoint falls back to first link
+        XCTAssertEqual(phone.preferredLink(for: nil)?.host, "192.168.1.20")
+
+        // 5) Empty links returns nil
+        let empty = try JSONDecoder().decode(ClashPhone.self, from: Data(#"{"on":false,"listening":false,"problem":null,"links":[]}"#.utf8))
+        XCTAssertNil(empty.preferredLink(for: APIEndpoint(host: "192.168.1.20", port: 4713, kind: .lan)))
+    }
+
     func testAMacThatKeepsProxiesToItselfShowsNothing() async throws {
         for status in [403, 404] {
             let transport = FakeTransport { req, _ in (Data(#"{"error":"Clash is set up on the Mac"}"#.utf8), httpResponse(req.url, status: status)) }
