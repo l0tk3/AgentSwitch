@@ -27,7 +27,7 @@ struct CodeBlockView: View {
             // As wide as its longest line while that fits; else the width it is given, scrolling sideways.
             ViewThatFits(in: .horizontal) {
                 lines
-                ScrollView(.horizontal, showsIndicators: false) { lines }
+                HorizontalPassthroughScroll(showsIndicators: false) { lines }
             }
         }
         .frame(minWidth: 160, alignment: .leading)

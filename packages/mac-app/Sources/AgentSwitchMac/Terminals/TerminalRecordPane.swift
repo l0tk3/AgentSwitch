@@ -1037,7 +1037,7 @@ struct RecordFileDiff: View {
             }
             // Code keeps its lines: a long one scrolls sideways, with the whole file's hunks. In the side pane, which is
             // narrow, a long line goes on below instead: sideways it showed a slice of each (user #477).
-            if wraps { lines } else { ScrollView(.horizontal, showsIndicators: false) { lines } }
+            if wraps { lines } else { HorizontalPassthroughScroll(showsIndicators: false) { lines } }
             if file.clipped {
                 HairRule(color: Look.line)
                 Text("改动很长，只显示开头。").font(.system(size: Look.size(11.5, look))).foregroundStyle(Look.faint).padding(.horizontal, 10).padding(.vertical, 5)

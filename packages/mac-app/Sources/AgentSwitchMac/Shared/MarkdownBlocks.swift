@@ -91,7 +91,7 @@ struct MarkdownBlockView: View {
     }
 
     private func boxedTable(_ header: [String], _ rows: [[String]]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        HorizontalPassthroughScroll(showsIndicators: false) {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
                 GridRow {
                     ForEach(header.indices, id: \.self) { c in Text(inline(header[c])).bold() }
@@ -112,7 +112,7 @@ struct MarkdownBlockView: View {
 
     /// Classic (user #469): no box around it — the head's words quieter, a hairline under each row, as wide as it is.
     private func classicTable(_ header: [String], _ rows: [[String]]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        HorizontalPassthroughScroll(showsIndicators: false) {
             Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 0) {
                 GridRow {
                     ForEach(header.indices, id: \.self) { c in
