@@ -810,6 +810,32 @@ final class RoomTests: XCTestCase {
         XCTAssertTrue(preview.runs.allSatisfy { $0.link == nil }, "preview must strip every .link attribute")
     }
 
+    /// Mentions default collapse (#5219): urgent items come first stably, >3 collapses to 3 + hidden count.
+    func testMentionsCollapsePrioritizesUrgentAndSlicesAboveThree() {
+        struct Item: Equatable { let id: String; let urgent: Bool }
+        let items = [
+            Item(id: "u1", urgent: true),
+            Item(id: "n1", urgent: false),
+            Item(id: "u2", urgent: true),
+            Item(id: "n2", urgent: false),
+            Item(id: "n3", urgent: false),
+        ]
+        let ordered = RoomMentionsLimit.ordered(items, isUrgent: \.urgent)
+        XCTAssertEqual(ordered.map(\.id), ["u1", "u2", "n1", "n2", "n3"])
+
+        let collapsed = RoomMentionsLimit.slice(ordered, expanded: false)
+        XCTAssertEqual(collapsed.shown.map(\.id), ["u1", "u2", "n1"])
+        XCTAssertEqual(collapsed.hidden, 2)
+
+        let expanded = RoomMentionsLimit.slice(ordered, expanded: true)
+        XCTAssertEqual(expanded.shown.map(\.id), ["u1", "u2", "n1", "n2", "n3"])
+        XCTAssertEqual(expanded.hidden, 0)
+
+        let small = RoomMentionsLimit.slice(Array(ordered.prefix(3)), expanded: false)
+        XCTAssertEqual(small.shown.count, 3)
+        XCTAssertEqual(small.hidden, 0)
+    }
+
     /// Lead #2553: a message read in pieces (words, `code`, `@names`) first had no piece with both ends of a `**`
     /// around a code span or a mention, and showed the asterisks. Read whole, mentions standing in.
     func testBoldAroundCodeOrAMentionCloses() {

@@ -299,6 +299,23 @@ public enum RoomMarkdown {
     }
 }
 
+/// Default collapse rules for the `Mentions` section on the Rooms list (#5219): keep urgent items first, show at most
+/// `defaultVisible` (3) rows until expanded, and report how many remain hidden.
+public enum RoomMentionsLimit {
+    public static let defaultVisible = 3
+
+    /// Stably places urgent items before non-urgent items while preserving relative order within each bucket.
+    public static func ordered<T>(_ items: [T], isUrgent: (T) -> Bool) -> [T] {
+        items.filter(isUrgent) + items.filter { !isUrgent($0) }
+    }
+
+    /// Returns the rows to render and the hidden count (`0` when expanded or `items.count <= limit`).
+    public static func slice<T>(_ items: [T], expanded: Bool, limit: Int = defaultVisible) -> (shown: [T], hidden: Int) {
+        guard !expanded, items.count > limit else { return (items, 0) }
+        return (Array(items.prefix(limit)), items.count - limit)
+    }
+}
+
 /// A message's text in stretches, its pipe tables apart (user #191, 2026-12-02; the Mac's and Android's the same rule):
 /// outside a ``` block, a line holding `|` whose next line is a separator (`|---|:--:|`) starts a table, and every
 /// line after it holding `|` is a row of it; the first line without one ends it. The rest stays as written.

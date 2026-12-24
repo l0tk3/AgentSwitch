@@ -23,6 +23,7 @@ struct RoomsTab: View {
     /// The import under way: what a late answer may still clear is its own, not a later one's.
     @State private var importRun: UUID?
     @AppStorage("rooms.fold.mentions") private var mentionsFolded = false
+    @State private var mentionsExpanded = false
     @AppStorage("rooms.fold.dispatch") private var dispatchFolded = false
     @AppStorage("rooms.fold.topics") private var topicsFolded = false
     @AppStorage(RoomTopicEntry.key) private var topicEntry = RoomTopicEntry.both.rawValue
@@ -100,7 +101,7 @@ struct RoomsTab: View {
                 }
             }
             // Another Mac: its rooms, from the list.
-            .onChange(of: model.profile?.fingerprint) { path = []; importedSays = nil; importRun = nil }
+            .onChange(of: model.profile?.fingerprint) { path = []; importedSays = nil; importRun = nil; mentionsExpanded = false }
         }
         .sheet(isPresented: $creating) {
             RoomSessionsSheet(purpose: .create) { made in path = [.room(made)] }.followsLook()
@@ -119,12 +120,32 @@ struct RoomsTab: View {
                 .padding(.bottom, Theme.Space.s)
         }
         if !mentions.isEmpty {
+            let canCollapse = mentions.count > RoomMentionsLimit.defaultVisible
+            let sliced = RoomMentionsLimit.slice(mentions, expanded: mentionsExpanded)
             RoomGroupHead(title: "Mentions", count: mentions.count, hot: true, folded: $mentionsFolded)
             if !mentionsFolded {
                 card(VStack(spacing: 0) {
-                    ForEach(Array(mentions.enumerated()), id: \.element.id) { i, item in
-                        Button { open(item.route) } label: { RoomMentionRow(item: item, last: i == mentions.count - 1) }
+                    ForEach(Array(sliced.shown.enumerated()), id: \.element.id) { i, item in
+                        Button { open(item.route) } label: { RoomMentionRow(item: item, last: !canCollapse && i == sliced.shown.count - 1) }
                             .buttonStyle(RowPressStyle(held: held == item.route))
+                    }
+                    if canCollapse {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) { mentionsExpanded.toggle() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(mentionsExpanded ? "Show Less" : "Show \(sliced.hidden) More")
+                                    .font(look.isClassic ? .system(size: 13.5, weight: .medium) : .system(size: 12.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(look.isClassic ? Theme.signal : Theme.secondaryInk)
+                                LookGlyph(glyph: mentionsExpanded ? "▴" : "▾", symbol: mentionsExpanded ? "chevron.up" : "chevron.down", size: 11)
+                                    .foregroundStyle(look.isClassic ? Theme.signal : Theme.secondaryInk)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, Theme.Space.l)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(RowPressStyle(held: false))
                     }
                 })
             }
@@ -178,7 +199,7 @@ struct RoomsTab: View {
         let said = store.rooms.filter { $0.forYou && $0.unread > 0 && !held.contains($0.id) }.map { room in
             RoomMentionItem(id: "said|\(room.id)", roomId: room.id, room: room.name, line: room.lastLine, urgent: false, route: .room(room.id))
         }
-        return waiting + said
+        return RoomMentionsLimit.ordered(waiting + said, isUrgent: \.urgent)
     }
 
     /// The sample screens' room; nil with a real Mac.
