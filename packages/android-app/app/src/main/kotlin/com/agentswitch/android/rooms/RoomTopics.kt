@@ -136,7 +136,7 @@ internal fun TopicFoot(
                 val words = RoomTopicWords.recent(r)
                 Text(
                     if (r.deleted || r.text.isBlank()) androidx.compose.ui.text.AnnotatedString(words)
-                    else RoomWords.text(words, handles, classic, Theme.ink, Theme.base, Theme.signal, Theme.code),
+                    else RoomWords.preview(words, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, handles = handles),
                     Modifier.weight(1f, fill = false),
                     color = if (r.deleted) Theme.inkDim else Theme.ink, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
@@ -172,6 +172,7 @@ internal fun TopicFoot(
 @Composable
 internal fun TopicClosedLine(root: RoomMessage, info: RoomTopicInfo, detail: RoomDetail, open: () -> Unit) {
     val classic = LocalLook.current.isClassic
+    val handles = remember(detail.seats) { RoomText.handles(detail.seats) }
     val conclusion = info.closed?.text?.trim().orEmpty().ifEmpty { RoomRow.quoteLine(root.text, 40) }
     val tail = listOfNotNull(if (info.replies > 0) RoomTopicWords.replies(info.replies) else null, "已结").joinToString(" · ")
     val tint = Theme.done.copy(alpha = if (classic) 0.08f else 0.10f)
@@ -187,7 +188,10 @@ internal fun TopicClosedLine(root: RoomMessage, info: RoomTopicInfo, detail: Roo
     ) {
         LookGlyph("✓", LookSymbol.CheckCircleFill, color = Theme.done, size = 13)
         RoomAvatarView(detail.seat(root.from), handle = root.from, you = root.from == RoomSeat.you, side = 16.dp)
-        Text(conclusion, Modifier.weight(1f), color = Theme.ink, style = plain(13), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            RoomWords.preview(conclusion, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, handles = handles),
+            Modifier.weight(1f), color = Theme.ink, style = plain(13), maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
         Text(tail, color = Theme.inkDim, style = plain(12), maxLines = 1)
         if (classic) Text("›", color = Theme.inkDim, style = plain(15))
         else PixelIconView(PixelIcon.chevronRight, tier = PixelIcon.Tier.Micro, color = Theme.inkDim)
@@ -197,8 +201,9 @@ internal fun TopicClosedLine(root: RoomMessage, info: RoomTopicInfo, detail: Roo
 /** Above a reply sent from a topic to the room too (phones.md §4): `↪ 回复了话题「…」`; a tap opens the topic. */
 @Composable
 internal fun TopicFromLine(n: Int, root: RoomMessage?, open: () -> Unit) {
+    val classic = LocalLook.current.isClassic
     Text(
-        "↪ " + RoomTopicWords.fromTopic(n, root),
+        RoomWords.preview("↪ " + RoomTopicWords.fromTopic(n, root), classic, Theme.inkDim, Theme.base, Theme.signal, Theme.code),
         Modifier.fillMaxWidth().padding(start = 36.dp, bottom = 2.dp).clickable(role = Role.Button, onClickLabel = "打开话题", onClick = open),
         color = Theme.inkDim, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
     )
@@ -568,8 +573,9 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
         // Who it reaches (the Mac's head): only those in it; `@` someone and they are in it.
         Text("只有参与的人会收到这里的消息；@ 别人会把他拉进来。", Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), color = Theme.inkDim, style = plain(12))
         closed?.let { c ->
+            val summary = "✓ 已结" + (if (c.text.isNotBlank()) "：${c.text}" else "") + " · ${RoomWords.who(c.by)} ${RoomWords.time(c.at)}"
             Text(
-                "✓ 已结" + (if (c.text.isNotBlank()) "：${c.text}" else "") + " · ${RoomWords.who(c.by)} ${RoomWords.time(c.at)}",
+                RoomWords.preview(summary, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, handles = handles),
                 Modifier.fillMaxWidth().background(Theme.done.copy(alpha = 0.10f)).padding(horizontal = 14.dp, vertical = 8.dp),
                 color = Theme.ink, style = plain(14),
             )

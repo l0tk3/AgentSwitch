@@ -328,10 +328,19 @@ object RoomWords {
     }
 
     /**
-     * Inline Markdown for list previews (`RoomListRow`, `MentionRow`; #5186): flattens newlines and renders bold,
-     * italic, strikethrough and inline code while stripping clickable `LinkAnnotation` spans so taps open the row.
+     * Inline Markdown for list & topic previews (`RoomListRow`, `MentionRow`, `RoomTopicLists`, `RoomTopics`, `QuoteBar`;
+     * #5186, #5333): flattens newlines and renders bold, italic, strikethrough, mentions, and inline code while
+     * stripping clickable `LinkAnnotation` spans so taps always open the row or card.
      */
-    fun preview(text: String, classic: Boolean, ink: Color, base: Color, signal: Color, code: Color): AnnotatedString {
+    fun preview(
+        text: String,
+        classic: Boolean,
+        ink: Color,
+        base: Color,
+        signal: Color,
+        code: Color,
+        handles: Set<String> = emptySet(),
+    ): AnnotatedString {
         val flat = text.replace(NEWLINES, " ")
         return buildAnnotatedString {
             val words = ArrayList<InlineRun>()
@@ -340,7 +349,7 @@ object RoomWords {
                 append(inlineAnnotated(InlineText.of(words), {}, signal, code, linkable = false))
                 words.clear()
             }
-            for (run in RoomMarkdown.message(flat, emptySet())) {
+            for (run in RoomMarkdown.message(flat, handles)) {
                 when (run) {
                     is RoomRun.Words -> words += run.run
                     is RoomRun.Code -> {

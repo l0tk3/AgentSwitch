@@ -1052,8 +1052,8 @@ internal fun MessageRow(
                                 if (m.aside) AsideTag()
                                 // What it said only in its terminal, posted for it (user #586; the Mac's RoomsParts).
                                 if (m.relayed) AsideTag("转自终端", Modifier.semantics { contentDescription = "转自终端：它这一轮没在群里回，这是它在终端里最后说的话，替它发到群里" })
-                                // In a message's panel, one said in the room as well (user #725: 回复和话题如何区分).
-                                if (inRoom) AsideTag("群里", Modifier.semantics { contentDescription = "群里：这条在群里也看得到；在这里回的只在这里，除非勾上“同时发送到群”" })
+                                // In a message's panel, one said in the room as well (user #725, #5333: unified as `Channel`).
+                                if (inRoom) AsideTag("Channel", Modifier.semantics { contentDescription = "Channel：这条在群里也看得到；在这里回的只在这里，除非勾上“同时发送到群”" })
                             }
                         }
                         // Classic (the Mac's, user #487: 每个人的消息分界区分度太低): what a message says, with its files, on a
@@ -1170,7 +1170,7 @@ private fun QuoteBar(quoted: RoomMessage, handles: Set<String>, tap: () -> Unit)
         Text(RoomWords.who(quoted.from), color = Theme.secondaryInk, style = plain(12, FontWeight.SemiBold), maxLines = 1)
         if (quoted.deleted) Text("已删除", Modifier.weight(1f), color = Theme.inkDim, style = plain(12).copy(fontStyle = FontStyle.Italic), maxLines = 1)
         else Text(
-            RoomWords.text(RoomRow.quoteLine(quoted.text), handles, classic, Theme.secondaryInk, Theme.base, Theme.signal, Theme.code),
+            RoomWords.preview(RoomRow.quoteLine(quoted.text), classic, Theme.secondaryInk, Theme.base, Theme.signal, Theme.code, handles = handles),
             Modifier.weight(1f), color = Theme.secondaryInk, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }
@@ -1338,7 +1338,7 @@ internal fun AsideTag(word: String = "Aside", modifier: Modifier = Modifier) {
 internal fun TopicAboutTag(title: String?, tap: (() -> Unit)? = null) {
     val classic = LocalLook.current.isClassic
     Text(
-        RoomTopicTask.tag(title),
+        RoomWords.preview(RoomTopicTask.tag(title), classic, Theme.secondaryInk, Theme.base, Theme.signal, Theme.code),
         Modifier.widthIn(max = 180.dp).grounded(if (classic) Theme.panel else Color.Transparent, 4.dp).framed(Theme.line, if (classic) 4.dp else 0.dp)
             .then(if (tap != null) Modifier.clickable(role = Role.Button, onClickLabel = "打开这个话题") { tap() } else Modifier)
             .padding(horizontal = 4.dp, vertical = 0.dp),

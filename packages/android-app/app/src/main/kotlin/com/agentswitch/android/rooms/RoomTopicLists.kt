@@ -294,7 +294,7 @@ private fun FollowedTopicCard(t: RoomFollowedTopic, open: () -> Unit) {
             t.last?.let { Text(RoomWords.stamp(it.at), color = Theme.inkDim, style = plain(12), maxLines = 1) }
         }
         Text(
-            RoomWords.text(RoomFollowedWords.title(t), emptySet(), classic, Theme.ink, Theme.base, Theme.signal, Theme.code),
+            RoomWords.preview(RoomFollowedWords.title(t), classic, Theme.ink, Theme.base, Theme.signal, Theme.code),
             color = Theme.ink, style = plain(15, FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
         RoomFollowedWords.earlier(t)?.let { Text(it, Modifier.padding(start = 4.dp), color = Theme.inkDim, style = plain(12)) }
@@ -305,7 +305,7 @@ private fun FollowedTopicCard(t: RoomFollowedTopic, open: () -> Unit) {
                 Text(RoomFollowedWords.name(t, r.from) ?: RoomWords.who(r.from), color = Theme.ink, style = plain(12, FontWeight.SemiBold), maxLines = 1)
                 val words = RoomTopicWords.recent(r)
                 Text(
-                    if (r.deleted || r.text.isBlank()) AnnotatedString(words) else RoomWords.text(words, emptySet(), classic, Theme.secondaryInk, Theme.base, Theme.signal, Theme.code),
+                    if (r.deleted || r.text.isBlank()) AnnotatedString(words) else RoomWords.preview(words, classic, Theme.secondaryInk, Theme.base, Theme.signal, Theme.code),
                     Modifier.weight(1f, fill = false), color = if (r.deleted) Theme.inkDim else Theme.secondaryInk, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -418,9 +418,10 @@ private fun TopicListRow(item: RoomTopicItem, onClick: () -> Unit) {
     ) {
         com.agentswitch.android.design.PixelDot(if (info.news) Theme.signal else Color.Transparent, Modifier.padding(top = 7.dp), side = 7.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            val titleInk = if (info.closed == null) Theme.ink else Theme.secondaryInk
             Text(
-                RoomWords.text(item.title, emptySet(), classic, if (info.closed == null) Theme.ink else Theme.secondaryInk, Theme.base, Theme.signal, Theme.code),
-                color = if (info.closed == null) Theme.ink else Theme.secondaryInk, style = plain(15, if (info.news) FontWeight.SemiBold else FontWeight.Normal),
+                RoomWords.preview(item.title, classic, titleInk, Theme.base, Theme.signal, Theme.code),
+                color = titleInk, style = plain(15, if (info.news) FontWeight.SemiBold else FontWeight.Normal),
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -429,7 +430,10 @@ private fun TopicListRow(item: RoomTopicItem, onClick: () -> Unit) {
                     if (classic) Text("🔔", Modifier.width(14.dp), style = plain(10), maxLines = 1)
                     else com.agentswitch.android.design.PixelIconView(com.agentswitch.kit.design.PixelIcon.bellFilled, tier = com.agentswitch.kit.design.PixelIcon.Tier.Micro, color = Theme.secondaryInk)
                 }
-                Text(RoomTopicList.line(info, RoomWords::stamp), Modifier.weight(1f, fill = false), color = Theme.inkDim, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    RoomWords.preview(RoomTopicList.line(info, RoomWords::stamp), classic, Theme.inkDim, Theme.base, Theme.signal, Theme.code),
+                    Modifier.weight(1f, fill = false), color = Theme.inkDim, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
