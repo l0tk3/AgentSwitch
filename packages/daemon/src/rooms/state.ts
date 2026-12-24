@@ -12,7 +12,19 @@ export type SeatCard = SeatWas & {
   readonly mode: string | null;
   /** The node it runs on; null: this one. */
   readonly node: string | null;
+  /** Current thinking/effort level (e.g. "xhigh"), when set or reported (#5259/#5260). */
+  readonly effort?: string | null;
+  /** Profile id (e.g. "default" or custom profile id), for looking up per-profile model lists (#5259). */
+  readonly profileId?: string | null;
+  /** Whether the running terminal supports live model/effort switching (#5259). */
+  readonly sets?: boolean;
 };
+
+/** Strips live-only fields from a SeatCard when persisting SeatWas. */
+export function cardWas(card: SeatCard): SeatWas {
+  const { mode: _mode, node: _node, effort: _effort, profileId: _profileId, sets: _sets, ...was } = card;
+  return was;
+}
 
 /** How a resting terminal's waiting hook program (`RoomDelivery.wait`) stands right now:
  *  - `"live"`: actively listening (messages deliver immediately via hook without typing)

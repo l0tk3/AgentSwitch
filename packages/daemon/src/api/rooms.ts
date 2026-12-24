@@ -152,7 +152,7 @@ export function seatLive(info: TerminalInfo | null, waiter: WaiterState = "none"
   const sayBlocked = state === "idle" || state === "waiting" ? seatSayBlocked(info, waiter) : null;
   return {
     state,
-    card: { ...wasOf(info), mode: info.modeNow ?? info.mode, node: null },
+    card: { ...wasOf(info), mode: info.modeNow ?? info.mode, node: null, ...(info.effort ? { effort: info.effort } : {}), ...(info.profile?.id ? { profileId: info.profile.id } : {}), ...(info.sets ? { sets: true } : {}) },
     ...(sayBlocked ? { sayBlocked } : {}),
     ...(sayBlocked && (sayBlocked === WAITER_RECONNECTING || isTypingOnlySayBlock(sayBlocked)) ? { sayBlockedTypingOnly: true } : {}),
     ...(info.attachedBg ? { attachedBg: true as const } : {}),
@@ -169,7 +169,9 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
   const turn = info && seat.terminal ? host?.lastTurn?.(seat.terminal) ?? null : null;
   const failed = info && info.status !== "working" && info.status !== "exited" && turn && !turn.ok && !turn.retrying && turn.at >= info.statusSince - 5_000 ? { at: turn.at, line: turn.line.slice(0, 300), session: turn.session ?? null } : null;
   const sayBlocked = seatSayBlocked(info, waiter);
-  return { ...base, from, compacting: info?.status === "working" && info.activity?.tool === "Compact", failed, retrying: info?.retry ?? null, state: seatState(info), ...(sayBlocked ? { sayBlocked } : {}), card: was ? { ...was, mode: info ? info.modeNow ?? info.mode : null, node: info ? null : from } : null, kit: seat.terminal && info && kit ? kit(seat.terminal) : false, stats: stats ?? { wakes: 0, chars: 0, posts: 0, calls: 0 }, unread,
+  const cardEffort = info ? info.effort : seat.session?.effort ?? null;
+  const cardProfileId = info ? info.profile?.id ?? null : seat.session?.profile ?? null;
+  return { ...base, from, compacting: info?.status === "working" && info.activity?.tool === "Compact", failed, retrying: info?.retry ?? null, state: seatState(info), ...(sayBlocked ? { sayBlocked } : {}), card: was ? { ...was, mode: info ? info.modeNow ?? info.mode : null, node: info ? null : from, ...(cardEffort ? { effort: cardEffort } : {}), ...(cardProfileId ? { profileId: cardProfileId } : {}), ...(info?.sets ? { sets: true } : {}) } : null, kit: seat.terminal && info && kit ? kit(seat.terminal) : false, stats: stats ?? { wakes: 0, chars: 0, posts: 0, calls: 0 }, unread,
     asks: info?.choices && info.status !== "exited" ? { title: info.choices.title, options: info.choices.options.map((o) => o.label), selected: info.choices.selected, trust: trustYes(info) !== null } : null };
 }
 

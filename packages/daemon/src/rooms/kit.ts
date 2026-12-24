@@ -9,7 +9,7 @@ import { isProtected, isReadDenied, isRoomAttachmentDenied, type ProtectedPaths 
 import type { RoomDelivery } from "./delivery.js";
 import { leftIn, lifetimeOf } from "./lifetime.js";
 import { YOU } from "./names.js";
-import { agentName, seatMeets, STATE_MEETS, WAITER_RECONNECTING, type SeatLive, type SeatLookup } from "./state.js";
+import { agentName, cardWas, seatMeets, STATE_MEETS, WAITER_RECONNECTING, type SeatLive, type SeatLookup } from "./state.js";
 import { classicFrom, defaultBg, LIBRARY_SAYS, pixelFrom, type ClassicAvatar, type PixelAvatar } from "./avatars.js";
 import { stageItemFor, type StageSources } from "./stage.js";
 import { when } from "./when.js";
@@ -521,7 +521,7 @@ export class RoomKit {
         if (!me) throw new RoomError(403, NOT_ALLOWED);
         const live = this.o.seat(terminal);
         if (live?.attachedBg) throw new RoomError(409, "Claude 后台查看终端不能加入群聊");
-        const { mode: _mode, node: _node, ...was } = live?.card ?? { ...me.seat.was!, mode: null, node: null };
+        const was = live ? cardWas(live.card) : me.seat.was!;
         const topic = str(args.topic);
         const life = args.lifetime === undefined ? null : lifetimeOf(String(args.lifetime));
         if (typeof life === "string") throw new RoomError(400, life);
@@ -570,7 +570,7 @@ export class RoomKit {
         }
         if (room.seats.some((s) => s.terminal === terminal && s.left === undefined)) return `You sit in "${room.name}" already. Name the room ("${room.id}") in each call.`;
         const live = this.o.seat(terminal);
-        const { mode: _mode, node: _node, ...was } = live?.card ?? { ...desk.seat.was!, mode: null, node: null };
+        const was = live ? cardWas(live.card) : desk.seat.was!;
         const seat = this.o.store.seat(room.id, { terminal, was, canAdd: false, by: desk.seat.handle });
         this.o.changed?.(room.id);
         return `You sit in "${room.name}" (${room.id}) now as @${seat.handle}, a member (not its admin): room_post there to speak, naming the room ("${room.id}") in each call. room_admin read gives what was said before you came.`;
@@ -630,7 +630,7 @@ export class RoomKit {
       if (!live) throw new RoomError(404, `There is no running session with terminal id ${target}. See \`sessions\`.`);
       if (live.state === "exited") throw new RoomError(409, "That session has ended; resume it instead (room_admin add with `agent`, `resume`, `cwd`).");
       if (live.attachedBg) throw new RoomError(409, "Claude 后台查看终端不能加入群聊");
-      const { mode: _mode, node: _node, ...was } = live.card;
+      const was = cardWas(live.card);
       const seat = this.o.store.seat(room.id, { terminal: target, was, by: me.handle, ...(started ? { byAgent: true, starter: terminal } : {}) });
       this.o.changed?.(room.id);
       return `@${seat.handle} now sits in "${room.name}" (${[agentName(was.agent), was.model, was.cwd].filter(Boolean).join(" · ")}; ${seatMeets(live)}). It knows nothing of your task yet: room_post an @${seat.handle} message that says what you need.`;

@@ -394,7 +394,7 @@ describe("rooms for the screens", () => {
     expect(created.body.problems).toHaveLength(2);
     const id = created.body.room.id as string;
     expect(created.body.seats.map((s: any) => [s.handle, s.state])).toEqual([["you", null], ["daemon", "idle"], ["mac-app", "busy"]]);
-    expect(created.body.seats[2].card).toEqual({ agent: "claude-code", name: "Mac App", cwd: "/w/Mac App", model: "opus", profile: "Work", color: "teal", mode: "default", node: null });
+    expect(created.body.seats[2].card).toEqual({ agent: "claude-code", name: "Mac App", cwd: "/w/Mac App", model: "opus", profile: "Work", profileId: "p", color: "teal", mode: "default", node: null });
 
     const said = await call("POST", `/rooms/${id}/messages`, { text: "@mac-app 模型要加 expiresAt" });
     expect(said.status).toBe(201);

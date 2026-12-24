@@ -2068,7 +2068,7 @@ export class TerminalHost {
   async askEffort(id: string, effort: string): Promise<void> {
     const s = this.need(id);
     if (s.companion?.setModel) { await this.switched(s, { variant: effort }); return; }
-    if (s.acp) { this.acpControl(s, { effort }); s.effort = effort; return; }
+    if (s.acp) { this.acpControl(s, { effort }); s.effort = effort; this.persist(s); return; }
     if (!DIRECT.has(s.harness)) throw new TerminalError("invalid", "this agent chooses its level in its own picker");
     if (s.status === "exited") throw new TerminalError("exited", `terminal ${id} has ended`);
     if (s.status === "waiting" || s.pending.size) throw new TerminalError("busy", "the agent waits for an answer");
@@ -2078,6 +2078,7 @@ export class TerminalHost {
       if (s.status !== "idle") throw new TerminalError("busy", "the agent is at work");
       this.write(id, replyBytes(`/thinking ${effort}`, this.bracketedPaste(id), true));
       s.effort = effort;
+      this.persist(s);
       return;
     }
     if (s.harness === "grok" || s.harness === "agy") {
@@ -2087,9 +2088,12 @@ export class TerminalHost {
       if (s.status !== "idle") throw new TerminalError("busy", "the agent is at work");
       await this.command(id, `/effort ${effort}`);
       s.effort = effort;
+      this.persist(s);
       return;
     }
     this.write(id, replyBytes(`/effort ${effort}`, this.bracketedPaste(id), true));
+    s.effort = effort;
+    this.persist(s);
   }
 
   /** A screen turns Codex's Daybreak switch (docs/simple-view-v0.md §5.8). Its TUI holds the switch — a change made
