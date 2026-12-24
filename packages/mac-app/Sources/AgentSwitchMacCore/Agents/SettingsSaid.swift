@@ -144,6 +144,7 @@ public struct SettingsSaid: Equatable, Sendable {
         // Another node (daemon api/agentsBoard.ts).
         ("这个节点上的 AgentSwitch 应用没有在运行，或者.*", "The AgentSwitch app isn’t running on that node, or is too old to manage from here"),
         ("这个节点上的 AgentSwitch 应用没有在运行", "The AgentSwitch app isn’t running on that node"),
+        ("仅允许已配对节点执行代理管理操作", "Only paired nodes can manage agents"),
         // Versions (Agents/AgentTransfer, AgentNative, AgentStore, AgentArtifacts, AgentReleases, AgentExtras).
         ("不在允许的发布地址之内：(.*)", "Not an allowed download address: {1}"),
         ("发布地址上没有这个文件", "The file isn’t at the download address"),
