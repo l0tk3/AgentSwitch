@@ -45,6 +45,20 @@ public enum DispatchMarkdown {
         return out
     }
 
+    /// Single-line inline Markdown preview for list rows (mentions, room summaries): flattens line breaks, parses
+    /// inline emphasis/code, and strips all `.link` attributes so clicking the row never opens an external URL (#5186).
+    public static func preview(_ text: String) -> AttributedString {
+        let flat = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        var out = inline(flat)
+        for run in out.runs where run.link != nil {
+            out[run.range].link = nil
+        }
+        return out
+    }
+
     /// `markdown` with bold beside Chinese punctuation read as bold (`cjkEmphasis`), the zero-width spaces that took
     /// out again — unless the text had its own. A room's lines too (user #3826).
     public static func chineseMarkdown(_ text: String, options: AttributedString.MarkdownParsingOptions) -> AttributedString? {

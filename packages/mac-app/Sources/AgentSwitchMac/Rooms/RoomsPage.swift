@@ -589,6 +589,7 @@ private struct RoomMentionRow: View {
     @Environment(\.interfaceLook) private var look
 
     var body: some View {
+        let preview = DispatchMarkdown.preview(item.line)
         Button(action: action) {
             HStack(alignment: look.isClassic ? .firstTextBaseline : .top, spacing: 8) {
                 if look.isClassic {
@@ -598,7 +599,7 @@ private struct RoomMentionRow: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.room).mono(13, weight: look.isClassic ? .semibold : .regular).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail)
-                    Text(item.line).font(.system(size: 11.5)).foregroundStyle(Look.ink2).lineLimit(1).truncationMode(.tail)
+                    Text(preview).font(.system(size: 11.5)).foregroundStyle(Look.ink2).lineLimit(1).truncationMode(.tail)
                 }
                 Spacer(minLength: 0)
             }
@@ -611,7 +612,7 @@ private struct RoomMentionRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(item.line)
+        .help(String(preview.characters))
     }
 }
 
@@ -659,7 +660,7 @@ private struct RoomListRow: View {
                 if room.rounds != nil, room.unread == 0, !room.paused { BlinkingSquare().help("会话之间已经往返多次，没有你参与。") }
                 if room.unread > 0 { count }
             }
-            .help(room.lastLine(you: youWord))
+            .help(String(DispatchMarkdown.preview(room.lastLine(you: youWord)).characters))
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, look.isClassic ? 10 : 12)
             .padding(.vertical, look.isClassic ? 6 : 7)

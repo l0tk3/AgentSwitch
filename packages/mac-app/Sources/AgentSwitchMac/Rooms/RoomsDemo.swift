@@ -213,7 +213,7 @@ extension RoomsDemo {
           {"seq":3,"from":"daemon","to":[],"text":"**测试**也补上了，三个用例：\\n- 正常登录\\n- *过期*的令牌\\n- 错误密码","at":\(at(29)),"files":\(RoomsDemo.demoFiles)},
           {"seq":4,"task":1,"from":"mac-app","to":["daemon"],"replyTo":2,"text":"@daemon 收到。是毫秒还是秒？","at":\(at(12))},
           {"seq":5,"task":1,"from":"daemon","to":["mac-app","web"],"text":"@mac-app 毫秒。@web 你那边的类型也要改。三个用例：\\n\\n| 用例 | 返回 | 结果 |\\n|---|:--:|---|\\n| 正常登录 | 200 | 通过 |\\n| *过期*的令牌 | 401 | 通过 |\\n| 错误密码 | 401 | `retry` 后通过 |","at":\(at(10))},
-          {"seq":6,"from":"mac-app","to":["you"],"text":"@you 模型加好了，要不要现在就发一版？","at":\(at(2))}],
+          {"seq":6,"from":"mac-app","to":["you"],"text":"@you **模型**加好了（`expiresAt`），要不要现在就发一版？","at":\(at(2))}],
          "receipts":{"2":{"ios-app":"queued"},"5":{"web":"ended"}},
          "reads":{"1":["daemon"],"2":["mac-app"],"5":["mac-app"]},
          "notes":{"text":"接口：/login 返回 expiresAt（毫秒）\\n待办：web 的类型","at":\(at(20)),"by":"daemon"},
@@ -228,7 +228,7 @@ extension RoomsDemo {
         let room = try! JSONDecoder().decode(Room.self, from: Data(json.utf8))
         let list = try! JSONDecoder().decode([RoomSummary].self, from: Data("""
         [{"id":"login","name":"重构登录模块","topic":"接口先定，三端跟着改","paused":false,"pinnedAt":1,"members":5,"unread":1,"forYou":true,"attention":3,"faces":[{"handle":"daemon","face":{"rows":["#...#", ".###.", "#.#.#", ".###.", "#...#"],"color":2}},{"handle":"mac-app","face":{"rows":[".###.", "#.#.#", "#####", "..#..", ".#.#."],"color":6}},{"handle":"ios-app","face":{"rows":["##.##", "#...#", "..#..", "#...#", "##.##"],"color":4}},{"handle":"web","face":{"rows":["..#..", ".###.", "#####", ".#.#.", "#...#"],"color":8}}],
-          "last":{"seq":6,"from":"mac-app","text":"@you 模型加好了，要不要现在就发一版？","at":\(at(2))}},
+          "last":{"seq":6,"from":"mac-app","text":"@you **模型**加好了（`expiresAt`），要不要现在就发一版？","at":\(at(2))}},
          {"id":"release","name":"发布检查","topic":"每次发版前过一遍","paused":true,"members":3,"unread":0,"forYou":false,"faces":[{"handle":"ios-app","face":{"rows":["##.##", "#...#", "..#..", "#...#", "##.##"],"color":4}},{"handle":"web","face":{"rows":["..#..", ".###.", "#####", ".#.#.", "#...#"],"color":8}}],
           "last":{"seq":9,"from":"you","text":"@all 先停一下","at":\(at(180))}},
          {"id":"docs","name":"文档","topic":"clash-v0 第 12 节","paused":false,"members":2,"unread":0,"forYou":false,"rounds":7,"faces":[{"handle":"mac-app","face":{"rows":[".###.", "#.#.#", "#####", "..#..", ".#.#."],"color":6}},{"handle":"daemon","face":{"rows":["#...#", ".###.", "#.#.#", ".###.", "#...#"],"color":2}},{"handle":"web","face":{"rows":["..#..", ".###.", "#####", ".#.#.", "#...#"],"color":8}}],"last":null}]
@@ -237,7 +237,7 @@ extension RoomsDemo {
     }()
 
     static let attention: [RoomAttention] = try! JSONDecoder().decode([RoomAttention].self, from: Data("""
-    [{"room":"login","roomName":"重构登录模块","kind":"question","seq":6,"handle":"mac-app","text":"@you 模型加好了，要不要现在就发一版？","at":\(Int64(Date().timeIntervalSince1970 * 1000) - 120_000)},
+    [{"room":"login","roomName":"重构登录模块","kind":"question","seq":6,"handle":"mac-app","text":"@you **模型**加好了（`expiresAt`），要不要现在就发一版？","at":\(Int64(Date().timeIntervalSince1970 * 1000) - 120_000)},
      {"room":"login","roomName":"重构登录模块","kind":"trust","handle":"ios-app","terminal":"t3","text":"Do you trust the files in this folder?","at":\(Int64(Date().timeIntervalSince1970 * 1000) - 600_000)},
      {"room":"login","roomName":"重构登录模块","kind":"blocked","task":3,"handle":"ios-app","text":"iPhone 的模型跟着改：等你信任文件夹","at":\(Int64(Date().timeIntervalSince1970 * 1000) - 720_000)}]
     """.utf8))

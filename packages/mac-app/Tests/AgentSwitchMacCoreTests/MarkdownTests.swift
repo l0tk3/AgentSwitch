@@ -254,4 +254,23 @@ final class DispatchMarkdownTests: XCTestCase {
         XCTAssertTrue(MarkdownFile.named("README.MD") && MarkdownFile.named("a.markdown") && !MarkdownFile.named("a.mdx"))
         XCTAssertEqual(MarkdownFile.text(Data("中文".utf8).dropLast(1)), "中")
     }
+
+    /// Single-line mention/list preview (#5186): renders bold, italic, and inline code without raw delimiters, flattens
+    /// line breaks, and strips all `.link` attributes so clicking a list row never triggers an external link.
+    func testPreviewRendersInlineMarkdownAndStripsLinks() {
+        let out = DispatchMarkdown.preview("mac-app: **Done** — see `RoomsPage.swift` & *docs*\n[link](https://example.com) and https://example.org/x")
+        let plain = String(out.characters)
+        XCTAssertEqual(plain, "mac-app: Done — see RoomsPage.swift & docs link and https://example.org/x")
+        XCTAssertFalse(plain.contains("**") || plain.contains("`") || plain.contains("\n"))
+        XCTAssertTrue(out.runs.compactMap(\.link).isEmpty, "every link attribute must be stripped in preview rows")
+        XCTAssertEqual(out.runs.filter { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }.map { String(out[$0.range].characters) }, ["Done"])
+        XCTAssertEqual(out.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }.map { String(out[$0.range].characters) }, ["RoomsPage.swift"])
+        XCTAssertEqual(out.runs.filter { $0.inlinePresentationIntent?.contains(.emphasized) == true }.map { String(out[$0.range].characters) }, ["docs"])
+
+        // CJK bold beside punctuation also parses cleanly without raw `**`.
+        let cjk = DispatchMarkdown.preview("@you **模型**加好了（`expiresAt`）")
+        XCTAssertEqual(String(cjk.characters), "@you 模型加好了（expiresAt）")
+        XCTAssertEqual(cjk.runs.filter { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }.map { String(cjk[$0.range].characters) }, ["模型"])
+        XCTAssertEqual(cjk.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }.map { String(cjk[$0.range].characters) }, ["expiresAt"])
+    }
 }
