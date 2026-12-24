@@ -31,16 +31,19 @@ enum class InterfaceLook(val rawValue: String) {
     }
 }
 
-/** App-wide colour scheme preference (`Theme: System / Light / Dark` in Settings › Appearance). */
+/** App-wide colour scheme preference (`Theme: System / Light / Dark / Christmas` in Settings › Appearance). */
 enum class AppTheme(val rawValue: String) {
-    System("system"), Light("light"), Dark("dark");
+    System("system"), Light("light"), Dark("dark"), Christmas("christmas");
 
     val label: String
         get() = when (this) {
             System -> "System"
             Light -> "Light"
             Dark -> "Dark"
+            Christmas -> "Christmas"
         }
+
+    val isChristmas: Boolean get() = this == Christmas
 
     companion object {
         const val key = "appTheme"

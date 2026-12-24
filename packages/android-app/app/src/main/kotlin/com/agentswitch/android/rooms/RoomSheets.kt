@@ -142,7 +142,8 @@ fun RoomMembersSheet(model: RoomPageModel, opening: String?, drawn: Int, add: ()
 private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat, claim: RoomClaim?) {
     val classic = LocalLook.current.isClassic
     val look = LocalLook.current
-    Box {
+    val christmas = Theme.isChristmas
+    Box(if (christmas) Modifier.padding(top = 5.dp) else Modifier) {
         RoomAvatarView(seat, side = 26.dp)
         SeatStateMark(
             seat.state, mark = seat.mark,
@@ -284,7 +285,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
         }
         FormSection {
             FormRow(first = true) {
-                RoomAvatarView(seat, side = 36.dp)
+                RoomAvatarView(seat, modifier = if (Theme.isChristmas) Modifier.padding(top = 10.dp) else Modifier, side = 36.dp)
                 Text("@${seat.handle}", Modifier.weight(1f), color = Theme.ink, style = if (classic) plain(17, FontWeight.SemiBold) else mono(17, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 SeatStateMark(seat.state, mark = seat.mark)
                 seat.card?.color?.let { ProfileDot(it) }

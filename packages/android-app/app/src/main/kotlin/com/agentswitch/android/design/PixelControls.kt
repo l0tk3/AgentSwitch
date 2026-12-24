@@ -158,8 +158,8 @@ fun PixelSegmentedSwitch(
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        val equalPadPx = with(density) { 12.dp.toPx() }
-        val scrollPadPx = with(density) { 20.dp.toPx() }
+        val equalPadPx = with(density) { (if (labels.size >= 4) 10.dp else 12.dp).toPx() }
+        val proportionalPadPx = with(density) { (if (labels.size >= 4) 14.dp else 20.dp).toPx() }
         val dividerPx = with(density) { 1.dp.toPx() }
         val availablePx = with(density) { maxWidth.toPx() }
         val labelWidthsPx = labels.map { label ->
@@ -168,7 +168,7 @@ fun PixelSegmentedSwitch(
         val dividersTotalPx = dividerPx * (labels.size - 1)
         val equalSlotPx = (availablePx - dividersTotalPx) / labels.size
         val fitsEqual = (labelWidthsPx.max() + equalPadPx) <= equalSlotPx
-        val naturalWidthsPx = labelWidthsPx.map { it + scrollPadPx }
+        val naturalWidthsPx = labelWidthsPx.map { it + proportionalPadPx }
         val fitsProportional = !fitsEqual && (naturalWidthsPx.sum() + dividersTotalPx) <= availablePx
 
         if (fitsEqual || fitsProportional) {

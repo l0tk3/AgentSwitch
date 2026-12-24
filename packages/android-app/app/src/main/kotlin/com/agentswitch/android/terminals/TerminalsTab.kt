@@ -69,6 +69,7 @@ import com.agentswitch.android.Nav
 import com.agentswitch.android.WhileStarted
 import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BarWord
+import com.agentswitch.android.design.ChristmasSkySnowOverlay
 import com.agentswitch.android.design.BrailleSpinner
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.NavBar
@@ -773,6 +774,7 @@ fun TerminalsTab() {
                     items(lines, key = { it.key }) { line -> LineView(line, state) }
                 }
             }
+            if (Theme.isChristmas) ChristmasSkySnowOverlay(Modifier.align(Alignment.TopCenter))
         }
     }
 }

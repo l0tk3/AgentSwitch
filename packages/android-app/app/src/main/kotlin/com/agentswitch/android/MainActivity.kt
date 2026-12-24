@@ -65,9 +65,13 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
+        val debugThemeExtra = if (BuildConfig.DEBUG) intent.getStringExtra(AppTheme.key) else null
         if (BuildConfig.DEBUG) {
             intent.getStringExtra(InterfaceLook.key)?.let { app.settings.chooseLook(InterfaceLook.load(it)) }
-            intent.getStringExtra(AppTheme.key)?.let { app.settings.chooseTheme(AppTheme.load(it)) }
+            debugThemeExtra?.let { app.settings.chooseTheme(AppTheme.load(it), manual = false) }
+        }
+        if (!demo && debugThemeExtra == null) {
+            app.settings.reconcileChristmas()
         }
         // Debug builds: `--ez pinChannelsWidget true` asks the launcher to put a Channels widget on the home screen
         // (its own "Add to home screen" prompt), so one can be placed from a computer.
@@ -103,7 +107,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         app.notifier.ask = { if (Build.VERSION.SDK_INT >= 33) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS) }
-        if (!demo) { app.model.inFront = true; app.model.resume() }
+        if (!demo) {
+            app.settings.reconcileChristmas()
+            app.model.inFront = true
+            app.model.resume()
+        }
     }
 
     override fun onPause() {

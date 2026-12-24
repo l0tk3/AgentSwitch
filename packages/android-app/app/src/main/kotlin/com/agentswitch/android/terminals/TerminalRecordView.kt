@@ -45,6 +45,7 @@ import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.LocalNav
 import com.agentswitch.android.components.MarkdownView
 import com.agentswitch.android.design.BrailleSpinner
+import com.agentswitch.android.design.ChristmasSkySnowOverlay
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.SquareButton
 import com.agentswitch.android.design.Theme
@@ -205,6 +206,7 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
             }
             item(key = "end") { Spacer(Modifier.height(1.dp)) }
         }
+        if (Theme.isChristmas) ChristmasSkySnowOverlay(Modifier.align(Alignment.TopCenter))
         if (!atEnd) {
             Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
                 Row(

@@ -34,6 +34,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -52,6 +53,7 @@ import com.agentswitch.android.design.ClassicWaitingDot
 import com.agentswitch.android.design.Fonts
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.PixelSprite
+import com.agentswitch.android.design.SantaHatOverlay
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.WaitingSquare
 import com.agentswitch.android.design.colorOf
@@ -130,20 +132,34 @@ fun RoomFaceView(face: RoomFace?, modifier: Modifier = Modifier, you: Boolean = 
  * colour. Unchosen: the seat's face; its initials on the face's colour. The user is a fixed `YOU`.
  */
 @Composable
-fun RoomAvatarView(seat: RoomSeat?, modifier: Modifier = Modifier, you: Boolean = false, side: Dp = 26.dp, handle: String = seat?.handle ?: "") {
+fun RoomAvatarView(
+    seat: RoomSeat?,
+    modifier: Modifier = Modifier,
+    you: Boolean = false,
+    side: Dp = 26.dp,
+    handle: String = seat?.handle ?: "",
+    santaHat: Boolean = true,
+) {
+    val rewound = seat?.rewound?.marked == true
+    val showHat = santaHat && Theme.isChristmas && side >= 18.dp
     // Taken back on Claude's safeguard or by a recall (user #288; on the phone #888): an amber `↺` until seen on its card.
-    if (seat?.rewound?.marked != true) { AvatarDrawn(seat, modifier, you, side, handle); return }
-    Box(modifier) {
+    if (!rewound && !showHat) { AvatarDrawn(seat, modifier, you, side, handle); return }
+    val classic = LocalLook.current.isClassic
+    Box(modifier.graphicsLayer { clip = false }) {
         AvatarDrawn(seat, Modifier, you, side, handle)
-        val classicRewind = LocalLook.current.isClassic
-        val mark = maxOf(side * 0.44f, 11.dp)
-        Box(
-            Modifier.align(Alignment.TopEnd).offset(x = side * 0.16f, y = -side * 0.16f).size(mark)
-                .background(Theme.waiting, if (classicRewind) androidx.compose.foundation.shape.CircleShape else RectangleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (classicRewind) Text("↺", color = Color.White, style = plain(maxOf((side.value * 0.32f).toInt(), 8), FontWeight.Bold))
-            else com.agentswitch.android.design.PixelIconView(com.agentswitch.kit.design.PixelIcon.rewind, tier = com.agentswitch.kit.design.PixelIcon.Tier.Micro, color = Color.Black)
+        if (showHat) {
+            SantaHatOverlay(side = side, classic = classic, modifier = Modifier.align(Alignment.TopStart))
+        }
+        if (rewound) {
+            val mark = maxOf(side * 0.44f, 11.dp)
+            Box(
+                Modifier.align(Alignment.TopEnd).offset(x = side * 0.16f, y = -side * 0.16f).size(mark)
+                    .background(Theme.waiting, if (classic) androidx.compose.foundation.shape.CircleShape else RectangleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (classic) Text("↺", color = Color.White, style = plain(maxOf((side.value * 0.32f).toInt(), 8), FontWeight.Bold))
+                else com.agentswitch.android.design.PixelIconView(com.agentswitch.kit.design.PixelIcon.rewind, tier = com.agentswitch.kit.design.PixelIcon.Tier.Micro, color = Color.Black)
+            }
         }
     }
 }

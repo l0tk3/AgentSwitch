@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.LocalNav
 import com.agentswitch.android.design.BarWord
+import com.agentswitch.android.design.ChristmasSkySnowOverlay
 import com.agentswitch.android.design.ClassicIcon
 import com.agentswitch.android.design.ClassicIconKind
 import com.agentswitch.android.design.ShadedSpriteView
@@ -178,6 +179,7 @@ fun RoomsTab() {
             "Rooms",
             subtitle = { MacTabSubtitle() },
             trailing = { addButton() },
+            holidayBadge = true,
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             Scanlines(Modifier.fillMaxSize())
@@ -249,6 +251,7 @@ fun RoomsTab() {
                     item("end") { Spacer(Modifier.padding(bottom = Theme.Space.m)) }
                 }
             }
+            if (Theme.isChristmas) ChristmasSkySnowOverlay(Modifier.align(Alignment.TopCenter))
         }
     }
     PixelBoxEffect(held != null, { held = null }) {

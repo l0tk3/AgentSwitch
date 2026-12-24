@@ -74,6 +74,8 @@ import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.BarWord
 import androidx.compose.foundation.selection.toggleable
 import com.agentswitch.android.design.BrailleSpinner
+import com.agentswitch.android.design.ChristmasSkySnowOverlay
+import com.agentswitch.android.design.ChristmasSnowdriftCap
 import com.agentswitch.android.design.ClassicIcon
 import com.agentswitch.android.design.ClassicIconKind
 import com.agentswitch.android.design.HairRule
@@ -423,6 +425,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             leading = { if (!desk) BarBack({ nav.pop(); scope.launch { app.rooms.refresh(app.api) } }, "Rooms") },
             // Where the line under the name would lose its time, back is its arrow alone (lead #3400).
             narrowLeading = { if (!desk) BarBack({ nav.pop(); scope.launch { app.rooms.refresh(app.api) } }, "Rooms", showWord = false) },
+            holidayBadge = desk,
             trailing = {
                 if (showBarTopics && detail != null) {
                     val open = RoomTopicList.open(detail)
@@ -516,6 +519,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
                     openTopic = { topic(it) },
                 ) }
             }
+            if (Theme.isChristmas) ChristmasSkySnowOverlay(Modifier.align(Alignment.TopCenter))
         }
         if (detail != null) {
             if (model.picks != null) PickBar(model, deed) else if (only == null) RoomWriter(model, detail, focus) { model.send(app.rooms, app.api) }
@@ -1020,7 +1024,8 @@ internal fun MessageRow(
         ) {
             // As tall as the message (the row has no height of its own to fill until it is measured).
             if (forMe) Box(Modifier.matchParentSize()) { Box(Modifier.width(3.dp).fillMaxHeight().background(Theme.waiting)) }
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = if (row.continues) 1.dp else 10.dp, bottom = 3.dp)) {
+            val topGap = if (row.continues) 1.dp else if (Theme.isChristmas) 15.dp else 10.dp
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = topGap, bottom = 3.dp)) {
                 // Sent from a topic to the room too (phones.md §4): `回复了话题「…」` above it; a tap opens the topic.
                 if (!inTopic && (m.alsoRoom || only)) m.topic?.let { n -> TopicFromLine(n, model.message(n)) { openTopic(n) } }
                 // The message it answers, in one line above the head (Discord's): who said it and how it began; a tap goes there.
@@ -1129,7 +1134,7 @@ internal fun PendingRow(o: RoomOutgoing, detail: RoomDetail, handles: Set<String
             .combinedClickable(remember { MutableInteractionSource() }, null, onLongClick = { menu() }, onClick = { if (notSent) menu() })
             .semantics { contentDescription = o.foot },
     ) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 10.dp, bottom = 3.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = if (Theme.isChristmas) 15.dp else 10.dp, bottom = 3.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             RoomAvatarView(detail.seat(RoomSeat.you), handle = RoomSeat.you, modifier = Modifier.padding(top = 2.dp), you = true, side = faceSide)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -1162,7 +1167,7 @@ internal fun PendingRow(o: RoomOutgoing, detail: RoomDetail, handles: Set<String
 private fun QuoteBar(quoted: RoomMessage, handles: Set<String>, tap: () -> Unit) {
     val classic = LocalLook.current.isClassic
     Row(
-        Modifier.fillMaxWidth().padding(start = faceSide / 2, bottom = 2.dp).height(IntrinsicSize.Min)
+        Modifier.fillMaxWidth().padding(start = faceSide / 2, bottom = if (Theme.isChristmas) 7.dp else 2.dp).height(IntrinsicSize.Min)
             .clickable(role = Role.Button, onClickLabel = "跳到原消息", onClick = tap),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -1243,22 +1248,27 @@ private fun RoomWriter(model: RoomPageModel, detail: RoomDetail, focus: FocusReq
                 }
             }
             RoomAttachmentStrip(model)
-            Row(
-                Modifier.fillMaxWidth().grounded(if (classic) Theme.panel else Color.Transparent, 22.dp).framed(Theme.line, 22.dp).padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                RoomPlusButton(model, roomFilesStart(seats))
-                Box(Modifier.weight(1f).padding(vertical = 9.dp)) {
-                    RoomWritingField(
-                        model, Modifier.fillMaxWidth().heightIn(max = 140.dp).focusRequester(focus),
-                        // The dispatch desk: what the user says is for the dispatch, no `@` needed.
-                        placeholder = if (detail.room.desk) "跟调度说要做什么…" else "发消息到 $where…",
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
-                    )
+            Box(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth().grounded(if (classic) Theme.panel else Color.Transparent, 22.dp).framed(Theme.line, 22.dp).padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    RoomPlusButton(model, roomFilesStart(seats))
+                    Box(Modifier.weight(1f).padding(vertical = 9.dp)) {
+                        RoomWritingField(
+                            model, Modifier.fillMaxWidth().heightIn(max = 140.dp).focusRequester(focus),
+                            // The dispatch desk: what the user says is for the dispatch, no `@` needed.
+                            placeholder = if (detail.room.desk) "跟调度说要做什么…" else "发消息到 $where…",
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
+                        )
+                    }
+                    SquareIconButton(send, "Send", active = model.canSend) { tint ->
+                        if (classic) Text("→", color = tint, style = plain(17, FontWeight.Bold))
+                        else PixelIconView(PixelIcon.send, tier = PixelIcon.Tier.Inline, color = tint)
+                    }
                 }
-                SquareIconButton(send, "Send", active = model.canSend) { tint ->
-                    if (classic) Text("→", color = tint, style = plain(17, FontWeight.Bold))
-                    else PixelIconView(PixelIcon.send, tier = PixelIcon.Tier.Inline, color = tint)
+                if (Theme.isChristmas && classic) {
+                    ChristmasSnowdriftCap(Modifier.align(Alignment.TopCenter), cornerRadius = 22.dp)
                 }
             }
         }

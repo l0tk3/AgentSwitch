@@ -5,7 +5,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.agentswitch.kit.design.AppTheme
+import com.agentswitch.kit.design.ChristmasSchedule
+import com.agentswitch.kit.design.ChristmasStore
 import com.agentswitch.kit.design.InterfaceLook
+import java.time.ZonedDateTime
 
 /**
  * What this phone keeps of how the app is set (the iPhone's `UserDefaults`): each device keeps its own
@@ -13,6 +16,18 @@ import com.agentswitch.kit.design.InterfaceLook
  */
 class AppSettings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    private val christmasStore = object : ChristmasStore {
+        override fun getString(key: String): String? = prefs.getString(key, null)
+        override fun putString(key: String, value: String?) {
+            prefs.edit().apply { if (value == null) remove(key) else putString(key, value) }.apply()
+        }
+
+        override fun getInt(key: String, default: Int): Int = prefs.getInt(key, default)
+        override fun putInt(key: String, value: Int) {
+            prefs.edit().putInt(key, value).apply()
+        }
+    }
 
     /** The interface's look (docs/ui-v0.md §8): `Pixel`, the default, or `Classic`. In force at once. */
     var look: InterfaceLook by mutableStateOf(InterfaceLook.load(prefs.getString(InterfaceLook.key, null)))
@@ -28,13 +43,25 @@ class AppSettings(context: Context) {
         if (changed) onLook?.invoke()
     }
 
-    /** App-wide theme preference: `System`, `Light`, or `Dark`. In force at once. */
+    /** App-wide theme preference: `System`, `Light`, `Dark`, or `Christmas`. In force at once. */
     var theme: AppTheme by mutableStateOf(AppTheme.load(prefs.getString(AppTheme.key, null)))
         private set
 
-    fun chooseTheme(next: AppTheme) {
+    fun chooseTheme(next: AppTheme, manual: Boolean = true, now: ZonedDateTime = ZonedDateTime.now()) {
+        if (manual) {
+            ChristmasSchedule.userChose(next, christmasStore, now)
+        } else {
+            prefs.edit().putString(AppTheme.key, next.rawValue).apply()
+        }
         theme = next
-        prefs.edit().putString(AppTheme.key, next.rawValue).apply()
+    }
+
+    /** Applies the Dec 25 08:00..Dec 26 00:00 Christmas auto-switch / restore if due; returns true if theme changed. */
+    fun reconcileChristmas(now: ZonedDateTime = ZonedDateTime.now()): Boolean {
+        val changed = ChristmasSchedule.reconcile(christmasStore, now)
+        val loaded = AppTheme.load(prefs.getString(AppTheme.key, null))
+        if (theme != loaded) theme = loaded
+        return changed
     }
 
     /** Where the topics are found (Settings › Rooms, user #833): the rooms list's Topics, a room's bar, or both. */

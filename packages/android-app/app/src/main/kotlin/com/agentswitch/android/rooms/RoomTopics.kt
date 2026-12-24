@@ -146,7 +146,7 @@ internal fun TopicFoot(
             Row(horizontalArrangement = Arrangement.spacedBy((-5).dp)) {
                 for (h in faces) {
                     Box(if (classic) Modifier.border(1.5.dp, Theme.panel, CircleShape) else Modifier) {
-                        RoomAvatarView(detail.seat(h), handle = h, you = h == RoomSeat.you, side = 18.dp)
+                        RoomAvatarView(detail.seat(h), handle = h, you = h == RoomSeat.you, side = 18.dp, santaHat = false)
                     }
                 }
             }

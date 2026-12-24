@@ -82,28 +82,43 @@ fun NavBar(
     narrowLeading: (@Composable RowScope.() -> Unit)? = null,
     /** `trailing` narrower (its words in a `…` menu), where the title needs the room even then (`BarFrame`). */
     narrowTrailing: (@Composable RowScope.() -> Unit)? = null,
+    /** Shows the compact holiday pill in the leading slot when Christmas theme is active and no custom leading is set. */
+    holidayBadge: Boolean = false,
 ) {
-    Column(modifier.fillMaxWidth().background(ground).windowInsetsPadding(WindowInsets.statusBars)) {
-        BarFrame(
-            minHeight = 48.dp,
-            titleBelowWhenNarrow = titleBelowWhenNarrow,
-            leading = { Row(Modifier.padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically, content = leading) },
-            middle = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        mark?.invoke()
-                        val titleStyle = if (LocalLook.current.isClassic) plain(17, FontWeight.SemiBold) else mono(16, FontWeight.SemiBold)
-                        // Its least width is the title whole: back gives up its word before the title is cut (lead #3417).
-                        if (titleContent != null) titleContent() else Text(title, Modifier.asksWholeWidth(), color = Theme.ink, style = titleStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    subtitle?.invoke()
-                }
-            },
-            trailing = { Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically, content = trailing) },
-            narrowLeading = narrowLeading?.let { { Row(Modifier.padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically, content = it) } },
-            narrowTrailing = narrowTrailing?.let { { Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically, content = it) } },
-        )
-        HairRule()
+    val christmas = Theme.isChristmas
+    val showBadge = christmas && holidayBadge
+    val effectiveLeading: @Composable RowScope.() -> Unit = if (showBadge) {
+        { ChristmasHeaderBadge(Modifier.padding(start = 4.dp)) }
+    } else leading
+    val effectiveNarrowLeading: (@Composable RowScope.() -> Unit)? = if (showBadge) {
+        {}
+    } else narrowLeading
+    Column(modifier.fillMaxWidth().background(ground)) {
+        Box(Modifier.fillMaxWidth()) {
+            if (christmas) ChristmasBarBackdrop(Modifier.matchParentSize())
+            Box(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)) {
+                BarFrame(
+                    minHeight = 48.dp,
+                    titleBelowWhenNarrow = titleBelowWhenNarrow,
+                    leading = { Row(Modifier.padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically, content = effectiveLeading) },
+                    middle = {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                mark?.invoke()
+                                val titleStyle = if (LocalLook.current.isClassic) plain(17, FontWeight.SemiBold) else mono(16, FontWeight.SemiBold)
+                                // Its least width is the title whole: back gives up its word before the title is cut (lead #3417).
+                                if (titleContent != null) titleContent() else Text(title, Modifier.asksWholeWidth(), color = Theme.ink, style = titleStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            subtitle?.invoke()
+                        }
+                    },
+                    trailing = { Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically, content = trailing) },
+                    narrowLeading = effectiveNarrowLeading?.let { { Row(Modifier.padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically, content = it) } },
+                    narrowTrailing = narrowTrailing?.let { { Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically, content = it) } },
+                )
+            }
+        }
+        if (christmas) ChristmasFairyLightsBar() else HairRule()
     }
 }
 

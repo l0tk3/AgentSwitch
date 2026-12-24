@@ -2,8 +2,10 @@ package com.agentswitch.android.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -38,10 +40,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import com.agentswitch.android.LocalNav
+import com.agentswitch.android.design.ChristmasSkySnowOverlay
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.LookSwitch
@@ -100,18 +105,21 @@ internal fun SettingsPage(
         )
     }
     Column(modifier.fillMaxSize().background(Theme.base)) {
-        NavBar(title, subtitle = subtitle, leading = leading, trailing = trailing)
-        if (onRefresh == null) body() else {
-            val scope = rememberCoroutineScope()
-            var refreshing by remember { mutableStateOf(false) }
-            val state = rememberPullToRefreshState()
-            PullToRefreshBox(
-                isRefreshing = refreshing,
-                onRefresh = { scope.launch { refreshing = true; try { onRefresh() } finally { refreshing = false } } },
-                modifier = Modifier.fillMaxSize(),
-                state = state,
-                indicator = { PullToRefreshDefaults.Indicator(state, refreshing, Modifier.align(Alignment.TopCenter), containerColor = Theme.raised, color = Theme.signal) },
-            ) { body() }
+        NavBar(title, subtitle = subtitle, leading = leading, trailing = trailing, holidayBadge = tab)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (onRefresh == null) body() else {
+                val scope = rememberCoroutineScope()
+                var refreshing by remember { mutableStateOf(false) }
+                val state = rememberPullToRefreshState()
+                PullToRefreshBox(
+                    isRefreshing = refreshing,
+                    onRefresh = { scope.launch { refreshing = true; try { onRefresh() } finally { refreshing = false } } },
+                    modifier = Modifier.fillMaxSize(),
+                    state = state,
+                    indicator = { PullToRefreshDefaults.Indicator(state, refreshing, Modifier.align(Alignment.TopCenter), containerColor = Theme.raised, color = Theme.signal) },
+                ) { body() }
+            }
+            if (Theme.isChristmas) ChristmasSkySnowOverlay(Modifier.align(Alignment.TopCenter))
         }
     }
 }
@@ -174,19 +182,70 @@ internal fun NoteRow(text: String, first: Boolean = false, color: androidx.compo
 /** Segmented control: rounded in Classic, sharp equal-width PixelSegmentedSwitch in Pixel mode. */
 @Composable
 internal fun Segmented(labels: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+    if (labels.isEmpty()) return
     if (!LocalLook.current.isClassic) {
         PixelSegmentedSwitch(labels, selected, onSelect, modifier)
         return
     }
     val pill = if (Theme.isDark) Theme.raised else Theme.panel
-    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).background(Theme.base).padding(2.dp)) {
-        for ((i, label) in labels.withIndex()) {
-            Box(
-                Modifier.weight(1f).height(32.dp).clip(RoundedCornerShape(7.dp))
-                    .background(if (i == selected) pill else androidx.compose.ui.graphics.Color.Transparent)
-                    .clickable(role = Role.RadioButton) { onSelect(i) },
-                contentAlignment = Alignment.Center,
-            ) { Text(label, color = Theme.ink, style = plain(15, if (i == selected) FontWeight.SemiBold else FontWeight.Normal)) }
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val availablePx = with(density) { (maxWidth - 4.dp).toPx() }.coerceAtLeast(1f)
+        val padPx = with(density) { (if (labels.size >= 4) 10.dp else 12.dp).toPx() }
+        val candidates = if (labels.size >= 4) listOf(14, 13, 12) else listOf(15, 14, 13)
+        // Pick the largest crisp font size that fits equally, or else proportionally, before falling back to scroll.
+        var chosenSize = candidates.last()
+        var fitsEqual = false
+        var fitsProportional = false
+        var naturalWidths = labels.map { 1f }
+        for (size in candidates) {
+            val style = plain(size, FontWeight.SemiBold)
+            val widths = labels.map { measurer.measure(it, style = style, maxLines = 1, softWrap = false).size.width.toFloat() }
+            if ((widths.max() + padPx) * labels.size <= availablePx) {
+                chosenSize = size
+                fitsEqual = true
+                naturalWidths = widths.map { it + padPx }
+                break
+            }
+            val natural = widths.map { it + padPx }
+            if (natural.sum() <= availablePx && !fitsProportional) {
+                chosenSize = size
+                fitsProportional = true
+                naturalWidths = natural
+            }
+        }
+        val activeStyle = plain(chosenSize, FontWeight.SemiBold)
+        val normalStyle = plain(chosenSize, FontWeight.Normal)
+        if (fitsEqual || fitsProportional) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).background(Theme.base).padding(2.dp)) {
+                for ((i, label) in labels.withIndex()) {
+                    val segWeight = if (fitsEqual) 1f else naturalWidths[i].coerceAtLeast(1f)
+                    Box(
+                        Modifier.weight(segWeight).height(32.dp).clip(RoundedCornerShape(7.dp))
+                            .background(if (i == selected) pill else androidx.compose.ui.graphics.Color.Transparent)
+                            .clickable(role = Role.RadioButton) { onSelect(i) }
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(label, color = Theme.ink, style = if (i == selected) activeStyle else normalStyle, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).background(Theme.base).horizontalScroll(rememberScrollState()).padding(2.dp)) {
+                for ((i, label) in labels.withIndex()) {
+                    Box(
+                        Modifier.height(32.dp).clip(RoundedCornerShape(7.dp))
+                            .background(if (i == selected) pill else androidx.compose.ui.graphics.Color.Transparent)
+                            .clickable(role = Role.RadioButton) { onSelect(i) }
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(label, color = Theme.ink, style = if (i == selected) activeStyle else normalStyle, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
         }
     }
 }

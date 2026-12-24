@@ -36,7 +36,7 @@ fun DispatchDeskTab() {
         return
     }
     Column(Modifier.fillMaxSize().background(Theme.base)) {
-        NavBar("Dispatch")
+        NavBar("Dispatch", holidayBadge = true)
         // Nothing said until the list has been read once (or the Mac has no Chat Room at all).
         if (store.list == null && !store.unsupported) return@Column
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {

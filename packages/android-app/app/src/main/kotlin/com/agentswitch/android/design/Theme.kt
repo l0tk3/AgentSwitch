@@ -94,8 +94,39 @@ class Palette(
             fill = rgb(0x007AFF), onFill = rgb(0xFFFFFF),
         )
 
-        fun of(look: InterfaceLook, dark: Boolean): Palette =
-            if (look.isClassic) (if (dark) classicDark else classicLight) else (if (dark) pixelDark else pixelLight)
+        // Christmas holiday palettes (Classic/Pixel × Light/Dark; mirrors Mac christmas-theme-spec.md, terminal ANSI untouched).
+        val classicDarkChristmas = Palette(
+            dark = true, signal = rgb(0xE5484D), busy = rgb(0xE5484D), waiting = rgb(0xF5B942), done = rgb(0x34C77B), failed = rgb(0xFF5A36),
+            base = rgb(0x0B110E), ink = rgb(0xEEF2EE), inkDim = rgb(0x73877A), secondaryInk = rgb(0xA0B2A6), line = rgb(0x25342C),
+            raised = rgb(0x1C2B23), panel = rgb(0x15201A), pixelShadow = rgb(0x0D1510), deck = rgb(0x15201A), top = rgb(0xA58BFF), topDeep = rgb(0x3D4BE0),
+            fill = rgb(0xE5484D), onFill = rgb(0xFFFFFF),
+        )
+        val classicLightChristmas = Palette(
+            dark = false, signal = rgb(0xC82834), busy = rgb(0xC82834), waiting = rgb(0xC47F00), done = rgb(0x1E874B), failed = rgb(0xD9381E),
+            base = rgb(0xF5F8FC), ink = rgb(0x17202A), inkDim = rgb(0x6B7D90), secondaryInk = rgb(0x485869), line = rgb(0xCFDCE9),
+            raised = rgb(0xE2EAF3), panel = rgb(0xFFFFFF), pixelShadow = rgb(0xBBC9DA), deck = rgb(0xFFFFFF), top = rgb(0x8E5CF7), topDeep = rgb(0x2F3DC8),
+            fill = rgb(0xC82834), onFill = rgb(0xFFFFFF),
+        )
+        val pixelDarkChristmas = Palette(
+            dark = true, signal = rgb(0xFF4757), busy = rgb(0x5EE07E), waiting = rgb(0xFFB000), done = rgb(0x5EE07E), failed = rgb(0xFF5A36),
+            base = rgb(0x050907), ink = rgb(0xECEAE4), inkDim = rgb(0x73877A), secondaryInk = rgb(0xA0B2A6), line = rgb(0x24352B),
+            raised = rgb(0x192720), panel = rgb(0x101A15), pixelShadow = rgb(0x0D1510), deck = rgb(0x0E1612), top = rgb(0xA98BFF), topDeep = rgb(0x4B4FE0),
+            fill = rgb(0xECEAE4), onFill = rgb(0x050907),
+        )
+        val pixelLightChristmas = Palette(
+            dark = false, signal = rgb(0xC81E38), busy = rgb(0x1E874B), waiting = rgb(0xB87000), done = rgb(0x1E874B), failed = rgb(0xD9381E),
+            base = rgb(0xF3F7FB), ink = rgb(0x151B22), inkDim = rgb(0x697788), secondaryInk = rgb(0x485564), line = rgb(0xC7D4E3),
+            raised = rgb(0xDFE8F2), panel = rgb(0xF9FBFD), pixelShadow = rgb(0xBBC9DA), deck = rgb(0xE8EFF7), top = rgb(0x7A3CF0), topDeep = rgb(0x3B3FD8),
+            fill = rgb(0x151B22), onFill = rgb(0xF3F7FB),
+        )
+
+        fun of(look: InterfaceLook, dark: Boolean, christmas: Boolean = false): Palette = if (christmas) {
+            if (look.isClassic) (if (dark) classicDarkChristmas else classicLightChristmas)
+            else (if (dark) pixelDarkChristmas else pixelLightChristmas)
+        } else {
+            if (look.isClassic) (if (dark) classicDark else classicLight)
+            else (if (dark) pixelDark else pixelLight)
+        }
     }
 }
 
@@ -103,6 +134,9 @@ val LocalPalette = staticCompositionLocalOf { Palette.pixelDark }
 
 /** The look the views under this draw in (docs/ui-v0.md §8). */
 val LocalLook = staticCompositionLocalOf { InterfaceLook.Classic }
+
+/** Whether the Christmas holiday theme is active on this subtree (always false inside raw terminal screens). */
+val LocalChristmas = staticCompositionLocalOf { false }
 
 object Theme {
     object Space {
@@ -146,6 +180,9 @@ object Theme {
 
     /** Whether the page is drawn dark. */
     val isDark: Boolean @Composable @ReadOnlyComposable get() = LocalPalette.current.dark
+
+    /** Whether the Christmas theme is currently active. */
+    val isChristmas: Boolean @Composable @ReadOnlyComposable get() = LocalChristmas.current
 }
 
 /** A colour by its 24-bit value, as the kit's pictures give theirs. */
@@ -158,8 +195,8 @@ fun colorOf(rgb: Long): Color = Color(0xFF000000 or (rgb and 0xFFFFFF))
  * `dark`: the system's choice unless a page fixes it (a terminal's screen is always dark, docs/ui-v0.md §3b).
  */
 @Composable
-fun AgentSwitchTheme(look: InterfaceLook, dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    val palette = Palette.of(look, dark)
+fun AgentSwitchTheme(look: InterfaceLook, dark: Boolean = isSystemInDarkTheme(), christmas: Boolean = false, content: @Composable () -> Unit) {
+    val palette = Palette.of(look, dark, christmas)
     val scheme = if (dark) {
         darkColorScheme(
             primary = palette.signal, onPrimary = palette.onFill, secondary = palette.ink, onSecondary = palette.base,
@@ -179,7 +216,7 @@ fun AgentSwitchTheme(look: InterfaceLook, dark: Boolean = isSystemInDarkTheme(),
             secondaryContainer = palette.raised, onSecondaryContainer = palette.ink,
         )
     }
-    CompositionLocalProvider(LocalPalette provides palette, LocalLook provides look) {
+    CompositionLocalProvider(LocalPalette provides palette, LocalLook provides look, LocalChristmas provides christmas) {
         MaterialTheme(colorScheme = scheme) {
             CompositionLocalProvider(LocalContentColor provides palette.ink) {
                 ProvideTextStyle(TextStyle(fontSize = 17.sp, color = palette.ink), content)

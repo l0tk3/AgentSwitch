@@ -249,6 +249,7 @@ fun BrowserTab() {
                 val enabled = model.api != null && !store.unsupported
                 if (classic) PlusButton(enabled) { state.newTab() } else BarWord("New", { state.newTab() }, enabled = enabled)
             },
+            holidayBadge = true,
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             Scanlines(Modifier.fillMaxSize())
@@ -307,6 +308,7 @@ fun BrowserTab() {
                     }
                 }
             }
+            if (Theme.isChristmas) com.agentswitch.android.design.ChristmasSkySnowOverlay(Modifier.align(Alignment.TopCenter))
         }
     }
 }

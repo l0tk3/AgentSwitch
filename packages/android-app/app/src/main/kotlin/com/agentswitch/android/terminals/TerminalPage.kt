@@ -19,7 +19,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -117,6 +116,8 @@ import com.agentswitch.android.LocalSettings
 import com.agentswitch.android.design.AgentSwitchTheme
 import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.BrailleSpinner
+import com.agentswitch.android.design.ChristmasBarBackdrop
+import com.agentswitch.android.design.ChristmasFairyLightsBar
 import com.agentswitch.android.design.ClassicWaitingDot
 import com.agentswitch.android.design.DitherShadow
 import com.agentswitch.android.design.HairRule
@@ -205,19 +206,24 @@ fun TerminalPage(terminal: TerminalInfo, from: String = "Terminals") {
         else TerminalPageModel(terminal, size, viewMode == TerminalViewMode.Terminal, PhoneScreen.id(settings), scope)
     }
     val record = remember(id) { SessionRecordModel(demo = if (demo) { h, sid -> DemoData.sessionRecord(h, sid, demoScreen) } else null) }
-    // The page of a terminal is dark in light mode too (docs/ui-v0.md §3b): one theme for the page, whichever mode it is
-    // in, so the state under it stays when the mode changes.
-    val systemDark = isSystemInDarkTheme()
+    // The page of a terminal is dark in light mode too (docs/ui-v0.md §3b): raw terminal stays dark & ANSI untouched,
+    // while Simple View follows the app's active theme (including Light/Dark and Christmas).
+    val appDark = Theme.isDark
+    val appChristmas = Theme.isChristmas
     // The bars of the phone read light on the terminal's dark ground in light mode too.
     val view = LocalView.current
     val darkPage = viewMode == TerminalViewMode.Terminal
-    DisposableEffect(darkPage, systemDark) {
+    DisposableEffect(darkPage, appDark) {
         val window = (view.context as? android.app.Activity)?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
         if (darkPage && controller != null) DarkBars.hold(controller)
         onDispose { if (darkPage && controller != null) DarkBars.release(controller) }
     }
-    AgentSwitchTheme(look, dark = if (viewMode == TerminalViewMode.Simple) systemDark else true) {
+    AgentSwitchTheme(
+        look,
+        dark = if (viewMode == TerminalViewMode.Simple) appDark else true,
+        christmas = if (viewMode == TerminalViewMode.Simple) appChristmas else false,
+    ) {
         PageContent(terminal, from, page, record, viewMode) { mode ->
             viewMode = mode
             mode.save(settings, id)
@@ -855,49 +861,55 @@ private fun PageBar(
     from: String, onBack: () -> Unit, onToggle: () -> Unit, onMore: (Rect) -> Unit,
 ) {
     val classic = LocalLook.current.isClassic
+    val christmas = simple && Theme.isChristmas
     var more by remember { mutableStateOf(Rect.Zero) }
-    Column(Modifier.fillMaxWidth().background(ground).windowInsetsPadding(WindowInsets.statusBars)) {
-        // 48dp, or as tall as its name and state are at a larger text size (lead #3334). Where the state would be cut,
-        // back is its arrow alone, and Git shows only beside a name it leaves whole (lead #3400).
-        PageBarLayout(
-            back = { Box(Modifier.padding(start = 8.dp)) { BarBack(onBack, from) } },
-            arrow = { Box(Modifier.padding(start = 8.dp)) { BarBack(onBack, from, showWord = false) } },
-            middle = {
-                Box(Modifier.padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
-                    Column(Modifier.glitch(status, whenChanged = { it == TerminalStatus.Waiting || it == TerminalStatus.Exited }), horizontalAlignment = Alignment.CenterHorizontally) {
-                        NameAndGit(
-                            name = { Text(title, color = Theme.ink, style = plain(17, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            git = git?.let { { Text(it, color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 1.dp)) } },
-                        )
-                        Row(Modifier.padding(top = 1.dp).asksWholeWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            PageStatusMark(status)
-                            Text(lookWord(statusWord), color = Theme.secondaryInk, style = mono(11), maxLines = 1)
-                            if (mark != null) Text("· $mark", color = Theme.waiting, style = mono(11), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Column(Modifier.fillMaxWidth().background(ground)) {
+        Box(Modifier.fillMaxWidth()) {
+            if (christmas) ChristmasBarBackdrop(Modifier.matchParentSize())
+            Box(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)) {
+                // 48dp, or as tall as its name and state are at a larger text size (lead #3334). Where the state would be cut,
+                // back is its arrow alone, and Git shows only beside a name it leaves whole (lead #3400).
+                PageBarLayout(
+                    back = { Box(Modifier.padding(start = 8.dp)) { BarBack(onBack, from) } },
+                    arrow = { Box(Modifier.padding(start = 8.dp)) { BarBack(onBack, from, showWord = false) } },
+                    middle = {
+                        Box(Modifier.padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                            Column(Modifier.glitch(status, whenChanged = { it == TerminalStatus.Waiting || it == TerminalStatus.Exited }), horizontalAlignment = Alignment.CenterHorizontally) {
+                                NameAndGit(
+                                    name = { Text(title, color = Theme.ink, style = plain(17, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    git = git?.let { { Text(it, color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 1.dp)) } },
+                                )
+                                Row(Modifier.padding(top = 1.dp).asksWholeWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    PageStatusMark(status)
+                                    Text(lookWord(statusWord), color = Theme.secondaryInk, style = mono(11), maxLines = 1)
+                                    if (mark != null) Text("· $mark", color = Theme.waiting, style = mono(11), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
                         }
-                    }
-                }
-            },
-            buttons = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    // The other view of the same session (simple-view-v0 §1).
-                    BarButton(onToggle, if (simple) "terminal view" else "simple view") {
-                        val tint = if (classic) Theme.signal else Theme.ink
-                        if (simple) {
-                            if (classic) TerminalGlyph(tint) else PixelIconView(PixelIcon.terminalInline, tier = PixelIcon.Tier.Nav, color = tint)
-                        } else {
-                            if (classic) AlignLeftGlyph(tint) else PixelIconView(PixelIcon.record, tier = PixelIcon.Tier.Nav, color = tint)
+                    },
+                    buttons = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // The other view of the same session (simple-view-v0 §1).
+                            BarButton(onToggle, if (simple) "terminal view" else "simple view") {
+                                val tint = if (classic) Theme.signal else Theme.ink
+                                if (simple) {
+                                    if (classic) TerminalGlyph(tint) else PixelIconView(PixelIcon.terminalInline, tier = PixelIcon.Tier.Nav, color = tint)
+                                } else {
+                                    if (classic) AlignLeftGlyph(tint) else PixelIconView(PixelIcon.record, tier = PixelIcon.Tier.Nav, color = tint)
+                                }
+                            }
+                            Box(Modifier.padding(end = 4.dp).onGloballyPositioned { more = it.boundsInRoot() }) {
+                                BarButton({ onMore(more) }, "more") {
+                                    val tint = if (classic) Theme.signal else Theme.ink
+                                    if (classic) EllipsisGlyph(tint) else PixelIconView(PixelIcon.more, tier = PixelIcon.Tier.Nav, color = tint)
+                                }
+                            }
                         }
-                    }
-                    Box(Modifier.padding(end = 4.dp).onGloballyPositioned { more = it.boundsInRoot() }) {
-                        BarButton({ onMore(more) }, "more") {
-                            val tint = if (classic) Theme.signal else Theme.ink
-                            if (classic) EllipsisGlyph(tint) else PixelIconView(PixelIcon.more, tier = PixelIcon.Tier.Nav, color = tint)
-                        }
-                    }
-                }
-            },
-        )
-        HairRule()
+                    },
+                )
+            }
+        }
+        if (christmas) ChristmasFairyLightsBar() else HairRule()
     }
 }
 

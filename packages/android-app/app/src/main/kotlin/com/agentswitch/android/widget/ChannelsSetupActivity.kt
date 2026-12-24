@@ -7,7 +7,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.Text
+import com.agentswitch.kit.design.AppTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,7 +44,12 @@ class ChannelsSetupActivity : ComponentActivity() {
         val settings = (application as AgentSwitchApp).settings
         val channels = ChannelsFeed.read(this)?.channels ?: emptyList()
         setContent {
-            AgentSwitchTheme(settings.look) {
+            val dark = when (settings.theme) {
+                AppTheme.System, AppTheme.Christmas -> isSystemInDarkTheme()
+                AppTheme.Light -> false
+                AppTheme.Dark -> true
+            }
+            AgentSwitchTheme(settings.look, dark = dark, christmas = settings.theme.isChristmas) {
                 var choice by remember { mutableStateOf(ChannelsFeed.choice(this, widget)) }
                 val chosen = remember { mutableStateListOf<String>().apply { addAll(ChannelsFeed.chosen(this@ChannelsSetupActivity, widget)) } }
                 FormPage(
