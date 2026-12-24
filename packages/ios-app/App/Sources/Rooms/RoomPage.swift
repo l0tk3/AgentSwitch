@@ -1815,8 +1815,8 @@ struct RoomMessageRow: View {
 
     private var asideTag: some View { tag("Aside") }
 
-    /// 「群里」 (user #725: 回复和话题如何区分): on a topic's page, this one is in the room's talk as well.
-    private var roomTag: some View { tag("群里") }
+    /// `Channel` (user #725, #5333): on a topic's page, this one is in the channel's talk as well.
+    private var roomTag: some View { tag(RoomTopicList.channelBadge) }
 
     /// 「转自终端」: its turn ended with nothing said in the room, and this is what it last said in its terminal (the Mac's).
     private var relayedTag: some View { tag("转自终端") }
@@ -1871,7 +1871,7 @@ struct RoomMessageRow: View {
                     (Text(RoomWords.who(quoted.from) + "：").font(.system(size: Self.quoteSize, weight: .semibold)) + Text("已删除").font(.system(size: Self.quoteSize)).italic())
                         .foregroundStyle(.secondary).lineLimit(1)
                 } else if let quoted {
-                    (Text(RoomWords.who(quoted.from) + "：").font(.system(size: Self.quoteSize, weight: .semibold)) + Text(RoomWords.inline(RoomRow.quoteLine(quoted.text), size: Self.quoteSize)).font(.system(size: Self.quoteSize)))
+                    (Text(RoomWords.who(quoted.from) + "：").font(.system(size: Self.quoteSize, weight: .semibold)) + Text(RoomWords.preview(RoomRow.quoteLine(quoted.text), size: Self.quoteSize)).font(.system(size: Self.quoteSize)))
                         .foregroundStyle(.secondary).lineLimit(1)
                 } else {
                     Text(verbatim: "#\(n)").mono(12).foregroundStyle(.secondary)

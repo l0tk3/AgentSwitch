@@ -810,6 +810,22 @@ final class RoomTests: XCTestCase {
         XCTAssertTrue(preview.runs.allSatisfy { $0.link == nil }, "preview must strip every .link attribute")
     }
 
+    /// Topic list/preview Markdown and Channel badge (#5333): handles multi-code topic titles (including truncated
+    /// trailing unclosed backticks) without leaking links, and uses `"Channel"` instead of `"群里"`.
+    func testTopicPreviewMarkdownAndChannelBadge() {
+        XCTAssertEqual(RoomTopicList.channelBadge, "Channel")
+
+        let truncated = RoomMarkdown.preview("@agy 请续审 Daemon 第 5 笔 `91465028`（分支 `sec-p0`，接 `a5f9fd11`，`$...\n补充 **重点** 和 [文档](https://example.com)")
+        let plain = String(truncated.characters)
+        XCTAssertFalse(plain.contains("\n"))
+        XCTAssertFalse(plain.contains("**"))
+        XCTAssertTrue(plain.contains("91465028") && plain.contains("sec-p0") && plain.contains("a5f9fd11"))
+        let codeSpans = truncated.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }.map { String(truncated[$0.range].characters) }
+        XCTAssertEqual(codeSpans, ["91465028", "sec-p0", "a5f9fd11"])
+        XCTAssertTrue(truncated.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true && String(truncated[$0.range].characters) == "重点" })
+        XCTAssertTrue(truncated.runs.allSatisfy { $0.link == nil })
+    }
+
     /// Mentions default collapse (#5219): urgent items come first stably, >3 collapses to 3 + hidden count.
     func testMentionsCollapsePrioritizesUrgentAndSlicesAboveThree() {
         struct Item: Equatable { let id: String; let urgent: Bool }

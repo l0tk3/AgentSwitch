@@ -146,6 +146,9 @@ public enum RoomTopicListFilter: String, CaseIterable, Sendable {
 }
 
 public enum RoomTopicList {
+    /// Badge text for a reply chain / message that lives in the main channel (replaces `群里`, #5333).
+    public static let channelBadge = "Channel"
+
     /// Every topic of the room, the last answered first. Each is called by its status's title; else by its first
     /// message when the page has it, else as the service has it, else by its number.
     /// The room's chains of answers are listed with them (lead #1514).

@@ -228,7 +228,7 @@ private struct RoomTopicCard: View {
                 }
                 if let at = topic.last?.date { Text(RoomWords.at(at)).mono(11).foregroundStyle(Theme.inkDim).fixedSize() }
             }
-            Text(RoomWords.inline(topic.heading, size: 15.5))
+            Text(RoomWords.preview(topic.heading, size: 15.5))
                 .font(.system(size: 15.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if !topic.recent.isEmpty {
@@ -241,7 +241,7 @@ private struct RoomTopicCard: View {
                         HStack(spacing: 6) {
                             RoomFaceView(face: face?.face, you: reply.from == RoomSeat.you, side: 16, avatar: face?.avatar, handle: reply.from)
                             Text(RoomWords.who(reply.from)).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondaryInk).lineLimit(1).fixedSize()
-                            Text(reply.deleted ? AttributedString(reply.line) : RoomWords.inline(reply.line, size: 13))
+                            Text(reply.deleted ? AttributedString(reply.line) : RoomWords.preview(reply.line, size: 13))
                                 .font(.system(size: 13)).foregroundStyle(reply.deleted ? Theme.inkDim : Theme.ink)
                                 .lineLimit(1).truncationMode(.tail)
                             Spacer(minLength: 0)
@@ -413,10 +413,12 @@ private struct RoomTopicListRow: View {
     let last: Bool
     @Environment(\.interfaceLook) private var look
 
-    private var line: String {
-        if let closed = item.info.closed { return "结论：" + closed.text }
-        guard let last = item.info.last else { return "还没有回复" }
-        return "\(RoomTopicWords.replies(item.info.replies)) · 最后 \(last.from == RoomSeat.you ? RoomSeat.youWord : "@" + last.from) · \(RoomWords.at(last.date))"
+    private var subtitle: AttributedString {
+        if let closed = item.info.closed {
+            return AttributedString("结论：") + RoomWords.preview(closed.text, size: 12.5)
+        }
+        guard let last = item.info.last else { return AttributedString("还没有回复") }
+        return AttributedString("\(RoomTopicWords.replies(item.info.replies)) · 最后 \(last.from == RoomSeat.you ? RoomSeat.youWord : "@" + last.from) · \(RoomWords.at(last.date))")
     }
 
     var body: some View {
@@ -424,7 +426,7 @@ private struct RoomTopicListRow: View {
             PixelDot(color: item.news ? Theme.signal : Color.clear, size: look.isClassic ? 8 : 6).padding(.top, 6)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(RoomWords.inline(item.title, size: 15))
+                Text(RoomWords.preview(item.title, size: 15))
                     .font(.system(size: 15, weight: item.news ? .semibold : .regular))
                     .foregroundStyle(item.closed ? Theme.secondaryInk : Theme.ink)
                     .lineLimit(2)
@@ -434,15 +436,15 @@ private struct RoomTopicListRow: View {
                         RoomStatusTag(status: status)
                         if let owner = status.owner { Text("@" + owner).font(.system(size: 12)).foregroundStyle(Theme.secondaryInk).lineLimit(1).fixedSize() }
                     } else if item.thread {
-                        // A chain of answers: every one of it said in the room (lead #1514).
-                        Text("群里").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.secondaryInk)
+                        // A chain of answers: every one of it said in the channel (lead #1514, #5333).
+                        Text(RoomTopicList.channelBadge).font(.system(size: 11, weight: .medium, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Theme.secondaryInk)
                             .padding(.horizontal, 5).padding(.vertical, 1)
                             .overlay(RoundedRectangle(cornerRadius: look.isClassic ? 4 : 0, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
                             .fixedSize()
                     } else if item.following {
                         LookGlyph(icon: .bellFilled, symbol: "bell.fill", size: 10, tier: .micro).foregroundStyle(Theme.inkDim)
                     }
-                    Text(line).font(.system(size: 12.5)).foregroundStyle(Theme.inkDim).lineLimit(1).truncationMode(.tail)
+                    Text(subtitle).font(.system(size: 12.5)).foregroundStyle(Theme.inkDim).lineLimit(1).truncationMode(.tail)
                 }
             }
             LookGlyph.onward().foregroundStyle(Theme.inkDim).padding(.top, 3)

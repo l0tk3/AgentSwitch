@@ -74,7 +74,7 @@ enum DemoRooms {
         ,{"seq":44,"from":"daemon","to":["you"],"text":"@you 顺序在 #35 定的，Tailscale 那条见话题里的 #41；#32 是接口。`#36` 是代码，#99 还没有。\\n```\\nlet first = #33\\n```","at":\(now - 30_000)}
         """
         let chainList = !chain ? "" : """
-        "threads":{"33":{"kind":"thread","replies":2,"last":{"seq":45,"from":"mac-app","at":\(now - 45_000)},"people":["you","mac-app"],"following":true,"title":"收到，卡片今天做完。先看一眼样子："}},
+        "threads":{"33":{"kind":"thread","replies":2,"last":{"seq":45,"from":"mac-app","at":\(now - 45_000)},"people":["you","mac-app"],"following":true,"title":"收到，**订阅卡片**今天做完，见 `GET /clash` 与 [设计稿](https://example.com)"}},
         """
         return decode("""
         {"room":{"id":"\(roomId)","name":"接口联调","topic":"让手机上的 Stash 和 Clash 拉到适配的配置","paused":\(paused),"createdAt":1,"createdBy":"you","lastSeq":43,"readSeq":35,"rounds":\(rounds),"roundsLimit":6\(ends)},
@@ -89,7 +89,7 @@ enum DemoRooms {
          "messages":[
           {"seq":31,"from":"you","to":["daemon"],"text":"@daemon 手机的订阅接口定了吗？","at":\(now - 86_400_000 - 600_000)},
           {"seq":32,"from":"daemon","to":["mac-app","ios-app"],"replyTo":31,"text":"接口定了：**`GET /clash` 多一个 `phone`**，里面是 `on`、`listening`、`links`、`problem`。@mac-app @ios-app 可以开始了。","at":\(now - 86_400_000 - 540_000),"task":1},
-          {"seq":33,"from":"mac-app","to":[],"text":"收到，卡片今天做完。先看一眼样子：","at":\(now - 1_500_000),"files":["\(folder)/shots/stash-profile.png"],"task":2},
+          {"seq":33,"from":"mac-app","to":[],"text":"收到，**订阅卡片**今天做完，见 `GET /clash` 与 [设计稿](https://example.com)：","at":\(now - 1_500_000),"files":["\(folder)/shots/stash-profile.png"],"task":2},
           {"seq":34,"from":"mac-app","to":["daemon"],"text":"@daemon `links` 里局域网和 Tailscale 的顺序固定吗？","at":\(now - 1_440_000),"task":2},
           {"seq":35,"from":"daemon","to":["mac-app"],"text":"固定，**局域网在前**。","at":\(now - 1_380_000),"task":1,"topic":34,"alsoRoom":true},
           {"seq":36,"from":"you","to":["web","gate","ios-app"],"text":"@web @gate @ios-app 文档里的地址也要跟着改","at":\(now - 900_000),"files":["/Users/me/Projects/AgentSwitch/docs/clash-v0.md","/Users/me/Projects/AgentSwitch/packages/daemon/src/clash/phone.ts"]},
@@ -97,11 +97,11 @@ enum DemoRooms {
           {"seq":38,"from":"daemon","to":["android","ios-app"],"relayed":true,"text":"@android @ios-app `PROCESS-NAME` 的规则手机上都去掉了，重新拉一次配置。","at":\(now - 300_000),"task":3},
           {"seq":39,"from":"daemon","to":["you"],"replyTo":34,"aside":true,"text":"@you 两个版本都用真的 mihomo 内核验过了：\\n| 客户端 | 内核 | 结果 |\\n|---|---|:--:|\\n| Stash | `mihomo 1.19` | **通过** |\\n| Clash Verge | `mihomo 1.18` | **通过** |\\n详见 [mihomo-check.md](https://example.com)。\\n规则页截图 ![规则页](out/rules-page.png)","at":\(now - 120_000),"files":["\(folder)/mihomo-check.md","\(folder)/shots/clash-rules.png"],"task":3}\(chainSaid)\(refsSaid)],
          "topics":{"34":{"replies":3,"last":{"seq":41,"from":"daemon","at":\(now - 120_000)},"people":["mac-app","daemon"],"followers":["mac-app","daemon"],"seen":35,"following":true,"answers":1,
-                         "recent":[{"seq":40,"from":"mac-app","text":"好。那 Tailscale 没开的时候，links 里就只有一条？","at":\(now - 300_000)},{"seq":41,"from":"daemon","text":"对，只有局域网那条。卡片上照有几条画几条就行。","at":\(now - 120_000)}]},
+                         "recent":[{"seq":40,"from":"mac-app","text":"好。那 Tailscale 没开的时候，`links` 里就只有一条？","at":\(now - 300_000)},{"seq":41,"from":"daemon","text":"对，只有**局域网**那条。卡片上照有几条画几条就行。","at":\(now - 120_000)}]},
                    "31":{"replies":2,"last":{"seq":43,"from":"you","at":\(now - 86_400_000 - 300_000)},"people":["you","daemon"],"followers":["you","daemon"],"seen":43,
-                         "closed":{"at":\(now - 86_400_000 - 200_000),"by":"you","text":"GET /clash 多一个 phone 字段，三端照这个做"}},
+                         "closed":{"at":\(now - 86_400_000 - 200_000),"by":"you","text":"`GET /clash` 多一个 **phone** 字段，三端照这个做"}},
                    "37":{"replies":1,"last":{"seq":42,"from":"ios-app","at":\(now - 240_000)},"people":["ios-app"],"followers":["ios-app"],"seen":35,"following":false,"title":"@you 订阅页的字段名还没定"},
-                   "12":{"replies":3,"last":{"seq":20,"from":"web","at":\(now - 80_000_000)},"people":["web","you"],"followers":["you","web"],"seen":20,"following":true,"title":"订阅地址要不要带上 token？"}},
+                   "12":{"replies":3,"last":{"seq":20,"from":"web","at":\(now - 80_000_000)},"people":["web","you"],"followers":["you","web"],"seen":20,"following":true,"title":"订阅地址要不要带上 `token`？见 **clash-v0** 与 [说明](https://example.com)"}},
          \(chainList)
          "receipts":{"36":{"web":"ended","gate":"queued"},"38":{"android":"queued","ios-app":"delivered"}},
          "reads":{"31":["daemon"],"36":["ios-app"],"38":["ios-app"]},

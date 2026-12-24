@@ -144,7 +144,7 @@ struct RoomTopicFoot: View {
                 HStack(spacing: 6) {
                     RoomFaceView(seat: detail.seat(reply.from), handle: reply.from, side: 16)
                     Text(RoomWords.who(reply.from)).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.secondaryInk).lineLimit(1).fixedSize()
-                    Text(reply.line).font(.system(size: 12.5)).foregroundStyle(reply.deleted ? Theme.inkDim : Theme.ink).lineLimit(1).truncationMode(.tail)
+                    Text(reply.deleted ? AttributedString(reply.line) : RoomWords.preview(reply.line, size: 12.5)).font(.system(size: 12.5)).foregroundStyle(reply.deleted ? Theme.inkDim : Theme.ink).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 0)
                 }
             }
@@ -206,7 +206,7 @@ struct RoomTopicClosedLine: View {
             HStack(spacing: 7) {
                 LookGlyph(glyph: "✓", symbol: "checkmark.circle.fill", size: 13, weight: .semibold).foregroundStyle(Theme.done)
                 RoomFaceView(seat: detail.seat(root.from), handle: root.from, side: 16)
-                Text(conclusion).font(.system(size: 13.5)).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
+                Text(RoomWords.preview(conclusion, size: 13.5)).font(.system(size: 13.5)).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
                 Spacer(minLength: 4)
                 Text("\(RoomTopicWords.replies(info.replies)) · 已结").font(.system(size: 11.5)).foregroundStyle(Theme.inkDim).fixedSize()
                 LookGlyph.onward().foregroundStyle(Theme.inkDim)
@@ -233,7 +233,7 @@ struct RoomFromTopicLine: View {
         Button(action: open) {
             HStack(spacing: 4) {
                 LookGlyph(icon: .arrowTurnDownRight, symbol: "arrow.turn.down.right", size: 10, weight: .semibold, tier: .micro)
-                Text("回复了话题「\(title)」").font(.system(size: 12)).lineLimit(1)
+                Text(AttributedString("回复了话题「") + RoomWords.preview(title, size: 12) + AttributedString("」")).font(.system(size: 12)).lineLimit(1)
             }
             .foregroundStyle(Theme.inkDim)
             .contentShape(Rectangle())
@@ -553,7 +553,7 @@ struct RoomTopicPage: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
-                    Text(RoomTopicWords.title(root, n: model.topic, detail: detail)).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                    Text(RoomWords.preview(RoomTopicWords.title(root, n: model.topic, detail: detail), size: 15)).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
                     Text("话题 · " + RoomTopicWords.replies(model.loaded ? max(model.thread.count - 1, 0) : info?.replies ?? detail?.threads[model.topic]?.replies ?? 0)).font(.system(size: 11)).foregroundStyle(Theme.inkDim)
                 }
             }
@@ -700,7 +700,7 @@ struct RoomTopicPage: View {
             if let closed = info?.closed {
                 HStack(spacing: 6) {
                     LookGlyph(glyph: "✓", symbol: "checkmark.circle.fill", size: 12, weight: .semibold).foregroundStyle(Theme.done)
-                    Text("已结：" + closed.text).font(.system(size: 13)).foregroundStyle(Theme.secondaryInk).lineLimit(2)
+                    Text(AttributedString("已结：") + RoomWords.preview(closed.text, size: 13)).font(.system(size: 13)).foregroundStyle(Theme.secondaryInk).lineLimit(2)
                     Spacer(minLength: 4)
                     Button("重新打开") { reopen() }.font(.system(size: 13)).tint(Theme.signal).disabled(!model.writable)
                 }
