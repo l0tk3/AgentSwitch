@@ -327,6 +327,81 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(run({ AGENTSWITCH_TERMINAL_HELD: "1" }, "Stop").stdout.toString()).toBe("");
     expect(run({}, "PreToolUse").stdout.toString()).toBe("");
   });
+
+  // User #5358: long-running agy terminals outlive daemon updates whose holder ring buffer rolled past startup ?25l.
+  it("persists cursorHidden, sgrMouse, and kitty across restarts even after the ring buffer rolls past startup (#5358)", async () => {
+    const smallRing = { ...holding, ringBytes: 4096 };
+    const script = "printf '\\033[?25l\\033[?1006h\\033[>1u'; i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; echo rolled-ready; read x; printf '\\033[?25h'; echo cursor-shown; read y";
+    const a = host(shLauncher(script), { holding: smallRing });
+    const info = await a.spawn({ harness: "agy", cwd: tmpdir(), cols: 80, rows: 20 });
+    const seen: TerminalEvent[] = [];
+    a.subscribe(info.id, null, (e) => seen.push(e));
+    await until(() => text(seen).includes("rolled-ready"));
+    await until(() => a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys);
+
+    a.closeAll();
+    const metaPath = join(dir, info.id, "meta.json");
+    const saved = JSON.parse(readFileSync(metaPath, "utf8")) as { cursorHidden?: boolean; sgrMouse?: boolean; kitty?: number[] };
+    expect(saved).toMatchObject({ cursorHidden: true, sgrMouse: true, kitty: [1] });
+
+    // Restore after ring rollover: snapshot must still hide cursor and restore SGR mouse + kitty flags.
+    const b = host(shLauncher("unused"), { holding: smallRing });
+    expect(await b.restore()).toBe(1);
+    const snapB = () => { const got: TerminalEvent[] = []; b.subscribe(info.id, null, (e) => got.push(e)); return text(got); };
+    await until(() => snapB().includes("rolled-ready"));
+    expect(snapB()).toContain("\x1b[?25l");
+    expect(snapB()).not.toContain("\x1b[?25h");
+    expect(snapB()).toContain("\x1b[?1006h");
+    expect(snapB()).toContain("\x1b[>1u");
+    expect(b.keyContext(info.id)).toMatchObject({ sgrMouse: true, kittyKeys: true });
+
+    // Simulate legacy pre-1.5.38 agy meta.json lacking cursorHidden: defaults hidden until program shows cursor again.
+    b.closeAll();
+    const { cursorHidden: _drop, ...legacy } = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    writeFileSync(metaPath, JSON.stringify(legacy));
+    const c = host(shLauncher("unused"), { holding: smallRing });
+    expect(await c.restore()).toBe(1);
+    const afterC: TerminalEvent[] = [];
+    c.subscribe(info.id, null, (e) => afterC.push(e));
+    await until(() => text(afterC).includes("rolled-ready"));
+    const snapC = () => { const got: TerminalEvent[] = []; c.subscribe(info.id, null, (e) => got.push(e)); return text(got); };
+    expect(snapC()).toContain("\x1b[?25l");
+    expect(snapC()).not.toContain("\x1b[?25h");
+
+    // Once program explicitly shows cursor again (?25h), persisted cursorHidden: false is honored on subsequent restart.
+    c.write(info.id, "go\r");
+    await until(() => text(afterC).includes("cursor-shown"));
+    c.closeAll();
+    const savedShown = JSON.parse(readFileSync(metaPath, "utf8")) as { cursorHidden?: boolean };
+    expect(savedShown.cursorHidden).toBe(false);
+    const d = host(shLauncher("unused"), { holding: smallRing });
+    expect(await d.restore()).toBe(1);
+    const snapD = () => { const got: TerminalEvent[] = []; d.subscribe(info.id, null, (e) => got.push(e)); return text(got); };
+    await until(() => snapD().includes("cursor-shown"));
+    expect(snapD()).toContain("\x1b[?25h");
+    expect(snapD()).not.toContain("\x1b[?25l");
+  });
+
+  it("does not double-push the kitty keyboard stack when the ring buffer has not rolled over (#5358)", async () => {
+    const script = "printf '\\033[>1u'; echo kitty-pushed; read x; printf '\\033[<1u'; echo kitty-popped; read y";
+    const a = host(shLauncher(script));
+    const info = await a.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
+    const seen: TerminalEvent[] = [];
+    a.subscribe(info.id, null, (e) => seen.push(e));
+    await until(() => text(seen).includes("kitty-pushed") && a.keyContext(info.id).kittyKeys);
+    a.closeAll();
+
+    const b = host(shLauncher("unused"));
+    expect(await b.restore()).toBe(1);
+    const after: TerminalEvent[] = [];
+    b.subscribe(info.id, null, (e) => after.push(e));
+    await until(() => text(after).includes("kitty-pushed") && b.keyContext(info.id).kittyKeys);
+    // A single pop must clear kittyKeys (proving replay did not push a duplicate frame on top of persisted kitty).
+    b.write(info.id, "pop\r");
+    await until(() => text(after).includes("kitty-popped"));
+    await until(() => !b.keyContext(info.id).kittyKeys);
+    expect(b.keyContext(info.id).kittyKeys).toBe(false);
+  });
 });
 
 describe.skipIf(!compiler)("the holder's own door", () => {

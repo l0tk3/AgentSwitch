@@ -560,6 +560,11 @@ export type KeptTerminal = {
   readonly given: { readonly proxy?: string; readonly apiBaseUrl?: string; readonly browser?: { readonly session: string; readonly token: string; readonly key?: string } };
   readonly hold: HoldPlace;
   readonly companion: Record<string, unknown> | null;
+  /** Emulator modes outside xterm's serializer (DECTCEM 25, SGR mouse 1006, kitty keyboard stack): persisted so a
+   *  long-running held terminal whose ring buffer rolled past startup restores them cleanly (user #5358). */
+  readonly cursorHidden?: boolean;
+  readonly sgrMouse?: boolean;
+  readonly kitty?: readonly number[];
 };
 
 export class TerminalError extends Error {
@@ -1512,6 +1517,8 @@ class Session {
   cursorHidden = false;
   /** The kitty keyboard protocol's flags, the current ones last. */
   kitty: number[] = [];
+  modePersistTimer: NodeJS.Timeout | null = null;
+  onModeChange: (() => void) | null = null;
   heldTimer: NodeJS.Timeout | null = null;
 
   constructor(readonly id: string, readonly harness: TerminalHarness, readonly cwd: string, readonly model: string | null, readonly mode: PermissionMode, readonly hookToken: string,
@@ -1525,25 +1532,34 @@ class Session {
     // blink a cursor the program hid (agy hides it from its start and draws its own; user #3763).
     const sgr = (on: boolean) => (params: (number | number[])[]) => {
       const has = (n: number) => params.some((p) => p === n || (Array.isArray(p) && p.includes(n)));
-      if (has(1006)) this.sgrMouse = on;
-      if (has(25)) this.cursorHidden = !on;
+      let changed = false;
+      if (has(1006) && this.sgrMouse !== on) { this.sgrMouse = on; changed = true; }
+      if (has(25) && this.cursorHidden !== !on) { this.cursorHidden = !on; changed = true; }
+      if (changed) this.onModeChange?.();
       return false;   // the terminal still handles the sequence itself
     };
     this.term.parser.registerCsiHandler({ prefix: "?", final: "h" }, sgr(true));
     this.term.parser.registerCsiHandler({ prefix: "?", final: "l" }, sgr(false));
     // A full reset (RIS, `ESC c`) or a soft one (DECSTR, `CSI ! p`) shows the cursor again.
-    const shown = () => { this.cursorHidden = false; return false; };
+    const shown = () => { if (this.cursorHidden) { this.cursorHidden = false; this.onModeChange?.(); } return false; };
     this.term.parser.registerEscHandler({ final: "c" }, shown);
     this.term.parser.registerCsiHandler({ intermediates: "!", final: "p" }, shown);
     // The kitty keyboard protocol's flags, a stack the program pushes (`CSI > f u`), pops (`CSI < n u`) and sets
     // (`CSI = f ; m u`). Its query (`CSI ? u`) goes unanswered: xterm encodes no other key that way, so Claude Code,
     // which asks first, keeps the legacy keys.
     const num = (p: number | number[] | undefined, d: number): number => (typeof p === "number" ? p : d);
-    this.term.parser.registerCsiHandler({ prefix: ">", final: "u" }, (params) => { this.kitty.push(num(params[0], 0)); return true; });
-    this.term.parser.registerCsiHandler({ prefix: "<", final: "u" }, (params) => { this.kitty.splice(-Math.max(1, num(params[0], 1))); return true; });
+    this.term.parser.registerCsiHandler({ prefix: ">", final: "u" }, (params) => { this.kitty.push(num(params[0], 0)); this.onModeChange?.(); return true; });
+    this.term.parser.registerCsiHandler({ prefix: "<", final: "u" }, (params) => {
+      const before = this.kitty.length;
+      this.kitty.splice(-Math.max(1, num(params[0], 1)));
+      if (this.kitty.length !== before) this.onModeChange?.();
+      return true;
+    });
     this.term.parser.registerCsiHandler({ prefix: "=", final: "u" }, (params) => {
+      const prev = this.kitty.join(",");
       const flags = num(params[0], 0), mode = num(params[1], 1), top = this.kitty.pop() ?? 0;
       this.kitty.push(mode === 1 ? flags : mode === 2 ? top | flags : top & ~flags);
+      if (this.kitty.join(",") !== prev) this.onModeChange?.();
       return true;
     });
     this.title = "";
@@ -1714,6 +1730,7 @@ export class TerminalHost {
   /** The program's output and end go to the terminal; its companion reports. */
   private wire(s: Session, proc: Pty): void {
     s.proc = proc;
+    s.onModeChange = () => this.scheduleModePersist(s);
     proc.onData((data) => this.receive(s, data));
     proc.onExit(({ exitCode }) => this.exited(s, exitCode));
     proc.onLost?.((replaced) => this.lost(s, replaced));
@@ -1752,15 +1769,28 @@ export class TerminalHost {
     });
   }
 
+  /** Debounces meta.json writes when terminal modes (`?25l`/`?1006h`/kitty) flip, avoiding disk churn during TUI redraws. */
+  private scheduleModePersist(s: Session): void {
+    if (!this.opts.hold || !s.hold || s.modePersistTimer || s.status === "exited") return;
+    s.modePersistTimer = setTimeout(() => {
+      s.modePersistTimer = null;
+      if (this.sessions.get(s.id) === s && s.status !== "exited") this.persist(s);
+    }, 2000).unref();
+  }
+
   /** A held terminal's `meta.json`, written again (0600: its hook token is in it). Nothing for one that is not held. */
   private persist(s: Session): void {
     const hold = this.opts.hold;
     if (!hold || !s.hold) return;
+    if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
     const kept: KeptTerminal = {
       v: 1, id: s.id, harness: s.harness, cwd: s.cwd, model: s.model, mode: s.mode, hookToken: s.hookToken, createdAt: s.createdAt,
       cols: s.cols, rows: s.rows, hooks: s.hooks, ...(s.acp ? { acp: true } : {}), program: s.program, programPrint: s.programPrint, effort: s.effort, modelNow: s.modelNow, modelBefore: s.modelBefore, configDir: s.configDir, customName: s.customName, givenName: s.givenName,
       resumedFrom: s.resumedFrom, forked: s.forked, ...(s.attachedBg ? { attachedBg: true } : {}), agentSessionId: s.agentSessionId, ownSessionId: s.ownSessionId, sessionByHook: s.sessionByHook,
       profile: s.profile, browserKey: s.browserKey, given: s.given, hold: s.hold, companion: s.companion?.keep?.() ?? null,
+      cursorHidden: s.cursorHidden,
+      ...(s.sgrMouse ? { sgrMouse: true } : {}),
+      ...(s.kitty.length ? { kitty: [...s.kitty] } : {}),
     };
     const file = join(hold.dir, s.id, "meta.json");
     try {
@@ -1836,6 +1866,14 @@ export class TerminalHost {
     if (s.agentSessionId && s.customName) this.opts.onRename?.(s.harness, s.agentSessionId, s.customName);
     this.said(s);
     if (kept.companion && hold.companion) s.companion = hold.companion(kept.harness, kept.companion, kept);
+    // Restore emulator modes tracked outside xterm's serializer before replaying the holder's ring buffer (#5358):
+    // idempotent flags always (with legacy pre-1.5.38 agy meta.json defaulting cursorHidden = true since agy hides
+    // the hardware cursor once at startup, #3763); kitty is a stack, so restore only when byte 0 already rolled out.
+    s.cursorHidden = kept.cursorHidden !== undefined ? Boolean(kept.cursorHidden) : kept.harness === "agy";
+    s.sgrMouse = kept.sgrMouse === true;
+    if (held.firstOffset > 0 && Array.isArray(kept.kitty)) {
+      s.kitty = kept.kitty.filter((n): n is number => typeof n === "number" && Number.isFinite(n)).slice(-32);
+    }
     this.sessions.set(kept.id, s);
     this.wire(s, held);
     // The holder sends what it kept; once that is in, the program draws its screen whole again.
@@ -3062,6 +3100,7 @@ export class TerminalHost {
     s.listeners.clear();
     this.sessions.delete(id);
     if (s.idleTimer) clearTimeout(s.idleTimer);
+    if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
     this.stopRelay(s, true);
     this.stopAutoRetry(s, true);
     s.term.dispose();
@@ -3088,7 +3127,8 @@ export class TerminalHost {
         this.persist(s);
         s.companion?.detach?.();
         for (const pid of [...s.pending.keys()]) this.settle(s, pid, null);
-        for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer]) if (t) clearTimeout(t);
+        for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer]) if (t) clearTimeout(t);
+        s.modePersistTimer = null;
         this.stopRelay(s, true);
         this.stopAutoRetry(s, true);
         s.proc.detach();
@@ -3174,7 +3214,8 @@ export class TerminalHost {
    *  holder gone and forgets it), its companion's server is let go of, not stopped, and no failed turn is noted. */
   private lost(s: Session, replaced: boolean): void {
     console.error(`terminals: ${s.id} ${replaced ? "was taken up by a newer daemon" : "lost its holder"}; let go of here`);
-    for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer]) if (t) clearTimeout(t);
+    for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer]) if (t) clearTimeout(t);
+    s.modePersistTimer = null;
     this.stopRelay(s, true);
     this.stopAutoRetry(s, true);
     if (s.held) { const rest = s.held; s.held = ""; this.output(s, rest); }
@@ -3193,6 +3234,7 @@ export class TerminalHost {
     if (s.held) { const rest = s.held; s.held = ""; this.output(s, rest); }
     if (s.killTimer) clearTimeout(s.killTimer);
     if (s.idleTimer) clearTimeout(s.idleTimer);
+    if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
     s.exitCode = code;
     // Ending on an error by itself is a failed turn; one the service ended (close, quit) is not.
     if (code !== 0 && !s.killTimer) {

@@ -90,6 +90,8 @@ export class HeldPty {
   version = HOLD_VERSION;
   /** The next output offset expected: where a later daemon would ask to be sent from. */
   next = 0;
+  /** Earliest output offset still kept in the holder's ring buffer (`> 0` once startup bytes rolled out). */
+  firstOffset = 0;
   /** Where the holder's output stood when this end connected: what is behind it was replayed. */
   caughtUpAt = 0;
   private readonly decoder = new StringDecoder("utf8");
@@ -233,6 +235,7 @@ export function attachHeld(place: HoldPlace, from = 0): Promise<HeldPty> {
           clearTimeout(timer);
           pty.version = p.readUInt16BE(0);
           pty.pid = p.readInt32BE(2);
+          pty.firstOffset = Number(p.readBigUInt64BE(10));
           pty.caughtUpAt = Number(p.readBigUInt64BE(18));
           resolve(pty);
           continue;
