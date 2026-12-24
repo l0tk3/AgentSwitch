@@ -46,7 +46,8 @@ final class ClashIntegrationTests: XCTestCase {
         let none = try view(#""found":true,"running":true,"tun":false,"active":false,"upToDate":false"#, source: false).todo
         XCTAssertEqual(none.count, 2)
         XCTAssertTrue(none[0].contains("订阅") && none[1].contains("TUN"))
-        XCTAssertEqual(try view(#""found":true,"running":true,"tun":true,"active":false,"upToDate":false"#).todo, ["在 Clash Verge 里添加并切换到 AgentSwitch 订阅。"])
+        XCTAssertEqual(try view(#""found":true,"running":true,"tun":true,"active":false,"upToDate":false"#).todo, ["在 Clash 客户端 里添加并切换到 AgentSwitch 订阅。"])
+        XCTAssertEqual(try view(#""found":true,"running":true,"tun":true,"client":"Mihomo Party","active":false,"upToDate":false"#).todo, ["在 Mihomo Party 里添加并切换到 AgentSwitch 订阅。"])
         XCTAssertTrue(try view(#""found":true,"running":true,"tun":true,"active":true,"upToDate":false"#).todo[0].contains("更新一次"))
         // With `applyNow` on and the core refusing what it was given: what the core said, not "wait for Clash Verge".
         XCTAssertEqual(try view(#""found":true,"running":true,"tun":true,"active":true,"upToDate":false,"applyProblem":"proxy [Nope] not found""#).todo, ["内核没有接受新的订阅：proxy [Nope] not found"])
@@ -218,5 +219,83 @@ final class ClashIntegrationTests: XCTestCase {
         XCTAssertEqual(servicesOnly.proxyGroupCount, 5)
         XCTAssertEqual(ClashService.allCases.map { servicesOnly.expandsServiceByDefault($0) }, [true, false, false, false])
         XCTAssertFalse(servicesOnly.expandsSelectorByDefault(servicesOnly.selectorGroups[0]))
+    }
+
+    /// v1.5.36: decode optional `client`/`controller` with legacy daemon fallback, `POST /clash/tun`, and
+    /// `PUT /clash/controller` (preserving, setting, or clearing secret; resetting to auto-discovery).
+    func testClientControllerDecodeAndTunAndControllerEndpoints() async throws {
+        let base = #""found":true,"running":true,"version":"v1.19.31","tun":true,"active":true,"upToDate":true"#
+        let legacy = try view(base)
+        XCTAssertNil(legacy.client)
+        XCTAssertNil(legacy.controller)
+        XCTAssertEqual(legacy.clientDisplayName, "Clash Core")
+
+        let modern = try view(base + #","client":"Mihomo Party","controller":{"custom":true,"address":"http://127.0.0.1:9090","hasSecret":true}"#)
+        XCTAssertEqual(modern.client, "Mihomo Party")
+        XCTAssertEqual(modern.clientDisplayName, "Mihomo Party")
+        XCTAssertEqual(modern.controller, ClashControllerInfo(custom: true, address: "http://127.0.0.1:9090", hasSecret: true))
+
+        // Proxy group tabs order: Manual -> AI services -> live Selector groups
+        let withTabs = try view(base + #","manual":{"live":true,"now":"A","autoNow":"A","auto":"Auto","members":["Auto","A"]},"groups":[{"name":"Streaming","now":"B","members":["B"]}]"#)
+        XCTAssertEqual(withTabs.proxyGroupTabs, [.manual, .service(.claude), .service(.openai), .service(.grok), .service(.agy), .selector("Streaming")])
+
+        // Delay tone thresholds & loopback controller validation
+        XCTAssertEqual(ClashText.delayTone(nil), .none)
+        XCTAssertEqual(ClashText.delayTone(.some(180)), .good)
+        XCTAssertEqual(ClashText.delayTone(.some(320)), .warn)
+        XCTAssertEqual(ClashText.delayTone(.some(520)), .bad)
+        XCTAssertEqual(ClashText.delayTone(.some(nil)), .bad)
+
+        XCTAssertNil(ClashText.validateLoopbackAddress(""))
+        XCTAssertNil(ClashText.validateLoopbackAddress("http://127.0.0.1:9090"))
+        XCTAssertNil(ClashText.validateLoopbackAddress("http://localhost:9097"))
+        XCTAssertNil(ClashText.validateLoopbackAddress("http://[::1]:9090"))
+        XCTAssertNotNil(ClashText.validateLoopbackAddress("https://127.0.0.1:9090"))
+        XCTAssertNotNil(ClashText.validateLoopbackAddress("http://192.168.1.2:9090"))
+        XCTAssertNotNil(ClashText.validateLoopbackAddress("/tmp/verge-mihomo.sock"))
+        XCTAssertNotNil(ClashText.validateLoopbackAddress("http://127.0.0.1:9090/extra"))
+
+        // Endpoint payloads for POST /clash/tun and PUT /clash/controller (local + remote node)
+        let replyJSON = """
+        {\(base),"client":"Custom","controller":{"custom":true,"address":"http://127.0.0.1:9090","hasSecret":true},
+         "source":null,"nodes":["A"],"profiles":[],
+         "dns":{"on":false,"custom":false,"overridden":false},
+         "settings":{"claude":{"nodes":[]},"openai":{"nodes":[]},"direct":[],"autoUpdateHours":24,"renameDefault":false,"dns":{"on":false,"text":null},
+                     "templates":{"domestic":{"on":false,"rules":null},"block":{"on":false,"rules":null}}},
+         "templates":{"domestic":{"on":false,"custom":false,"count":0},"block":{"on":false,"custom":false,"count":0}},"defaultGroup":null,
+         "services":{"claude":{"group":"Claude","auto":"Claude自动选择","live":false,"now":null,"autoNow":null,"missing":[]},
+                     "openai":{"group":"OpenAI","auto":"OpenAI自动选择","live":false,"now":null,"autoNow":null,"missing":[]}},
+         "install":"clash://install-config?url=x","fetchedAt":null}
+        """
+        let transport = StubTransport { _ in (200, replyJSON) }
+        let local = DaemonClient(port: 4711, transport: transport)
+        let remote = local.onNode("mini")
+
+        _ = try await local.setClashTun(false)
+        _ = try await remote.setClashTun(true)
+        _ = try await local.setClashController(address: "http://127.0.0.1:9090") // preserve secret
+        _ = try await local.setClashController(address: "http://127.0.0.1:9090", secret: .some("my-secret"))
+        _ = try await local.setClashController(address: "http://127.0.0.1:9090", secret: .some(nil)) // clear secret
+        _ = try await remote.setClashController(address: nil) // reset to auto
+
+        XCTAssertEqual(transport.requests.map { "\($0.httpMethod ?? "") \($0.url!.path)" }, [
+            "POST /clash/tun",
+            "POST /nodes/mini/clash/tun",
+            "PUT /clash/controller",
+            "PUT /clash/controller",
+            "PUT /clash/controller",
+            "PUT /nodes/mini/clash/controller",
+        ])
+
+        let bodies = try transport.requests.map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap($0.httpBody)) as? [String: Any])
+        }
+        XCTAssertEqual(bodies[0]["on"] as? Bool, false)
+        XCTAssertEqual(bodies[1]["on"] as? Bool, true)
+        XCTAssertEqual(bodies[2]["address"] as? String, "http://127.0.0.1:9090")
+        XCTAssertNil(bodies[2]["secret"], "omitting secret must not include key in JSON")
+        XCTAssertEqual(bodies[3]["secret"] as? String, "my-secret")
+        XCTAssertTrue(bodies[4]["secret"] is NSNull, "explicit .some(nil) must serialize secret as JSON null")
+        XCTAssertTrue(bodies[5]["address"] is NSNull, "resetting to auto must serialize address as JSON null")
     }
 }

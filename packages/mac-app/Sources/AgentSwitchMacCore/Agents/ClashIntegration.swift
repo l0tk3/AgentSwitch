@@ -3,9 +3,11 @@ import Foundation
 /// Clash Integration (docs/clash-v0.md §7): the subscription AgentSwitch works from, the nodes chosen for Claude and
 /// for OpenAI in their order, the addresses that go direct — and what the service found of Clash Verge and of the
 /// core it runs: whether it is on AgentSwitch's subscription, and what each service's group uses now.
-public enum ClashService: String, CaseIterable, Sendable {
+public enum ClashService: String, CaseIterable, Sendable, Identifiable {
     /// `grok`, `agy` (2026-11-26, user #508): Grok Build and the Antigravity CLI have rules of their own.
     case claude, openai, grok, agy
+
+    public var id: String { rawValue }
 
     public var title: String {
         switch self {
@@ -379,12 +381,49 @@ public struct ClashPhone: Decodable, Equatable, Sendable {
     public let problem: String?
 }
 
+/// Current Clash / Mihomo controller connection summary (v1.5.36). Never carries any secret.
+public struct ClashControllerInfo: Decodable, Equatable, Sendable {
+    public let custom: Bool
+    public let address: String?
+    public let hasSecret: Bool
+
+    public init(custom: Bool, address: String?, hasSecret: Bool) {
+        self.custom = custom
+        self.address = address
+        self.hasSecret = hasSecret
+    }
+}
+
+/// One selectable tab in the Option B v2 horizontal Proxy Groups strip (v1.5.36).
+public enum ClashGroupTab: Hashable, Identifiable, Sendable {
+    case manual
+    case service(ClashService)
+    case selector(String)
+
+    public var id: String {
+        switch self {
+        case .manual: "manual"
+        case .service(let service): "service:\(service.rawValue)"
+        case .selector(let name): "selector:\(name)"
+        }
+    }
+}
+
+/// Color bucket for node latency badges in the Proxy Groups grid (v1.5.36).
+public enum ClashDelayTone: Equatable, Sendable {
+    case none, good, warn, bad
+}
+
 public struct ClashView: Decodable, Equatable, Sendable {
-    /// Clash Verge is on this Mac; its core answers.
+    /// A Clash / Mihomo client or controller is found on this Mac; its core answers.
     public let found: Bool
     public let running: Bool
     public let version: String?
     public let tun: Bool?
+    /// Detected/connected Clash client name (e.g. "Clash Verge", "Mihomo Party", "FlClash", "Custom"); nil when stopped or from older daemon.
+    public let client: String?
+    /// Current controller connection summary; nil from older daemon.
+    public let controller: ClashControllerInfo?
     public let source: ClashSource?
     /// Every node that can be used, by name.
     public let nodes: [String]
@@ -430,6 +469,21 @@ public struct ClashView: Decodable, Equatable, Sendable {
         (source != nil && manual != nil ? 1 : 0) + (source != nil ? ClashService.allCases.count : 0) + selectorGroups.count
     }
 
+    /// Ordered tabs for the Option B v2 horizontal Proxy Groups strip: Manual -> AI services -> live Selector groups.
+    public var proxyGroupTabs: [ClashGroupTab] {
+        var tabs: [ClashGroupTab] = []
+        if source != nil, manual != nil { tabs.append(.manual) }
+        if source != nil { tabs.append(contentsOf: ClashService.allCases.map { .service($0) }) }
+        tabs.append(contentsOf: selectorGroups.map { .selector($0.name) })
+        return tabs
+    }
+
+    /// Human-readable client label with backward-compatible fallback for older daemons.
+    public var clientDisplayName: String {
+        if let client, !client.isEmpty { return client }
+        return "Clash Core"
+    }
+
     /// Whether AgentSwitch's `Manual` card starts expanded (it is always the first card when present).
     public func expandsManualByDefault() -> Bool { source != nil && manual != nil }
 
@@ -473,16 +527,17 @@ public struct ClashView: Decodable, Equatable, Sendable {
 
     /// What is still to do, in order; empty when nothing is.
     public var todo: [String] {
-        guard found else { return ["这台 Mac 上没有找到 Clash Verge。"] }
-        guard running else { return ["Clash Verge 没有在运行：打开它。"] }
+        let name = client.flatMap { $0.isEmpty ? nil : $0 } ?? "Clash 客户端"
+        guard found else { return ["这台 Mac 上没有找到可用的 Clash 客户端或内核控制器。"] }
+        guard running else { return ["\(name) 没有在运行：打开它，或在 Diagnostics 中配置自定义本机控制器。"] }
         var steps: [String] = []
         if source == nil { steps.append("先添加一份订阅：一条链接、一个文件，或者从 Clash Verge 导入。") }
-        else if !active { steps.append("在 Clash Verge 里添加并切换到 AgentSwitch 订阅。") }
+        else if !active { steps.append("在 \(name) 里添加并切换到 AgentSwitch 订阅。") }
         else if !upToDate {
             if let applyProblem { steps.append("内核没有接受新的订阅：\(applyProblem)") }
-            else { steps.append("订阅有改动，Clash Verge 还没有取到：在那里更新一次 AgentSwitch 订阅，或者等它每小时自己来取。") }
+            else { steps.append("订阅有改动，\(name) 还没有取到：在那里更新一次 AgentSwitch 订阅，或者开启 Apply Changes at Once。") }
         }
-        if tun == false { steps.append("打开 Clash Verge 的 TUN 模式。") }
+        if tun == false { steps.append("打开 \(name) 的 TUN 模式。") }
         return steps
     }
 }
@@ -529,6 +584,35 @@ public enum ClashText {
     public static func delay(_ tried: Int??) -> String {
         guard let tried else { return "" }
         return tried.map { "\($0) ms" } ?? "Timeout"
+    }
+
+    /// Color tone for a node latency value: green `< 250ms`, amber `250..<500ms`, red `>= 500ms` or timeout.
+    public static func delayTone(_ tried: Int??) -> ClashDelayTone {
+        guard let tried else { return .none }
+        guard let ms = tried else { return .bad }
+        if ms < 250 { return .good }
+        if ms < 500 { return .warn }
+        return .bad
+    }
+
+    /// Client-side pre-check for custom loopback HTTP controller URLs (`PUT /clash/controller`).
+    /// Empty string is valid (clears custom override); returns an error message when invalid, or nil when valid.
+    public static func validateLoopbackAddress(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "http",
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              components.path.isEmpty || components.path == "/",
+              let host = components.host?.lowercased(),
+              ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host),
+              let port = components.port, (1...65535).contains(port) else {
+            return "Only loopback HTTP URLs are allowed (e.g. http://127.0.0.1:9090)."
+        }
+        return nil
     }
 
     /// `12.3 / 100 GB`, and when it ends if that is said.
@@ -662,6 +746,22 @@ extension DaemonClient {
         if let on { body["on"] = on }
         if renew { body["renew"] = true }
         return try decode(ClashView.self, try await call("POST", "/clash/phone", body: try JSONSerialization.data(withJSONObject: body), timeout: 20))
+    }
+
+    /// Live-toggles TUN mode in the running Mihomo core (`POST /clash/tun`, v1.5.36).
+    public func setClashTun(_ on: Bool) async throws -> ClashView {
+        try decode(ClashView.self, try await call("POST", "/clash/tun", body: try JSONSerialization.data(withJSONObject: ["on": on]), timeout: 20))
+    }
+
+    /// Configures or clears a custom loopback HTTP controller override (`PUT /clash/controller`, v1.5.36).
+    /// Pass `address: nil` (or `""`) to reset to auto-discovery; pass `secret: nil` (outer nil) to keep the saved
+    /// secret, `.some(nil)` or `.some("")` to clear it, or `.some("...")` to replace it.
+    public func setClashController(address: String?, secret: String?? = nil) async throws -> ClashView {
+        var body: [String: Any] = ["address": address ?? NSNull()]
+        if let secret {
+            body["secret"] = secret ?? NSNull()
+        }
+        return try decode(ClashView.self, try await call("PUT", "/clash/controller", body: try JSONSerialization.data(withJSONObject: body), timeout: 20))
     }
 
     /// How long every node takes to answer, in ms (nil: no answer), whatever it is used for.

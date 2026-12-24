@@ -2,17 +2,15 @@ import AgentSwitchMacCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The main window's Clash page (docs/clash-v0.md §6; 2026-10-08, user: 可以不在设置里吗，弄成浏览器 terminal dispatch并列的):
-/// a column of its own on the page's ground, looked at again only while the page is the one shown. Since 2026-11-11 the
-/// page is drawn in the app's own inks on its own ground, light or dark with the system — a system form on black
-/// before (user: 这个页面应该换成和主题色一样的颜色).
+/// The main window's Clash page (docs/clash-v0.md §6, redesigned Option B v2 in v1.5.36):
+/// streamlined 6-item sidebar with live TUN Mode toggle + focused right-side Proxy Groups / Settings panes.
 struct ClashPage: View {
     let state: MainWindowState
     /// A made-up Clash for the design preview: shown as it is, the service never asked.
     var demo: ClashView?
 
     var body: some View {
-        // On another node the page is that node's Clash (docs/mesh-v0.md §5.2; 2026-10-11, user: 我希望远程mac上我也能管理它的clash).
+        // On another node the page is that node's Clash (docs/mesh-v0.md §5.2).
         ClashIntegrationView(shown: demo == nil && state.page == .clash && state.windowVisible, demo: demo, node: state.nodeId)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Look.ground)
@@ -28,36 +26,77 @@ extension EnvironmentValues {
     }
 }
 
+/// The 6 clean navigation sections of the v1.5.36 Clash sidebar (Option B v2).
+enum ClashSection: String, CaseIterable, Identifiable, Sendable {
+    case proxyGroups
+    case nodes
+    case diagnostics
+    case subscriptions
+    case rules
+    case phones
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .proxyGroups: "Proxy Groups"
+        case .nodes: "All Nodes"
+        case .diagnostics: "Diagnostics"
+        case .subscriptions: "Subscriptions"
+        case .rules: "Routing & Rules"
+        case .phones: "Phones"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .proxyGroups: "arrow.left.arrow.right"
+        case .nodes: "circle.grid.2x2"
+        case .diagnostics: "checkmark.shield"
+        case .subscriptions: "arrow.triangle.2.circlepath"
+        case .rules: "slider.horizontal.3"
+        case .phones: "iphone"
+        }
+    }
+
+    var pixelIcon: PixelIcon {
+        switch self {
+        case .proxyGroups: .clash
+        case .nodes: .list
+        case .diagnostics: .check
+        case .subscriptions: .refresh
+        case .rules: .settingsNetwork
+        case .phones: .settingsPairing
+        }
+    }
+
+    static let routing: [ClashSection] = [.proxyGroups, .nodes, .diagnostics]
+    static let settings: [ClashSection] = [.subscriptions, .rules, .phones]
+}
+
 /// What the page's parts ask for; each is one call to the service, and what it answers is shown.
 struct ClashActions {
     var save: (ClashSettings) -> Void = { _ in }
     var useLink: (String) -> Void = { _ in }
     var chooseFile: () -> Void = {}
     var importFrom: (String) -> Void = { _ in }
-    /// A subscription, by its id ("": the only one of a service that knows of one), is fetched again, removed,
-    /// renamed, given another interval.
     var update: (String) -> Void = { _ in }
     var remove: (String) -> Void = { _ in }
     var rename: (String, String) -> Void = { _, _ in }
     var setHours: (String, Int) -> Void = { _, _ in }
-    /// A node is left out of everything, or is back; every node is tried.
     var setNodeOff: (String, Bool) -> Void = { _, _ in }
     var testAll: () -> Void = {}
     var select: (ClashService, String?) -> Void = { _, _ in }
-    /// A node of AgentSwitch's own `Manual` group (nil: its automatic choice).
     var selectManual: (String?) -> Void = { _ in }
-    /// A member of any live `Selector` group (subscription `Manual` when own rules are off, or custom groups).
     var selectGroup: (String, String) -> Void = { _, _ in }
     var test: (ClashService, Bool) -> Void = { _, _ in }
-    /// A template's rules are to be edited: they are fetched, then its sheet opens.
     var edit: (ClashTemplate) -> Void = { _ in }
-    /// The same for the DNS template's text.
     var editDNS: () -> Void = {}
-    /// The routing check is run.
     var check: () -> Void = {}
-    /// Phones may take the subscription, or not; the address they take it by is made anew.
     var setPhone: (Bool) -> Void = { _ in }
     var renewPhone: () -> Void = {}
+    var setTun: (Bool) -> Void = { _ in }
+    var setController: (String?, String??) -> Void = { _, _ in }
 }
 
 /// What is being edited in the sheet — a rule template's rules or the DNS template's text — as it was when the sheet
@@ -75,101 +114,98 @@ private struct ClashEditing: Identifiable {
         switch template {
         case .domestic?: "一行一条规则，写成“类型,内容”，例如 DOMAIN-SUFFIX,cn 或 PROCESS-NAME,WeChat；不写去向（这里的都直连）。从 Clash 的 yaml 里整行粘过来也可以，多余的部分会去掉；空行和 # 开头的行不算。"
         case .block?: "一行一条规则，写成“类型,内容”，例如 DOMAIN-SUFFIX,doubleclick.net；不写去向（这里的都拦截）。从 Clash 的 yaml 里整行粘过来也可以，多余的部分会去掉；空行和 # 开头的行不算。"
-        case nil: "这是订阅里 dns: 下面的整段内容（YAML，不含 dns: 这一行），打开开关后它会替换掉订阅自带的那一段。改完要等 Clash Verge 重新取一次订阅才生效。"
+        case nil: "这是订阅里 dns: 下面的整段内容（YAML，不含 dns: 这一行），打开开关后它会替换掉订阅自带的那一段。开启 Apply Changes at Once 后会立即生效，否则等 Clash 客户端刷新订阅。"
         }
     }
 }
 
-/// Clash Integration (docs/clash-v0.md §7): the subscription AgentSwitch works from, the nodes for Claude and for
-/// OpenAI in their order with what each group uses now, the addresses that go direct — and, until Clash Verge runs the
-/// subscription AgentSwitch makes with TUN on, what is still to do there.
+/// Clash Integration (Option B v2, v1.5.36): compact sidebar with live TUN Mode toggle and 6 focused sections,
+/// defaulting to the horizontal Proxy Groups workspace.
 struct ClashIntegrationView: View {
     @Environment(AppModel.self) private var model
-    /// The page is on screen: what Clash Verge runs is asked for only then.
+    @Environment(\.interfaceLook) private var look
+    /// The page is on screen: what the Clash core runs is asked for only then.
     var shown = true
     var demo: ClashView?
-    /// The node whose Clash this is; nil: this Mac's. Every call goes to that node's service; what only the Mac Clash
-    /// Verge runs on can do (handing it the subscription) is said, not offered.
+    /// The node whose Clash this is; nil: this Mac's.
     var node: String?
+
     private var client: DaemonClient { model.client(on: node) }
     @State private var loaded: ClashView?
     @State private var error: String?
-    /// A fetch from the subscription service is under way.
+    @State private var tunError: String?
+    @State private var controllerError: String?
+    @State private var togglingTun = false
+    @State private var savingController = false
     @State private var fetching = false
     @State private var delays: [ClashService: [String: Int?]] = [:]
     @State private var testing: Set<ClashService> = []
-    /// How long every node took when all were tried, whatever they are used for; and that they are being tried.
     @State private var allDelays: [String: Int?] = [:]
     @State private var testingAll = false
     @State private var editing: ClashEditing?
-    /// The last routing check's lines; nil: none run yet.
     @State private var checked: [ClashCheckRow]?
     @State private var checking = false
+    @State private var section: ClashSection
+    @State private var selectedGroup: ClashGroupTab?
+    @State private var showingHowItWorks: Bool
+
+    init(
+        shown: Bool = true,
+        demo: ClashView? = nil,
+        node: String? = nil,
+        initialSection: ClashSection = .proxyGroups,
+        initialGroup: ClashGroupTab? = nil,
+        initialHowItWorks: Bool = false
+    ) {
+        self.shown = shown
+        self.demo = demo
+        self.node = node
+        _section = State(initialValue: initialSection)
+        _selectedGroup = State(initialValue: initialGroup)
+        _showingHowItWorks = State(initialValue: initialHowItWorks)
+    }
+
     private var view: ClashView? { loaded ?? demo }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                if let view {
-                    ClashStatusLines(view: view, error: error)
-                    if view.found {
-                        // The subscription first: where the nodes come from and how they are kept up to date (2026-11-11,
-                        // user: 代理链接更新相关的东西应该放在最上面; at the foot before).
-                        ClashGroup(view.keepsSeveral ? "Subscriptions" : "Subscription") {
-                            ForEach(view.listed) { ClashSubscriptionCard(subscription: $0, view: view, fetching: fetching, actions: actions) }
-                            ClashAddCard(view: view, fetching: fetching, actions: actions)
-                            if view.source != nil { ClashDeliveryCard(view: view, actions: actions) }
-                            if view.source != nil, let phone = view.phone { ClashPhoneCard(phone: phone, actions: actions) }
-                        }
-                        if view.source != nil, view.table != nil {
-                            // Every node of every subscription in one place (§10).
-                            ClashGroup("Nodes") { ClashNodesCard(view: view, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays, testing: testingAll, actions: actions) }
-                        }
-                        // Unified Proxy Groups (#5186): Manual -> per-service groups -> live Selector groups.
-                        if view.proxyGroupCount > 0 {
-                            ClashGroup("Proxy Groups") {
-                                if view.source != nil, let manual = view.manual {
-                                    ClashManualCard(manual: manual, running: view.running, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays,
-                                                    testing: testingAll, initiallyExpanded: view.expandsManualByDefault(), actions: actions)
-                                }
-                                if view.source != nil {
-                                    ForEach(ClashService.allCases, id: \.self) { service in
-                                        ClashServiceCard(service: service, view: view, delays: delays[service] ?? demoDelays(service),
-                                                         testing: testing.contains(service), initiallyExpanded: view.expandsServiceByDefault(service), actions: actions)
-                                    }
-                                }
-                                ForEach(view.selectorGroups) { group in
-                                    ClashSelectorGroupCard(group: group, delays: allDelays.isEmpty ? demoDelays(.claude) : allDelays, testing: testingAll,
-                                                           canTest: view.source != nil && view.running,
-                                                           initiallyExpanded: view.expandsSelectorByDefault(group),
-                                                           actions: actions)
-                                }
-                            }
-                        }
-                        if view.source != nil {
-                            ClashGroup("Rules") {
-                                ClashRulesCard(view: view, actions: actions)
-                                ClashDirectCard(view: view, actions: actions)
-                            }
-                        }
-                    }
-                    if view.running { ClashGroup("Routing Check") { ClashCheckCard(rows: checked ?? demoCheck, checking: checking, actions: actions) } }
-                } else {
-                    Text(error ?? "Reading…").font(.system(size: 13)).foregroundStyle(Look.ink2).padding(.top, 24)
+        Group {
+            if let view {
+                HStack(spacing: 0) {
+                    sidebar(view: view)
+                        .frame(width: 224)
+                        .clipped()
+                        .sideCard(trailing: Look.panelGap)
+                    detailPane(view: view)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+            } else {
+                VStack(spacing: 10) {
+                    if error == nil { ClashInlineSpinner() }
+                    Text(error ?? "Reading Clash status…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(error == nil ? Look.ink2 : Color.failed)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 32)
-            .frame(maxWidth: 680, alignment: .leading)
-            .frame(maxWidth: .infinity)
         }
         .tint(Color.signal)
         .environment(\.clashOnNode, node != nil)
         .sheet(item: $editing) { item in
-            ClashTextEditor(title: item.title, help: item.help, initial: item.text, custom: item.custom) { text in await saveEdited(item.template, text: text) }
+            ClashTextEditor(title: item.title, help: item.help, initial: item.text, custom: item.custom) { text in
+                await saveEdited(item.template, text: text)
+            }
+            .environment(\.interfaceLook, look)
         }
-        .task(id: shown) {
-            // What Clash Verge runs changes there, not here: looked at again every few seconds while the page shows.
+        .onChange(of: node) { _, _ in
+            loaded = nil
+            error = nil
+            tunError = nil
+            controllerError = nil
+            checked = nil
+            delays = [:]
+            allDelays = [:]
+        }
+        .task(id: "\(shown)|\(node ?? "")") {
             while shown, !Task.isCancelled {
                 await load()
                 try? await Task.sleep(for: .seconds(3))
@@ -177,26 +213,404 @@ struct ClashIntegrationView: View {
         }
     }
 
-    private var demoCheck: [ClashCheckRow]? {
+    // MARK: - Streamlined Sidebar (Option B v2)
+
+    private func sidebar(view: ClashView) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            statusCard(view: view)
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+
+            if let err = tunError ?? error {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.failed)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        tunError = nil
+                        error = nil
+                    } label: {
+                        LookGlyph(icon: .close, symbol: "xmark", size: 9).foregroundStyle(Color.failed)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .grounded(Color.failed.opacity(0.08), radius: Look.controlRadius)
+                .framed(Color.failed.opacity(0.35), radius: Look.controlRadius)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    sidebarGroupLabel("ROUTING")
+                    ForEach(ClashSection.routing) { item in
+                        sidebarRow(item, view: view)
+                    }
+                    sidebarGroupLabel("SETTINGS")
+                        .padding(.top, 12)
+                    ForEach(ClashSection.settings) { item in
+                        sidebarRow(item, view: view)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+
+            Spacer(minLength: 8)
+            HairRule(color: Look.line)
+            sidebarFooter(view: view)
+        }
+        .background(Look.sidebar)
+    }
+
+    private func statusCard(view: ClashView) -> some View {
+        let tunOn = view.tun == true
+        let dotColor: Color = !view.running ? .failed : (view.active && view.upToDate ? .ok : .waiting)
+        let syncWord: String? = {
+            guard view.running, view.source != nil else { return nil }
+            if !view.active { return "Not Installed" }
+            return view.upToDate ? "Synced" : "Sync Needed"
+        }()
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Text("TUN Mode")
+                    .font(.system(size: 13, weight: .semibold, design: look.isClassic ? .default : .monospaced))
+                    .foregroundStyle(Look.ink)
+                Spacer(minLength: 4)
+                if togglingTun { ClashInlineSpinner() }
+                Toggle("", isOn: Binding(get: { tunOn }, set: { actions.setTun($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(Color.ok)
+                    .disabled(!view.running || togglingTun)
+            }
+
+            HStack(spacing: 5) {
+                Group {
+                    if look.isClassic { Circle().fill(dotColor) } else { Rectangle().fill(dotColor) }
+                }
+                .frame(width: 6, height: 6)
+                Text(view.clientDisplayName)
+                    .font(.system(size: 11.5, weight: .medium, design: look.isClassic ? .default : .monospaced))
+                    .foregroundStyle(Look.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if let syncWord {
+                    Text(syncWord)
+                        .font(.system(size: 10.5, weight: .medium, design: look.isClassic ? .default : .monospaced))
+                        .foregroundStyle(view.active && view.upToDate ? Color.ok : Color.waiting)
+                        .fixedSize()
+                }
+            }
+
+            let metaLine = ([view.running ? "Rule" : "Stopped", view.version.map { "mihomo \($0)" }].compactMap { $0 }).joined(separator: " · ")
+            Text(metaLine)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Look.faint)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            if view.source != nil, !view.active {
+                if node != nil {
+                    Text("Install on remote Mac")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.waiting)
+                } else if let url = URL(string: view.install), !view.install.isEmpty {
+                    Button { NSWorkspace.shared.open(url) } label: {
+                        BracketLabel(word: "Install Profile")
+                    }
+                    .buttonStyle(BracketButtonStyle(role: .primary, size: 11.5, fill: true))
+                }
+            } else if view.source != nil, view.active, !view.upToDate {
+                Button { section = .rules } label: {
+                    HStack(spacing: 5) {
+                        LookGlyph(icon: .warning, symbol: "exclamationmark.triangle", size: 10)
+                        Text(view.applyProblem != nil ? "Reload Failed" : "Sync Needed")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.waiting)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .grounded(Color.waiting.opacity(0.10), radius: Look.controlRadius)
+                    .framed(Color.waiting.opacity(0.35), radius: Look.controlRadius)
+                }
+                .buttonStyle(.plain)
+                .help(view.applyProblem ?? "Refresh the AgentSwitch profile in \(view.clientDisplayName) or enable Apply Changes at Once.")
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .grounded(Look.panel)
+        .framed(Look.line)
+    }
+
+    private func sidebarGroupLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .semibold, design: look.isClassic ? .default : .monospaced))
+            .tracking(0.8)
+            .foregroundStyle(Look.faint)
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 3)
+    }
+
+    private func sidebarRow(_ item: ClashSection, view: ClashView) -> some View {
+        let selected = section == item
+        let badge = sidebarBadge(for: item, view: view)
+        return Button { section = item } label: {
+            HStack(spacing: 8) {
+                LookGlyph(icon: item.pixelIcon, symbol: item.symbol, size: 12)
+                    .foregroundStyle(selected ? (look.isClassic ? Color.signal : Look.ground) : Look.ink2)
+                    .frame(width: 16, alignment: .center)
+                Text(item.title)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular, design: look.isClassic ? .default : .monospaced))
+                    .foregroundStyle(selected ? (look.isClassic ? Color.signal : Look.ground) : Look.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let badge {
+                    Text(badge.text)
+                        .font(.system(size: 11, weight: badge.accent ? .semibold : .regular, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(selected && !look.isClassic ? Look.ground.opacity(0.9) : badge.color)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Group {
+                    if selected {
+                        if look.isClassic {
+                            RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous)
+                                .fill(Color.signal.opacity(0.18))
+                        } else {
+                            Rectangle().fill(Look.ink)
+                        }
+                    } else {
+                        Color.clear
+                    }
+                }
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sidebarBadge(for item: ClashSection, view: ClashView) -> (text: String, color: Color, accent: Bool)? {
+        switch item {
+        case .proxyGroups:
+            let count = view.proxyGroupCount
+            return count > 0 ? ("\(count)", Look.faint, false) : nil
+        case .nodes:
+            let count = view.table?.count ?? view.nodes.count
+            return count > 0 ? ("\(count)", Look.faint, false) : nil
+        case .diagnostics:
+            let rows = effectiveCheckRows
+            guard let rows else { return nil }
+            let checkedOnly = rows.filter { $0.ok != nil }
+            guard !checkedOnly.isEmpty else { return nil }
+            let passed = checkedOnly.filter { $0.ok == true }.count
+            let allGood = passed == checkedOnly.count
+            return ("\(passed)/\(checkedOnly.count)", allGood ? .ok : .failed, !allGood)
+        case .subscriptions:
+            let count = view.listed.count
+            return count > 0 ? ("\(count)", Look.faint, false) : nil
+        case .rules:
+            return nil
+        case .phones:
+            return view.phone?.on == true ? ("On", .ok, false) : nil
+        }
+    }
+
+    private func sidebarFooter(view: ClashView) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let fetched = view.fetchedAt {
+                Text("Synced \(TimeText.moment(Date(timeIntervalSince1970: fetched / 1000)))")
+                    .font(.system(size: 10.5, design: look.isClassic ? .default : .monospaced))
+                    .foregroundStyle(Look.faint)
+                    .lineLimit(1)
+            }
+            Button { showingHowItWorks.toggle() } label: {
+                HStack(spacing: 6) {
+                    if look.isClassic {
+                        Image(systemName: "questionmark.circle").font(.system(size: 12))
+                    } else {
+                        Text("[?]").font(.system(size: 11, weight: .bold, design: .monospaced))
+                    }
+                    Text("How It Works")
+                        .font(.system(size: 12, weight: .medium, design: look.isClassic ? .default : .monospaced))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(Look.ink2)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showingHowItWorks, arrowEdge: .trailing) {
+                ClashHowItWorksPopover()
+                    .environment(\.interfaceLook, look)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - Right Detail Pane
+
+    @ViewBuilder
+    private func detailPane(view: ClashView) -> some View {
+        switch section {
+        case .proxyGroups:
+            ClashProxyGroupsPane(
+                view: view,
+                delays: effectiveServiceDelays,
+                allDelays: effectiveAllDelays,
+                testing: testing,
+                testingAll: testingAll,
+                checkRows: effectiveCheckRows,
+                checking: checking,
+                actions: actions,
+                openSubscriptions: { section = .subscriptions },
+                openDiagnostics: { section = .diagnostics },
+                selectedTab: $selectedGroup
+            )
+        case .nodes:
+            sectionScroll(title: "All Nodes") {
+                if view.source != nil, view.table != nil {
+                    ClashNodesCard(view: view, delays: effectiveAllDelays, testing: testingAll, actions: actions)
+                } else {
+                    sectionPlaceholder("Add a subscription first to browse and enable/disable individual nodes.") {
+                        section = .subscriptions
+                    }
+                }
+            }
+        case .diagnostics:
+            sectionScroll(title: "Diagnostics") {
+                if view.running {
+                    ClashCheckCard(rows: effectiveCheckRows, checking: checking, actions: actions)
+                } else {
+                    ClashStatusLines(view: view, error: nil)
+                }
+                ClashControllerCard(
+                    view: view,
+                    saving: savingController,
+                    error: controllerError,
+                    onSave: actions.setController
+                )
+            }
+        case .subscriptions:
+            sectionScroll(title: view.keepsSeveral ? "Subscriptions" : "Subscription") {
+                if !view.todo.isEmpty || error != nil {
+                    ClashStatusLines(view: view, error: error)
+                }
+                ForEach(view.listed) { sub in
+                    ClashSubscriptionCard(subscription: sub, view: view, fetching: fetching, actions: actions)
+                }
+                ClashAddCard(view: view, fetching: fetching, actions: actions)
+            }
+        case .rules:
+            sectionScroll(title: "Routing & Rules") {
+                if view.source != nil {
+                    ClashRulesCard(view: view, actions: actions)
+                    ClashDeliveryCard(view: view, actions: actions)
+                    ClashDirectCard(view: view, actions: actions)
+                } else {
+                    sectionPlaceholder("Add a subscription first to configure routing rules, DNS, and direct hosts.") {
+                        section = .subscriptions
+                    }
+                }
+            }
+        case .phones:
+            sectionScroll(title: "Phones") {
+                if view.source != nil, let phone = view.phone {
+                    ClashPhoneCard(phone: phone, actions: actions)
+                } else {
+                    sectionPlaceholder("Add a subscription first to share AgentSwitch routing with Clash or Stash on your phone.") {
+                        section = .subscriptions
+                    }
+                }
+            }
+        }
+    }
+
+    private func sectionScroll<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(look.isClassic ? title : title.uppercased())
+                    .font(.system(size: look.isClassic ? 17 : 13.5, weight: .semibold, design: look.isClassic ? .default : .monospaced))
+                    .tracking(look.isClassic ? 0 : 1.2)
+                    .foregroundStyle(Look.ink)
+                content()
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .padding(.bottom, 32)
+            .frame(maxWidth: 740, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func sectionPlaceholder(_ message: String, goSubscriptions: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundStyle(Look.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(action: goSubscriptions) { BracketLabel(word: "Go to Subscriptions") }
+                .buttonStyle(BracketButtonStyle(role: .primary))
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .grounded(Look.panel)
+        .framed(Look.line)
+    }
+
+    // MARK: - Demo & Live Data Helpers
+
+    private var effectiveCheckRows: [ClashCheckRow]? {
+        if let checked { return checked }
         #if DEBUG
-        demo == nil ? nil : ClashView.demoCheck
+        return demo == nil ? nil : ClashView.demoCheck
         #else
-        nil
+        return nil
         #endif
     }
 
-    private func demoDelays(_ service: ClashService) -> [String: Int?] {
+    private var effectiveAllDelays: [String: Int?] {
+        if !allDelays.isEmpty { return allDelays }
         #if DEBUG
-        demo == nil ? [:] : ClashView.demoDelays
+        return demo == nil ? [:] : ClashView.demoDelays
         #else
-        [:]
+        return [:]
         #endif
     }
+
+    private var effectiveServiceDelays: [ClashService: [String: Int?]] {
+        if !delays.isEmpty { return delays }
+        #if DEBUG
+        guard demo != nil else { return [:] }
+        return Dictionary(uniqueKeysWithValues: ClashService.allCases.map { ($0, ClashView.demoDelays) })
+        #else
+        return [:]
+        #endif
+    }
+
+    // MARK: - Actions
 
     private var actions: ClashActions {
         ClashActions(
             save: { next in run { try await $0.saveClash(next) } },
-            // A service that knows of one subscription alone (another node not yet updated) has the one replaced.
             useLink: { link in fetch { several ? try await $0.addClashSubscription(link: link) : try await $0.setClashSource(link: link) } },
             chooseFile: chooseFile,
             importFrom: { uid in fetch { several ? try await $0.addClashSubscription(verge: uid) : try await $0.setClashSource(verge: uid) } },
@@ -214,11 +628,47 @@ struct ClashIntegrationView: View {
             editDNS: editDNS,
             check: check,
             setPhone: { on in run { try await $0.setClashPhone(on: on) } },
-            renewPhone: { run { try await $0.setClashPhone(renew: true) } })
+            renewPhone: { run { try await $0.setClashPhone(renew: true) } },
+            setTun: setTun,
+            setController: setController
+        )
     }
 
-    /// The service keeps several subscriptions (§10).
     private var several: Bool { view?.keepsSeveral ?? false }
+
+    private func setTun(_ on: Bool) {
+        guard !togglingTun, demo == nil else { return }
+        togglingTun = true
+        tunError = nil
+        let targetNode = node
+        let api = client
+        Task {
+            do {
+                let updated = try await api.setClashTun(on)
+                if node == targetNode { loaded = updated; tunError = nil }
+            } catch {
+                if node == targetNode { tunError = said(error) }
+            }
+            if node == targetNode { togglingTun = false }
+        }
+    }
+
+    private func setController(_ address: String?, _ secret: String??) {
+        guard !savingController, demo == nil else { return }
+        savingController = true
+        controllerError = nil
+        let targetNode = node
+        let api = client
+        Task {
+            do {
+                let updated = try await api.setClashController(address: address, secret: secret)
+                if node == targetNode { loaded = updated; controllerError = nil }
+            } catch {
+                if node == targetNode { controllerError = said(error) }
+            }
+            if node == targetNode { savingController = false }
+        }
+    }
 
     private func setHours(_ id: String, _ hours: Int) {
         if several { run { try await $0.editClashSubscription(id, hours: hours) }; return }
@@ -228,51 +678,67 @@ struct ClashIntegrationView: View {
     }
 
     private func testAll() {
-        guard !testingAll else { return }
+        guard !testingAll, demo == nil else { return }
         testingAll = true
-        let client = client
+        let targetNode = node
+        let api = client
         Task {
-            do { allDelays = try await client.clashDelays(); error = nil }
-            catch { self.error = said(error) }
-            testingAll = false
+            do {
+                let got = try await api.clashDelays()
+                if node == targetNode { allDelays = got; error = nil }
+            } catch {
+                if node == targetNode { self.error = said(error) }
+            }
+            if node == targetNode { testingAll = false }
         }
     }
 
     private func check() {
-        guard !checking else { return }
+        guard !checking, demo == nil else { return }
         checking = true
-        let client = client
+        let targetNode = node
+        let api = client
         Task {
-            do { checked = try await client.checkClash(); error = nil }
-            catch { self.error = said(error) }
-            checking = false
+            do {
+                let rows = try await api.checkClash()
+                if node == targetNode { checked = rows; error = nil }
+            } catch {
+                if node == targetNode { self.error = said(error) }
+            }
+            if node == targetNode { checking = false }
         }
     }
 
     private func edit(_ template: ClashTemplate) {
-        let client = client
+        let targetNode = node
+        let api = client
         Task {
             do {
-                let rules = try await client.clashTemplate(template)
+                let rules = try await api.clashTemplate(template)
+                guard node == targetNode else { return }
                 editing = ClashEditing(template: template, text: rules.rules.joined(separator: "\n"), custom: rules.custom)
                 error = nil
-            } catch { self.error = said(error) }
+            } catch {
+                if node == targetNode { self.error = said(error) }
+            }
         }
     }
 
     private func editDNS() {
-        let client = client
+        let targetNode = node
+        let api = client
         Task {
             do {
-                let dns = try await client.clashDNS()
+                let dns = try await api.clashDNS()
+                guard node == targetNode else { return }
                 editing = ClashEditing(template: nil, text: dns.text, custom: dns.custom)
                 error = nil
-            } catch { self.error = said(error) }
+            } catch {
+                if node == targetNode { self.error = said(error) }
+            }
         }
     }
 
-    /// What was edited is kept — a rule template's own rules, or the DNS template's own text (`template` nil); `text`
-    /// nil: the built-in one again. What the service says is wrong with it is the answer: the sheet stays open on it.
     private func saveEdited(_ template: ClashTemplate?, text: String?) async -> String? {
         guard var next = view?.settings else { return "还没有读到设置。" }
         if let template { next.templates[template].rules = text.map(ClashText.lines) } else { next.dns.text = text }
@@ -284,42 +750,64 @@ struct ClashIntegrationView: View {
     }
 
     private func load() async {
-        do { loaded = try await client.clash(); error = nil }
-        catch { if loaded == nil { self.error = said(error) } }
-    }
-
-    /// One call to the service; what it has afterwards is shown.
-    private func run(_ work: @escaping (DaemonClient) async throws -> ClashView) {
-        let client = client
-        Task {
-            do { loaded = try await work(client); error = nil }
-            catch { self.error = said(error) }
+        let targetNode = node
+        let api = client
+        do {
+            let got = try await api.clash()
+            guard node == targetNode else { return }
+            loaded = got
+            error = nil
+        } catch {
+            if node == targetNode, loaded == nil { self.error = said(error) }
         }
     }
 
-    /// The same for a call that fetches from the subscription service: said to be under way meanwhile.
-    private func fetch(_ work: @escaping (DaemonClient) async throws -> ClashView) {
-        guard !fetching else { return }
-        fetching = true
-        let client = client
+    private func run(_ work: @escaping (DaemonClient) async throws -> ClashView) {
+        guard demo == nil else { return }
+        let targetNode = node
+        let api = client
         Task {
-            do { loaded = try await work(client); error = nil }
-            catch { self.error = said(error) }
-            fetching = false
+            do {
+                let got = try await work(api)
+                if node == targetNode { loaded = got; error = nil }
+            } catch {
+                if node == targetNode { self.error = said(error) }
+            }
+        }
+    }
+
+    private func fetch(_ work: @escaping (DaemonClient) async throws -> ClashView) {
+        guard !fetching, demo == nil else { return }
+        fetching = true
+        let targetNode = node
+        let api = client
+        Task {
+            do {
+                let got = try await work(api)
+                if node == targetNode { loaded = got; error = nil }
+            } catch {
+                if node == targetNode { self.error = said(error) }
+            }
+            if node == targetNode { fetching = false }
         }
     }
 
     private func test(_ service: ClashService, all: Bool) {
-        guard !testing.contains(service) else { return }
+        guard !testing.contains(service), demo == nil else { return }
         testing.insert(service)
-        let client = client
+        let targetNode = node
+        let api = client
         Task {
             do {
-                let tried = try await client.clashDelays(service, all: all)
-                delays[service] = (delays[service] ?? [:]).merging(tried) { _, new in new }
-                error = nil
-            } catch { self.error = said(error) }
-            testing.remove(service)
+                let tried = try await api.clashDelays(service, all: all)
+                if node == targetNode {
+                    delays[service] = (delays[service] ?? [:]).merging(tried) { _, new in new }
+                    error = nil
+                }
+            } catch {
+                if node == targetNode { self.error = said(error) }
+            }
+            if node == targetNode { testing.remove(service) }
         }
     }
 
@@ -341,8 +829,7 @@ struct ClashIntegrationView: View {
 }
 
 /// The sheet a template is edited in: a rule template's rules, a line each (docs/clash-v0.md §7.7), or the DNS
-/// template's text (§7.8). `save` answers with what the service says is wrong with it, or nil when it was kept — the
-/// sheet closes only then; `save(nil)` is the built-in one again.
+/// template's text (§7.8).
 struct ClashTextEditor: View {
     let title: String
     let help: String
@@ -353,7 +840,6 @@ struct ClashTextEditor: View {
     @State private var problem: String?
     @State private var saving = false
 
-    /// `problem`: what is said under the text from the start (the design preview's).
     init(title: String, help: String, initial: String, custom: Bool, problem: String? = nil, save: @escaping (String?) async -> String?) {
         self.title = title
         self.help = help
@@ -370,7 +856,7 @@ struct ClashTextEditor: View {
             TextEditor(text: $text)
                 .font(.system(.body, design: .monospaced))
                 .frame(minWidth: 520, minHeight: 360)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+                .overlay(RoundedRectangle(cornerRadius: Look.controlRadius).stroke(.quaternary))
             if let problem { Text(problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Button("Reset to Template") { commit(nil) }.disabled(saving || !custom)
@@ -395,46 +881,63 @@ struct ClashTextEditor: View {
 
 #if DEBUG
 extension ClashView {
-    /// A made-up Clash for the design preview: a subscription from a link, three nodes for Claude with the second
-    /// picked by hand, two for OpenAI whose groups Clash Verge does not have yet.
+    /// Rich Clash demo for Option B v2 previews (Classic & Pixel, Light & Dark).
     static let demo: ClashView = try! JSONDecoder().decode(ClashView.self, from: Data("""
-    {"found":true,"running":true,"version":"v1.19.31","tun":true,"active":true,"upToDate":false,"fetchedAt":1791463123000,
+    {"found":true,"running":true,"version":"v1.19.31","tun":true,"client":"Clash Verge",
+     "controller":{"custom":false,"address":"http://127.0.0.1:9097","hasSecret":false},
+     "active":true,"upToDate":true,"fetchedAt":1791463123000,
      "source":{"kind":"link","name":"sub.example.com","host":"sub.example.com","updatedAt":1791462000000,"nodes":42,
                "providers":[],"traffic":{"used":13207024435,"total":107374182400,"expire":1798675200000}},
-     "nodes":["JP Tokyo 01","JP Tokyo 02","SG Singapore 01","US Los Angeles 01","US Seattle 02","HK Hong Kong 03"],
+     "nodes":["US Los Angeles 01","US Seattle 02","US Home 01","US Home 02","JP Tokyo 01","JP Tokyo 02","SG Singapore 01","HK Hong Kong 03"],
      "together":true,
-     "subscriptions":[{"id":"0","kind":"link","name":"Main","host":"sub.example.com","updatedAt":1791462000000,"nodes":4,"providers":[],"hours":24,
+     "subscriptions":[{"id":"0","kind":"link","name":"Main","host":"sub.example.com","updatedAt":1791462000000,"nodes":6,"providers":[],"hours":24,
                        "traffic":{"used":13207024435,"total":107374182400,"expire":1798675200000}},
-                      {"id":"3f9a12c0","kind":"file","name":"spare.yaml","updatedAt":1791202800000,"nodes":3,"providers":[],"hours":0}],
-     "table":[{"name":"JP Tokyo 01","sub":"0","type":"vless","off":false},{"name":"JP Tokyo 02","sub":"0","type":"vless","off":false},
-              {"name":"SG Singapore 01","sub":"0","type":"trojan","off":false},{"name":"US Los Angeles 01","sub":"0","type":"vless","off":false},
-              {"name":"US Seattle 02","sub":"3f9a12c0","type":"hysteria2","off":false},{"name":"HK Hong Kong 03","sub":"3f9a12c0","type":"ss","off":false},
+                      {"id":"3f9a12c0","kind":"file","name":"spare.yaml","updatedAt":1791202800000,"nodes":2,"providers":[],"hours":0}],
+     "table":[{"name":"US Los Angeles 01","sub":"0","type":"vless","off":false},{"name":"US Seattle 02","sub":"0","type":"vless","off":false},
+              {"name":"US Home 01","sub":"0","type":"trojan","off":false},{"name":"US Home 02","sub":"0","type":"trojan","off":false},
+              {"name":"JP Tokyo 01","sub":"0","type":"vless","off":false},{"name":"SG Singapore 01","sub":"0","type":"trojan","off":false},
+              {"name":"JP Tokyo 02","sub":"3f9a12c0","type":"anytls","off":false},{"name":"HK Hong Kong 03","sub":"3f9a12c0","type":"ss","off":false},
               {"name":"JP Tokyo 01 · spare.yaml","sub":"3f9a12c0","type":"ss","off":true}],
      "profiles":[{"uid":"Lbw7BJYzpand","name":"my-subscription.yaml","type":"local"}],
-     "settings":{"claude":{"nodes":["JP Tokyo 01","SG Singapore 01","US Seattle 02"]},"openai":{"nodes":["US Los Angeles 01","JP Tokyo 02"]},
+     "settings":{"claude":{"nodes":["SG Singapore 01","JP Tokyo 01","US Seattle 02"]},
+                 "openai":{"nodes":["US Los Angeles 01","JP Tokyo 02"]},
+                 "grok":{"nodes":[]},
+                 "agy":{"nodes":["US Los Angeles 01","US Seattle 02","US Home 01","US Home 02","JP Tokyo 01","JP Tokyo 02"]},
                  "direct":["203.0.113.7"],"autoUpdateHours":24,"renameDefault":true,"dns":{"on":true,"text":null},
                  "templates":{"domestic":{"on":true,"rules":null},"block":{"on":false,"rules":["DOMAIN-SUFFIX,doubleclick.net"]}}},
      "services":{"claude":{"group":"Claude","auto":"Claude自动选择","live":true,"now":"SG Singapore 01","autoNow":"JP Tokyo 01","missing":[]},
-                 "openai":{"group":"OpenAI","auto":"OpenAI自动选择","live":false,"now":null,"autoNow":null,"missing":[]}},
+                 "openai":{"group":"OpenAI","auto":"OpenAI自动选择","live":true,"now":"US Los Angeles 01","autoNow":"US Los Angeles 01","missing":[]},
+                 "grok":{"group":"Grok","auto":"Grok自动选择","live":false,"now":null,"autoNow":null,"missing":[]},
+                 "agy":{"group":"Antigravity","auto":"Antigravity自动选择","live":true,"now":"Antigravity自动选择","autoNow":"US Los Angeles 01","missing":[]}},
      "templates":{"domestic":{"on":true,"custom":false,"count":169},"block":{"on":false,"custom":true,"count":31}},"defaultGroup":"Candy",
      "dns":{"on":true,"custom":false,"overridden":false},
-     "manual":{"live":true,"now":"US Los Angeles 01","autoNow":"JP Tokyo 01","auto":"自动选择","members":["自动选择","JP Tokyo 01","SG Singapore 01","US Los Angeles 01"]},
-     "groups":[{"name":"Streaming","now":"JP Tokyo 01","members":["JP Tokyo 01","SG Singapore 01","US Los Angeles 01","DIRECT"]}],
+     "manual":{"live":true,"now":"JP Tokyo 01","autoNow":"JP Tokyo 01","auto":"自动选择","members":["自动选择","JP Tokyo 01","SG Singapore 01","US Los Angeles 01","US Seattle 02"]},
+     "groups":[{"name":"Streaming","now":"JP Tokyo 01","members":["JP Tokyo 01","SG Singapore 01","US Los Angeles 01","DIRECT"]},
+               {"name":"Media","now":"SG Singapore 01","members":["SG Singapore 01","US Los Angeles 01"]}],
      "install":"clash://install-config?url=x",
      "phone":{"on":true,"listening":true,"problem":null,"links":[{"kind":"lan","url":"http://192.168.1.20:4714/clash/phone.yaml?k=demo"},{"kind":"tailnet","url":"http://100.64.0.2:4714/clash/phone.yaml?k=demo"}]}}
     """.utf8))
 
-    static let demoDelays: [String: Int?] = ["JP Tokyo 01": 392, "SG Singapore 01": 428, "US Seattle 02": nil, "US Los Angeles 01": 330]
+    static let demoDelays: [String: Int?] = [
+        "US Los Angeles 01": 176,
+        "US Seattle 02": 214,
+        "US Home 01": 342,
+        "US Home 02": 368,
+        "JP Tokyo 01": 142,
+        "JP Tokyo 02": nil,
+        "SG Singapore 01": 168,
+        "HK Hong Kong 03": 512,
+    ]
 
-    /// A made-up routing check: Claude as it should be, OpenAI leaving by the wrong group, an ad getting through.
     static let demoCheck: [ClashCheckRow] = try! JSONDecoder().decode([ClashCheckRow].self, from: Data("""
     [{"id":"claude","title":"Claude","host":"claude.ai","expect":{"kind":"group","group":"Claude"},"ok":true,
-      "observed":{"outcome":"proxied","rule":"RuleSet as-claude","path":["Claude","Claude自动选择","SG Singapore 01"],"exit":{"ip":"203.0.113.9","loc":"SG"},"ms":362}},
+      "observed":{"outcome":"proxied","rule":"RuleSet as-claude","path":["Claude","SG Singapore 01"],"exit":{"ip":"203.0.113.9","loc":"SG"},"ms":168}},
      {"id":"openai","title":"OpenAI","host":"chatgpt.com","expect":{"kind":"group","group":"OpenAI"},"ok":false,
-      "observed":{"outcome":"proxied","rule":"Match","path":["Manual","HK Hong Kong 03"],"exit":{"ip":"198.51.100.4","loc":"HK"},"ms":552}},
+      "observed":{"outcome":"proxied","rule":"Match","path":["Manual","HK Hong Kong 03"],"exit":{"ip":"198.51.100.4","loc":"HK"},"ms":512}},
+     {"id":"agy","title":"Antigravity","host":"daily-cloudcode-pa.googleapis.com","expect":{"kind":"group","group":"Antigravity"},"ok":true,
+      "observed":{"outcome":"proxied","rule":"RuleSet as-agy","path":["Antigravity","Antigravity自动选择","US Los Angeles 01"],"exit":{"ip":"198.51.100.8","loc":"US"},"ms":176}},
      {"id":"domestic","title":"Domestic","host":"www.baidu.com","expect":{"kind":"direct"},"ok":true,"observed":{"outcome":"direct","rule":"RuleSet as-domestic","path":["DIRECT"]}},
-     {"id":"block","title":"Ads","host":"ad.doubleclick.net","expect":null,"ok":null,"observed":{"outcome":"proxied","rule":"Match","path":["Manual","HK Hong Kong 03"]}},
-     {"id":"other","title":"Everything Else","host":"www.google.com","expect":null,"ok":null,"observed":{"outcome":"proxied","rule":"DomainKeyword google","path":["Manual","HK Hong Kong 03"]}}]
+     {"id":"block","title":"Ads","host":"ad.doubleclick.net","expect":null,"ok":null,"observed":{"outcome":"proxied","rule":"Match","path":["Manual","HK Hong Kong 03"]}}]
     """.utf8))
 }
 #endif

@@ -227,10 +227,10 @@ struct ClashStatusLines: View {
             ForEach(view.todo, id: \.self) { ClashNote(text: $0) }
             if view.found, view.source != nil, !view.active {
                 if onNode {
-                    // The link that hands Clash Verge the subscription opens on the Mac Clash Verge runs on.
-                    Text("这一步在那台 Mac 上完成：在它的 Clash 页点 Add to Clash Verge…。").font(.system(size: 12)).foregroundStyle(Look.ink2)
+                    // The link that hands the Clash client the subscription opens on the Mac the client runs on.
+                    Text("这一步在那台 Mac 上完成：在它的 Clash 页点 Install Profile…。").font(.system(size: 12)).foregroundStyle(Look.ink2)
                 } else {
-                    ClashButton("Add to Clash Verge…", role: .primary) { if let url = URL(string: view.install) { NSWorkspace.shared.open(url) } }
+                    ClashButton("Install in \(view.clientDisplayName)…", role: .primary) { if let url = URL(string: view.install) { NSWorkspace.shared.open(url) } }
                 }
             }
             if let error { ClashNote(text: error, color: .failed) }
@@ -300,8 +300,8 @@ struct ClashSubscriptionCard: View {
         .confirmationDialog("Remove “\(subscription.name)” from AgentSwitch?", isPresented: $removing) {
             Button("Remove", role: .destructive) { actions.remove(subscription.id) }
         } message: {
-            Text(view.listed.count > 1 ? "它的节点会从 Clash 的分组里拿掉；为 Claude、OpenAI 选的节点里属于它的也一并去掉。"
-                 : "Clash Verge 会继续用它上次取到的那一份，直到你在那里切走或删掉 AgentSwitch 订阅。")
+            Text(view.listed.count > 1 ? "它的节点会从 Clash 的分组里拿掉；为 Claude、OpenAI、Grok、Antigravity 选的节点里属于它的也一并去掉。"
+                 : "\(view.clientDisplayName) 会继续用它上次取到的那一份，直到你在客户端里切走或删掉 AgentSwitch 订阅。")
         }
         .alert("Rename Subscription", isPresented: $renaming) {
             TextField("Name", text: $name)
@@ -365,11 +365,11 @@ struct ClashDeliveryCard: View {
     let actions: ClashActions
 
     var body: some View {
-        ClashCard(title: "Clash Core") {
+        ClashCard(title: view.clientDisplayName) {
             if let fetched = view.fetchedAt {
-                ClashFact(name: "Clash Core Fetched") { Text(TimeText.moment(Date(timeIntervalSince1970: fetched / 1000))) }
+                ClashFact(name: "\(view.clientDisplayName) Fetched") { Text(TimeText.moment(Date(timeIntervalSince1970: fetched / 1000))) }
             }
-            ClashSwitch(title: "Apply Changes at Once", detail: "订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash Core 每小时来取", isOn: setting(\.applyNow))
+            ClashSwitch(title: "Apply Changes at Once", detail: "订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash 客户端定时刷新", isOn: setting(\.applyNow))
             if let group = view.defaultGroup, !view.ownRules {
                 ClashSwitch(title: "Rename “\(group)” to Manual", detail: nil, isOn: setting(\.renameDefault))
             }
@@ -774,7 +774,7 @@ struct ClashManualCard: View {
     var body: some View {
         ClashCollapsibleCard(title: "Manual", standing: standing, expanded: $expanded) {
             if !manual.live {
-                ClashNote(text: running ? "Clash Verge 还没用上 AgentSwitch 的 Manual 分组：在 Clash Verge 里更新一次 AgentSwitch 订阅后就能在这里选。" : "Clash Verge 没有在运行。").clashRow()
+                ClashNote(text: running ? "Clash 客户端还没用上 AgentSwitch 的 Manual 分组：在客户端里更新一次 AgentSwitch 订阅后就能在这里选。" : "Clash 客户端没有在运行。").clashRow()
             } else {
                 Button { actions.selectManual(nil) } label: {
                     HStack(spacing: 8) {
@@ -945,7 +945,7 @@ struct ClashRulesCard: View {
             }
             ClashSwitch(title: "DNS", detail: view.dns.custom ? "Edited" : "Template", isOn: setting(\.dns.on)) { ClashButton("Edit…", action: actions.editDNS) }
             if view.dns.on, view.dns.overridden {
-                ClashNote(text: "Clash Verge 自己的“DNS 覆写”开着：内核用的是它那一份，这里的 DNS 不起作用。").clashRow()
+                ClashNote(text: "\(view.clientDisplayName) 自己的“DNS 覆写”开着：内核用的是它那一份，这里的 DNS 不起作用。").clashRow()
             }
         }
     }
@@ -1036,5 +1036,140 @@ struct ClashCheckCard: View {
             }
             .clashRow()
         }
+    }
+}
+
+// MARK: - Controller Connection (v1.5.36 Diagnostics)
+
+/// Shows detected Mihomo/Clash controller info and allows configuring a custom loopback HTTP controller override
+/// (`PUT /clash/controller`, v1.5.36). Never exposes any secret.
+struct ClashControllerCard: View {
+    let view: ClashView
+    let saving: Bool
+    let error: String?
+    let onSave: (String?, String??) -> Void
+
+    @State private var addressInput = ""
+    @State private var secretInput = ""
+    @State private var clearSecret = false
+    @State private var localValidationError: String?
+    @State private var seeded = false
+    @Environment(\.interfaceLook) private var look
+
+    private var info: ClashControllerInfo? { view.controller }
+
+    var body: some View {
+        ClashCard(title: "Controller Connection") {
+            HStack(spacing: 6) {
+                ClashMark(color: view.running ? .ok : .failed)
+                Text(view.running ? "Connected" : "Not Running")
+                    .font(.system(size: 12))
+                    .foregroundStyle(view.running ? Color.ok : Color.failed)
+            }
+        } content: {
+            ClashFact(name: "Client") {
+                Text([view.clientDisplayName, view.version].compactMap { $0 }.joined(separator: " · "))
+                    .monospacedDigit()
+            }
+            ClashFact(name: "Discovery") {
+                Text(info?.custom == true ? "Custom Override" : "Auto-Detected")
+            }
+            ClashFact(name: "Address") {
+                Text(info?.address ?? "—")
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if info == nil {
+                ClashNote(text: "Custom controller override requires Daemon v1.5.36 or newer.", color: Look.ink2).clashRow()
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Custom Loopback HTTP Controller")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Look.ink)
+                Text("Leave empty or click Reset to Auto for automatic discovery (Clash Verge, Mihomo Party, FlClash, ClashX Meta). Non-loopback hosts and Unix sockets are rejected.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Look.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                ClashField(prompt: "http://127.0.0.1:9090", text: $addressInput, mono: true, submit: save)
+                    .onChange(of: addressInput) { _, _ in localValidationError = nil }
+                HStack(spacing: 8) {
+                    SecureField(info?.hasSecret == true ? "Secret saved (leave blank to keep)" : "Secret (optional)", text: $secretInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(Look.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .grounded(Look.raised, radius: Look.controlRadius)
+                        .framed(Look.line, radius: Look.controlRadius)
+                        .disabled(clearSecret)
+                        .onSubmit(save)
+                    if info?.hasSecret == true {
+                        Toggle("Clear Secret", isOn: $clearSecret)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Look.ink2)
+                            .fixedSize()
+                    }
+                }
+                if let msg = localValidationError ?? error {
+                    ClashNote(text: msg, color: .failed)
+                }
+                HStack(spacing: 10) {
+                    ClashButton("Save & Probe", role: .primary, action: save)
+                        .disabled(saving || addressInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    ClashButton("Reset to Auto", action: resetToAuto)
+                        .disabled(saving || (info?.custom != true && addressInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    if saving { ClashSpinner() }
+                    Spacer()
+                }
+            }
+            .clashRow()
+        }
+        .onAppear { seedIfNeeded() }
+        .onChange(of: view.controller) { _, next in
+            if let next, next.custom, let addr = next.address, !seeded {
+                addressInput = addr
+                seeded = true
+            }
+            if next?.hasSecret == false { clearSecret = false }
+        }
+    }
+
+    private func seedIfNeeded() {
+        guard !seeded else { return }
+        seeded = true
+        if info?.custom == true, let addr = info?.address {
+            addressInput = addr
+        }
+    }
+
+    private func save() {
+        let trimmed = addressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let invalid = ClashText.validateLoopbackAddress(trimmed) {
+            localValidationError = invalid
+            return
+        }
+        localValidationError = nil
+        let secretParam: String??
+        if clearSecret {
+            secretParam = .some(nil)
+        } else if !secretInput.isEmpty {
+            secretParam = .some(secretInput)
+        } else {
+            secretParam = nil // omit key to preserve saved secret
+        }
+        onSave(trimmed.isEmpty ? nil : trimmed, secretParam)
+        secretInput = ""
+        clearSecret = false
+    }
+
+    private func resetToAuto() {
+        localValidationError = nil
+        addressInput = ""
+        secretInput = ""
+        clearSecret = false
+        onSave(nil, .some(nil))
     }
 }
