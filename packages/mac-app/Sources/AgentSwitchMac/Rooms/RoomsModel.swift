@@ -1290,6 +1290,16 @@ final class RoomsModel {
         if onThisMac { preview(file: url.path) } else { fetch(file: url.path, as: .preview) }
     }
 
+    /// Opens a room file on left-click (#5274): Markdown files always open in the built-in Markdown preview on both
+    /// local and remote nodes (no Downloads copy or external app launch); other files preview locally or download-and-open remotely.
+    func openRoomFile(_ path: String) {
+        if MarkdownFile.named(path) || onThisMac {
+            if onThisMac { preview(file: path) } else { fetch(file: path, as: .preview) }
+        } else {
+            fetch(file: path, as: .open)
+        }
+    }
+
     /// What a file of a room on another node is fetched for (user #255, #258: 点开就下载).
     enum Fetch { case open, preview, saveAs }
 

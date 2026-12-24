@@ -193,6 +193,8 @@ struct RoomRowActions {
     var preview: ((String) -> Void)?
     /// A room on another node: a message's file fetched from there into Downloads and opened (a click on it).
     var open: ((String) -> Void)?
+    /// This Mac's room: opens a local file in its default external app from the context menu (#5274).
+    var openExternal: ((String) -> Void)?
     /// A room on another node: a message's file fetched from there and saved where the user says.
     var saveAs: ((String) -> Void)?
     /// A room on another node: a picture a message comes with, fetched from there (nil until it has come).
@@ -245,6 +247,7 @@ struct RoomRowActions {
         a.preview = { RoomPictures.isPicture($0) ? model.view(picture: $0, inTopic: inTopic) : here ? model.preview(file: $0) : model.fetch(file: $0, as: .preview) }
         a.reveal = here ? { model.reveal($0) } : nil
         a.open = here ? nil : { RoomPictures.isPicture($0) ? model.view(picture: $0, inTopic: inTopic) : model.fetch(file: $0, as: .open) }
+        a.openExternal = here ? { model.openWorkspaceFile(URL(fileURLWithPath: $0)) } : nil
         a.saveAs = here ? nil : { model.fetch(file: $0, as: .saveAs) }
         a.picture = here ? nil : { model.picture($0) }
         return a
@@ -567,7 +570,10 @@ struct RoomMessageRow: View {
                     .foregroundStyle(Look.ink2)
                     .help(path)
                 } else {
-                    Button { if let open = actions.open { open(path) } else { actions.preview?(path) } } label: {
+                    let isMarkdown = MarkdownFile.named(path)
+                    Button {
+                        if isMarkdown || actions.open == nil { actions.preview?(path) } else { actions.open?(path) }
+                    } label: {
                         // Another node's room: only the picture fetched from there. A file of this Mac at the same path
                         // is another one, and was shown in its place until that came.
                         if let image = actions.picture != nil ? actions.picture?(path) : RoomPictures.thumb(path) {
@@ -598,13 +604,22 @@ struct RoomMessageRow: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help(actions.open == nil ? path : "点开：下载到「下载」文件夹并打开\n\(path)")
+                    .help(isMarkdown ? "点开：预览 Markdown\n\(path)" : (actions.open == nil ? path : "点开：下载到「下载」文件夹并打开\n\(path)"))
                     .contextMenu {
-                        if actions.open != nil { Button("Download and Open") { actions.open?(path) } }
-                        Button("Quick Look") { actions.preview?(path) }
-                        if actions.reveal != nil { Button("Show in Finder") { actions.reveal?(path) } }
-                        if actions.saveAs != nil { Button("Save As…") { actions.saveAs?(path) } }
-                        Button("Copy Path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) }
+                        if isMarkdown {
+                            Button("Preview Markdown") { actions.preview?(path) }
+                            if let open = actions.open { Button("Download and Open") { open(path) } }
+                            if let openExternal = actions.openExternal { Button("Open in Default App") { openExternal(path) } }
+                            if let reveal = actions.reveal { Button("Show in Finder") { reveal(path) } }
+                            if let saveAs = actions.saveAs { Button("Save As…") { saveAs(path) } }
+                            Button("Copy Path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) }
+                        } else {
+                            if actions.open != nil { Button("Download and Open") { actions.open?(path) } }
+                            Button("Quick Look") { actions.preview?(path) }
+                            if actions.reveal != nil { Button("Show in Finder") { actions.reveal?(path) } }
+                            if actions.saveAs != nil { Button("Save As…") { actions.saveAs?(path) } }
+                            Button("Copy Path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) }
+                        }
                     }
                 }
             }

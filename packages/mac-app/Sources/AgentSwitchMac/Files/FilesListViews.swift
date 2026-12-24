@@ -101,14 +101,19 @@ private struct FilesNote: View {
     }
 }
 
-/// Clicks on a row: one selects (⌘, ⇧), the second of a double click opens.
+/// Clicks on a row: one selects (⌘, ⇧) — and opens Markdown files in the built-in preview (#5274) — the second of a
+/// double click opens.
 @MainActor
 private func clicked(_ files: FilesColumn, _ path: String, classic: Bool) {
     files.focusKeys()
     let event = NSApp.currentEvent
     let flags = event?.modifierFlags ?? []
-    if (event?.clickCount ?? 1) >= 2, !flags.contains(.command), !flags.contains(.shift) { return files.open(path) }
+    let modified = flags.contains(.command) || flags.contains(.shift)
+    if (event?.clickCount ?? 1) >= 2, !modified { return files.open(path) }
     files.select(path, command: flags.contains(.command), shift: flags.contains(.shift), classic: classic)
+    if !modified, let e = files.entry(path), FilesColumn.markdown(e) {
+        files.previewMarkdown(path)
+    }
 }
 
 extension View {
@@ -135,9 +140,15 @@ private struct FilesRowMenu: View {
     var body: some View {
         let paths = files.selection.contains(path) ? files.selection : [path]
         if !entry.locked {
+            let isMarkdown = FilesColumn.markdown(entry)
             if files.target() != nil { Button("Add to Reply") { files.addToReply(paths) } }
-            if !entry.isFolder { Button("Quick Look") { files.select(path, classic: false); files.toggleQuickLook() } }
-            Button("Open") { paths.forEach(files.open) }
+            if isMarkdown {
+                Button("Preview Markdown") { files.previewMarkdown(path) }
+                Button(files.local ? "Open in Default App" : "Download and Open") { paths.forEach(files.openExternally) }
+            } else {
+                if !entry.isFolder { Button("Quick Look") { files.select(path, classic: false); files.toggleQuickLook() } }
+                Button("Open") { paths.forEach(files.open) }
+            }
             if entry.isFolder {
                 Divider()
                 Button("New File…") { files.startNew(folder: false, inside: path) }
@@ -146,7 +157,10 @@ private struct FilesRowMenu: View {
             Divider()
             if files.local { Button("Show in Finder") { files.showInFinder(paths) } }
             // Another node's file onto this Mac (docs/files-v0.md §13); this Mac's are here already.
-            if !files.local, !entry.isFolder { Button("Download") { files.download(paths) } }
+            if !files.local, !entry.isFolder {
+                Button("Download") { files.download(paths) }
+                if paths.count == 1 { Button("Save As…") { files.saveAs(path) } }
+            }
             Button("Copy Path") { files.copyPaths(paths) }
             if files.relativeAvailable(paths) { Button("Copy Relative Path") { files.copyPaths(paths, relative: true) } }
             if entry.isFolder { Button("New Terminal Here") { files.newTerminal(entry.kind == .link ? entry.link?.target ?? path : path) } }
@@ -378,7 +392,10 @@ private struct ClassicFolderRow: View {
         .onTapGesture {
             // Finder's columns: a click on a folder goes into it; in the left column, a file moves the row of columns back.
             if let column, entry.isFolder, !entry.locked { files.focusKeys(); files.open(path) }
-            else if column == 0, !entry.locked, let up = FilesPath.parent(of: path) { files.go(to: up); files.select(path, classic: true) }
+            else if column == 0, !entry.locked, let up = FilesPath.parent(of: path) {
+                files.go(to: up); files.select(path, classic: true)
+                if FilesColumn.markdown(entry) { files.previewMarkdown(path) }
+            }
             else { clicked(files, path, classic: true) }
         }
         .onHover { hovering = $0 }

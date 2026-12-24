@@ -260,9 +260,26 @@ final class FilesColumn {
         Task { await reveal(path, reading: folder) }
     }
 
+    /// Built-in rendered Markdown sheet opened on left-click in the Files column (#5274).
+    struct MarkdownPreview: Identifiable, Equatable {
+        let id = UUID()
+        let path: String
+        let name: String
+        let size: Int64
+        let mtime: Double
+    }
+    var markdownPreview: MarkdownPreview?
+
     /// A Markdown file shown as it reads: a file (one a link leads to that is a file too), not a locked place.
     static func markdown(_ entry: FileEntry) -> Bool {
         MarkdownFile.named(entry.name) && !entry.locked && (entry.kind == .file || (entry.kind == .link && entry.link?.kind == .file))
+    }
+
+    /// Opens a Markdown file in the built-in rendered Markdown preview sheet (#5274), without downloading to Downloads
+    /// or launching an external app.
+    func previewMarkdown(_ path: String) {
+        guard let e = entry(path), Self.markdown(e) else { return }
+        markdownPreview = MarkdownPreview(path: path, name: e.name, size: e.size, mtime: e.mtime)
     }
 
     /// A link in a Markdown file shown to another one (user #1764): selected as a click would select it, shown as it
@@ -272,6 +289,7 @@ final class FilesColumn {
         guard let folder = FilesPath.parent(of: path) else { return refused("读不到这个文件") }
         links += 1
         let click = links, mark = moves
+        let keepSheet = markdownPreview != nil
         Task {
             await load(folder)
             guard links == click, moves == mark else { return }
@@ -279,6 +297,9 @@ final class FilesColumn {
             guard Self.markdown(e) else { return refused(e.locked ? "这个文件不能在这里打开" : "这不是一个普通文件") }
             show(folder: folder)
             await reveal(path, reading: folder) { self.links == click }
+            if keepSheet, links == click {
+                markdownPreview = MarkdownPreview(path: path, name: e.name, size: e.size, mtime: e.mtime)
+            }
         }
     }
     /// The order folder reads are taken in (`load`).
@@ -305,6 +326,7 @@ final class FilesColumn {
         moves += 1
         awaitsPlace = false
         lookRound += 1
+        markdownPreview = nil
         downloadsClaim = nil
         open = false
         keep("open", false)
@@ -567,17 +589,43 @@ final class FilesColumn {
         }
     }
 
-    /// `Open`: a folder as the shown one; a file to its own application (another node's is fetched first, cached and
-    /// deduplicated while in flight so repeated clicks do not re-download the same file).
+    /// `Open`: a folder as the shown one; Markdown files open in the built-in preview (#5274); other files open in
+    /// their own application (another node's is fetched first, cached and deduplicated while in flight).
     func open(_ path: String) {
         guard let e = entry(path), !e.locked else { return }
         if e.isFolder { return go(to: e.kind == .link ? e.link?.target ?? path : path) }
+        if Self.markdown(e) { return previewMarkdown(path) }
+        openExternally(path)
+    }
+
+    /// Opens a file in its external default application (from the context menu; another node's is fetched first).
+    func openExternally(_ path: String) {
+        guard let e = entry(path), !e.locked, !e.isFolder else { return }
         if local { openWorkspaceFile(URL(fileURLWithPath: path)); return }
         guard openingPaths.insert(path).inserted else { return }
         Task { [weak self] in
             defer { self?.openingPaths.remove(path) }
             guard let url = await self?.fetched(path) else { return }
             self?.openWorkspaceFile(url)
+        }
+    }
+
+    /// `Save As…`: downloads a remote node's file to a user-chosen destination (#5274).
+    func saveAs(_ path: String) {
+        guard !local, let e = entry(path), !e.isFolder, !e.locked else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = (path as NSString).lastPathComponent
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let ask = client()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let to = try await ask.downloadFile(path: path, to: url)
+                try? DispatchQuarantine.mark(to)
+                NSWorkspace.shared.activateFileViewerSelecting([to])
+            } catch {
+                self.said = FilesRefusal(error).sentence(node: self.nodeName)
+            }
         }
     }
 
@@ -998,6 +1046,7 @@ final class FilesColumn {
         polling?.cancel()
         detailing?.cancel()
         endQuickLook()
+        markdownPreview = nil
         fetchRound += 1
         lookRound += 1
         fetchedFiles.removeAll()

@@ -200,7 +200,9 @@ struct RoomFilesSheet: View {
                                 Text("文件夹是空的。").font(.system(size: 12.5)).foregroundStyle(Look.faint).padding(.vertical, 24).frame(maxWidth: .infinity)
                             }
                             ForEach(shared.files) { file in
-                                Button { if let folder { model.onThisMac ? model.preview(file: folder + "/" + file.path) : model.fetch(file: folder + "/" + file.path, as: .open) } } label: {
+                                let fullPath = folder.map { $0 + "/" + file.path }
+                                let isMarkdown = MarkdownFile.named(file.path)
+                                Button { if let fullPath { model.openRoomFile(fullPath) } } label: {
                                     HStack(spacing: 10) {
                                         Text(file.path).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.middle)
                                         Spacer(minLength: 8)
@@ -210,9 +212,22 @@ struct RoomFilesSheet: View {
                                     .padding(.vertical, 6)
                                     .contentShape(Rectangle())
                                 }
-                                .contextMenu { Button("Put on Stage") { model.sheet = nil; model.stagePut(.file, path: file.path) } }
+                                .contextMenu {
+                                    if let fullPath {
+                                        if isMarkdown { Button("Preview Markdown") { model.openRoomFile(fullPath) } }
+                                        if model.onThisMac {
+                                            Button("Open in Default App") { model.openWorkspaceFile(URL(fileURLWithPath: fullPath)) }
+                                            Button("Show in Finder") { model.reveal(fullPath) }
+                                        } else {
+                                            Button("Download and Open") { model.fetch(file: fullPath, as: .open) }
+                                            Button("Save As…") { model.fetch(file: fullPath, as: .saveAs) }
+                                        }
+                                        Divider()
+                                    }
+                                    Button("Put on Stage") { model.sheet = nil; model.stagePut(.file, path: file.path) }
+                                }
                                 .buttonStyle(.plain)
-                                .help("预览")
+                                .help(isMarkdown ? "预览 Markdown" : (model.onThisMac ? "预览" : "点开：下载到「下载」文件夹并打开"))
                                 HairRule(color: Look.line)
                             }
                             if shared.more { Text("还有更多文件没有列出。").font(.system(size: 12)).foregroundStyle(Look.faint).padding(.top, 8) }

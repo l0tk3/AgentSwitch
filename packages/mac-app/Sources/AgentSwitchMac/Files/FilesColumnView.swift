@@ -33,6 +33,10 @@ struct FilesColumnView: View {
         }
         .overlay(alignment: .leading) { FilesResizeEdge(files: files) }
         .modifier(FilesChrome(floating: floating))
+        .sheet(item: Binding(get: { files.markdownPreview }, set: { files.markdownPreview = $0 })) { doc in
+            FilesMarkdownSheet(files: files, doc: doc)
+                .environment(\.interfaceLook, look)
+        }
         .environment(\.filesClassic, look.isClassic)
     }
 

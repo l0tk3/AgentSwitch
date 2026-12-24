@@ -100,20 +100,38 @@ struct FilesPreview: View {
 /// A Markdown file, as it reads (user #1764): this Mac's read from disk, another node's through its service — whole
 /// up to `MarkdownFile.renderLimit`, its start past it, by the size of the file read (review #1800). A link to another
 /// Markdown file beside it selects that one in the column, as a click would (locked, not a file: not).
-private struct FilesMarkdownPane: View {
+struct FilesMarkdownPane: View {
     let files: FilesColumn
     let path: String
-    let entry: FileEntry
+    let size: Int64
+    let mtime: Double
+    var compact: Bool = true
     @State private var read: MarkdownFile.Read?
     @State private var refused: String?
+
+    init(files: FilesColumn, path: String, entry: FileEntry, compact: Bool = true) {
+        self.files = files
+        self.path = path
+        self.size = entry.size
+        self.mtime = entry.mtime
+        self.compact = compact
+    }
+
+    init(files: FilesColumn, doc: FilesColumn.MarkdownPreview) {
+        self.files = files
+        self.path = doc.path
+        self.size = doc.size
+        self.mtime = doc.mtime
+        self.compact = false
+    }
 
     var body: some View {
         MarkdownDocView(text: read?.text, size: read?.size ?? 0, problem: read?.problem,
                         base: URL(fileURLWithPath: FilesPath.parent(of: path) ?? "/", isDirectory: true),
-                        open: { url in files.show(markdown: url.path) { why in say(why) } }, notice: refused, compact: true)
+                        open: { url in files.show(markdown: url.path) { why in say(why) } }, notice: refused, compact: compact)
             // Read again for another file, node, or the same one changed; a read asked before is not shown over it
             // (review #1799).
-            .task(id: "\(files.node ?? "")|\(path)|\(entry.mtime)|\(entry.size)") {
+            .task(id: "\(files.node ?? "")|\(path)|\(mtime)|\(size)") {
                 read = nil
                 refused = nil
                 let got = await load()
@@ -135,6 +153,28 @@ private struct FilesMarkdownPane: View {
         } catch {
             return MarkdownFile.Read(problem: "读不到这个文件：\(error.localizedDescription)")
         }
+    }
+}
+
+/// Full-size built-in Markdown preview sheet opened when clicking a Markdown file in the Files column (#5274).
+struct FilesMarkdownSheet: View {
+    let files: FilesColumn
+    let doc: FilesColumn.MarkdownPreview
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(doc.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 8)
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            HairRule(color: Look.line)
+            FilesMarkdownPane(files: files, doc: doc)
+        }
+        .frame(minWidth: 560, idealWidth: 720, minHeight: 420, idealHeight: 640)
+        .background(Look.ground)
     }
 }
 

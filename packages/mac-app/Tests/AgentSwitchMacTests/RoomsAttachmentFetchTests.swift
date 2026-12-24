@@ -2,7 +2,7 @@ import XCTest
 @testable import AgentSwitchMac
 @testable import AgentSwitchMacCore
 
-private actor StubFileTransport: HTTPTransport {
+private actor StubFileTransport: HTTPTransport, DispatchStreamingTransport {
     private(set) var requests: [String] = []
     private var payload: Data = Data("pdf-bytes".utf8)
     private var held = false
@@ -25,6 +25,15 @@ private actor StubFileTransport: HTTPTransport {
             await withCheckedContinuation { waiters.append($0) }
         }
         return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+
+    func stream(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        let (data, response) = try await send(request)
+        let stream = AsyncThrowingStream<Data, Error> { continuation in
+            continuation.yield(data)
+            continuation.finish()
+        }
+        return (response, stream)
     }
 }
 
@@ -170,5 +179,52 @@ final class RoomsAttachmentFetchTests: XCTestCase {
         XCTAssertNotEqual(opened[2], opened[0])
         let afterUpdateReqs = await transport.requests.count
         XCTAssertEqual(afterUpdateReqs, 2)
+    }
+
+    /// Regression test for `#5274`: clicking Markdown files in Rooms (local or remote) or Files column opens the
+    /// built-in Markdown preview instead of downloading into Downloads or calling `NSWorkspace.open`, while explicit
+    /// external open from context menu remains available.
+    func testMarkdownClickOpensBuiltInPreviewAndKeepsExternalOpenInContextMenu() async throws {
+        let transport = StubFileTransport()
+        await transport.setPayload(Data("# Release Notes\n\nHello".utf8))
+        let cache = RoomOpenFileCache()
+        var opened: [URL] = []
+        let remoteModel = try makeModel(transport: transport, nodeId: "node-a", cache: cache, opened: { opened.append($0) })
+        remoteModel.onThisMac = false
+
+        // Remote room `.md` click -> built-in RoomMarkdown preview via fetchMarkdown; zero Downloads files, zero NSWorkspace.open
+        remoteModel.openRoomFile("/remote/proj/README.md")
+        try await waitUntil("remote markdown preview shown") { remoteModel.markdownShown != nil }
+        XCTAssertEqual(remoteModel.markdownShown?.name, "README.md")
+        XCTAssertEqual(remoteModel.markdownShown?.read?.text, "# Release Notes\n\nHello")
+        XCTAssertTrue(opened.isEmpty, "left-clicking remote .md must not launch external app")
+        let filesInDownloads = try FileManager.default.contentsOfDirectory(atPath: tmp.path)
+        XCTAssertTrue(filesInDownloads.isEmpty, "left-clicking remote .md must not write to Downloads")
+
+        // Explicit context menu "Download and Open" (fetch as .open) still downloads and opens externally
+        remoteModel.fetch(file: "/remote/proj/README.md", as: .open)
+        try await waitUntil("explicit remote markdown external open") { opened.count == 1 }
+        XCTAssertEqual(opened[0].lastPathComponent, "README.md")
+
+        // Files column `.md` default open -> built-in FilesMarkdownSheet without downloading or launching external app
+        let filesTransport = StubFileTransport()
+        await filesTransport.setPayload(Data("# Guide".utf8))
+        let remoteFiles = FilesColumn(node: "node-a", nodeName: "Node A", client: { DaemonClient(port: 4711, transport: filesTransport) }, defaults: nil)
+        defer { remoteFiles.stop() }
+        var filesOpened: [URL] = []
+        remoteFiles.openWorkspaceFile = { filesOpened.append($0) }
+        let mdEntry = FileEntry(name: "GUIDE.MARKDOWN", kind: .file, size: 7, mtime: 1000, hidden: false, dim: false, locked: false, fixed: false, link: nil)
+        remoteFiles.stage(root: "/remote", levels: [FileLevel(path: "/remote", parent: "/", home: "/remote", entries: [mdEntry])])
+
+        remoteFiles.open("/remote/GUIDE.MARKDOWN")
+        XCTAssertEqual(remoteFiles.markdownPreview?.path, "/remote/GUIDE.MARKDOWN")
+        XCTAssertTrue(filesOpened.isEmpty)
+        let reqsBeforeExternal = await filesTransport.requests.count
+        XCTAssertEqual(reqsBeforeExternal, 0)
+
+        // Explicit context menu external open still downloads and opens in default app
+        remoteFiles.openExternally("/remote/GUIDE.MARKDOWN")
+        try await waitUntil("explicit files markdown external open") { filesOpened.count == 1 }
+        XCTAssertEqual(filesOpened[0].lastPathComponent, "GUIDE.MARKDOWN")
     }
 }
