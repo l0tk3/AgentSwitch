@@ -1289,9 +1289,17 @@ final class RoomsModel {
     /// What a file of a room on another node is fetched for (user #255, #258: 点开就下载).
     enum Fetch { case open, preview, saveAs }
 
+    /// Testable hooks for `.open` caching, Downloads target folder, and opening files (#5248).
+    @ObservationIgnored var openFileCache: RoomOpenFileCache = .shared
+    @ObservationIgnored var openDownloadsFolder: () -> URL = {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser
+    }
+    @ObservationIgnored var openWorkspaceFile: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
     /// A file of a room on another node: fetched from there (the folder's own by its place in it, any other a message
-    /// came with by its whole path). `open`: into Downloads and opened in its app; `preview`: Quick Look; `saveAs`:
-    /// where the user says.
+    /// came with by its whole path). `open`: into Downloads and opened in its app (cached by node, room and path so
+    /// repeat clicks reuse the downloaded copy and concurrent clicks do not download twice); `preview`: Quick Look;
+    /// `saveAs`: where the user says.
     func fetch(file path: String, as how: Fetch) {
         guard let id = selected else { return }
         let name = (path as NSString).lastPathComponent
@@ -1299,6 +1307,32 @@ final class RoomsModel {
         if let folder = room?.folder, path.hasPrefix(folder + "/") { wanted = String(path.dropFirst(folder.count + 1)) } else { wanted = path }
         // A Markdown file shown as it reads: its start, as large as is shown, not the whole of it (review #1800).
         if how == .preview, MarkdownFile.named(name) { return fetchMarkdown(wanted, path: path, name: name, in: id) }
+        let node = nodeId
+        let ask = client()
+        if how == .open {
+            let key = RoomOpenFileCache.Key(nodeId: node ?? "", roomId: id, path: wanted)
+            if let cached = openFileCache.existingURL(for: key) {
+                openWorkspaceFile(cached)
+                return
+            }
+            guard openFileCache.begin(key) else { return }
+            let downloads = openDownloadsFolder()
+            Task {
+                defer { openFileCache.finish(key) }
+                do {
+                    let data = try await ask.roomFile(wanted, in: id)
+                    let target = Self.free(downloads.appendingPathComponent(name))
+                    try data.write(to: target)
+                    openFileCache.store(target, for: key)
+                    openWorkspaceFile(target)
+                } catch {
+                    if nodeId == node, selected == id {
+                        problem = "\(name) 取不下来：\(Self.say(error))"
+                    }
+                }
+            }
+            return
+        }
         var target: URL?
         /// A preview's folder, held while it is fetched (Settings › Storage leaves it be).
         var claim: MacCopyClaim?
@@ -1309,8 +1343,7 @@ final class RoomsModel {
             guard panel.runModal() == .OK, let url = panel.url else { return }
             target = url
         case .open:
-            let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser
-            target = Self.free(downloads.appendingPathComponent(name))
+            return
         case .preview:
             // Its own folder each time: two windows' previews of one name never meet (review #1163).
             let dir = MacFetchedCopies.roomFolder(id).appendingPathComponent(String(UUID().uuidString.prefix(8)), isDirectory: true)
@@ -1319,18 +1352,17 @@ final class RoomsModel {
             previewRound += 1
         }
         guard let target else { return }
-        let node = nodeId
         let round = previewRound
         Task {
             do {
-                let data = try await client().roomFile(wanted, in: id)
+                let data = try await ask.roomFile(wanted, in: id)
                 // A preview for a room left meanwhile (or another node's page), or one asked after it, or the preview closed
                 // since: neither written nor shown (review #1174).
                 if claim != nil, !(selected == id && nodeId == node && previewRound == round) { return }
                 if claim != nil { try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true) }
                 try data.write(to: target)
                 switch how {
-                case .open: NSWorkspace.shared.open(target)
+                case .open: openWorkspaceFile(target)
                 case .preview:
                     shownCopy = claim
                     if MarkdownFile.named(name) { markdownShown = RoomMarkdown(name: name, local: target, path: path, node: node, room: id) } else { previewing = target }
@@ -2573,5 +2605,45 @@ extension RoomNameOffer.Key {
         case .tab, .enter: self = .take
         case .escape: self = .close
         }
+    }
+}
+
+/// Caches locally downloaded room attachments opened from another node (#5248) so repeated clicks reopen the same
+/// file instead of re-downloading numbered copies into Downloads, and deduplicates concurrent `.open` clicks.
+@MainActor
+final class RoomOpenFileCache {
+    struct Key: Hashable, Sendable {
+        let nodeId: String
+        let roomId: String
+        let path: String
+    }
+
+    static let shared = RoomOpenFileCache()
+
+    private var paths: [Key: URL] = [:]
+    private var inFlight: Set<Key> = []
+
+    /// Returns the cached local URL if it still exists on disk as a regular file; prunes stale entries.
+    func existingURL(for key: Key) -> URL? {
+        guard let url = paths[key] else { return nil }
+        if let type = try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType,
+           type == .typeRegular {
+            return url
+        }
+        paths.removeValue(forKey: key)
+        return nil
+    }
+
+    /// Marks `key` as downloading; returns `false` if a download for `key` is already in flight.
+    func begin(_ key: Key) -> Bool {
+        inFlight.insert(key).inserted
+    }
+
+    func finish(_ key: Key) {
+        inFlight.remove(key)
+    }
+
+    func store(_ url: URL, for key: Key) {
+        paths[key] = url
     }
 }
