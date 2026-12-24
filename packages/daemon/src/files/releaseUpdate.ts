@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -55,8 +55,17 @@ export function newerRelease(next: string, current: string): boolean {
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
   return false;
 }
-type Offer = { version: string; url: string; digest: string; asset: string };
-type State = { current: string; supported: boolean; reason?: string; phase: string; available?: string; staged?: string; error?: string; last?: unknown };
+function positiveBytes(value: unknown): number | undefined {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const n = Number(value.trim());
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  }
+  return undefined;
+}
+export type ReleaseProgress = { stage: "downloading" | "verifying"; downloaded: number; total?: number };
+type Offer = { version: string; url: string; digest: string; asset: string; size?: number };
+type State = { current: string; supported: boolean; reason?: string; phase: string; available?: string; staged?: string; progress?: ReleaseProgress; error?: string; last?: unknown };
 
 /** All network input comes from this repository's release API. Preparing never restarts anything. */
 export class ReleaseUpdater {
@@ -82,14 +91,14 @@ export class ReleaseUpdater {
   snapshot(): State {
     let last: unknown;
     try { last = JSON.parse(readFileSync(join(this.dir, "result.json"), "utf8")); } catch { /* no install yet */ }
-    return { ...this.state, ...(last ? { last } : {}) };
+    return { ...this.state, ...(this.state.progress ? { progress: { ...this.state.progress } } : {}), ...(last ? { last } : {}) };
   }
   async check(): Promise<State> {
     if (["downloading", "installing"].includes(this.state.phase)) return this.snapshot();
     const op = ++this.op;
     const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "AgentSwitch" }, signal: AbortSignal.timeout(20_000) });
     if (!r.ok) throw new Error(`检查 GitHub 更新失败（HTTP ${r.status}）`);
-    const v = await r.json() as { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: { name: string; browser_download_url: string; digest?: string }[] };
+    const v = await r.json() as { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: { name: string; browser_download_url: string; digest?: string; size?: number }[] };
     if (op !== this.op) return this.snapshot();
     const version = v.tag_name?.replace(/^v/, "") ?? "";
     if (v.draft || v.prerelease || !/^v\d+\.\d+\.\d+$/.test(v.tag_name ?? "")) throw new Error("发布版本格式无效");
@@ -100,7 +109,8 @@ export class ReleaseUpdater {
     this.offer = undefined;
     if (newerRelease(version, this.current)) {
       if (!file || !/^sha256:[a-f0-9]{64}$/.test(file.digest ?? "") || file.browser_download_url !== `https://github.com/${REPO}/releases/download/v${version}/${this.asset}`) throw new Error("发布缺少本节点的安装包或 SHA-256 校验信息");
-      this.offer = { version, asset: file.name, url: file.browser_download_url, digest: file.digest!.slice(7) };
+      const size = positiveBytes(file.size);
+      this.offer = { version, asset: file.name, url: file.browser_download_url, digest: file.digest!.slice(7), ...(size !== undefined ? { size } : {}) };
     }
     const stillReady = staged !== undefined && this.offer?.version === staged;
     this.state = { current: this.current, supported: this.state.supported, ...(this.state.reason ? { reason: this.state.reason } : {}), phase: stillReady ? "ready" : "checked", ...(this.offer ? { available: version } : {}), ...(stillReady ? { staged } : {}) };
@@ -111,9 +121,12 @@ export class ReleaseUpdater {
     if (["downloading", "installing"].includes(this.state.phase)) throw new Error("更新正在进行");
     const offer = this.offer;
     this.op++;
-    this.state = { ...this.state, phase: "downloading" };
-    delete this.state.error;
-    void this.download(offer).catch((e: unknown) => { this.state = { ...this.state, phase: "failed", error: e instanceof Error ? e.message : "下载失败" }; });
+    const { error: _error, progress: _progress, ...rest } = this.state;
+    this.state = { ...rest, phase: "downloading", progress: { stage: "downloading", downloaded: 0, ...(offer.size !== undefined ? { total: offer.size } : {}) } };
+    void this.download(offer).catch((e: unknown) => {
+      const { progress: _p, ...after } = this.state;
+      this.state = { ...after, phase: "failed", error: e instanceof Error ? e.message : "下载失败" };
+    });
     return this.snapshot();
   }
   private async download(offer: Offer): Promise<void> {
@@ -123,7 +136,25 @@ export class ReleaseUpdater {
     mkdirSync(unpack, { recursive: true });
     const r = await fetch(offer.url, { signal: AbortSignal.timeout(15 * 60_000) });
     if (!r.ok || !r.body) throw new Error(`下载安装包失败（HTTP ${r.status}）`);
-    await pipeline(Readable.fromWeb(r.body as never), createWriteStream(archive, { mode: 0o600 }));
+    const encoding = r.headers.get("content-encoding")?.trim().toLowerCase();
+    const headerTotal = !encoding || encoding === "identity" ? positiveBytes(r.headers.get("content-length")) : undefined;
+    const total = headerTotal ?? offer.size;
+    let downloaded = 0;
+    const setProgress = (stage: ReleaseProgress["stage"]) => {
+      const knownTotal = total !== undefined && downloaded <= total ? total : undefined;
+      const reportedTotal = stage === "verifying" ? (knownTotal ?? (downloaded > 0 ? downloaded : undefined)) : knownTotal;
+      this.state = { ...this.state, progress: { stage, downloaded, ...(reportedTotal !== undefined ? { total: reportedTotal } : {}) } };
+    };
+    setProgress("downloading");
+    const meter = new Transform({
+      transform(chunk: Buffer | Uint8Array | string, _encoding, callback) {
+        downloaded += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+        setProgress("downloading");
+        callback(null, chunk);
+      },
+    });
+    await pipeline(Readable.fromWeb(r.body as never), meter, createWriteStream(archive, { mode: 0o600 }));
+    setProgress("verifying");
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(archive)) hash.update(chunk);
     if (hash.digest("hex") !== offer.digest) throw new Error("安装包 SHA-256 校验失败，未安装");
@@ -148,7 +179,8 @@ export class ReleaseUpdater {
       const pkg = JSON.parse(readFileSync(join(unpack, "runtime", "daemon", "package.json"), "utf8")) as { version?: string };
       if (pkg.version !== offer.version || !existsSync(join(unpack, "runtime", "node", "bin", "node"))) throw new Error("Linux 安装包版本或内容无效");
     }
-    this.state = { ...this.state, phase: "ready", staged: offer.version };
+    const { progress: _p, error: _e, ...rest } = this.state;
+    this.state = { ...rest, phase: "ready", staged: offer.version };
   }
   async install(version: string): Promise<State> {
     if (this.state.phase !== "ready" || this.state.staged !== version) throw new Error("该版本尚未下载并校验完成");

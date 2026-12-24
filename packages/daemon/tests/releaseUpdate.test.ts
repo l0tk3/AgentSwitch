@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
@@ -56,8 +57,105 @@ describe("explicit node release updates", () => {
       updater.prepare("0.2.0");
       await vi.waitFor(() => expect(updater.snapshot().phase).toBe("failed"));
       expect(updater.snapshot().error).toContain("SHA-256");
+      expect(updater.snapshot().progress).toBeUndefined();
       expect(existsSync(join(home, "update-request.json"))).toBe(false);
       await expect(updater.install("0.2.0")).rejects.toThrow("尚未下载");
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("reports streaming download progress from Content-Length and clears it on ready (#5406)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "as-release-progress-"));
+    try {
+      // Build a minimal valid Linux runtime tarball so download reaches verifying + ready cleanly on both macOS and Linux.
+      const src = join(home, "src");
+      mkdirSync(join(src, "runtime", "daemon"), { recursive: true });
+      mkdirSync(join(src, "runtime", "node", "bin"), { recursive: true });
+      writeFileSync(join(src, "runtime", "daemon", "package.json"), JSON.stringify({ version: "0.2.0" }));
+      writeFileSync(join(src, "runtime", "node", "bin", "node"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      const tarPath = join(home, "pkg.tar.gz");
+      await promisify(execFile)("tar", ["-czf", tarPath, "-C", src, "runtime"]);
+      const bytes = readFileSync(tarPath);
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      const asset = "agentswitch-runtime-linux-x86_64.tar.gz";
+      const split = Math.floor(bytes.length / 2);
+
+      let releaseSecondChunk!: () => void;
+      const waitSecondChunk = new Promise<void>((resolve) => { releaseSecondChunk = resolve; });
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new Uint8Array(bytes.subarray(0, split)));
+          await waitSecondChunk;
+          controller.enqueue(new Uint8Array(bytes.subarray(split)));
+          controller.close();
+        },
+      });
+      const fetcher = vi.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          tag_name: "v0.2.0",
+          draft: false,
+          prerelease: false,
+          assets: [{ name: asset, browser_download_url: `https://github.com/l0tk3/AgentSwitch/releases/download/v0.2.0/${asset}`, digest: `sha256:${digest}`, size: bytes.length }],
+        })))
+        .mockResolvedValueOnce(new Response(stream, { headers: { "Content-Length": String(bytes.length) } }));
+      vi.stubGlobal("fetch", fetcher);
+
+      const updater = new ReleaseUpdater(home, "0.1.0", undefined, { platform: "linux", arch: "x64" });
+      // Force supported=true without needing a real Linux current symlink in tests.
+      (updater as unknown as { state: { supported: boolean } }).state.supported = true;
+      await updater.check();
+
+      const started = updater.prepare("0.2.0");
+      expect(started.phase).toBe("downloading");
+      expect(started.progress).toEqual({ stage: "downloading", downloaded: 0, total: bytes.length });
+      // Mutating a snapshot copy must not mutate internal progress state.
+      started.progress!.downloaded = 999999;
+      expect(updater.snapshot().progress?.downloaded).toBeLessThan(999999);
+
+      await vi.waitFor(() => expect(updater.snapshot().progress).toEqual({ stage: "downloading", downloaded: split, total: bytes.length }));
+      releaseSecondChunk();
+      await vi.waitFor(() => expect(updater.snapshot().phase).toBe("ready"));
+      expect(updater.snapshot().staged).toBe("0.2.0");
+      expect(updater.snapshot().progress).toBeUndefined();
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("falls back to GitHub asset size without Content-Length and drops misleading smaller totals (#5406)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "as-release-fallback-"));
+    try {
+      const asset = releaseAsset(process.platform, process.arch)!;
+      let releaseSecond!: () => void;
+      let releaseClose!: () => void;
+      const waitSecond = new Promise<void>((resolve) => { releaseSecond = resolve; });
+      const waitClose = new Promise<void>((resolve) => { releaseClose = resolve; });
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new Uint8Array(64));
+          await waitSecond;
+          controller.enqueue(new Uint8Array(64));
+          await waitClose;
+          controller.close();
+        },
+      });
+      const fetcher = vi.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          tag_name: "v0.2.0",
+          draft: false,
+          prerelease: false,
+          assets: [{ name: asset, browser_download_url: `https://github.com/l0tk3/AgentSwitch/releases/download/v0.2.0/${asset}`, digest: `sha256:${"0".repeat(64)}`, size: 100 }],
+        })))
+        // Omit Content-Length (fallback to asset size=100), then stream 128 bytes (>100) so total is dropped instead of >100%.
+        .mockResolvedValueOnce(new Response(stream, { headers: { "Content-Encoding": "gzip", "Content-Length": "50" } }));
+      vi.stubGlobal("fetch", fetcher);
+
+      const updater = new ReleaseUpdater(home, "0.1.0", join(home, "AgentSwitch.app"));
+      await updater.check();
+      updater.prepare("0.2.0");
+      await vi.waitFor(() => expect(updater.snapshot().progress).toEqual({ stage: "downloading", downloaded: 64, total: 100 }));
+      releaseSecond();
+      await vi.waitFor(() => expect(updater.snapshot().progress).toEqual({ stage: "downloading", downloaded: 128 }));
+      releaseClose();
+      await vi.waitFor(() => expect(updater.snapshot().phase).toBe("failed"));
+      expect(updater.snapshot().progress).toBeUndefined();
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 });
