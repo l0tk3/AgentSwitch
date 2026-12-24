@@ -63,7 +63,6 @@ sealed class SettingsRoute(val key: String) {
     data object Mac : SettingsRoute("settings/mac")
     data object Sessions : SettingsRoute("settings/sessions")
     data class Session(val summary: SessionSummary) : SettingsRoute("settings/session/${summary.id}")
-    data object Proxies : SettingsRoute("settings/proxies")
     data object RoomsOnMac : SettingsRoute("settings/roomsonmac")
     data object MacApp : SettingsRoute("settings/macapp")
     data object RoomsAndTopics : SettingsRoute("settings/roomsandtopics")
@@ -231,7 +230,6 @@ internal fun RouteContent(route: SettingsRoute) {
         SettingsRoute.Mac -> model.profile?.let { MacDetailsView(it) }
         SettingsRoute.Sessions -> OfOneMac { SessionsView() }
         is SettingsRoute.Session -> com.agentswitch.android.terminals.SessionTranscriptView(route.summary)
-        SettingsRoute.Proxies -> OfOneMac { ProxiesPage() }
         SettingsRoute.RoomsOnMac -> OfOneMac { RoomsOnMacPage(rememberOpen()) }
         SettingsRoute.MacApp -> OfOneMac { MacAppPage() }
         SettingsRoute.RoomsAndTopics -> RoomsAndTopicsPage()

@@ -42,7 +42,10 @@ import com.agentswitch.android.rememberBack
 import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.RecordTextSize
+import com.agentswitch.kit.api.ClashView
+import com.agentswitch.kit.api.clash
 import com.agentswitch.kit.api.roomSettings
+import kotlinx.coroutines.CancellationException
 import com.agentswitch.kit.connection.ConnectionPhase
 import com.agentswitch.kit.connection.ConnectionState
 import com.agentswitch.kit.design.AppTheme
@@ -84,7 +87,6 @@ fun SettingsTab() {
         }
         // Profiles (ProfilesScreen.kt): the list, an older Codex profile, a key profile through a relay.
         when (screen) {
-            "proxies" -> open(SettingsRoute.Proxies)
             "profiles" -> proxyNav.openProfiles()
             "profile" -> { proxyNav.openProfiles(); proxyNav.openProfile("codex", "c0dex00002") }
             "keyprofile" -> { proxyNav.openProfiles(); proxyNav.openProfile("codex", "c0dex00001") }
@@ -105,12 +107,19 @@ fun SettingsTab() {
         }
     }
 
-    // Load proxy summary and Mac room settings while connected (refreshing on return to Settings tab).
+    // Load Clash status and Mac room settings while connected (refreshing on return to Settings tab).
     val api = model.api
-    var proxies by remember(api, demo) { mutableStateOf(if (demo) ProxiesOverview.demo() else ProxiesOverview()) }
+    var clash by remember(api, demo) { mutableStateOf<ClashView?>(if (demo) ClashDemo.view() else null) }
+    suspend fun loadClash(from: com.agentswitch.kit.api.AgentSwitchAPI): ClashView? = try {
+        from.clash()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        clash
+    }
     val idle = proxyNav.isEmpty
     LaunchedEffect(api, idle) {
-        if (api != null && idle) proxies = ProxiesOverview.load(api, keeping = proxies)
+        if (api != null && idle) clash = loadClash(api)
     }
     if (connected || demo) LoadMacRooms()
     val roomSettings = model.roomSettings
@@ -125,7 +134,7 @@ fun SettingsTab() {
 
     // The settings' list (Batch 1C, aligned with iOS): Current Mac → This Mac → Appearance → This Phone → Storage & About → Remove.
     val refresh: (suspend () -> Unit)? = if (api != null) ({
-        proxies = ProxiesOverview.load(api, keeping = proxies)
+        clash = loadClash(api)
         model.profile?.fingerprint?.let { mac -> roomSettings.load(mac) { api.roomSettings() } }
     }) else null
     SettingsPage("Settings", tab = true, onRefresh = refresh) {
@@ -149,12 +158,12 @@ fun SettingsTab() {
             FormSection("This Mac") {
                 NavRow("Passwords", first = true, monoValue = false) { proxyNav.openPasswords() }
                 NavRow("Profiles", monoValue = false) { proxyNav.openProfiles() }
-                if (!proxies.isEmpty) {
+                clash?.let { c ->
                     NavRow(
-                        "Proxies",
-                        value = proxies.summary,
-                        valueColor = if (proxies.clash?.todo?.isEmpty() == false) Theme.waiting else Theme.secondaryInk,
-                    ) { open(SettingsRoute.Proxies) }
+                        "Clash",
+                        value = c.word,
+                        valueColor = if (c.todo.isEmpty()) Theme.secondaryInk else Theme.waiting,
+                    ) { proxyNav.openClash() }
                 }
                 if (!roomSettings.unsupported && (roomSettings.settings != null || roomSettings.problem != null)) {
                     NavRow("Rooms on Mac", monoValue = false) { open(SettingsRoute.RoomsOnMac) }

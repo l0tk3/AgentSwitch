@@ -411,8 +411,50 @@ data class ClashPhone(val on: Boolean, val listening: Boolean, val links: List<L
     data class Link(/** `lan` or `tailnet`. */ val kind: String, val url: String) {
         val title: String get() = if (kind == "tailnet") "Tailscale" else "Wi-Fi"
 
+        /** The URL's normalized host (without IPv6 brackets, lowercase), or null if unparseable. */
+        val host: String?
+            get() = try { java.net.URI(url).host?.trim('[', ']')?.lowercase()?.takeIf { it.isNotEmpty() } } catch (_: Exception) { null }
+
         /** What opens a Clash app with the address to take the subscription from: the address is one value of it. */
         val install: String get() = "clash://install-config?url=${java.net.URLEncoder.encode(url, "UTF-8")}&name=AgentSwitch"
+    }
+
+    /**
+     * Picks the best subscription link for the phone's current connection (#5210):
+     * 1. exact host match with [endpoint],
+     * 2. same network family (Tailscale `100.x` / `.ts.net` / `Tailnet` vs LAN),
+     * 3. first available link as fallback.
+     */
+    fun preferredLink(endpoint: APIEndpoint?): Link? {
+        if (links.isEmpty()) return null
+        val targetHost = endpoint?.host?.trim('[', ']')?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (targetHost != null) {
+            links.firstOrNull { it.host == targetHost }?.let { return it }
+        }
+        if (endpoint != null) {
+            val wantTailscale = endpoint.kind == EndpointKind.Tailnet || isTailscaleHost(targetHost)
+            val familyMatch = if (wantTailscale) {
+                links.firstOrNull { it.kind == "tailnet" || isTailscaleHost(it.host) }
+            } else {
+                links.firstOrNull { it.kind == "lan" || (it.kind != "tailnet" && !isTailscaleHost(it.host)) }
+            }
+            if (familyMatch != null) return familyMatch
+        }
+        return links.first()
+    }
+
+    /** Remaining subscription links after excluding [preferredLink], in original order. */
+    fun otherLinks(endpoint: APIEndpoint?): List<Link> {
+        val chosen = preferredLink(endpoint) ?: return emptyList()
+        val chosenIndex = links.indexOf(chosen)
+        return links.filterIndexed { index, _ -> index != chosenIndex }
+    }
+
+    companion object {
+        private fun isTailscaleHost(host: String?): Boolean {
+            if (host.isNullOrEmpty()) return false
+            return host.endsWith(".ts.net") || host.startsWith("100.") || host.startsWith("fd7a:115c:a1e0:")
+        }
     }
 }
 

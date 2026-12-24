@@ -119,7 +119,7 @@ fun ClashScreen() {
         )
     }
 
-    ProxyPage("Clash", "Proxies", scroll = scroll, trailing = { if (clash.fetching) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
+    ProxyPage("Clash", "Settings", scroll = scroll, trailing = { if (clash.fetching) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
         clash.error?.let { message ->
             FormSection { FormRow(first = true) { ErrorText(message, { clash.error = null }, Modifier.weight(1f)) } }
         }
@@ -133,7 +133,7 @@ fun ClashScreen() {
                 RulesSection(clash, view)
                 DirectSection(clash, view, directAnchor)
                 DeliverySection(clash, view)
-                view.phone?.let { PhoneSection(clash, it) }
+                view.phone?.let { PhoneSection(clash, it, model.connection.endpoint) }
                 RoutingSection(clash, view, checkAnchor)
             }
         } else if (clash.loaded) {
@@ -324,9 +324,38 @@ private fun DirectSection(clash: ClashModel, view: ClashView, anchor: BringIntoV
  * directly in Clash at the Mac's LAN / Tailscale address (copied when no `clash://` handler is installed).
  */
 @Composable
-private fun PhoneSection(clash: ClashModel, phone: com.agentswitch.kit.api.ClashPhone) {
+private fun PhoneSection(
+    clash: ClashModel,
+    phone: com.agentswitch.kit.api.ClashPhone,
+    endpoint: com.agentswitch.kit.api.APIEndpoint?,
+) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var confirmRenew by remember { mutableStateOf(false) }
+    var showOthers by remember { mutableStateOf(false) }
+    var copiedUrl by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(copiedUrl) {
+        if (copiedUrl != null) {
+            delay(1500)
+            copiedUrl = null
+        }
+    }
+    val openLink: (com.agentswitch.kit.api.ClashPhone.Link) -> Unit = { link ->
+        try {
+            context.startActivity(
+                android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link.install))
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (_: Exception) {
+            val board = context.getSystemService(android.content.ClipboardManager::class.java)
+            board?.setPrimaryClip(android.content.ClipData.newPlainText("AgentSwitch", link.url))
+            clash.error = "没有找到能打开 clash:// 链接的 app，订阅地址已复制，可在 Clash 里粘贴导入"
+        }
+    }
+    val copyLink: (com.agentswitch.kit.api.ClashPhone.Link) -> Unit = { link ->
+        val board = context.getSystemService(android.content.ClipboardManager::class.java)
+        board?.setPrimaryClip(android.content.ClipData.newPlainText("AgentSwitch", link.url))
+        copiedUrl = link.url
+    }
     PixelBoxEffect(confirmRenew, { confirmRenew = false }) {
         PixelBox(
             head = "New Link", tone = PixelBox.Tone.Red,
@@ -334,20 +363,66 @@ private fun PhoneSection(clash: ClashModel, phone: com.agentswitch.kit.api.Clash
             actions = listOf(PixelBox.Action("New Link", PixelBox.Action.Role.Destructive) { clash.renewPhone() }),
         )
     }
+    val primary = phone.preferredLink(endpoint)
+    val others = phone.otherLinks(endpoint)
     FormSection("Phones") {
         SwitchRow("Serve to Stash and Clash", phone.on, { on -> clash.setPhone(on) }, first = true)
         phone.problem?.let { FormNote(it, color = Theme.waiting) }
         if (phone.on) {
-            phone.links.forEach { link ->
-                FormButton("Add to Clash · ${link.title}", {
-                    try {
-                        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link.install)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (_: Exception) {
-                        val board = context.getSystemService(android.content.ClipboardManager::class.java)
-                        board?.setPrimaryClip(android.content.ClipData.newPlainText("AgentSwitch", link.url))
-                        clash.error = "没有找到能打开 clash:// 链接的 app，订阅地址已复制，可在 Clash 里粘贴导入"
+            if (primary != null) {
+                FormRow(
+                    onClick = { openLink(primary) },
+                    onLongClick = { copyLink(primary) },
+                ) {
+                    Text("Add to Clash", color = Theme.ink, style = plain(16), maxLines = 1)
+                    Text(
+                        if (copiedUrl == primary.url) "Copied" else primary.title,
+                        Modifier.weight(1f),
+                        color = if (copiedUrl == primary.url) Theme.done else Theme.secondaryInk,
+                        style = mono(13),
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (others.isNotEmpty()) {
+                FormRow(onClick = { showOthers = !showOthers }) {
+                    Text("Other Addresses", color = Theme.secondaryInk, style = plain(15), maxLines = 1)
+                    Text(
+                        "${others.size}",
+                        Modifier.weight(1f),
+                        color = Theme.secondaryInk,
+                        style = mono(13),
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                    )
+                    LookGlyph(
+                        if (showOthers) "▴" else "▾",
+                        if (showOthers) LookSymbol.ChevronUp else LookSymbol.ChevronDown,
+                        color = Theme.secondaryInk,
+                        size = 13,
+                    )
+                }
+                if (showOthers) {
+                    for (link in others) {
+                        FormRow(
+                            onClick = { openLink(link) },
+                            onLongClick = { copyLink(link) },
+                        ) {
+                            Text(link.title, color = Theme.ink, style = plain(15), maxLines = 1)
+                            Text(
+                                if (copiedUrl == link.url) "Copied" else (link.host ?: link.url),
+                                Modifier.weight(1f),
+                                color = if (copiedUrl == link.url) Theme.done else Theme.secondaryInk,
+                                style = code(12),
+                                textAlign = TextAlign.End,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                })
+                }
             }
             if (phone.listening) {
                 FormButton("New Link…", { confirmRenew = true })

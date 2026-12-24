@@ -491,7 +491,15 @@ object DemoData {
                 "groups" to listOf(
                     mapOf("name" to "Media", "now" to "🇯🇵 日本家宽-02", "members" to listOf("🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇸🇬 新加坡-01", "🇺🇸 美国家宽-01")),
                 ),
-                "phone" to mapOf("on" to true, "listening" to true, "links" to listOf(mapOf("kind" to "lan", "url" to "http://192.168.1.5:4713/clash/sub"))),
+                "phone" to mapOf(
+                    "on" to true,
+                    "listening" to true,
+                    "links" to listOf(
+                        mapOf("kind" to "lan", "url" to "http://192.168.1.5:4713/clash/sub"),
+                        mapOf("kind" to "lan", "url" to "http://10.0.0.12:4713/clash/sub"),
+                        mapOf("kind" to "tailnet", "url" to "http://100.64.0.1:4713/clash/sub"),
+                    ),
+                ),
             ),
         ) as JsonObject
 

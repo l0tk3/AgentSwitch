@@ -19,47 +19,37 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentswitch.android.LocalAppModel
-import com.agentswitch.android.LocalNav
 import com.agentswitch.android.Nav
 import com.agentswitch.android.components.ErrorText
 import com.agentswitch.android.demo.DemoData
 import com.agentswitch.android.demo.LocalDemo
-import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.BrailleSpinner
-import com.agentswitch.android.rememberBack
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.code
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
-import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.BrowserProxyState
-import com.agentswitch.kit.api.ClashView
 import com.agentswitch.kit.api.ProfileChoice
-import com.agentswitch.kit.api.ProfileChoices
 import com.agentswitch.kit.api.ProxyDraft
 import com.agentswitch.kit.api.ProxyRequest
 import com.agentswitch.kit.api.ProxySetting
 import com.agentswitch.kit.api.ProxyText
 import com.agentswitch.kit.api.browserProxy
 import com.agentswitch.kit.api.checkProfileExit
-import com.agentswitch.kit.api.clash
 import com.agentswitch.kit.api.profiles
 import com.agentswitch.kit.api.restartBrowser
 import com.agentswitch.kit.api.setBrowserProxy
 import com.agentswitch.kit.api.setProfileProxy
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import com.agentswitch.kit.api.vaultSeal
 import com.agentswitch.kit.feed.ModelName
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 /** Whose proxy a form sets, as a place to go to from Settings. */
 sealed class ProxyTarget {
@@ -83,126 +73,11 @@ sealed class ProxyTarget {
         }
 }
 
-/**
- * What the Mac has of proxies (docs/clash-v0.md §9, docs/profiles-v0.md §4.2, docs/browser-v0.md §7.6): Clash
- * Integration, the shared browser's proxy, and each profile's own. Null or empty for what an older Mac keeps to
- * itself; with nothing at all the section is not shown.
- */
-data class ProxiesOverview(
-    val clash: ClashView? = null,
-    val browser: BrowserProxyState? = null,
-    val profiles: Map<String, ProfileChoices> = emptyMap(),
-) {
-    data class Owned(val agent: String, val profile: ProfileChoice) {
-        val id: String get() = "$agent.${profile.id}"
-    }
-
-    /** Every profile that supports an independent proxy, agents in a fixed order. */
-    val owned: List<Owned>
-        get() = profiles.keys.sorted().flatMap { agent -> (profiles[agent]?.profiles ?: emptyList()).filter { it.canHaveProxy(agent) }.map { Owned(agent, it) } }
-
-    val isEmpty: Boolean get() = clash == null && browser == null && owned.isEmpty()
-
-    /** Compact summary shown on the Settings › This Mac › Proxies row. */
-    val summary: String
-        get() = when {
-            clash != null -> clash.word
-            browser != null || owned.isNotEmpty() -> "${owned.size + if (browser == null) 0 else 1}"
-            else -> ""
-        }
-
-    companion object {
-        /** Read again; what does not answer keeps what was last read. */
-        suspend fun load(api: AgentSwitchAPI, keeping: ProxiesOverview): ProxiesOverview = coroutineScope {
-            val clash = async { quietly { api.clash() } }
-            val browser = async { quietly { api.browserProxy() } }
-            val profiles = async { quietly { api.profiles() } }
-            ProxiesOverview(clash.await() ?: keeping.clash, browser.await() ?: keeping.browser, profiles.await() ?: keeping.profiles)
-        }
-
-        /** The sample screens' (`DemoData.proxies`). */
-        fun demo(): ProxiesOverview =
-            ProxiesOverview(ClashDemo.view(), BrowserProxyState(fingerprint = DemoData.browserFingerprint), DemoData.proxyProfiles)
-    }
-}
-
-private suspend fun <T> quietly(work: suspend () -> T?): T? =
-    try {
-        work()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        null
-    }
-
 /** The Clash page, over Settings. */
-fun Nav.openClash() = push("clash") { ClashScreen() }
+fun Nav.openClash() = push("clash") { OfOneMac { ClashScreen() } }
 
-/** A proxy's form, over Settings. */
+/** A proxy's form, over a Profile detail page or Settings. */
 fun Nav.openProxy(target: ProxyTarget) = push(target.key) { OfOneMac { ProxyFormView(target) } }
-
-/**
- * Settings › This Mac › Proxies page (Batch 1C): Clash, the shared browser, and each profile's own proxy.
- * Refreshes when entering, when returning from Clash or a proxy form, and on pull-to-refresh.
- */
-@Composable
-internal fun ProxiesPage() {
-    val model = LocalAppModel.current
-    val nav = LocalNav.current
-    val demo = LocalDemo.current
-    val api = model.api
-    var overview by remember(api, demo) { mutableStateOf(if (demo) ProxiesOverview.demo() else ProxiesOverview()) }
-    val onTop = nav.top?.key == SettingsRoute.Proxies.key
-    LaunchedEffect(api, onTop) {
-        if (api != null && onTop) overview = ProxiesOverview.load(api, keeping = overview)
-    }
-    SettingsPage(
-        "Proxies",
-        onRefresh = if (api != null) ({ overview = ProxiesOverview.load(api, keeping = overview) }) else null,
-        leading = { BarBack(rememberBack(), "Settings") },
-    ) {
-        ProxiesSection(overview)
-    }
-}
-
-/**
- * Settings › Proxies sections (#5186, aligned 1:1 with iOS): split into three clear groups — `Clash`,
- * `Shared Browser`, and `Agent Profiles` — each rendered only when non-empty.
- */
-@Composable
-fun ProxiesSection(overview: ProxiesOverview) {
-    val nav = LocalNav.current
-    if (overview.isEmpty) return
-
-    overview.clash?.let { clash ->
-        FormSection("Clash") {
-            NavRow({ nav.openClash() }, first = true) {
-                Text("Clash", color = Theme.ink, style = plain(16), maxLines = 1)
-                Spacer(Modifier.weight(1f))
-                Text(clash.word, color = if (clash.todo.isEmpty()) Theme.secondaryInk else Theme.waiting, style = mono(13), maxLines = 1)
-            }
-        }
-    }
-    overview.browser?.let { browser ->
-        FormSection("Shared Browser") {
-            NavRow({ nav.openProxy(ProxyTarget.Browser) }, first = true) {
-                Text("Shared Browser", color = Theme.ink, style = plain(16), maxLines = 1)
-                Text(browser.way, Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-    }
-    if (overview.owned.isNotEmpty()) {
-        FormSection("Agent Profiles") {
-            overview.owned.forEachIndexed { i, item ->
-                NavRow({ nav.openProxy(ProxyTarget.Profile(item.agent, item.profile)) }, first = i == 0) {
-                    item.profile.color?.let { ProfileDot(it) }
-                    Text(if (item.profile.isDefault) "${ModelName.harness(item.agent)} · ${item.profile.name}" else item.profile.name, color = Theme.ink, style = plain(16), maxLines = 1)
-                    Text(item.profile.way, Modifier.weight(1f), color = Theme.secondaryInk, style = mono(13), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-        }
-    }
-}
 
 /** A form's state in the sample screens (no Mac): the profile's own proxy, or the shared browser going direct. */
 private fun demoProxyState(target: ProxyTarget): BrowserProxyState = when (target) {
@@ -332,7 +207,7 @@ fun ProxyFormView(target: ProxyTarget) {
     }
 
     val typed = draft.split()
-    ProxyPage(target.title, "Proxies", trailing = { if (busy) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
+    ProxyPage(target.title, if (target is ProxyTarget.Profile) "Profile" else "Settings", trailing = { if (busy) BrailleSpinner(Modifier.padding(end = 12.dp)) }) {
         if (error != null) {
             FormSection {
                 FormRow(first = true) { ErrorText(error, { error = null }, Modifier.weight(1f)) }
