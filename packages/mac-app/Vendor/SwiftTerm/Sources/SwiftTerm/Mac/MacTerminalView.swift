@@ -3017,22 +3017,16 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         return stripe
     }
     
+    // AgentSwitch (PATCHES.md, cursor visibility deferred to the coalesced display frame):
+    // Do not attach/detach `caretView` synchronously during `feed`: that bypasses `?2026h/l` synchronized output
+    // and 60fps coalescing, and re-adds `caretView` at a stale origin (often bottom-left) before
+    // `updateCursorPosition()` computes the final cell. Defer to `queuePendingDisplay()`.
     open func showCursor(source: Terminal) {
-        if useMetalRenderer {
-            queueMetalDisplay()
-            return
-        }
-        if caretView.superview == nil {
-            addSubview(caretView)
-        }
+        queuePendingDisplay()
     }
 
     open func hideCursor(source: Terminal) {
-        if useMetalRenderer {
-            queueMetalDisplay()
-            return
-        }
-        caretView.removeFromSuperview()
+        queuePendingDisplay()
     }
     
     open func cursorStyleChanged (source: Terminal, newStyle: CursorStyle) {

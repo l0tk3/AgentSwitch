@@ -109,6 +109,25 @@ other half into a blank.
 - `Tests/AgentSwitchPatchTests/WideCellTests.swift`: either half overwritten by a narrow or a wide character, and a line of
   Chinese written again one cell over, leave no second half without its character.
 
+## Cursor visibility deferred to the coalesced display frame (2026-12-24)
+
+User, 2026-12-24 (#5358): While an agent TUI was actively redrawing, a block cursor flashed at the bottom-left corner.
+Upstream's `showCursor(source:)` and `hideCursor(source:)` in `MacTerminalView` and `iOSTerminalView` synchronously
+called `addSubview(caretView)` / `caretView.removeFromSuperview()` during `terminal.feed(...)`, bypassing both
+synchronized output (`DECSET/DECRST ?2026`) and the 60fps `queuePendingDisplay()` frame coalescing — and attaching
+`caretView` at its stale frame origin (initially `(0, 0)`, bottom-left on macOS) before `updateCursorPosition()`
+computed the final cell. Even inside `updateCursorPosition()`, upstream called `addSubview(caretView)` before setting
+`caretView.frame.origin` and `setText(ch:)`.
+
+- `Mac/MacTerminalView.swift` & `iOS/iOSTerminalView.swift`: `showCursor(source:)` and `hideCursor(source:)` now defer
+  to `queuePendingDisplay()` instead of synchronously adding or removing `caretView`.
+- `Apple/AppleTerminalView.swift`, `updateCursorPosition()`: detach and return early when `terminal.cursorHidden` is
+  true or the cursor row is outside the visible viewport; when visible, set `caretView.frame.origin`, width, and text
+  before calling `addSubview(caretView)`.
+- `Tests/AgentSwitchPatchTests/CursorVisibilityTests.swift`: verifies synchronized output (`?2026h/l`), single-feed
+  coalescing, positioning before `addSubview`, and standalone `?25l`/`?25h` scheduling without text updates.
+
 To take a newer SwiftTerm: replace `Sources/SwiftTerm` with its library sources, then apply the changes above again (or
 drop them once upstream draws marked text inline and joins rows more strictly, draws these cells from its colour
-cache, sends only changed rows to be drawn, and blanks the other half of a wide character written over).
+cache, sends only changed rows to be drawn, blanks the other half of a wide character written over, and defers cursor
+visibility to the coalesced display frame).

@@ -2950,15 +2950,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
     
+    // AgentSwitch (PATCHES.md, cursor visibility deferred to the coalesced display frame):
+    // Defer caret attachment/removal to `queuePendingDisplay()` so `?2026h/l` synchronized output and 60fps
+    // coalescing are respected and `updateCursorPosition()` positions `caretView` before adding it as a subview.
     open func showCursor(source: Terminal) {
-        guard let caretView else { return }
-        if caretView.superview == nil {
-            addSubview(caretView)
-        }
+        queuePendingDisplay()
     }
 
     open func hideCursor(source: Terminal) {
-        caretView?.removeFromSuperview()
+        queuePendingDisplay()
     }
     
     open func cursorStyleChanged (source: Terminal, newStyle: CursorStyle) {

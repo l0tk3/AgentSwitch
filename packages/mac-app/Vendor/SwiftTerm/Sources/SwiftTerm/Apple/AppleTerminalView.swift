@@ -2297,18 +2297,23 @@ extension TerminalView {
     func updateCursorPosition()
     {
         guard let caretView else { return }
-        //let lineOrigin = CGPoint(x: 0, y: frame.height - (cellDimension.height * (CGFloat(terminal.buffer.y - terminal.buffer.yDisp + 1))))
-        //caretView.frame.origin = CGPoint(x: lineOrigin.x + (cellDimension.width * CGFloat(terminal.buffer.x)), y: lineOrigin.y)
+        // AgentSwitch (PATCHES.md, cursor visibility deferred to the coalesced display frame):
+        // Detach and return early when the cursor is hidden or scrolled out of view; when visible, apply the
+        // final frame and cell text before adding `caretView` as a subview so it never flashes at a stale origin.
+        if terminal.cursorHidden {
+            if caretView.superview != nil {
+                caretView.removeFromSuperview()
+            }
+            return
+        }
         let buffer = terminal.displayBuffer
         let vy = buffer.yBase + buffer.y
-        
-        if vy >= buffer.yDisp + buffer.rows {
-            caretView.removeFromSuperview()
+
+        if vy < buffer.yDisp || vy >= buffer.yDisp + buffer.rows || vy < 0 || vy >= buffer.lines.count {
+            if caretView.superview != nil {
+                caretView.removeFromSuperview()
+            }
             return
-        } else if terminal.cursorHidden == false && caretView.superview != self {
-            addSubview(caretView)
-        } else if terminal.cursorHidden == true && caretView.superview == self {
-            caretView.removeFromSuperview()
         }
         let doublePosition = buffer.lines [vy].renderMode == .single ? 1.0 : 2.0
         #if os(iOS) || os(visionOS)
@@ -2336,6 +2341,9 @@ extension TerminalView {
         caretView.frame.origin = CGPoint(x: lineOrigin.x + (cellDimension.width * doublePosition * CGFloat(caretCol)), y: lineOrigin.y)
         caretView.frame.size.width = cellDimension.width * doublePosition * CGFloat(cursorColumnWidth)
         caretView.setText (ch: charUnderCursor)
+        if caretView.superview != self {
+            addSubview(caretView)
+        }
     }
     
     // Does not use a default argument and merge, because it is called back
