@@ -23,17 +23,49 @@ struct TerminalsPageView: View {
                     SideEdge(model: model, pageWidth: geometry.size.width)
                 }
                 TerminalPanesArea(model: model)
+                    .modifier(TerminalPaneCard(leading: model.sideClosed ? Look.panelGap : 0,
+                                               ground: model.focusedLight ? Look.ground : Color(nsColor: model.ground)))
             }
             .overlay {
                 if let sheet = model.sheet { TerminalSheetView(sheet: sheet, model: model) }
                 else if model.rewinding != nil { TerminalRewindPanel(model: model) }
             }
         }
-        // In dark mode, raw terminals merge seamlessly with the terminal's own ground; in light mode, the page chrome
-        // and sidebar follow the light theme while each raw terminal pane keeps its own dark canvas in TerminalPaneView.
-        .background((model.focusedLight || scheme == .light) ? Look.ground : Color(nsColor: model.ground))
+        // Classic: always on `Look.ground` so both the sidebar card and the rounded terminal pane card float over the
+        // window's ground (matching BrowserPage). Pixel: raw terminals merge edge-to-edge with the terminal ground.
+        .background(look.isClassic ? Look.ground : ((model.focusedLight || scheme == .light) ? Look.ground : Color(nsColor: model.ground)))
         .tint(.brand)
         .followsWindow()
+    }
+}
+
+/// Classic rounded card chrome around `TerminalPanesArea` (matching `.sideCard`: `Look.panelRadius`, `Look.ring` 0.5pt
+/// stroke, `Look.panelGap` trailing/collapsed-leading, `2pt` bottom). Pixel stays hard square edge-to-edge (#5230).
+private struct TerminalPaneCard: ViewModifier {
+    let leading: CGFloat
+    let ground: Color
+    @Environment(\.interfaceLook) private var look
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        if look.isClassic {
+            let shape = RoundedRectangle(cornerRadius: Look.panelRadius, style: .continuous)
+            content
+                .clipShape(shape)
+                .background {
+                    shape.fill(ground)
+                        .shadow(color: .black.opacity(scheme == .dark ? 0.5 : 0.08), radius: scheme == .dark ? 12 : 8, y: 2)
+                }
+                .overlay {
+                    shape.strokeBorder(Look.ring, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .padding(.leading, leading)
+                .padding(.trailing, Look.panelGap)
+                .padding(.bottom, 2)
+        } else {
+            content
+        }
     }
 }
 

@@ -4,15 +4,45 @@ import SwiftUI
 
 /// The screen and its refresh in the window's middle, inset as on the main window's page (terminal.css `.screen`).
 /// Top left origin, as the screen is placed. A drop on it — files, text, a web address — is pasted into the program.
+/// Which outer corners of an `ItemTerminalStage` touch the rounded Classic card edge and must be clipped at the
+/// AppKit/CALayer level so SwiftTerm's layer-backed `NativeTerminalView` never bleeds square black corners (#5230).
+struct StageCornerClip: Equatable {
+    let radius: CGFloat
+    let topLeft: Bool
+    let topRight: Bool
+    let bottomLeft: Bool
+    let bottomRight: Bool
+
+    static let none = StageCornerClip(radius: 0, topLeft: false, topRight: false, bottomLeft: false, bottomRight: false)
+
+    var any: Bool { radius > 0 && (topLeft || topRight || bottomLeft || bottomRight) }
+
+    /// Computes which corners of a pane's terminal stage touch the outer `area` bounds. When `hasHeader` is true,
+    /// `PaneHeader` occupies the top of the pane so the stage itself never touches the card's top corners.
+    static func forPane(rect: CGRect, in area: CGSize, hasHeader: Bool, classic: Bool, radius: CGFloat = Look.panelRadius) -> StageCornerClip {
+        guard classic, radius > 0, area.width > 0, area.height > 0 else { return .none }
+        let eps: CGFloat = 0.5
+        let left = rect.minX <= eps
+        let right = abs(rect.maxX - area.width) <= eps
+        let top = !hasHeader && rect.minY <= eps
+        let bottom = abs(rect.maxY - area.height) <= eps
+        return StageCornerClip(radius: radius, topLeft: left && top, topRight: right && top, bottomLeft: left && bottom, bottomRight: right && bottom)
+    }
+}
+
 final class ItemTerminalStage: NSView {
     private let screen: TerminalScreenController
     static let inset = NSEdgeInsets(top: 4, left: 16, bottom: 4, right: 4)
     /// The room on the screen's left: less in a pane among several.
     var leftInset: CGFloat = ItemTerminalStage.inset.left { didSet { if leftInset != oldValue { needsLayout = true } } }
+    /// Outer corners to mask on the AppKit layer when hosted inside the Classic rounded pane card (#5230).
+    var cornerClip: StageCornerClip = .none { didSet { if cornerClip != oldValue { applyCornerClip() } } }
 
     init(screen: TerminalScreenController) {
         self.screen = screen
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        wantsLayer = true
+        layer?.masksToBounds = true
         addSubview(screen.view)
         addSubview(screen.refresh)
         registerForDraggedTypes([.fileURL, .URL, .string])
@@ -24,8 +54,29 @@ final class ItemTerminalStage: NSView {
 
     override func layout() {
         super.layout()
+        applyCornerClip()
         let inset = Self.inset
         screen.place(CGRect(x: leftInset, y: inset.top, width: bounds.width - leftInset - inset.right, height: bounds.height - inset.top - inset.bottom))
+    }
+
+    private func applyCornerClip() {
+        wantsLayer = true
+        guard let layer else { return }
+        layer.masksToBounds = true
+        guard cornerClip.any else {
+            layer.cornerRadius = 0
+            layer.maskedCorners = []
+            return
+        }
+        let topMinY = layer.isGeometryFlipped
+        var mask: CACornerMask = []
+        if cornerClip.topLeft { mask.insert(topMinY ? .layerMinXMinYCorner : .layerMinXMaxYCorner) }
+        if cornerClip.topRight { mask.insert(topMinY ? .layerMaxXMinYCorner : .layerMaxXMaxYCorner) }
+        if cornerClip.bottomLeft { mask.insert(topMinY ? .layerMinXMaxYCorner : .layerMinXMinYCorner) }
+        if cornerClip.bottomRight { mask.insert(topMinY ? .layerMaxXMaxYCorner : .layerMaxXMinYCorner) }
+        layer.cornerRadius = cornerClip.radius
+        layer.cornerCurve = .continuous
+        layer.maskedCorners = mask
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { screen.shown == nil ? [] : .copy }

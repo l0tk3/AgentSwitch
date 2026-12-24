@@ -19,7 +19,7 @@ struct TerminalPanesArea: View {
             let placed = model.placed(in: geometry.size)
             ZStack(alignment: .topLeading) {
                 ForEach(placed.panes) { pane in
-                    TerminalPaneView(placed: pane, number: (model.paneList.firstIndex { $0.id == pane.id } ?? 0) + 1, model: model)
+                    TerminalPaneView(placed: pane, areaSize: geometry.size, number: (model.paneList.firstIndex { $0.id == pane.id } ?? 0) + 1, model: model)
                         .frame(width: pane.rect.width, height: pane.rect.height)
                         .offset(x: pane.rect.minX, y: pane.rect.minY)
                         .id(pane.id)
@@ -148,6 +148,7 @@ private struct PaneLine: View {
 
 struct TerminalPaneView: View {
     let placed: TerminalPanes.Placed
+    let areaSize: CGSize
     let number: Int
     let model: TerminalsModel
     @Environment(\.interfaceLook) private var look
@@ -173,7 +174,8 @@ struct TerminalPaneView: View {
                     // The screen stays where it is under the record, put away (it shows no terminal then): taken out of
                     // the window and handed to a new host on the way back, it was never put in again — the pane stayed
                     // black (2026-10-07, user: 从简略模式切换到终端模式就变成黑屏了).
-                    PaneStageHost(view: state.stage, compact: model.many).id(placed.id)
+                    PaneStageHost(view: state.stage, compact: model.many,
+                                  cornerClip: StageCornerClip.forPane(rect: placed.rect, in: areaSize, hasHeader: model.many, classic: look.isClassic)).id(placed.id)
                         .allowsHitTesting(!record)
                 }
                 if let state, record {
@@ -213,11 +215,16 @@ struct TerminalPaneView: View {
 private struct PaneStageHost: NSViewRepresentable {
     let view: ItemTerminalStage
     let compact: Bool
+    let cornerClip: StageCornerClip
 
-    func makeNSView(context: Context) -> ItemTerminalStage { view }
+    func makeNSView(context: Context) -> ItemTerminalStage {
+        view.cornerClip = cornerClip
+        return view
+    }
     func updateNSView(_ view: ItemTerminalStage, context: Context) {
         let left: CGFloat = compact ? 10 : 16
         if view.leftInset != left { view.leftInset = left }
+        if view.cornerClip != cornerClip { view.cornerClip = cornerClip }
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ItemTerminalStage, context: Context) -> CGSize? { proposal.replacingUnspecifiedDimensions() }
 }
