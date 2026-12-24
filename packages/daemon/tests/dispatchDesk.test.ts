@@ -339,4 +339,140 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     expect((await sessApp.request("/sessions/opencode/oc-1?owned=1", { method: "DELETE" })).status).toBe(200);
     expect(removedIds).toEqual(["oc-1"]);
   });
+
+  it("keeps a single @dispatch handle across replace, agent switch, and failed replace without creating dispatch-2 (#5471)", async () => {
+    const { home, rooms, desk, work, asked, terminals } = made();
+    const s = await desk.apply({ ...desk.settings(), on: true, agent: "claude-code" });
+    const roomId = s.room!;
+    rooms.note(roomId, "dispatch", { id: "sess-1", cwd: s.folder });
+    rooms.noteQuiet(roomId, "dispatch", true);
+    rooms.setAvatar("t1", { classic: { kind: "emoji", id: "e1", emoji: "🦊", bg: 0 } });
+    const m1 = rooms.post(roomId, { from: "dispatch", text: "第一任调度汇报" });
+    expect(m1.from).toBe("dispatch");
+    const faceBefore = rooms.get(roomId).seats.find((x) => x.handle === "dispatch")!.face;
+
+    // 1. Replace twice: historical messages keep `from: "dispatch"`, only one dispatch seat exists, avatar stays, old session/quietSeen reset.
+    const kept = { ...DESK_HANDOFF };
+    Object.assign(DESK_HANDOFF, { waitMs: 40, pollMs: 10 });
+    try {
+      await desk.replace();
+      const after1 = rooms.get(roomId);
+      const sessionSeats1 = after1.seats.filter((x) => x.kind === "session");
+      expect(sessionSeats1).toHaveLength(1);
+      expect(sessionSeats1[0]).toMatchObject({ handle: "dispatch", terminal: "t2", face: faceBefore });
+      expect(sessionSeats1[0]!.left).toBeUndefined();
+      expect(sessionSeats1[0]!.session).toBeUndefined();
+      expect(sessionSeats1[0]!.quietSeen).toBeUndefined();
+      expect(rooms.avatarOf(sessionSeats1[0]!)).toMatchObject({ classic: { id: "e1" } });
+      expect(rooms.messages(roomId).find((m) => m.seq === m1.seq)?.from).toBe("dispatch");
+
+      // Post from second dispatch, switch agent via settings + replace again.
+      rooms.note(roomId, "dispatch", { id: "sess-2", cwd: s.folder });
+      const m2 = rooms.post(roomId, { from: "dispatch", text: "第二任调度汇报" });
+      await desk.apply({ ...desk.settings(), on: true, agent: "codex" });
+      await desk.replace();
+      const after2 = rooms.get(roomId);
+      const sessionSeats2 = after2.seats.filter((x) => x.kind === "session");
+      expect(sessionSeats2).toHaveLength(1);
+      expect(sessionSeats2[0]).toMatchObject({ handle: "dispatch", terminal: "t3", was: { agent: "codex" } });
+      expect(rooms.messages(roomId).find((m) => m.seq === m1.seq)?.from).toBe("dispatch");
+      expect(rooms.messages(roomId).find((m) => m.seq === m2.seq)?.from).toBe("dispatch");
+      expect(rooms.get(roomId).seats.some((x) => x.handle.startsWith("dispatch-"))).toBe(false);
+    } finally { Object.assign(DESK_HANDOFF, kept); }
+
+    // 2. Agent switch after stop (`!sameAgent` in `ensureOnce`) also keeps one `@dispatch` seat and history.
+    rooms.note(roomId, "dispatch", { id: "codex-sess-3", cwd: s.folder });
+    terminals.get("t3")!.status = "exited";
+    await desk.apply({ ...desk.settings(), on: true, agent: "agy" });
+    const afterSwitch = rooms.get(roomId);
+    expect(afterSwitch.seats.filter((x) => x.kind === "session")).toHaveLength(1);
+    expect(afterSwitch.seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t4");
+    expect(rooms.messages(roomId).find((m) => m.seq === m1.seq)?.from).toBe("dispatch");
+
+    // 3. Failed replace clears old session/terminal without unseating; subsequent retry starts fresh (not resuming old session) and never creates dispatch-2.
+    let failNextStart = true;
+    const baseAsk = made();
+    const failingAsk: Ask = async (method, path, body) => {
+      if (method === "POST" && path === "/terminals" && failNextStart) {
+        failNextStart = false;
+        return { status: 500, body: { error: "boom" } };
+      }
+      return baseAsk.ask(method, path, body);
+    };
+    const desk2 = new DispatchDesk({ home: baseAsk.home, rooms: baseAsk.rooms, ask: failingAsk });
+    const s2 = await desk2.apply({ ...desk2.settings(), on: true });
+    // First apply failed on t1; retry succeeds.
+    expect(s2.terminal).toBeNull();
+    const s2ok = await desk2.apply({ ...desk2.settings(), on: true });
+    expect(s2ok.terminal?.id).toBe("t1");
+    baseAsk.rooms.note(s2ok.room!, "dispatch", { id: "old-sess-must-not-resume", cwd: s2ok.folder });
+    failNextStart = true;
+    Object.assign(DESK_HANDOFF, { waitMs: 20, pollMs: 10 });
+    try {
+      await desk2.replace();
+    } finally { Object.assign(DESK_HANDOFF, kept); }
+    const midSeat = baseAsk.rooms.get(s2ok.room!).seats.find((x) => x.handle === "dispatch");
+    expect(midSeat?.left).toBeUndefined();
+    expect(midSeat?.session).toBeUndefined();
+    expect(midSeat?.terminal).toBeUndefined();
+    await desk2.ensure();
+    expect(baseAsk.asked.filter((a) => a.path === "/terminals/resume")).toHaveLength(0);
+    expect(baseAsk.rooms.get(s2ok.room!).seats.filter((x) => x.kind === "session")).toHaveLength(1);
+    expect(baseAsk.rooms.get(s2ok.room!).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t2");
+
+    // 4. Reload migration merges pre-existing departed `dispatch-2` / `dispatch-3` in a desk room back into `dispatch` without touching normal rooms.
+    const migHome = mkdtempSync(join(tmpdir(), "desk-mig-"));
+    const migStore = new RoomStore(migHome);
+    const deskRoom = migStore.create({ name: DESK_NAME, topic: "t", desk: true });
+    migStore.seat(deskRoom.id, { terminal: "old1", was: { agent: "claude-code", name: "dispatch", cwd: work, model: null, profile: null }, canAdd: true });
+    const oldMsg1 = migStore.post(deskRoom.id, { from: "dispatch", text: "旧第一任消息" });
+    migStore.count(deskRoom.id, "dispatch", { wakes: 2, chars: 10, calls: 1 });
+    migStore.unseat(deskRoom.id, "dispatch");
+    migStore.seat(deskRoom.id, { terminal: "old2", was: { agent: "codex", name: "dispatch", cwd: work, model: null, profile: null }, canAdd: true });
+    const oldMsg2 = migStore.post(deskRoom.id, { from: "dispatch", text: "旧第二任消息" });
+    migStore.count(deskRoom.id, "dispatch", { wakes: 3, chars: 20, calls: 2 });
+    migStore.unseat(deskRoom.id, "dispatch");
+    migStore.seat(deskRoom.id, { terminal: "cur3", was: { agent: "agy", name: "dispatch", cwd: work, model: null, profile: null }, canAdd: true });
+    const curMsg = migStore.post(deskRoom.id, { from: "dispatch", text: "现任消息" });
+    migStore.count(deskRoom.id, "dispatch", { wakes: 1, chars: 5, calls: 1 });
+    // Persist in-memory stats via a save.
+    migStore.update(deskRoom.id, { topic: "t2" });
+    expect(migStore.get(deskRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "dispatch-2", "dispatch-3", "you"]);
+
+    // Non-desk room with departed dispatch-2 must remain untouched (preserves user #409).
+    const normalRoom = migStore.create({ name: "Normal", topic: "n" });
+    migStore.seat(normalRoom.id, { terminal: "n1", was: { agent: "claude-code", name: "dispatch", cwd: work, model: null, profile: null }, canAdd: true });
+    migStore.post(normalRoom.id, { from: "dispatch", text: "普通群旧人" });
+    migStore.unseat(normalRoom.id, "dispatch");
+    migStore.seat(normalRoom.id, { terminal: "n2", was: { agent: "codex", name: "dispatch", cwd: work, model: null, profile: null }, canAdd: true });
+    expect(migStore.get(normalRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "dispatch-2", "you"]);
+
+    const healed = new RoomStore(migHome);
+    const healedDesk = healed.get(deskRoom.id);
+    expect(healedDesk.seats.map((x) => x.handle).sort()).toEqual(["dispatch", "you"]);
+    expect(healed.messages(deskRoom.id).find((m) => m.seq === oldMsg1.seq)?.from).toBe("dispatch");
+    expect(healed.messages(deskRoom.id).find((m) => m.seq === oldMsg2.seq)?.from).toBe("dispatch");
+    expect(healed.messages(deskRoom.id).find((m) => m.seq === curMsg.seq)?.from).toBe("dispatch");
+    expect(healedDesk.stats.dispatch).toMatchObject({ wakes: 6, posts: 3, chars: 35, calls: 4 });
+    expect(healedDesk.stats["dispatch-2"]).toBeUndefined();
+    expect(healedDesk.stats["dispatch-3"]).toBeUndefined();
+    // Normal room untouched.
+    expect(healed.get(normalRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "dispatch-2", "you"]);
+    // Reload again from SQLite to confirm persistence.
+    const reloaded = new RoomStore(migHome);
+    expect(reloaded.get(deskRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "you"]);
+    expect(reloaded.messages(deskRoom.id).every((m) => m.from === "dispatch" || m.from === "you")).toBe(true);
+
+    // 5. Reviving a previously unseated `@dispatch` seat in a desk room does not create `dispatch-2`.
+    reloaded.unseat(deskRoom.id, "dispatch");
+    saveWorkdir(migHome, work);
+    const migFake = fakeTerminals();
+    const migDesk = new DispatchDesk({ home: migHome, rooms: reloaded, ask: migFake.ask });
+    await migDesk.apply({ ...migDesk.settings(), on: true });
+    expect(reloaded.get(deskRoom.id).seats.map((x) => x.handle).sort()).toEqual(["dispatch", "you"]);
+    expect(reloaded.get(deskRoom.id).seats.find((x) => x.handle === "dispatch")?.left).toBeUndefined();
+    expect(reloaded.messages(deskRoom.id).every((m) => m.from === "dispatch" || m.from === "you")).toBe(true);
+    expect(asked.filter((a) => a.path === "/terminals").length).toBeGreaterThanOrEqual(4);
+    expect(existsSync(join(home, "rooms.db"))).toBe(true);
+  });
 });

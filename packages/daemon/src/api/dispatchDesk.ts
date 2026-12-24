@@ -204,11 +204,12 @@ export class DispatchDesk {
   /** The desk room, if there is one. */
   room(): string | null { return this.o.rooms.list().find((r) => r.desk)?.id ?? null; }
 
-  /** The dispatch's seat at the desk (it may have left: a replaced one). */
+  /** The dispatch's seat at the desk. */
   private seat(): { room: string; handle: string; terminal: string | null; session: string | null; agent: string | null } | null {
     const id = this.room();
     if (!id) return null;
-    const seat = this.o.rooms.get(id).seats.find((s) => s.kind === "session" && s.left === undefined);
+    const active = this.o.rooms.get(id).seats.filter((s) => s.kind === "session" && s.left === undefined);
+    const seat = active.find((s) => s.handle === DESK_HANDLE_NAME) ?? active.find((s) => s.canAdd) ?? active[0];
     return seat ? { room: id, handle: seat.handle, terminal: seat.terminal ?? null, session: seat.session?.id ?? null, agent: seat.was?.agent ?? null } : null;
   }
 
@@ -261,16 +262,33 @@ export class DispatchDesk {
     }
   }
 
-  /** One at a time: a second call waits for the first. */
-  ensure(): Promise<void> {
+  /** One at a time: a second call waits for the first. With `fresh: true` (from `replace`), starts a new conversation
+   *  and rebinds the existing `@dispatch` seat in place rather than resuming or creating a `dispatch-2` seat (#5471). */
+  ensure(opts?: { readonly fresh?: boolean }): Promise<void> {
+    if (opts?.fresh) {
+      const wait = this.busy ?? Promise.resolve();
+      const run = wait.catch(() => undefined).then(() => this.ensureOnce(true)).finally(() => { if (this.busy === run) this.busy = null; });
+      this.busy = run;
+      return run;
+    }
     if (this.busy) return this.busy;
-    this.busy = this.ensureOnce().finally(() => { this.busy = null; });
-    return this.busy;
+    const run = this.ensureOnce(false).finally(() => { if (this.busy === run) this.busy = null; });
+    this.busy = run;
+    return run;
   }
 
-  private async ensureOnce(): Promise<void> {
+  private async ensureOnce(fresh: boolean): Promise<void> {
     const s = this.settings();
-    if (!s.on) return;
+    if (!s.on) {
+      if (fresh) {
+        const seat = this.seat();
+        if (seat) {
+          this.o.rooms.resetSeat(seat.room, seat.handle);
+          this.o.changed?.(seat.room);
+        }
+      }
+      return;
+    }
     this.prepare();
     let room = this.room();
     if (!room) {
@@ -278,32 +296,38 @@ export class DispatchDesk {
       this.o.changed?.(room);
     }
     const seat = this.seat();
-    if (seat?.terminal) {
+    if (!fresh && seat?.terminal) {
       const res = await this.o.ask("GET", `/terminals/${encodeURIComponent(seat.terminal)}`).catch(() => null);
       if (res?.status === 200 && str(obj(obj(res.body).terminal).status) !== "exited") { this.problem = null; return; }
     }
     // Its conversation goes on when there is one of the same agent (the seat follows it by itself, rooms/follow.ts);
-    // if the user switched to a different agent before restarting, start a fresh session instead of resuming another
-    // agent's session id (#4996).
+    // if replaced or the user switched to a different agent before restarting, start a fresh session instead of resuming
+    // the old one (#4996, #5471).
     const sameAgent = !seat?.agent || seat.agent === s.agent;
-    const canResume = Boolean(seat?.session && sameAgent);
+    const canResume = !fresh && Boolean(seat?.session && sameAgent);
     const base = { harness: s.agent, cwd: this.folder(), mode: s.mode, ...(s.profile ? { profile: s.profile } : {}), ...(s.model ? { model: s.model } : {}) };
     let res = canResume ? await this.o.ask("POST", "/terminals/resume", { ...base, agentSessionId: seat!.session }) : await this.o.ask("POST", "/terminals", base);
     if (canResume && res.status >= 300) res = await this.o.ask("POST", "/terminals/resume", { harness: s.agent, cwd: this.folder(), mode: s.mode, agentSessionId: seat!.session, ...(s.profile ? { profile: s.profile } : {}) });
     const t = obj(obj(res.body).terminal);
     const id = str(t.id);
     if (res.status >= 300 || !id) {
+      if (fresh && seat) {
+        this.o.rooms.resetSeat(seat.room, seat.handle);
+        this.o.changed?.(room);
+      }
       this.problem = `调度没能${canResume ? "恢复" : "启动"}：${str(obj(res.body).error) || `refused (${res.status})`}`;
       return;
     }
     this.problem = null;
     await this.o.ask("PATCH", `/terminals/${encodeURIComponent(id)}`, { name: DESK_HANDLE_NAME }).catch(() => null);
     const was: SeatWas = { agent: s.agent, name: DESK_HANDLE_NAME, cwd: this.folder(), model: str(t.model) || s.model, profile: str(obj(t.profile).name) || null };
-    if (seat && !sameAgent) {
-      this.o.rooms.unseat(seat.room, seat.handle);
-      this.o.rooms.seat(room, { terminal: id, was, canAdd: true });
-    } else if (seat) {
-      if (seat.terminal !== id) { try { this.o.rooms.rebind(seat.room, seat.handle, id, was); } catch { /* followed already */ } }
+    if (seat) {
+      const replaceInPlace = fresh || !sameAgent;
+      if (replaceInPlace || seat.terminal !== id) {
+        try { this.o.rooms.rebind(seat.room, seat.handle, id, was, replaceInPlace ? { fresh: true } : undefined); } catch { /* followed already */ }
+      }
+    } else if (this.o.rooms.get(room).seats.some((x) => x.kind === "session" && x.handle === DESK_HANDLE_NAME && x.left !== undefined)) {
+      this.o.rooms.rebind(room, DESK_HANDLE_NAME, id, was, { fresh: true, revive: true });
     } else {
       this.o.rooms.seat(room, { terminal: id, was, canAdd: true });
     }
@@ -318,8 +342,9 @@ export class DispatchDesk {
 
   /** A new dispatch in place of the one running (the agent, profile or model changed, or its conversation grew too
    *  long): the old writes its handover into `handoff.md` in the dispatch folder — asked at the desk, two minutes at
-   *  most — and leaves; a new one, in a new conversation, starts and reads it. */
+   *  most — and stops; a new one, in a new conversation, rebinds the same `@dispatch` seat and reads it (#5471). */
   async replace(): Promise<void> {
+    if (this.replacing) return;
     const seat = this.seat();
     const s = this.settings();
     if (!s.on) throw new Error("调度没有打开");
@@ -338,9 +363,8 @@ export class DispatchDesk {
           }
           await this.o.ask("DELETE", `/terminals/${encodeURIComponent(seat.terminal)}`).catch(() => null);
         }
-        this.o.rooms.unseat(seat.room, seat.handle);
       }
-      await this.ensure();
+      await this.ensure({ fresh: true });
     } finally { this.replacing = false; }
   }
 

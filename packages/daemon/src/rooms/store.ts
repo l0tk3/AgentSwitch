@@ -1099,16 +1099,31 @@ export class RoomStore {
     return changed;
   }
 
-  /** A seat's terminal goes on under a new one (a resume, §6.2): its name, face, admin switch and mute stay. */
-  rebind(id: string, handle: string, terminal: string, was: SeatWas): Seat {
+  /** A seat's terminal goes on under a new one (a resume, §6.2): its name, face, admin switch and mute stay.
+   *  With `fresh: true` (replacing the dispatch in place, #5471): keeps the same handle and face without leaving a
+   *  departed `dispatch-2` seat or rewriting history, while resetting conversation-bound state (`session`, `member`,
+   *  `joinedAt`, `rewound`, `quietSeen`, `muted`, pending receipts, claims and stage). */
+  rebind(id: string, handle: string, terminal: string, was: SeatWas, opts?: { readonly fresh?: boolean; readonly revive?: boolean }): Seat {
     const room = this.get(id);
     const seat = this.seatOf(room, handle);
     if (seat.kind === "user") throw new RoomError(400, "用户没有会话");
-    if (seat.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
+    if (seat.left !== undefined && !opts?.revive) throw new RoomError(403, "这个席位已经离开房间");
     if (room.seats.some((s) => s !== seat && s.left === undefined && s.terminal === terminal)) throw new RoomError(409, "这个会话已经在房间里了");
     // A seat brought from another node is this session's now; the avatar it came with stays its own until it chooses.
     // Any seat's avatar goes with it to its new terminal (user #397: a rewind or a resume changes nothing the room sees).
     this.carryAvatar(seat, avatarKeys({ terminal }));
+    if (opts?.fresh) {
+      const { left: _left, imported: _imported, session: _session, rewound: _rewound, quietSeen: _quietSeen, muted: _muted, ...kept } = seat;
+      const next: Seat = { ...kept, member: newMember(), joinedAt: this.now(), terminal, was };
+      this.save({
+        ...room,
+        seats: room.seats.map((s) => (s === seat ? next : s)),
+        receipts: without(room.receipts, seat.handle),
+        claims: room.claims.filter((c) => c.handle !== seat.handle),
+        ...(room.stage ? { stage: room.stage.filter((s) => s.handle !== seat.handle) } : {}),
+      });
+      return next;
+    }
     const { imported: _imported, ...kept } = seat;
     const next: Seat = { ...kept, terminal, was };
     // What its old terminal was given and never dealt with (it ended in the middle of a turn), and what came for it
@@ -1116,6 +1131,26 @@ export class RoomStore {
     const receipts: Record<string, Record<string, Receipt>> = {};
     for (const [seq, of] of Object.entries(room.receipts)) receipts[seq] = of[seat.handle] === "delivered" || of[seat.handle] === "ended" ? { ...of, [seat.handle]: "sent" } : of;
     this.save({ ...room, seats: room.seats.map((s) => (s === seat ? next : s)), receipts });
+    return next;
+  }
+
+  /** Clears a seat's terminal and conversation state while keeping the seat in the room under the same handle (#5471):
+   *  used when replacing the dispatch fails before the new terminal starts so a later retry starts fresh without
+   *  resuming the old conversation or renaming history to `dispatch-2`. */
+  resetSeat(id: string, handle: string): Seat {
+    const room = this.get(id);
+    const seat = this.seatOf(room, handle);
+    if (seat.kind === "user") throw new RoomError(400, "用户没有会话");
+    if (seat.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
+    const { terminal: _terminal, session: _session, rewound: _rewound, quietSeen: _quietSeen, muted: _muted, imported: _imported, ...kept } = seat;
+    const next: Seat = { ...kept, member: newMember(), joinedAt: this.now() };
+    this.save({
+      ...room,
+      seats: room.seats.map((s) => (s === seat ? next : s)),
+      receipts: without(room.receipts, seat.handle),
+      claims: room.claims.filter((c) => c.handle !== seat.handle),
+      ...(room.stage ? { stage: room.stage.filter((s) => s.handle !== seat.handle) } : {}),
+    });
     return next;
   }
 
@@ -1872,7 +1907,90 @@ export class RoomStore {
         }
       } catch { /* not a room */ }
     }
-    return (this.rooms = rooms);
+    this.rooms = rooms;
+    for (const room of [...rooms.values()]) this.mergeDeskDispatch(room);
+    return this.rooms;
+  }
+
+  /** Merges departed `dispatch-2`/`dispatch-3`… seats created by earlier dispatch replacements in a desk room back into
+   *  the single `dispatch` handle so historical messages keep one name (#5471). */
+  private mergeDeskDispatch(room: Room): void {
+    if (!room.desk) return;
+    const target = room.seats.find((s) => s.kind === "session" && s.handle === "dispatch");
+    if (!target) return;
+    const stale = new Set(room.seats.filter((s) => s !== target && s.kind === "session" && s.left !== undefined && s.canAdd && /^dispatch-\d+$/.test(s.handle)).map((s) => s.handle));
+    if (!stale.size) return;
+    const to = (h: string): string => (stale.has(h) ? "dispatch" : h);
+    const uniq = (list: readonly string[]): string[] => [...new Set(list.map(to))];
+    const msgs = this.messages(room.id);
+    const changed = msgs.filter((m) => stale.has(m.from) || m.to.some((h) => stale.has(h)));
+    if (changed.length) {
+      this.db.tx(() => {
+        for (const m of changed) {
+          const from = to(m.from);
+          const next: Message = { ...m, from, to: uniq(m.to).filter((h) => h !== from) };
+          this.db.add(room.id, next, JSON.stringify(next));
+        }
+      });
+    }
+    const stats: Record<string, SeatStats> = {};
+    for (const [handle, c] of Object.entries(room.stats)) {
+      const k = to(handle);
+      const prev = stats[k];
+      if (!prev) {
+        stats[k] = { ...c };
+      } else {
+        const tips = (prev.tips ?? 0) + (c.tips ?? 0);
+        stats[k] = { wakes: prev.wakes + c.wakes, chars: prev.chars + c.chars, posts: prev.posts + c.posts, calls: prev.calls + c.calls, ...(tips ? { tips } : {}) };
+      }
+    }
+    const reads: Record<string, readonly string[]> = Object.fromEntries(
+      Object.entries(room.reads).map(([seq, who]) => [seq, uniq(who)]),
+    );
+    const receipts: Record<string, Record<string, Receipt>> = {};
+    for (const [seq, of] of Object.entries(room.receipts)) {
+      const kept = Object.fromEntries(Object.entries(of).filter(([h]) => !stale.has(h)));
+      if (Object.keys(kept).length) receipts[seq] = kept;
+    }
+    const renames: Record<string, string> = {};
+    for (const [was, now] of Object.entries(room.renames)) {
+      if (stale.has(was)) continue;
+      const mapped = to(now);
+      if (mapped !== was) renames[was] = mapped;
+    }
+    const topics: Record<string, TopicState> = {};
+    for (const [k, t] of Object.entries(room.topics)) {
+      const followers = t.followers ? uniq(t.followers) : undefined;
+      const followerSet = followers ? new Set(followers) : null;
+      const unfollowed = t.unfollowed ? uniq(t.unfollowed).filter((h) => !followerSet?.has(h)) : undefined;
+      const next: TopicState = {
+        ...(t.closed ? { closed: { ...t.closed, by: to(t.closed.by) } } : {}),
+        ...(followers?.length ? { followers } : {}),
+        ...(unfollowed?.length ? { unfollowed } : {}),
+        ...(t.seen !== undefined ? { seen: t.seen } : {}),
+      };
+      if (Object.keys(next).length) topics[k] = next;
+    }
+    const seats = room.seats
+      .filter((s) => !stale.has(s.handle))
+      .map((s) => ({ ...s, addedBy: to(s.addedBy), ...(s.muted ? { muted: { ...s.muted, by: to(s.muted.by) } } : {}) }));
+    const stage = room.stage?.map((s) => ({ ...s, by: to(s.by), ...(s.handle ? { handle: to(s.handle) } : {}) }));
+    this.all().set(room.id, { ...room, stats, reads });
+    this.save({
+      ...room,
+      seats,
+      receipts,
+      tasks: room.tasks.map((t) => ({ ...t, by: to(t.by), ...(t.owner ? { owner: to(t.owner) } : {}) })),
+      claims: room.claims.map((c) => ({ ...c, handle: to(c.handle) })),
+      notes: room.notes ? { ...room.notes, by: to(room.notes.by) } : null,
+      createdBy: to(room.createdBy),
+      renames,
+      topics,
+      ...(stage ? { stage } : {}),
+      stats,
+      reads,
+    });
+    this.rewriteLog(this.get(room.id));
   }
 
 
