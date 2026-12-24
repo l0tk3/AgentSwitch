@@ -31,6 +31,7 @@ public enum ChildEnvironment {
     /// gateway, and the daemon reads the old gate's home once to move what it held.
     public static func daemon(base: [String: String], paths: AppPaths, ports: PortSettings, options: DaemonOptions,
                               path: String, remote: Bool = true, remoteName: String? = nil, holdTerminals: Bool = false,
+                              ptySpawner: PtySpawnerEndpoint? = nil,
                               opencodeBinary: String? = nil, claudeBinary: String? = nil,
                               codexBinary: String? = nil, piBinary: String? = nil) -> [String: String] {
         var env = base
@@ -43,7 +44,13 @@ public enum ChildEnvironment {
             if let remoteName, !remoteName.isEmpty { env["AGENTSWITCH_REMOTE_NAME"] = remoteName }
         }
         // Keep Terminals Running (HoldTerminals): each terminal on a holder that outlives the service. Unset when off.
-        if holdTerminals { env[HoldTerminals.environmentKey] = "1" }
+        if holdTerminals {
+            env[HoldTerminals.environmentKey] = "1"
+            if let ptySpawner {
+                env[PtySpawnerService.socketEnvironmentKey] = ptySpawner.socket
+                env[PtySpawnerService.tokenFileEnvironmentKey] = ptySpawner.tokenFile
+            }
+        }
         env["AGENTSWITCH_OPENCODE_PORT"] = String(ports.opencode)
         env["AGENTSWITCH_EXECUTORS"] = options.executors
         if let router = options.router { env["AGENTSWITCH_ROUTER"] = router }

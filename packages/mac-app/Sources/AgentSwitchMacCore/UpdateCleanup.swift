@@ -21,12 +21,14 @@ public enum UpdateCleanup {
         }
     }
 
-    /// A holder's command line: `<runtime>/daemon/native/build/pty-hold <socket>`.
-    static let holder = "/native/build/pty-hold"
+    /// A holder's command line: `<runtime>/daemon/native/build/pty-hold <socket>` or `<home>/bin/pty-hold <socket>`.
+    static let holders = ["/native/build/pty-hold", "/bin/pty-hold"]
 
     public static func isHolder(_ command: String) -> Bool {
         let program = command.split(separator: " ", maxSplits: 1).first.map(String.init) ?? command
-        return program.hasSuffix(holder) || command.contains(holder + " ")
+        return holders.contains { marker in
+            program.hasSuffix(marker) || command.contains(marker + " ")
+        }
     }
 
     /// The pids to stop: their program in `bundle`'s Contents, not `own`, not a holder nor under one.

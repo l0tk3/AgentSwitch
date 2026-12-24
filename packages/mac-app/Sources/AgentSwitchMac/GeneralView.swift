@@ -37,6 +37,7 @@ struct GeneralView: View {
                 Toggle("Show in Dock", isOn: $alwaysShowInDock)
                     // This window is open while the toggle is used, so the icon stays until the window closes.
                     .onChange(of: alwaysShowInDock) { _, always in
+                        guard !model.updating else { return }
                         NSApp.setActivationPolicy(DockPresence.showsInDock(alwaysShow: always, settingsWindowOpen: true) ? .regular : .accessory)
                     }
                 // ⌘Q stops the service with the app: asked first unless the user said not to.
@@ -209,6 +210,19 @@ struct TerminalsSettingsView: View {
                     HStack(spacing: 6) {
                         StatusDot(level: .warning)
                         Text(note).foregroundStyle(.secondary)
+                    }
+                }
+                if model.holdTerminals {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(HoldTerminals.backgroundServiceNote)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            Button("Reveal pty-hold") { model.revealPtyHold() }
+                            Button("Full Disk Access…") { NSWorkspace.shared.open(PtySpawnerService.fullDiskAccessURL) }
+                        }
+                        .controlSize(.small)
                     }
                 }
             } header: {

@@ -11,6 +11,7 @@ public struct RuntimeLayout: Sendable, Equatable {
     public var node: URL { root.appendingPathComponent("node/bin/node") }
     public var daemonDir: URL { root.appendingPathComponent("daemon") }
     public var daemonCLI: URL { daemonDir.appendingPathComponent("dist/cli.js") }
+    public var ptyHold: URL { daemonDir.appendingPathComponent("native/build/pty-hold") }
     public var pythonBin: URL { root.appendingPathComponent("python/bin") }
     /// Wrapper script that runs `python -m secret_gate.cli`, so no shebang hard-codes the build path.
     public var secretGate: URL { pythonBin.appendingPathComponent("secret-gate") }
@@ -100,6 +101,10 @@ public struct AppPaths: Sendable, Equatable {
     }
 
     public var runDir: URL { agentswitchHome.appendingPathComponent("run") }
+    public var binDir: URL { agentswitchHome.appendingPathComponent("bin") }
+    public var stablePtyHold: URL { binDir.appendingPathComponent("pty-hold") }
+    public var ptySpawnerTokenFile: URL { runDir.appendingPathComponent("pty-spawner.token") }
+    public var ptySpawnerLog: URL { logsDir.appendingPathComponent("pty-spawner.log") }
     public var daemonLog: URL { logsDir.appendingPathComponent("daemon.log") }
     public var daemonPidFile: URL { runDir.appendingPathComponent("daemon.pid") }
     /// Held by the one running copy of the app for this home (InstanceLock).

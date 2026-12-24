@@ -165,6 +165,31 @@ final class ChildEnvironmentTests: XCTestCase {
         }
         XCTAssertTrue(HoldTerminals.quitText(holding: true).contains("接回"))
         XCTAssertTrue(HoldTerminals.quitText(holding: false).contains("终端和任务将中断"))
+        XCTAssertFalse(HoldTerminals.backgroundServiceNote.hasSuffix("."))
+        XCTAssertFalse(HoldTerminals.backgroundServiceNote.contains("。"))
+    }
+
+    /// `#5471`: `AGENTSWITCH_PTY_SPAWNER` and `AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE` are passed only when `holdTerminals` is on.
+    func testDaemonEnvironmentPassesPtySpawnerOnlyWhenHoldTerminalsIsOn() {
+        let ep = PtySpawnerEndpoint(socket: "/tmp/as-spawner-501-deadbeef/s.sock", tokenFile: "/Users/u/run/pty-spawner.token")
+        let offWithEp = ChildEnvironment.daemon(base: [:], paths: paths, ports: .defaults, options: .standard, path: "",
+                                                holdTerminals: false, ptySpawner: ep)
+        XCTAssertNil(offWithEp[HoldTerminals.environmentKey])
+        XCTAssertNil(offWithEp[PtySpawnerService.socketEnvironmentKey])
+        XCTAssertNil(offWithEp[PtySpawnerService.tokenFileEnvironmentKey])
+
+        let onWithoutEp = ChildEnvironment.daemon(base: [:], paths: paths, ports: .defaults, options: .standard, path: "",
+                                                  holdTerminals: true, ptySpawner: nil)
+        XCTAssertEqual(onWithoutEp[HoldTerminals.environmentKey], "1")
+        XCTAssertNil(onWithoutEp[PtySpawnerService.socketEnvironmentKey])
+        XCTAssertNil(onWithoutEp[PtySpawnerService.tokenFileEnvironmentKey])
+
+        let onWithEp = RuntimeConfig(paths: paths, ports: .defaults, options: .standard, path: "/usr/bin", baseEnvironment: [:],
+                                     holdTerminals: true, ptySpawner: ep)
+        let specEnv = RuntimePlan.daemonSpec(onWithEp).environment
+        XCTAssertEqual(specEnv[HoldTerminals.environmentKey], "1")
+        XCTAssertEqual(specEnv[PtySpawnerService.socketEnvironmentKey], ep.socket)
+        XCTAssertEqual(specEnv[PtySpawnerService.tokenFileEnvironmentKey], ep.tokenFile)
     }
 
     /// Lead #4089: a new Local port with terminals held asks first; the same port, or nothing held, does not.

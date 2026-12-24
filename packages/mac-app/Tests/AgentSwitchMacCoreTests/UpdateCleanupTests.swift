@@ -37,6 +37,9 @@ final class UpdateCleanupTests: XCTestCase {
         XCTAssertEqual(table.count, 1)
         XCTAssertTrue(table[0].command.hasSuffix("Application Support/x/hold.sock"))
         XCTAssertTrue(UpdateCleanup.isHolder(table[0].command))
+        XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/Library/Application Support/AgentSwitch/bin/pty-hold /tmp/hold.sock"))
+        XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/Library/Application Support/AgentSwitch/bin/pty-hold --spawner /tmp/s.sock /tmp/tok"))
+        XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/bin/pty-hold"))
         XCTAssertFalse(UpdateCleanup.isHolder("/usr/bin/grep pty-hold"))
     }
 

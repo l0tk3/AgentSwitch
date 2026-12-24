@@ -167,8 +167,17 @@ final class AppModel {
                                       baseEnvironment: base, remoteName: name, remoteEnabled: remoteEnabled,
                                       holdTerminals: holdTerminals))
         let box = config, launched = launchedConfig
-        daemon = ProcessSupervisor(name: "daemon", preflight: { let c = box.get(); launched.set(c); return await RuntimePreflight.daemon(c) },
-                                   observer: { [weak self] s in Task { @MainActor in self?.daemonChanged(s) } })
+        daemon = ProcessSupervisor(name: "daemon", preflight: {
+            var c = box.get()
+            if c.holdTerminals {
+                let endpoint = await PtySpawnerService.ensureRunning(paths: c.paths)
+                c = c.with(ptySpawner: endpoint)
+            } else if PtySpawnerService.plistExists(paths: c.paths) {
+                await PtySpawnerService.stopAndRemove(paths: c.paths)
+            }
+            launched.set(c)
+            return await RuntimePreflight.daemon(c)
+        }, observer: { [weak self] s in Task { @MainActor in self?.daemonChanged(s) } })
         bonjour.onStatus = { [weak self] line in self?.bonjourStatus = line }
         releases.client = { [weak self] in self?.client }
         releases.ready = { [weak self] in self?.daemonReady ?? false }
@@ -231,10 +240,15 @@ final class AppModel {
         // (a stopping service only lets go of held ones). Before an update or a restart too: the next service, not
         // holding, would end them at its start anyway.
         // Whenever the process runs, answering or not yet (review #4070): a failed ask leaves them to the next service.
-        if HoldTerminals.endsHeldAtStop(applied: holdApplied, chosen: holdTerminals), daemonState.isRunning {
-            do { try await client.endHeldTerminals() } catch { LogFiles.appendLine(paths.daemonLog, "app: ending the held terminals: \(error.localizedDescription)") }
+        if HoldTerminals.endsHeldAtStop(applied: holdApplied, chosen: holdTerminals) {
+            if daemonState.isRunning {
+                do { try await client.endHeldTerminals() } catch { LogFiles.appendLine(paths.daemonLog, "app: ending the held terminals: \(error.localizedDescription)") }
+            }
+            await daemon.stop()
+            if !isDemo { await PtySpawnerService.stopAndRemove(paths: paths) }
+        } else {
+            await daemon.stop()
         }
-        await daemon.stop()
     }
 
     /// 重启服务: the daemon.
@@ -296,6 +310,23 @@ final class AppModel {
         UserDefaults.standard.set(on, forKey: HoldTerminals.key)
         holdTerminals = on
         config.set(makeConfig(ports: ports, path: config.get().path))
+        if on && !isDemo {
+            let homePaths = paths
+            Task.detached { _ = await PtySpawnerService.prepareBinaryOnly(paths: homePaths) }
+        }
+    }
+
+    /// Ensures `<home>/bin/pty-hold` exists and reveals it in Finder for Full Disk Access setup (#5471).
+    func revealPtyHold() {
+        guard !isDemo else { return }
+        let homePaths = paths
+        Task {
+            if let binary = await PtySpawnerService.prepareBinaryOnly(paths: homePaths) {
+                NSWorkspace.shared.activateFileViewerSelecting([binary])
+            } else {
+                errorMessage = "\(shortPath(homePaths.stablePtyHold)) is not available"
+            }
+        }
     }
 
     private func daemonChanged(_ s: SupervisorState) {
@@ -444,6 +475,7 @@ final class AppModel {
             return await restart(app)
         }
         updating = true
+        hideForUpdate()
         let started = try? await launchCopy(of: app)
         if started != nil, await newDaemonAnswers() {
             writeUpdateResult(ok: true, reverted: false, from: from, to: staged, reason: "")
@@ -472,6 +504,10 @@ final class AppModel {
     /// Set by the app delegate: writes down the windows open now, before an update stops this copy.
     @ObservationIgnored var keepWindows: @MainActor () -> Void = {}
     @ObservationIgnored var exitApp: @MainActor () -> Void = {}
+    /// Set by the app delegate: orders out all windows and drops Dock presence while waiting on the new copy (#5471).
+    @ObservationIgnored var hideForUpdate: @MainActor () -> Void = {}
+    /// Set by the app delegate: restores `.regular` activation policy before showing a critical update alert (#5471).
+    @ObservationIgnored var restoreForAlert: @MainActor () -> Void = {}
     /// Hides the menu bar item while this copy only waits on the new one.
     private(set) var updating = false
 
@@ -518,6 +554,7 @@ final class AppModel {
             _ = try await launchCopy(of: bundle)
         } catch {
             // Nothing would say what happened once this copy is gone (review #1109): said on this Mac first.
+            restoreForAlert()
             let alert = NSAlert()
             alert.alertStyle = .critical
             alert.messageText = "AgentSwitch 没能重新启动"

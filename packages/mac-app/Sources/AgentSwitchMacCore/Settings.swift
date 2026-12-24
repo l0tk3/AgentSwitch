@@ -103,6 +103,9 @@ public enum HoldTerminals {
     /// The service holds its terminals but the switch is off now: they are ended before it stops, not left behind.
     public static func endsHeldAtStop(applied: Bool, chosen: Bool) -> Bool { applied && !chosen }
 
+    /// Under the switch when Keep Terminals Running is turned on (#5471).
+    public static let backgroundServiceNote = "Kept terminals run in a background service outside the app so updates and quits don't leave a second Dock icon. For Desktop, Documents, or Downloads access, grant pty-hold Full Disk Access once"
+
     /// Under the switch while what was chosen is not what the service runs with.
     public static func pendingNote(applied: Bool, chosen: Bool, running: Bool) -> String? {
         guard running, applied != chosen else { return nil }

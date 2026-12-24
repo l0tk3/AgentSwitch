@@ -24,11 +24,14 @@ public struct RuntimeConfig: Sendable, Equatable {
     public let remoteEnabled: Bool
     /// 通用 › Keep Terminals Running (HoldTerminals): the daemon's terminals on holders that outlive it.
     public let holdTerminals: Bool
+    /// `launchd`-managed `pty-hold --spawner` endpoint when `holdTerminals` is on (#5471).
+    public let ptySpawner: PtySpawnerEndpoint?
 
     public init(paths: AppPaths, ports: PortSettings, options: DaemonOptions, path: String, baseEnvironment: [String: String],
                 remoteName: String? = nil, opencodeBinary: String? = nil, claudeBinary: String? = nil,
                 codexBinary: String? = nil, piBinary: String? = nil,
-                remoteEnabled: Bool = RemoteAccess.defaultValue, holdTerminals: Bool = HoldTerminals.defaultValue) {
+                remoteEnabled: Bool = RemoteAccess.defaultValue, holdTerminals: Bool = HoldTerminals.defaultValue,
+                ptySpawner: PtySpawnerEndpoint? = nil) {
         self.paths = paths
         self.ports = ports
         self.options = options
@@ -41,6 +44,14 @@ public struct RuntimeConfig: Sendable, Equatable {
         self.piBinary = piBinary
         self.remoteEnabled = remoteEnabled
         self.holdTerminals = holdTerminals
+        self.ptySpawner = ptySpawner
+    }
+
+    public func with(ptySpawner: PtySpawnerEndpoint?) -> RuntimeConfig {
+        RuntimeConfig(paths: paths, ports: ports, options: options, path: path, baseEnvironment: baseEnvironment,
+                      remoteName: remoteName, opencodeBinary: opencodeBinary, claudeBinary: claudeBinary,
+                      codexBinary: codexBinary, piBinary: piBinary, remoteEnabled: remoteEnabled,
+                      holdTerminals: holdTerminals, ptySpawner: ptySpawner)
     }
 
     /// The agents' programs this launch hands the daemon, by agent.
@@ -65,6 +76,7 @@ public enum RuntimePlan {
     public static func daemonSpec(_ c: RuntimeConfig) -> LaunchSpec {
         var env = ChildEnvironment.daemon(base: c.baseEnvironment, paths: c.paths, ports: c.ports, options: c.options, path: c.path,
                                           remote: c.remoteEnabled, remoteName: c.remoteName, holdTerminals: c.holdTerminals,
+                                          ptySpawner: c.ptySpawner,
                                           opencodeBinary: c.opencodeBinary,
                                           claudeBinary: c.claudeBinary, codexBinary: c.codexBinary, piBinary: c.piBinary)
         let key = vaultKey()

@@ -220,6 +220,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.shutdownDone = true   // the children were stopped before the switch
             NSApp.terminate(nil)
         }
+        model.hideForUpdate = {
+            for window in NSApp.windows { window.orderOut(nil) }
+            NSApp.setActivationPolicy(.accessory)
+        }
+        model.restoreForAlert = {
+            NSApp.setActivationPolicy(.regular)
+        }
         model.launch()
         live.start()
         let defaults = UserDefaults.standard
@@ -461,6 +468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Dock icon: while the settings or main window is open, or always when the user asked for it (DockPresence).
     func updateDockPresence(settingsWindowOpen: Bool) {
+        guard !model.updating else { return }
         let always = UserDefaults.standard.bool(forKey: DockPresence.alwaysShowKey)
         NSApp.setActivationPolicy(DockPresence.showsInDock(alwaysShow: always, settingsWindowOpen: settingsWindowOpen) ? .regular : .accessory)
     }
@@ -468,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Clicking the Dock icon (or opening the app again from Finder) brings up the main window on the page it showed
     /// last (Dispatch the first time); the settings window while the service is not up.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !model.updating else { return false }
         if let window = lastActive, Self.reopens(window), window.isVisible || window.isMiniaturized {
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
