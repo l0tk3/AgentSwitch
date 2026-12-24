@@ -328,16 +328,20 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(run({}, "PreToolUse").stdout.toString()).toBe("");
   });
 
+  const snapOf = (h: TerminalHost, id: string): string => {
+    const got: TerminalEvent[] = [];
+    const stop = h.subscribe(id, null, (e) => got.push(e));
+    stop();
+    return text(got);
+  };
+
   // User #5358: long-running agy terminals outlive daemon updates whose holder ring buffer rolled past startup ?25l.
   it("persists cursorHidden, sgrMouse, and kitty across restarts even after the ring buffer rolls past startup (#5358)", async () => {
     const smallRing = { ...holding, ringBytes: 4096 };
     const script = "printf '\\033[?25l\\033[?1006h\\033[>1u'; i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; echo rolled-ready; read x; printf '\\033[?25h'; echo cursor-shown; read y";
     const a = host(shLauncher(script), { holding: smallRing });
     const info = await a.spawn({ harness: "agy", cwd: tmpdir(), cols: 80, rows: 20 });
-    const seen: TerminalEvent[] = [];
-    a.subscribe(info.id, null, (e) => seen.push(e));
-    await until(() => text(seen).includes("rolled-ready"));
-    await until(() => a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys);
+    await until(() => snapOf(a, info.id).includes("rolled-ready") && a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys);
 
     a.closeAll();
     const metaPath = join(dir, info.id, "meta.json");
@@ -347,12 +351,12 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     // Restore after ring rollover: snapshot must still hide cursor and restore SGR mouse + kitty flags.
     const b = host(shLauncher("unused"), { holding: smallRing });
     expect(await b.restore()).toBe(1);
-    const snapB = () => { const got: TerminalEvent[] = []; b.subscribe(info.id, null, (e) => got.push(e)); return text(got); };
-    await until(() => snapB().includes("rolled-ready"));
-    expect(snapB()).toContain("\x1b[?25l");
-    expect(snapB()).not.toContain("\x1b[?25h");
-    expect(snapB()).toContain("\x1b[?1006h");
-    expect(snapB()).toContain("\x1b[>1u");
+    await until(() => snapOf(b, info.id).includes("rolled-ready"));
+    const snapB = snapOf(b, info.id);
+    expect(snapB).toContain("\x1b[?25l");
+    expect(snapB).not.toContain("\x1b[?25h");
+    expect(snapB).toContain("\x1b[?1006h");
+    expect(snapB).toContain("\x1b[>1u");
     expect(b.keyContext(info.id)).toMatchObject({ sgrMouse: true, kittyKeys: true });
 
     // Simulate legacy pre-1.5.38 agy meta.json lacking cursorHidden: defaults hidden until program shows cursor again.
@@ -361,45 +365,38 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     writeFileSync(metaPath, JSON.stringify(legacy));
     const c = host(shLauncher("unused"), { holding: smallRing });
     expect(await c.restore()).toBe(1);
-    const afterC: TerminalEvent[] = [];
-    c.subscribe(info.id, null, (e) => afterC.push(e));
-    await until(() => text(afterC).includes("rolled-ready"));
-    const snapC = () => { const got: TerminalEvent[] = []; c.subscribe(info.id, null, (e) => got.push(e)); return text(got); };
-    expect(snapC()).toContain("\x1b[?25l");
-    expect(snapC()).not.toContain("\x1b[?25h");
+    await until(() => snapOf(c, info.id).includes("rolled-ready"));
+    const snapC = snapOf(c, info.id);
+    expect(snapC).toContain("\x1b[?25l");
+    expect(snapC).not.toContain("\x1b[?25h");
 
     // Once program explicitly shows cursor again (?25h), persisted cursorHidden: false is honored on subsequent restart.
     c.write(info.id, "go\r");
-    await until(() => text(afterC).includes("cursor-shown"));
+    await until(() => snapOf(c, info.id).includes("cursor-shown"));
     c.closeAll();
     const savedShown = JSON.parse(readFileSync(metaPath, "utf8")) as { cursorHidden?: boolean };
     expect(savedShown.cursorHidden).toBe(false);
     const d = host(shLauncher("unused"), { holding: smallRing });
     expect(await d.restore()).toBe(1);
-    const snapD = () => { const got: TerminalEvent[] = []; d.subscribe(info.id, null, (e) => got.push(e)); return text(got); };
-    await until(() => snapD().includes("cursor-shown"));
-    expect(snapD()).toContain("\x1b[?25h");
-    expect(snapD()).not.toContain("\x1b[?25l");
+    await until(() => snapOf(d, info.id).includes("cursor-shown"));
+    const snapD = snapOf(d, info.id);
+    expect(snapD).toContain("\x1b[?25h");
+    expect(snapD).not.toContain("\x1b[?25l");
   });
 
   it("does not double-push the kitty keyboard stack when the ring buffer has not rolled over (#5358)", async () => {
     const script = "printf '\\033[>1u'; echo kitty-pushed; read x; printf '\\033[<1u'; echo kitty-popped; read y";
     const a = host(shLauncher(script));
     const info = await a.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
-    const seen: TerminalEvent[] = [];
-    a.subscribe(info.id, null, (e) => seen.push(e));
-    await until(() => text(seen).includes("kitty-pushed") && a.keyContext(info.id).kittyKeys);
+    await until(() => snapOf(a, info.id).includes("kitty-pushed") && a.keyContext(info.id).kittyKeys);
     a.closeAll();
 
     const b = host(shLauncher("unused"));
     expect(await b.restore()).toBe(1);
-    const after: TerminalEvent[] = [];
-    b.subscribe(info.id, null, (e) => after.push(e));
-    await until(() => text(after).includes("kitty-pushed") && b.keyContext(info.id).kittyKeys);
+    await until(() => snapOf(b, info.id).includes("kitty-pushed") && b.keyContext(info.id).kittyKeys);
     // A single pop must clear kittyKeys (proving replay did not push a duplicate frame on top of persisted kitty).
     b.write(info.id, "pop\r");
-    await until(() => text(after).includes("kitty-popped"));
-    await until(() => !b.keyContext(info.id).kittyKeys);
+    await until(() => snapOf(b, info.id).includes("kitty-popped") && !b.keyContext(info.id).kittyKeys);
     expect(b.keyContext(info.id).kittyKeys).toBe(false);
   });
 
@@ -411,9 +408,7 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     const script1 = "i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[>1u'; echo in-ring-push; read x; printf '\\033[<1u'; echo in-ring-pop; read y";
     const a1 = host(shLauncher(script1), { holding: smallRing });
     const t1 = await a1.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
-    const seen1: TerminalEvent[] = [];
-    a1.subscribe(t1.id, null, (e) => seen1.push(e));
-    await until(() => text(seen1).includes("in-ring-push") && a1.keyContext(t1.id).kittyKeys);
+    await until(() => snapOf(a1, t1.id).includes("in-ring-push") && a1.keyContext(t1.id).kittyKeys);
     a1.closeAll();
     const saved1 = JSON.parse(readFileSync(join(dir, t1.id, "meta.json"), "utf8")) as { kitty?: number[]; modesAt?: number };
     expect(saved1.kitty).toEqual([1]);
@@ -422,13 +417,10 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
 
     const b1 = host(shLauncher("unused"), { holding: smallRing });
     expect(await b1.restore()).toBe(1);
-    const after1: TerminalEvent[] = [];
-    b1.subscribe(t1.id, null, (e) => after1.push(e));
-    await until(() => text(after1).includes("in-ring-push") && b1.keyContext(t1.id).kittyKeys);
+    await until(() => snapOf(b1, t1.id).includes("in-ring-push") && b1.keyContext(t1.id).kittyKeys);
     // A single pop MUST clear kittyKeys (not stuck at [1] from [1, 1]).
     b1.write(t1.id, "pop\r");
-    await until(() => text(after1).includes("in-ring-pop"));
-    await until(() => !b1.keyContext(t1.id).kittyKeys);
+    await until(() => snapOf(b1, t1.id).includes("in-ring-pop") && !b1.keyContext(t1.id).kittyKeys);
     expect(b1.keyContext(t1.id).kittyKeys).toBe(false);
     b1.closeAll();
     const afterPopMeta = JSON.parse(readFileSync(join(dir, t1.id, "meta.json"), "utf8")) as { kitty?: number[] };
@@ -437,24 +429,23 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
 
   it("splits cross-modesAt replay chunks cleanly when output arrives while the daemon is stopped (#5362)", async () => {
     const smallRing = { ...holding, ringBytes: 4096 };
-    // Two layers pushed before ring roll + one pop inside ring (before shutdown) + final pop emitted WHILE daemon is stopped.
-    const script2 = "printf '\\033[>1u\\033[>5u'; i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[<1u'; echo one-left; sleep 0.5; printf '\\033[<1u'; echo down-pop; read y";
+    const sig = join(dir, "go-down-pop");
+    const done = join(dir, "down-pop-done");
+    // Two layers pushed before ring roll + one pop inside ring (before shutdown) + final pop triggered deterministically
+    // AFTER a2.closeAll() so CI load can never fire the second pop before shutdown.
+    const script2 = `printf '\\033[>1u\\033[>5u'; i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[<1u'; echo one-left; while [ ! -f "${sig}" ]; do sleep 0.02; done; printf '\\033[<1u'; echo down-pop; touch "${done}"; read y`;
     const a2 = host(shLauncher(script2), { holding: smallRing });
     const t2 = await a2.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
-    const seen2: TerminalEvent[] = [];
-    a2.subscribe(t2.id, null, (e) => seen2.push(e));
-    await until(() => text(seen2).includes("one-left") && a2.keyContext(t2.id).kittyKeys);
+    await until(() => snapOf(a2, t2.id).includes("one-left") && a2.keyContext(t2.id).kittyKeys);
     a2.closeAll();
     const saved2 = JSON.parse(readFileSync(join(dir, t2.id, "meta.json"), "utf8")) as { kitty?: number[] };
     expect(saved2.kitty).toEqual([1]);
-    // Wait until the final pop runs while no daemon is attached (crosses `modesAt` inside the replayed ring!).
-    await new Promise((r) => setTimeout(r, 800));
+    // Trigger the final pop while no daemon is attached (crosses `modesAt` inside the replayed ring!).
+    writeFileSync(sig, "");
+    await until(() => existsSync(done));
     const b2 = host(shLauncher("unused"), { holding: smallRing });
     expect(await b2.restore()).toBe(1);
-    const after2: TerminalEvent[] = [];
-    b2.subscribe(t2.id, null, (e) => after2.push(e));
-    await until(() => text(after2).includes("down-pop"));
-    await until(() => !b2.keyContext(t2.id).kittyKeys);
+    await until(() => snapOf(b2, t2.id).includes("down-pop") && !b2.keyContext(t2.id).kittyKeys);
     expect(b2.keyContext(t2.id).kittyKeys).toBe(false);
   });
 });
