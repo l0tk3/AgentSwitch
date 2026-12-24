@@ -4,6 +4,7 @@
  *  For Clash Verge and its core, by the token their addresses carry and nothing else, on this Mac's loopback: the
  *  subscription AgentSwitch makes, its rule sets and node sets, and its copy of the node sets the subscription names. */
 
+import { timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { remoteCaller } from "../core/caller.js";
@@ -148,7 +149,12 @@ export function mountClash(app: Hono<any>, deps: ApiDeps): void {
 
   // ---- what Clash Verge and its core fetch
 
-  const held = (c: Context): boolean => !remoteCaller(c.env) && c.req.query("k") === clash.token();
+  const sameToken = (given: string | undefined, expected: string): boolean => {
+    if (!given) return false;
+    const a = Buffer.from(given, "utf8"), b = Buffer.from(expected, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+  const held = (c: Context): boolean => !remoteCaller(c.env) && sameToken(c.req.query("k"), clash.token());
   const name = (c: Context): string => (c.req.param("file") ?? "").replace(/\.yaml$/, "");
 
   app.get("/clash/sub.yaml", (c) => {

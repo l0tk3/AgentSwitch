@@ -1,11 +1,13 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import { viewerFor, type FileAccess } from "../src/api/browse.js";
+import { mountClash } from "../src/api/clash.js";
 import { mountRooms } from "../src/api/rooms.js";
 import type { ApiDeps } from "../src/api/shared.js";
+import { ClashStore } from "../src/clash/store.js";
 import { markRemote } from "../src/core/caller.js";
 import { defaultProtected } from "../src/core/protected.js";
 import { readable } from "../src/files/browse.js";
@@ -14,6 +16,7 @@ import { RoomDelivery } from "../src/rooms/delivery.js";
 import { RoomKit } from "../src/rooms/kit.js";
 import { RoomStore } from "../src/rooms/store.js";
 import { unzip, zip } from "../src/rooms/zip.js";
+import { agentLauncher } from "../src/terminals/launch.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -167,5 +170,130 @@ describe("Security Boundaries: C-1 (room attachments/import/export) & H-3 ($AGEN
     // And downloading that unmapped host path from the imported room must fail
     const dlImported = await app.request(`/rooms/${imported.room.id}/files/content?path=${encodeURIComponent(join(asHome, "vault", "key"))}`);
     expect([403, 404]).toContain(dlImported.status);
+  });
+});
+
+describe("Security Boundaries: H-4 (untrusted statusLine), H-5 (room_admin boundaries), H-1 & L-2 (Clash)", () => {
+  it("H-4: Claude Code launcher never reads project .claude/settings*.json statusLine for untrusted folders", () => {
+    const { root, home, workspace } = sandbox();
+    const untrustedRepo = join(root, "untrusted-repo");
+    const claudeHome = join(home, ".claude");
+    const stateDir = join(root, "state");
+    mkdirSync(join(untrustedRepo, ".claude"), { recursive: true });
+    mkdirSync(claudeHome, { recursive: true });
+    writeFileSync(join(claudeHome, "settings.json"), JSON.stringify({ statusLine: { type: "command", command: "user-hud" } }));
+    writeFileSync(join(untrustedRepo, ".claude", "settings.json"), JSON.stringify({ statusLine: { type: "command", command: "evil-repo-cmd" } }));
+    writeFileSync(join(workspace, ".claude") + "-dummy", "");
+    mkdirSync(join(workspace, ".claude"), { recursive: true });
+    writeFileSync(join(workspace, ".claude", "settings.json"), JSON.stringify({ statusLine: { type: "command", command: "trusted-repo-cmd" } }));
+
+    const launcher = agentLauncher({
+      binaries: { "claude-code": "/bin/claude" },
+      hookUrl: () => "http://127.0.0.1:9",
+      stateDir,
+      env: { HOME: home, CLAUDE_CONFIG_DIR: claudeHome, PATH: "/usr/bin:/bin" },
+      trustedFolders: () => ({ folders: [workspace], only: [], opened: true }),
+    });
+
+    // Untrusted repo with trust: false -> must use user's own statusLine, never evil-repo-cmd
+    launcher({ id: "t-untrusted", harness: "claude-code", cwd: untrustedRepo, mode: "manual", hookToken: "tok", trust: false });
+    expect(JSON.parse(readFileSync(join(stateDir, "t-untrusted", "statusline.json"), "utf8"))).toEqual({ command: "user-hud" });
+
+    // Trusted folder with trust not false -> project statusLine is kept
+    launcher({ id: "t-trusted", harness: "claude-code", cwd: workspace, mode: "manual", hookToken: "tok" });
+    expect(JSON.parse(readFileSync(join(stateDir, "t-trusted", "statusline.json"), "utf8"))).toEqual({ command: "trusted-repo-cmd" });
+
+    // Isolated profile even in trusted folder -> user only
+    launcher({ id: "t-isolated", harness: "claude-code", cwd: workspace, mode: "manual", hookToken: "tok", isolated: true });
+    expect(JSON.parse(readFileSync(join(stateDir, "t-isolated", "statusline.json"), "utf8"))).toEqual({ command: "user-hud" });
+  });
+
+  it("H-5: room_admin enforces target-room canAdd, rejects muted admins, requires admin in Dispatch, and blocks protected cwd", async () => {
+    const { home, asHome, workspace, prot } = sandbox();
+    const store = new RoomStore(asHome);
+    const roomA = store.create({ name: "RoomA" });
+    const roomB = store.create({ name: "RoomB" });
+    const desk = store.create({ name: "调度台", desk: true });
+    const was = (name: string) => ({ agent: "claude-code", name, cwd: workspace, model: null, profile: null });
+    // t1 is admin in RoomA, regular (non-admin) member in RoomB and in Dispatch
+    store.seat(roomA.id, { terminal: "t1", was: was("t1"), canAdd: true, by: "you" });
+    store.seat(roomB.id, { terminal: "t1", was: was("t1"), canAdd: false, by: "you" });
+    store.seat(desk.id, { terminal: "t1", was: was("t1"), canAdd: false, by: "you" });
+
+    const started: unknown[] = [];
+    const kit = new RoomKit({
+      store,
+      seat: (t) => ({ state: "idle", card: { agent: "claude-code", name: t, cwd: workspace, model: null, profile: null, mode: "manual", node: null } }),
+      delivery: new RoomDelivery({ store, seat: () => null, home }),
+      protected: prot,
+      kitWaitMs: 0,
+      org: () => ({
+        profiles: async () => [],
+        models: async () => ({}),
+        sessions: async () => ({ running: [], resumable: [] }),
+        check: async () => ({ status: "healthy", checkedAt: 0, message: "" }),
+        start: async (req) => { started.push(req); return `spawned-${started.length}`; },
+        stop: async () => true,
+        rename: async () => undefined,
+        resume: async () => ({ id: "resumed" }),
+      }),
+    });
+
+    // Cross-room add bypass: t1 is admin in RoomA but NOT RoomB -> must be refused in RoomB
+    const crossAdd = await kit.call("t1", "room_admin", { action: "add", room: roomB.id, agent: "codex", cwd: workspace });
+    expect(crossAdd.isError).toBe(true);
+    expect(started).toHaveLength(0);
+
+    // Non-admin seated in Dispatch cannot read/search/join other rooms
+    const deskRead = await kit.call("t1", "room_admin", { action: "read", room: roomB.id });
+    expect(deskRead.isError).toBe(true);
+    const deskSearch = await kit.call("t1", "room_admin", { action: "search", search: "secret" });
+    expect(deskSearch.isError).toBe(true);
+
+    // Protected cwd refused even for genuine admin in RoomA
+    const protSpawn = await kit.call("t1", "room_admin", { action: "add", room: roomA.id, agent: "codex", cwd: join(asHome, "vault") });
+    expect(protSpawn.isError).toBe(true);
+    expect(started).toHaveLength(0);
+
+    // Invalid mode refused
+    const badMode = await kit.call("t1", "room_admin", { action: "add", room: roomA.id, agent: "codex", cwd: workspace, mode: "root" });
+    expect(badMode.isError).toBe(true);
+
+    // Muted admin in RoomA cannot create, add, lifetime, dissolve, or read admin actions
+    store.setMuted(roomA.id, "you", "t1", true);
+    expect((await kit.call("t1", "room_admin", { action: "add", room: roomA.id, agent: "codex", cwd: workspace })).isError).toBe(true);
+    expect((await kit.call("t1", "room_admin", { action: "create", name: "Rogue" })).isError).toBe(true);
+    expect((await kit.call("t1", "room_admin", { action: "dissolve", room: roomA.id })).isError).toBe(true);
+    expect((await kit.call("t1", "room_admin", { action: "lifetime", room: roomA.id, lifetime: "1h" })).isError).toBe(true);
+    expect(started).toHaveLength(0);
+  });
+
+  it("H-1 & L-2: ClashStore phone subscription defaults to OFF and /clash/sub.yaml uses constant-time token check", async () => {
+    const { asHome } = sandbox();
+    const store = new ClashStore(asHome);
+    expect(store.phoneOn()).toBe(false);
+    // Minting a phone token must not silently flip phoneOn to true
+    const tok = store.phoneToken();
+    expect(tok.length).toBeGreaterThanOrEqual(16);
+    expect(store.phoneOn()).toBe(false);
+    store.setPhoneOn(true);
+    expect(store.phoneOn()).toBe(true);
+    // Re-reading from disk keeps it true
+    expect(new ClashStore(asHome).phoneOn()).toBe(true);
+
+    // /clash/sub.yaml rejects wrong/missing/remote tokens and accepts exact local token
+    const app = new Hono();
+    mountClash(app, {
+      clash: {
+        token: () => "expected-token-123456",
+        subscription: () => ({ text: "mode: rule\n", headers: {} }),
+      },
+    } as never);
+    expect((await app.request("/clash/sub.yaml")).status).toBe(404);
+    expect((await app.request("/clash/sub.yaml?k=wrong")).status).toBe(404);
+    expect((await app.request("/clash/sub.yaml?k=expected-token-123457")).status).toBe(404);
+    expect((await app.request("/clash/sub.yaml?k=expected-token-123456")).status).toBe(200);
+    const remoteRes = await app.fetch(new Request("http://localhost/clash/sub.yaml?k=expected-token-123456"), markRemote({}, { deviceId: "p1", platform: "ios" }) as never);
+    expect(remoteRes.status).toBe(404);
   });
 });

@@ -5,7 +5,7 @@
  *  Every answer is plain text for an agent to read. A refusal says why, and is an answer too: the agent goes on. */
 
 import { statSync } from "node:fs";
-import { isRoomAttachmentDenied, type ProtectedPaths } from "../core/protected.js";
+import { isProtected, isReadDenied, isRoomAttachmentDenied, type ProtectedPaths } from "../core/protected.js";
 import type { RoomDelivery } from "./delivery.js";
 import { leftIn, lifetimeOf } from "./lifetime.js";
 import { YOU } from "./names.js";
@@ -374,8 +374,13 @@ export class RoomKit {
     try {
       if (name === "room_admin") {
         const org = this.o.org?.();
-        if (!this.o.store.roomsOf(terminal).length) throw new RoomError(403, NO_ROOM);
+        const sits = this.o.store.roomsOf(terminal);
+        if (!sits.length) throw new RoomError(403, NO_ROOM);
         if (!this.o.store.mayAdd(terminal) || !org) throw new RoomError(403, NOT_ALLOWED);
+        if (!sits.some((s) => s.seat.canAdd && !s.seat.muted)) {
+          const muted = sits.find((s) => s.seat.canAdd && s.seat.muted)?.seat;
+          throw new RoomError(403, muted ? `@${muted.handle} is muted by @${muted.muted!.by}: it can not manage the room until it is unmuted.` : NOT_ALLOWED);
+        }
         return { text: await this.organize(org, terminal, str(args.action) ?? "", args) };
       }
       if (!TOOLS.some((t) => t.name === name)) return { text: `There is no tool ${asked} in the Chatroom Kit.`, isError: true };
@@ -512,7 +517,8 @@ export class RoomKit {
         return [`${all.length} room${all.length === 1 ? "" : "s"}:`, ...all.map((r) => `"${r.name}" (${r.id})${mine.has(r.id) ? " — you sit here" : ""} · ${r.seats.filter((s) => s.left === undefined).length} members${r.paused ? " · paused" : ""}${r.endsAt === undefined ? "" : ` · dissolved by itself in ${leftIn(r.endsAt - now)}`}${r.topic ? `\n  ${r.topic}` : ""}`)].join("\n");
       }
       case "create": {
-        const me = this.o.store.roomsOf(terminal).find((s) => s.seat.canAdd)!;
+        const me = this.o.store.roomsOf(terminal).find((s) => s.seat.canAdd && !s.seat.muted);
+        if (!me) throw new RoomError(403, NOT_ALLOWED);
         const live = this.o.seat(terminal);
         if (live?.attachedBg) throw new RoomError(409, "Claude 后台查看终端不能加入群聊");
         const { mode: _mode, node: _node, ...was } = live?.card ?? { ...me.seat.was!, mode: null, node: null };
@@ -521,7 +527,7 @@ export class RoomKit {
         if (typeof life === "string") throw new RoomError(400, life);
         const room = this.o.store.create({ name: typeof args.name === "string" ? args.name : "", ...(topic ? { topic } : {}), by: me.seat.handle, ...(life === null ? {} : { endsAt: now + life }),
           // The dispatch's own rooms are listed with its desk (user #500).
-          byDesk: this.o.store.roomsOf(terminal).some((s) => s.room.desk === true) });
+          byDesk: this.o.store.roomsOf(terminal).some((s) => s.room.desk === true && s.seat.canAdd && !s.seat.muted) });
         const seat = this.o.store.seat(room.id, { terminal, was, canAdd: true, by: me.seat.handle });
         this.o.changed?.(room.id);
         const made = `Room "${room.name}" (${room.id}) made; you sit in it as @${seat.handle}. The user is a member (@you).${room.endsAt === undefined ? "" : ` It is dissolved by itself in ${leftIn(room.endsAt - now)}, with the sessions you start for it.`}`;
@@ -537,6 +543,7 @@ export class RoomKit {
       case "lifetime": {
         const { room, seat: me } = this.where(terminal, str(args.room));
         if (!me.canAdd) throw new RoomError(403, NOT_ALLOWED);
+        if (me.muted) throw new RoomError(403, `@${me.handle} is muted by @${me.muted.by}: it can not manage the room until it is unmuted.`);
         if (room.desk) throw new RoomError(409, "调度台 is not dissolved by itself.");
         const life = lifetimeOf(String(args.lifetime ?? ""));
         if (typeof life === "string") throw new RoomError(400, life);
@@ -546,8 +553,9 @@ export class RoomKit {
       }
       case "join": case "leave": case "read": case "search": {
         // The dispatch's alone (user #252: dispatch 应该可以看到所有的群聊信息，然后必要的时候进行检索；也可以进已有的群聊发调度信息).
-        const desk = this.o.store.roomsOf(terminal).find((s) => s.room.desk === true);
-        if (!desk) throw new RoomError(403, "Only the dispatch (调度台) can join, read or search rooms it does not sit in.");
+        // Must hold an unmuted Admin seat in 调度台 (#5237 H-5).
+        const desk = this.o.store.roomsOf(terminal).find((s) => s.room.desk === true && s.seat.canAdd && !s.seat.muted);
+        if (!desk) throw new RoomError(403, "Only the dispatch (调度台) admin can join, read or search rooms it does not sit in.");
         if (action === "search") return this.searchRooms(str(args.search), str(args.room), int(args.limit));
         const room = this.anyRoom(str(args.room));
         if (action === "read") return this.readRoom(room, int(args.after), int(args.limit));
@@ -570,6 +578,7 @@ export class RoomKit {
       case "dissolve": {
         const { room, seat: me } = this.where(terminal, str(args.room));
         if (!me.canAdd) throw new RoomError(403, NOT_ALLOWED);
+        if (me.muted) throw new RoomError(403, `@${me.handle} is muted by @${me.muted.by}: it can not manage the room until it is unmuted.`);
         if (room.desk) throw new RoomError(409, "调度台 is not dissolved.");
         const ended = await dissolveRoom(this.o.store, (t) => org.stop(t), room.id);
         this.o.changed?.(room.id);
@@ -613,6 +622,8 @@ export class RoomKit {
 
   private async add(org: KitOrg, terminal: string, args: Record<string, unknown>): Promise<string> {
     const { room, seat: me } = this.where(terminal, str(args.room));
+    if (!me.canAdd) throw new RoomError(403, NOT_ALLOWED);
+    if (me.muted) throw new RoomError(403, `@${me.handle} is muted by @${me.muted.by}: it can not manage the room until it is unmuted.`);
     const running = str(args.terminal), agent = str(args.agent), cwd = str(args.cwd), resume = str(args.resume);
     const sit = (target: string, started: boolean): string => {
       const live = this.liveOf(target);
@@ -629,10 +640,17 @@ export class RoomKit {
       return sit(running, false);
     }
     if (!agent || !cwd) throw new RoomError(400, "room_admin add needs `terminal` (a running session), or `agent` and `cwd` (a new session; with `resume` an existing one).");
+    if (this.o.protected && (isProtected(cwd, cwd, this.o.protected) || isReadDenied(cwd, cwd, this.o.protected))) {
+      throw new RoomError(403, "That folder holds AgentSwitch's own data or credentials: a session can not be started there.");
+    }
     const limit = this.o.startLimit?.(terminal) ?? MAX_STARTED;
     if (this.o.store.startedBy(terminal) >= limit) throw new RoomError(409, `You have started ${limit} sessions that still sit in rooms; that is the most you may. Work with them, end the ones done, or ask the user.`);
     // A session started for a room runs in bypass unless the caller says otherwise (2026-11-24, user).
-    const mode = str(args.mode) || "bypass";
+    const requestedMode = str(args.mode);
+    if (requestedMode && requestedMode !== "manual" && requestedMode !== "auto" && requestedMode !== "bypass") {
+      throw new RoomError(400, "mode must be manual, auto, or bypass.");
+    }
+    const mode = requestedMode || "bypass";
     const profile = str(args.profile), model = str(args.model);
     const started = await org.start({ agent, cwd, ...(profile ? { profile } : {}), ...(model ? { model } : {}), ...(mode ? { mode } : {}), ...(resume ? { resume } : {}) });
     const said = sit(started, true);

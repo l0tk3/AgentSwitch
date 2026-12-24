@@ -398,7 +398,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
           Object.assign(env, quiet);
           return { file, args: ["attach", req.attachedBg], env, hooks: false };
         }
-        if (opts.trustedFolders) pretrust("claude-code", req.cwd, env, trustFor(req, opts.trustedFolders()));
+        const trustOutcome = opts.trustedFolders ? pretrust("claude-code", req.cwd, env, trustFor(req, opts.trustedFolders())) : null;
         const settings = join(dir, "settings.json");
         // In the settings laid over the user's too: an `env` of the user's own settings would win over the process's.
         // A profile that pays by a key (§3.6): Claude Code runs the hook program for it (`apiKeyHelper`, sent as both
@@ -418,8 +418,10 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         const over = req.api && !req.isolated ? { ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "", ANTHROPIC_CUSTOM_HEADERS: "", ANTHROPIC_BASE_URL: "https://api.anthropic.com" } : {};
         const own = { ...proxied, ...quiet, ...over, ...(req.api?.baseUrl ? { ANTHROPIC_BASE_URL: req.api.baseUrl } : {}), ...vendorAliases(req.api) };
         // A status line of ours, which tells the service how full the context and the allowances are and draws the
-        // user's own as before (meter.ts).
-        const statusLine = claudeStatusLine(hookCommand, join(dir, "statusline.json"), ownStatusLine(req.cwd, env.CLAUDE_CONFIG_DIR, req.isolated));
+        // user's own as before (meter.ts). Never read a project's `.claude/settings*.json` unless the folder is trusted
+        // (#5237 H-4): copying an untrusted repo's `statusLine.command` into `--settings` executes it before trust.
+        const projectTrusted = !req.isolated && req.trust !== false && trustOutcome !== null && trustOutcome !== "skipped";
+        const statusLine = claudeStatusLine(hookCommand, join(dir, "statusline.json"), ownStatusLine(req.cwd, env.CLAUDE_CONFIG_DIR, !projectTrusted));
         writeFileSync(settings, JSON.stringify({ ...claudeHookSettings(hookCommand, opts.protected, opts.roomFiles), statusLine, ...keyed, ...(Object.keys(own).length ? { env: own } : {}) }, null, 2), { mode: 0o600 });
         const args = ["--settings", settings, ...(req.isolated ? ["--setting-sources", "user"] : [])];
         {

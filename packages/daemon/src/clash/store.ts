@@ -13,7 +13,7 @@ const MAX_NODES = 32, MAX_DIRECT = 64;
 /** `served`: the subscription as Clash Verge last fetched it — its fingerprint and when. */
 type State = { settings: ClashSettings; token?: string; served?: { hash: string; at: number };
   /** The subscription AgentSwitch last loaded into the core itself (§7.12): its fingerprint and when. */ applied?: { hash: string; at: number };
-  /** The address phones take the subscription by (§12): on unless switched off, and the token it carries. */ phone?: { on: boolean; token?: string } };
+  /** The address phones take the subscription by (§12): off by default until switched on (#5237 H-1), and its token. */ phone?: { on: boolean; token?: string } };
 const MAX_DNS = 64 * 1024;
 
 export class ClashStore {
@@ -33,8 +33,8 @@ export class ClashStore {
     return token;
   }
 
-  /** Phones may take the subscription (§12): on until it is switched off. */
-  phoneOn(): boolean { return this.read().phone?.on !== false; }
+  /** Phones may take the subscription (§12): off until switched on (#5237 H-1). */
+  phoneOn(): boolean { return this.read().phone?.on === true; }
 
   setPhoneOn(on: boolean): void { const now = this.read(); this.write({ ...now, phone: { ...now.phone, on } }); }
 
@@ -44,7 +44,7 @@ export class ClashStore {
     const now = this.read();
     if (now.phone?.token && !renew) return now.phone.token;
     const token = randomBytes(18).toString("base64url");
-    this.write({ ...now, phone: { on: now.phone?.on !== false, token } });
+    this.write({ ...now, phone: { on: now.phone?.on === true, token } });
     return token;
   }
 
@@ -68,7 +68,7 @@ export class ClashStore {
       const stamp = (v: { hash?: unknown; at?: unknown } | undefined) => (typeof v?.hash === "string" && typeof v.at === "number" ? { hash: v.hash, at: v.at } : null);
       const served = stamp(o.served), applied = stamp(o.applied);
       return { settings: cleanSettings(o.settings), ...(typeof o.token === "string" && /^[\w-]{16,64}$/.test(o.token) ? { token: o.token } : {}), ...(served ? { served } : {}), ...(applied ? { applied } : {}),
-        ...(o.phone && typeof o.phone === "object" ? { phone: { on: o.phone.on !== false, ...(typeof o.phone.token === "string" && /^[\w-]{16,64}$/.test(o.phone.token) ? { token: o.phone.token } : {}) } } : {}) };
+        ...(o.phone && typeof o.phone === "object" ? { phone: { on: o.phone.on === true, ...(typeof o.phone.token === "string" && /^[\w-]{16,64}$/.test(o.phone.token) ? { token: o.phone.token } : {}) } } : {}) };
     } catch { return { settings: EMPTY_SETTINGS }; }
   }
 
