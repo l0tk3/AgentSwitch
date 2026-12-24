@@ -122,8 +122,9 @@ describe("a room's question answered beside the turn", () => {
     await delivery.quickAnswer(room.id, given.seq);
     expect(asked.map(([t]) => t)).toEqual(["t1", "t2"]);
     expect(asked[0]![1]).toContain("做到哪了？");
-    expect(asked[0]![1]).toContain("two or three sentences");   // the wrapper says what is wanted of it
-    expect(asked[0]![1]).toContain("reaches your main conversation");
+    expect(asked[0]![1]).toContain("2–3 sentences");            // the wrapper says what is wanted of it
+    expect(asked[0]![1]).toContain("queued for your main turn");
+    expect(asked[0]![1]).not.toContain("AgentSwitch");
     const said = store.messages(room.id).slice(-2);
     expect(said.map((m) => m.from)).toEqual(["api", "ui"]);
     expect(said[0]).toMatchObject({ aside: true, replyTo: given.seq, expects: "none", to: ["you"], text: expect.stringContaining("读完了接口，正在写登录。") });

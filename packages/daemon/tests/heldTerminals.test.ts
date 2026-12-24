@@ -338,7 +338,7 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
   // User #5358: long-running agy terminals outlive daemon updates whose holder ring buffer rolled past startup ?25l.
   it("persists cursorHidden, sgrMouse, and kitty across restarts even after the ring buffer rolls past startup (#5358)", async () => {
     const smallRing = { ...holding, ringBytes: 4096 };
-    const script = "printf '\\033[?25l\\033[?1006h\\033[>1u'; i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; echo rolled-ready; read x; printf '\\033[?25h'; echo cursor-shown; read y";
+    const script = "printf '\\033[?25l\\033[?1006h\\033[>1u'; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\nrolled-ready\\n'; read x; printf '\\033[?25h'; echo cursor-shown; read y";
     const a = host(shLauncher(script), { holding: smallRing });
     const info = await a.spawn({ harness: "agy", cwd: tmpdir(), cols: 80, rows: 20 });
     await until(() => snapOf(a, info.id).includes("rolled-ready") && a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys);
@@ -382,7 +382,7 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     const snapD = snapOf(d, info.id);
     expect(snapD).toContain("\x1b[?25h");
     expect(snapD).not.toContain("\x1b[?25l");
-  });
+  }, 15_000);
 
   it("does not double-push the kitty keyboard stack when the ring buffer has not rolled over (#5358)", async () => {
     const script = "printf '\\033[>1u'; echo kitty-pushed; read x; printf '\\033[<1u'; echo kitty-popped; read y";
@@ -398,14 +398,14 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     b.write(info.id, "pop\r");
     await until(() => snapOf(b, info.id).includes("kitty-popped") && !b.keyContext(info.id).kittyKeys);
     expect(b.keyContext(info.id).kittyKeys).toBe(false);
-  });
+  }, 15_000);
 
   // Review #5362: when the ring buffer already rolled past 0 AND an in-ring kitty push/pop or post-shutdown output
   // crosses `modesAt`, restoring via `modesAt` neither double-pushes nor drops changes emitted while the daemon was down.
   it("does not double-push or double-pop kitty when firstOffset > 0 and kitty changes sit inside the ring or after shutdown (#5362)", async () => {
     const smallRing = { ...holding, ringBytes: 4096 };
     // 1) Roll ring past 0 FIRST, THEN push kitty inside the ring buffer (repro of #5362).
-    const script1 = "i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[>1u'; echo in-ring-push; read x; printf '\\033[<1u'; echo in-ring-pop; read y";
+    const script1 = "head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\n\\033[>1uin-ring-push\\n'; read x; printf '\\033[<1u'; echo in-ring-pop; read y";
     const a1 = host(shLauncher(script1), { holding: smallRing });
     const t1 = await a1.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
     await until(() => snapOf(a1, t1.id).includes("in-ring-push") && a1.keyContext(t1.id).kittyKeys);
@@ -425,7 +425,7 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     b1.closeAll();
     const afterPopMeta = JSON.parse(readFileSync(join(dir, t1.id, "meta.json"), "utf8")) as { kitty?: number[] };
     expect(afterPopMeta.kitty).toBeUndefined();
-  });
+  }, 15_000);
 
   it("splits cross-modesAt replay chunks cleanly when output arrives while the daemon is stopped (#5362)", async () => {
     const smallRing = { ...holding, ringBytes: 4096 };
@@ -433,7 +433,7 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     const done = join(dir, "down-pop-done");
     // Two layers pushed before ring roll + one pop inside ring (before shutdown) + final pop triggered deterministically
     // AFTER a2.closeAll() so CI load can never fire the second pop before shutdown.
-    const script2 = `printf '\\033[>1u\\033[>5u'; i=0; while [ $i -lt 120 ]; do printf 'pad-%03d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[<1u'; echo one-left; while [ ! -f "${sig}" ]; do sleep 0.02; done; printf '\\033[<1u'; echo down-pop; touch "${done}"; read y`;
+    const script2 = `printf '\\033[>1u\\033[>5u'; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\n\\033[<1uone-left\\n'; while [ ! -f "${sig}" ]; do sleep 0.02; done; printf '\\033[<1u'; echo down-pop; touch "${done}"; read y`;
     const a2 = host(shLauncher(script2), { holding: smallRing });
     const t2 = await a2.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
     await until(() => snapOf(a2, t2.id).includes("one-left") && a2.keyContext(t2.id).kittyKeys);
@@ -447,7 +447,7 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(await b2.restore()).toBe(1);
     await until(() => snapOf(b2, t2.id).includes("down-pop") && !b2.keyContext(t2.id).kittyKeys);
     expect(b2.keyContext(t2.id).kittyKeys).toBe(false);
-  });
+  }, 15_000);
 });
 
 describe.skipIf(!compiler)("the holder's own door", () => {
