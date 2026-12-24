@@ -259,7 +259,8 @@ struct TerminalRecordPane: View {
     }
 
     private func header(_ info: TerminalInfo, _ record: PaneRecord) -> some View {
-        let modelName = RecordDisplay.model(now: record.modelNow, record: record.usage?.model, started: info.model).map(ModelName.display)
+        let baseModels = model.profileModels[info.harness]?[info.profileId ?? "default"]?.models ?? model.models[info.harness] ?? []
+        let modelName = RecordDisplay.modelLabel(RecordDisplay.model(now: record.modelNow, record: record.usage?.model, started: info.model), in: baseModels)
         return HStack(alignment: .top, spacing: 12) {
         // The mark alone, no frame round it (user #535).
         AgentLogo(harness: info.harness, size: 34, bare: true).padding(.top, 4)
@@ -840,6 +841,7 @@ private struct RecordDock: View {
         // Codex's Daybreak switch, where this terminal has one: its models are the ones that run as it stands.
         let daybreak = record.daybreakNow ?? info?.daybreak
         let options = TerminalDaybreak.offered(baseModels, on: daybreak)
+        let modelLabel = RecordDisplay.modelLabel(current, in: options + baseModels) ?? "Model"
         let clashes = daybreakClash(info, record) != nil
         // Codex takes its command while it works too (it holds from the next turn); not while it waits for an answer.
         let daybreakLock = RecordDisplay.locked(harness: harness, status: info?.status, waiting: waiting, whileWorking: true, sets: true)
@@ -870,7 +872,7 @@ private struct RecordDock: View {
             if modelLock == nil, !record.changing {
                 MenuButton(entries: { modelEntries(harness: harness, options: options, current: current) }, above: true, help: "Model") {
                     HStack(spacing: 3) {
-                        Text(current.map(ModelName.display) ?? "Model").lineLimit(1)
+                        Text(modelLabel).lineLimit(1)
                         LookGlyph(glyph: "▾", symbol: "chevron.down", size: 9)
                     }
                     .foregroundStyle(clashes ? Color.attention : Look.ink2)
@@ -880,7 +882,7 @@ private struct RecordDock: View {
             } else {
                 HStack(spacing: 3) {
                     if record.changing { BrailleSpinner() }
-                    Text(current.map(ModelName.display) ?? "Model").lineLimit(1)
+                    Text(modelLabel).lineLimit(1)
                 }
                 .foregroundStyle(Look.faint)
                 .help(modelLock ?? "")
@@ -936,8 +938,9 @@ private struct RecordDock: View {
     private func daybreakClash(_ info: TerminalInfo?, _ record: PaneRecord) -> String? {
         guard let on = record.daybreakNow ?? info?.daybreak else { return nil }
         let current = RecordDisplay.model(now: record.modelNow, record: record.usage?.model, started: info?.model)
-        let option = (model.models[info?.harness ?? record.agent] ?? []).first { RecordDisplay.isCurrent($0, model: current) }
-        return TerminalDaybreak.clash(model: option, on: on, name: current.map(ModelName.display))
+        let options = model.models[info?.harness ?? record.agent] ?? []
+        let option = options.first { RecordDisplay.isCurrent($0, model: current) }
+        return TerminalDaybreak.clash(model: option, on: on, name: RecordDisplay.modelLabel(current, in: options))
     }
 
     /// Codex's Daybreak switch: on, off — the one it stands at checked — and what turning it does beyond this session.

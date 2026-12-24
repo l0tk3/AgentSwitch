@@ -484,4 +484,21 @@ final class SessionRecordTests: XCTestCase {
         XCTAssertEqual(RecordFile(path: "/a/b.py", kind: "").kindWord, nil)
         XCTAssertEqual(items[1].files, [])
     }
+
+    /// Regression test for `#5258` / `#5262`: `modelLabel` prefers the matched option's clean display `.name`
+    /// (e.g. `Gemini 4 Neon` for `gemini-4-neon-high` or sibling variant `gemini-4-neon-xhigh`) and falls back to
+    /// `ModelName.display` when unlisted.
+    func testModelLabelPrefersMatchingOptionNameAndVariantFamily() {
+        let neon = TerminalModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"])
+        let carbon = TerminalModelOption(id: "gemini-4-carbon-high", name: "Gemini 4 Carbon", efforts: ["low", "medium", "high"])
+        let options = [neon, carbon]
+
+        XCTAssertEqual(RecordDisplay.modelLabel("gemini-4-neon-high", in: options), "Gemini 4 Neon")
+        XCTAssertEqual(RecordDisplay.modelLabel("gemini-4-neon-xhigh", in: options), "Gemini 4 Neon")
+        XCTAssertTrue(RecordDisplay.isCurrent(neon, model: "gemini-4-neon-xhigh"))
+        XCTAssertFalse(RecordDisplay.isCurrent(carbon, model: "gemini-4-neon-xhigh"))
+        XCTAssertEqual(RecordDisplay.modelLabel("gpt-6-luna", in: options), ModelName.display("gpt-6-luna"))
+        XCTAssertNil(RecordDisplay.modelLabel(nil, in: options))
+        XCTAssertNil(RecordDisplay.modelLabel("", in: options))
+    }
 }

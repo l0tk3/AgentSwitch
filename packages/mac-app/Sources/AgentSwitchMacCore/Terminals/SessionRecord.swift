@@ -1020,11 +1020,39 @@ public enum RecordDisplay {
     /// answer in the record, else the one it was started with.
     public static func model(now: String?, record: String?, started: String?) -> String? { now ?? record ?? started }
 
-    /// Which of the listed models is the one in use: by its id, else by the name people read (`opus` is listed for
-    /// `claude-opus-5-5`, both read "Opus 5.5").
+    /// Which of the listed models is the one in use: by its id, by the name people read (`opus` is listed for
+    /// `claude-opus-5-5`, both read "Opus 5.5"), or by matching another effort variant of the same family (e.g.
+    /// `gemini-4-neon-xhigh` matching representative option `gemini-4-neon-high` with `efforts` containing both).
     public static func isCurrent(_ option: TerminalModelOption, model: String?) -> Bool {
         guard let model else { return false }
-        return option.id == model || option.name == ModelName.display(model)
+        if option.id == model || option.name == ModelName.display(model) { return true }
+        if let efforts = option.efforts, !efforts.isEmpty,
+           let optBase = strippingEffortSuffix(option.id, efforts: efforts),
+           let modBase = strippingEffortSuffix(model, efforts: efforts) {
+            return optBase == modBase
+        }
+        return false
+    }
+
+    /// The model's display name for UI buttons and headers (#5258): prefers the matching option's `.name` (so `agy`
+    /// representative IDs like `gemini-4-neon-high` show `Gemini 4 Neon` instead of repeating `-high` beside the
+    /// separate Effort picker), falling back to `ModelName.display`.
+    public static func modelLabel(_ model: String?, in options: [TerminalModelOption]) -> String? {
+        guard let model, !model.isEmpty else { return nil }
+        if let option = options.first(where: { isCurrent($0, model: model) }) {
+            return option.name
+        }
+        return ModelName.display(model)
+    }
+
+    private static func strippingEffortSuffix(_ id: String, efforts: [String]) -> String? {
+        for effort in efforts {
+            let suffix = "-\(effort)"
+            if id.count > suffix.count, id.hasSuffix(suffix) {
+                return String(id.dropLast(suffix.count))
+            }
+        }
+        return nil
     }
 
     /// The agents whose model and level a screen can set at once: their own prompt takes a command that does (Claude
