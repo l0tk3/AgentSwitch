@@ -126,10 +126,7 @@ struct AgentsListPage: View {
                     }
                 }
                 ForEach(board.pathNotes, id: \.self) { note in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        StatusDot(level: .warning)
-                        Text(note).settingsDetail().textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    }
+                    AgentPathNoteRow(note: note)
                 }
             } header: {
                 SectionLabel("Store")
@@ -142,6 +139,69 @@ struct AgentsListPage: View {
     /// What the store holds: the betas and the pinned versions.
     private func storeBytes(_ board: AgentsBoard) -> Int64 {
         board.agents.flatMap(\.installs).filter { $0.source == .beta || $0.source == .pinned }.reduce(0) { $0 + ($1.bytes ?? 0) }
+    }
+}
+
+/// Warning row for an off-PATH agent bin directory (#5635): separates the `export PATH=...` snippet into a
+/// monospaced, text-selectable code bar with a one-click Copy button; falls back to plain text when unparsed.
+struct AgentPathNoteRow: View {
+    let note: String
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        let parts = AgentText.pathNoteParts(note)
+        if let command = parts.command {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    StatusDot(level: .warning)
+                    Text(parts.message).settingsDetail().fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    ViewThatFits(in: .horizontal) {
+                        commandLine(command)
+                        HorizontalPassthroughScroll(showsIndicators: false) {
+                            commandLine(command)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button(copied ? "Copied" : "Copy") { copy(command) }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .accessibilityIdentifier("agent-path-note-copy")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .grounded(Look.code, radius: Look.controlRadius)
+                .framed(Look.line, radius: Look.controlRadius)
+            }
+            .onDisappear { resetTask?.cancel() }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                StatusDot(level: .warning)
+                Text(note).settingsDetail().textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func commandLine(_ command: String) -> some View {
+        Text(command)
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundStyle(Look.ink)
+            .textSelection(.enabled)
+            .fixedSize()
+    }
+
+    private func copy(_ command: String) {
+        Clipboard.copy(command)
+        copied = true
+        resetTask?.cancel()
+        resetTask = Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled else { return }
+            copied = false
+        }
     }
 }
 

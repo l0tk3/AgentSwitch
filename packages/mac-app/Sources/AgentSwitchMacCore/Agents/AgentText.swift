@@ -60,6 +60,19 @@ public enum AgentText {
         }
     }
 
+    private static let pathNoteCommandMarker = "Add this to your shell profile:"
+
+    /// Splits a `pathNotes` entry into its explanation message and copyable shell command (`export PATH=...`),
+    /// preserving `AgentsBoard.pathNotes: [String]` wire compatibility while letting Settings render a selectable
+    /// code line with a Copy button (#5635). Falls back to `(note, nil)` when no shell command follows the marker.
+    public static func pathNoteParts(_ note: String) -> (message: String, command: String?) {
+        guard let range = note.range(of: pathNoteCommandMarker) else { return (note, nil) }
+        let command = note[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !command.isEmpty else { return (note, nil) }
+        let message = note[..<range.upperBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return (message, command)
+    }
+
     /// Under an agent whose choice the running service does not have yet: what it still runs, what it will run.
     /// `applied` is the program the service was started with for this agent.
     public static func pendingRestart(_ report: AgentReport, chosen: AgentInstall?, applied: String?) -> String {

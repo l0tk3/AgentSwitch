@@ -580,4 +580,30 @@ final class AgentNativeTests: XCTestCase {
         XCTAssertEqual(AgentText.pathNotes(reports, layout: l, path: "/Users/u/.local/bin:/Users/u/.opencode/bin"), [])
         XCTAssertEqual(AgentText.pathNotes(reports, layout: l, path: nil), [])
     }
+
+    func testPathNotePartsSplitsShellCommandAndFallsBackCleanly() {
+        let l = AgentLayout(home: "/Users/u")
+        let opencode = AgentInstall(agent: .opencode, source: .stable, key: "stable", binary: l.command(.opencode), command: "opencode", location: l.command(.opencode))
+        let note = AgentText.pathNotes([AgentReport(agent: .opencode, installs: [opencode])], layout: l, path: "/usr/bin")[0]
+        let parsed = AgentText.pathNoteParts(note)
+        XCTAssertEqual(parsed.message, "~/.opencode/bin is not on your PATH, so new terminals don’t know opencode. Add this to your shell profile:")
+        XCTAssertEqual(parsed.command, #"export PATH="$HOME/.opencode/bin:$PATH""#)
+
+        // Preserves spaces inside quoted paths and handles newline separation
+        let spaced = #"~/My Tools/bin is not on your PATH. Add this to your shell profile:\#n  export PATH="$HOME/My Tools/bin:$PATH"  "#
+        let spacedParsed = AgentText.pathNoteParts(spaced)
+        XCTAssertEqual(spacedParsed.message, "~/My Tools/bin is not on your PATH. Add this to your shell profile:")
+        XCTAssertEqual(spacedParsed.command, #"export PATH="$HOME/My Tools/bin:$PATH""#)
+
+        // Falls back to original note with nil command when marker is absent or nothing follows it
+        let plain = "Custom warning without shell command"
+        let plainParsed = AgentText.pathNoteParts(plain)
+        XCTAssertEqual(plainParsed.message, plain)
+        XCTAssertNil(plainParsed.command)
+
+        let emptyCommand = "Add this to your shell profile:   "
+        let emptyParsed = AgentText.pathNoteParts(emptyCommand)
+        XCTAssertEqual(emptyParsed.message, emptyCommand)
+        XCTAssertNil(emptyParsed.command)
+    }
 }
