@@ -80,7 +80,7 @@ final class TerminalPaneState: Identifiable {
 
     private func give(_ picks: [FilesPick]) {
         guard !picks.isEmpty else { return }
-        if simple { record.attach(picks: picks) } else { screen.type(paths: picks.map(\.path)) }
+        if simple { record.attach(picks: picks) } else { screen.give(picks) }
     }
 
     /// The terminal the pane shows (nil: none), with what the list knows of it now; `simple`: as its record.

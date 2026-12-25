@@ -344,8 +344,12 @@ final class TerminalScreenController: NSObject {
     private static let probeAsKey = false
     #endif
 
+    /// Home directory root used when classifying macOS app-sandbox paths (overridable in unit tests, `#5620`).
+    var sandboxHome: String = NSHomeDirectory()
+
     /// Something dropped on the screen (docs/terminal-v0.md §1 Mac): files' paths (escaped, as iTerm types them), else the
-    /// text or the web address, pasted into the program; the size is this window's, the keyboard too.
+    /// text or the web address, pasted into the program; local app-sandbox container files (e.g. WeChat) are read
+    /// synchronously inside the drop callback and staged into readable terminal attachment storage (`#5620`).
     func drop(_ pasteboard: NSPasteboard) -> Bool {
         guard id != nil else { return false }
         let files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
@@ -353,19 +357,11 @@ final class TerminalScreenController: NSObject {
         if !files.isEmpty, client().isRemote {
             // A path of this Mac's means nothing on another node: the files are sent there and their paths pasted
             // (2026-10-15; before, the drop was refused and pointed at the reply box).
-            sendFiles(urls: files)
+            sendFiles(urls: files, fallbackImage: { DispatchModel.pastedImage(pasteboard) })
             view.window?.makeFirstResponder(view)
             return true
         } else if !files.isEmpty {
-            // One that may hold a password is asked about before its path is typed (docs/files-v0.md §4).
-            let picks = files.map { url in
-                FilesPick(path: url.path, name: url.lastPathComponent, folder: url.hasDirectoryPath, sensitive: FilesSensitive.reason(url.path) != nil, onNode: false)
-            }
-            if picks.contains(where: \.sensitive) {
-                if let onFiles { onFiles(picks) } else { askThenType(picks) }
-                return true
-            }
-            text = TerminalDrop.paths(files.map(\.path))
+            return handleLocalDrop(files, fallbackImage: { DispatchModel.pastedImage(pasteboard) }, allowCompactDirectPaste: true)
         } else if let string = pasteboard.string(forType: .string), !string.isEmpty {
             text = string
         } else if let links = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL], !links.isEmpty {
@@ -380,19 +376,28 @@ final class TerminalScreenController: NSObject {
     }
 
     /// ⌘V (docs/terminal-v0.md §1 Mac "粘贴图片"): true when the clipboard was sent to the terminal's node instead of
-    /// pasted as text — a picture alone, or this Mac's files on another node's terminal (TerminalPaste).
+    /// pasted as text — a picture alone, remote files, or local app-sandbox container files (`#5620`).
     func pasteSent() -> Bool {
+        pasteSent(from: .general)
+    }
+
+    func pasteSent(from board: NSPasteboard) -> Bool {
         guard id != nil else { return false }
-        let board = NSPasteboard.general
         let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         let text = !(board.string(forType: .string) ?? "").isEmpty
         let picture = board.canReadObject(forClasses: [NSImage.self], options: nil)
-        switch TerminalPaste.of(files: files.count, text: text, picture: picture, remote: client().isRemote) {
+        let hasSandbox = files.contains { url in
+            url.isFileURL && AppContainerPath.needsLocalCopy(url.standardizedFileURL.path, home: sandboxHome) && !SandboxFileReader.isDirectory(url)
+        }
+        switch TerminalPaste.of(files: files.count, text: text, picture: picture, remote: client().isRemote, sandboxFiles: hasSandbox) {
         case .text:
             return false
         case .files:
-            sendFiles(urls: files)
-            return true
+            if client().isRemote {
+                sendFiles(urls: files, fallbackImage: { DispatchModel.pastedImage(board) })
+                return true
+            }
+            return handleLocalDrop(files, fallbackImage: { DispatchModel.pastedImage(board) }, allowCompactDirectPaste: false)
         case .picture:
             guard let png = DispatchModel.pastedImage(board) else { return false }
             sendFiles([png])
@@ -400,27 +405,156 @@ final class TerminalScreenController: NSObject {
         }
     }
 
-    /// Files of this Mac sent to the terminal's node: read off the main thread, folders and what is too big left out
-    /// (said under the output). One that may hold a password is asked about first, as before its path is typed
-    /// (docs/files-v0.md §4) — here its content leaves this Mac, so nothing is read until the answer.
-    private func sendFiles(urls offered: [URL]) {
+    /// Handles local macOS file drops/pastes: checks `FilesSensitive` first, reads non-sensitive app-sandbox container
+    /// files immediately while drag permissions are active (falling back to clipboard image on `EPERM`), stages sandbox
+    /// files via `sendFiles`, and keeps ordinary local files zero-copy.
+    private func handleLocalDrop(_ files: [URL], fallbackImage: (() -> DispatchUploadFile?)?, allowCompactDirectPaste: Bool) -> Bool {
+        var picks: [FilesPick] = []
+        var unreadableSandbox: [String] = []
+        var problems: [String] = []
+        var stagedSandboxCount = 0
+
+        for url in files where url.isFileURL {
+            let path = url.standardizedFileURL.path
+            let name = url.lastPathComponent
+            let sensitive = FilesSensitive.reason(path, home: sandboxHome) != nil
+
+            if AppContainerPath.needsLocalCopy(path, home: sandboxHome) {
+                if sensitive {
+                    picks.append(FilesPick(path: path, name: name, folder: SandboxFileReader.isDirectory(url), sensitive: true, onNode: false))
+                    continue
+                }
+                switch SandboxFileReader.readImmediately(url, maxBytes: DispatchUploadFile.maxFileBytes) {
+                case .directory:
+                    picks.append(FilesPick(path: path, name: name, folder: true, sensitive: false, onNode: false))
+                case .data(let data, let mime, let fileName):
+                    stagedSandboxCount += 1
+                    let uploadFile = DispatchUploadFile(name: fileName, type: mime, data: data)
+                    picks.append(FilesPick(path: path, name: fileName, folder: false, sensitive: false, onNode: false, staged: uploadFile))
+                case .tooLarge(let fileName):
+                    problems.append("\(fileName) 超过 50 MB")
+                case .unreadable(let fileName):
+                    unreadableSandbox.append(fileName)
+                }
+            } else {
+                picks.append(FilesPick(path: path, name: name, folder: url.hasDirectoryPath, sensitive: sensitive, onNode: false))
+            }
+        }
+
+        if !unreadableSandbox.isEmpty {
+            if stagedSandboxCount == 0, let picture = fallbackImage?() {
+                if picture.data.count <= DispatchUploadFile.maxFileBytes {
+                    picks.append(FilesPick(path: "", name: picture.name, folder: false, sensitive: false, onNode: false, staged: picture))
+                } else {
+                    problems.append("图片超过 50 MB")
+                }
+            } else {
+                problems.append(contentsOf: unreadableSandbox.map { "\($0) 无法读取" })
+            }
+        }
+
+        if !problems.isEmpty { note(problems.joined(separator: "；")) }
+        guard !picks.isEmpty else {
+            view.window?.makeFirstResponder(view)
+            return true
+        }
+        if picks.contains(where: \.sensitive) {
+            if let onFiles { onFiles(picks) } else { askThenGive(picks) }
+            return true
+        }
+        if allowCompactDirectPaste, picks.allSatisfy({ $0.staged == nil }) {
+            let text = TerminalDrop.paths(picks.map(\.path))
+            userActed()
+            typed(ArraySlice(Array(TerminalDrop.pasted(text, bracketed: view.getTerminal().bracketedPasteMode).utf8)))
+            view.window?.makeFirstResponder(view)
+            return true
+        }
+        give(picks)
+        return true
+    }
+
+    /// Files of this Mac sent to a remote terminal's node: non-sensitive app-sandbox files are captured synchronously
+    /// before drag permissions expire; sensitive files are never read until confirmed via `FilesAsking`.
+    private func sendFiles(urls offered: [URL], fallbackImage: (() -> DispatchUploadFile?)? = nil) {
+        var preloaded: [URL: DispatchUploadFile] = [:]
+        var unreadableSandbox: [String] = []
+        var immediateProblems: [String] = []
+        var remaining: [URL] = []
+        let home = sandboxHome
+
+        for url in offered where url.isFileURL {
+            let path = url.standardizedFileURL.path
+            let sensitive = FilesSensitive.reason(path, home: home) != nil
+            if !sensitive && AppContainerPath.needsLocalCopy(path, home: home) {
+                switch SandboxFileReader.readImmediately(url, maxBytes: DispatchUploadFile.maxFileBytes) {
+                case .directory:
+                    immediateProblems.append("\(url.lastPathComponent) 是文件夹，无法发送到另一个节点")
+                case .tooLarge(let name):
+                    immediateProblems.append("\(name) 超过 50 MB")
+                case .data(let data, let mime, let name):
+                    preloaded[url] = DispatchUploadFile(name: name, type: mime, data: data)
+                    remaining.append(url)
+                case .unreadable(let name):
+                    unreadableSandbox.append(name)
+                }
+            } else {
+                remaining.append(url)
+            }
+        }
+
+        var fallbackUpload: DispatchUploadFile?
+        if !unreadableSandbox.isEmpty {
+            if preloaded.isEmpty, let picture = fallbackImage?() {
+                if picture.data.count <= DispatchUploadFile.maxFileBytes {
+                    fallbackUpload = picture
+                } else {
+                    immediateProblems.append("图片超过 50 MB")
+                }
+            } else {
+                immediateProblems.append(contentsOf: unreadableSandbox.map { "\($0) 无法读取" })
+            }
+        }
+
+        if !immediateProblems.isEmpty { note(immediateProblems.joined(separator: "；")) }
+        if remaining.isEmpty {
+            if let fallbackUpload { sendFiles([fallbackUpload]) }
+            return
+        }
+
+        let capturedPreloaded = preloaded
+        let capturedFallback = fallbackUpload
+        let capturedRemaining = remaining
         Task { [weak self] in
-            let urls = await FilesAsking.kept(offered)
-            guard !urls.isEmpty else { return }
-            let read = await Task.detached { () -> (files: [DispatchUploadFile], problems: [String]) in
+            let urls = await FilesAsking.kept(capturedRemaining)
+            guard !urls.isEmpty || capturedFallback != nil else { return }
+            let read = await Task.detached { [capturedPreloaded, capturedFallback] () -> (files: [DispatchUploadFile], problems: [String]) in
                 var files: [DispatchUploadFile] = []
                 var problems: [String] = []
                 for url in urls {
-                    var folder: ObjCBool = false
-                    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &folder) else { problems.append("\(url.lastPathComponent) 无法读取"); continue }
-                    if folder.boolValue { problems.append("\(url.lastPathComponent) 是文件夹，无法发送到另一个节点"); continue }
-                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                    if size > DispatchUploadFile.maxFileBytes { problems.append("\(url.lastPathComponent) 超过 50 MB"); continue }
-                    guard let data = try? Data(contentsOf: url) else { problems.append("\(url.lastPathComponent) 无法读取"); continue }
-                    let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-                    let file = DispatchUploadFile(name: url.lastPathComponent, type: type, data: data)
+                    let file: DispatchUploadFile
+                    if let cached = capturedPreloaded[url] {
+                        file = cached
+                    } else {
+                        switch SandboxFileReader.readImmediately(url, maxBytes: DispatchUploadFile.maxFileBytes) {
+                        case .directory:
+                            problems.append("\(url.lastPathComponent) 是文件夹，无法发送到另一个节点")
+                            continue
+                        case .tooLarge(let name):
+                            problems.append("\(name) 超过 50 MB")
+                            continue
+                        case .unreadable(let name):
+                            problems.append("\(name) 无法读取")
+                            continue
+                        case .data(let data, let mime, let name):
+                            file = DispatchUploadFile(name: name, type: mime, data: data)
+                        }
+                    }
                     if let problem = DispatchUploadFile.problem(adding: file, to: files) { problems.append(problem); continue }
                     files.append(file)
+                }
+                if let capturedFallback {
+                    if let problem = DispatchUploadFile.problem(adding: capturedFallback, to: files) { problems.append(problem) }
+                    else { files.append(capturedFallback) }
                 }
                 return (files, problems)
             }.value
@@ -459,6 +593,42 @@ final class TerminalScreenController: NSObject {
         }
     }
 
+    /// Delivers confirmed picks to the terminal: normal local paths are typed directly, while staged or confirmed
+    /// app-sandbox container files are uploaded into readable terminal attachment storage (`#5620`).
+    func give(_ picks: [FilesPick]) {
+        guard id != nil, !picks.isEmpty else { return }
+        var directPaths: [String] = []
+        var stagedFiles: [DispatchUploadFile] = []
+        var problems: [String] = []
+
+        for pick in picks {
+            if let staged = pick.staged {
+                if let problem = DispatchUploadFile.problem(adding: staged, to: stagedFiles) { problems.append(problem) }
+                else { stagedFiles.append(staged) }
+            } else if !client().isRemote && !pick.folder && AppContainerPath.needsLocalCopy(pick.path, home: sandboxHome) {
+                switch SandboxFileReader.readImmediately(URL(fileURLWithPath: pick.path), maxBytes: DispatchUploadFile.maxFileBytes) {
+                case .data(let data, let mime, let name):
+                    let file = DispatchUploadFile(name: name, type: mime, data: data)
+                    if let problem = DispatchUploadFile.problem(adding: file, to: stagedFiles) { problems.append(problem) }
+                    else { stagedFiles.append(file) }
+                case .tooLarge(let name):
+                    problems.append("\(name) 超过 50 MB")
+                case .unreadable(let name):
+                    problems.append("\(name) 无法读取")
+                case .directory:
+                    directPaths.append(pick.path)
+                }
+            } else {
+                directPaths.append(pick.path)
+            }
+        }
+
+        if !problems.isEmpty { note(problems.joined(separator: "；")) }
+        if !directPaths.isEmpty { type(paths: directPaths) }
+        if !stagedFiles.isEmpty { sendFiles(stagedFiles) }
+        view.window?.makeFirstResponder(view)
+    }
+
     /// Paths typed at the terminal's cursor as a drop types them (the Files column's `Add to Reply` on a terminal's
     /// screen): escaped, a space after, no Enter.
     func type(paths: [String]) {
@@ -468,8 +638,8 @@ final class TerminalScreenController: NSObject {
         view.window?.makeFirstResponder(view)
     }
 
-    /// Without a pane to ask over: the window's alert, then the paths typed.
-    private func askThenType(_ picks: [FilesPick]) {
+    /// Without a pane to ask over: the window's alert, then the kept picks typed or staged.
+    private func askThenGive(_ picks: [FilesPick]) {
         guard let window = view.window else { return }
         let alert = NSAlert()
         alert.messageText = "Add to Reply?"
@@ -478,7 +648,7 @@ final class TerminalScreenController: NSObject {
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { [weak self] answer in
             let kept = answer == .alertFirstButtonReturn ? picks : picks.filter { !$0.sensitive }
-            self?.type(paths: kept.map(\.path))
+            self?.give(kept)
         }
     }
 

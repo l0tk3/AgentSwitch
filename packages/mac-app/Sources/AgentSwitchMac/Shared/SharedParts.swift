@@ -195,3 +195,52 @@ enum DispatchModel {
         return "pasted-\(format.string(from: Date())).png"
     }
 }
+
+/// Result of reading a macOS app-sandbox / TCC container file synchronously inside a drag/paste callback (`#5620`).
+enum SandboxReadResult: Equatable, Sendable {
+    case directory
+    case tooLarge(name: String)
+    case data(Data, mimeType: String, name: String)
+    case unreadable(name: String)
+}
+
+/// Reads bytes from app-sandbox / TCC URLs immediately while macOS's temporary drag sandbox extension is active.
+enum SandboxFileReader {
+    static func isDirectory(_ url: URL) -> Bool {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.standardizedFileURL.path, isDirectory: &isDir) {
+            return isDir.boolValue
+        }
+        if let flag = try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory {
+            return flag
+        }
+        return url.hasDirectoryPath
+    }
+
+    static func readImmediately(_ url: URL, maxBytes: Int) -> SandboxReadResult {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let path = url.standardizedFileURL.path
+        let name = url.lastPathComponent
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+            return .directory
+        }
+        if let flag = try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, flag {
+            return .directory
+        }
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maxBytes {
+            return .tooLarge(name: name)
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            return .unreadable(name: name)
+        }
+        if data.count > maxBytes {
+            return .tooLarge(name: name)
+        }
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        return .data(data, mimeType: mime, name: name)
+    }
+}

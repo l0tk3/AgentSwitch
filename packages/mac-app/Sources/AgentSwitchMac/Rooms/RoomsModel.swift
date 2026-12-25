@@ -1150,19 +1150,85 @@ final class RoomsModel {
     /// Where files attached go: the room's box, or the open topic's.
     enum AttachTo { case room, topic }
 
+    /// Home directory root used when classifying macOS app-sandbox paths (overridable in unit tests, `#5620`).
+    @ObservationIgnored var sandboxHome: String = NSHomeDirectory()
+
     /// Files dropped on the box or picked: added once each, ten at most (the service's limit).
+    /// Local app-sandbox container files (e.g. WeChat) are read immediately while drag permissions are active and
+    /// uploaded into the room's shared folder so child agents can read them without TCC `EPERM` (`#5620`).
     func attach(urls: [URL], to target: AttachTo = .room) {
-        guard onThisMac else { upload(urls: urls, to: target); return }
-        attach(paths: urls.filter(\.isFileURL).map(\.path), to: target)
+        attach(urls: urls, to: target, fallbackImage: nil)
+    }
+
+    private func attach(urls: [URL], to target: AttachTo, fallbackImage: (() -> DispatchUploadFile?)?) {
+        guard onThisMac else { upload(urls: urls, to: target, fallbackImage: fallbackImage); return }
+        let fileURLs = urls.filter(\.isFileURL)
+        var directPaths: [String] = []
+        var unreadableNames: [String] = []
+        var uploadedSandbox = 0
+        let maxRoomBytes = 25 * 1024 * 1024
+
+        for url in fileURLs {
+            let path = url.standardizedFileURL.path
+            if AppContainerPath.needsLocalCopy(path, home: sandboxHome) {
+                switch SandboxFileReader.readImmediately(url, maxBytes: maxRoomBytes) {
+                case .directory:
+                    directPaths.append(path)
+                case .tooLarge(let name):
+                    problem = "\(name) 太大（最多 25 MB）"
+                case .data(let data, _, let name):
+                    uploadedSandbox += 1
+                    upload(data, name: name, to: target)
+                case .unreadable(let name):
+                    unreadableNames.append(name)
+                }
+            } else {
+                directPaths.append(path)
+            }
+        }
+
+        if !directPaths.isEmpty {
+            attach(paths: directPaths, to: target)
+        }
+        if !unreadableNames.isEmpty {
+            if uploadedSandbox == 0, let image = fallbackImage?() {
+                upload(image.data, name: image.name, to: target)
+            } else {
+                problem = "读不了 \(unreadableNames.joined(separator: "、"))"
+            }
+        }
     }
 
     /// A room on another node: what is attached is put into its shared folder first, and comes along from there.
-    private func upload(urls: [URL], to target: AttachTo) {
-        let picked = urls.filter { url in url.isFileURL && !((try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) }
-        if picked.count < urls.count { problem = "文件夹不能发到别的机器上的房间，只能发文件。" }
-        for url in picked {
-            guard let data = try? Data(contentsOf: url) else { problem = "读不了 \(url.lastPathComponent)"; continue }
-            upload(data, name: url.lastPathComponent, to: target)
+    private func upload(urls: [URL], to target: AttachTo, fallbackImage: (() -> DispatchUploadFile?)? = nil) {
+        let maxRoomBytes = 25 * 1024 * 1024
+        var skippedDirectory = false
+        var unreadableSandbox: [String] = []
+        var uploaded = 0
+        for url in urls where url.isFileURL {
+            switch SandboxFileReader.readImmediately(url, maxBytes: maxRoomBytes) {
+            case .directory:
+                skippedDirectory = true
+            case .tooLarge(let name):
+                problem = "\(name) 太大（最多 25 MB）"
+            case .data(let data, _, let name):
+                uploaded += 1
+                upload(data, name: name, to: target)
+            case .unreadable(let name):
+                if AppContainerPath.needsLocalCopy(url.standardizedFileURL.path, home: sandboxHome) {
+                    unreadableSandbox.append(name)
+                } else {
+                    problem = "读不了 \(name)"
+                }
+            }
+        }
+        if skippedDirectory { problem = "文件夹不能发到别的机器上的房间，只能发文件" }
+        if !unreadableSandbox.isEmpty {
+            if uploaded == 0, let image = fallbackImage?() {
+                upload(image.data, name: image.name, to: target)
+            } else {
+                problem = "读不了 \(unreadableSandbox.joined(separator: "、"))"
+            }
         }
     }
 
@@ -1220,12 +1286,16 @@ final class RoomsModel {
         for path in attachTokens.gone(in: draft) { files.removeAll { $0 == path } }
     }
 
-    /// ⌘V with files or a picture on the clipboard: files come along by their paths; a picture (a screenshot, a copy
-    /// from Preview) has no path, so it is written into the room's shared folder and comes along from there.
+    /// ⌘V with files or a picture on the clipboard: files come along by their paths (sandboxed app container files are
+    /// staged via `putRoomFile`, falling back to clipboard image bytes on `EPERM` for WeChat ⌘C/⌘V); a picture alone is
+    /// written into the room's shared folder.
     func pasteFromClipboard(to target: AttachTo = .room) {
-        let board = NSPasteboard.general
+        pasteFromClipboard(from: .general, to: target)
+    }
+
+    func pasteFromClipboard(from board: NSPasteboard, to target: AttachTo = .room) {
         if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            attach(urls: urls, to: target)
+            attach(urls: urls, to: target, fallbackImage: { DispatchModel.pastedImage(board) })
             return
         }
         guard let image = DispatchModel.pastedImage(board) else { return }

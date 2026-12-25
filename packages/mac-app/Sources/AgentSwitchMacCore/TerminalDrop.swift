@@ -34,10 +34,11 @@ public enum TerminalPaste: Equatable, Sendable {
     case picture
 
     /// `files`: how many file URLs the clipboard holds; `text`: whether it has text; `picture`: whether an image can be
-    /// read from it; `remote`: whether the terminal is on another node.
-    public static func of(files: Int, text: Bool, picture: Bool, remote: Bool) -> TerminalPaste {
-        // On this Mac, Finder's copy pastes as it did (the names it puts as text).
-        if files > 0 { return remote ? .files : .text }
+    /// read from it; `remote`: whether the terminal is on another node; `sandboxFiles`: whether any file URL lies in a
+    /// macOS app-sandbox / TCC container that local child agents cannot read directly (`#5620`).
+    public static func of(files: Int, text: Bool, picture: Bool, remote: Bool, sandboxFiles: Bool = false) -> TerminalPaste {
+        // On this Mac, Finder's copy of normal files pastes as text; sandbox container files (e.g. WeChat) are staged.
+        if files > 0 { return (remote || sandboxFiles) ? .files : .text }
         // Text beside a picture (a copy from a document or a web page) is pasted as text, as before.
         if picture, !text { return .picture }
         return .text

@@ -494,23 +494,81 @@ final class PaneRecord {
 
     // MARK: the reply's files
 
+    /// Home directory root used when classifying macOS app-sandbox paths (overridable in unit tests, `#5620`).
+    @ObservationIgnored var sandboxHome: String = NSHomeDirectory()
+
     /// Files from this Mac's disk (dragged in, `Files…`, copied in Finder): offered to the pane, which asks about one
     /// that may hold a password (docs/files-v0.md §4), then kept for the reply, their placeholders typed where the caret
-    /// is. A folder too: its path is typed, as a terminal types it.
+    /// is. Non-sensitive app-sandbox container files (e.g. WeChat) are read immediately while drag permissions are active
+    /// and staged in-memory (`pasted:`) so `send()` copies them into readable terminal attachment storage (`#5620`).
     func attach(urls: [URL]) {
+        attach(urls: urls, fallbackImage: nil)
+    }
+
+    func attach(urls: [URL], fallbackImage: (() -> DispatchUploadFile?)?) {
         guard terminal != nil else { return }
+        let remote = client().isRemote
         var picks: [FilesPick] = []
+        var unreadableSandbox: [String] = []
+        var problems: [String] = []
+        var stagedSandboxCount = 0
+
         for url in urls where url.isFileURL {
             let path = url.standardizedFileURL.path
-            var folder: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: path, isDirectory: &folder) else { error = "\(url.lastPathComponent) 无法读取"; continue }
-            picks.append(FilesPick(path: path, name: url.lastPathComponent, folder: folder.boolValue, sensitive: FilesSensitive.reason(path) != nil, onNode: !client().isRemote))
+            let name = url.lastPathComponent
+            let sensitive = FilesSensitive.reason(path, home: sandboxHome) != nil
+
+            if AppContainerPath.needsLocalCopy(path, home: sandboxHome) {
+                if sensitive {
+                    // Never read a sensitive file before user confirmation.
+                    picks.append(FilesPick(path: path, name: name, folder: SandboxFileReader.isDirectory(url), sensitive: true, onNode: !remote))
+                    continue
+                }
+                switch SandboxFileReader.readImmediately(url, maxBytes: DispatchUploadFile.maxFileBytes) {
+                case .directory:
+                    picks.append(FilesPick(path: path, name: name, folder: true, sensitive: false, onNode: !remote))
+                case .data(let data, let mime, let fileName):
+                    stagedSandboxCount += 1
+                    let uploadFile = DispatchUploadFile(name: fileName, type: mime, data: data)
+                    picks.append(FilesPick(path: path, name: fileName, folder: false, sensitive: false, onNode: false, staged: uploadFile))
+                case .tooLarge(let fileName):
+                    problems.append("\(fileName) 超过 50 MB")
+                case .unreadable(let fileName):
+                    unreadableSandbox.append(fileName)
+                }
+            } else {
+                var folder: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: path, isDirectory: &folder) else {
+                    problems.append("\(name) 无法读取")
+                    continue
+                }
+                picks.append(FilesPick(path: path, name: name, folder: folder.boolValue, sensitive: sensitive, onNode: !remote))
+            }
         }
+
+        if !unreadableSandbox.isEmpty {
+            if stagedSandboxCount == 0, let picture = fallbackImage?() {
+                if picture.data.count <= DispatchUploadFile.maxFileBytes {
+                    picks.append(FilesPick(path: "", name: picture.name, folder: false, sensitive: false, onNode: false, staged: picture))
+                } else {
+                    problems.append("图片超过 50 MB")
+                }
+            } else {
+                problems.append(contentsOf: unreadableSandbox.map { "\($0) 无法读取" })
+            }
+        }
+
+        if !problems.isEmpty { error = problems.joined(separator: "；") }
+        guard !picks.isEmpty else { return }
         if let onFiles { return onFiles(picks) }
-        // No pane to ask over (a terminal's own window): the window's alert.
-        Task { [weak self] in
-            let kept = Set(await FilesAsking.kept(picks.map { URL(fileURLWithPath: $0.path) }).map(\.path))
-            self?.attach(picks: picks.filter { kept.contains($0.path) })
+        if picks.contains(where: \.sensitive) {
+            // No pane to ask over (a terminal's own window): the window's alert.
+            Task { [weak self] in
+                let kept = Set(await FilesAsking.kept(picks.map { URL(fileURLWithPath: $0.path) }).map(\.path))
+                self?.attach(picks: picks.filter { !$0.sensitive || kept.contains($0.path) })
+            }
+        } else {
+            attach(picks: picks)
         }
     }
 
@@ -522,6 +580,34 @@ final class PaneRecord {
         guard terminal != nil else { return }
         var tokens: [String] = []
         for pick in picks {
+            if let staged = pick.staged {
+                if draftFiles.contains(where: { $0.pasted == staged }) { continue }
+                let thumbnail = pick.image ? RecordPictureStore.image(staged.data, side: 104) : nil
+                guard let token = add(name: staged.name, image: pick.image, thumbnail: thumbnail, path: nil, pasted: staged,
+                                      onNode: false, sensitive: pick.sensitive) else { break }
+                tokens.append(token)
+                continue
+            }
+            if !pick.folder && AppContainerPath.needsLocalCopy(pick.path, home: sandboxHome) {
+                switch SandboxFileReader.readImmediately(URL(fileURLWithPath: pick.path), maxBytes: DispatchUploadFile.maxFileBytes) {
+                case .data(let data, let mime, let fileName):
+                    let uploadFile = DispatchUploadFile(name: fileName, type: mime, data: data)
+                    if draftFiles.contains(where: { $0.pasted == uploadFile }) { continue }
+                    let thumbnail = pick.image ? RecordPictureStore.image(data, side: 104) : nil
+                    guard let token = add(name: fileName, image: pick.image, thumbnail: thumbnail, path: nil, pasted: uploadFile,
+                                          onNode: false, sensitive: pick.sensitive) else { break }
+                    tokens.append(token)
+                    continue
+                case .tooLarge(let fileName):
+                    error = "\(fileName) 超过 50 MB"
+                    continue
+                case .unreadable(let fileName):
+                    error = "\(fileName) 无法读取"
+                    continue
+                case .directory:
+                    break
+                }
+            }
             if draftFiles.contains(where: { $0.path == pick.path }) { continue }
             let thumbnail = pick.image && pick.onNode && !client().isRemote ? RecordPictureStore.image(url: URL(fileURLWithPath: pick.path), side: 104) : nil
             guard let token = add(name: pick.name + (pick.folder ? "/" : ""), image: pick.image, thumbnail: thumbnail, path: pick.path, pasted: nil,
@@ -533,9 +619,12 @@ final class PaneRecord {
 
     /// `Paste Image` (⌘V with files or a picture on the clipboard).
     func pasteFromClipboard() {
-        let board = NSPasteboard.general
+        pasteFromClipboard(from: .general)
+    }
+
+    func pasteFromClipboard(from board: NSPasteboard) {
         if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            return attach(urls: urls)
+            return attach(urls: urls, fallbackImage: { DispatchModel.pastedImage(board) })
         }
         guard terminal != nil else { return }
         guard let picture = DispatchModel.pastedImage(board) else { error = "剪贴板中无图片"; return }

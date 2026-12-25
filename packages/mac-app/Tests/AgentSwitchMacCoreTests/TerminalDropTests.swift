@@ -37,4 +37,10 @@ final class TerminalPasteTests: XCTestCase {
         XCTAssertEqual(TerminalPaste.of(files: 1, text: true, picture: false, remote: false), .text)
         XCTAssertEqual(TerminalPaste.of(files: 1, text: false, picture: true, remote: false), .text)
     }
+
+    func testSandboxContainerFilesAreInterceptedEvenLocally() {
+        XCTAssertEqual(TerminalPaste.of(files: 1, text: true, picture: true, remote: false, sandboxFiles: true), .files)
+        XCTAssertEqual(TerminalPaste.of(files: 1, text: false, picture: false, remote: false, sandboxFiles: true), .files)
+        XCTAssertEqual(TerminalPaste.of(files: 1, text: true, picture: true, remote: false, sandboxFiles: false), .text)
+    }
 }

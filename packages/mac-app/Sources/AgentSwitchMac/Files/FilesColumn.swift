@@ -17,6 +17,8 @@ struct FilesPick: Equatable, Sendable {
     let sensitive: Bool
     /// `path` is on the node the terminals are on (the Files column's); false: this Mac's, dropped from Finder.
     var onNode = true
+    /// Pre-read bytes for non-sensitive macOS app-sandbox files captured synchronously before drag permission expires (`#5620`).
+    var staged: DispatchUploadFile? = nil
 
     var image: Bool { !folder && TerminalDraft.isImage(name: name) }
 }
