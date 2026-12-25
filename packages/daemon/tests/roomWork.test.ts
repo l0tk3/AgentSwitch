@@ -604,13 +604,20 @@ describe("whether a message expects a reply", () => {
     await say("api", "room_post", { text: "@ui T1 done, see plan.md", expects: "none" });
     const report = delivery.atTurnEnd("ui")!;
     expect(report).toContain("Reply: not expected");
-    expect(report).toContain("No reply expected; only room_post if adding new info.");
+    expect(report).toContain("No reply required; feel free to add updates or brief follow-ups via room_post (the channel cannot see your terminal).");
     await say("api", "room_post", { text: "@ui which port?", expects: "answer" });
     const question = delivery.atTurnEnd("ui")!;
     expect(question).toContain("Reply: expected");
     expect(question).toContain("Reply expected:");
+    expect(question).toContain("On long work, post brief progress updates.");
+    await say("api", "room_post", { text: "@ui heads up on the layout" });
+    const colleague = delivery.atTurnEnd("ui")!;
+    expect(colleague).toContain("Reply if helpful:");
+    expect(colleague).toContain("On long work, post brief progress updates.");
     store.post(room.id, { from: "you", text: "@ui hi" });
-    expect(delivery.atTurnEnd("ui")).toContain("Reply if needed:");
+    const fromYou = delivery.atTurnEnd("ui")!;
+    expect(fromYou).toContain("Reply to @you: use room_post (@ recipients), not the terminal (the channel cannot see your terminal).");
+    expect(fromYou).toContain("On long work, post brief progress updates.");
     // The task list's own notices expect none.
     store.addTask(room.id, "you", { title: "x", owner: "ui" });
     expect(store.last(room.id)!.expects).toBe("none");

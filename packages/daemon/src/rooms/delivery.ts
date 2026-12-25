@@ -479,17 +479,22 @@ export class RoomDelivery {
       ? "No other unread."
       : [forMe ? `${forMe} more unread for you${earlier.length ? " (listed above)" : ""}: room_read${where}.` : "",
          others ? `${others} other unread: read only if relevant.` : ""].filter(Boolean).join(" ");
-    // Reply & topic routing merged cleanly without repeating the topic rule (#5424).
+    // Reply & topic routing merged cleanly without repeating the topic rule (#5424, #5711, #5719).
     const topic = last.message.topic;
+    const progress = "On long work, post brief progress updates.";
     const routing = last.message.expects === "none"
       ? (topic === undefined
-        ? "No reply expected; only room_post if adding new info."
-        : `No reply expected; only reply in topic #${topic} (room_post { topic: ${topic} }) if adding new info. Earlier: room_read { topic: ${topic} }.`)
+        ? "No reply required; feel free to add updates or brief follow-ups via room_post (the channel cannot see your terminal)."
+        : `No reply required; any follow-up goes in topic #${topic} (room_post { topic: ${topic} }). Earlier: room_read { topic: ${topic} }.`)
       : (() => {
-        const prefix = last.message.expects === "answer" ? "Reply expected" : "Reply if needed";
+        const prefix = last.message.expects === "answer"
+          ? "Reply expected"
+          : last.message.from === YOU
+            ? "Reply to @you"
+            : "Reply if helpful";
         return topic === undefined
-          ? `${prefix}: use room_post (@ recipients), not the terminal.`
-          : `${prefix} in topic #${topic} (room_post { topic: ${topic} }, @ recipients), not main channel or terminal; keep follow-ups there. Earlier: room_read { topic: ${topic} }.`;
+          ? `${prefix}: use room_post (@ recipients), not the terminal (the channel cannot see your terminal). ${progress}`
+          : `${prefix} in topic #${topic} (room_post { topic: ${topic} }, @ recipients), not main channel or terminal; keep follow-ups there. ${progress} Earlier: room_read { topic: ${topic} }.`;
       })();
     // Channel-scoped quiet mode (#5424): always names the channel, and emits an explicit OFF reset if this seat saw
     // quiet ON here previously or sits in another quiet channel so models never confuse rules across channels.
