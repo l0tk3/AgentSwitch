@@ -9,26 +9,26 @@ import SwiftUI
 // In the classic look (§8, `\.interfaceLook`) the same parts are a standard app's: the system's greys, buttons with
 // round corners (the primary one filled with the accent), cards with a soft shadow, a thin progress bar.
 
-/// The page's colours, dark / light (ui-v0 §7.3; resolved via `PaletteCache` with zero `UserDefaults` I/O on draw).
+/// The page's colours, dark / light (ui-v0 §7.3; resolved via `PaletteColorTokens` with zero `UserDefaults` I/O on draw).
 enum Look {
-    static let ground = Color(nsColor: .dispatchGround)
-    static let ink = Color(nsColor: .palette(\.ink, name: "AgentSwitchDispatchInk"))
-    static let ink2 = Color(nsColor: .palette(\.ink2, name: "AgentSwitchDispatchInk2"))
-    static let faint = Color.inkDim
-    static let line = Color(nsColor: .barEdge)
+    static var ground: Color { PaletteColorTokens.shared.current.ground }
+    static var ink: Color { PaletteColorTokens.shared.current.ink }
+    static var ink2: Color { PaletteColorTokens.shared.current.ink2 }
+    static var faint: Color { PaletteColorTokens.shared.current.inkDim }
+    static var line: Color { PaletteColorTokens.shared.current.line }
     /// A card's ground.
-    static let panel = Color(nsColor: .palette(\.panel, name: "AgentSwitchDispatchPanel"))
+    static var panel: Color { PaletteColorTokens.shared.current.panel }
     /// What you said: a raised box (the signal colour is not for text backgrounds).
-    static let raised = Color(nsColor: .palette(\.raised, name: "AgentSwitchDispatchRaised"))
-    static let hover = Color(nsColor: .palette(\.hover, name: "AgentSwitchDispatchHover"))
+    static var raised: Color { PaletteColorTokens.shared.current.raised }
+    static var hover: Color { PaletteColorTokens.shared.current.hover }
     /// What you said, as its ground: the raised box of the pixel look; in the classic look a wash of the ink under
     /// ink text — as both agents' own desktop apps set a user's message.
-    static let said = Color(nsColor: .palette(\.said, name: "AgentSwitchDispatchSaid"))
+    static var said: Color { PaletteColorTokens.shared.current.said }
 
     /// The highest thinking level's own colour (docs/terminal-v0.md §1 “滑块”, 2026-10-07): violet, and the deeper blue
     /// its line begins in. Nothing else is this colour.
-    static let top = Color(nsColor: .dynamic(light: 0x7A3CF0, dark: 0xA98BFF, classicLight: 0x8E5CF7, classicDark: 0xA58BFF, name: "AgentSwitchEffortTop"))
-    static let topDeep = Color(nsColor: .dynamic(light: 0x3B3FD8, dark: 0x4B4FE0, classicLight: 0x2F3DC8, classicDark: 0x3D4BE0, name: "AgentSwitchEffortTopDeep"))
+    static var top: Color { PaletteColorTokens.shared.current.top }
+    static var topDeep: Color { PaletteColorTokens.shared.current.topDeep }
 
     /// How an answer is set in this look — its size, the room between its lines and between its blocks (docs/ui-v0.md
     /// §8 “对话的字号”): the classic look sets what the agent says at 13, with a little more room between lines and
@@ -64,7 +64,7 @@ enum Look {
     }
     /// Code's ground (2026-10-03): a wash of ink, so a block or a span stands out on the page, a card and your raised
     /// box alike.
-    static let code = ink.opacity(0.07)
+    static var code: Color { PaletteColorTokens.shared.current.code }
 
     /// The reading column (docs/dispatch-v0.md §2): at most 760 pt with its 24 pt sides.
     static let column: CGFloat = 760
@@ -75,12 +75,12 @@ enum Look {
     /// 不够一体化，和终端有些割裂) —, with the bar, the rail and the status bar drawn on it and no lines between; a side
     /// column (a page's list, Files, a room's members) is a card a step lighter that floats over it with round
     /// corners (`sideCard`). `sidebar` is such a card's ground; `chrome` what the put-away rail comes out on.
-    static let chrome = Color(nsColor: .palette(\.chrome, name: "AgentSwitchClassicChrome"))
-    static let sidebar = Color(nsColor: .palette(\.chrome, name: "AgentSwitchClassicSidebar"))
+    static var chrome: Color { PaletteColorTokens.shared.current.chrome }
+    static var sidebar: Color { PaletteColorTokens.shared.current.chrome }
     /// The pixel look's side columns (docs/ui-v0.md §9.2): a deck a clear step off the window's ground; in the classic look the card's ground.
-    static let deck = Color(nsColor: .palette(\.deck, name: "AgentSwitchPixelDeck"))
+    static var deck: Color { PaletteColorTokens.shared.current.deck }
     /// The faint ring around a floating card.
-    static let ring = Color(nsColor: .palette(\.ring, name: "AgentSwitchClassicRing"))
+    static var ring: Color { PaletteColorTokens.shared.current.ring }
 
     /// The classic look's corners (§8.1): a control's or a row's, a card's or a floating box's, a bubble's or the
     /// input's, the content panel's.

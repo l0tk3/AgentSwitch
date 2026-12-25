@@ -6,7 +6,7 @@ import SwiftUI
 /// terminal's), an input method's ↩ only ends its composition. A paste with files or an image on the clipboard attaches
 /// them; files dropped on it are attachments, not paths. Corrections and substitutions are off: passwords may be typed
 /// here (the Mac seals them before anything stores the message). The window forwards ⌘C ⌘V ⌘X ⌘A ⌘Z to it.
-struct ComposeField: NSViewRepresentable {
+struct ComposeField: View {
     @Binding var text: String
     @Binding var height: CGFloat
     /// Each change puts the keyboard here.
@@ -43,97 +43,8 @@ struct ComposeField: NSViewRepresentable {
     static var minHeight: CGFloat { lineHeight }
     static var maxHeight: CGFloat { CGFloat(maxLines) * (lineHeight + lineSpacing) }
 
-    func makeCoordinator() -> Coordinator {
-        let coordinator = Coordinator(self)
-        if !takesFocusAtFirst { coordinator.focused = focusRequests }
-        return coordinator
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.hasVerticalScroller = false
-        scroll.autohidesScrollers = true
-        let view = ComposeTextView(usingTextLayoutManager: false)
-        view.coordinator = context.coordinator
-        view.delegate = context.coordinator
-        view.isRichText = false
-        view.importsGraphics = false
-        view.allowsUndo = true
-        view.drawsBackground = false
-        view.font = Self.font
-        view.textColor = .dispatchInk
-        view.insertionPointColor = .dispatchInk
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = Self.lineSpacing
-        view.defaultParagraphStyle = paragraph
-        view.typingAttributes = [.font: Self.font, .foregroundColor: NSColor.dispatchInk, .paragraphStyle: paragraph]
-        view.textContainerInset = .zero
-        view.textContainer?.lineFragmentPadding = 0
-        view.isAutomaticQuoteSubstitutionEnabled = false
-        view.isAutomaticDashSubstitutionEnabled = false
-        view.isAutomaticTextReplacementEnabled = false
-        view.isAutomaticSpellingCorrectionEnabled = false
-        view.isContinuousSpellCheckingEnabled = false
-        view.isGrammarCheckingEnabled = false
-        view.isAutomaticLinkDetectionEnabled = false
-        view.smartInsertDeleteEnabled = false
-        view.isVerticallyResizable = true
-        view.isHorizontallyResizable = false
-        view.autoresizingMask = [.width]
-        view.textContainer?.widthTracksTextView = true
-        view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        view.setAccessibilityLabel(label)
-        scroll.documentView = view
-        context.coordinator.view = view
-        view.placeholder = placeholder
-        view.string = text
-        return scroll
-    }
-
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        let coordinator = context.coordinator
-        coordinator.parent = self
-        guard let view = coordinator.view else { return }
-        if view.placeholder != placeholder { view.placeholder = placeholder }
-        // The text size was changed in the settings: the field's own follows, and its height with it.
-        let font = Self.font
-        if view.font?.pointSize != font.pointSize {
-            view.font = font
-            view.typingAttributes[.font] = font
-            view.needsDisplay = true
-            coordinator.measure()
-        }
-        if view.string != text, !view.hasMarkedText() {
-            view.string = text
-            // Put in from outside (sent, another draft): what was typed before cannot be undone into this text.
-            coordinator.undo.removeAllActions()
-            view.needsDisplay = true
-            coordinator.measure()
-        }
-        if let insert, insert.id != coordinator.inserted, Self.take(insert.id) {
-            coordinator.inserted = insert.id
-            view.window?.makeFirstResponder(view)
-            let range = view.selectedRange()
-            let before = range.location > 0 && range.location <= (view.string as NSString).length
-                ? (view.string as NSString).substring(with: NSRange(location: range.location - 1, length: 1)).first : nil
-            view.insertText(insert.tokens.isEmpty ? insert.text : TerminalDraft.typed(insert.tokens, after: before), replacementRange: range)
-        }
-        if let replace, replace.id != coordinator.replaced, Self.take(replace.id) {
-            coordinator.replaced = replace.id
-            if NSMaxRange(replace.range) <= (view.string as NSString).length {
-                view.window?.makeFirstResponder(view)
-                view.insertText(replace.text, replacementRange: replace.range)
-            }
-        }
-        if !active {
-            if view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
-        } else if focusRequests != coordinator.focused {
-            coordinator.focused = focusRequests
-            view.wantsFocus = true
-            DispatchQueue.main.async { view.takeFocusIfShown() }
-        }
+    var body: some View {
+        ComposeFieldRepresentable(field: self, paletteVersion: PaletteColorTokens.shared.version)
     }
 
     /// The requests put in so far, by any field. A request stays on its model after it is put in, and a field made
@@ -141,15 +52,11 @@ struct ComposeField: NSViewRepresentable {
     /// suggestion taken with Tab in once more each time — the box filled with the same sentence over and over
     /// (2026-10-16, user: 我这边对话框还在一直自己自己补对话). One asked once is put in once.
     @MainActor private static var taken: [UUID] = []
-    @MainActor private static func take(_ id: UUID) -> Bool {
+    @MainActor fileprivate static func take(_ id: UUID) -> Bool {
         guard !taken.contains(id) else { return false }
         taken.append(id)
         if taken.count > 64 { taken.removeFirst(taken.count - 64) }
         return true
-    }
-
-    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
-        coordinator.undo.removeAllActions()
     }
 
     @MainActor
@@ -160,6 +67,7 @@ struct ComposeField: NSViewRepresentable {
         var replaced: UUID?
         /// The focus request last acted on; -1: the field takes the keyboard as it first shows.
         var focused = -1
+        var paletteVersion = -1
         /// The field's own undo, gone with the field. Left to the window's, its typing stays there after the field
         /// is replaced (another terminal's reply box, the other view), and the next ⌘Z anywhere in the window calls the
         /// freed text view: the app quit that way on 2026-10-11. ⌘Z here also never undoes another field's typing.
@@ -244,6 +152,118 @@ struct ComposeField: NSViewRepresentable {
             let types = board.types ?? []
             return !types.contains(.string) && (types.contains(.png) || types.contains(.tiff))
         }
+    }
+}
+
+private struct ComposeFieldRepresentable: NSViewRepresentable {
+    let field: ComposeField
+    let paletteVersion: Int
+
+    func makeCoordinator() -> ComposeField.Coordinator {
+        let coordinator = ComposeField.Coordinator(field)
+        if !field.takesFocusAtFirst { coordinator.focused = field.focusRequests }
+        return coordinator
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = false
+        scroll.autohidesScrollers = true
+        let view = ComposeTextView(usingTextLayoutManager: false)
+        view.coordinator = context.coordinator
+        view.delegate = context.coordinator
+        view.isRichText = false
+        view.importsGraphics = false
+        view.allowsUndo = true
+        view.drawsBackground = false
+        let ink = NSColor.dispatchInk
+        view.font = ComposeField.font
+        view.textColor = ink
+        view.insertionPointColor = ink
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = ComposeField.lineSpacing
+        view.defaultParagraphStyle = paragraph
+        view.typingAttributes = [.font: ComposeField.font, .foregroundColor: ink, .paragraphStyle: paragraph]
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.isAutomaticSpellingCorrectionEnabled = false
+        view.isContinuousSpellCheckingEnabled = false
+        view.isGrammarCheckingEnabled = false
+        view.isAutomaticLinkDetectionEnabled = false
+        view.smartInsertDeleteEnabled = false
+        view.isVerticallyResizable = true
+        view.isHorizontallyResizable = false
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        view.setAccessibilityLabel(field.label)
+        scroll.documentView = view
+        context.coordinator.view = view
+        context.coordinator.paletteVersion = paletteVersion
+        view.placeholder = field.placeholder
+        view.string = field.text
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = field
+        guard let view = coordinator.view else { return }
+        if view.placeholder != field.placeholder { view.placeholder = field.placeholder }
+        if coordinator.paletteVersion != paletteVersion {
+            coordinator.paletteVersion = paletteVersion
+            let ink = NSColor.dispatchInk
+            view.textColor = ink
+            view.insertionPointColor = ink
+            view.typingAttributes[.foregroundColor] = ink
+            view.needsDisplay = true
+        }
+        // The text size was changed in the settings: the field's own follows, and its height with it.
+        let font = ComposeField.font
+        if view.font?.pointSize != font.pointSize {
+            view.font = font
+            view.typingAttributes[.font] = font
+            view.needsDisplay = true
+            coordinator.measure()
+        }
+        if view.string != field.text, !view.hasMarkedText() {
+            view.string = field.text
+            // Put in from outside (sent, another draft): what was typed before cannot be undone into this text.
+            coordinator.undo.removeAllActions()
+            view.needsDisplay = true
+            coordinator.measure()
+        }
+        if let insert = field.insert, insert.id != coordinator.inserted, ComposeField.take(insert.id) {
+            coordinator.inserted = insert.id
+            view.window?.makeFirstResponder(view)
+            let range = view.selectedRange()
+            let before = range.location > 0 && range.location <= (view.string as NSString).length
+                ? (view.string as NSString).substring(with: NSRange(location: range.location - 1, length: 1)).first : nil
+            view.insertText(insert.tokens.isEmpty ? insert.text : TerminalDraft.typed(insert.tokens, after: before), replacementRange: range)
+        }
+        if let replace = field.replace, replace.id != coordinator.replaced, ComposeField.take(replace.id) {
+            coordinator.replaced = replace.id
+            if NSMaxRange(replace.range) <= (view.string as NSString).length {
+                view.window?.makeFirstResponder(view)
+                view.insertText(replace.text, replacementRange: replace.range)
+            }
+        }
+        if !field.active {
+            if view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
+        } else if field.focusRequests != coordinator.focused {
+            coordinator.focused = field.focusRequests
+            view.wantsFocus = true
+            DispatchQueue.main.async { view.takeFocusIfShown() }
+        }
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: ComposeField.Coordinator) {
+        coordinator.undo.removeAllActions()
     }
 }
 
@@ -354,6 +374,6 @@ final class ComposeTextView: NSTextView {
 }
 
 extension NSColor {
-    /// The page's ink (ui-v0 §7.3), for AppKit text.
-    static let dispatchInk = NSColor.dynamic(light: 0x151413, dark: 0xE9E6DF, name: "AgentSwitchDispatchInk")
+    /// The page's ink (ui-v0 §7.3), for AppKit text, driven by `PaletteColorTokens`.
+    static var dispatchInk: NSColor { PaletteColorTokens.shared.current.nsInk }
 }

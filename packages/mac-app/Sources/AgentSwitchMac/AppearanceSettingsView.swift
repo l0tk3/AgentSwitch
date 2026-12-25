@@ -486,10 +486,11 @@ struct HolidayThemesPage: View {
             set: { next in
                 autoEnabled = next
                 HolidaySchedule.setAutoEnabled(next)
-                if next {
-                    _ = HolidaySchedule.reconcile()
-                }
+                let changed = next ? HolidaySchedule.reconcile() : false
                 NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+                if changed {
+                    NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
+                }
             }
         )
     }

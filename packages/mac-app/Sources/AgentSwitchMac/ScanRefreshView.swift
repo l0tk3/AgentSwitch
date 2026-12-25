@@ -128,9 +128,11 @@ extension ScanRefresh {
 
 extension NSColor {
     /// The refresh's scan line: bright on a dark ground (the phone's white at 90 %), ink on the light Dispatch page.
-    static let scanLine = NSColor(name: "AgentSwitchScanLine") { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(white: 1, alpha: 0.9)
-            : NSColor(srgbRed: 0x15 / 255.0, green: 0x14 / 255.0, blue: 0x13 / 255.0, alpha: 0.85)
+    static var scanLine: NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                ? NSColor(white: 1, alpha: 0.9)
+                : NSColor(srgbRed: 0x15 / 255.0, green: 0x14 / 255.0, blue: 0x13 / 255.0, alpha: 0.85)
+        }
     }
 }

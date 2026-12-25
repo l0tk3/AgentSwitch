@@ -7,12 +7,32 @@ import SwiftUI
 /// to themselves, so an answer drawn a `Text` a block could be copied only a block at a time. Here AppKit lays the run
 /// out (TextKit 1), set as MarkdownBlocks set its blocks — a quote's bar and a rule drawn under the text; code and
 /// tables stay views of their own (MarkdownBlocks), with their own selection and `Copy`.
-struct ProseText: NSViewRepresentable {
+struct ProseText: View {
     let blocks: [DispatchMarkdownBlock]
     let size: CGFloat
     let color: Color
     let lineSpacing: CGFloat
     let blockSpacing: CGFloat
+
+    var body: some View {
+        ProseTextRepresentable(
+            blocks: blocks,
+            size: size,
+            color: color,
+            lineSpacing: lineSpacing,
+            blockSpacing: blockSpacing,
+            paletteVersion: PaletteColorTokens.shared.version
+        )
+    }
+}
+
+private struct ProseTextRepresentable: NSViewRepresentable {
+    let blocks: [DispatchMarkdownBlock]
+    let size: CGFloat
+    let color: Color
+    let lineSpacing: CGFloat
+    let blockSpacing: CGFloat
+    let paletteVersion: Int
 
     func makeNSView(context: Context) -> ProseTextView { ProseTextView() }
 
@@ -20,7 +40,7 @@ struct ProseText: NSViewRepresentable {
         view.opener = context.environment.openURL
         view.set(ProseTextView.Content(blocks: blocks, size: size, color: color, lineSpacing: lineSpacing,
                                        blockSpacing: blockSpacing, classic: InterfaceLook.current.isClassic,
-                                       base: context.environment.markdownBase))
+                                       base: context.environment.markdownBase, paletteVersion: paletteVersion))
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ProseTextView, context: Context) -> CGSize? {
@@ -43,6 +63,8 @@ final class ProseTextView: NSTextView {
         let classic: Bool
         /// A Markdown file's folder (`markdownBase`): its links by place to other Markdown files stay.
         var base: URL? = nil
+        /// Palette revision so live palette switches rebuild resolved ink/link/wash colors without losing selection.
+        var paletteVersion: Int = 0
     }
 
     private var content: Content?
@@ -168,6 +190,7 @@ final class ProseTextView: NSTextView {
         let selection = selectedRange()
         textStorage?.setAttributedString(text)
         if NSMaxRange(selection) <= text.length { setSelectedRange(selection) }
+        needsDisplay = true
         invalidateIntrinsicContentSize()
     }
 

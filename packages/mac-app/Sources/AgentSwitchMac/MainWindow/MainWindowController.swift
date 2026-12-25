@@ -385,6 +385,7 @@ final class MainWindowController: NSObject {
         for name in [AppTheme.changed, PaletteStore.changed, HolidayTheme.changed] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    PaletteColorTokens.shared.syncIfNeeded()
                     guard let self, let window = self.window else { return }
                     Self.dress(window, for: self.state.page, record: self.terminals?.head.light ?? false)
                     window.contentView?.needsDisplay = true

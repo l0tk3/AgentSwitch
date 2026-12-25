@@ -57,10 +57,10 @@ extension MainPage {
 }
 
 extension NSColor {
-    /// The Dispatch/Channels/Browser/Clash page ground, resolved via `PaletteCache`.
-    static let dispatchGround = NSColor.palette(\.ground, name: "AgentSwitchDispatchGround")
+    /// The Dispatch/Channels/Browser/Clash page ground, resolved via `PaletteColorTokens`.
+    static var dispatchGround: NSColor { PaletteColorTokens.shared.current.nsGround }
     /// The Terminals page window ground: pure black in dark mode (seamless with raw terminal canvas), and `ground` in light mode.
-    static let terminalWindowGround = NSColor.palette(\.terminalGround, name: "AgentSwitchTerminalWindowGround")
+    static var terminalWindowGround: NSColor { PaletteColorTokens.shared.current.nsTerminalGround }
     /// The bar's edge (`--ink4`); in the classic look the faint line inside the content.
-    static let barEdge = NSColor.palette(\.line, name: "AgentSwitchBarEdge")
+    static var barEdge: NSColor { PaletteColorTokens.shared.current.nsLine }
 }

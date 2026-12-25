@@ -23,7 +23,7 @@ struct BrowserPage: View {
     /// The page as the window's container holds it: in the window's look — dark, or the system's when the pages
     /// follow it (`MainPage.followSystem`).
     static func host(_ model: BrowserPageModel) -> NSView {
-        NSHostingView(rootView: BrowserPage(model: model).tint(.brand).followsWindow())
+        NSHostingView(rootView: BrowserPage(model: model).followsWindow())
     }
 
     var body: some View {
@@ -42,6 +42,7 @@ struct BrowserPage: View {
         // Classic: the page's own ground, light or dark; a black one stood behind the list's round corners and under
         // an empty page in the light look (user #468).
         .background(look.isClassic ? Look.ground : Color.black)
+        .tint(.brand)
     }
 
     private func column(width: Double, pageWidth: Double) -> some View {

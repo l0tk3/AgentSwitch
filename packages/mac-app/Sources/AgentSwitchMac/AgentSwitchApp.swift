@@ -294,6 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshWindowsForPalette() {
         guard !Self.previewOnly else { return }
+        PaletteColorTokens.shared.syncIfNeeded()
         for window in NSApp.windows {
             window.contentView?.needsDisplay = true
             window.viewsNeedDisplay = true

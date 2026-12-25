@@ -14,6 +14,8 @@ struct ClashPage: View {
         ClashIntegrationView(shown: demo == nil && state.page == .clash && state.windowVisible, demo: demo, node: state.nodeId)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Look.ground)
+            .tint(.brand)
+            .followsWindow()
     }
 }
 

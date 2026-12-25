@@ -20,6 +20,9 @@ public enum InterfaceLook: String, CaseIterable, Sendable {
     /// (user #604).
     public static var current: InterfaceLook { LookCache.shared.value }
 
+    /// Clears the in-memory `InterfaceLook` cache so callers reading immediately after a defaults write see the new look.
+    public static func forgetCache() { LookCache.shared.forget() }
+
     /// The setting's two words.
     public var label: String {
         switch self {
@@ -116,5 +119,5 @@ private final class LookCache: @unchecked Sendable {
         return read
     }
 
-    private func forget() { lock.lock(); kept = nil; lock.unlock() }
+    func forget() { lock.lock(); kept = nil; lock.unlock() }
 }

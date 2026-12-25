@@ -93,6 +93,7 @@ public enum HolidaySchedule {
 
     public static func setDecorationsOnly(_ on: Bool, defaults: UserDefaults = .standard) {
         defaults.set(on, forKey: HolidayTheme.decorationsOnlyKey)
+        if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
     }
 
     /// Loads the currently active holiday, honouring CLI/preview `-appTheme christmas` override without mutating storage.
@@ -161,6 +162,7 @@ public enum HolidaySchedule {
                 defaults.set(year, forKey: HolidayTheme.appliedYearKey(for: windowHoliday.id))
             }
         }
+        if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
     }
 
     /// Reconciles active holiday against the current clock and auto-enable preference without touching `AppTheme`
@@ -182,6 +184,7 @@ public enum HolidaySchedule {
             if loadActive(from: defaults) != windowHoliday {
                 defaults.set(windowHoliday.rawValue, forKey: HolidayTheme.activeKey)
                 defaults.set(true, forKey: HolidayTheme.autoAppliedKey)
+                if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
                 return true
             }
             return false
@@ -191,6 +194,7 @@ public enum HolidaySchedule {
         if current != .none, defaults.bool(forKey: HolidayTheme.autoAppliedKey) {
             defaults.set(HolidayTheme.none.rawValue, forKey: HolidayTheme.activeKey)
             defaults.set(false, forKey: HolidayTheme.autoAppliedKey)
+            if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
             return true
         }
         return false

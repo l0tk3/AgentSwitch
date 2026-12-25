@@ -78,6 +78,10 @@ struct FilesNameField: NSViewRepresentable {
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.files = files
         context.coordinator.id = edit.id
+        if !classic {
+            let ink = NSColor.dispatchInk
+            if field.textColor != ink { field.textColor = ink }
+        }
     }
 
     @MainActor

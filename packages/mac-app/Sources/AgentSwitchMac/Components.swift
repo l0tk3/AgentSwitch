@@ -10,33 +10,27 @@ import SwiftUI
 
 extension Color {
     /// The one signal color: selection, the brand mark, the primary action (and the system controls' tint).
-    /// Driven by `PaletteCache` (zero `UserDefaults` reads in draw closures); falls back to `.controlAccentColor` for Classic Default.
-    static let signal = Color(nsColor: NSColor(name: "AgentSwitchSignal") { appearance in
-        let resolved = PaletteCache.shared.resolved(classic: InterfaceLook.current.isClassic, dark: appearance.isDark)
-        return resolved.signal.map(NSColor.rgb) ?? .controlAccentColor
-    })
+    /// Driven by `PaletteColorTokens` (zero `UserDefaults` reads in draw closures); falls back to `.controlAccentColor` for Classic Default.
+    static var signal: Color { PaletteColorTokens.shared.current.signal }
     /// Foreground ink with highest WCAG contrast on top of `Color.signal`.
-    static let onSignal = Color(nsColor: .palette(\.onFill, name: "AgentSwitchOnSignal"))
+    static var onSignal: Color { PaletteColorTokens.shared.current.onSignal }
     /// The tint of the app's controls: the signal.
-    static let brand = signal
+    static var brand: Color { PaletteColorTokens.shared.current.signal }
     /// Status colors, only ever for status and never alone (always with a shape or a word).
-    static let busy = Color(nsColor: NSColor(name: "AgentSwitchBusy") { appearance in
-        let resolved = PaletteCache.shared.resolved(classic: InterfaceLook.current.isClassic, dark: appearance.isDark)
-        return resolved.busy.map(NSColor.rgb) ?? .controlAccentColor
-    })
-    static let waiting = Color(nsColor: .palette(\.waiting, name: "AgentSwitchWaiting"))
-    static let ok = Color(nsColor: .palette(\.ok, name: "AgentSwitchOK"))
-    static let failed = Color(nsColor: .palette(\.failed, name: "AgentSwitchFailed"))
+    static var busy: Color { PaletteColorTokens.shared.current.busy }
+    static var waiting: Color { PaletteColorTokens.shared.current.waiting }
+    static var ok: Color { PaletteColorTokens.shared.current.ok }
+    static var failed: Color { PaletteColorTokens.shared.current.failed }
     /// A profile's colour (docs/profiles-v0.md §3.2): who a terminal runs as, never a state.
     static func profile(_ color: ProfileColor) -> Color {
-        Color(nsColor: .dynamic(light: color.light, dark: color.dark, name: "AgentSwitchProfile\(color.title)"))
+        Color(nsColor: .dynamic(light: color.light, dark: color.dark))
     }
     /// Waiting on the user (the old name for it).
-    static let attention = waiting
+    static var attention: Color { PaletteColorTokens.shared.current.waiting }
     /// Faint ink: section headers, timestamps, ids, hollow squares, empty meter cells.
-    static let inkDim = Color(nsColor: .palette(\.inkDim, name: "AgentSwitchInkDim"))
+    static var inkDim: Color { PaletteColorTokens.shared.current.inkDim }
     /// A pixel mark's 1-pixel hard shadow.
-    static let pixelShadow = Color(nsColor: .palette(\.pixelShadow, name: "AgentSwitchPixelShadow"))
+    static var pixelShadow: Color { PaletteColorTokens.shared.current.pixelShadow }
 }
 
 extension NSAppearance {
@@ -48,23 +42,28 @@ extension NSColor {
         NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
     }
 
-    static func palette(_ keyPath: KeyPath<ResolvedPalette, UInt32>, name: String) -> NSColor {
-        NSColor(name: name) { appearance in
-            let resolved = PaletteCache.shared.resolved(classic: InterfaceLook.current.isClassic, dark: appearance.isDark)
-            return .rgb(resolved[keyPath: keyPath])
+    static func palette(_ keyPath: KeyPath<ResolvedPalette, UInt32>, name: String? = nil) -> NSColor {
+        let snap = PaletteCache.shared.snapshot
+        let classic = InterfaceLook.current.isClassic
+        let lightHex = snap.resolved(classic: classic, dark: false)[keyPath: keyPath]
+        let darkHex = snap.resolved(classic: classic, dark: true)[keyPath: keyPath]
+        return NSColor(name: nil) { appearance in
+            .rgb(appearance.isDark ? darkHex : lightHex)
         }
     }
 
     static func pixelShadowValue(dark: Bool) -> NSColor {
-        let resolved = PaletteCache.shared.resolved(classic: InterfaceLook.current.isClassic, dark: dark)
-        return .rgb(resolved.pixelShadow)
+        let tokens = PaletteColorTokens.shared.current
+        return dark ? tokens.nsPixelShadowDark : tokens.nsPixelShadowLight
     }
 
     /// A colour by the appearance (light, dark) and look: used for profile dots and non-palette accents.
-    static func dynamic(light: UInt32, dark: UInt32, classicLight: UInt32? = nil, classicDark: UInt32? = nil, name: String) -> NSColor {
-        NSColor(name: name) { appearance in
-            let classic = InterfaceLook.current.isClassic
-            return .rgb(appearance.isDark ? (classic ? classicDark ?? dark : dark) : (classic ? classicLight ?? light : light))
+    static func dynamic(light: UInt32, dark: UInt32, classicLight: UInt32? = nil, classicDark: UInt32? = nil, name: String? = nil) -> NSColor {
+        let classic = InterfaceLook.current.isClassic
+        let lightHex = classic ? (classicLight ?? light) : light
+        let darkHex = classic ? (classicDark ?? dark) : dark
+        return NSColor(name: nil) { appearance in
+            .rgb(appearance.isDark ? darkHex : lightHex)
         }
     }
 }

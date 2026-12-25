@@ -81,8 +81,9 @@ private struct HoppingDots: NSViewRepresentable {
 
         func set(_ new: Shape) {
             guard new != shape else { return }
+            let layoutChanged = shape == nil || shape?.dot != new.dot || shape?.glow != new.glow || shape?.square != new.square
             shape = new
-            lay()
+            if layoutChanged { lay() } else { paint() }
         }
 
         override func layout() { super.layout(); place() }

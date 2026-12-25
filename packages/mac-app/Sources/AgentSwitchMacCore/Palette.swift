@@ -300,6 +300,7 @@ public struct CustomPalette: Equatable, Codable, Sendable {
     public func save(dark: Bool, to defaults: UserDefaults = .standard) {
         if let json = jsonString() {
             defaults.set(json, forKey: dark ? Self.darkKey : Self.lightKey)
+            if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
         }
     }
 }
@@ -833,10 +834,12 @@ public enum PaletteStore {
 
     public static func setLightID(_ id: LightPaletteID, defaults: UserDefaults = .standard) {
         defaults.set(id.rawValue, forKey: LightPaletteID.key)
+        if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
     }
 
     public static func setDarkID(_ id: DarkPaletteID, defaults: UserDefaults = .standard) {
         defaults.set(id.rawValue, forKey: DarkPaletteID.key)
+        if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
     }
 
     /// Lightweight stamp string capturing all active palette & holiday inputs for SwiftUI redraws & cell cache keys.

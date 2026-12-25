@@ -24,7 +24,7 @@ struct Shimmer: ViewModifier {
     func body(content: Content) -> some View {
         if on, !still {
             content.overlay {
-                ShimmerBand(classic: look.isClassic)
+                ShimmerBand(classic: look.isClassic, paletteVersion: PaletteColorTokens.shared.version)
                     .mask { content }
                     .allowsHitTesting(false)
             }
@@ -51,15 +51,22 @@ struct Shimmer: ViewModifier {
 /// The band's layer under the words' shape.
 private struct ShimmerBand: NSViewRepresentable {
     let classic: Bool
+    let paletteVersion: Int
 
     func makeNSView(context: Context) -> ShimmerBandView { ShimmerBandView() }
-    func updateNSView(_ view: ShimmerBandView, context: Context) { view.classic = classic }
+    func updateNSView(_ view: ShimmerBandView, context: Context) {
+        view.classic = classic
+        view.paletteVersion = paletteVersion
+    }
 }
 
 /// A view whose one layer runs across it, again and again: the soft band sliding, the block in steps.
 final class ShimmerBandView: NSView {
     var classic = false {
         didSet { if classic != oldValue { restart() } }
+    }
+    var paletteVersion = 0 {
+        didSet { if paletteVersion != oldValue { colour() } }
     }
     private let band = CAGradientLayer()
     /// The width the pass was made for.

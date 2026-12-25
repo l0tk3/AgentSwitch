@@ -45,8 +45,14 @@ private struct FollowsWindow: ViewModifier {
             .environment(\.paletteStamp, stamp)
             .id("\(look.rawValue)|\(theme.rawValue)")
             .background(SeenProbe { seen = $0 })
-            .onReceive(NotificationCenter.default.publisher(for: PaletteStore.changed)) { _ in paletteBump &+= 1 }
-            .onReceive(NotificationCenter.default.publisher(for: HolidayTheme.changed)) { _ in paletteBump &+= 1 }
+            .onReceive(NotificationCenter.default.publisher(for: PaletteStore.changed)) { _ in
+                PaletteColorTokens.shared.syncIfNeeded()
+                paletteBump &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: HolidayTheme.changed)) { _ in
+                PaletteColorTokens.shared.syncIfNeeded()
+                paletteBump &+= 1
+            }
     }
 }
 
