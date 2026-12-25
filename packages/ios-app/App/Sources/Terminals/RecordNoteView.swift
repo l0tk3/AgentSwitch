@@ -57,10 +57,10 @@ struct RecordLifecycleNoteRow: View {
     }
 }
 
-/// Option B (Linear Inline Stream) turn error notice (`#5617`):
-/// - Zero outer card box, zero red/amber card fill; token-only palette adaptation across all Light/Dark/Custom/Holiday themes.
-/// - Active (`!isHistorical`): semantic dot/`[!]` header + optional code & reset/time + right-aligned `Retry` pill (when eligible)
-///   + `2px` left guide rail with concise summary and collapsible verbatim `Details` + `Copy`.
+/// Option B (Linear Inline Stream) turn error notice (`#5617`, `#5668`, `#5744`):
+/// - Zero outer card box, zero Details/Copy boxes; token-only softened palette across all Light/Dark/Custom/Holiday themes.
+/// - Active (`!isHistorical`): softened semantic dot/`[!]` header + optional code & reset/time + right-aligned neutral `Retry`
+///   (when eligible) + `1.5pt` left guide rail with concise summary and borderless collapsible verbatim `Details` + `Copy`.
 /// - Historical (`isHistorical`): single ultra-quiet collapsed line with `Details ▸` expansion and no `Retry` button.
 struct RecordErrorNoticeView: View {
     let item: RecordItem
@@ -77,10 +77,6 @@ struct RecordErrorNoticeView: View {
 
     private var toneColor: Color {
         info.tone == .waiting ? Theme.waiting : Theme.failed
-    }
-
-    private var retryTint: Color {
-        info.tone == .waiting ? Theme.waiting : Theme.signal
     }
 
     private var timestampText: String? {
@@ -121,16 +117,16 @@ struct RecordErrorNoticeView: View {
         HStack(alignment: .center, spacing: 6) {
             if look.isClassic {
                 Circle()
-                    .fill(toneColor)
+                    .fill(toneColor.opacity(0.72))
                     .frame(width: 6, height: 6)
                 Text(info.title)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
+                    .foregroundStyle(Theme.ink.opacity(0.90))
                     .lineLimit(1)
                 if let code = info.code {
                     Text(code)
-                        .code(11.5, weight: .semibold)
-                        .foregroundStyle(toneColor)
+                        .code(11.5, weight: .medium)
+                        .foregroundStyle(toneColor.opacity(0.74))
                 }
                 if let meta = info.resetHint ?? timestampText {
                     Text(meta)
@@ -140,16 +136,16 @@ struct RecordErrorNoticeView: View {
                 }
             } else {
                 Text(info.tone == .waiting ? "[~]" : "[!]")
-                    .mono(12, weight: .bold)
-                    .foregroundStyle(toneColor)
+                    .mono(12, weight: .semibold)
+                    .foregroundStyle(toneColor.opacity(0.78))
                 Text(info.title.uppercased())
-                    .mono(12, weight: .bold)
-                    .foregroundStyle(Theme.ink)
+                    .mono(12, weight: .semibold)
+                    .foregroundStyle(Theme.ink.opacity(0.90))
                     .lineLimit(1)
                 if let code = info.code {
                     Text(code)
-                        .code(11, weight: .semibold)
-                        .foregroundStyle(toneColor)
+                        .code(11, weight: .medium)
+                        .foregroundStyle(toneColor.opacity(0.76))
                 }
                 if let meta = info.resetHint ?? timestampText {
                     Text(meta)
@@ -174,14 +170,14 @@ struct RecordErrorNoticeView: View {
                     Text("Retry")
                         .font(.system(size: 12, weight: .medium))
                 }
-                .foregroundStyle(retryTint)
+                .foregroundStyle(Theme.secondaryInk)
                 .padding(.vertical, 3)
                 .padding(.leading, 4)
                 .contentShape(Rectangle())
             } else {
-                Text("[ Retry ]")
+                Text(isRetrying ? "[ ... ]" : "[ Retry ]")
                     .mono(11.5, weight: .medium)
-                    .foregroundStyle(retryTint)
+                    .foregroundStyle(Theme.secondaryInk)
                     .padding(.vertical, 2)
                     .contentShape(Rectangle())
             }
@@ -201,7 +197,7 @@ struct RecordErrorNoticeView: View {
             HStack(alignment: .center, spacing: 6) {
                 if look.isClassic {
                     Circle()
-                        .fill(toneColor.opacity(0.55))
+                        .fill(toneColor.opacity(0.42))
                         .frame(width: 5.5, height: 5.5)
                     Text(info.title)
                         .font(.system(size: 12, weight: .medium))
@@ -224,8 +220,8 @@ struct RecordErrorNoticeView: View {
                         .foregroundStyle(Theme.inkDim)
                 } else {
                     Text(info.tone == .waiting ? "[~]" : "[!]")
-                        .mono(11, weight: .semibold)
-                        .foregroundStyle(toneColor.opacity(0.65))
+                        .mono(11)
+                        .foregroundStyle(toneColor.opacity(0.50))
                     Text(info.title.uppercased())
                         .mono(11, weight: .medium)
                         .foregroundStyle(Theme.secondaryInk)
@@ -252,7 +248,7 @@ struct RecordErrorNoticeView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 2px Left Semantic Guide Rail & Details Box
+    // MARK: - 1.5pt Left Semantic Guide Rail & Inline Details
 
     private func guidedBody(showDisclosure: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -284,52 +280,48 @@ struct RecordErrorNoticeView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .leading) {
             Rectangle()
-                .fill(look.isClassic ? toneColor.opacity(0.45) : toneColor)
-                .frame(width: 2)
-                .padding(.leading, 2)
+                .fill(toneColor.opacity(look.isClassic ? 0.28 : 0.52))
+                .frame(width: 1.5)
+                .padding(.leading, 2.25)
         }
     }
 
     private var rawDetailsBox: some View {
-        let radius: CGFloat = look.isClassic ? 6 : 0
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 8) {
-                ViewThatFits(in: .vertical) {
+        HStack(alignment: .top, spacing: 8) {
+            ViewThatFits(in: .vertical) {
+                rawText
+                ScrollView(.vertical) {
                     rawText
-                    ScrollView(.vertical) {
-                        rawText
-                    }
-                    .frame(height: 180)
                 }
-                Button { copyRaw() } label: {
-                    if look.isClassic {
-                        Text(copied ? "Copied" : "Copy")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(copied ? Theme.done : Theme.secondaryInk)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Theme.panel, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
-                    } else {
-                        Text(copied ? "[ Copied ]" : "[ Copy ]")
-                            .mono(10.5, weight: .medium)
-                            .foregroundStyle(copied ? Theme.done : Theme.secondaryInk)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Copy raw error")
+                .frame(height: 180)
             }
+            Button { copyRaw() } label: {
+                if look.isClassic {
+                    Text(copied ? "Copied" : "Copy")
+                        .mono(11, weight: .medium)
+                        .foregroundStyle(copied ? Theme.signal.opacity(0.80) : Theme.inkDim)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .contentShape(Rectangle())
+                } else {
+                    Text(copied ? "[ Copied ]" : "[ Copy ]")
+                        .mono(10.5, weight: .medium)
+                        .foregroundStyle(copied ? Theme.signal.opacity(0.80) : Theme.inkDim)
+                        .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel("Copy raw error")
         }
-        .padding(look.isClassic ? 9 : 8)
+        .padding(.top, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.code, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
     }
 
     private var rawText: some View {
         Text(info.raw)
             .code(11)
-            .foregroundStyle(Theme.secondaryInk)
+            .foregroundStyle(Theme.inkDim)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
@@ -347,8 +339,8 @@ struct RecordErrorNoticeView: View {
     }
 }
 
-/// Above-composer dismissible dock error bar (`page.error`, `#5617` §3, `#5668`):
-/// neutral surface with zero colored box/border, semantic leading mark, crisp ink text, and instant dismiss.
+/// Above-composer dismissible inline strip (`page.error`, `#5617` §3, `#5668`, `#5744`):
+/// borderless inline strip with softened semantic leading mark, crisp ink text, and instant dismiss.
 struct DockErrorBanner: View {
     let message: String
     let dismiss: () -> Void
@@ -357,59 +349,49 @@ struct DockErrorBanner: View {
 
     var body: some View {
         let _ = paletteSignature
-        if look.isClassic {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Theme.failed)
+        HStack(alignment: .center, spacing: 8) {
+            if look.isClassic {
+                Circle()
+                    .fill(Theme.failed.opacity(0.72))
+                    .frame(width: 6, height: 6)
                 Text(message)
                     .font(.system(size: 12))
-                    .foregroundStyle(Theme.ink)
+                    .foregroundStyle(Theme.ink.opacity(0.88))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button(action: dismiss) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.secondaryInk)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Theme.inkDim)
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss error")
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Theme.line, lineWidth: 1)
-            )
-        } else {
-            HStack(spacing: 8) {
+            } else {
                 Text("[!]")
-                    .mono(12, weight: .bold)
-                    .foregroundStyle(Theme.failed)
+                    .mono(11.5, weight: .semibold)
+                    .foregroundStyle(Theme.failed.opacity(0.78))
                 Text(message)
-                    .mono(12)
-                    .foregroundStyle(Theme.ink)
+                    .mono(11.5)
+                    .foregroundStyle(Theme.ink.opacity(0.88))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button(action: dismiss) {
                     Text("[×]")
-                        .mono(12, weight: .medium)
-                        .foregroundStyle(Theme.secondaryInk)
+                        .mono(11, weight: .medium)
+                        .foregroundStyle(Theme.inkDim)
                         .padding(.horizontal, 2)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss error")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Theme.deck)
-            .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
         }
+        .padding(.horizontal, look.isClassic ? 4 : 2)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
