@@ -1,86 +1,218 @@
 import Foundation
 
-/// Pure holiday scheduler for `AppTheme.christmas`: automatically enters the Christmas theme on Dec 25 at 08:00 local
-/// time, respects manual user overrides throughout the day, and restores the user's previous theme on Dec 26 at 00:00.
+/// Extensible holiday theme registry (Settings › Appearance › Holiday Themes, `#5564`).
+/// Decoupled from `AppTheme` (brightness) and Light/Dark Color Palettes so seasonal overlays never clobber user palettes.
+public enum HolidayTheme: String, CaseIterable, Codable, Sendable, Identifiable {
+    case none
+    case christmas
+
+    public static let autoKey = "holiday.auto"
+    public static let activeKey = "holiday.active"
+    public static let decorationsOnlyKey = "holiday.decorationsOnly"
+    public static let autoAppliedKey = "holiday.autoApplied"
+    public static let changed = Notification.Name("AgentSwitchHolidayChanged")
+
+    public static func appliedYearKey(for id: String) -> String { "holiday.applied.\(id).year" }
+
+    public var id: String { rawValue }
+    public var isChristmas: Bool { self == .christmas }
+
+    public var displayName: String {
+        switch self {
+        case .none: return "Off"
+        case .christmas: return "Christmas"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .none: return "Use your Light & Dark color palettes without seasonal overlays"
+        case .christmas: return "Dec 25 · Snowfall, fairy lights, Santa hats & festive palette"
+        }
+    }
+
+    /// All seasonal holidays (excluding `.none`) eligible for automatic scheduling.
+    public static var seasonalCases: [HolidayTheme] {
+        allCases.filter { $0 != .none }
+    }
+
+    /// Active local-time window in `year` for this holiday, or `nil` for `.none`.
+    public func window(in year: Int, calendar: Calendar = .current) -> DateInterval? {
+        switch self {
+        case .none:
+            return nil
+        case .christmas:
+            guard
+                let start = calendar.date(from: DateComponents(year: year, month: 12, day: 25, hour: 8, minute: 0, second: 0)),
+                let end = calendar.date(from: DateComponents(year: year, month: 12, day: 26, hour: 0, minute: 0, second: 0)),
+                end > start
+            else { return nil }
+            return DateInterval(start: start, end: end)
+        }
+    }
+}
+
+/// Legacy Christmas keys preserved for seamless one-time migration from `appTheme == "christmas"` (v1.5.40–v1.5.46).
 public enum ChristmasSchedule {
     public static let appliedYearKey = "holiday.christmas.appliedYear"
     public static let savedThemeKey = "holiday.christmas.savedTheme"
     public static let lastNonHolidayThemeKey = "holiday.christmas.lastNonHolidayTheme"
 
-    /// True during Dec 25 08:00:00 (inclusive) ..< Dec 26 00:00:00 (exclusive) in `calendar`.
     public static func isWindow(now: Date = Date(), calendar: Calendar = .current) -> Bool {
-        let comps = calendar.dateComponents([.month, .day, .hour], from: now)
-        return comps.month == 12 && comps.day == 25 && (comps.hour ?? 0) >= 8
+        HolidaySchedule.activeHoliday(at: now, calendar: calendar) == .christmas
+    }
+}
+
+/// Pure holiday scheduler & legacy migration engine for `HolidayTheme`.
+public enum HolidaySchedule {
+    /// Returns the seasonal holiday whose window contains `now`, if any (`start <= now < end`).
+    public static func activeHoliday(at now: Date = Date(), calendar: Calendar = .current) -> HolidayTheme? {
+        let year = calendar.component(.year, from: now)
+        for candidateYear in (year - 1)...(year + 1) {
+            for holiday in HolidayTheme.seasonalCases {
+                guard let interval = holiday.window(in: candidateYear, calendar: calendar) else { continue }
+                if now >= interval.start && now < interval.end {
+                    return holiday
+                }
+            }
+        }
+        return nil
     }
 
-    /// Persists a user's manual theme choice from Settings and updates holiday override state so auto-switch respects it.
+    public static func isAutoEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        (defaults.object(forKey: HolidayTheme.autoKey) as? Bool) ?? true
+    }
+
+    public static func setAutoEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: HolidayTheme.autoKey)
+    }
+
+    public static func isDecorationsOnly(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: HolidayTheme.decorationsOnlyKey)
+    }
+
+    public static func setDecorationsOnly(_ on: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(on, forKey: HolidayTheme.decorationsOnlyKey)
+    }
+
+    /// Loads the currently active holiday, honouring CLI/preview `-appTheme christmas` override without mutating storage.
+    public static func loadActive(from defaults: UserDefaults = .standard) -> HolidayTheme {
+        let args = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        if let argHoliday = args[HolidayTheme.activeKey] as? String, let parsed = HolidayTheme(rawValue: argHoliday) {
+            return parsed
+        }
+        if (args[AppTheme.key] as? String) == HolidayTheme.christmas.rawValue {
+            return .christmas
+        }
+        if let raw = defaults.string(forKey: HolidayTheme.activeKey), let parsed = HolidayTheme(rawValue: raw) {
+            return parsed
+        }
+        return .none
+    }
+
+    /// One-time idempotent migration from legacy `appTheme == "christmas"` and `holiday.christmas.appliedYear`.
+    /// Leaves volatile `-appTheme christmas` CLI overrides untouched. Returns `true` iff stored values changed.
+    @discardableResult
+    public static func migrateLegacyTheme(defaults: UserDefaults = .standard) -> Bool {
+        var changed = false
+
+        // Carry over legacy applied year so users who opted out during Dec 25 are not re-enabled after upgrading.
+        let legacyYear = defaults.integer(forKey: ChristmasSchedule.appliedYearKey)
+        let newChristmasYearKey = HolidayTheme.appliedYearKey(for: HolidayTheme.christmas.id)
+        if legacyYear > 0, defaults.integer(forKey: newChristmasYearKey) == 0 {
+            defaults.set(legacyYear, forKey: newChristmasYearKey)
+            changed = true
+        }
+
+        // Skip migrating when `appTheme == "christmas"` comes solely from CLI `-appTheme christmas`.
+        let argTheme = defaults.volatileDomain(forName: UserDefaults.argumentDomain)[AppTheme.key] as? String
+        guard argTheme != HolidayTheme.christmas.rawValue else { return changed }
+
+        if defaults.string(forKey: AppTheme.key) == HolidayTheme.christmas.rawValue {
+            if defaults.string(forKey: HolidayTheme.activeKey) == nil {
+                defaults.set(HolidayTheme.christmas.rawValue, forKey: HolidayTheme.activeKey)
+                if defaults.string(forKey: ChristmasSchedule.savedThemeKey) != nil {
+                    defaults.set(true, forKey: HolidayTheme.autoAppliedKey)
+                }
+            }
+            let restored = AppTheme.load(HolidayTheme.christmas.rawValue, defaults: defaults)
+            defaults.set(restored.rawValue, forKey: AppTheme.key)
+            defaults.removeObject(forKey: ChristmasSchedule.savedThemeKey)
+            changed = true
+        }
+
+        return changed
+    }
+
+    /// Persists a user's manual holiday choice from Settings › Appearance › Holiday Themes.
+    /// Manual dismissal during a holiday window prevents auto re-enable for that year; manual out-of-season
+    /// activation is preserved until the user turns it off.
     public static func userChose(
-        _ theme: AppTheme,
+        _ holiday: HolidayTheme,
         now: Date = Date(),
         defaults: UserDefaults = .standard,
         calendar: Calendar = .current
     ) {
-        let previous = AppTheme.load(from: defaults)
-        defaults.set(theme.rawValue, forKey: AppTheme.key)
-        if theme != .christmas {
-            defaults.set(theme.rawValue, forKey: lastNonHolidayThemeKey)
-            defaults.removeObject(forKey: savedThemeKey)
-            if isWindow(now: now, calendar: calendar) {
-                defaults.set(calendar.component(.year, from: now), forKey: appliedYearKey)
+        defaults.set(holiday.rawValue, forKey: HolidayTheme.activeKey)
+        defaults.set(false, forKey: HolidayTheme.autoAppliedKey)
+        if let windowHoliday = activeHoliday(at: now, calendar: calendar) {
+            let year = calendar.component(.year, from: now)
+            if holiday == .none || holiday == windowHoliday {
+                defaults.set(year, forKey: HolidayTheme.appliedYearKey(for: windowHoliday.id))
             }
-        } else if previous != .christmas {
-            defaults.set(previous.rawValue, forKey: lastNonHolidayThemeKey)
         }
     }
 
-    /// Reconciles `AppTheme` against the Christmas schedule window. Returns `true` iff the active `AppTheme` changed.
+    /// Reconciles active holiday against the current clock and auto-enable preference without touching `AppTheme`
+    /// or Light/Dark color palettes. Returns `true` iff `holiday.active` changed.
     @discardableResult
     public static func reconcile(
         now: Date = Date(),
         defaults: UserDefaults = .standard,
         calendar: Calendar = .current
     ) -> Bool {
-        if isWindow(now: now, calendar: calendar) {
+        _ = migrateLegacyTheme(defaults: defaults)
+
+        if let windowHoliday = activeHoliday(at: now, calendar: calendar) {
+            guard isAutoEnabled(in: defaults) else { return false }
             let year = calendar.component(.year, from: now)
-            guard defaults.integer(forKey: appliedYearKey) != year else { return false }
-            let current = AppTheme.load(from: defaults)
-            let saved = current == .christmas
-                ? (defaults.string(forKey: lastNonHolidayThemeKey) ?? AppTheme.system.rawValue)
-                : current.rawValue
-            defaults.set(saved, forKey: savedThemeKey)
-            defaults.set(year, forKey: appliedYearKey)
-            if current != .christmas {
-                defaults.set(AppTheme.christmas.rawValue, forKey: AppTheme.key)
+            let appliedKey = HolidayTheme.appliedYearKey(for: windowHoliday.id)
+            guard defaults.integer(forKey: appliedKey) != year else { return false }
+            defaults.set(year, forKey: appliedKey)
+            if loadActive(from: defaults) != windowHoliday {
+                defaults.set(windowHoliday.rawValue, forKey: HolidayTheme.activeKey)
+                defaults.set(true, forKey: HolidayTheme.autoAppliedKey)
                 return true
             }
             return false
         }
 
-        if let saved = defaults.string(forKey: savedThemeKey) {
-            defaults.removeObject(forKey: savedThemeKey)
-            if AppTheme.load(from: defaults) == .christmas {
-                let candidate = AppTheme(rawValue: saved) ?? .system
-                let restored: AppTheme = candidate == .christmas ? .system : candidate
-                defaults.set(restored.rawValue, forKey: AppTheme.key)
-                return true
-            }
+        let current = loadActive(from: defaults)
+        if current != .none, defaults.bool(forKey: HolidayTheme.autoAppliedKey) {
+            defaults.set(HolidayTheme.none.rawValue, forKey: HolidayTheme.activeKey)
+            defaults.set(false, forKey: HolidayTheme.autoAppliedKey)
+            return true
         }
         return false
     }
 
-    /// Exact next schedule transition strictly after `now` (`Dec 25 08:00:00` or `Dec 26 00:00:00` local time).
+    /// Earliest upcoming holiday window start or end strictly after `now` across all registered holidays.
     public static func nextBoundary(after now: Date, calendar: Calendar = .current) -> Date {
         let year = calendar.component(.year, from: now)
-        let start = boundary(year: year, day: 25, hour: 8, calendar: calendar)
-        if now < start { return start }
-        let end = boundary(year: year, day: 26, hour: 0, calendar: calendar)
-        if now < end { return end }
-        return boundary(year: year + 1, day: 25, hour: 8, calendar: calendar)
-    }
-
-    private static func boundary(year: Int, day: Int, hour: Int, calendar: Calendar) -> Date {
-        calendar.date(from: DateComponents(year: year, month: 12, day: day, hour: hour, minute: 0, second: 0))
-            ?? Date(timeIntervalSinceNow: 86_400)
+        var earliest: Date?
+        for candidateYear in year...(year + 1) {
+            for holiday in HolidayTheme.seasonalCases {
+                guard let interval = holiday.window(in: candidateYear, calendar: calendar) else { continue }
+                for edge in [interval.start, interval.end] where edge > now {
+                    if let current = earliest {
+                        if edge < current { earliest = edge }
+                    } else {
+                        earliest = edge
+                    }
+                }
+            }
+        }
+        return earliest ?? Date(timeInterval: 86_400, since: now)
     }
 }
 

@@ -36,6 +36,11 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Christmas) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "palettes" {
+                    try await MainWindowPreview.renderPalettes(model: model, into: directory)
+                    FileHandle.standardError.write(Data("design preview (Palettes) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "holdterminals" {
                     // Settings › General › Terminals: Keep Terminals Running off, on, granted/denied folder states, pending.
                     let mixedFolders: [PtySpawnerService.ProtectedFolder: PtySpawnerService.FolderAccessStatus] = [
@@ -513,6 +518,9 @@ enum DesignPreview {
         let root = view
             .environment(model)
             .environment(\.interfaceLook, InterfaceLook.current)
+            .environment(\.appTheme, AppTheme.current)
+            .environment(\.holidayTheme, HolidaySchedule.loadActive())
+            .environment(\.paletteStamp, PaletteStore.stamp())
             .background(Color(nsColor: .windowBackgroundColor))
         let host = NSHostingView(rootView: root)
         host.appearance = appearance
@@ -538,6 +546,8 @@ enum DesignPreview {
             .environment(navigation)
             .environment(\.interfaceLook, InterfaceLook.current)
             .environment(\.appTheme, AppTheme.current)
+            .environment(\.holidayTheme, HolidaySchedule.loadActive())
+            .environment(\.paletteStamp, PaletteStore.stamp())
             .background(Color(nsColor: .windowBackgroundColor))
         let host = NSHostingView(rootView: root)
         host.appearance = appearance
@@ -556,6 +566,8 @@ enum DesignPreview {
             .environment(model)
             .environment(\.interfaceLook, InterfaceLook.current)
             .environment(\.appTheme, AppTheme.current)
+            .environment(\.holidayTheme, HolidaySchedule.loadActive())
+            .environment(\.paletteStamp, PaletteStore.stamp())
             .background(Color(nsColor: .windowBackgroundColor))
         let host = NSHostingView(rootView: root)
         host.appearance = appearance
@@ -574,10 +586,11 @@ enum DesignPreview {
     private static var tall: Bool { UserDefaults.standard.bool(forKey: "designPreviewTall") }
 
     /// One page in the settings window.
-    static func renderSettings(_ tab: SettingsTab, place: AgentPlace = .list, deskNode: String? = nil, health: [String: ProfileHealth] = [:], model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
+    static func renderSettings(_ tab: SettingsTab, place: AgentPlace = .list, appearanceSubpage: SettingsNavigation.AppearanceSubpage = .root, deskNode: String? = nil, health: [String: ProfileHealth] = [:], model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
                                height: CGFloat? = nil, to file: URL) async throws {
         let navigation = SettingsNavigation(wizardStore: SetupWizardStore(defaults: nil))
         navigation.tab = tab
+        navigation.appearanceSubpage = appearanceSubpage
         navigation.agents.go(place)
         navigation.deskNode = deskNode
         let window = SettingsWindowController.makeWindow(model: model, navigation: navigation, windowClass: PreviewWindow.self,

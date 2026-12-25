@@ -194,12 +194,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lookObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { DockIcon.follow() }
         }
-        // Theme (System / Light / Dark / Christmas) applies across Settings, Passwords, Menu Bar and Main Window immediately.
-        reconcileChristmas(post: false)
-        startChristmasSchedule()
+        // One-time migration from legacy `appTheme == "christmas"`, then reconcile holiday schedule & apply Appearance.
+        HolidaySchedule.migrateLegacyTheme()
+        reconcileHoliday(post: false)
+        startHolidaySchedule()
         applyTheme()
         themeObserver = NotificationCenter.default.addObserver(forName: AppTheme.changed, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyTheme() }
+        }
+        for name in [PaletteStore.changed, HolidayTheme.changed] {
+            christmasObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshWindowsForPalette() }
+            })
         }
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
@@ -275,23 +281,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Applies Theme (System / Light / Dark / Christmas) to `NSApp.appearance` so Settings, Passwords, Menu Bar and Main Window follow.
+    /// Applies Appearance (System / Light / Dark) to `NSApp.appearance` so Settings, Passwords, Menu Bar and Main Window follow.
     private func applyTheme() {
         guard !Self.previewOnly else { return }
         switch AppTheme.current {
-        case .system, .christmas: NSApp.appearance = nil
+        case .system: NSApp.appearance = nil
         case .light: NSApp.appearance = NSAppearance(named: .aqua)
         case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
+        refreshWindowsForPalette()
     }
 
-    private func startChristmasSchedule() {
+    private func refreshWindowsForPalette() {
         guard !Self.previewOnly else { return }
-        scheduleChristmasTimer()
+        for window in NSApp.windows {
+            window.contentView?.needsDisplay = true
+            window.viewsNeedDisplay = true
+        }
+    }
+
+    private func startHolidaySchedule() {
+        guard !Self.previewOnly else { return }
+        scheduleHolidayTimer()
         let onCheck: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.reconcileChristmas(post: true)
-                self?.scheduleChristmasTimer()
+                self?.reconcileHoliday(post: true)
+                self?.scheduleHolidayTimer()
             }
         }
         christmasObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: onCheck))
@@ -299,21 +314,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         christmasObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: onCheck))
     }
 
-    private func reconcileChristmas(post: Bool) {
+    private func reconcileHoliday(post: Bool) {
         guard !Self.previewOnly else { return }
-        if ChristmasSchedule.reconcile(), post {
-            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+        if HolidaySchedule.reconcile(), post {
+            NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
         }
     }
 
-    private func scheduleChristmasTimer() {
+    private func scheduleHolidayTimer() {
         christmasTimer?.invalidate()
-        let next = ChristmasSchedule.nextBoundary(after: Date())
+        let next = HolidaySchedule.nextBoundary(after: Date())
         let fireAt = max(next.addingTimeInterval(0.5), Date().addingTimeInterval(1))
         let timer = Timer(fire: fireAt, interval: 0, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.reconcileChristmas(post: true)
-                self?.scheduleChristmasTimer()
+                self?.reconcileHoliday(post: true)
+                self?.scheduleHolidayTimer()
             }
         }
         RunLoop.main.add(timer, forMode: .common)

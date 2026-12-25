@@ -122,16 +122,21 @@ enum MainWindowPreview {
     /// (Rooms), Terminals Simple View (Classic Light), and Settings › Appearance (Classic Light).
     static func renderChristmas(model: AppModel, into directory: URL) async throws {
         let keptArgs = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        func setPreview(look: InterfaceLook, theme: AppTheme) {
-            UserDefaults.standard.setVolatileDomain(
-                keptArgs.merging([InterfaceLook.key: look.rawValue, AppTheme.key: theme.rawValue]) { _, new in new },
-                forName: UserDefaults.argumentDomain
-            )
+        func setPreview(look: InterfaceLook, christmas: Bool) {
+            var merged = keptArgs
+            merged[InterfaceLook.key] = look.rawValue
+            merged[AppTheme.key] = christmas ? HolidayTheme.christmas.rawValue : AppTheme.system.rawValue
+            merged[HolidayTheme.activeKey] = christmas ? HolidayTheme.christmas.rawValue : HolidayTheme.none.rawValue
+            UserDefaults.standard.setVolatileDomain(merged, forName: UserDefaults.argumentDomain)
             NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
         }
         defer {
             UserDefaults.standard.setVolatileDomain(keptArgs, forName: UserDefaults.argumentDomain)
             NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
             RoomsDemo.instead = nil
             showcaseTerminals = nil
         }
@@ -144,7 +149,7 @@ enum MainWindowPreview {
 
         // 1–4. Rooms across Classic Light/Dark and Pixel Light/Dark.
         for (look, lookName) in [(InterfaceLook.classic, "classic"), (.pixel, "pixel")] {
-            setPreview(look: look, theme: .christmas)
+            setPreview(look: look, christmas: true)
             try await shot(model: model, page: .rooms, system: light, size: roomSize,
                            to: directory.appendingPathComponent("rooms-\(lookName)-light.png"))
             try await shot(model: model, page: .rooms, system: dark, size: roomSize,
@@ -152,7 +157,7 @@ enum MainWindowPreview {
         }
 
         // 5. Terminals Simple View in Classic Light (winter sky + snowflakes + snowdrift caps + crimson accent).
-        setPreview(look: .classic, theme: .christmas)
+        setPreview(look: .classic, christmas: true)
         let terminals = TerminalsPagePreview.demoModel()
         let host = NSHostingView(rootView: TerminalsPageView(model: terminals))
         host.sizingOptions = []
@@ -160,7 +165,7 @@ enum MainWindowPreview {
         let termState = state(on: .terminals)
         let termBrowser = BrowserPageModel(service: { BrowserDemoService(empty: true) }, state: termState, defaults: nil)
         let (termWindow, _) = makeWindow(model: model, state: termState, page: .terminals, system: light, size: termSize, browser: termBrowser)
-        MainWindowController.dress(termWindow, for: .terminals, system: light, record: true, theme: .christmas)
+        MainWindowController.dress(termWindow, for: .terminals, system: light, record: true, theme: .system)
         try await DesignPreview.settle()
         let putBack = TerminalsPagePreview.stageShowcase(terminals)
         defer { putBack() }
@@ -173,9 +178,106 @@ enum MainWindowPreview {
         termWindow.close()
         showcaseTerminals = nil
 
-        // 6. Settings › Appearance in Classic Light (Theme: System / Light / Dark / Christmas).
+        // 6. Settings › Appearance in Classic Light.
         try await DesignPreview.renderSettings(.appearance, model: model, appearance: light,
                                                to: directory.appendingPathComponent("settings-appearance-classic-light.png"))
+    }
+
+    /// `-designPreviewOnly palettes`: `#5564` Mac Color Palettes, Holiday Themes submenu, Light/Dark preset switch,
+    /// and Telegram-style Custom Palette Editor screenshots.
+    static func renderPalettes(model: AppModel, into directory: URL) async throws {
+        let keptArgs = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        let std = UserDefaults.standard
+        let savedLight = std.object(forKey: LightPaletteID.key)
+        let savedDark = std.object(forKey: DarkPaletteID.key)
+        let savedHoliday = std.object(forKey: HolidayTheme.activeKey)
+        let savedAuto = std.object(forKey: HolidayTheme.autoKey)
+        let savedDecorOnly = std.object(forKey: HolidayTheme.decorationsOnlyKey)
+        let savedAppTheme = std.object(forKey: AppTheme.key)
+
+        func applyState(
+            look: InterfaceLook,
+            lightPalette: LightPaletteID,
+            darkPalette: DarkPaletteID,
+            holiday: HolidayTheme,
+            decorationsOnly: Bool = false
+        ) {
+            var merged = keptArgs
+            merged[InterfaceLook.key] = look.rawValue
+            merged[AppTheme.key] = AppTheme.system.rawValue
+            merged[HolidayTheme.activeKey] = holiday.rawValue
+            UserDefaults.standard.setVolatileDomain(merged, forName: UserDefaults.argumentDomain)
+            std.set(AppTheme.system.rawValue, forKey: AppTheme.key)
+            std.set(lightPalette.rawValue, forKey: LightPaletteID.key)
+            std.set(darkPalette.rawValue, forKey: DarkPaletteID.key)
+            std.set(holiday.rawValue, forKey: HolidayTheme.activeKey)
+            std.set(true, forKey: HolidayTheme.autoKey)
+            std.set(decorationsOnly, forKey: HolidayTheme.decorationsOnlyKey)
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
+        }
+
+        defer {
+            UserDefaults.standard.setVolatileDomain(keptArgs, forName: UserDefaults.argumentDomain)
+            func restore(_ value: Any?, key: String) {
+                if let value { std.set(value, forKey: key) } else { std.removeObject(forKey: key) }
+            }
+            restore(savedLight, key: LightPaletteID.key)
+            restore(savedDark, key: DarkPaletteID.key)
+            restore(savedHoliday, key: HolidayTheme.activeKey)
+            restore(savedAuto, key: HolidayTheme.autoKey)
+            restore(savedDecorOnly, key: HolidayTheme.decorationsOnlyKey)
+            restore(savedAppTheme, key: AppTheme.key)
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
+            RoomsDemo.instead = nil
+        }
+
+        let light = NSAppearance(named: .aqua)
+        let dark = NSAppearance(named: .darkAqua)
+        let roomSize = NSSize(width: 1440, height: 900)
+        RoomsDemo.instead = .showcase
+
+        // 1. Settings › Appearance (Classic Light): Look + 3-state Appearance + Light/Dark preset swatches + Holiday entry.
+        applyState(look: .classic, lightPalette: .winterFrost, darkPalette: .midnightSlate, holiday: .none)
+        try await DesignPreview.renderSettings(.appearance, appearanceSubpage: .root, model: model, appearance: light, height: 640,
+                                               to: directory.appendingPathComponent("01-settings-appearance.png"))
+
+        // 2. Settings › Appearance › Holiday Themes submenu (Classic Light, Christmas active).
+        applyState(look: .classic, lightPalette: .winterFrost, darkPalette: .midnightSlate, holiday: .christmas)
+        try await DesignPreview.renderSettings(.appearance, appearanceSubpage: .holidays, model: model, appearance: light, height: 640,
+                                               to: directory.appendingPathComponent("02-settings-holiday-themes.png"))
+
+        // 3a. Rooms in Light preset (`Winter Frost`, no holiday overlays).
+        applyState(look: .classic, lightPalette: .winterFrost, darkPalette: .midnightSlate, holiday: .none)
+        try await shot(model: model, page: .rooms, system: light, size: roomSize,
+                       to: directory.appendingPathComponent("03a-rooms-winter-frost-light.png"))
+
+        // 3b. Rooms in Dark preset (`Midnight Slate`, no holiday overlays).
+        try await shot(model: model, page: .rooms, system: dark, size: roomSize,
+                       to: directory.appendingPathComponent("03b-rooms-midnight-slate-dark.png"))
+
+        // 4. Telegram-style Custom Palette Editor (Winter Frost + Crimson accent #C82834 + #FCECEF message tint).
+        let customSample = CustomPalette(
+            base: LightPaletteID.winterFrost.rawValue,
+            accent: "#C82834",
+            ground: "#F5F8FC",
+            chrome: "#EBF1F8",
+            said: "#FCECEF"
+        )
+        try await DesignPreview.renderSheet(
+            CustomPaletteEditorSheet(initialDark: false, initialDraft: customSample, previewClassic: true),
+            model: model,
+            appearance: light,
+            to: directory.appendingPathComponent("04-custom-palette-editor.png")
+        )
+
+        // 5. Pixel Dark Settings › Appearance (dual-theme check).
+        applyState(look: .pixel, lightPalette: .warmPaper, darkPalette: .pineNight, holiday: .none)
+        try await DesignPreview.renderSettings(.appearance, appearanceSubpage: .root, model: model, appearance: dark, height: 640,
+                                               to: directory.appendingPathComponent("05-settings-appearance-pixel-dark.png"))
     }
 
     /// `-designPreviewOnly topics` (user #568): the topics' design on a made-up room — the talk with the topics'
@@ -538,7 +640,7 @@ enum MainWindowPreview {
         let (window, container) = makeWindow(model: model, state: state, page: from, system: system, browser: browser)
         try await DesignPreview.settle()
         state.show(page)
-        MainWindowController.dress(window, for: page, system: system, theme: AppTheme.current.isChristmas ? .christmas : .system)
+        MainWindowController.dress(window, for: page, system: system, theme: .system)
         container.show(page)
         if page == .browser {
             browser.setActive(shown: true, visible: true)
@@ -585,7 +687,7 @@ enum MainWindowPreview {
         window.setContentSize(size)
         state.barHeight = max(28, window.frame.height - window.contentLayoutRect.height)
         state.lightsEnd = window.standardWindowButton(.zoomButton)?.frame.maxX ?? 70
-        MainWindowController.dress(window, for: page, system: system, theme: AppTheme.current.isChristmas ? .christmas : .system)
+        MainWindowController.dress(window, for: page, system: system, theme: .system)
         container.show(page)
         return (window, container)
     }

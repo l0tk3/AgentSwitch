@@ -69,10 +69,12 @@ private struct MainWindowLayout: View {
     var files: FilesColumn?
     @AppStorage(NodeStrip.hiddenKey) private var stripHidden = false
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.holidayTheme) private var holidayTheme
+    @Environment(\.paletteStamp) private var paletteStamp
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let _ = paletteStamp
         GeometryReader { proxy in
             let side = sideEdge(windowWidth: proxy.size.width)
             VStack(spacing: 0) {
@@ -82,12 +84,12 @@ private struct MainWindowLayout: View {
                         .environment(model)
                         .frame(height: state.barHeight)
                         .background(BarGround(side: side))
-                    if appTheme.isChristmas {
+                    if holidayTheme.isChristmas {
                         ChristmasFairyLightsStrip()
                     }
                 }
                 .background(alignment: .top) {
-                    if appTheme.isChristmas {
+                    if holidayTheme.isChristmas {
                         ChristmasSnowfallBand(height: state.barHeight + (look.isClassic ? 14 : 8), density: 22)
                     }
                 }
@@ -234,7 +236,7 @@ struct MainBar: View {
     var ownName = "This Mac"
     var files: FilesColumn?
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.holidayTheme) private var holidayTheme
 
     var body: some View {
         ZStack {
@@ -257,7 +259,7 @@ struct MainBar: View {
                     ToolbarPixelButton(rows: PixelArt.toolbarList, help: state.page.hasList ? "List ⌘B" : "No List on This Page",
                                        enabled: state.page.hasList, action: actions.toggleList)
                     NodeChoice(state: state, nodes: nodes, ownName: ownName, actions: actions)
-                    if appTheme.isChristmas {
+                    if holidayTheme.isChristmas {
                         ChristmasBarPill()
                             .padding(.leading, 4)
                     }

@@ -97,8 +97,10 @@ final class MainWindowTests: XCTestCase {
         XCTAssertEqual(AppTheme.current, .dark)
         XCTAssertTrue(MainPage.allCases.allSatisfy(\.alwaysDark))
 
-        UserDefaults.standard.set(AppTheme.christmas.rawValue, forKey: AppTheme.key)
-        XCTAssertEqual(AppTheme.current, .christmas)
+        // Legacy stored `appTheme = "christmas"` maps back to non-holiday brightness (`.system` when no saved theme).
+        UserDefaults.standard.removeObject(forKey: MainPage.followSystemKey)
+        UserDefaults.standard.set("christmas", forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.current, .system)
         XCTAssertEqual(MainPage.allCases.filter(\.alwaysDark), [.terminals])
         XCTAssertTrue(MainPage.followSystem)
     }

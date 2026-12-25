@@ -381,14 +381,17 @@ final class MainWindowController: NSObject {
         observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.closed() }
         })
-        // Theme: System / Light / Dark / Christmas changed in Settings: the page shown is dressed again at once.
-        observers.append(center.addObserver(forName: AppTheme.changed, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, let window = self.window else { return }
-                Self.dress(window, for: self.state.page, record: self.terminals?.head.light ?? false)
-                window.contentView?.needsDisplay = true
-            }
-        })
+        // Appearance / Palette / Holiday changed in Settings: re-dress the window immediately.
+        for name in [AppTheme.changed, PaletteStore.changed, HolidayTheme.changed] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.window else { return }
+                    Self.dress(window, for: self.state.page, record: self.terminals?.head.light ?? false)
+                    window.contentView?.needsDisplay = true
+                    window.viewsNeedDisplay = true
+                }
+            })
+        }
         for (name, key) in [(NSWindow.didBecomeKeyNotification, true), (NSWindow.didResignKeyNotification, false)] {
             observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -611,7 +614,7 @@ final class MainWindowController: NSObject {
         window.appearance = switch theme {
         case .dark: NSAppearance(named: .darkAqua)
         case .light: NSAppearance(named: .aqua)
-        case .system, .christmas: system
+        case .system: system
         }
         window.backgroundColor = (page == .terminals && !record) ? .terminalWindowGround : .dispatchGround
     }

@@ -26,133 +26,180 @@ final class ChristmasScheduleTests: XCTestCase {
         calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second))!
     }
 
-    func testAppThemeChristmasMetadataAndPageBehaviour() {
-        XCTAssertEqual(AppTheme.allCases, [.system, .light, .dark, .christmas])
-        XCTAssertEqual(AppTheme.christmas.rawValue, "christmas")
-        XCTAssertEqual(AppTheme.christmas.label, "Christmas")
-        XCTAssertTrue(AppTheme.christmas.isChristmas)
-        XCTAssertFalse(AppTheme.system.isChristmas)
-        XCTAssertFalse(AppTheme.light.isChristmas)
-        XCTAssertFalse(AppTheme.dark.isChristmas)
+    func testAppThemeIsStrictlyThreeBrightnessModes() {
+        XCTAssertEqual(AppTheme.allCases, [.system, .light, .dark])
+        XCTAssertEqual(AppTheme.system.label, "System")
+        XCTAssertEqual(AppTheme.light.label, "Light")
+        XCTAssertEqual(AppTheme.dark.label, "Dark")
 
-        defaults.set(AppTheme.christmas.rawValue, forKey: AppTheme.key)
-        XCTAssertEqual(AppTheme.load(from: defaults), .christmas)
+        defaults.set(AppTheme.light.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.load(from: defaults), .light)
+    }
+
+    func testLegacyChristmasAppThemeMigrationRestoresBrightnessAndActivatesHoliday() {
+        defaults.set("christmas", forKey: AppTheme.key)
+        defaults.set(AppTheme.dark.rawValue, forKey: ChristmasSchedule.savedThemeKey)
+        defaults.set(2026, forKey: ChristmasSchedule.appliedYearKey)
+
+        XCTAssertTrue(HolidaySchedule.migrateLegacyTheme(defaults: defaults))
+        XCTAssertEqual(AppTheme.load(from: defaults), .dark)
+        XCTAssertEqual(defaults.string(forKey: AppTheme.key), AppTheme.dark.rawValue)
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
+        XCTAssertEqual(defaults.integer(forKey: HolidayTheme.appliedYearKey(for: HolidayTheme.christmas.id)), 2026)
+        XCTAssertTrue(defaults.bool(forKey: HolidayTheme.autoAppliedKey))
+
+        // Migration is idempotent.
+        XCTAssertFalse(HolidaySchedule.migrateLegacyTheme(defaults: defaults))
+    }
+
+    func testLegacyChristmasMigrationFallbacksWhenSavedThemeMissing() {
+        defaults.set("christmas", forKey: AppTheme.key)
+        defaults.set(AppTheme.light.rawValue, forKey: ChristmasSchedule.lastNonHolidayThemeKey)
+
+        XCTAssertTrue(HolidaySchedule.migrateLegacyTheme(defaults: defaults))
+        XCTAssertEqual(AppTheme.load(from: defaults), .light)
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
+        XCTAssertFalse(defaults.bool(forKey: HolidayTheme.autoAppliedKey))
+
+        // Without either fallback, defaults to .system.
+        let suite2 = "ChristmasScheduleTests.\(UUID().uuidString)"
+        let defaults2 = UserDefaults(suiteName: suite2)!
+        defer { defaults2.removePersistentDomain(forName: suite2) }
+        defaults2.set("christmas", forKey: AppTheme.key)
+        XCTAssertTrue(HolidaySchedule.migrateLegacyTheme(defaults: defaults2))
+        XCTAssertEqual(AppTheme.load(from: defaults2), .system)
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults2), .christmas)
+    }
+
+    func testCLIOverrideAppThemeChristmasActivatesHolidayWithoutMutatingStorage() {
+        let std = UserDefaults.standard
+        let keptArgs = std.volatileDomain(forName: UserDefaults.argumentDomain)
+        let savedActive = std.object(forKey: HolidayTheme.activeKey)
+        let savedTheme = std.object(forKey: AppTheme.key)
+        defer {
+            std.setVolatileDomain(keptArgs, forName: UserDefaults.argumentDomain)
+            if let savedActive { std.set(savedActive, forKey: HolidayTheme.activeKey) }
+            else { std.removeObject(forKey: HolidayTheme.activeKey) }
+            if let savedTheme { std.set(savedTheme, forKey: AppTheme.key) }
+            else { std.removeObject(forKey: AppTheme.key) }
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+        }
+
+        std.removeObject(forKey: HolidayTheme.activeKey)
+        std.set(AppTheme.light.rawValue, forKey: AppTheme.key)
+        var args = keptArgs
+        args[AppTheme.key] = "christmas"
+        args.removeValue(forKey: HolidayTheme.activeKey)
+        std.setVolatileDomain(args, forName: UserDefaults.argumentDomain)
+
+        XCTAssertEqual(HolidaySchedule.loadActive(from: std), .christmas)
+        XCTAssertFalse(HolidaySchedule.migrateLegacyTheme(defaults: std))
+        XCTAssertNil(std.object(forKey: HolidayTheme.activeKey))
     }
 
     func testWindowBoundaries() {
-        XCTAssertFalse(ChristmasSchedule.isWindow(now: date(2026, 12, 24, 23, 59, 59), calendar: calendar))
-        XCTAssertFalse(ChristmasSchedule.isWindow(now: date(2026, 12, 25, 0, 0, 0), calendar: calendar))
-        XCTAssertFalse(ChristmasSchedule.isWindow(now: date(2026, 12, 25, 7, 59, 59), calendar: calendar))
-        XCTAssertTrue(ChristmasSchedule.isWindow(now: date(2026, 12, 25, 8, 0, 0), calendar: calendar))
-        XCTAssertTrue(ChristmasSchedule.isWindow(now: date(2026, 12, 25, 12, 30, 0), calendar: calendar))
-        XCTAssertTrue(ChristmasSchedule.isWindow(now: date(2026, 12, 25, 23, 59, 59), calendar: calendar))
-        XCTAssertFalse(ChristmasSchedule.isWindow(now: date(2026, 12, 26, 0, 0, 0), calendar: calendar))
-        XCTAssertFalse(ChristmasSchedule.isWindow(now: date(2027, 1, 1, 10, 0, 0), calendar: calendar))
+        XCTAssertNil(HolidaySchedule.activeHoliday(at: date(2026, 12, 24, 23, 59, 59), calendar: calendar))
+        XCTAssertNil(HolidaySchedule.activeHoliday(at: date(2026, 12, 25, 0, 0, 0), calendar: calendar))
+        XCTAssertNil(HolidaySchedule.activeHoliday(at: date(2026, 12, 25, 7, 59, 59), calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.activeHoliday(at: date(2026, 12, 25, 8, 0, 0), calendar: calendar), .christmas)
+        XCTAssertEqual(HolidaySchedule.activeHoliday(at: date(2026, 12, 25, 12, 30, 0), calendar: calendar), .christmas)
+        XCTAssertEqual(HolidaySchedule.activeHoliday(at: date(2026, 12, 25, 23, 59, 59), calendar: calendar), .christmas)
+        XCTAssertNil(HolidaySchedule.activeHoliday(at: date(2026, 12, 26, 0, 0, 0), calendar: calendar))
+        XCTAssertNil(HolidaySchedule.activeHoliday(at: date(2027, 1, 1, 10, 0, 0), calendar: calendar))
     }
 
-    func testAutoEntersOnDec25AndRestoresOnDec26() {
+    func testAutoEntersOnDec25AndExitsOnDec26WithoutDisturbingAppearanceOrPalettes() {
         defaults.set(AppTheme.dark.rawValue, forKey: AppTheme.key)
+        PaletteStore.setLightID(.warmPaper, defaults: defaults)
+        PaletteStore.setDarkID(.midnightSlate, defaults: defaults)
 
         // Before 08:00: no change.
-        XCTAssertFalse(ChristmasSchedule.reconcile(now: date(2026, 12, 25, 7, 59, 59), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .dark)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 25, 7, 59, 59), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .none)
 
-        // At 08:00: switches to Christmas, remembers Dark, marks 2026.
-        XCTAssertTrue(ChristmasSchedule.reconcile(now: date(2026, 12, 25, 8, 0, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .christmas)
-        XCTAssertEqual(defaults.integer(forKey: ChristmasSchedule.appliedYearKey), 2026)
-        XCTAssertEqual(defaults.string(forKey: ChristmasSchedule.savedThemeKey), AppTheme.dark.rawValue)
+        // At 08:00: auto-enables Christmas; AppTheme and Light/Dark palettes are untouched.
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2026, 12, 25, 8, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
+        XCTAssertEqual(AppTheme.load(from: defaults), .dark)
+        XCTAssertEqual(PaletteStore.loadLightID(from: defaults), .warmPaper)
+        XCTAssertEqual(PaletteStore.loadDarkID(from: defaults), .midnightSlate)
 
         // Repeated checks on Dec 25 are idempotent.
-        XCTAssertFalse(ChristmasSchedule.reconcile(now: date(2026, 12, 25, 14, 0, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .christmas)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 25, 14, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
 
-        // At Dec 26 00:00: restores Dark and clears savedTheme.
-        XCTAssertTrue(ChristmasSchedule.reconcile(now: date(2026, 12, 26, 0, 0, 0), defaults: defaults, calendar: calendar))
+        // At Dec 26 00:00: resets holiday.active to .none, leaving AppTheme & palettes intact.
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2026, 12, 26, 0, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .none)
         XCTAssertEqual(AppTheme.load(from: defaults), .dark)
-        XCTAssertNil(defaults.string(forKey: ChristmasSchedule.savedThemeKey))
+        XCTAssertEqual(PaletteStore.loadLightID(from: defaults), .warmPaper)
+        XCTAssertEqual(PaletteStore.loadDarkID(from: defaults), .midnightSlate)
 
-        // Repeated checks after restoration are idempotent.
-        XCTAssertFalse(ChristmasSchedule.reconcile(now: date(2026, 12, 26, 9, 0, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .dark)
+        // Repeated checks after exit are idempotent.
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 26, 9, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .none)
     }
 
-    func testManualOverrideDuringChristmasIsRespected() {
-        defaults.set(AppTheme.system.rawValue, forKey: AppTheme.key)
-        XCTAssertTrue(ChristmasSchedule.reconcile(now: date(2026, 12, 25, 8, 5, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .christmas)
+    func testManualDismissalDuringHolidayStaysOffThatYear() {
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2026, 12, 25, 8, 5, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
 
-        // User switches back to Light at 09:00.
-        ChristmasSchedule.userChose(.light, now: date(2026, 12, 25, 9, 0, 0), defaults: defaults, calendar: calendar)
-        XCTAssertEqual(AppTheme.load(from: defaults), .light)
-        XCTAssertNil(defaults.string(forKey: ChristmasSchedule.savedThemeKey))
-        XCTAssertEqual(defaults.string(forKey: ChristmasSchedule.lastNonHolidayThemeKey), AppTheme.light.rawValue)
-        XCTAssertEqual(defaults.integer(forKey: ChristmasSchedule.appliedYearKey), 2026)
+        HolidaySchedule.userChose(.none, now: date(2026, 12, 25, 9, 0, 0), defaults: defaults, calendar: calendar)
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .none)
 
-        // Auto-switch does NOT override the user's choice later on Dec 25.
-        XCTAssertFalse(ChristmasSchedule.reconcile(now: date(2026, 12, 25, 18, 0, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .light)
+        // Reconcile later on Dec 25 does NOT re-enable Christmas in 2026.
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 25, 18, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .none)
 
-        // Dec 26 does not disturb the user's chosen Light theme.
-        XCTAssertFalse(ChristmasSchedule.reconcile(now: date(2026, 12, 26, 0, 1, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .light)
-
-        // Next Christmas (2027) auto-switches again, saving Light.
-        XCTAssertTrue(ChristmasSchedule.reconcile(now: date(2027, 12, 25, 8, 0, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .christmas)
-        XCTAssertEqual(defaults.string(forKey: ChristmasSchedule.savedThemeKey), AppTheme.light.rawValue)
+        // Next Christmas (2027) auto-enables again.
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2027, 12, 25, 8, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
     }
 
-    func testManualOptOutBeforeReconcileOnDec25PreventsAutoSwitch() {
-        // User launches/switches to Dark on Dec 25 at 08:05 before reconcile runs.
-        ChristmasSchedule.userChose(.dark, now: date(2026, 12, 25, 8, 5, 0), defaults: defaults, calendar: calendar)
-        XCTAssertFalse(ChristmasSchedule.reconcile(now: date(2026, 12, 25, 8, 6, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .dark)
+    func testManualOutOfSeasonHolidayIsPreservedAcrossReconcile() {
+        // User manually enables Christmas in June.
+        HolidaySchedule.userChose(.christmas, now: date(2026, 6, 15, 12, 0, 0), defaults: defaults, calendar: calendar)
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
+
+        // Reconcile outside Dec 25 MUST NOT clear a manual choice.
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 6, 16, 9, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
+
+        // Even after Dec 26, manual selection stays on until user turns it off.
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 26, 1, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
     }
 
-    func testManualChristmasBeforeHolidayRestoresLastNonHolidayThemeOnDec26() {
-        defaults.set(AppTheme.dark.rawValue, forKey: AppTheme.key)
-
-        // User previews Christmas early on Dec 24.
-        ChristmasSchedule.userChose(.christmas, now: date(2026, 12, 24, 20, 0, 0), defaults: defaults, calendar: calendar)
-        XCTAssertEqual(AppTheme.load(from: defaults), .christmas)
-        XCTAssertEqual(defaults.string(forKey: ChristmasSchedule.lastNonHolidayThemeKey), AppTheme.dark.rawValue)
-        XCTAssertFalse(ChristmasSchedule.reconcile(now: date(2026, 12, 24, 21, 0, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .christmas)
-
-        // Entering the Dec 25 window records savedTheme = dark without double-notifying.
-        XCTAssertFalse(ChristmasSchedule.reconcile(now: date(2026, 12, 25, 8, 0, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(defaults.string(forKey: ChristmasSchedule.savedThemeKey), AppTheme.dark.rawValue)
-        XCTAssertEqual(defaults.integer(forKey: ChristmasSchedule.appliedYearKey), 2026)
-
-        // Dec 26 restores Dark cleanly.
-        XCTAssertTrue(ChristmasSchedule.reconcile(now: date(2026, 12, 26, 0, 0, 0), defaults: defaults, calendar: calendar))
-        XCTAssertEqual(AppTheme.load(from: defaults), .dark)
+    func testAutoDisabledSkipsAutoEnableOnDec25() {
+        HolidaySchedule.setAutoEnabled(false, defaults: defaults)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 25, 8, 5, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .none)
     }
 
     func testNextBoundaryProgression() {
         XCTAssertEqual(
-            ChristmasSchedule.nextBoundary(after: date(2026, 1, 1, 0, 0, 0), calendar: calendar),
+            HolidaySchedule.nextBoundary(after: date(2026, 1, 1, 0, 0, 0), calendar: calendar),
             date(2026, 12, 25, 8, 0, 0)
         )
         XCTAssertEqual(
-            ChristmasSchedule.nextBoundary(after: date(2026, 12, 25, 7, 59, 59), calendar: calendar),
+            HolidaySchedule.nextBoundary(after: date(2026, 12, 25, 7, 59, 59), calendar: calendar),
             date(2026, 12, 25, 8, 0, 0)
         )
         XCTAssertEqual(
-            ChristmasSchedule.nextBoundary(after: date(2026, 12, 25, 8, 0, 0), calendar: calendar),
+            HolidaySchedule.nextBoundary(after: date(2026, 12, 25, 8, 0, 0), calendar: calendar),
             date(2026, 12, 26, 0, 0, 0)
         )
         XCTAssertEqual(
-            ChristmasSchedule.nextBoundary(after: date(2026, 12, 25, 23, 59, 59), calendar: calendar),
+            HolidaySchedule.nextBoundary(after: date(2026, 12, 25, 23, 59, 59), calendar: calendar),
             date(2026, 12, 26, 0, 0, 0)
         )
         XCTAssertEqual(
-            ChristmasSchedule.nextBoundary(after: date(2026, 12, 26, 0, 0, 0), calendar: calendar),
+            HolidaySchedule.nextBoundary(after: date(2026, 12, 26, 0, 0, 0), calendar: calendar),
             date(2027, 12, 25, 8, 0, 0)
         )
         XCTAssertEqual(
-            ChristmasSchedule.nextBoundary(after: date(2026, 12, 31, 23, 59, 59), calendar: calendar),
+            HolidaySchedule.nextBoundary(after: date(2026, 12, 31, 23, 59, 59), calendar: calendar),
             date(2027, 12, 25, 8, 0, 0)
         )
     }
@@ -165,43 +212,31 @@ final class ChristmasScheduleTests: XCTestCase {
             return AppTheme.load(from: store)
         }
 
-        defaults.set(AppTheme.christmas.rawValue, forKey: AppTheme.key)
-        XCTAssertEqual(cache.value, .christmas)
+        defaults.set(AppTheme.light.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(cache.value, .light)
         XCTAssertEqual(loads, 1)
 
-        // Second read hits in-memory cache without re-reading UserDefaults.
-        XCTAssertEqual(cache.value, .christmas)
+        XCTAssertEqual(cache.value, .light)
         XCTAssertEqual(loads, 1)
 
-        // Mutating UserDefaults without notification still returns cached value until invalidated.
         defaults.set(AppTheme.dark.rawValue, forKey: AppTheme.key)
-        XCTAssertEqual(cache.value, .christmas)
+        XCTAssertEqual(cache.value, .light)
         XCTAssertEqual(loads, 1)
 
-        // UserDefaults.didChangeNotification invalidates cache.
         center.post(name: UserDefaults.didChangeNotification, object: defaults)
         XCTAssertEqual(cache.value, .dark)
         XCTAssertEqual(loads, 2)
-        XCTAssertEqual(cache.value, .dark)
-        XCTAssertEqual(loads, 2)
 
-        // AppTheme.changed invalidates cache.
-        defaults.set(AppTheme.light.rawValue, forKey: AppTheme.key)
+        defaults.set(AppTheme.system.rawValue, forKey: AppTheme.key)
         center.post(name: AppTheme.changed, object: nil)
-        XCTAssertEqual(cache.value, .light)
+        XCTAssertEqual(cache.value, .system)
         XCTAssertEqual(loads, 3)
 
-        // Legacy pagesFollowSystem == false fallback when appTheme is unset.
         defaults.removeObject(forKey: AppTheme.key)
         defaults.set(false, forKey: MainPage.followSystemKey)
         center.post(name: AppTheme.changed, object: nil)
         XCTAssertEqual(cache.value, .dark)
         XCTAssertEqual(loads, 4)
-
-        defaults.set(true, forKey: MainPage.followSystemKey)
-        center.post(name: UserDefaults.didChangeNotification, object: defaults)
-        XCTAssertEqual(cache.value, .system)
-        XCTAssertEqual(loads, 5)
     }
 
     func testAppThemeCurrentCacheAndLegacyFallback() {
@@ -216,12 +251,12 @@ final class ChristmasScheduleTests: XCTestCase {
             NotificationCenter.default.post(name: AppTheme.changed, object: nil)
         }
 
-        std.set(AppTheme.christmas.rawValue, forKey: AppTheme.key)
-        XCTAssertEqual(AppTheme.current, .christmas)
-        XCTAssertEqual(AppTheme.current, .christmas)
-
         std.set(AppTheme.light.rawValue, forKey: AppTheme.key)
         XCTAssertEqual(AppTheme.current, .light)
+        XCTAssertEqual(AppTheme.current, .light)
+
+        std.set(AppTheme.dark.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.current, .dark)
 
         std.removeObject(forKey: AppTheme.key)
         std.set(false, forKey: MainPage.followSystemKey)
@@ -242,52 +277,28 @@ final class ChristmasScheduleTests: XCTestCase {
         ))
 
         XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
-            previewOnly: true,
-            reduceMotion: false,
-            lowPowerMode: false,
-            onScreen: true,
-            windowVisible: true,
-            windowMiniaturized: false
+            previewOnly: true, reduceMotion: false, lowPowerMode: false,
+            onScreen: true, windowVisible: true, windowMiniaturized: false
         ))
         XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
-            previewOnly: false,
-            reduceMotion: true,
-            lowPowerMode: false,
-            onScreen: true,
-            windowVisible: true,
-            windowMiniaturized: false
+            previewOnly: false, reduceMotion: true, lowPowerMode: false,
+            onScreen: true, windowVisible: true, windowMiniaturized: false
         ))
         XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
-            previewOnly: false,
-            reduceMotion: false,
-            lowPowerMode: true,
-            onScreen: true,
-            windowVisible: true,
-            windowMiniaturized: false
+            previewOnly: false, reduceMotion: false, lowPowerMode: true,
+            onScreen: true, windowVisible: true, windowMiniaturized: false
         ))
         XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
-            previewOnly: false,
-            reduceMotion: false,
-            lowPowerMode: false,
-            onScreen: false,
-            windowVisible: true,
-            windowMiniaturized: false
+            previewOnly: false, reduceMotion: false, lowPowerMode: false,
+            onScreen: false, windowVisible: true, windowMiniaturized: false
         ))
         XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
-            previewOnly: false,
-            reduceMotion: false,
-            lowPowerMode: false,
-            onScreen: true,
-            windowVisible: false,
-            windowMiniaturized: false
+            previewOnly: false, reduceMotion: false, lowPowerMode: false,
+            onScreen: true, windowVisible: false, windowMiniaturized: false
         ))
         XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
-            previewOnly: false,
-            reduceMotion: false,
-            lowPowerMode: false,
-            onScreen: true,
-            windowVisible: true,
-            windowMiniaturized: true
+            previewOnly: false, reduceMotion: false, lowPowerMode: false,
+            onScreen: true, windowVisible: true, windowMiniaturized: true
         ))
     }
 }

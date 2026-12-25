@@ -19,28 +19,46 @@ extension View {
 
 private struct FollowsWindow: ViewModifier {
     @State private var seen = true
-    /// The look (docs/ui-v0.md §8) and theme (`System` / `Light` / `Dark` / `Christmas`): every root hands them down,
-    /// and is built afresh when either changes, so that shared marks, buttons, labels, and colours redraw at once.
+    @State private var paletteBump = 0
+    /// The look (docs/ui-v0.md §8) and appearance (`System` / `Light` / `Dark`): every root hands them down,
+    /// rebuilding on structural look/appearance switches while propagating live palette & holiday updates smoothly
+    /// without dismissing open sheets or settings subpages.
     @AppStorage(InterfaceLook.key) private var appearance = InterfaceLook.classic.rawValue
     @AppStorage(AppTheme.key) private var themeRaw = ""
+    @AppStorage(LightPaletteID.key) private var lightPalette = LightPaletteID.default.rawValue
+    @AppStorage(DarkPaletteID.key) private var darkPalette = DarkPaletteID.default.rawValue
+    @AppStorage(CustomPalette.lightKey) private var customLight = ""
+    @AppStorage(CustomPalette.darkKey) private var customDark = ""
+    @AppStorage(HolidayTheme.activeKey) private var holidayRaw = HolidayTheme.none.rawValue
+    @AppStorage(HolidayTheme.decorationsOnlyKey) private var decorationsOnly = false
 
     func body(content: Content) -> some View {
         let look = InterfaceLook.load(appearance)
         let theme = AppTheme.load(themeRaw.isEmpty ? nil : themeRaw)
+        let holiday = HolidaySchedule.loadActive()
+        let stamp = "\(lightPalette)|\(darkPalette)|\(customLight)|\(customDark)|\(holidayRaw)|\(holiday.rawValue)|\(decorationsOnly ? 1 : 0)|\(paletteBump)"
         content
             .environment(\.onScreen, seen)
             .environment(\.interfaceLook, look)
             .environment(\.appTheme, theme)
+            .environment(\.holidayTheme, holiday)
+            .environment(\.paletteStamp, stamp)
             .id("\(look.rawValue)|\(theme.rawValue)")
             .background(SeenProbe { seen = $0 })
+            .onReceive(NotificationCenter.default.publisher(for: PaletteStore.changed)) { _ in paletteBump &+= 1 }
+            .onReceive(NotificationCenter.default.publisher(for: HolidayTheme.changed)) { _ in paletteBump &+= 1 }
     }
 }
 
 extension EnvironmentValues {
     /// The interface's look, pixel or classic (docs/ui-v0.md §8), from the window's root (`followsWindow()`).
     @Entry var interfaceLook = InterfaceLook.classic
-    /// The app-wide colour theme (`System` / `Light` / `Dark` / `Christmas`), from the window's root (`followsWindow()`).
+    /// The app-wide brightness preference (`System` / `Light` / `Dark`), from the window's root (`followsWindow()`).
     @Entry var appTheme = AppTheme.system
+    /// Active seasonal holiday theme (`Off` / `Christmas`), independent of brightness and user palettes (`#5564`).
+    @Entry var holidayTheme = HolidayTheme.none
+    /// Lightweight stamp updated whenever Light/Dark palette or holiday state changes, triggering dynamic color redraws.
+    @Entry var paletteStamp = ""
 }
 
 /// An empty view in the wrapped view's place that reports when it starts or stops being seen.

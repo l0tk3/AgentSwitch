@@ -128,7 +128,14 @@ extension EnvironmentValues {
 @MainActor
 @Observable
 final class SettingsNavigation {
+    enum AppearanceSubpage: Equatable {
+        case root
+        case holidays
+    }
+
     var tab: SettingsTab = .general
+    /// Subpage inside Settings › Appearance (`root` or `Holiday Themes`).
+    var appearanceSubpage: AppearanceSubpage = .root
     /// Where in Agents one is, and of which node.
     let agents = AgentSettingsState()
     /// Which node Settings › Dispatch is showing (`nil`: this Mac).
@@ -143,9 +150,10 @@ final class SettingsNavigation {
         self.wizardStore = wizardStore
     }
 
-    /// A page from its beginning: Agents opens on the list of them, also when it is the page shown.
+    /// A page from its beginning: Agents and Appearance reset to their roots when selected.
     func select(_ next: SettingsTab) {
         if next == .agents, agents.place != .list { agents.go(.list) }
+        if next == .appearance, appearanceSubpage != .root { appearanceSubpage = .root }
         if next != tab { tab = next }
     }
 
@@ -162,8 +170,12 @@ final class SettingsNavigation {
         select(.desk)
     }
 
-    /// The header's words: the page's name, or where in Agents one is.
-    var title: String { tab == .agents ? agents.title : tab.title }
+    /// The header's words: the page's name, or the active drill-in subpage.
+    var title: String {
+        if tab == .agents { return agents.title }
+        if tab == .appearance, appearanceSubpage == .holidays { return "Holiday Themes" }
+        return tab.title
+    }
 
     func openWizard(at step: SetupStep = .executors) { wizardStep = step }
 
@@ -308,10 +320,12 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(SettingsNavigation.self) private var navigation
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.holidayTheme) private var holidayTheme
+    @Environment(\.paletteStamp) private var paletteStamp
     @State private var pixelBar = SettingsPixelBar()
 
     var body: some View {
+        let _ = paletteStamp
         Group {
             if look.isClassic {
                 classicBody
@@ -345,7 +359,7 @@ struct SettingsView: View {
             .toolbar(removing: .sidebarToggle)
         } detail: {
             VStack(spacing: 0) {
-                if appTheme.isChristmas {
+                if holidayTheme.isChristmas {
                     ChristmasFairyLightsStrip()
                         .background(ChristmasWinterSky(height: 18))
                 }
@@ -353,7 +367,7 @@ struct SettingsView: View {
                 page(navigation.tab)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .top) {
-                        if appTheme.isChristmas {
+                        if holidayTheme.isChristmas {
                             ChristmasSnowfallBand(height: 36, density: 20)
                         }
                     }
@@ -379,6 +393,10 @@ struct SettingsView: View {
                             PixelSettingsBackButton(title: back) { navigation.agents.back() }
                             Text("/").foregroundStyle(Look.faint)
                         }
+                        if navigation.tab == .appearance, navigation.appearanceSubpage == .holidays {
+                            PixelSettingsBackButton(title: "Appearance") { navigation.appearanceSubpage = .root }
+                            Text("/").foregroundStyle(Look.faint)
+                        }
                         Text(navigation.title)
                             .foregroundStyle(Look.ink)
                             .lineLimit(1).truncationMode(.middle)
@@ -402,9 +420,9 @@ struct SettingsView: View {
                 }
                 .frame(height: 44)
                 .background(alignment: .top) {
-                    if appTheme.isChristmas { ChristmasWinterSky(height: 44) }
+                    if holidayTheme.isChristmas { ChristmasWinterSky(height: 44) }
                 }
-                if appTheme.isChristmas {
+                if holidayTheme.isChristmas {
                     ChristmasFairyLightsStrip()
                 }
                 HairRule(color: Look.line)
@@ -413,7 +431,7 @@ struct SettingsView: View {
                     .id(navigation.tab)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(alignment: .top) {
-                        if appTheme.isChristmas { ChristmasSnowfallBand(height: 72, density: 22) }
+                        if holidayTheme.isChristmas { ChristmasSnowfallBand(height: 72, density: 22) }
                     }
             }
             .background(Look.ground)

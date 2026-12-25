@@ -51,12 +51,12 @@ public enum MainPage: String, CaseIterable, Sendable {
     /// dimmed in place elsewhere.
     public var hasList: Bool { self == .terminals || self == .browser }
 
-    /// The pages drawn dark whatever the system's look. Under `Theme: Dark`, every page stays dark; under `System`,
-    /// `Light`, or `Christmas`, non-terminal pages follow the theme while a raw terminal pane keeps its own dark canvas.
+    /// The pages drawn dark whatever the system's look. Under `Appearance: Dark`, every page stays dark; under `System`
+    /// or `Light`, non-terminal pages follow the appearance while a raw terminal pane keeps its own dark canvas.
     public var alwaysDark: Bool {
         switch AppTheme.current {
         case .dark: return true
-        case .light, .system, .christmas: return self == .terminals
+        case .light, .system: return self == .terminals
         }
     }
 
@@ -75,10 +75,10 @@ public enum MainPage: String, CaseIterable, Sendable {
     }
 }
 
-/// App-wide colour scheme preference (`Theme: System / Light / Dark / Christmas` in Settings › Appearance).
-/// Migrates transparently from legacy `pagesFollowSystem` (`false` → `.dark`, `true`/unset → `.system`).
+/// App-wide brightness preference (`Appearance: System / Light / Dark` in Settings › Appearance).
+/// Migrates transparently from legacy `pagesFollowSystem` (`false` → `.dark`) and legacy `appTheme == "christmas"`.
 public enum AppTheme: String, CaseIterable, Sendable {
-    case system, light, dark, christmas
+    case system, light, dark
 
     public static let key = "appTheme"
     public static let changed = Notification.Name("AgentSwitchAppThemeChanged")
@@ -88,14 +88,20 @@ public enum AppTheme: String, CaseIterable, Sendable {
         case .system: return "System"
         case .light: return "Light"
         case .dark: return "Dark"
-        case .christmas: return "Christmas"
         }
     }
 
-    public var isChristmas: Bool { self == .christmas }
-
     public static func load(_ raw: String?, defaults: UserDefaults = .standard) -> AppTheme {
-        if let raw, let theme = AppTheme(rawValue: raw) { return theme }
+        if let raw {
+            if let theme = AppTheme(rawValue: raw) { return theme }
+            if raw == HolidayTheme.christmas.rawValue {
+                for fallbackKey in [ChristmasSchedule.savedThemeKey, ChristmasSchedule.lastNonHolidayThemeKey] {
+                    if let saved = defaults.string(forKey: fallbackKey), let restored = AppTheme(rawValue: saved) {
+                        return restored
+                    }
+                }
+            }
+        }
         if let follow = defaults.object(forKey: MainPage.followSystemKey) as? Bool, !follow { return .dark }
         return .system
     }
@@ -108,7 +114,7 @@ public enum AppTheme: String, CaseIterable, Sendable {
 }
 
 /// `AppTheme.current`, cached in memory so dynamic `NSColor` draws do not read `UserDefaults` on every frame.
-/// Mirrors `LookCache` and invalidates on both `UserDefaults.didChangeNotification` and `AppTheme.changed`.
+/// Mirrors `LookCache` and invalidates on `UserDefaults.didChangeNotification`, `AppTheme.changed`, and `HolidayTheme.changed`.
 final class ThemeCache: @unchecked Sendable {
     static let shared = ThemeCache()
     private let lock = NSLock()
@@ -131,6 +137,9 @@ final class ThemeCache: @unchecked Sendable {
                 self?.forget()
             },
             center.addObserver(forName: AppTheme.changed, object: nil, queue: nil) { [weak self] _ in
+                self?.forget()
+            },
+            center.addObserver(forName: HolidayTheme.changed, object: nil, queue: nil) { [weak self] _ in
                 self?.forget()
             },
         ]

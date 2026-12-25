@@ -1208,11 +1208,11 @@ private struct ChristmasSnowdriftModifier: ViewModifier {
     let radius: CGFloat
     let compact: Bool
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.holidayTheme) private var holidayTheme
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .top) {
-            if look.isClassic, appTheme.isChristmas {
+            if look.isClassic, holidayTheme.isChristmas {
                 ChristmasSnowdriftCap(compact: compact)
                     .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                     .allowsHitTesting(false)

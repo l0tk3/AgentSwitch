@@ -13,7 +13,7 @@ struct TerminalRecordPane: View {
     let model: TerminalsModel
     let focused: Bool
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.holidayTheme) private var holidayTheme
     @State private var changes: ChangesRequest?
     /// The reader is at the record's end (`RecordEnd`): `↓ Latest` is away.
     @State private var atEnd = true
@@ -233,7 +233,7 @@ struct TerminalRecordPane: View {
         .background {
             ZStack(alignment: .top) {
                 Look.ground
-                if appTheme.isChristmas { ChristmasSnowfallBand(height: 96, density: 28) }
+                if holidayTheme.isChristmas { ChristmasSnowfallBand(height: 96, density: 28) }
             }
         }
         // Files dropped anywhere on the record are the reply's (on a terminal's screen they are typed at once).

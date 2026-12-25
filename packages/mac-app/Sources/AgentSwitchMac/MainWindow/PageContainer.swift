@@ -57,19 +57,10 @@ extension MainPage {
 }
 
 extension NSColor {
-    /// The Dispatch page's ground (ui-v0 §7.3): black, or the warm paper of the light look. In the classic look the
-    /// content's ground is the window's (§8.1, 2026-11-26): white, or a near black beside the terminal's own; the
-    /// bar, the rail and the status bar are drawn on it, the side columns float over it as cards.
-    static let dispatchGround = NSColor.dynamic(light: 0xFAF9F6, dark: 0x000000, classicLight: 0xFFFFFF, classicDark: 0x0D0E10,
-                                                christmasLight: 0xF3F7FB, christmasDark: 0x050907, christmasClassicLight: 0xF5F8FC, christmasClassicDark: 0x0B110E,
-                                                name: "AgentSwitchDispatchGround")
-    /// The Terminals page's window ground: pure black in dark mode (seamless with the terminal canvas), and
-    /// `dispatchGround` in light mode so chrome/sidebar stay light without flashing between raw terminal and Simple View.
-    static let terminalWindowGround = NSColor.dynamic(light: 0xFAF9F6, dark: 0x000000, classicLight: 0xFFFFFF, classicDark: 0x000000,
-                                                      christmasLight: 0xF3F7FB, christmasDark: 0x000000, christmasClassicLight: 0xF5F8FC, christmasClassicDark: 0x000000,
-                                                      name: "AgentSwitchTerminalWindowGround")
+    /// The Dispatch/Channels/Browser/Clash page ground, resolved via `PaletteCache`.
+    static let dispatchGround = NSColor.palette(\.ground, name: "AgentSwitchDispatchGround")
+    /// The Terminals page window ground: pure black in dark mode (seamless with raw terminal canvas), and `ground` in light mode.
+    static let terminalWindowGround = NSColor.palette(\.terminalGround, name: "AgentSwitchTerminalWindowGround")
     /// The bar's edge (`--ink4`); in the classic look the faint line inside the content.
-    static let barEdge = NSColor.dynamic(light: 0xDCD8CF, dark: 0x262524, classicLight: 0xDFE2E8, classicDark: 0x26272C,
-                                         christmasLight: 0xC7D4E3, christmasDark: 0x24352B, christmasClassicLight: 0xCFDCE9, christmasClassicDark: 0x25342C,
-                                         name: "AgentSwitchBarEdge")
+    static let barEdge = NSColor.palette(\.line, name: "AgentSwitchBarEdge")
 }
