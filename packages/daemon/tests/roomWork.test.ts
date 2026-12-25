@@ -214,6 +214,78 @@ describe("the room's work: topics with a status (user #837; the task list of bef
     expect(again.get(room.id).topics[three.topic!]!.closed).toMatchObject({ text: "shipped" });
   });
 
+  it("refuses over-long session topic openings before saving, never lies when muted, and never impersonates You in giveTopics (#5605, #5607, #5611)", async () => {
+    const { home, store, room, say } = made();
+    const longDetail = "查".repeat(900);
+
+    // 1. Session `room_topics open` over 800 chars fails fast with actionable error and creates NO orphan task.
+    const refused = await say("api", "room_topics", { action: "open", title: "排查 CPU", detail: longDetail, owner: "ui" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(/Too long for a topic opening message \(\d+ characters; at most 800\)/);
+    expect(refused.text).toContain(store.folder(room.id));
+    expect(store.get(room.id).tasks).toHaveLength(0);
+    expect(store.messages(room.id)).toHaveLength(0);
+
+    // 2. The user (`you`) is not limited to 800 chars when creating a task with long detail.
+    const byUser = store.addTask(room.id, "you", { title: "用户长任务", detail: longDetail, owner: "ui" });
+    expect(byUser.topic).toBeDefined();
+    expect(store.messages(room.id).find((m) => m.seq === byUser.topic)?.from).toBe("you");
+
+    // 3. A muted session opening a task gets an honest response (never claims `@owner was told in it`).
+    store.setMuted(room.id, "you", "api", true);
+    const mutedRes = await say("api", "room_topics", { action: "open", title: "禁言任务", owner: "ui" });
+    expect(mutedRes.isError).toBeUndefined();
+    expect(mutedRes.text).not.toContain("was told in it");
+    expect(mutedRes.text).toContain("NOT woken automatically");
+    const mutedTask = store.get(room.id).tasks.find((t) => t.title === "禁言任务")!;
+    expect(mutedTask.topic).toBeUndefined();
+
+    // 4. Legacy topicless tasks (over-long detail, renamed author, departed author, or muted author) are backfilled
+    // under their real creator handle with overflow saved to a shared-folder `.md` file — NEVER as `from: "you"`.
+    store.setMuted(room.id, "you", "api", false);
+    store.rename(room.id, "you", "api", "api-v2");
+    store.unseat(room.id, "ui");
+    const now = store.get(room.id);
+    const at = Date.now();
+    (store as any).save({
+      ...now,
+      lastTask: 12,
+      tasks: [
+        ...now.tasks,
+        { n: 10, title: "排查当前 Mac CPU 负载与发热原因", detail: longDetail, state: "todo", by: "api", createdAt: at, updatedAt: at },
+        { n: 11, title: "离座成员遗留长任务", detail: longDetail, state: "done", note: "已完成", by: "ui", createdAt: at, updatedAt: at },
+      ],
+    });
+    const again = new RoomStore(home);
+    // Backfills mutedTask (by "api" -> "api-v2"), T10 (by "api" -> "api-v2", >800 chars), and T11 (by departed "ui", >800 chars).
+    expect(again.giveTopics()).toBe(3);
+    expect(again.giveTopics()).toBe(0);
+
+    const tMuted = again.get(room.id).tasks.find((t) => t.title === "禁言任务")!;
+    const t10 = again.get(room.id).tasks.find((t) => t.n === 10)!;
+    const t11 = again.get(room.id).tasks.find((t) => t.n === 11)!;
+    const mMuted = again.messages(room.id).find((m) => m.seq === tMuted.topic)!;
+    const m10 = again.messages(room.id).find((m) => m.seq === t10.topic)!;
+    const m11 = again.messages(room.id).find((m) => m.seq === t11.topic)!;
+
+    expect(mMuted.from).toBe("api-v2");
+    expect(m10.from).toBe("api-v2");
+    expect(m10.to).toEqual([]);
+    expect([...m10.text].length).toBeLessThanOrEqual(800);
+    expect(m10.files).toHaveLength(1);
+    expect(readFileSync(m10.files![0]!, "utf8")).toContain(longDetail);
+
+    expect(m11.from).toBe("ui");
+    expect(m11.to).toEqual([]);
+    expect([...m11.text].length).toBeLessThanOrEqual(800);
+    expect(m11.files).toHaveLength(1);
+    expect(readFileSync(m11.files![0]!, "utf8")).toContain("离座成员遗留长任务");
+    expect(again.get(room.id).topics[t11.topic!]!.closed).toMatchObject({ by: "ui", text: "已完成" });
+
+    // Public `post()` still enforces departed/muted guards.
+    expect(() => again.post(room.id, { from: "ui", text: "still gone" })).toThrow(/已经离开房间/);
+  });
+
   it("is the user's to change from the screens, survives a restart, and frees what a leaving member was doing", async () => {
     const { home, store, room, call, say } = made();
     const added = await call("POST", `/rooms/${room.id}/tasks`, { title: "Write the tests", owner: "api" });

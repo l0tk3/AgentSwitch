@@ -88,7 +88,7 @@ const TOOLS: readonly KitTool[] = [
   },
   {
     name: "room_topics",
-    description: "The work of the room: topics with a status (to do, doing, blocked, done) and an owner. No action: the list, then the other topics and reply chains. `open` (title, detail, owner): a new topic with a status. `track` n: give topic #n one. `show` n: it, its latest messages, files in change. `take` before you start; `block` + note when stuck (asker and user are told); `done` + note (the result in a line: names, file:line, the check run) closes it; `release`; `edit`; `untrack`: no status any more. n is the topic's #. An owner is told by itself: don't post it again.",
+    description: `The work of the room: topics with a status (to do, doing, blocked, done) and an owner. No action: the list, then the other topics and reply chains. \`open\` (title, detail, owner): a new topic with a status (keep title + detail ≤ ${MAX_SESSION_TEXT} chars; longer specs → shared folder file). \`track\` n: give topic #n one. \`show\` n: it, its latest messages, files in change. \`take\` before you start; \`block\` + note when stuck (asker and user are told); \`done\` + note (the result in a line: names, file:line, the check run) closes it; \`release\`; \`edit\`; \`untrack\`: no status any more. n is the topic's #. An owner is told by itself: don't post it again.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -917,7 +917,10 @@ export class RoomKit {
         const owner = str(args.owner), detail = str(args.detail), title = typeof args.title === "string" ? args.title : "";
         if (action === "track" && n === undefined) throw new RoomError(400, "room_topics track needs `n`, the topic's number (12 for #12).");
         const task = store.addTask(room.id, seat.handle, { title, ...(detail ? { detail } : {}), ...(owner ? { owner } : {}), ...(action === "track" && n !== undefined ? { topic: n } : {}) });
-        return told(`${action === "track" ? "Tracked" : "Opened"}: ${line(task, store.get(room.id).tasks)}${task.owner && task.owner !== seat.handle ? `\n@${task.owner} was told in it.` : ""}${task.topic === undefined ? "" : `\nTalk in it: room_post { topic: ${task.topic} }. Its changes are noted there; done, it closes with your note.`}`);
+        const toldOwner = task.owner && task.owner !== seat.handle
+          ? (task.topic !== undefined ? `\n@${task.owner} was told in it.` : `\nNote: topic message was not posted (e.g. you are muted), so @${task.owner} was NOT woken automatically.`)
+          : "";
+        return told(`${action === "track" ? "Tracked" : "Opened"}: ${line(task, store.get(room.id).tasks)}${toldOwner}${task.topic === undefined ? "" : `\nTalk in it: room_post { topic: ${task.topic} }. Its changes are noted there; done, it closes with your note.`}`);
       }
       case "take": {
         const before = store.get(room.id).tasks;

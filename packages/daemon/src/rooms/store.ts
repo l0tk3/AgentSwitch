@@ -1334,14 +1334,20 @@ export class RoomStore {
     const detail = (o.detail ?? "").replace(/\r\n?/g, "\n").trim().slice(0, MAX_DETAIL);
     const after = [...new Set(o.after ?? [])].filter((n) => room.tasks.some((t) => t.n === n));
     const owner = o.owner === undefined ? undefined : this.member(room, o.owner.replace(/^@/, "").toLowerCase()).handle;
+    const whom = owner && owner !== seat.handle ? [owner] : [];
+    const opening = `${whom.map((h) => `@${h} `).join("")}${title}${detail ? `\n\n${detail}` : ""}`.trim();
+    // Reject over-long session topic openings BEFORE saving so agents see the limit immediately instead of silently
+    // creating an orphan topicless task that startup backfill would later misattribute (#5605, #5607, #5611).
+    if (seat.kind === "session" && [...opening].length > MAX_SESSION_TEXT) {
+      throw new RoomError(400, `Too long for a topic opening message (${[...opening].length} characters; at most ${MAX_SESSION_TEXT}). Write the full spec into a file in the room's shared folder (${this.folder(id)}), then open the topic with a concise \`title\`/\`detail\` referencing that file path.`);
+    }
     const made: Task = { n: room.lastTask + 1, title, ...(detail ? { detail } : {}), state: "todo", ...(owner ? { owner } : {}), by: seat.handle, createdAt: this.now(), updatedAt: this.now(), ...(after.length ? { after } : {}) };
     this.save({ ...room, tasks: [...room.tasks, made], lastTask: made.n });
     // Its first message, which its talk hangs from (user #568, 任务即话题): what it is, and to whom it is given.
-    const whom = owner && owner !== seat.handle ? [owner] : [];
     let root: Message | null = null;
     try {
-      root = this.post(id, { from: seat.handle, text: `${whom.map((h) => `@${h} `).join("")}${title}${detail ? `\n\n${detail}` : ""}`, to: whom, expects: "none", task: made.n, quiet: true });
-    } catch { /* muted, or too long for a message: the list itself says it */ }
+      root = this.post(id, { from: seat.handle, text: opening, to: whom, expects: "none", task: made.n, quiet: true });
+    } catch { /* muted: the list itself says it */ }
     if (!root) return made;
     const task: Task = { ...made, topic: root.seq };
     const now = this.get(id);
@@ -1384,10 +1390,23 @@ export class RoomStore {
       const room = this.get(id);
       // Done before the user cleared the messages: its topic went with them, and is not to come back.
       for (const task of room.tasks.filter((t) => t.topic === undefined && !(t.state === "done" && t.createdAt <= (room.cleared?.at ?? -1)))) {
-        const text = `${task.title}${task.detail ? `\n\n${task.detail}` : ""}`;
-        const by = [...text].length <= MAX_SESSION_TEXT && room.seats.find((s) => s.handle === task.by && s.left === undefined && !s.muted) ? task.by : YOU;
+        const rawText = `${task.title}${task.detail ? `\n\n${task.detail}` : ""}`;
+        // Preserve the creator's seat handle (resolving renames, including departed or muted seats) so startup backfill
+        // never impersonates `You` when a legacy task had an over-long detail or its creator left (#5605, #5607).
+        const resolvedBy = handleIn(room, task.by);
+        const authorSeat = room.seats.find((s) => s.handle === resolvedBy);
+        const by = authorSeat ? authorSeat.handle : YOU;
         try {
-          const root = this.post(room.id, { from: by, text, expects: "none", task: task.n, quiet: true, nobody: true });
+          let text = rawText;
+          const files: string[] = [];
+          if (authorSeat?.kind === "session" && [...rawText].length > MAX_SESSION_TEXT) {
+            const saved = this.putFile(room.id, `task-T${task.n}.md`, Buffer.from(`${rawText}\n`, "utf8"));
+            files.push(saved.path);
+            const suffix = "…（全文见附件）";
+            const head = [...rawText].slice(0, MAX_SESSION_TEXT - [...suffix].length).join("").trimEnd();
+            text = `${head}${suffix}`;
+          }
+          const root = this.postMessage(room.id, { from: by, text, ...(files.length ? { files } : {}), expects: "none", task: task.n, quiet: true, nobody: true }, { allowInactive: Boolean(authorSeat) });
           const now = this.get(room.id);
           this.save({ ...now, tasks: now.tasks.map((t) => (t.n === task.n ? { ...t, topic: root.seq } : t)) });
           if (task.state === "done") this.closeTopic(room.id, root.seq, by, task.note ?? "完成");
@@ -1625,10 +1644,14 @@ export class RoomStore {
   }
 
   post(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly nobody?: true; readonly cid?: string }): Message {
+    return this.postMessage(id, o);
+  }
+
+  private postMessage(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly nobody?: true; readonly cid?: string }, internal?: { readonly allowInactive?: boolean }): Message {
     const room = this.get(id);
     const from = this.seatOf(room, o.from);
-    if (from.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
-    if (from.muted) throw new RoomError(403, `@${from.handle} is muted by @${from.muted.by}: it can not post until it is unmuted.`);
+    if (!internal?.allowInactive && from.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
+    if (!internal?.allowInactive && from.muted) throw new RoomError(403, `@${from.handle} is muted by @${from.muted.by}: it can not post until it is unmuted.`);
     const text = o.text.replace(/\r\n?/g, "\n").trim();
     // A picture alone says enough: words are needed only when nothing comes with them.
     if (!text && !(o.files ?? []).some((f) => f.trim())) throw new RoomError(400, "消息是空的");
