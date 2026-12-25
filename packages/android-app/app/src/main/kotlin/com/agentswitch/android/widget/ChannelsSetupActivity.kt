@@ -22,6 +22,7 @@ import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.FormPage
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
+import com.agentswitch.android.design.Palette
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.settings.ChoiceMark
@@ -45,11 +46,12 @@ class ChannelsSetupActivity : ComponentActivity() {
         val channels = ChannelsFeed.read(this)?.channels ?: emptyList()
         setContent {
             val dark = when (settings.theme) {
-                AppTheme.System, AppTheme.Christmas -> isSystemInDarkTheme()
+                AppTheme.System -> isSystemInDarkTheme()
                 AppTheme.Light -> false
                 AppTheme.Dark -> true
             }
-            AgentSwitchTheme(settings.look, dark = dark, christmas = settings.theme.isChristmas) {
+            val palette = Palette.fromTokens(settings.resolvedTokens(settings.look, dark))
+            AgentSwitchTheme(settings.look, dark = dark, christmas = settings.decorationsActive, palette = palette) {
                 var choice by remember { mutableStateOf(ChannelsFeed.choice(this, widget)) }
                 val chosen = remember { mutableStateListOf<String>().apply { addAll(ChannelsFeed.chosen(this@ChannelsSetupActivity, widget)) } }
                 FormPage(

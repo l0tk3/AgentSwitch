@@ -70,6 +70,9 @@ sealed class SettingsRoute(val key: String) {
     data class Session(val summary: SessionSummary) : SettingsRoute("settings/session/${summary.id}")
     data object RoomsOnMac : SettingsRoute("settings/roomsonmac")
     data object MacApp : SettingsRoute("settings/macapp")
+    data class PalettePicker(val dark: Boolean) : SettingsRoute("settings/palette/${if (dark) "dark" else "light"}")
+    data class CustomPaletteEditor(val dark: Boolean) : SettingsRoute("settings/palette/custom/${if (dark) "dark" else "light"}")
+    data object HolidayThemes : SettingsRoute("settings/holidays")
     data object RoomsAndTopics : SettingsRoute("settings/roomsandtopics")
     data object AlertsAndVoice : SettingsRoute("settings/alertsandvoice")
     data object Voice : SettingsRoute("settings/voice")
@@ -291,6 +294,9 @@ internal fun RouteContent(route: SettingsRoute) {
         is SettingsRoute.Session -> com.agentswitch.android.terminals.SessionTranscriptView(route.summary)
         SettingsRoute.RoomsOnMac -> OfOneMac { RoomsOnMacPage(rememberOpen()) }
         SettingsRoute.MacApp -> OfOneMac { MacAppPage() }
+        is SettingsRoute.PalettePicker -> PalettePickerPage(route.dark, rememberOpen())
+        is SettingsRoute.CustomPaletteEditor -> CustomPaletteEditorPage(route.dark)
+        SettingsRoute.HolidayThemes -> HolidayThemesPage()
         SettingsRoute.RoomsAndTopics -> RoomsAndTopicsPage()
         SettingsRoute.AlertsAndVoice -> AlertsAndVoicePage(rememberOpen())
         SettingsRoute.Voice -> SpeechVoiceView()

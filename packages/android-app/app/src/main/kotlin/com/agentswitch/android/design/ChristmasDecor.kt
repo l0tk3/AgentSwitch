@@ -1,5 +1,10 @@
 package com.agentswitch.android.design
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.PowerManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,12 +20,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -35,12 +42,20 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import com.agentswitch.android.LocalCovered
+import com.agentswitch.android.LocalTabActive
 import com.agentswitch.android.demo.LocalDemo
+import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
@@ -94,27 +109,60 @@ private val skyFlakes = listOf(
     FlakeSeed(0.80f, 0.86f, 1.9f, false, 0.029f, 5.7f, 0.58f),
 )
 
-/** Shared gentle snow phase in seconds: static in Reduce Motion or demo screenshots, ~20fps calm drift otherwise. */
+/**
+ * Power-friendly snow animation clock (read ONLY inside `Canvas` draw scope so it triggers zero recompositions):
+ * - Completely static (0 CPU / 0 wakeups) in Reduce Motion, Android Battery Saver, demo mode, hidden tabs, or covered pages.
+ * - Bound to `Lifecycle.State.STARTED` so backgrounding or screen-off immediately halts ticks.
+ * - Uses calm ~12.5 fps (`delay(80L)`) instead of 60/120Hz Choreographer polling.
+ */
 @Composable
-private fun rememberSnowClock(): Float {
-    val still = reduceMotion() || LocalDemo.current
-    var seconds by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(still) {
+private fun rememberPowerSaveMode(): Boolean {
+    val context = LocalContext.current
+    val pm = remember(context) { context.getSystemService(PowerManager::class.java) }
+    var powerSave by remember(pm) { mutableStateOf(pm?.isPowerSaveMode == true) }
+    DisposableEffect(context, pm) {
+        if (pm == null) return@DisposableEffect onDispose { }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                powerSave = pm.isPowerSaveMode
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        powerSave = pm.isPowerSaveMode
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+    return powerSave
+}
+
+@Composable
+private fun rememberSnowClock(): State<Float> {
+    val reduced = reduceMotion()
+    val demo = LocalDemo.current
+    val still = reduced || demo || LocalCovered.current || !LocalTabActive.current || rememberPowerSaveMode()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val state = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(still, reduced, demo, lifecycle) {
         if (still) {
-            seconds = 0f
+            if (demo || reduced) state.floatValue = 0f
             return@LaunchedEffect
         }
-        val start = withFrameMillis { it }
-        var last = start
-        while (true) {
-            val now = withFrameMillis { it }
-            if (now - last >= 50L) {
-                seconds = (now - start) / 1000f
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var last = System.nanoTime()
+            while (true) {
+                delay(80L)
+                val now = System.nanoTime()
+                val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.25f)
                 last = now
+                state.floatValue = (state.floatValue + dt) % 3600f
             }
         }
     }
-    return seconds
+    return state
 }
 
 /** Winter-sky gradient wash + soft snowflakes behind `NavBar` and status bar (non-interactive). */
@@ -123,7 +171,7 @@ fun ChristmasBarBackdrop(modifier: Modifier = Modifier) {
     if (!Theme.isChristmas) return
     val dark = Theme.isDark
     val classic = LocalLook.current.isClassic
-    val t = rememberSnowClock()
+    val clock = rememberSnowClock()
     Canvas(modifier.clearAndSetSemantics { }) {
         val sky = if (dark) {
             Brush.verticalGradient(
@@ -145,7 +193,7 @@ fun ChristmasBarBackdrop(modifier: Modifier = Modifier) {
             )
         }
         drawRect(sky)
-        drawSnowFlakes(headerFlakes, t, dark = dark, classic = classic, edgeFade = false)
+        drawSnowFlakes(headerFlakes, clock.value, dark = dark, classic = classic, edgeFade = false)
     }
 }
 
@@ -159,7 +207,7 @@ fun ChristmasSkySnowOverlay(modifier: Modifier = Modifier, height: Dp = 84.dp) {
     if (!Theme.isChristmas) return
     val dark = Theme.isDark
     val classic = LocalLook.current.isClassic
-    val t = rememberSnowClock()
+    val clock = rememberSnowClock()
     Canvas(modifier.fillMaxWidth().height(height).clearAndSetSemantics { }) {
         val wash = if (dark) {
             Brush.verticalGradient(
@@ -179,7 +227,7 @@ fun ChristmasSkySnowOverlay(modifier: Modifier = Modifier, height: Dp = 84.dp) {
             )
         }
         drawRect(wash)
-        drawSnowFlakes(skyFlakes, t, dark = dark, classic = classic, edgeFade = true)
+        drawSnowFlakes(skyFlakes, clock.value, dark = dark, classic = classic, edgeFade = true)
     }
 }
 

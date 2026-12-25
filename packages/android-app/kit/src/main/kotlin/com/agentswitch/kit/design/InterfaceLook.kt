@@ -31,22 +31,22 @@ enum class InterfaceLook(val rawValue: String) {
     }
 }
 
-/** App-wide colour scheme preference (`Theme: System / Light / Dark / Christmas` in Settings › Appearance). */
+/** App-wide brightness preference (`Appearance: System / Light / Dark` in Settings › Appearance). */
 enum class AppTheme(val rawValue: String) {
-    System("system"), Light("light"), Dark("dark"), Christmas("christmas");
+    System("system"), Light("light"), Dark("dark");
 
     val label: String
         get() = when (this) {
             System -> "System"
             Light -> "Light"
             Dark -> "Dark"
-            Christmas -> "Christmas"
         }
-
-    val isChristmas: Boolean get() = this == Christmas
 
     companion object {
         const val key = "appTheme"
+        /** Legacy v1.5.40 value migrated into `HolidayTheme.Christmas` by [HolidaySchedule.migrateLegacy]. */
+        const val legacyChristmasRaw = "christmas"
+
         fun load(raw: String?): AppTheme = entries.firstOrNull { it.rawValue == raw } ?: System
     }
 }

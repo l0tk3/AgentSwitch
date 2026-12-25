@@ -8,7 +8,8 @@ import androidx.activity.compose.BackHandler
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.platform.LocalContext
 import com.agentswitch.android.demo.LocalDemo
-import com.agentswitch.kit.design.ChristmasSchedule
+import com.agentswitch.android.design.Palette
+import com.agentswitch.kit.design.HolidaySchedule
 import java.time.Duration
 import java.time.ZonedDateTime
 import kotlinx.coroutines.delay
@@ -76,20 +77,32 @@ fun RootView(model: AppModel, settings: AppSettings) {
         onDispose { stop() }
     }
     val dark = when (settings.theme) {
-        AppTheme.System, AppTheme.Christmas -> isSystemInDarkTheme()
+        AppTheme.System -> isSystemInDarkTheme()
         AppTheme.Light -> false
         AppTheme.Dark -> true
     }
-    val christmas = settings.theme.isChristmas
+    val christmas = settings.decorationsActive
+    val palette = remember(
+        settings.look,
+        dark,
+        settings.lightPalette,
+        settings.darkPalette,
+        settings.customLightPalette,
+        settings.customDarkPalette,
+        settings.activeHoliday,
+        settings.holidayDecorationsOnly,
+    ) {
+        Palette.fromTokens(settings.resolvedTokens(settings.look, dark))
+    }
     val demo = LocalDemo.current
     val context = LocalContext.current
-    // Automatic Christmas schedule: reconcile on resume, date/time/timezone changes, and exact local boundaries.
+    // Automatic Holiday schedule: reconcile on resume, date/time/timezone changes, and exact local boundaries.
     if (!demo) {
-        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { settings.reconcileChristmas() }
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { settings.reconcileHoliday() }
         DisposableEffect(context, settings) {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
-                    settings.reconcileChristmas()
+                    settings.reconcileHoliday()
                 }
             }
             val filter = IntentFilter().apply {
@@ -103,11 +116,11 @@ fun RootView(model: AppModel, settings: AppSettings) {
         LaunchedEffect(settings) {
             while (true) {
                 val now = ZonedDateTime.now()
-                val next = ChristmasSchedule.nextBoundary(now)
+                val next = HolidaySchedule.nextBoundary(now)
                 val waitMs = Duration.between(now, next).toMillis().coerceAtLeast(1_000L)
                 // Sleep in <= 1h chunks so deep sleep or wall-clock jumps never overshoot a holiday boundary.
                 delay(minOf(waitMs, 3_600_000L))
-                settings.reconcileChristmas()
+                settings.reconcileHoliday()
             }
         }
     }
@@ -119,7 +132,7 @@ fun RootView(model: AppModel, settings: AppSettings) {
         controller.isAppearanceLightStatusBars = !dark
         controller.isAppearanceLightNavigationBars = !dark
     }
-    AgentSwitchTheme(settings.look, dark = dark, christmas = christmas) {
+    AgentSwitchTheme(settings.look, dark = dark, christmas = christmas, palette = palette) {
         // The lock (Settings › Security): it locks when the app goes behind, and asks for the owner when it is in front.
         // Locked, the app stays as it was under a window of its own (LockWindow; user #2945, the iPhone's #2859): not
         // drawn, nothing of it read out, every page, sheet, draft and place kept for when it opens.

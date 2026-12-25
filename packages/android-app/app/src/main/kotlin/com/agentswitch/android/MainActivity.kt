@@ -21,7 +21,10 @@ import com.agentswitch.android.demo.TerminalScreenDemo
 import com.agentswitch.android.design.AgentSwitchTheme
 import com.agentswitch.android.platform.PhoneScreen
 import com.agentswitch.kit.design.AppTheme
+import com.agentswitch.kit.design.DarkPaletteId
+import com.agentswitch.kit.design.HolidayTheme
 import com.agentswitch.kit.design.InterfaceLook
+import com.agentswitch.kit.design.LightPaletteId
 import com.agentswitch.kit.pairing.PairingLink
 
 class MainActivity : ComponentActivity() {
@@ -66,12 +69,25 @@ class MainActivity : ComponentActivity() {
             return
         }
         val debugThemeExtra = if (BuildConfig.DEBUG) intent.getStringExtra(AppTheme.key) else null
+        val debugHolidayExtra = if (BuildConfig.DEBUG) intent.getStringExtra("holiday") else null
         if (BuildConfig.DEBUG) {
             intent.getStringExtra(InterfaceLook.key)?.let { app.settings.chooseLook(InterfaceLook.load(it)) }
-            debugThemeExtra?.let { app.settings.chooseTheme(AppTheme.load(it), manual = false) }
+            intent.getStringExtra("lightPalette")?.let { app.settings.chooseLightPalette(LightPaletteId.load(it)) }
+            intent.getStringExtra("darkPalette")?.let { app.settings.chooseDarkPalette(DarkPaletteId.load(it)) }
+            if (intent.hasExtra("holidayDecorationsOnly")) {
+                app.settings.chooseHolidayDecorationsOnly(intent.getBooleanExtra("holidayDecorationsOnly", false))
+            }
+            if (debugThemeExtra == AppTheme.legacyChristmasRaw) {
+                // CLI/preview backwards compatibility: `--es appTheme christmas` activates Christmas overlay.
+                app.settings.chooseTheme(AppTheme.System)
+                app.settings.chooseHoliday(HolidayTheme.Christmas, manual = false)
+            } else {
+                debugThemeExtra?.let { app.settings.chooseTheme(AppTheme.load(it)) }
+                debugHolidayExtra?.let { app.settings.chooseHoliday(HolidayTheme.load(it), manual = false) }
+            }
         }
-        if (!demo && debugThemeExtra == null) {
-            app.settings.reconcileChristmas()
+        if (!demo && debugThemeExtra == null && debugHolidayExtra == null) {
+            app.settings.reconcileHoliday()
         }
         // Debug builds: `--ez pinChannelsWidget true` asks the launcher to put a Channels widget on the home screen
         // (its own "Add to home screen" prompt), so one can be placed from a computer.
@@ -108,7 +124,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         app.notifier.ask = { if (Build.VERSION.SDK_INT >= 33) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS) }
         if (!demo) {
-            app.settings.reconcileChristmas()
+            app.settings.reconcileHoliday()
             app.model.inFront = true
             app.model.resume()
         }

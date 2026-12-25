@@ -32,21 +32,18 @@ class InterfaceLookTests {
     }
 
     @Test
-    fun testAppThemeDefaultsToSystemAndLoadsAllModes() {
+    fun testAppThemeDefaultsToSystemAndHasThreeBrightnessModes() {
         assertEquals(AppTheme.System, AppTheme.load(null))
         assertEquals(AppTheme.System, AppTheme.load(""))
         assertEquals(AppTheme.System, AppTheme.load("Dark"))
+        assertEquals(AppTheme.System, AppTheme.load("christmas"), "legacy holiday value falls back to System after migration")
         assertEquals(AppTheme.System, AppTheme.load("system"))
         assertEquals(AppTheme.Light, AppTheme.load("light"))
         assertEquals(AppTheme.Dark, AppTheme.load("dark"))
-        assertEquals(AppTheme.Christmas, AppTheme.load("christmas"))
-        assertTrue(AppTheme.Christmas.isChristmas)
-        assertFalse(AppTheme.System.isChristmas)
-        assertFalse(AppTheme.Light.isChristmas)
-        assertFalse(AppTheme.Dark.isChristmas)
         assertEquals("appTheme", AppTheme.key)
-        assertEquals(listOf("System", "Light", "Dark", "Christmas"), AppTheme.entries.map { it.label })
-        assertEquals(listOf("system", "light", "dark", "christmas"), AppTheme.entries.map { it.rawValue })
+        assertEquals("christmas", AppTheme.legacyChristmasRaw)
+        assertEquals(listOf("System", "Light", "Dark"), AppTheme.entries.map { it.label })
+        assertEquals(listOf("system", "light", "dark"), AppTheme.entries.map { it.rawValue })
     }
 
     @Test

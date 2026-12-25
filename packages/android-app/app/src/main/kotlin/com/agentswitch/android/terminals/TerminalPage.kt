@@ -122,6 +122,8 @@ import com.agentswitch.android.design.ClassicWaitingDot
 import com.agentswitch.android.design.DitherShadow
 import com.agentswitch.android.design.HairRule
 import com.agentswitch.android.design.LocalLook
+import com.agentswitch.android.design.LocalPalette
+import com.agentswitch.android.design.Palette
 import com.agentswitch.android.design.PixelBox
 import com.agentswitch.android.design.PixelBoxEffect
 import com.agentswitch.kit.api.RestartWords
@@ -210,6 +212,7 @@ fun TerminalPage(terminal: TerminalInfo, from: String = "Terminals") {
     // while Simple View follows the app's active theme (including Light/Dark and Christmas).
     val appDark = Theme.isDark
     val appChristmas = Theme.isChristmas
+    val appPalette = LocalPalette.current
     // The bars of the phone read light on the terminal's dark ground in light mode too.
     val view = LocalView.current
     val darkPage = viewMode == TerminalViewMode.Terminal
@@ -223,6 +226,7 @@ fun TerminalPage(terminal: TerminalInfo, from: String = "Terminals") {
         look,
         dark = if (viewMode == TerminalViewMode.Simple) appDark else true,
         christmas = if (viewMode == TerminalViewMode.Simple) appChristmas else false,
+        palette = if (viewMode == TerminalViewMode.Simple) appPalette else Palette.of(look, dark = true, christmas = false),
     ) {
         PageContent(terminal, from, page, record, viewMode) { mode ->
             viewMode = mode

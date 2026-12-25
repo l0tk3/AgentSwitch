@@ -49,7 +49,9 @@ import kotlinx.coroutines.CancellationException
 import com.agentswitch.kit.connection.ConnectionPhase
 import com.agentswitch.kit.connection.ConnectionState
 import com.agentswitch.kit.design.AppTheme
+import com.agentswitch.kit.design.HolidayTheme
 import com.agentswitch.kit.design.InterfaceLook
+import com.agentswitch.kit.design.PaletteCatalog
 import com.agentswitch.kit.design.PixelArt
 import com.agentswitch.kit.design.PixelIcon
 
@@ -98,6 +100,12 @@ fun SettingsTab() {
             "roomsettings", "roomsettingsoff", "roomsettingsold" -> open(SettingsRoute.RoomsOnMac)
             "settingstopics" -> open(SettingsRoute.RoomsAndTopics)
             "about" -> open(SettingsRoute.About)
+            // Appearance › Color Palettes, Customizer & Holiday Themes (#5564).
+            "palettelight" -> open(SettingsRoute.PalettePicker(dark = false))
+            "palettedark" -> open(SettingsRoute.PalettePicker(dark = true))
+            "palettecustom" -> open(SettingsRoute.CustomPaletteEditor(dark = false))
+            "palettecustomdark" -> open(SettingsRoute.CustomPaletteEditor(dark = true))
+            "holidays" -> open(SettingsRoute.HolidayThemes)
             // About › 开源许可, and the Apache License's text.
             "licenses" -> open(SettingsRoute.Licenses)
             "storage", "storagecleared" -> open(SettingsRoute.Storage)
@@ -171,7 +179,7 @@ fun SettingsTab() {
                 NavRow("Mac App", monoValue = false) { open(SettingsRoute.MacApp) }
             }
         }
-        AppearanceSection()
+        AppearanceSection(open)
         FormSection("This Phone") {
             NavRow("Rooms & Topics", first = true, monoValue = false) { open(SettingsRoute.RoomsAndTopics) }
             NavRow(
@@ -199,10 +207,26 @@ fun SettingsTab() {
  * in the look chosen, this page staying open.
  */
 @Composable
-private fun AppearanceSection() {
+private fun AppearanceSection(open: (SettingsRoute) -> Unit) {
     val settings = LocalSettings.current
+    val look = LocalLook.current
     val looks = InterfaceLook.entries
     val themes = AppTheme.entries
+    val lightTokens = remember(look, settings.lightPalette, settings.customLightPalette) {
+        PaletteCatalog.resolve(
+            look = look, dark = false,
+            lightId = settings.lightPalette, customLight = settings.customLightPalette,
+            activeHoliday = HolidayTheme.None, decorationsOnly = true,
+        )
+    }
+    val darkTokens = remember(look, settings.darkPalette, settings.customDarkPalette) {
+        PaletteCatalog.resolve(
+            look = look, dark = true,
+            darkId = settings.darkPalette, customDark = settings.customDarkPalette,
+            activeHoliday = HolidayTheme.None, decorationsOnly = true,
+        )
+    }
+    val currentDark = Theme.isDark
     // The conversation's text (2026-10-08, user: 手机上没有调整字体大小的地方). Kept as the terminal page reads it.
     var step by remember { mutableIntStateOf(settings.float(RecordTextSize.key, 0f).toInt().coerceIn(RecordTextSize.steps)) }
     fun set(next: Int) { step = next.coerceIn(RecordTextSize.steps); settings.putFloat(RecordTextSize.key, step.toFloat()) }
@@ -216,11 +240,29 @@ private fun AppearanceSection() {
             Segmented(themes.map { it.label }, themes.indexOf(settings.theme), { settings.chooseTheme(themes[it]) })
         }
         FormRow {
-            val classic = LocalLook.current.isClassic
+            val classic = look.isClassic
             Text("Text Size", Modifier.weight(1f), color = Theme.ink, style = if (classic) plain(16) else mono(14))
             Text(if (step == 0) "Default" else if (step > 0) "+$step" else "$step", color = Theme.secondaryInk, style = if (classic) plain(16) else mono(13))
             Stepper({ set(step - 1) }, { set(step + 1) }, step > RecordTextSize.steps.first, step < RecordTextSize.steps.last)
         }
+        FormRow(onClick = { open(SettingsRoute.PalettePicker(dark = false)) }) {
+            Text("Light Palette", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1)
+            PaletteSwatchChip(lightTokens, size = 20.dp)
+            Text(settings.lightPalette.label, color = Theme.secondaryInk, style = mono(13), maxLines = 1)
+            Chevron()
+        }
+        FormRow(onClick = { open(SettingsRoute.PalettePicker(dark = true)) }) {
+            Text("Dark Palette", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1)
+            PaletteSwatchChip(darkTokens, size = 20.dp)
+            Text(settings.darkPalette.label, color = Theme.secondaryInk, style = mono(13), maxLines = 1)
+            Chevron()
+        }
+        NavRow("Customize Colors…", monoValue = false) { open(SettingsRoute.CustomPaletteEditor(dark = currentDark)) }
+        NavRow(
+            label = "Holiday Themes",
+            value = if (settings.activeHoliday == HolidayTheme.None) "Off" else settings.activeHoliday.displayName,
+            valueColor = if (settings.activeHoliday == HolidayTheme.None) Theme.secondaryInk else Theme.signal,
+        ) { open(SettingsRoute.HolidayThemes) }
     }
 }
 

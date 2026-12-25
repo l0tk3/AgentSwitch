@@ -1,7 +1,11 @@
 package com.agentswitch.android.design
 
 import androidx.compose.ui.graphics.Color
+import com.agentswitch.kit.design.CustomPalette
+import com.agentswitch.kit.design.DarkPaletteId
+import com.agentswitch.kit.design.HolidayTheme
 import com.agentswitch.kit.design.InterfaceLook
+import com.agentswitch.kit.design.LightPaletteId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -65,5 +69,65 @@ class ChristmasThemeTest {
         assertNotEquals(Palette.classicLight.signal, cl.signal)
         assertNotEquals(Palette.pixelDark.signal, pd.signal)
         assertNotEquals(Palette.pixelLight.signal, pl.signal)
+    }
+
+    @Test
+    fun resolveMapsPresetsCustomAndDecorationsOnlyToComposePalette() {
+        val frost = Palette.resolve(
+            look = InterfaceLook.Classic,
+            dark = false,
+            lightId = LightPaletteId.WinterFrost,
+            darkId = DarkPaletteId.MidnightSlate,
+            activeHoliday = HolidayTheme.None,
+            decorationsOnly = false,
+        )
+        assertEquals(Color(0xFFF5F8FC), frost.base)
+        assertEquals(Color(0xFFEBF1F8), frost.chrome)
+        assertEquals(Color(0xFFE8EFF7), frost.said)
+        assertEquals(Color(0xFF1D6CE0), frost.signal)
+
+        val midnightDecorOnly = Palette.resolve(
+            look = InterfaceLook.Classic,
+            dark = true,
+            lightId = LightPaletteId.WinterFrost,
+            darkId = DarkPaletteId.MidnightSlate,
+            activeHoliday = HolidayTheme.Christmas,
+            decorationsOnly = true,
+        )
+        assertEquals(Color(0xFF0E1621), midnightDecorOnly.base)
+        assertEquals(Color(0xFF22364C), midnightDecorOnly.said)
+        assertEquals(Color(0xFF4EA4F6), midnightDecorOnly.signal)
+
+        val custom = CustomPalette(
+            base = "lavenderCloud",
+            accent = "#6D4AFF",
+            ground = "#F7F5FC",
+            chrome = "#EEEAF8",
+            said = "#EBE5F7",
+        )
+        val resolvedCustom = Palette.resolve(
+            look = InterfaceLook.Classic,
+            dark = false,
+            lightId = LightPaletteId.Custom,
+            customLight = custom,
+        )
+        assertEquals(Color(0xFFF7F5FC), resolvedCustom.base)
+        assertEquals(Color(0xFFEBE5F7), resolvedCustom.said)
+        assertEquals(Color(0xFF6D4AFF), resolvedCustom.signal)
+
+        // Sub-AA accent (#FFFF00 on #FFFFFF) is auto-clamped away from raw yellow.
+        val clamped = Palette.resolve(
+            look = InterfaceLook.Classic,
+            dark = false,
+            lightId = LightPaletteId.Custom,
+            customLight = CustomPalette(
+                base = "default",
+                accent = "#FFFF00",
+                ground = "#FFFFFF",
+                chrome = "#F2F2F7",
+                said = "#EBF3FF",
+            ),
+        )
+        assertNotEquals(Color(0xFFFFFF00), clamped.signal)
     }
 }

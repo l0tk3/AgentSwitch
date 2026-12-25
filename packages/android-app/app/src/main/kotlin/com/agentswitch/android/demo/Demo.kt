@@ -176,6 +176,8 @@ object Demo {
         "roomsettings", "roomsettingsoff", "roomsettingsold", "safeguardrewind", "settingstopics",
         // Settings › Storage (user #1032): the page, after a clearing, one room's files.
         "storage", "storagecleared", "storageroom",
+        // Settings › Appearance › Color Palettes, Customizer & Holiday Themes (#5564).
+        "palettelight", "palettedark", "palettecustom", "palettecustomdark", "holidays",
     )
     private val terminalPageScreens = setOf(
         "terminal", "terminalsealed", "terminalslash", "terminalclose", "terminalkeyboard", "terminalquestion", "terminallink", "terminalpath",

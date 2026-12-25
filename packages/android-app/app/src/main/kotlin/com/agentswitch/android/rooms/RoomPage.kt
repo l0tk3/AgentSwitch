@@ -1067,10 +1067,10 @@ internal fun MessageRow(
                         // Pixel (the Mac's §9.2, user #644): square, a step off the page, the user's own a step further.
                         Column(
                             if (classic) Modifier.padding(top = if (row.continues) 0.dp else 2.dp)
-                                .background(if (m.from == RoomSeat.you) Theme.signal.copy(alpha = 0.07f) else Theme.panel, RoundedCornerShape(Theme.Radius.card))
+                                .background(if (m.from == RoomSeat.you) Theme.said else Theme.panel, RoundedCornerShape(Theme.Radius.card))
                                 .padding(horizontal = 11.dp, vertical = 7.dp)
                             else Modifier.padding(top = if (row.continues) 0.dp else 2.dp)
-                                .background(if (m.from == RoomSeat.you) Theme.raised else Theme.panel)
+                                .background(if (m.from == RoomSeat.you) Theme.said else Theme.panel)
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
@@ -1146,8 +1146,8 @@ internal fun PendingRow(o: RoomOutgoing, detail: RoomDetail, handles: Set<String
                     Text(RoomWords.time(o.at), color = Theme.inkDim, style = mono(11))
                 }
                 Column(
-                    (if (classic) Modifier.padding(top = 2.dp).background(Theme.signal.copy(alpha = 0.07f), RoundedCornerShape(Theme.Radius.card)).padding(horizontal = 11.dp, vertical = 7.dp)
-                    else Modifier.padding(top = 2.dp).background(Theme.raised).padding(horizontal = 10.dp, vertical = 6.dp)).alpha(if (notSent) 1f else 0.75f),
+                    (if (classic) Modifier.padding(top = 2.dp).background(Theme.said, RoundedCornerShape(Theme.Radius.card)).padding(horizontal = 11.dp, vertical = 7.dp)
+                    else Modifier.padding(top = 2.dp).background(Theme.said).padding(horizontal = 10.dp, vertical = 6.dp)).alpha(if (notSent) 1f else 0.75f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     RoomMessageText(o.text, handles, classic, folded = RoomText.isLong(o.text))

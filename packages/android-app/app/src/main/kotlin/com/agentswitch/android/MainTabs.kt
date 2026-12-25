@@ -271,13 +271,18 @@ fun WhileAppStarted(key: Any?, block: suspend () -> Unit) {
     }
 }
 
+/** Whether this tab is the currently visible one inside [MainTabs]; hidden kept tabs pause background animations. */
+val LocalTabActive = staticCompositionLocalOf { true }
+
 /** A tab's page: measured always, placed (so drawn and touched) only while it is the one shown. */
 @Composable
 private fun KeptTab(shown: Boolean, content: @Composable () -> Unit) {
-    Box(
-        Modifier.fillMaxSize().layout { measurable, constraints ->
-            val placeable = measurable.measure(constraints)
-            layout(placeable.width, placeable.height) { if (shown) placeable.place(0, 0) }
-        },
-    ) { content() }
+    CompositionLocalProvider(LocalTabActive provides shown) {
+        Box(
+            Modifier.fillMaxSize().layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                layout(placeable.width, placeable.height) { if (shown) placeable.place(0, 0) }
+            },
+        ) { content() }
+    }
 }
