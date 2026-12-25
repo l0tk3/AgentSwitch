@@ -336,23 +336,23 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     return text(got);
   };
 
-  // User #5358: long-running agy terminals outlive daemon updates whose holder ring buffer rolled past startup ?25l.
-  it("persists cursorHidden, sgrMouse, and kitty across restarts even after the ring buffer rolls past startup (#5358)", async () => {
+  // User #5358, #5745: long-running agy terminals outlive daemon updates whose holder ring buffer rolled past startup ?25l / ?2004h.
+  it("persists cursorHidden, sgrMouse, bracketedPaste, and kitty across restarts even after the ring buffer rolls past startup (#5358, #5745)", async () => {
     const smallRing = { ...holding, ringBytes: 4096 };
     // Handshake (`read roll`) ensures TerminalHost observes startup escape modes before the 6000-byte write evicts them from the 4096B ring.
-    const script = "printf '\\033[?25l\\033[?1006h\\033[>1u'; echo startup-ready; read roll; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\nrolled-ready\\n'; read x; printf '\\033[?25h'; echo cursor-shown; read y";
+    const script = "printf '\\033[?25l\\033[?1006h\\033[?2004h\\033[>1u'; echo startup-ready; read roll; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\nrolled-ready\\n'; read x; printf '\\033[?25h\\033[?2004l'; echo modes-reset; read y";
     const a = host(shLauncher(script), { holding: smallRing });
     const info = await a.spawn({ harness: "agy", cwd: tmpdir(), cols: 80, rows: 20 });
-    await until(() => snapOf(a, info.id).includes("startup-ready") && a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys);
+    await until(() => snapOf(a, info.id).includes("startup-ready") && a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys && a.bracketedPaste(info.id));
     a.write(info.id, "roll\r");
-    await until(() => snapOf(a, info.id).includes("rolled-ready") && a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys);
+    await until(() => snapOf(a, info.id).includes("rolled-ready") && a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys && a.bracketedPaste(info.id));
 
     a.closeAll();
     const metaPath = join(dir, info.id, "meta.json");
-    const saved = JSON.parse(readFileSync(metaPath, "utf8")) as { cursorHidden?: boolean; sgrMouse?: boolean; kitty?: number[] };
-    expect(saved).toMatchObject({ cursorHidden: true, sgrMouse: true, kitty: [1] });
+    const saved = JSON.parse(readFileSync(metaPath, "utf8")) as { cursorHidden?: boolean; sgrMouse?: boolean; bracketedPaste?: boolean; kitty?: number[] };
+    expect(saved).toMatchObject({ cursorHidden: true, sgrMouse: true, bracketedPaste: true, kitty: [1] });
 
-    // Restore after ring rollover: snapshot must still hide cursor and restore SGR mouse + kitty flags.
+    // Restore after ring rollover: snapshot must still hide cursor and restore SGR mouse, bracketed paste, and kitty flags.
     const b = host(shLauncher("unused"), { holding: smallRing });
     expect(await b.restore()).toBe(1);
     await until(() => snapOf(b, info.id).includes("rolled-ready"));
@@ -360,12 +360,14 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     expect(snapB).toContain("\x1b[?25l");
     expect(snapB).not.toContain("\x1b[?25h");
     expect(snapB).toContain("\x1b[?1006h");
+    expect(snapB).toContain("\x1b[?2004h");
     expect(snapB).toContain("\x1b[>1u");
+    expect(b.bracketedPaste(info.id)).toBe(true);
     expect(b.keyContext(info.id)).toMatchObject({ sgrMouse: true, kittyKeys: true });
 
-    // Simulate legacy pre-1.5.38 agy meta.json lacking cursorHidden: defaults hidden until program shows cursor again.
+    // Simulate legacy pre-1.5.52 agy meta.json lacking cursorHidden & bracketedPaste: defaults both on after ring rollover.
     b.closeAll();
-    const { cursorHidden: _drop, ...legacy } = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    const { cursorHidden: _dropCursor, bracketedPaste: _dropPaste, ...legacy } = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
     writeFileSync(metaPath, JSON.stringify(legacy));
     const c = host(shLauncher("unused"), { holding: smallRing });
     expect(await c.restore()).toBe(1);
@@ -373,19 +375,57 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     const snapC = snapOf(c, info.id);
     expect(snapC).toContain("\x1b[?25l");
     expect(snapC).not.toContain("\x1b[?25h");
+    expect(snapC).toContain("\x1b[?2004h");
+    expect(c.bracketedPaste(info.id)).toBe(true);
 
-    // Once program explicitly shows cursor again (?25h), persisted cursorHidden: false is honored on subsequent restart.
+    // Once program explicitly shows cursor (?25h) and disables bracketed paste (?2004l), false values persist across restart.
     c.write(info.id, "go\r");
-    await until(() => snapOf(c, info.id).includes("cursor-shown"));
+    await until(() => snapOf(c, info.id).includes("modes-reset") && !c.bracketedPaste(info.id));
     c.closeAll();
-    const savedShown = JSON.parse(readFileSync(metaPath, "utf8")) as { cursorHidden?: boolean };
-    expect(savedShown.cursorHidden).toBe(false);
+    const savedShown = JSON.parse(readFileSync(metaPath, "utf8")) as { cursorHidden?: boolean; bracketedPaste?: boolean };
+    expect(savedShown).toMatchObject({ cursorHidden: false, bracketedPaste: false });
     const d = host(shLauncher("unused"), { holding: smallRing });
     expect(await d.restore()).toBe(1);
-    await until(() => snapOf(d, info.id).includes("cursor-shown"));
+    await until(() => snapOf(d, info.id).includes("modes-reset"));
     const snapD = snapOf(d, info.id);
     expect(snapD).toContain("\x1b[?25h");
     expect(snapD).not.toContain("\x1b[?25l");
+    expect(snapD).not.toContain("\x1b[?2004h");
+    expect(d.bracketedPaste(info.id)).toBe(false);
+  }, 15_000);
+
+  it("keeps bracketedPaste false when a program never enabled ?2004h or resets it via RIS/DECSTR (#5745)", async () => {
+    const smallRing = { ...holding, ringBytes: 4096 };
+    // Never enables ?2004h, rolls ring past 0, restarts: persisted `bracketedPaste: false` must stay false.
+    const scriptOff = "echo plain-ready; read roll; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\nplain-rolled\\n'; read x";
+    const a = host(shLauncher(scriptOff), { holding: smallRing });
+    const plain = await a.spawn({ harness: "agy", cwd: tmpdir(), cols: 80, rows: 20 });
+    await until(() => snapOf(a, plain.id).includes("plain-ready"));
+    a.write(plain.id, "roll\r");
+    await until(() => snapOf(a, plain.id).includes("plain-rolled"));
+    expect(a.bracketedPaste(plain.id)).toBe(false);
+    a.closeAll();
+
+    const b = host(shLauncher("unused"), { holding: smallRing });
+    expect(await b.restore()).toBe(1);
+    await until(() => snapOf(b, plain.id).includes("plain-rolled"));
+    expect(b.bracketedPaste(plain.id)).toBe(false);
+    expect(snapOf(b, plain.id)).not.toContain("\x1b[?2004h");
+    b.remove(plain.id);
+
+    // Enables ?2004h then resets via DECSTR (`CSI ! p`) and RIS (`ESC c`): bracketedPaste clears cleanly.
+    const scriptReset = "printf '\\033[?2004h'; echo p-on; read a; printf '\\033[!p'; echo p-decstr; read b; printf '\\033[?2004h'; echo p-on2; read c; printf '\\033c'; echo p-ris; read d";
+    const r = host(shLauncher(scriptReset), { holding: smallRing });
+    const rt = await r.spawn({ harness: "agy", cwd: tmpdir(), cols: 80, rows: 20 });
+    await until(() => snapOf(r, rt.id).includes("p-on") && r.bracketedPaste(rt.id));
+    r.write(rt.id, "a\r");
+    await until(() => snapOf(r, rt.id).includes("p-decstr") && !r.bracketedPaste(rt.id));
+    r.write(rt.id, "b\r");
+    await until(() => snapOf(r, rt.id).includes("p-on2") && r.bracketedPaste(rt.id));
+    r.write(rt.id, "c\r");
+    await until(() => snapOf(r, rt.id).includes("p-ris") && !r.bracketedPaste(rt.id));
+    expect(r.bracketedPaste(rt.id)).toBe(false);
+    r.remove(rt.id);
   }, 15_000);
 
   it("does not double-push the kitty keyboard stack when the ring buffer has not rolled over (#5358)", async () => {

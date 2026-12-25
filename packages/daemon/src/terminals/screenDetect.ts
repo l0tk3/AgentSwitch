@@ -252,7 +252,7 @@ export function inputEmpty(rows: readonly ScreenRow[]): boolean {
 export function readHarnessInput(harness: TerminalHarness, rows: readonly ScreenRow[], statusLine?: string): { readonly state: InputState; readonly first: string | null } {
   if (harness === "agy") {
     const state = agyInputState(rows, statusLine);
-    return { state, first: state === "draft" ? agyFirstTyped(rows) : null };
+    return { state, first: state === "draft" ? agyFirstTyped(rows, statusLine) : null };
   }
   return readInput(rows);
 }

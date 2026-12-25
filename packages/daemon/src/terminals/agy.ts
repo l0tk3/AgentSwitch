@@ -220,23 +220,56 @@ const AGY_ALT_MARK = /^[!:](?:\s|$)/u;
 /** The rule over or under the input box whose mark stands `indent` columns in: plain `─━`, or Antigravity's post-turn
  *  bottom divider with its context usage badge (`──── 12% ctx ──`, `renderContextDivider`). What is typed stands further
  *  in than the box's edge, so a line of dashes in a draft is not one. */
+const AGY_CTX_RULE = /^(\s*)[─━]{3,}\s*\d{1,3}%(?:\s*ctx)?\s*[─━]{1,}\s*$/u;
 const agyBoxRule = (text: string, indent: number): boolean => {
   const m = /^(\s*)(?:[─━]{4,}|[─━]{3,}\s*\d{1,3}%(?:\s*ctx)?\s*[─━]{1,})\s*$/u.exec(text);
   return !!m && m[1]!.length <= indent;
 };
+const isAgyCtxRule = (text: string, indent: number): boolean => {
+  const m = AGY_CTX_RULE.exec(text);
+  return !!m && m[1]!.length <= indent;
+};
 
-/** Lines that only appear below a historical sent `> prompt` (assistant response bullets/results or post-turn cards/surveys),
- *  never below Antigravity's active input box (user #5710). */
-const AGY_NOT_INPUT_FOOTER = /^\s*(?:[●⏺]\s+\S|⎿\s+\S|How's the CLI experience so far\?|\[1\]\s+Good\s+\[2\]\s+Fine\b)|(?:\bPress Enter\/Esc to dismiss\b|\besc to dismiss\b|\by\/enter confirm\b|↑\/↓ navigate\s*·\s*1-3 select)/iu;
+/** Full-replacement modals/surveys/cards that take over Antigravity's bottom input area (never shown below an active
+ *  `PromptModel` box, #5710). Excludes bare `esc to dismiss`, which also appears on dismissible banners below an active
+ *  empty prompt (#5743). */
+const AGY_MODAL_FOOTER = /^\s*(?:How's the CLI experience so far\?|\[1\]\s+Good\s+\[2\]\s+Fine\b)|(?:\bPress Enter\/Esc to dismiss\b|\by\/enter confirm\b|↑\/↓ navigate\s*·\s*1-3 select)/iu;
+
+/** Assistant response bullets/results (`● …` / `⏺ …` / `⎿ …`) that follow a historical sent `> user message` when the
+ *  bottom input box is absent. Below a closed active input box, `ActiveItemsModel` (background tasks, timers/crons,
+ *  subagents, swarms) and `PromptModel` (`⎿ Sending to agent...`) also draw `●`/`⎿` rows (#5743). */
+const AGY_HISTORY_REPLY = /^\s*(?:[●⏺]\s+\S|⎿\s+\S)/u;
+
+/** Rows rendered legitimately by `ActiveItemsModel` / `PromptModel` / quota notifications directly below an active
+ *  input box's closing rule (#5743). */
+const AGY_ACTIVE_TRAY_ROW = /^\s*(?:●\s+(?:\[\d{2}:\d{2}:\d{2}\]|Swarm\(|Connected\b|\S.*\brefilled to 100%|\S.*\b(?:running|completed|failed|cancelled)\b(?:\s*\(exit\s+\d+\))?)|⎿\s+(?:Sending to agent\.\.\.|Sends once\b)|[↑↓]\s+\d+\s+more\b)/iu;
+
+function isEmptyAgyLetters(letters: readonly { ch: string; dim: boolean; faint: boolean }[]): boolean {
+  if (letters.every((l) => l.dim)) return true;
+  // Its mode's hint (full or narrow-truncated `...`), faint but for at most its first letter (where the cursor stands,
+  // drawn reversed): nothing typed. The same words typed in (not faint) are a draft.
+  return isAgyModeHint(letters.map((l) => l.ch).join("")) && letters.slice(1).every((l) => l.faint);
+}
 
 /** The input box's letters (no spaces), each with whether it is dim and whether it is faint (dim or muted); null when
  *  its mark is not on the screen (or replaced by `!` / `:` mode or a post-turn overlay above which only history `>` exists).
  *  The lowest row that begins with `>` is in the box, but may be a line of the draft: the box begins at the first row
  *  under the rule over it, when that is a mark too. */
-function agyInputLetters(rows: readonly ScreenRow[]): { ch: string; dim: boolean; faint: boolean }[] | null {
+function agyInputLetters(rows: readonly ScreenRow[], statusLine?: string): { ch: string; dim: boolean; faint: boolean }[] | null {
   let head = rows.length - 1;
   while (head >= 0 && !AGY_MARK.test(rows[head]!.text)) {
-    if (AGY_ALT_MARK.test(rows[head]!.text) && head > 0 && agyBoxRule(rows[head - 1]!.text, 0) && !rows[head]!.dim[0]) return null;
+    // Only treat col-0 `!` / `:` under a rule as bash/search mode when that rule is not already the closing divider of
+    // an active `>` input box directly above it.
+    if (
+      AGY_ALT_MARK.test(rows[head]!.text) &&
+      head > 0 &&
+      agyBoxRule(rows[head - 1]!.text, 0) &&
+      !isAgyCtxRule(rows[head - 1]!.text, 0) &&
+      !rows[head]!.dim[0] &&
+      !(head >= 2 && AGY_MARK.test(rows[head - 2]!.text))
+    ) {
+      return null;
+    }
     head -= 1;
   }
   if (head < 0) return null;
@@ -251,13 +284,26 @@ function agyInputLetters(rows: readonly ScreenRow[]): { ch: string; dim: boolean
   const mark = AGY_MARK.exec(rows[head]!.text)!;
   const close = rows.findIndex((r, i) => i > head && agyBoxRule(r.text, mark[1]!.length));
   const below = rows.slice(close < 0 ? head + 1 : close + 1);
-  if (below.some((r) => AGY_NOT_INPUT_FOOTER.test(r.text))) return null;
+  if (below.some((r) => AGY_MODAL_FOOTER.test(r.text))) return null;
   const letters: { ch: string; dim: boolean; faint: boolean }[] = [];
   for (let i = head; i < (close < 0 ? head + 1 : close); i++) {
     const row = rows[i]!;
     for (let x = i === head ? mark[0].length : 0; x < row.text.length; x++) {
       if (row.text[x]!.trim()) letters.push({ ch: row.text[x]!, dim: Boolean(row.dim[x]), faint: Boolean(row.dim[x] || row.grey?.[x]) });
     }
+  }
+  if (below.some((r) => AGY_HISTORY_REPLY.test(r.text))) {
+    // Unclosed `>` above assistant bullets/results is a historical sent prompt (agy draws no bottom rule on history).
+    if (close < 0) return null;
+    // A closed box that is empty or shows a faint mode hint can never be a historical sent prompt: any `●`/`⎿` below
+    // its closing rule belongs to Antigravity's active-items tray (tasks, timers, subagents, swarms) or send notice
+    // (#5743). For a closed box with non-empty text, keep it as a draft when active bottom chrome is present (ctx
+    // divider, status-line footer, or recognized tray row); otherwise treat it as a historical boxed prompt above reply.
+    const activeChrome =
+      isEmptyAgyLetters(letters) ||
+      isAgyCtxRule(rows[close]!.text, mark[1]!.length) ||
+      below.some((r) => isAgyRatingFooterRow(r.text.trim(), statusLine) || AGY_ACTIVE_TRAY_ROW.test(r.text));
+    if (!activeChrome) return null;
   }
   return letters;
 }
@@ -266,17 +312,14 @@ function agyInputLetters(rows: readonly ScreenRow[]): { ch: string; dim: boolean
 export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): InputState {
   // When the bottom rating prompt replaces the input box, do not scan up into prior `> user message` history as draft.
   if (agyRatingOnScreen(rows.map((r) => r.text), statusLine)) return "missing";
-  const letters = agyInputLetters(rows);
+  const letters = agyInputLetters(rows, statusLine);
   if (!letters) return "missing";
-  if (letters.every((l) => l.dim)) return "empty";
-  // Its mode's hint (full or narrow-truncated `...`), faint but for at most its first letter (where the cursor stands,
-  // drawn reversed): nothing typed. The same words typed in (not faint) are a draft.
-  return isAgyModeHint(letters.map((l) => l.ch).join("")) && letters.slice(1).every((l) => l.faint) ? "empty" : "draft";
+  return isEmptyAgyLetters(letters) ? "empty" : "draft";
 }
 
 /** The first character typed in its input; null: none. A `/` there is a command, on the mark's row or under it. */
-export function agyFirstTyped(rows: readonly ScreenRow[]): string | null {
-  return agyInputLetters(rows)?.find((l) => !l.dim)?.ch ?? null;
+export function agyFirstTyped(rows: readonly ScreenRow[], statusLine?: string): string | null {
+  return agyInputLetters(rows, statusLine)?.find((l) => !l.dim)?.ch ?? null;
 }
 
 /** Its input line is on the screen and holds nothing typed: the last row that begins with its mark (`>`), with

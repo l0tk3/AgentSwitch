@@ -623,11 +623,13 @@ export type KeptTerminal = {
   readonly given: { readonly proxy?: string; readonly apiBaseUrl?: string; readonly browser?: { readonly session: string; readonly token: string; readonly key?: string } };
   readonly hold: HoldPlace;
   readonly companion: Record<string, unknown> | null;
-  /** Emulator modes outside xterm's serializer (DECTCEM 25, SGR mouse 1006, kitty keyboard stack): persisted so a
-   *  long-running held terminal whose ring buffer rolled past startup restores them cleanly (user #5358). `modesAt` is
-   *  the holder byte offset up to which `s.term` had parsed these modes, so restore skips replaying them `< modesAt`. */
+  /** Emulator modes outside xterm's rolled-ring replay (DECTCEM 25, SGR mouse 1006, bracketed paste 2004, kitty
+   *  keyboard stack): persisted so a long-running held terminal whose ring buffer rolled past startup restores them
+   *  cleanly (user #5358, #5745). `modesAt` is the holder byte offset up to which `s.term` had parsed these modes, so
+   *  restore skips replaying them `< modesAt`. */
   readonly cursorHidden?: boolean;
   readonly sgrMouse?: boolean;
+  readonly bracketedPaste?: boolean;
   readonly kitty?: readonly number[];
   readonly modesAt?: number;
   /** Latest Antigravity error step timestamp already observed/consumed before shutdown, so reattaching a held `agy`
@@ -1249,9 +1251,11 @@ class Session {
   sgrMouse = false;
   /** The program hid the terminal's cursor (`CSI ? 25 l`) and has not shown it again. */
   cursorHidden = false;
+  /** The program asked for bracketed paste (`CSI ? 2004 h`) and has not turned it off (#5745). */
+  bracketedPaste = false;
   /** The kitty keyboard protocol's flags, the current ones last. */
   kitty: number[] = [];
-  /** Holder byte offset up to which `term` has finished parsing (`cursorHidden`/`sgrMouse`/`kitty` reflect `< modesAt`). */
+  /** Holder byte offset up to which `term` has finished parsing (`cursorHidden`/`sgrMouse`/`bracketedPaste`/`kitty` reflect `< modesAt`). */
   modesAt = 0;
   /** True while replaying already-accounted bytes `< modesPauseUntil` after a rolled-ring restore (`#5362`). */
   modesPaused = false;
@@ -1270,22 +1274,32 @@ class Session {
     this.ser.activate(screenView(this.term) as unknown as Parameters<typeof this.ser.activate>[0]);
     // xterm's modes do not say how mouse reports are encoded: watch the program set and reset SGR form (1006).
     // Nor whether the cursor is hidden (DECTCEM, 25): watched too, so that a screen attaching later does not show and
-    // blink a cursor the program hid (agy hides it from its start and draws its own; user #3763).
+    // blink a cursor the program hid (agy hides it from its start and draws its own; user #3763). Bracketed paste
+    // (2004) is watched and persisted as well so a long-running held terminal whose ring buffer rolled past startup
+    // `?2004h` never splits multi-line room messages into separate Enters across daemon restarts (user #5745).
     const sgr = (on: boolean) => (params: (number | number[])[]) => {
       if (this.modesPaused) return false;
       const has = (n: number) => params.some((p) => p === n || (Array.isArray(p) && p.includes(n)));
       let changed = false;
       if (has(1006) && this.sgrMouse !== on) { this.sgrMouse = on; changed = true; }
       if (has(25) && this.cursorHidden !== !on) { this.cursorHidden = !on; changed = true; }
+      if (has(2004) && this.bracketedPaste !== on) { this.bracketedPaste = on; changed = true; }
       if (changed) this.onModeChange?.();
       return false;   // the terminal still handles the sequence itself
     };
     this.term.parser.registerCsiHandler({ prefix: "?", final: "h" }, sgr(true));
     this.term.parser.registerCsiHandler({ prefix: "?", final: "l" }, sgr(false));
-    // A full reset (RIS, `ESC c`) or a soft one (DECSTR, `CSI ! p`) shows the cursor again.
-    const shown = () => { if (!this.modesPaused && this.cursorHidden) { this.cursorHidden = false; this.onModeChange?.(); } return false; };
-    this.term.parser.registerEscHandler({ final: "c" }, shown);
-    this.term.parser.registerCsiHandler({ intermediates: "!", final: "p" }, shown);
+    // A full reset (RIS, `ESC c`) or a soft one (DECSTR, `CSI ! p`) shows the cursor again and clears bracketed paste.
+    const resetModes = () => {
+      if (this.modesPaused) return false;
+      let changed = false;
+      if (this.cursorHidden) { this.cursorHidden = false; changed = true; }
+      if (this.bracketedPaste) { this.bracketedPaste = false; changed = true; }
+      if (changed) this.onModeChange?.();
+      return false;
+    };
+    this.term.parser.registerEscHandler({ final: "c" }, resetModes);
+    this.term.parser.registerCsiHandler({ intermediates: "!", final: "p" }, resetModes);
     // The kitty keyboard protocol's flags, a stack the program pushes (`CSI > f u`), pops (`CSI < n u`) and sets
     // (`CSI = f ; m u`). Its query (`CSI ? u`) goes unanswered: xterm encodes no other key that way, so Claude Code,
     // which asks first, keeps the legacy keys.
@@ -1536,6 +1550,7 @@ export class TerminalHost {
       profile: s.profile, browserKey: s.browserKey, given: s.given, hold: s.hold, companion: s.companion?.keep?.() ?? null,
       cursorHidden: s.cursorHidden,
       ...(s.sgrMouse ? { sgrMouse: true } : {}),
+      bracketedPaste: s.bracketedPaste,
       ...(s.kitty.length ? { kitty: s.kitty.slice(-32) } : {}),
       ...(s.modesAt > 0 ? { modesAt: s.modesAt } : {}),
       ...(s.agyErrorAt > 0 ? { agyErrorAt: s.agyErrorAt } : {}),
@@ -1626,14 +1641,16 @@ export class TerminalHost {
     }
     this.said(s);
     if (kept.companion && hold.companion) s.companion = hold.companion(kept.harness, kept.companion, kept);
-    // Restore emulator modes tracked outside xterm's serializer before replaying the holder's ring buffer (#5358, #5362):
+    // Restore emulator modes tracked outside rolled-ring replay before replaying the holder's ring buffer (#5358, #5362, #5745):
     // - When `held.firstOffset === 0`, byte 0..caughtUpAt replays intact so kitty stays empty (pure replay), while
-    //   idempotent `cursorHidden`/`sgrMouse` are preloaded for any subscriber attaching before replay finishes.
-    // - When `held.firstOffset > 0`, startup bytes rolled out: preload `cursorHidden`/`sgrMouse`/`kitty`, and if
-    //   `kept.modesAt` lies inside `(firstOffset, caughtUpAt]`, split replay at `modesAt` and pause mode handlers for
-    //   already-accounted bytes `< modesAt` so in-ring kitty pushes/pops are never re-applied on top of `kept.kitty`.
+    //   idempotent `cursorHidden`/`sgrMouse`/`bracketedPaste` are preloaded for any subscriber attaching before replay finishes.
+    // - When `held.firstOffset > 0`, startup bytes rolled out: preload `cursorHidden`/`sgrMouse`/`bracketedPaste`/`kitty`
+    //   (legacy pre-1.5.52 meta.json without `bracketedPaste` defaults true for non-ACP harnesses whose TUI turns on `?2004h`
+    //   once at startup), and if `kept.modesAt` lies inside `(firstOffset, caughtUpAt]`, split replay at `modesAt` and pause
+    //   mode handlers for already-accounted bytes `< modesAt` so in-ring mode/kitty changes are never re-applied.
     s.cursorHidden = kept.cursorHidden !== undefined ? Boolean(kept.cursorHidden) : kept.harness === "agy";
     s.sgrMouse = kept.sgrMouse === true;
+    s.bracketedPaste = kept.bracketedPaste !== undefined ? Boolean(kept.bracketedPaste) : held.firstOffset > 0 && !kept.acp;
     if (held.firstOffset > 0) {
       if (Array.isArray(kept.kitty)) {
         s.kitty = kept.kitty.filter((n): n is number => typeof n === "number" && Number.isFinite(n)).slice(-32);
@@ -1761,7 +1778,7 @@ export class TerminalHost {
 
   /** Whether the program in the terminal asked for bracketed paste (then a reply is pasted as one block). */
   bracketedPaste(id: string): boolean {
-    return this.need(id).term.modes.bracketedPasteMode;
+    return this.need(id).bracketedPaste;
   }
 
   applicationCursor(id: string): boolean {
@@ -4296,7 +4313,7 @@ export class TerminalHost {
   private snapshot(s: Session): TerminalEvent {
     // With the kitty keyboard protocol's flags too (a native screen encodes its keys by them; others ignore it).
     const kitty = s.kitty.at(-1) ?? 0;
-    const data = s.ser.serialize({ scrollback: this.o.snapshotScrollback }) + (s.sgrMouse ? "\x1b[?1006h" : "") + (s.cursorHidden ? "\x1b[?25l" : "\x1b[?25h") + (kitty ? `\x1b[>${kitty}u` : "");
+    const data = s.ser.serialize({ scrollback: this.o.snapshotScrollback }) + (s.sgrMouse ? "\x1b[?1006h" : "") + (s.bracketedPaste && !s.term.modes.bracketedPasteMode ? "\x1b[?2004h" : "") + (s.cursorHidden ? "\x1b[?25l" : "\x1b[?25h") + (kitty ? `\x1b[>${kitty}u` : "");
     return { type: "snapshot", seq: s.parsedSeq, cols: s.cols, rows: s.rows, data };
   }
 

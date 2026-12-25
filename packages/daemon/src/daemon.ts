@@ -821,6 +821,7 @@ export async function serve(cfg: DaemonConfig): Promise<{ daemon: Daemon; close:
   const yaml = loadTargets(cfg.targetsPath);
   const grokBinary = cfg.terminals ? terminalBinaries(yaml, cfg.opencodeBinary).grok : undefined;
   const agyBinary = cfg.terminals ? terminalBinaries(yaml, cfg.opencodeBinary).agy : undefined;
+  if (agyBinary) ensureAgyHooks(agyGeminiDir(), QUICK_HOOK_TIMEOUT_S);
   const modelOffers = cfg.modelOffers ? new ModelOffers({ codexBinary: codexBinary(yaml), ...withClaude(claudeBinary()), ...(grokBinary ? { grokBinary, grokHome: grokHome() } : {}),
     ...(agyBinary ? { agyBinary, agyHome: agyHome(), agyGeminiDir: process.env[AGY_HOME_VAR]?.trim() || null } : {}) }) : undefined;
   const targets = modelOffers ? mergeLogged(yaml, await modelOffers.refresh()) : yaml;

@@ -366,6 +366,25 @@ describe("an Antigravity terminal", () => {
     expect(agyInputState([row("────"), row("> my draft"), row("──────────── 3% ctx ──"), row("└ Tip: Press shift+tab")])).toBe("draft");
     expect(agyInputState([row("────"), row("> "), row("──────────── 3% ctx ──"), row("└ Tip: Press shift+tab")])).toBe("empty");
     expect(agyInputState([row("────"), row("> prev"), row("────"), row("● answer"), row("────"), row("> new draft"), row("────")])).toBe("draft");
+
+    // Active input box with Antigravity's ActiveItemsModel tray (background tasks, timers, subagents, swarms), send
+    // notices, or dismissible banners below the closing rule must NOT be misclassified as `missing` (#5743).
+    expect(agyInputState([row("────"), row("> "), row("────"), row("  ● [23:20:00] watch-mi running"), row("Gemini 4 Neon (XHigh)")], "Gemini 4 Neon (XHigh)")).toBe("empty");
+    expect(agyInputState([row("────"), grey(H, 3), row("────"), row("  ● mi-watch · watching every 5m")])).toBe("empty");
+    expect(agyInputState([row("────"), grey("> Auto mode: edits & safe commands...", 3), row("──────────── 12% ctx ──"), row("  ● Swarm(dev) · 3 posts"), row("  ? for shortcuts")])).toBe("empty");
+    expect(agyInputState([row("────"), row("> "), row("────"), row("  ⎿  Sending to agent...")])).toBe("empty");
+    expect(agyInputState([row("────"), row("> "), row("────"), row("  [Auth Needed] esc to dismiss")])).toBe("empty");
+    // Active box WITH a real user draft plus active-items tray / ctx divider / status footer stays `draft` (and reports first char).
+    const draftWithTray = [row("────"), row("> /status"), row("────"), row("  ● [23:20:00] watch-mi running"), row("Gemini 4 Neon (XHigh)")];
+    expect(agyInputState(draftWithTray, "Gemini 4 Neon (XHigh)")).toBe("draft");
+    expect(agyFirstTyped(draftWithTray, "Gemini 4 Neon (XHigh)")).toBe("/");
+    expect(agyInputState([row("────"), row("> check this"), row("──────────── 8% ctx ──"), row("  ● Subagent · Researching")])).toBe("draft");
+    // Unclosed historical `> prompt` followed by assistant bullets/results (real agy 1.5.31 layout) stays `missing`.
+    expect(agyInputState([row("────"), row("> [Room Dev · #5743]"), row("○ Thought for 10s"), row("● Called 2 MCP tools"), row("● 好的，已完成")])).toBe("missing");
+    // Modal overlay below even an empty closed box still reports `missing`.
+    expect(agyInputState([row("────"), row("> "), row("────"), row("Press Enter/Esc to dismiss")])).toBe("missing");
+    // A col-0 `!` / `:` line under an active `>` box's closing rule must not trip bash/search mode.
+    expect(agyInputState([row("────"), row("> "), row("──────────── 5% ctx ──"), row("! notice")])).toBe("empty");
   });
 
   it("recognizes tinted Winter/Tokyo-Night/Solarized placeholder RGB & 256-color cells without misclassifying typed text (#5710)", async () => {
