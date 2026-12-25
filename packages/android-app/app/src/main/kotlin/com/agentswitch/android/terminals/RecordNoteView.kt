@@ -235,13 +235,7 @@ private fun TurnErrorNoticeRow(
                             overflow = TextOverflow.Ellipsis,
                         )
                         error.code?.let { c ->
-                            Box(
-                                Modifier
-                                    .background(toneColor.copy(alpha = 0.12f), RoundedCornerShape(5.dp))
-                                    .padding(horizontal = 5.dp, vertical = 1.dp),
-                            ) {
-                                Text(c, color = toneColor, style = code(10, FontWeight.SemiBold), maxLines = 1)
-                            }
+                            Text(c, color = toneColor, style = code(11, FontWeight.SemiBold), maxLines = 1)
                         }
                         if (meta != null) {
                             Text(
@@ -258,10 +252,9 @@ private fun TurnErrorNoticeRow(
                         Box(
                             Modifier
                                 .alpha(if (retryBusy) 0.45f else 1f)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(tint.copy(alpha = if (Theme.isDark) 0.18f else 0.12f))
+                                .clip(RoundedCornerShape(6.dp))
                                 .clickable(enabled = !retryBusy, role = Role.Button, onClickLabel = "Retry") { onRetry() }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
                         ) {
                             Text("↻ Retry", color = tint, style = mono(12, FontWeight.SemiBold), maxLines = 1)
                         }
@@ -286,14 +279,7 @@ private fun TurnErrorNoticeRow(
                             overflow = TextOverflow.Ellipsis,
                         )
                         error.code?.let { c ->
-                            Box(
-                                Modifier
-                                    .background(toneColor.copy(alpha = 0.14f), RectangleShape)
-                                    .border(1.dp, toneColor.copy(alpha = 0.45f), RectangleShape)
-                                    .padding(horizontal = 5.dp, vertical = 1.dp),
-                            ) {
-                                Text(c, color = toneColor, style = mono(10, FontWeight.SemiBold), maxLines = 1)
-                            }
+                            Text(c, color = toneColor, style = mono(11, FontWeight.SemiBold), maxLines = 1)
                         }
                     }
                     if (showRetry) {
@@ -301,9 +287,8 @@ private fun TurnErrorNoticeRow(
                         Box(
                             Modifier
                                 .alpha(if (retryBusy) 0.45f else 1f)
-                                .border(1.dp, tint, RectangleShape)
                                 .clickable(enabled = !retryBusy, role = Role.Button, onClickLabel = "Retry") { onRetry() }
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                         ) {
                             Text("[ Retry ]", color = tint, style = mono(11, FontWeight.SemiBold), maxLines = 1)
                         }
@@ -426,8 +411,8 @@ private fun ErrorGuideBody(
 }
 
 /**
- * Compact, dismissible above-composer dock error banner (`page.error`, `#5617`):
- * soft tinted frame in Classic, crisp 1dp framed strip in Pixel, with instant `×` dismiss.
+ * Compact, dismissible above-composer dock error strip (`page.error`, `#5617` / `#5668`):
+ * borderless, zero colored boxes — matches Option B's quiet Linear/Pixel typography.
  */
 @Composable
 internal fun DockErrorBanner(
@@ -436,37 +421,25 @@ internal fun DockErrorBanner(
     modifier: Modifier = Modifier,
 ) {
     val classic = LocalLook.current.isClassic
-    val dark = Theme.isDark
     val failed = Theme.failed
-    val shape = if (classic) RoundedCornerShape(10.dp) else RectangleShape
-    val bg = if (classic) failed.copy(alpha = if (dark) 0.14f else 0.08f) else Theme.deck
-    val border = if (classic) failed.copy(alpha = 0.30f) else failed
-    val textColor = if (classic) (if (dark) Theme.ink else failed) else Theme.ink
 
     Row(
         modifier
             .fillMaxWidth()
-            .background(bg, shape)
-            .border(1.dp, border, shape)
-            .padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+            .padding(vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (classic) {
-            Box(
-                Modifier.size(18.dp).background(failed, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("!", color = Color.White, style = plain(11, FontWeight.Bold), maxLines = 1)
-            }
+            Box(Modifier.size(6.dp).background(failed, CircleShape))
         } else {
             Text("[!]", color = failed, style = mono(11, FontWeight.Bold), maxLines = 1)
         }
         Text(
             error,
             Modifier.weight(1f),
-            color = textColor,
-            style = plain(12),
+            color = Theme.secondaryInk,
+            style = plain(13),
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
@@ -479,14 +452,14 @@ internal fun DockErrorBanner(
             contentAlignment = Alignment.Center,
         ) {
             if (classic) {
-                val tint = if (dark) Theme.secondaryInk else failed
-                Canvas(Modifier.size(11.dp)) {
-                    val sw = 1.6.dp.toPx()
+                val tint = Theme.inkDim
+                Canvas(Modifier.size(10.dp)) {
+                    val sw = 1.5.dp.toPx()
                     drawLine(tint, Offset(0f, 0f), Offset(size.width, size.height), strokeWidth = sw, cap = StrokeCap.Round)
                     drawLine(tint, Offset(size.width, 0f), Offset(0f, size.height), strokeWidth = sw, cap = StrokeCap.Round)
                 }
             } else {
-                Text("[×]", color = failed, style = mono(11, FontWeight.Bold), maxLines = 1)
+                Text("[×]", color = Theme.inkDim, style = mono(11, FontWeight.Medium), maxLines = 1)
             }
         }
     }
