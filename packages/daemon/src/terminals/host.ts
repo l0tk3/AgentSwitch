@@ -18,17 +18,76 @@ import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
 import * as pty from "node-pty";
 import { grokCall, grokTitle } from "./grokHooks.js";
-import { AGY_RATING_TITLE, AGY_STATUS_EVENT, agyFirstTyped, agyInputState, agyRatingOnScreen, agyStatus, type InputState } from "./agy.js";
+import { AGY_RATING_TITLE, AGY_STATUS_EVENT, AGY_STOP_EVENT, agyRatingOnScreen, agyStatus } from "./agy.js";
 import { attachHeld, endHeld, HoldError, startHeld, type HoldPlace, type Holding } from "./held.js";
 import { keySequence, replyBytes, type KeyContext } from "./keys.js";
-import { asksAgyRating, asksYesOrNo, choicesOnScreen, type ScreenChoices } from "./screenChoices.js";
-import { agyLoadingOnScreen, agyRelayNotice, retryOnScreen, type ScreenRetry } from "./screenTrouble.js";
-import { inputMarkEnd } from "./inputLine.js";
+import { PtyInputTracker } from "./ptyInput.js";
+import {
+  asideOnScreen,
+  asksAgyRating,
+  asksYesOrNo,
+  choicesOnScreen,
+  CLAUDE_BG_ID,
+  CLAUDE_MODES,
+  claudeBgRunningId,
+  codexCompactingOnScreen,
+  commandRows,
+  compactingOnScreen,
+  inputEmpty,
+  inputState,
+  isAgentCommand,
+  modeOnScreen,
+  printedSince,
+  readHarnessInput,
+  readInput,
+  retryOnScreen,
+  screenAllRows,
+  screenRows,
+  setupOnScreen,
+  suggestionOnScreen,
+  workingOnScreen,
+  agyLoadingOnScreen,
+  agyRelayNotice,
+  type AsideAnswer,
+  type ClaudeMode,
+  type InputState,
+  type ListedCommand,
+  type ScreenChoices,
+  type ScreenRetry,
+  type ScreenRow,
+  type TurnProgress,
+} from "./screenDetect.js";
 import { AUTO_RETRY_DELAY_MS, AUTO_RETRY_HARNESSES, AUTO_RETRY_NOTICE_ID, AUTO_RETRY_NOTICE_TEXT, AUTO_RETRY_TEXT, codexErrorOnScreen, isExplicitNonTransientTurnError, isTransientTurnError, isUserTyping } from "./autoRetry.js";
-import { setupOnScreen } from "./screenSetup.js";
 import { screenView } from "./screenView.js";
 import { cachedPrints } from "./programPrint.js";
 import { agyMeter, CLAUDE_METER_EVENT, claudeMeter, type TerminalMeter } from "./meter.js";
+
+export {
+  asideOnScreen,
+  choicesOnScreen,
+  CLAUDE_BG_ID,
+  CLAUDE_MODES,
+  claudeBgRunningId,
+  codexCompactingOnScreen,
+  commandRows,
+  compactingOnScreen,
+  inputEmpty,
+  inputState,
+  isAgentCommand,
+  modeOnScreen,
+  printedSince,
+  readInput,
+  screenAllRows,
+  screenRows,
+  suggestionOnScreen,
+  workingOnScreen,
+  type AsideAnswer,
+  type ClaudeMode,
+  type ListedCommand,
+  type ScreenChoices,
+  type ScreenRow,
+  type TurnProgress,
+};
 
 export const TERMINAL_HARNESSES = ["claude-code", "codex", "opencode", "pi", "grok", "agy"] as const;
 export type TerminalHarness = (typeof TERMINAL_HARNESSES)[number];
@@ -770,91 +829,6 @@ function said(input: unknown): { note?: string } {
   return note ? { note } : {};
 }
 
-/** Claude Code's permission modes, in its own words, and the one the line under its input names (2.1.292 says
- *  `accept edits on`, `plan mode on`, `auto mode on`, `bypass permissions on`; none of them: it asks each time). Read
- *  from the screen's last lines, the newest first: an older line that scrolled up does not count over a newer one. */
-export const CLAUDE_MODES = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"] as const;
-export type ClaudeMode = (typeof CLAUDE_MODES)[number];
-export function modeOnScreen(lines: readonly string[]): ClaudeMode {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!.toLowerCase();
-    if (line.includes("bypass permissions on")) return "bypassPermissions";
-    if (line.includes("accept edits on")) return "acceptEdits";
-    if (line.includes("plan mode on")) return "plan";
-    if (line.includes("auto mode on")) return "auto";
-    // Asking each time: "manual mode on" where its footer names the mode (seen on 2.1.292 with a status line set),
-    // its hint for the shortcuts where it names none.
-    if (line.includes("manual mode on") || line.includes("? for shortcuts")) return "default";
-  }
-  return "default";
-}
-
-/** One row of a screen for `suggestionOnScreen`: its text, and for each character whether it is drawn dim. */
-export type ScreenRow = { readonly text: string; readonly dim: readonly boolean[];
-  /** Which of its characters are drawn in a grey (a palette grey, or an RGB one): an agent's hint in its empty input
-   *  may be grey without being dim (Antigravity 1.5.31, user #4120). Absent: not read. */
-  readonly grey?: readonly boolean[] };
-
-/** Muted grey or low-chroma theme placeholder colour: neither near-black light-theme ink (`max < 55`) nor near-white
- *  dark-theme ink (`max > 210` / `min > 190`), allowing tinted Antigravity themes (Winter, Tokyo Night, Solarized) whose
- *  placeholder RGB has a blue/green cast (user #5710). */
-function mutedRgb(r: number, g: number, b: number): boolean {
-  const max = Math.max(r, g, b), min = Math.min(r, g, b), diff = max - min;
-  if (max < 55 || max > 210 || min > 190) return false;
-  return diff <= 24 || (diff <= 80 && diff * 2 <= max);
-}
-
-/** A cell drawn in a faint/muted colour: bright black, mid-tone palette grey (236–250), or a 256-colour cube / RGB
- *  colour passing `mutedRgb`. */
-function greyCell(cell: import("@xterm/headless").IBufferCell): boolean {
-  if (cell.isFgPalette()) {
-    const c = cell.getFgColor();
-    if (c === 8 || (c >= 236 && c <= 250)) return true;
-    if (c >= 16 && c <= 231) {
-      const idx = c - 16, steps = [0, 95, 135, 175, 215, 255];
-      return mutedRgb(steps[Math.floor(idx / 36)]!, steps[Math.floor(idx / 6) % 6]!, steps[idx % 6]!);
-    }
-    return false;
-  }
-  if (cell.isFgRGB()) {
-    const c = cell.getFgColor();
-    return mutedRgb((c >> 16) & 255, (c >> 8) & 255, c & 255);
-  }
-  return false;
-}
-
-/** Claude Code's own line while it compacts its context, as its screen draws it: at the row's start one of the
- *  glyphs its spinner turns through, the words, and soon a clock — `✻ Compacting conversation… (1m 5s · ↓ 3.3k tokens)`
- *  (seen on 2.1.292, scripts/claude_compact_probe.ts; the glyphs are its program's). The words anywhere else are not
- *  it: an answer's lines begin with its bullet or are indented, as what you typed begins with `❯` — a terminal whose
- *  record quotes this line must not look as if it compacted for as long as the quote is on its screen. */
-export function compactingOnScreen(lines: readonly string[]): boolean {
-  return lines.some((line) => /^[·✢✳✶✻✽*]\s+Compacting conversation(?:…|\.{3})?(?:\s+\([^)]*\)?)?\s*$/u.test(line));
-}
-
-/** Codex's line while it compacts: its working line with other words, `• Compacting context (12s • esc to interrupt)`
- *  over `└ Making room to continue.` (its own snapshots, 0.169). At the row's start, as Claude Code's: an answer that
- *  quotes it is indented under its bullet or has words before it. Nothing said so, and a screen that shows the record
- *  showed nothing at all for as long as it took (2026-11-21, user: 如果compacting啥的的话简略模式啥都没有 看上去像
- *  是卡了). */
-export function codexCompactingOnScreen(lines: readonly string[]): boolean {
-  return lines.some((line) => /^[•◦·⠀-⣿]\s+Compacting context(?:\s+\(.*)?\s*$/u.test(line));
-}
-
-/** One of an agent's own commands, as its own list of them names and describes it. */
-export type ListedCommand = { readonly name: string; readonly description: string };
-
-/** The rows of the list an agent pops up when `/` is typed into its empty input: `/model   choose what model…`, the
- *  selected one with its mark (Codex) or not (Claude Code). The input's own row (`› /`) has no words after the name. */
-export function commandRows(lines: readonly string[]): ListedCommand[] {
-  const out: ListedCommand[] = [];
-  for (const line of lines) {
-    const m = /^\s*(?:[│|]\s*)?(?:[›❯>]\s+)?\/([A-Za-z0-9][\w:.-]{0,60})\s{2,}(\S.*?)\s*(?:[│|]\s*)?$/u.exec(line);
-    if (m) out.push({ name: m[1]!, description: m[2]!.replace(/\s+/g, " ").slice(0, 300) });
-  }
-  return out;
-}
-
 /** Harnesses whose terminal accepts typed room messages via `host.say`. */
 const SAY_HARNESSES: ReadonlySet<TerminalHarness> = new Set(["codex", "opencode", "grok", "agy", "claude-code"]);
 
@@ -904,84 +878,6 @@ export function isTypingOnlySayBlock(reason: string): boolean {
   return TYPING_ONLY_SAY_BLOCKS.has(reason);
 }
 
-/** Whether the agent's input line (`›` / `❯` / `»`, `inputMarkEnd`) is on screen and empty, has non-dim text typed in
- *  it, or is not visible. Codex's earlier messages above it, with their dim `›`, are not taken for it. */
-/** The shell's input in place of the agent's (Codex's and Claude Code's `!`): what is typed there is run as a command.
- *  Only at the row's start, or right after a box's `│`, where the input's first line begins: a line the input continues
- *  on is indented, and an `!` there is text typed (`› example` then `  ! example`, review #3929). */
-const SHELL_MARK = /^(?:\s*[│|]\s*)?(!)(?=\s|$)/u;
-/** The rule over the input's box, from the row's start: a line of `─` typed or pasted into the input is indented. */
-const INPUT_RULE = /^[─━]{8,}\s*$/u;
-
-/** Whether the input's line `row` (its mark's line) is drawn in a box with sides: it begins with `│` / `|`. */
-function boxSides(row: ScreenRow): boolean {
-  return /^\s*[│|]/u.test(row.text);
-}
-
-/** The first character typed in `row`, from column `from`; null: none. Typed: not dim, not space, and not a side of the box the input
- *  is drawn in — `boxed` read off the mark's line, not this row's: with no sides, a `|` typed on a continued line is text
- *  (review #3975, #3982). */
-function firstTyped(row: ScreenRow, from: number, boxed: boolean): string | null {
-  for (let x = from; x < row.text.length; x++) {
-    const c = row.text[x]!;
-    if (c.trim() && !row.dim[x] && !(boxed && /[│|]/u.test(c))) return c;
-  }
-  return null;
-}
-
-export function inputState(rows: readonly ScreenRow[]): InputState {
-  return readInput(rows).state;
-}
-
-/** The input's state and, for a draft, the first character typed in it — of the whole box, from its first row, when it
- *  is drawn between two rules: a `/` there is a command of the agent's, on the mark's row or under it (review #4161). */
-export function readInput(rows: readonly ScreenRow[]): { readonly state: InputState; readonly first: string | null } {
-  const missing = { state: "missing", first: null } as const;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i]!;
-    // Its shell's input below anything that looks like the agent's (an answer quoting `› 示例`): there is no input of
-    // the agent's to type into (review #3907) — a message would be run as a command there.
-    const shell = SHELL_MARK.exec(row.text);
-    if (shell && !row.dim[shell[0].length - 1]) return missing;
-    const from = inputMarkEnd(row.text, row.dim);
-    if (from < 0) continue;
-    // A line of its shell's input above it in the same box (to the rule over the box): what looked like the agent's
-    // input is a line of a command being typed (`! ls` then `  › other`, review #3916).
-    let top = -1;
-    for (let j = i - 1; j >= 0; j--) {
-      const above = rows[j]!;
-      if (INPUT_RULE.test(above.text)) { top = j; break; }
-      const sh = SHELL_MARK.exec(above.text);
-      if (sh && !above.dim[sh[0].length - 1]) return missing;
-    }
-    const boxed = boxSides(row);
-    // In a box (a rule over it and one under it), any line of it typed in is a draft too: a continued line (`› first`
-    // then `  ›`), or the line under an empty first one (review #3975). Without both rules nothing else is read as
-    // the input — an answer above it or hints below are not.
-    let bottom = -1;
-    for (let j = i + 1; j < rows.length; j++) if (INPUT_RULE.test(rows[j]!.text)) { bottom = j; break; }
-    const first = firstTyped(row, from, boxed);
-    if (top >= 0 && bottom >= 0) {
-      // The box's first row begins with its mark; the lowest one (`i`) may be a line of the draft's. Where that row has
-      // none, what is between the rules may be more than the input: the mark's own row says what is typed first.
-      const head = inputMarkEnd(rows[top + 1]!.text, rows[top + 1]!.dim);
-      if (head < 0 && first !== null) return { state: "draft", first };
-      for (let j = top + 1; j < bottom; j++) {
-        const c = j === i ? first : firstTyped(rows[j]!, j === top + 1 ? Math.max(0, head) : 0, boxed);
-        if (c !== null) return { state: "draft", first: c };
-      }
-    }
-    if (first !== null) return { state: "draft", first };
-    return { state: "empty", first: null };
-  }
-  return missing;
-}
-
-/** The agent's input line is on the screen and holds nothing typed: its mark, then nothing or only its dim words (a
- *  placeholder, what it suggests). Rows from `screenRows`. */
-export function inputEmpty(rows: readonly ScreenRow[]): boolean {
-  return inputState(rows) === "empty";
-}
 const COMMAND_STEP_MS = 90;
 const COMMAND_STEPS = 60;
 const COMMAND_STILL = 5;
@@ -1026,127 +922,10 @@ export const BG_STOPPED_ACTIONS: readonly NoticeAction[] = [
   { id: "stop-resume", label: "恢复对话", tone: "primary" },
   { id: "fork", label: "复制一份" },
 ];
-/** Strict shape for a Claude Code background session id passed to `claude attach` / `claude stop`: hex or UUID only. */
-export const CLAUDE_BG_ID = /^(?:[0-9a-f]{8,64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-
-/** Detects Claude Code's "That session is running in the background (<id>). Run `claude attach <id>` ... `claude stop
- *  <id>` ... --fork-session" exit message and returns the strictly validated `<id>`, or null. */
-export function claudeBgRunningId(raw: string): string | null {
-  const plain = raw.slice(-16_384).replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[\s\S])/gu, "");
-  // Capture complete argument tokens in all three places before validating hex/UUID (review #3683).
-  const bg = /running in the background\s*\(([^)\s]+)\)/i.exec(plain)?.[1];
-  const attach = /claude\s+attach\s+([^\s`'".,;)]+)/i.exec(plain)?.[1];
-  const stop = /claude\s+stop\s+([^\s`'".,;)]+)/i.exec(plain)?.[1];
-  if (!bg || !attach || !stop || !/--fork-session/i.test(plain)) return null;
-  if (!CLAUDE_BG_ID.test(bg) || !CLAUDE_BG_ID.test(attach) || !CLAUDE_BG_ID.test(stop)) return null;
-  if (bg.toLowerCase() !== attach.toLowerCase() || bg.toLowerCase() !== stop.toLowerCase()) return null;
-  return bg;
-}
 const NOTICE_LOOKS_MS = [500, 1500];
 /** A list that comes up this soon after a person entered one of the agent's commands is one they opened
  *  (`ScreenChoices.own`). */
 const OWN_LIST_MS = 3000;
-/** How much of a person's input line is kept to tell a command (`byPerson`). */
-const MAX_TYPED_LINE = 200;
-
-/** The lines `after` has that `before` had not, above the agent's input line: what a command printed. Each without
- *  its bullet; rules, the echo of what was typed and blank lines left out. */
-/** Claude Code's own rows while it works or just after: its spinner line (`· Waddling…`, `✻ Crunched for 12s · done
- *  11:30 PM`) and the tip under it. They change on their own; none of them is what a command said (2026-10-14). */
-const SPINNER_ROW = /^[·✢✳✶✻✽*]\s+\S/u;
-const TIP_ROW = /^\s*(?:⎿\s*)?Tip:\s/u;
-/** pi's own rows (read off pi 1.6.1, 2026-12-07, user #940): its input box's top border with what it is doing in it
- *  (`──⋮ Working`, `Compacting context... (escape to cancel)`), its footer (`5.7%/115k (auto)  <model> • thinking off`,
- *  `↑50M ↓105k …`), the row of its extensions' words with `↓ Jump to latest message`, and its model list's hint, wrapped
- *  over rows. None of them is what a command said. */
-const BORDER_ROW = /^\s*[─━—]{2,}/u;
-const PI_FOOTER_ROW = /(?:^|\s)(?:\?|\d+(?:\.\d+)?%)\/\d+(?:\.\d+)?[kM]?(?:\s|$)|^\s*[↑↓]\d/u;
-const PI_JUMP_ROW = /Jump to latest message/u;
-const PI_HINTS = ["Only showing models from configured providers. Use /login to add providers."];
-const piHint = (row: string): boolean => { const t = row.trim(); return t.length >= 6 && PI_HINTS.some((h) => h.includes(t)); };
-const chrome = (row: string): boolean => SPINNER_ROW.test(row) || TIP_ROW.test(row) || BORDER_ROW.test(row) || PI_FOOTER_ROW.test(row) || PI_JUMP_ROW.test(row) || piHint(row);
-
-/** What a screen sends that is one of the agent's own commands (`/model`, `/compact x`): a slash and a name — not a
- *  path it begins with (`/Users/…`, user #940). */
-export const isAgentCommand = (text: string): boolean => /^\s*\/[A-Za-z][\w:.-]*(?:\s|$)/u.test(text);
-
-/** An input line (`inputMarkEnd`, with the row's dim when known), or one marked `>` as some agents mark theirs. */
-const promptRow = (row: string, dim?: readonly boolean[]): boolean => inputMarkEnd(row, dim) >= 0 || /^\s*(?:[│|]\s*)?>(?:\s|$)/u.test(row);
-
-/** What is new on `after` above its input line. With `after` as `screenRows` reads it, an old message's dim `›` is
- *  not where that ends (one may stand below the input, or be all there is while the input is not drawn yet); and an
- *  old message, dim or not, is never itself what was printed. */
-export function printedSince(before: readonly string[], afterRows: readonly (string | ScreenRow)[]): string {
-  const had = new Set(before.map((l) => l.trim()));
-  const after = afterRows.map((r) => (typeof r === "string" ? r : r.text));
-  let end = after.length;
-  for (let i = after.length - 1; i >= 0; i--) {
-    const r = afterRows[i]!;
-    if (promptRow(after[i]!, typeof r === "string" ? undefined : r.dim)) { end = i; break; }
-  }
-  return after.slice(0, end)
-    .filter((l) => l.trim() && !had.has(l.trim()) && !/^[\s─━╭╮╰╯│|]+$/u.test(l) && !promptRow(l) && !chrome(l))
-    .map((l) => l.replace(/^\s*(?:[•⏺●]|⎿)\s*/u, "").trim())
-    .filter(Boolean).slice(-6).join("\n").slice(0, 600);
-}
-
-export { choicesOnScreen, type ScreenChoices } from "./screenChoices.js";
-
-/** A `/btw` side question's answer as Claude Code draws it: over the bottom of its screen while it works — a rule of
- *  `▔`, the question as it was asked (`  /btw …`), the answer indented under it, and, once it is all there, a line
- *  naming the keys (`c to copy · f to fork · Esc to close`). `complete`: that line was seen; without it the answer may
- *  still be arriving. Read off Claude Code 2.1.332 (2026-11-26). */
-export type AsideAnswer = { readonly answer: string; readonly complete: boolean; readonly working: boolean };
-
-const ASIDE_RULE = /^\s*▔{10,}\s*$/u;
-const ASIDE_ASK = /^\s{0,4}\/btw\b/u;
-const ASIDE_KEYS = /\bEsc to close\b|\bc to copy\b/u;
-const ASIDE_INDENT = /^\s*/u;
-/** The panel's own line while the answer is still coming: a spinner and a word (`✽ Answering…`), not the answer. */
-const ASIDE_WORKING = /^\s*[✳✶✷✸✹✺✻✼✽✢✣✤✥·*•]\s+\S.*…\s*$/u;
-/** A character that ends a word by itself (Chinese sets no spaces): wrapped rows of a paragraph join without one. */
-const CJK = /[⺀-鿿豈-﫿　-〿＀-￯]/u;
-
-/** The side question's panel on the screen, if it shows one: its answer lines, dedented, a paragraph a line. */
-export function asideOnScreen(lines: readonly string[]): AsideAnswer | null {
-  let rule = -1;
-  for (let i = lines.length - 1; i >= 0; i--) if (ASIDE_RULE.test(lines[i]!)) { rule = i; break; }
-  if (rule < 0) return null;
-  let ask = -1;
-  for (let i = rule + 1; i < Math.min(lines.length, rule + 4); i++) if (ASIDE_ASK.test(lines[i]!)) { ask = i; break; }
-  if (ask < 0) return null;
-  // The question itself may take several rows: the answer begins after the blank row under it.
-  let from = ask + 1;
-  while (from < lines.length && lines[from]!.trim()) from += 1;
-  const text: string[] = [];
-  let complete = false, working = false;
-  for (let i = from; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (!line.trim()) { text.push(""); continue; }
-    if (ASIDE_INDENT.exec(line)![0].length >= 4) {
-      // Its spinner says an answer is on the way; it is not part of the answer.
-      if (ASIDE_WORKING.test(line)) { working = true; continue; }
-      text.push(line);
-      continue;
-    }
-    if (ASIDE_KEYS.test(line)) complete = true;
-    // Anything else at the margin is the screen again, not the panel.
-    break;
-  }
-  while (text.length && !text[text.length - 1]!.trim()) text.pop();
-  const rows = text.filter((l) => l.trim());
-  if (!rows.length) return working ? { answer: "", complete, working } : null;
-  const indent = Math.min(...rows.map((l) => ASIDE_INDENT.exec(l)![0].length));
-  const paragraphs: string[][] = [[]];
-  for (const line of text) {
-    if (!line.trim()) { if (paragraphs[paragraphs.length - 1]!.length) paragraphs.push([]); continue; }
-    paragraphs[paragraphs.length - 1]!.push(line.slice(indent).trimEnd());
-  }
-  const answer = paragraphs.filter((p) => p.length)
-    .map((p) => p.reduce((out, row) => (!out ? row : out + (CJK.test(out.slice(-1)) || CJK.test(row[0] ?? "") ? "" : " ") + row), ""))
-    .join("\n\n").trim();
-  return answer || working ? { answer, complete, working } : null;
-}
 
 /** A reply a screen sent, kept until the agent's own record holds it. The record is what the screens show, and a
  *  message reaches it late: the agent writes it down only as its turn begins — seconds after, for a session's first —
@@ -1161,87 +940,6 @@ const MAX_SENT = 6;
 const MAX_OPEN_CALLS = 200;
 const SENT_KEEP_MS = 15 * 60_000;
 const MAX_SENT_CHARS = 4_000;
-
-/** How far a turn has come, as the agent's own screen counts it: the tokens that have come from the model (`down`) or
- *  gone to it (`up`). The screens show it beside "Working": a number that moves says it is not stuck (2026-10-08, user:
- *  working 建议加上token数量，不然都不知道是不是卡死了). */
-export type TurnProgress = { readonly tokens: number; readonly way: "down" | "up" };
-
-/** Claude Code's line while it works, as its screen draws it: one of its spinner's glyphs at the row's start, a word
- *  of its own, and in brackets how long and how many tokens — `✻ Pondering… (1m 5s · ↓ 3.3k tokens · esc to interrupt)`
- *  (seen on 2.1.292, scripts/claude_working_probe.ts). Read for the tokens alone: the count and its arrow. Null when
- *  no such line is on screen or it names no tokens yet (the first seconds of a turn). As with `compactingOnScreen`,
- *  only a row that begins with the glyph: an answer that quotes such a line is indented or begins with its bullet. */
-export function workingOnScreen(lines: readonly string[]): TurnProgress | null {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const row = /^[·✢✳✶✻✽*]\s+\S[^()]*\((.*)\)\s*$/u.exec(lines[i]!);
-    if (!row) continue;
-    const said = /(?:^|[\s·])([↑↓])\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s+tokens?\b/u.exec(row[1]!);
-    if (!said) return null;
-    const scale = said[3] ? (said[3].toLowerCase() === "k" ? 1_000 : 1_000_000) : 1;
-    return { tokens: Math.round(Number(said[2]) * scale), way: said[1] === "↑" ? "up" : "down" };
-  }
-  return null;
-}
-
-/** Claude Code's prompt suggestion, read off the last rows of its screen (docs/simple-view-v0.md §5.6). Its input is
- *  the line that begins `❯ `; empty, it shows what it offers as your next message in dim letters (seen on 2.1.292,
- *  scripts/claude_suggestion_probe.ts: `❯ ⟦add both⟧`). What you typed there is not dim, so it is never taken for one;
- *  nor are the examples it shows before the first message (`Try "…"`). Null: no input line in these rows, an empty
- *  one, or one with typing in it. */
-export function suggestionOnScreen(rows: readonly ScreenRow[]): string | null {
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i]!;
-    if (!/^❯[ \u00a0]/.test(row.text)) continue;
-    const said = row.text.slice(2);
-    if (!said.trim()) return null;
-    for (let x = 2; x < row.text.length; x++) if (row.text[x]!.trim() && !row.dim[x]) return null;
-    const text = said.trim().replace(/\s+/g, " ");
-    return /^Try "|^Press /.test(text) || text.length > 300 ? null : text;
-  }
-  return null;
-}
-
-/** The last `count` rows of a screen with anything on them, each with which of its characters are dim. */
-export function screenRows(term: { readonly rows: number; readonly cols: number; readonly buffer: { readonly active: import("@xterm/headless").IBuffer } }, count = 10): ScreenRow[] {
-  const buffer = term.buffer.active;
-  const out: ScreenRow[] = [];
-  for (let y = buffer.baseY + term.rows - 1; y >= buffer.baseY && out.length < count; y--) {
-    const line = buffer.getLine(y);
-    if (!line) continue;
-    const row = lineRow(line, term.cols);
-    if (row.text) out.unshift(row);
-  }
-  return out;
-}
-
-/** The screen as it stands, blank rows too (none after the last): what `codexErrorOnScreen` reads, row for row as
- *  the screen's text, with each row's dim characters, so an old message's dim `›` is not taken for the input. */
-export function screenAllRows(term: Parameters<typeof screenRows>[0]): ScreenRow[] {
-  const buffer = term.buffer.active;
-  const out: ScreenRow[] = [];
-  for (let y = buffer.baseY; y < buffer.baseY + term.rows; y++) {
-    const line = buffer.getLine(y);
-    out.push(line ? lineRow(line, term.cols) : { text: "", dim: [] });
-  }
-  while (out.length && !out[out.length - 1]!.text) out.pop();
-  return out;
-}
-
-/** One row's text, its trailing blanks cut, and which of its characters are dim. */
-function lineRow(line: import("@xterm/headless").IBufferLine, cols: number): ScreenRow {
-  let text = "";
-  const dim: boolean[] = [], grey: boolean[] = [];
-  for (let x = 0; x < cols; x++) {
-    const cell = line.getCell(x);
-    if (!cell) break;
-    const chars = cell.getChars();
-    if (!chars && cell.getWidth() === 0) continue;   // the second half of a wide character
-    for (const ch of chars || " ") { text += ch; dim.push(!!cell.isDim()); grey.push(greyCell(cell)); }
-  }
-  text = text.replace(/\s+$/, "");
-  return { text: text.trim() ? text : "", dim: dim.slice(0, text.length), grey: grey.slice(0, text.length) };
-}
 
 export function permissionTarget(tool: string, input: unknown): string {
   const i = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
@@ -1390,6 +1088,9 @@ class Session {
   agyPendingFailed = false;
   agyPendingMail = false;
   agyHolding = false;
+  /** True after `AgyStop` allowed a clean turn to stop (no queued mail), until the trailing `AgyStatus(idle)` arrives
+   *  so a message queued in that brief gap is still looked for immediately. */
+  agyStopped = false;
   /** Codex: brief second look for its screen error block after `state=error`, and the stale error standing at turn start (#2806). */
   codexLook: NodeJS.Timeout | null = null;
   codexLookInputSeq = 0;
@@ -1516,8 +1217,8 @@ class Session {
   /** When a person last entered one of its commands from a screen, or took a row of a list they opened (`byPerson`):
    *  a list that comes up right after is theirs. 0 once anything else was sent it. */
   commandAt = 0;
-  /** What a person has typed on its input line so far, from a full keyboard (`byPerson`). */
-  typedLine = "";
+  /** 1-bit in-memory PTY input-dirty tracker & slash-command name detector (`ptyInput.ts`, #5730). */
+  readonly ptyInput = new PtyInputTracker();
   /** What its screen says of trying to reach its service again (`troubleOnScreen`); "" when it says nothing. */
   trouble = "";
   /** The same line read for what it waits for (`retryOnScreen`); null when its screen says nothing of it. */
@@ -1903,6 +1604,8 @@ export class TerminalHost {
     s.resumedFrom = kept.resumedFrom; s.forked = kept.forked; s.attachedBg = Boolean(kept.attachedBg); s.ownSessionId = kept.ownSessionId; s.sessionByHook = kept.sessionByHook;
     if (s.attachedBg) s.notices = [{ id: BG_ATTACH_NOTICE, text: BG_ATTACH_TEXT, at: this.o.now() }];
     s.profile = kept.profile; s.apiBaseUrl = kept.given.apiBaseUrl?.trim() || null; s.browserKey = kept.browserKey; s.given = kept.given; s.hold = kept.hold;
+    // Restored across a daemon restart: conservatively fall back to full screen draft detection until a clean turn or empty prompt.
+    s.ptyInput.markDirty();
     s.device = this.device(s);
     if (kept.harness === "codex") {
       s.term.parser.registerOscHandler(9, () => { s.attention = true; this.mainWaitingStarted(s); return true; });
@@ -2612,6 +2315,7 @@ export class TerminalHost {
       // It rests; that is no result to tell of.
       case "StopCancelled": {
         if (agentId) { this.clearSubagent(s, agentId); return null; }
+        s.ptyInput.onInterrupt();
         this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
         this.abortAutoRetry(s);
         this.over(s);
@@ -2678,6 +2382,7 @@ export class TerminalHost {
         } else if (error) {
           this.settleRetryTicket(s, "failed", false);
         } else if (!error && wasBusy && p.cancelled === true) {
+          s.ptyInput.onInterrupt();
           this.abortAutoRetry(s);
         }
         if (s.retryTicket?.phase !== "pending" && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
@@ -2738,6 +2443,8 @@ export class TerminalHost {
         else if (now.state === "working") { s.attention = false; this.setMainStatus(s, "working"); }
         else if (now.state === "idle" || now.state === "error") {
           s.attention = false;
+          const wasStopped = s.agyStopped;
+          s.agyStopped = false;
           const wasBusy = s.mainStatus === "working" || this.hasMainWait(s);
           const isErr = now.state === "error";
           const hasAgyErr = Boolean(s.agentSessionId && this.opts.agyError);
@@ -2759,9 +2466,40 @@ export class TerminalHost {
           if (deferReset && !s.agyHolding && s.retryTicket === null) this.over(s);   // no retry can come
           // It leaves no program waiting: what a room has for it is typed in now that it rests (`say`), unless waiting
           // to auto-retry or holding for a late agy error step.
-          if (wasBusy && !this.retryBusy(s) && !s.agyHolding && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
+          if ((wasBusy || (wasStopped && !isErr)) && !this.retryBusy(s) && !s.agyHolding && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
         }
         return null;
+      }
+      case AGY_STOP_EVENT: {
+        if (s.harness !== "agy" || s.acp) return null;
+        const reason = typeof p.termination_reason === "string" ? p.termination_reason : "";
+        const errText = typeof p.error === "string" ? p.error.trim() : "";
+        if (reason === "USER_CANCELED") {
+          s.ptyInput.onInterrupt();
+          return null;
+        }
+        // Errors and hard loop/budget limits stay with `AgyStatus` + `agyFailed` so error reporting and auto-retry run undisturbed.
+        if (errText || (reason !== "" && reason !== "NO_TOOL_CALL" && reason !== "TERMINAL_STEP_TYPE" && reason !== "INJECTED_RESPONSE")) {
+          s.ptyInput.markDirty();
+          return null;
+        }
+        const at = typeof p.at === "number" && Number.isFinite(p.at) ? p.at : 0;
+        if (at && at > s.agyAt) s.agyAt = at;
+        s.recoverReady = true;
+        s.attention = false;
+        this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s);
+        this.turnEnded(s, true, p.last_assistant_message);
+        this.setMainStatus(s, "idle");
+        this.opts.turnSaid?.(s.id, p.last_assistant_message);
+        const takes = !this.stillWaiting(s) && !this.retryBusy(s) && !s.agyHolding;
+        const mail = this.opts.mail?.(s.id, takes, true) ?? null;
+        if (!takes || !mail) {
+          s.agyStopped = true;
+          return null;
+        }
+        s.agyStopped = false;
+        this.setMainStatus(s, "working");
+        return { decision: "continue", reason: mail };
       }
       case "CodexNotify": {
         const thread = typeof p["thread-id"] === "string" ? p["thread-id"] : "";
@@ -2866,11 +2604,17 @@ export class TerminalHost {
     // there is chosen or pasted, not said (review #3916).
     if (setup) return SAY_BLOCK_REASONS.setup;
     const input = this.inputStatus(s);
-    if (input === "empty") return null;
+    if (input === "empty") {
+      if (s.mainStatus === "idle" && !s.learning) s.ptyInput.onScreenEmpty();
+      return null;
+    }
     if (s.learning && !learned) return SAY_BLOCK_REASONS.learning;
     // What is typed in its input holds a message back again (user #3972, after #3903 took it out): the message would be
     // entered with the user's unsent words. No input on its screen too — Codex's `!` shell would run it as a command.
     if (input === "missing") return SAY_BLOCK_REASONS.noInput;
+    // When no human input or interrupt touched the PTY since the last clean turn / empty screen, a screen `"draft"`
+    // reading is a CLI theme/hint chrome artifact, never an unsent user draft (#5730).
+    if (!learned && !s.ptyInput.dirty) return null;
     return learned ? SAY_BLOCK_REASONS.draft : this.draftHolds(s);
   }
 
@@ -2903,6 +2647,7 @@ export class TerminalHost {
     // an update was never woken, its messages said `idle: it gets the message now` and stayed `sent`).
     if (this.sessions.get(id) !== s || this.sayBlockReason(s, true) !== null) return false;
     this.ownEnds(s);
+    s.ptyInput.onSystemSubmit();
     this.write(id, replyBytes(text, s.acp ? true : this.bracketedPaste(id), true));
     return true;
   }
@@ -3000,8 +2745,7 @@ export class TerminalHost {
   /** What stands in its input line (Antigravity marks its own with `>`). */
   private inputStatus(s: Session): InputState {
     if (s.acp) return "empty";   // the driver takes a message whenever: one sent during a turn waits for its end
-    const rows = screenRows(s.term, s.rows);
-    return s.harness === "agy" ? agyInputState(rows, s.agyModel) : inputState(rows);
+    return readHarnessInput(s.harness, screenRows(s.term, s.rows), s.agyModel).state;
   }
 
   /** Why the text in its input holds back what a room types in; null: it does not (the setting is off, user #4150) and
@@ -3009,8 +2753,7 @@ export class TerminalHost {
    *  be run. */
   private draftHolds(s: Session): string | null {
     if (this.opts.holdForDraft?.() ?? true) return SAY_BLOCK_REASONS.draft;
-    const rows = screenRows(s.term, s.rows);
-    return (s.harness === "agy" ? agyFirstTyped(rows) : readInput(rows).first) === "/" ? SAY_BLOCK_REASONS.draftCommand : null;
+    return readHarnessInput(s.harness, screenRows(s.term, s.rows), s.agyModel).first === "/" ? SAY_BLOCK_REASONS.draftCommand : null;
   }
 
   private inputClear(s: Session): boolean {
@@ -3051,6 +2794,7 @@ export class TerminalHost {
     if (before) return { given: false, why: before };
     if (s.status !== "idle") {
       this.learnCut(s);
+      s.ptyInput.onInterrupt();
       s.proc!.write("\x1b");
       const step = o.stepMs ?? 200, until = this.o.now() + (o.waitMs ?? 5000);
       const now = (): string => s.status;
@@ -3403,6 +3147,7 @@ export class TerminalHost {
       } else this.over(s);
       return true;
     }
+    s.ptyInput.onInterrupt();
     this.abortAutoRetry(s);
     this.over(s);
     this.workDone(s);
@@ -3490,7 +3235,7 @@ export class TerminalHost {
       s.agyPendingMail = false;
       s.agyHolding = false;
       if (wasHolding && s.retryTicket?.phase !== "pending") this.stripRetrying(s);
-      if (pendingOk && s.retryTicket?.phase !== "pending") { this.settleRetryTicket(s, "succeeded"); if (s.mainStatus === "idle") this.over(s); }
+      if (pendingOk && s.retryTicket?.phase !== "pending") { s.ptyInput.onTurnEnded(true); this.settleRetryTicket(s, "succeeded"); if (s.mainStatus === "idle") this.over(s); }
       if (pendingFailed) this.settleRetryTicket(s, "failed", s.mainStatus === "idle");
       if (pendingMail && s.retryTicket?.phase !== "pending" && s.mainStatus === "idle" && !this.stillWaiting(s)) this.opts.mail?.(s.id, false);
       this.retryAgyRatingSkip(s);
@@ -3514,6 +3259,7 @@ export class TerminalHost {
   private turnEnded(s: Session, ok: boolean, said: unknown, always = false, deferReset = false, session: string | null = s.agentSessionId ?? null): void {
     this.workDone(s);
     if (!always && s.mainStatus !== "working" && !this.hasMainWait(s)) return;
+    if (!deferReset || !ok) s.ptyInput.onTurnEnded(ok);
     if (s.retryTicket) {
       if (s.retryTicket.startTimer) { clearTimeout(s.retryTicket.startTimer); s.retryTicket.startTimer = null; }
       s.retryTicket.claimPrompt = false;
@@ -4071,6 +3817,7 @@ export class TerminalHost {
           await pause(200);
         }
       } catch { /* gone */ }
+      if (s.learnCut || (s.learnSlash && !this.inputClear(s))) s.ptyInput.markDirty();
       s.learning = false;
       s.learnSlash = false;
     }
@@ -4258,26 +4005,25 @@ export class TerminalHost {
    *  row of a list the person opened is taken, is theirs (`ScreenChoices.own`). The mouse, the arrow keys and the
    *  service's own typing (a level asked for) open none; `plain`, words sent, Enter on anything else and a room's
    *  message (`say`) end what a command opened: a list after them is the agent's (review #2630). */
-  byPerson(id: string, input: { readonly command?: boolean; readonly plain?: boolean; readonly took?: boolean; readonly data?: string }): void {
+  byPerson(id: string, input: { readonly command?: boolean; readonly plain?: boolean; readonly draft?: boolean; readonly took?: boolean; readonly keys?: readonly string[]; readonly data?: string }): void {
     const s = this.sessions.get(id);
     if (!s) return;
     const now = this.o.now();
-    const submitted = Boolean(input.command || input.plain || input.took || (input.data !== undefined && /[\r\n]/.test(input.data)));
-    if (submitted || (input.data !== undefined && isUserTyping(input.data))) this.userActed(s, submitted);
+    const raw = input.data !== undefined ? s.ptyInput.onUserRaw(input.data) : null;
+    const keys = input.keys !== undefined ? s.ptyInput.onUserKeys(input.keys) : null;
+    if (input.draft) s.ptyInput.onUserDraft();
+    if (input.command) s.ptyInput.onUserSubmit(true);
+    else if (input.plain) s.ptyInput.onUserSubmit(false);
+    const submitted = Boolean(input.command || input.plain || input.took || keys?.submitted || (raw && raw.submits.length > 0));
+    if (submitted || input.draft || raw?.typing || keys?.typing) this.userActed(s, submitted);
     if (input.command) s.commandAt = now;
     if (input.plain) this.ownEnds(s);
     if (input.took) { if (this.ownStands(s)) s.commandAt = now; else this.ownEnds(s); }
-    if (input.data === undefined) return;
-    // Its words, without what a key sends that is no character (the arrows, a paste's brackets, the mouse's reports).
-    const text = input.data.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|[\s\S])/gu, "");
-    for (const ch of text) {
-      if (ch === "\r" || ch === "\n") {
-        if (isAgentCommand(s.typedLine) || this.ownStands(s)) s.commandAt = now;
+    if (raw) {
+      for (const isCmd of raw.submits) {
+        if (isCmd || this.ownStands(s)) s.commandAt = now;
         else this.ownEnds(s);
-        s.typedLine = "";
-      } else if (ch === "\x7f" || ch === "\b") s.typedLine = s.typedLine.slice(0, -1);
-      else if (ch === "\x15" || ch === "\x03") s.typedLine = "";
-      else if (ch >= " ") s.typedLine = (s.typedLine + ch).slice(-MAX_TYPED_LINE);
+      }
     }
   }
 
@@ -4397,6 +4143,8 @@ export class TerminalHost {
           s.agyHolding = false;
         }
         s.turnSeq += 1;
+        s.agyStopped = false;
+        s.ptyInput.onTurnStarted();
         if (s.run === "unseen") s.run = s.heardTurnSeq = s.turnSeq;
         if (s.retryTicket?.phase === "awaiting-start") {
           if (s.retryTicket.startTimer) { clearTimeout(s.retryTicket.startTimer); s.retryTicket.startTimer = null; }

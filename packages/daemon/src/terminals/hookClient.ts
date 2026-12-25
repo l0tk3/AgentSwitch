@@ -18,6 +18,10 @@
  *    node hookClient.js agy             Antigravity CLI's status line (terminals/agy.ts): its state on stdin; what the
  *                                       service follows of it is handed on (never the account's e-mail, plan or
  *                                       quota), and the model's name is printed for the line under its input
+ *    node hookClient.js agy-stop        Antigravity CLI's native `Stop` hook (`hooks.json`): relays minimal turn-end
+ *                                       metadata on stdin to the service and prints strict protojson (`{}` or
+ *                                       `{"decision":"continue","reason":"..."}`) so queued room messages continue
+ *                                       without PTY typing; quiet `{}` outside AgentSwitch terminals
  *    node hookClient.js status <file>   Claude Code's status line (terminals/meter.ts): its state on stdin; how full
  *                                       the context is and the 5-hour and 7-day allowances are handed on (nothing
  *                                       else of it), and the user's own status line (`command` in <file>) is run with
@@ -172,6 +176,46 @@ async function agy(): Promise<string> {
   return line;
 }
 
+/** Antigravity CLI native `Stop` hook: relays only turn-end metadata (never account/quota/workspace secrets) and prints
+ *  strict protojson (`{"decision":"continue","reason":"..."}` or `{}`). Always fails open with `{}`. */
+const AGY_STOP_WAIT_MS = 8000;
+async function agyStop(): Promise<string> {
+  const raw = await readStdin();
+  if (!url || !id || !token) return "{}";
+  let said: Record<string, unknown> = {};
+  try { said = JSON.parse(raw || "{}") as Record<string, unknown>; } catch { return "{}"; }
+  const text = (v: unknown): string => (typeof v === "string" ? v : "");
+  const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const last = text(said.finalModelOutput ?? said.final_model_output).slice(0, 60_000);
+  const payload: Record<string, unknown> = {
+    at: Date.now(),
+    session_id: text(said.conversationId ?? said.conversation_id ?? said.session_id).slice(0, 200),
+    cwd: text(said.cwd).slice(0, 4096),
+    execution_num: num(said.executionNum ?? said.execution_num),
+    termination_reason: text(said.terminationReason ?? said.termination_reason).slice(0, 80),
+    error: text(said.error).slice(0, 1000),
+    fully_idle: said.fullyIdle === true || said.fully_idle === true,
+    continuation_active: said.continuationActive === true || said.continuation_active === true,
+    ...(last ? { last_assistant_message: last } : {}),
+  };
+  let res: { status: number; text: string } | null;
+  try {
+    res = await Promise.race([
+      post(`${url}/terminals/hook`, { "content-type": "application/json", authorization: `Bearer ${token}`, "x-agentswitch-terminal": id }, JSON.stringify({ event: "AgyStop", payload })),
+      new Promise<null>((r) => setTimeout(() => r(null), AGY_STOP_WAIT_MS).unref()),
+    ]);
+  } catch {
+    return "{}";
+  }
+  if (!res || res.status < 200 || res.status >= 300) return "{}";
+  const body = JSON.parse(res.text || "{}") as { output?: { decision?: unknown; reason?: unknown } };
+  const out = body.output;
+  if (out && typeof out === "object" && out.decision === "continue" && typeof out.reason === "string" && out.reason) {
+    return JSON.stringify({ decision: "continue", reason: out.reason });
+  }
+  return "{}";
+}
+
 /** Claude Code's status line: the user's own runs with the same input while the service is told the numbers. The
  *  line is printed as the user's printed it (colours, several lines); the service is waited for a moment at most. */
 const OWN_LINE_MS = 10_000;
@@ -231,6 +275,11 @@ else if (process.argv[2] === "agy") {
   agy().catch(() => "").then((out) => {
     if (out) process.stdout.write(out, () => process.exit(0));
     else process.exit(0);
+  });
+}
+else if (process.argv[2] === "agy-stop") {
+  agyStop().catch(() => "{}").then((out) => {
+    process.stdout.write(out || "{}", () => process.exit(0));
   });
 }
 else if (process.argv[2] === "wait") {

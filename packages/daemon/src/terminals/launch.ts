@@ -9,7 +9,7 @@ import { EFFORT, effortArgs } from "../harness/efforts.js";
 import { codexHookArgs } from "./codexHooks.js";
 import { GROK_HOOK_NODE, GROK_HOOK_SCRIPT } from "./grokHooks.js";
 import { claudeStatusLine, ownStatusLine } from "./meter.js";
-import { AGY_HOME_VAR, agyDenyRules, agySettings } from "./agy.js";
+import { AGY_HOME_VAR, AGY_HOOK_NODE, AGY_HOOK_SCRIPT, agyDenyRules, agySettings } from "./agy.js";
 import { CodexCompanion } from "./codexTerminal.js";
 import { writeCodexCatalog } from "./codexCatalog.js";
 import { homedir } from "node:os";
@@ -78,6 +78,9 @@ export type LauncherOptions = {
   /** Antigravity gets the Chat Room's tools where AgentSwitch's entry is in its MCP configuration (agy.ts
    *  `ensureAgyMcp`), looked for as each of its terminals starts; else it goes without them. */
   readonly agyMcp?: () => boolean;
+  /** Antigravity gets AgentSwitch's native `Stop` hook (`hooks.json`, `ensureAgyHooks`) for queued room delivery at
+   *  turn end; absent or false: queued messages still fall back to `host.say` on idle. */
+  readonly agyHooks?: () => boolean;
   /** OpenCode's TUI attaches to a private server the service starts and watches (status, permission requests;
    *  opencodeTerminal.ts); without it, or when that server does not start, it runs `--standalone` and its status is
    *  guessed. */
@@ -636,7 +639,13 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         if (!overAcp && opts.trustedFolders) pretrust("agy", req.cwd, env, trustFor(req, opts.trustedFolders()));
         // The Chat Room's tools: an entry of ours in its own MCP configuration (agy.ts), looked for now. Over ACP,
         // `acpPlan` passes the Chat Room server directly in `session/new` `mcpServers` (#5070).
-        if (!overAcp) opts.agyMcp?.();
+        if (!overAcp) {
+          opts.agyMcp?.();
+          if (opts.agyHooks?.()) {
+            env[AGY_HOOK_NODE] = node;
+            env[AGY_HOOK_SCRIPT] = script;
+          }
+        }
         // Settings of this one start, never saved: its status line is the hook program (status, the conversation it
         // writes, its title, its model), and asking each time is stated — it starts in `auto` unless told.
         // A profile that pays by a Gemini API key (docs/profiles-v0.md §6.4): `modelProvider: "gemini"` for this start

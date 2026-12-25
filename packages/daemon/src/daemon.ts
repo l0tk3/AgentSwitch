@@ -72,7 +72,7 @@ import { listenRemote, type RemoteListener } from "./remote/server.js";
 import { mergeLogged } from "./models/discovery.js";
 import { CodexHookTrust, codexHookArgs } from "./terminals/codexHooks.js";
 import { ensureGrokHooks, ensureGrokKit, grokHome } from "./terminals/grokHooks.js";
-import { AGY_HOME_VAR, agyGeminiDir, agyHome, ensureAgyMcp } from "./terminals/agy.js";
+import { AGY_HOME_VAR, agyGeminiDir, agyHome, ensureAgyHooks, ensureAgyMcp } from "./terminals/agy.js";
 import { agyErrors } from "./sessions/agy.js";
 import { listAgyKeyModels } from "./models/agyModels.js";
 import { ModelOffers } from "./models/modelOffers.js";
@@ -556,6 +556,9 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         // Antigravity's Chat Room tools are an entry of ours in its own MCP configuration (terminals/agy.ts), looked
         // for — and written again where it is gone — as each of its terminals starts: the kit under this service's node.
         agyMcp: () => ensureAgyMcp(agyGeminiDir(), stable(process.execPath), stable(ROOM_KIT_SCRIPT)),
+        // Antigravity's native Stop hook (`~/.gemini/config/hooks.json`, terminals/agy.ts): continues queued room
+        // messages directly at turn end without PTY typing, and is a fast `{}` no-op outside AgentSwitch terminals.
+        agyHooks: () => ensureAgyHooks(agyGeminiDir(), QUICK_HOOK_TIMEOUT_S),
         // Codex on its own, as its command line starts it (2026-10-08, user: 你直接改回命令行吧). Through an app-server of
         // the terminal's own a screen could set its model and effort (codexTerminal.ts), but a session made that way is
         // marked as an app's, not the command line's (`codex app-server` says so itself, with no option), and Codex's

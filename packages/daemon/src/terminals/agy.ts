@@ -33,12 +33,33 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { rootSpellings, type ProtectedPaths } from "../core/protected.js";
-import type { PermissionMode, ScreenRow } from "./host.js";
+import type { PermissionMode } from "./host.js";
+import type { InputState, ScreenRow } from "./screenDetect.js";
 
 export { AGY_HOME_VAR, agyGeminiDir, agyHome } from "../sessions/agy.js";
+export type { InputState };
 
 /** The event the hook program hands the service for each run of the status line. */
 export const AGY_STATUS_EVENT = "AgyStatus";
+/** The event the hook program hands the service when Antigravity's native `Stop` hook runs (`hooks.json`). */
+export const AGY_STOP_EVENT = "AgyStop";
+/** Top-level hook entry name written into `<geminiDir>/config/hooks.json`. */
+export const AGY_HOOK_NAME = "agentswitch";
+/** Terminal env vars naming the hook runner (shared with `grokHooks.ts`, never hardcoded into `hooks.json`). */
+export const AGY_HOOK_NODE = "AGENTSWITCH_TERMINAL_NODE";
+export const AGY_HOOK_SCRIPT = "AGENTSWITCH_TERMINAL_HOOK_SCRIPT";
+
+/** The Stop hook command: in an AgentSwitch terminal it runs `hookClient.js agy-stop`; anywhere else (Antigravity
+ *  desktop app, IDE, standalone `agy` CLI, or ACP terminals where `AGY_HOOK_NODE`/`AGY_HOOK_SCRIPT` are unset) it
+ *  drains stdin and prints `{}` in pure `/bin/sh` without spawning Node. */
+export const AGY_HOOK_COMMAND =
+  `if [ -n "\${AGENTSWITCH_TERMINAL_ID-}" ] && [ -x "\${${AGY_HOOK_NODE}-}" ] && [ -f "\${${AGY_HOOK_SCRIPT}-}" ]; ` +
+  `then exec "$${AGY_HOOK_NODE}" "$${AGY_HOOK_SCRIPT}" agy-stop; else cat >/dev/null 2>&1 || :; printf '{}'; fi`;
+
+/** The `agentswitch` hook entry in Antigravity's `hooks.json` (`Stop` is a flat list of handler objects). */
+export const agyHookEntry = (timeoutS: number): { readonly Stop: readonly { readonly type: "command"; readonly command: string; readonly timeout: number }[] } => ({
+  Stop: [{ type: "command", command: AGY_HOOK_COMMAND, timeout: timeoutS }],
+});
 
 /** `--settings` for one terminal: the status line that reports to the service (`statusCommand`; none: its status is
  *  guessed from its output), asking each time where that is how the terminal was started, and (`deny`) the protected
@@ -116,9 +137,6 @@ export function agyStatus(p: Readonly<Record<string, unknown>>, started: Permiss
     : cycle === "plan" ? "plan" : /^accept[-_]?edits$/i.test(cycle) ? "acceptEdits" : cycle === "" || cycle === "default" ? "default" : null;
   return { state, mode, title: text(p.conversation_title).replace(/\s+/g, " ").trim(), model: text(p.model).trim(), at: typeof p.at === "number" ? p.at : 0 };
 }
-
-/** Input-line state read off a terminal screen without capturing or returning any typed text. */
-export type InputState = "empty" | "draft" | "missing";
 
 /** Antigravity CLI proactive feedback survey (`ProactiveFeedbackModel.View` in 1.5.31): replaces the bottom `>` input
  *  box until `0` or Esc skips it (lead #2956/#2962/#3631). */
@@ -311,6 +329,39 @@ export function ensureAgyMcp(geminiDir: string | null, node: string, script: str
     writeFileSync(part, `${JSON.stringify({ ...config, mcpServers: servers }, null, 2)}\n`, { mode });
     renameSync(part, file);
     return (now as { disabled?: unknown } | undefined)?.disabled !== true;
+  } catch {
+    return false;
+  }
+}
+
+/** AgentSwitch's `Stop` hook entry is in `<gemini dir>/config/hooks.json`, written now when missing or outdated while
+ *  preserving every other named hook and any user-set `enabled: false` on `agentswitch`. False when unavailable,
+ *  unparseable, disabled by user, or turned off via `AGENTSWITCH_AGY_HOOKS=0`. Never throws. */
+export function ensureAgyHooks(geminiDir: string | null, timeoutS: number, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!geminiDir || env.AGENTSWITCH_AGY_HOOKS === "0") return false;
+  const dir = join(geminiDir, "config"), file = join(dir, "hooks.json");
+  try {
+    if (!existsSync(geminiDir)) return false;
+    const before = existsSync(file) ? readFileSync(file, "utf8") : null;
+    let config: Record<string, unknown> = {};
+    if (before !== null && before.trim() !== "") {
+      const parsed: unknown = JSON.parse(before);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+      config = parsed as Record<string, unknown>;
+    }
+    const now = config[AGY_HOOK_NAME];
+    if (now !== undefined && (!now || typeof now !== "object" || Array.isArray(now))) return false;
+    const existing = now as { Stop?: unknown; enabled?: unknown } | undefined;
+    const want = agyHookEntry(timeoutS);
+    if (existing && JSON.stringify(existing.Stop) === JSON.stringify(want.Stop)) return existing.enabled !== false;
+    const nextEntry = { ...(existing ?? {}), ...want };
+    mkdirSync(dir, { recursive: true });
+    let mode = 0o600;
+    try { mode = statSync(file).mode & 0o777; } catch { /* a new file */ }
+    const part = `${file}.agentswitch-${process.pid}-${Date.now()}.part`;
+    writeFileSync(part, `${JSON.stringify({ ...config, [AGY_HOOK_NAME]: nextEntry }, null, 2)}\n`, { mode });
+    renameSync(part, file);
+    return existing?.enabled !== false;
   } catch {
     return false;
   }

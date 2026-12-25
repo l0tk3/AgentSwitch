@@ -1300,7 +1300,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     try {
       // One of the agent's own commands sent: a list its screen puts up next is the person's (`host.byPerson`, user #2547).
       // Words sent: one it puts up next is its own, whatever command came before (review #2630).
+      // Unsent text/files (`submit: false`): mark the PTY input dirty so screen draft detection holds back room delivery.
       if (body.data.submit) host.byPerson(id, isAgentCommand(text) ? { command: true } : { plain: true });
+      else if (text.length > 0 || files.length > 0) host.byPerson(id, { draft: true });
       // One of the agent's own commands: what its screen says to it is told to the record's screens (it is in no record).
       if (body.data.submit && isAgentCommand(text)) host.commanded(id);
       const bracketed = host.bracketedPaste(id);
@@ -1386,6 +1388,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       catch (err) { return c.json({ error: (err as Error).message }, 400); }
     }
     try {
+      host.byPerson(id, { draft: true });
       host.write(id, replyBytes(`${files.map((f) => f.path).join(" ")} `, host.bracketedPaste(id), false));
     } catch (err) { return failed(c, err); }
     audit.record({ terminal: id, action: "attach", via: via(c), detail: { count: files.length, bytes: files.reduce((n, f) => n + f.size, 0) } });
@@ -1440,8 +1443,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       if (outside) return c.json({ error: "click outside the screen" }, 400);
       const bytes = body.data.keys.map((k) => keySequence(k, ctx)).join("");
       // Enter on a list the person opened: the next list of it is theirs too. On anything else it ends what a command
-      // of theirs opened (review #2630).
-      if (body.data.keys.includes("enter")) host.byPerson(id, { took: true });
+      // of theirs opened (review #2630). Non-viewport keys also mark PTY input dirty for draft safety (#5730).
+      host.byPerson(id, { keys: body.data.keys, ...(body.data.keys.includes("enter") ? { took: true } : {}) });
       if (bytes) host.write(id, bytes);
     } catch (err) { return failed(c, err); }
     // Scrolling is not an action worth a line each notch.
