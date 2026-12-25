@@ -133,16 +133,27 @@ internal fun recordRelative(ms: Long, now: Long = System.currentTimeMillis()): S
     return "${at.monthValue}/${at.dayOfMonth}"
 }
 
-/** One item of a record: what you said, an answer, a run of work. `changes`: opens what that run changed. */
+/** One item of a record: what you said, an answer, a run of work, or a note/error notice. `changes`: opens what that run changed. */
 @Composable
-fun RecordItemRow(item: RecordItem, modifier: Modifier = Modifier, verbose: Boolean = false, running: Boolean = false, changes: (() -> Unit)? = null, pictures: RecordPictureSource? = null) {
+fun RecordItemRow(
+    item: RecordItem,
+    modifier: Modifier = Modifier,
+    verbose: Boolean = false,
+    running: Boolean = false,
+    changes: (() -> Unit)? = null,
+    pictures: RecordPictureSource? = null,
+    isHistorical: Boolean = true,
+    onRetry: (() -> Unit)? = null,
+    retryBusy: Boolean = false,
+    demoExpand: Boolean = false,
+) {
     Box(modifier) {
         when {
             item.kind == RecordItem.Kind.User && item.from != null -> PeerRow(item)
             item.kind == RecordItem.Kind.User -> UserRow(item, pictures)
             item.kind == RecordItem.Kind.Answer -> AnswerRow(item)
             item.kind == RecordItem.Kind.Work -> WorkRow(item, verbose, running, changes, pictures)
-            else -> Text(lookWord(item.text), Modifier.fillMaxWidth(), color = Theme.inkDim, style = mono(11), textAlign = TextAlign.Center)
+            else -> RecordNoteRow(item, isHistorical = isHistorical, onRetry = onRetry, retryBusy = retryBusy, demoExpand = demoExpand)
         }
     }
 }

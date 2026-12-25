@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.dp
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.LocalNav
 import com.agentswitch.android.components.MarkdownView
+import com.agentswitch.android.demo.LocalDemo
+import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BrailleSpinner
 import com.agentswitch.android.design.ChristmasSkySnowOverlay
 import com.agentswitch.android.design.LocalLook
@@ -67,6 +69,7 @@ import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.feed.MessageDisplay
 import com.agentswitch.kit.feed.ModelName
 import com.agentswitch.kit.feed.RecordDisplay
+import com.agentswitch.kit.feed.RecordNoteDisplay
 import com.agentswitch.kit.support.PathDisplay
 import kotlinx.coroutines.launch
 
@@ -96,6 +99,9 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
     val shown = remember(record.items, page.notices, page.retry, page.sent, working) {
         SentReply.appended(ScreenNotice.placed(record.items, page.shownNotices), page.sent, working)
     }
+    val latestUnrecoveredErrorId = remember(shown) { RecordNoteDisplay.latestUnrecoveredErrorId(shown) }
+    val canRetryError = !working && page.status != TerminalStatus.Exited && page.retry == null && page.permissions.isEmpty() && page.choices == null
+    val demoScreen = if (LocalDemo.current) LocalDemoScreen.current else null
 
     var atEnd by remember { mutableStateOf(true) }
     var unseen by remember { mutableStateOf(false) }
@@ -159,9 +165,17 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
                 item(key = "empty") { EmptyState(page, record, terminal, openTerminal) }
             }
             items(shown, key = { it.id }) { item ->
+                val isLatestError = item.id == latestUnrecoveredErrorId
                 RecordItemRow(
-                    item, verbose = verbose, running = working && item.id == record.items.lastOrNull()?.id && item.kind == RecordItem.Kind.Work,
-                    changes = if (canShowChanges) ({ showChanges(item.id) }) else null, pictures = source,
+                    item,
+                    verbose = verbose,
+                    running = working && item.id == record.items.lastOrNull()?.id && item.kind == RecordItem.Kind.Work,
+                    changes = if (canShowChanges) ({ showChanges(item.id) }) else null,
+                    pictures = source,
+                    isHistorical = !isLatestError,
+                    onRetry = if (isLatestError && canRetryError) ({ scope.launch { page.send("continue", sealed = false, fromBox = false) } }) else null,
+                    retryBusy = page.sending,
+                    demoExpand = isLatestError && (demoScreen == "simpleerrors" || demoScreen == "simpleerrorsdark"),
                 )
             }
             // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14).

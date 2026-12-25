@@ -155,7 +155,8 @@ object DemoData {
         val daybreak = screen == "simpledaybreak" || clash
         val busy = screen == "simplebusy" || compact
         val prompt = screen == "simpleprompt"
-        val idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest"
+        val idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest" ||
+            screen == "simpleerrors" || screen == "simpleerrorsdark"
         val five = listOf("low", "medium", "high", "xhigh", "max")
         // `terminalsoutdated`, `terminalrestart`, `terminalrestartmenu`: an agent updated while its terminals ran
         // (docs/terminal-v0.md「agent 更新后重启到新版本」) — two on the older build, one of them to restart once it rests.
@@ -393,6 +394,49 @@ object DemoData {
             items.add(RecordItem(id = "600", kind = RecordItem.Kind.User, at = ago(5), text = "顺便把确认框的文案也看一下", queued = true))
         } else {
             items.add(RecordItem(id = "550", kind = RecordItem.Kind.Answer, at = ago(250), text = "改好了：换成应用里已有的红字删除按钮，禁用时变淡。接下来跑一遍测试确认。"))
+        }
+        // Demo screens for #5617 Simple View error notices (Option B + dismissible dock error bar).
+        if (screen == "simpleerrors" || screen == "simpleerrorsdark") {
+            val demoItems = if (screen == "simpleerrors") listOf(
+                RecordItem(id = "e-u1", kind = RecordItem.Kind.User, at = ago(420), text = "Run full Gradle unit tests and check palette WCAG AA contrast."),
+                RecordItem(
+                    id = "e-w1", kind = RecordItem.Kind.Work, at = ago(410), seconds = 24,
+                    steps = listOf(
+                        RecordStep(kind = RecordStep.Kind.Read, text = "ColorPalette.kt"),
+                        RecordStep(kind = RecordStep.Kind.Run, text = "./gradlew :kit:test :app:testDebugUnitTest"),
+                    ),
+                ),
+                RecordItem(
+                    id = "e-h1", kind = RecordItem.Kind.Note, at = ago(360),
+                    text = "Error: rpc error: code = Unknown desc = HTTP 502 Bad Gateway: upstream connect error or disconnect/reset before headers",
+                ),
+                RecordItem(id = "e-a1", kind = RecordItem.Kind.Answer, at = ago(310), text = "Retried and completed — all 232 tests in `:app` and `:kit` passed with zero warnings."),
+                RecordItem(id = "e-c1", kind = RecordItem.Kind.Note, at = ago(240), text = "Compacted · 899k → 15k"),
+                RecordItem(id = "e-u2", kind = RecordItem.Kind.User, at = ago(30), text = "Now capture the headless emulator screenshots and inspect each one."),
+                RecordItem(
+                    id = "e-err-active", kind = RecordItem.Kind.Note, at = ago(10),
+                    text = "Error: rpc error: code = Unknown desc = HTTP 502 Bad Gateway: upstream connect error or disconnect/reset before headers (gateway-edge-us-west4)",
+                ),
+            ) else listOf(
+                RecordItem(id = "ed-u1", kind = RecordItem.Kind.User, at = ago(600), text = "Check API credentials and rerun the nightly benchmark."),
+                RecordItem(
+                    id = "ed-h1", kind = RecordItem.Kind.Note, at = ago(540),
+                    text = "API Error: 401 {\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
+                ),
+                RecordItem(id = "ed-a1", kind = RecordItem.Kind.Answer, at = ago(480), text = "Switched to work Profile — authentication succeeded."),
+                RecordItem(id = "ed-n1", kind = RecordItem.Kind.Note, at = ago(240), text = "Interrupted"),
+                RecordItem(id = "ed-u2", kind = RecordItem.Kind.User, at = ago(40), text = "Run the full release suite across all modules."),
+                RecordItem(
+                    id = "ed-err-429", kind = RecordItem.Kind.Note, at = ago(12),
+                    text = "Error: 429 RESOURCE_EXHAUSTED: Quota exceeded for Gemini 4 Neon. Resets in 4m 18s.",
+                ),
+            )
+            return SessionRecord(
+                session = summary, items = demoItems, more = false, cursor = 0, rev = "demo-errors",
+                plan = emptyList(),
+                usage = RecordUsage(model = "claude-opus-5-5", used = 36_000, window = 200_000, effort = "high"),
+                mode = "acceptEdits",
+            )
         }
         // An earlier compaction, a line in the record.
         if (compact) items.add(RecordItem(id = "560", kind = RecordItem.Kind.Note, at = ago(200), text = "Compacted · 899k → 15k"))

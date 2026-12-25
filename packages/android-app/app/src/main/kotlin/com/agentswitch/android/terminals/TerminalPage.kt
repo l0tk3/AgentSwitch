@@ -204,7 +204,9 @@ fun TerminalPage(terminal: TerminalInfo, from: String = "Terminals") {
     var viewMode by remember(id) { mutableStateOf(TerminalViewMode.saved(settings, id, demoScreen)) }
     val page = remember(id) {
         val size = settings.float("terminal.fontSize", 10f)
-        if (demo) TerminalPageModel.demo(terminal, DemoData.terminalScreen(demoScreen), DemoData.slashCommands, scope, size, showsScreen = viewMode == TerminalViewMode.Terminal)
+        if (demo) TerminalPageModel.demo(terminal, DemoData.terminalScreen(demoScreen), DemoData.slashCommands, scope, size, showsScreen = viewMode == TerminalViewMode.Terminal).also {
+            if (demoScreen == "simpleerrors") it.error = "Attachment skipped: screenshot-4k.png exceeds 25 MB limit"
+        }
         else TerminalPageModel(terminal, size, viewMode == TerminalViewMode.Terminal, PhoneScreen.id(settings), scope)
     }
     val record = remember(id) { SessionRecordModel(demo = if (demo) { h, sid -> DemoData.sessionRecord(h, sid, demoScreen) } else null) }
@@ -1086,10 +1088,11 @@ private fun Controls(
         }
         HairRule()
         page.error?.let { error ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = Theme.Space.l).padding(top = 6.dp).glitch(error, onAppear = true), verticalAlignment = Alignment.CenterVertically) {
-                Text(error, Modifier.weight(1f), color = Theme.failed, style = plain(13), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Box(Modifier.size(32.dp).clickable(role = Role.Button, onClickLabel = "dismiss") { page.error = null }.semantics { contentDescription = "dismiss" }, contentAlignment = Alignment.Center) { CrossGlyph(Theme.secondaryInk, 15.dp) }
-            }
+            DockErrorBanner(
+                error = error,
+                onDismiss = { page.error = null },
+                modifier = Modifier.padding(horizontal = Theme.Space.l).padding(top = 8.dp).glitch(error, onAppear = true),
+            )
         }
         if (simple) TasksRow(record.plan)
         if (!simple || showKeys) {
