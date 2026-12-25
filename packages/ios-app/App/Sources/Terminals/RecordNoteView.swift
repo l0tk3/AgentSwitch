@@ -129,11 +129,8 @@ struct RecordErrorNoticeView: View {
                     .lineLimit(1)
                 if let code = info.code {
                     Text(code)
-                        .code(11, weight: .medium)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Theme.line.opacity(0.35), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .code(11.5, weight: .semibold)
+                        .foregroundStyle(toneColor)
                 }
                 if let meta = info.resetHint ?? timestampText {
                     Text(meta)
@@ -151,11 +148,8 @@ struct RecordErrorNoticeView: View {
                     .lineLimit(1)
                 if let code = info.code {
                     Text(code)
-                        .code(10.5, weight: .medium)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
+                        .code(11, weight: .semibold)
+                        .foregroundStyle(toneColor)
                 }
                 if let meta = info.resetHint ?? timestampText {
                     Text(meta)
@@ -176,24 +170,20 @@ struct RecordErrorNoticeView: View {
             if look.isClassic {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                     Text("Retry")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                 }
                 .foregroundStyle(retryTint)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(
-                    (info.tone == .waiting ? Theme.waiting.opacity(0.16) : Theme.signal.opacity(0.14)),
-                    in: Capsule()
-                )
+                .padding(.vertical, 3)
+                .padding(.leading, 4)
+                .contentShape(Rectangle())
             } else {
                 Text("[ Retry ]")
                     .mono(11.5, weight: .medium)
                     .foregroundStyle(retryTint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .overlay(Rectangle().strokeBorder(retryTint, lineWidth: 1))
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
             }
         }
         .buttonStyle(.plain)
@@ -357,13 +347,12 @@ struct RecordErrorNoticeView: View {
     }
 }
 
-/// Above-composer dismissible dock error bar (`page.error`, `#5617` §3):
-/// replaces bare floating red text with a crisp single-row banner in Classic & Pixel.
+/// Above-composer dismissible dock error bar (`page.error`, `#5617` §3, `#5668`):
+/// neutral surface with zero colored box/border, semantic leading mark, crisp ink text, and instant dismiss.
 struct DockErrorBanner: View {
     let message: String
     let dismiss: () -> Void
     @Environment(\.interfaceLook) private var look
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.paletteSignature) private var paletteSignature
 
     var body: some View {
@@ -375,14 +364,14 @@ struct DockErrorBanner: View {
                     .foregroundStyle(Theme.failed)
                 Text(message)
                     .font(.system(size: 12))
-                    .foregroundStyle(Theme.failed)
+                    .foregroundStyle(Theme.ink)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button(action: dismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.failed.opacity(0.85))
+                        .foregroundStyle(Theme.secondaryInk)
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
@@ -391,13 +380,10 @@ struct DockErrorBanner: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 8)
-            .background(
-                Theme.failed.opacity(scheme == .dark ? 0.14 : 0.08),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
+            .background(Theme.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Theme.failed.opacity(0.30), lineWidth: 1)
+                    .strokeBorder(Theme.line, lineWidth: 1)
             )
         } else {
             HStack(spacing: 8) {
@@ -406,14 +392,14 @@ struct DockErrorBanner: View {
                     .foregroundStyle(Theme.failed)
                 Text(message)
                     .mono(12)
-                    .foregroundStyle(Theme.failed)
+                    .foregroundStyle(Theme.ink)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button(action: dismiss) {
                     Text("[×]")
                         .mono(12, weight: .medium)
-                        .foregroundStyle(Theme.failed)
+                        .foregroundStyle(Theme.secondaryInk)
                         .padding(.horizontal, 2)
                         .contentShape(Rectangle())
                 }
@@ -423,7 +409,7 @@ struct DockErrorBanner: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(Theme.deck)
-            .overlay(Rectangle().strokeBorder(Theme.failed, lineWidth: 1))
+            .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
         }
     }
 }
