@@ -532,6 +532,21 @@ describe.skipIf(!compiler)("pty-hold --spawner (out-of-coalition holder spawner,
     }
   });
 
+  const waitSocketListening = async (path: string, ms = 8000): Promise<void> => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const ready = await new Promise<boolean>((resolve) => {
+        if (!existsSync(path)) { resolve(false); return; }
+        const sock = createConnection(path);
+        sock.once("connect", () => { sock.end(); resolve(true); });
+        sock.once("error", () => { sock.destroy(); resolve(false); });
+      });
+      if (ready) return;
+      if (Date.now() > end) throw new Error(`timed out waiting for ${path}`);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
   it("spawns holders via authenticated spawner socket, survives spawner SIGTERM, rejects wrong tokens, and falls back when unreachable", async () => {
     const d = mkdtempSync(join(base, "sp"));
     const spawnerSock = join(d, "spawner.sock");
@@ -540,7 +555,7 @@ describe.skipIf(!compiler)("pty-hold --spawner (out-of-coalition holder spawner,
 
     const sp = spawn(binary, ["--spawner", spawnerSock, tokenFile], { stdio: ["ignore", "ignore", "pipe"] });
     spawners.push(sp);
-    await until(() => existsSync(spawnerSock));
+    await waitSocketListening(spawnerSock);
     expect(statSync(spawnerSock).mode & 0o777).toBe(0o600);
 
     // `holding()` picks up AGENTSWITCH_PTY_SPAWNER & AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE from env.
@@ -603,7 +618,7 @@ describe.skipIf(!compiler)("pty-hold --spawner (out-of-coalition holder spawner,
 
     const sp = spawn(binary, ["--spawner", spawnerSock, tokenFile], { stdio: ["ignore", "ignore", "pipe"] });
     spawners.push(sp);
-    await until(() => existsSync(spawnerSock));
+    await waitSocketListening(spawnerSock);
 
     const sendRaw = (payload: Buffer) => new Promise<string>((resolve, reject) => {
       const hdr = Buffer.alloc(4);
@@ -670,7 +685,7 @@ describe.skipIf(!compiler)("pty-hold --spawner (out-of-coalition holder spawner,
     });
     spawners.push(sp);
     try {
-      await until(() => existsSync(spawnerSock));
+      await waitSocketListening(spawnerSock);
 
       const sendRaw = (payload: Buffer) => new Promise<string>((resolve, reject) => {
         const hdr = Buffer.alloc(4);
