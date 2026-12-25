@@ -396,7 +396,7 @@ describe("a session's permission mode", () => {
 describe("deleting a session's record", () => {
   it("removes only the agent's own file for that session; path-like ids are refused; OpenCode only with its command", async () => {
     const { sources } = fixture();
-    const monitor = new SessionMonitor(sources);
+    const monitor = new SessionMonitor(sources, () => NOW);
     const none = { removed: [], failed: [] };
     expect(await monitor.remove("claude-code", "../c1")).toEqual(none);
     // No opencode on this Mac: reported as not deleted, never claimed.
@@ -411,7 +411,7 @@ describe("deleting a session's record", () => {
 
   it("over the API: gone after, refused while open in a terminal, OpenCode not yet", async () => {
     const { sources } = fixture();
-    const monitor = new SessionMonitor(sources);
+    const monitor = new SessionMonitor(sources, () => NOW);
     let open: string[] = ["x1"];
     let heldElsewhere = true;
     const terminals = { host: { list: () => open.map((agentSessionId) => ({ agentSessionId })) }, audit: { record: () => undefined },
@@ -433,7 +433,7 @@ describe("deleting a session's record", () => {
 
   it("several at once: each by the same rules, one in use left and said so (2026-11-10)", async () => {
     const { sources } = fixture();
-    const monitor = new SessionMonitor(sources);
+    const monitor = new SessionMonitor(sources, () => NOW);
     const audited: unknown[] = [];
     const terminals = { host: { list: () => [{ agentSessionId: "x1" }] }, audit: { record: (line: unknown) => audited.push(line) }, elsewhere: async () => null };
     const app = new Hono();
@@ -617,7 +617,7 @@ describe("pi sessions and deleting OpenCode's and pi's (2026-10-01, user: openco
     const { sources } = fixture();
     const asked: string[] = [];
     let answer: () => Promise<boolean> = async () => true;
-    const monitor = new SessionMonitor({ ...sources, openCodeDelete: (id) => { asked.push(id); return answer(); } });
+    const monitor = new SessionMonitor({ ...sources, openCodeDelete: (id) => { asked.push(id); return answer(); } }, () => NOW);
     const app = new Hono();
     mountSessions(app, { sessions: monitor } as unknown as ApiDeps);
     const del = () => app.request("/sessions/opencode/o1", { method: "DELETE" });

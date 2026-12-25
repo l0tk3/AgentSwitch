@@ -339,9 +339,12 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
   // User #5358: long-running agy terminals outlive daemon updates whose holder ring buffer rolled past startup ?25l.
   it("persists cursorHidden, sgrMouse, and kitty across restarts even after the ring buffer rolls past startup (#5358)", async () => {
     const smallRing = { ...holding, ringBytes: 4096 };
-    const script = "printf '\\033[?25l\\033[?1006h\\033[>1u'; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\nrolled-ready\\n'; read x; printf '\\033[?25h'; echo cursor-shown; read y";
+    // Handshake (`read roll`) ensures TerminalHost observes startup escape modes before the 6000-byte write evicts them from the 4096B ring.
+    const script = "printf '\\033[?25l\\033[?1006h\\033[>1u'; echo startup-ready; read roll; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\nrolled-ready\\n'; read x; printf '\\033[?25h'; echo cursor-shown; read y";
     const a = host(shLauncher(script), { holding: smallRing });
     const info = await a.spawn({ harness: "agy", cwd: tmpdir(), cols: 80, rows: 20 });
+    await until(() => snapOf(a, info.id).includes("startup-ready") && a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys);
+    a.write(info.id, "roll\r");
     await until(() => snapOf(a, info.id).includes("rolled-ready") && a.keyContext(info.id).sgrMouse && a.keyContext(info.id).kittyKeys);
 
     a.closeAll();
@@ -432,11 +435,13 @@ describe.skipIf(!compiler)("terminals held across a restart", () => {
     const smallRing = { ...holding, ringBytes: 4096 };
     const sig = join(dir, "go-down-pop");
     const done = join(dir, "down-pop-done");
-    // Two layers pushed before ring roll + one pop inside ring (before shutdown) + final pop triggered deterministically
-    // AFTER a2.closeAll() so CI load can never fire the second pop before shutdown.
-    const script2 = `printf '\\033[>1u\\033[>5u'; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\n\\033[<1uone-left\\n'; while [ ! -f "${sig}" ]; do sleep 0.02; done; printf '\\033[<1u'; echo down-pop; touch "${done}"; read y`;
+    // Two layers pushed before ring roll (observed via `read roll` handshake before the 6000B rollover) + one pop inside
+    // ring (before shutdown) + final pop triggered deterministically AFTER a2.closeAll() so CI load cannot race either step.
+    const script2 = `printf '\\033[>1u\\033[>5u'; echo startup-ready; read roll; head -c 6000 /dev/zero | tr '\\0' 'x'; printf '\\n\\033[<1uone-left\\n'; while [ ! -f "${sig}" ]; do sleep 0.02; done; printf '\\033[<1u'; echo down-pop; touch "${done}"; read y`;
     const a2 = host(shLauncher(script2), { holding: smallRing });
     const t2 = await a2.spawn({ harness: "codex", cwd: tmpdir(), cols: 80, rows: 20 });
+    await until(() => snapOf(a2, t2.id).includes("startup-ready") && a2.keyContext(t2.id).kittyKeys);
+    a2.write(t2.id, "roll\r");
     await until(() => snapOf(a2, t2.id).includes("one-left") && a2.keyContext(t2.id).kittyKeys);
     a2.closeAll();
     const saved2 = JSON.parse(readFileSync(join(dir, t2.id, "meta.json"), "utf8")) as { kitty?: number[] };
