@@ -9,6 +9,20 @@ import UIKit
 // Effects) each draw by it, so the pages are written once. The colours ask where the look is kept at every draw, and the
 // root rebuilds what is under it when the setting changes, so nothing keeps the other look's colours.
 
+/// Bridges `EnvironmentValues.paletteSignature` to `PaletteSignatureTrait` so `UIColor` dynamic providers,
+/// `UIHostingController`s, sheets, and `UIView`s automatically receive trait updates when the palette changes (`#5749`).
+private struct PaletteSignatureKey: UITraitBridgedEnvironmentKey {
+    static let defaultValue = ""
+
+    static func read(from traitCollection: UITraitCollection) -> String {
+        traitCollection[PaletteSignatureTrait.self]
+    }
+
+    static func write(to mutableTraits: inout UIMutableTraits, value: String) {
+        mutableTraits[PaletteSignatureTrait.self] = value
+    }
+}
+
 extension EnvironmentValues {
     /// The look the views under this draw in.
     @Entry var interfaceLook = InterfaceLook.classic
@@ -19,7 +33,10 @@ extension EnvironmentValues {
     /// When `true`, seasonal decorations overlay the user's chosen Light/Dark palette without changing colors.
     @Entry var holidayDecorationsOnly = false
     /// Changes whenever look, Light/Dark palette, Custom palette, or holiday settings change.
-    @Entry var paletteSignature = ""
+    var paletteSignature: String {
+        get { self[PaletteSignatureKey.self] }
+        set { self[PaletteSignatureKey.self] = newValue }
+    }
 }
 
 /// The root of a screen: the look, appearance, color palette, and active holiday kept in settings handed down.
@@ -36,7 +53,7 @@ private struct FollowsLook: ViewModifier {
     @AppStorage(HolidayTheme.decorationsOnlyKey) private var decorationsOnly = false
     @Environment(\.scenePhase) private var scenePhase
 
-    private static func applyWindowStyle(_ theme: AppTheme) {
+    private static func applyWindowStyle(_ theme: AppTheme, signature: String) {
         let style: UIUserInterfaceStyle = switch theme {
         case .system: .unspecified
         case .light: .light
@@ -44,8 +61,13 @@ private struct FollowsLook: ViewModifier {
         }
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows where window.overrideUserInterfaceStyle != style {
-                window.overrideUserInterfaceStyle = style
+            for window in windowScene.windows {
+                if window.overrideUserInterfaceStyle != style {
+                    window.overrideUserInterfaceStyle = style
+                }
+                if window.traitCollection[PaletteSignatureTrait.self] != signature {
+                    window.traitOverrides[PaletteSignatureTrait.self] = signature
+                }
             }
         }
     }
@@ -82,11 +104,14 @@ private struct FollowsLook: ViewModifier {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 if phase == .active {
                     HomeIcon.follow(look)
-                    Self.applyWindowStyle(theme)
+                    Self.applyWindowStyle(theme, signature: signature)
                 }
             }
             .onChange(of: theme, initial: true) { _, next in
-                Self.applyWindowStyle(next)
+                Self.applyWindowStyle(next, signature: signature)
+            }
+            .onChange(of: signature, initial: true) { _, next in
+                Self.applyWindowStyle(theme, signature: next)
             }
             .onChange(of: look) { _, look in HomeIcon.follow(look); ChannelsWidgetFeed.relook() }
     }
@@ -400,7 +425,7 @@ private final class PixelFormDeckHost: UIView {
         observations.append(collectionView.observe(\.bounds, options: [.new]) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.scheduleUpdate() }
         })
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, PaletteSignatureTrait.self]) { (self: Self, _) in
             self.applyColors()
         }
         applyColors()

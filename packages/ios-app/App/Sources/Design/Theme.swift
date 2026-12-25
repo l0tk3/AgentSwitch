@@ -1,5 +1,14 @@
 import AgentSwitchKit
 import SwiftUI
+import UIKit
+
+/// Custom UIKit trait carrying the active palette preference signature (`#5749`).
+/// Reading this trait inside `Theme`'s dynamic `UIColor` providers and bridging it via `UITraitBridgedEnvironmentKey`
+/// ensures every SwiftUI & UIKit surface across all tabs and pushed views re-resolves palette colors immediately when
+/// switching palettes, without changing `System/Light/Dark` or resetting `NavigationStack` state.
+struct PaletteSignatureTrait: UITraitDefinition {
+    static let defaultValue = ""
+}
 
 /// The shared look (docs/ui-v0.md §7, visual language v1; `#5564` Color Palettes & Holiday Themes):
 /// Every UI token resolves through `ResolvedPalette.current(dark:look:)` — supporting independent Light & Dark
@@ -51,6 +60,7 @@ enum Theme {
             lock.unlock()
 
             let made = Color(uiColor: UIColor { trait in
+                _ = trait[PaletteSignatureTrait.self]
                 let resolved = ResolvedPalette.current(dark: trait.userInterfaceStyle == .dark, look: InterfaceLook.current)
                 return UIColor(rgb: Self.rgb(slot, in: resolved))
             })
