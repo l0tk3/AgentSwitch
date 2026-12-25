@@ -99,10 +99,6 @@ struct RecordErrorNoticeView: View {
         error.tone == .waiting ? Color.waiting : Color.failed
     }
 
-    private var retryTint: Color {
-        error.tone == .waiting ? Color.waiting : Color.signal
-    }
-
     private var timeLabel: String? {
         RecordNoteDisplay.timestampText(ms: at, classic: look.isClassic)
     }
@@ -129,16 +125,16 @@ struct RecordErrorNoticeView: View {
         HStack(alignment: .center, spacing: 7) {
             if look.isClassic {
                 Circle()
-                    .fill(toneColor)
+                    .fill(toneColor.opacity(0.72))
                     .frame(width: 6, height: 6)
                 Text(error.title)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Look.ink)
+                    .foregroundStyle(Look.ink.opacity(0.90))
                     .lineLimit(1)
                 if let code = error.statusCode {
                     Text(code)
-                        .mono(11.5, weight: .semibold)
-                        .foregroundStyle(toneColor)
+                        .mono(11.5, weight: .medium)
+                        .foregroundStyle(toneColor.opacity(0.74))
                 }
                 if let meta = error.resetHint ?? timeLabel {
                     Text(meta)
@@ -148,16 +144,16 @@ struct RecordErrorNoticeView: View {
                 }
             } else {
                 Text(error.tone == .waiting ? "[~]" : "[!]")
-                    .mono(11.5, weight: .bold)
-                    .foregroundStyle(toneColor)
+                    .mono(11.5, weight: .semibold)
+                    .foregroundStyle(toneColor.opacity(0.78))
                 Text(error.title.uppercased())
-                    .mono(11.5, weight: .bold)
-                    .foregroundStyle(Look.ink)
+                    .mono(11.5, weight: .semibold)
+                    .foregroundStyle(Look.ink.opacity(0.90))
                     .lineLimit(1)
                 if let code = error.statusCode {
                     Text(code)
-                        .mono(11, weight: .semibold)
-                        .foregroundStyle(toneColor)
+                        .mono(11, weight: .medium)
+                        .foregroundStyle(toneColor.opacity(0.76))
                 }
                 if let meta = error.resetHint ?? timeLabel {
                     Text(meta)
@@ -187,7 +183,7 @@ struct RecordErrorNoticeView: View {
                     Text("Retry")
                         .font(.system(size: 11.5, weight: .medium))
                 }
-                .foregroundStyle(retryTint)
+                .foregroundStyle(Look.ink2)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
                 .contentShape(Rectangle())
@@ -200,7 +196,7 @@ struct RecordErrorNoticeView: View {
             Button(action: action) {
                 Text(retrying ? "[ ... ]" : "[ Retry ]")
                     .mono(11, weight: .medium)
-                    .foregroundStyle(retryTint)
+                    .foregroundStyle(Look.ink2)
                     .padding(.vertical, 2)
                     .contentShape(Rectangle())
             }
@@ -217,7 +213,7 @@ struct RecordErrorNoticeView: View {
         HStack(alignment: .center, spacing: 6) {
             if look.isClassic {
                 Circle()
-                    .fill(toneColor.opacity(0.55))
+                    .fill(toneColor.opacity(0.42))
                     .frame(width: 5.5, height: 5.5)
                 Text(error.title)
                     .font(.system(size: 12, weight: .medium))
@@ -236,7 +232,7 @@ struct RecordErrorNoticeView: View {
             } else {
                 Text(error.tone == .waiting ? "[~]" : "[!]")
                     .mono(11)
-                    .foregroundStyle(toneColor.opacity(0.65))
+                    .foregroundStyle(toneColor.opacity(0.50))
                 Text(error.title.uppercased())
                     .mono(11, weight: .medium)
                     .foregroundStyle(Look.ink2)
@@ -272,9 +268,9 @@ struct RecordErrorNoticeView: View {
     private func guidedBody(showToggle: Bool, showRawBox: Bool) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Rectangle()
-                .fill(look.isClassic ? toneColor.opacity(0.45) : toneColor)
-                .frame(width: 2)
-                .padding(.leading, look.isClassic ? 2 : 8)
+                .fill(toneColor.opacity(look.isClassic ? 0.28 : 0.52))
+                .frame(width: 1.5)
+                .padding(.leading, look.isClassic ? 2.25 : 8)
             VStack(alignment: .leading, spacing: 6) {
                 Text(error.summary)
                     .font(.system(size: Look.size(12.5, look)))
@@ -320,16 +316,13 @@ struct RecordErrorNoticeView: View {
             }
             copyButton
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .grounded(Look.code, radius: Look.controlRadius)
-        .framed(Look.line, radius: Look.controlRadius)
+        .padding(.top, 2)
     }
 
     private var rawText: some View {
         Text(error.raw)
             .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(Look.ink2)
+            .foregroundStyle(Look.faint)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -341,11 +334,9 @@ struct RecordErrorNoticeView: View {
             Button(action: copyRaw) {
                 Text(copied ? "Copied" : "Copy")
                     .mono(11, weight: .medium)
-                    .foregroundStyle(copied ? Color.signal : Look.ink2)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .grounded(Look.panel, radius: Look.controlRadius)
-                    .framed(Look.line, radius: Look.controlRadius)
+                    .foregroundStyle(copied ? Color.signal.opacity(0.80) : Look.faint)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -354,7 +345,7 @@ struct RecordErrorNoticeView: View {
             Button(action: copyRaw) {
                 Text(copied ? "[ Copied ]" : "[ Copy ]")
                     .mono(10.5, weight: .medium)
-                    .foregroundStyle(copied ? Color.signal : Look.ink2)
+                    .foregroundStyle(copied ? Color.signal.opacity(0.80) : Look.faint)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -384,11 +375,11 @@ struct DockErrorBanner: View {
         HStack(alignment: .center, spacing: 8) {
             if look.isClassic {
                 Circle()
-                    .fill(Color.failed)
+                    .fill(Color.failed.opacity(0.72))
                     .frame(width: 6, height: 6)
                 Text(message)
                     .font(.system(size: 12))
-                    .foregroundStyle(Look.ink)
+                    .foregroundStyle(Look.ink.opacity(0.88))
                     .lineLimit(2)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -405,11 +396,11 @@ struct DockErrorBanner: View {
                 .fixedSize()
             } else {
                 Text("[!]")
-                    .mono(11.5, weight: .bold)
-                    .foregroundStyle(Color.failed)
+                    .mono(11.5, weight: .semibold)
+                    .foregroundStyle(Color.failed.opacity(0.78))
                 Text(message)
                     .mono(11.5)
-                    .foregroundStyle(Look.ink)
+                    .foregroundStyle(Look.ink.opacity(0.88))
                     .lineLimit(2)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)

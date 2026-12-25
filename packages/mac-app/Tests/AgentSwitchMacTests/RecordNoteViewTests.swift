@@ -128,7 +128,7 @@ final class RecordNoteViewTests: XCTestCase {
                 .font(.system(size: 13.5))
                 .foregroundStyle(Look.ink)
             RecordNoteView(item: compacted, isLatestUnrecovered: false, retrying: false, onRetry: nil, own: {})
-            RecordNoteView(item: active429, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {})
+            RecordNoteView(item: active429, isLatestUnrecovered: true, retrying: false, onRetry: nil, own: {})
             RecordNoteView(item: active502, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {}, initialDetailsOpen: true)
             Spacer(minLength: 10)
             DockErrorBanner(message: "Attachment skipped: screenshot-4k.png exceeds 25 MB limit", onDismiss: {})
@@ -152,8 +152,8 @@ final class RecordNoteViewTests: XCTestCase {
         let classicDarkScene = VStack(alignment: .leading, spacing: 14) {
             RecordNoteView(item: historical502, isLatestUnrecovered: false, retrying: false, onRetry: { }, own: {})
             RecordNoteView(item: compacted, isLatestUnrecovered: false, retrying: false, onRetry: nil, own: {})
-            RecordNoteView(item: active429, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {})
             RecordNoteView(item: active401, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {}, initialDetailsOpen: true)
+            RecordNoteView(item: active429, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {})
             Spacer(minLength: 10)
             DockErrorBanner(message: "Failed to switch model — wait for current turn to finish", onDismiss: {})
         }
@@ -168,11 +168,15 @@ final class RecordNoteViewTests: XCTestCase {
         h2.layoutSubtreeIfNeeded()
         if let snapDir { try snapshot(h2, to: snapDir.appendingPathComponent("02-classic-dark-midnight-slate.png")) }
 
-        // 3. Pixel Dark: historical 502 + Compacted + 429 amber + expanded 502 + Pixel Dock Error Banner
+        // 3. Pixel Dark (Default Dark — pure black): historical 502 + Compacted + 429 + expanded 502 + Pixel Dock Error Banner
+        if snapDir != nil {
+            PaletteStore.setDarkID(.default)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
+        }
         let pixelDarkScene = VStack(alignment: .leading, spacing: 14) {
             RecordNoteView(item: historical502, isLatestUnrecovered: false, retrying: false, onRetry: { }, own: {})
             RecordNoteView(item: compacted, isLatestUnrecovered: false, retrying: false, onRetry: nil, own: {})
-            RecordNoteView(item: active429, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {})
+            RecordNoteView(item: active429, isLatestUnrecovered: true, retrying: false, onRetry: nil, own: {})
             RecordNoteView(item: active502, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {}, initialDetailsOpen: true)
             Spacer(minLength: 10)
             DockErrorBanner(message: "Failed to switch model — agent is busy", onDismiss: {})
@@ -188,11 +192,22 @@ final class RecordNoteViewTests: XCTestCase {
         h3.layoutSubtreeIfNeeded()
         if let snapDir { try snapshot(h3, to: snapDir.appendingPathComponent("03-pixel-dark.png")) }
 
-        // 4. Pixel Light: historical 502 + Compacted + active 429 + active 502 expanded + Pixel Dock Error Banner
+        // 3b. Classic Dark (Default Dark — neutral dark, no blue tint)
+        let (w3b, h3b) = host(classicDarkScene, appearance: .darkAqua, size: NSSize(width: 560, height: 480))
+        defer { w3b.close() }
+        try await Task.sleep(for: .milliseconds(80))
+        h3b.layoutSubtreeIfNeeded()
+        if let snapDir { try snapshot(h3b, to: snapDir.appendingPathComponent("05-classic-dark-default.png")) }
+
+        // 4. Pixel Light (Default Light)
+        if snapDir != nil {
+            PaletteStore.setLightID(.default)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
+        }
         let pixelLightScene = VStack(alignment: .leading, spacing: 14) {
             RecordNoteView(item: historical502, isLatestUnrecovered: false, retrying: false, onRetry: { }, own: {})
             RecordNoteView(item: compacted, isLatestUnrecovered: false, retrying: false, onRetry: nil, own: {})
-            RecordNoteView(item: active429, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {})
+            RecordNoteView(item: active429, isLatestUnrecovered: true, retrying: false, onRetry: nil, own: {})
             RecordNoteView(item: active502, isLatestUnrecovered: true, retrying: false, onRetry: { }, own: {}, initialDetailsOpen: true)
             Spacer(minLength: 10)
             DockErrorBanner(message: "Attachment skipped: screenshot-4k.png exceeds 25 MB limit", onDismiss: {})
