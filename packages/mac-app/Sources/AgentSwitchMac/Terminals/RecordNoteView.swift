@@ -137,11 +137,8 @@ struct RecordErrorNoticeView: View {
                     .lineLimit(1)
                 if let code = error.statusCode {
                     Text(code)
-                        .mono(11, weight: .medium)
-                        .foregroundStyle(Look.ink2)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Look.line.opacity(0.35)))
+                        .mono(11.5, weight: .semibold)
+                        .foregroundStyle(toneColor)
                 }
                 if let meta = error.resetHint ?? timeLabel {
                     Text(meta)
@@ -159,12 +156,8 @@ struct RecordErrorNoticeView: View {
                     .lineLimit(1)
                 if let code = error.statusCode {
                     Text(code)
-                        .mono(10.5, weight: .medium)
-                        .foregroundStyle(Look.ink2)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .grounded(Look.panel, radius: 0)
-                        .framed(Look.line, radius: 0)
+                        .mono(11, weight: .semibold)
+                        .foregroundStyle(toneColor)
                 }
                 if let meta = error.resetHint ?? timeLabel {
                     Text(meta)
@@ -195,10 +188,9 @@ struct RecordErrorNoticeView: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .foregroundStyle(retryTint)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(retryTint.opacity(error.tone == .waiting ? 0.16 : 0.14)))
-                .contentShape(Capsule())
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(retrying)
@@ -209,9 +201,7 @@ struct RecordErrorNoticeView: View {
                 Text(retrying ? "[ ... ]" : "[ Retry ]")
                     .mono(11, weight: .medium)
                     .foregroundStyle(retryTint)
-                    .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .framed(retryTint, radius: 0)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -384,22 +374,21 @@ struct RecordErrorNoticeView: View {
     }
 }
 
-/// Above-composer dismissible banner for transient local Simple View action errors (`record.error`, `#5617`).
+/// Above-composer dismissible inline strip for transient local Simple View action errors (`record.error`, `#5617`, `#5668`).
 struct DockErrorBanner: View {
     let message: String
     let onDismiss: () -> Void
     @Environment(\.interfaceLook) private var look
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
             if look.isClassic {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(Color.failed)
+                Circle()
+                    .fill(Color.failed)
+                    .frame(width: 6, height: 6)
                 Text(message)
                     .font(.system(size: 12))
-                    .foregroundStyle(colorScheme == .dark ? Look.ink : Color.failed)
+                    .foregroundStyle(Look.ink)
                     .lineLimit(2)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -407,7 +396,7 @@ struct DockErrorBanner: View {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(colorScheme == .dark ? Look.ink2 : Color.failed.opacity(0.75))
+                        .foregroundStyle(Look.faint)
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
@@ -420,7 +409,7 @@ struct DockErrorBanner: View {
                     .foregroundStyle(Color.failed)
                 Text(message)
                     .mono(11.5)
-                    .foregroundStyle(Color.failed)
+                    .foregroundStyle(Look.ink)
                     .lineLimit(2)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -428,9 +417,8 @@ struct DockErrorBanner: View {
                 Button(action: onDismiss) {
                     Text("[×]")
                         .mono(11, weight: .medium)
-                        .foregroundStyle(Color.failed)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
+                        .foregroundStyle(Look.faint)
+                        .padding(.horizontal, 2)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -438,16 +426,8 @@ struct DockErrorBanner: View {
                 .fixedSize()
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.horizontal, look.isClassic ? 6 : 4)
+        .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .grounded(
-            look.isClassic ? Color.failed.opacity(colorScheme == .dark ? 0.14 : 0.08) : Look.deck,
-            radius: look.isClassic ? Look.cardRadius : 0
-        )
-        .framed(
-            look.isClassic ? Color.failed.opacity(0.30) : Color.failed,
-            radius: look.isClassic ? Look.cardRadius : 0
-        )
     }
 }
