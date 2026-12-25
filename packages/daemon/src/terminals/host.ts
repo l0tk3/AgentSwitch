@@ -571,6 +571,9 @@ export type KeptTerminal = {
   readonly sgrMouse?: boolean;
   readonly kitty?: readonly number[];
   readonly modesAt?: number;
+  /** Latest Antigravity error step timestamp already observed/consumed before shutdown, so reattaching a held `agy`
+   *  terminal across a daemon restart/update never resurrects an ancient historical error + Retry banner (#5613). */
+  readonly agyErrorAt?: number;
 };
 
 export class TerminalError extends Error {
@@ -1814,6 +1817,7 @@ export class TerminalHost {
       ...(s.sgrMouse ? { sgrMouse: true } : {}),
       ...(s.kitty.length ? { kitty: s.kitty.slice(-32) } : {}),
       ...(s.modesAt > 0 ? { modesAt: s.modesAt } : {}),
+      ...(s.agyErrorAt > 0 ? { agyErrorAt: s.agyErrorAt } : {}),
     };
     const file = join(hold.dir, s.id, "meta.json");
     try {
@@ -1887,6 +1891,16 @@ export class TerminalHost {
     s.term.onTitleChange((t) => this.titleSet(s, t));
     if (kept.agentSessionId) { s.agentSessionId = kept.agentSessionId; this.opts.onSession?.(s.harness, kept.agentSessionId, s.profile?.id ?? null); }
     if (s.agentSessionId && s.customName) this.opts.onRename?.(s.harness, s.agentSessionId, s.customName);
+    // Baseline `agyErrorAt` on restore so historical error steps from before the daemon restart never resurface as a
+    // fresh failed turn + Retry banner (#5613), including upgrades from older meta.json files without `agyErrorAt`.
+    let seededAgyErrorAt = false;
+    if (kept.harness === "agy") {
+      const persisted = typeof kept.agyErrorAt === "number" && Number.isFinite(kept.agyErrorAt) && kept.agyErrorAt > 0 ? kept.agyErrorAt : 0;
+      const existing = s.agentSessionId && this.opts.agyError ? this.opts.agyError(s.agentSessionId)?.at ?? 0 : 0;
+      const baseline = Math.max(persisted, existing, this.o.now());
+      s.agyErrorAt = baseline;
+      seededAgyErrorAt = baseline !== persisted;
+    }
     this.said(s);
     if (kept.companion && hold.companion) s.companion = hold.companion(kept.harness, kept.companion, kept);
     // Restore emulator modes tracked outside xterm's serializer before replaying the holder's ring buffer (#5358, #5362):
@@ -1912,6 +1926,7 @@ export class TerminalHost {
       }
     }
     this.sessions.set(kept.id, s);
+    if (seededAgyErrorAt) this.persist(s);
     this.wire(s, held);
     // The holder sends what it kept; once that is in, the program draws its screen whole again.
     if (!held.ended) setTimeout(() => { if (s.proc && s.status !== "exited") try { this.redraw(s.id); } catch { /* ended meanwhile */ } }, RESTORE_REDRAW_MS).unref();
@@ -3419,8 +3434,10 @@ export class TerminalHost {
       // consume it so it cannot turn the newer turn from ok to failed or trigger a false auto-retry.
       if (s.agyTurnStartAt !== null && e.at < s.agyTurnStartAt) {
         s.agyErrorAt = e.at;
+        this.persist(s);
       } else {
         s.agyErrorAt = e.at;
+        this.persist(s);
         const pendingFailed = callFailed || s.agyPendingFailed;
         const pendingMail = s.agyPendingMail;
         // Only auto-retry an error step that clearly belongs to a turn that ran in this terminal (#2823).
@@ -4347,6 +4364,7 @@ export class TerminalHost {
           s.agyHolding = false;
           if (e && e.at > Math.max(s.createdAt, s.agyErrorAt)) {
             s.agyErrorAt = e.at;
+            this.persist(s);
             if (s.agyTurnStartAt !== null && e.at < s.agyTurnStartAt && hadOk && s.retryTicket?.phase !== "pending") this.settleRetryTicket(s, "succeeded");
             else if (s.retryTicket?.phase === "running") this.settleRetryTicket(s, "drop");
           } else if (hadOk && s.retryTicket?.phase !== "pending") {

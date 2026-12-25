@@ -689,4 +689,99 @@ describe.skipIf(!compiler)("pty-hold --spawner (out-of-coalition holder spawner,
       try { chmodSync(join(fakeHome, "Documents"), 0o700); } catch { /* cleanup */ }
     }
   }, 15_000);
+
+  it("persists and baselines agyErrorAt across held restore so old Bad Gateway errors never resurrect on update (#5613)", async () => {
+    let clock = 1_700_000_000_000;
+    let latestErr: { at: number; text: string } | null = null;
+    const failedIds: string[] = [];
+    const agyLauncher: Launcher = (req) => ({
+      file: "sh",
+      args: ["-c", "echo ready; read end"],
+      env: { PATH: "/usr/bin:/bin", AGENTSWITCH_HOOK_TOKEN: req.hookToken },
+      hooks: true,
+    });
+
+    const a = new TerminalHost({
+      launcher: agyLauncher,
+      killGraceMs: 300,
+      autoRetry: false,
+      agyErrorLookMs: 10,
+      now: () => clock,
+      agyError: () => latestErr,
+      failed: (id) => { failedIds.push(id); },
+      hold: { holding, dir },
+    });
+    hosts.push(a);
+
+    const started = await a.spawn({ harness: "agy", cwd: tmpdir(), mode: "bypass", cols: 80, rows: 20 });
+    const metaPath = join(dir, started.id, "meta.json");
+    const token = (JSON.parse(readFileSync(metaPath, "utf8")) as { hookToken: string }).hookToken;
+    // Bind session id and record an old 502 Bad Gateway error during an earlier turn.
+    await a.hook(started.id, token, { event: "AgyStatus", payload: { session_id: "agy-sess-1", agent_state: "working", at: clock } });
+    clock += 5_000;
+    latestErr = { at: clock, text: "Error: HTTP 502 Bad Gateway" };
+    await a.hook(started.id, token, { event: "AgyStatus", payload: { session_id: "agy-sess-1", agent_state: "idle", at: clock } });
+    expect(a.lastTurn(started.id)).toMatchObject({ ok: false, line: "Error: HTTP 502 Bad Gateway" });
+
+    // Confirm `agyErrorAt` was persisted to meta.json.
+    const savedMeta = JSON.parse(readFileSync(metaPath, "utf8")) as { agyErrorAt?: number };
+    expect(savedMeta.agyErrorAt).toBe(latestErr.at);
+
+    // Simulate daemon update/restart: old host releases held terminal, new host restores it.
+    a.closeAll();
+    clock += 60_000;
+    const failedAfter: string[] = [];
+    const b = new TerminalHost({
+      launcher: agyLauncher,
+      killGraceMs: 300,
+      autoRetry: false,
+      agyErrorLookMs: 10,
+      now: () => clock,
+      agyError: () => latestErr,
+      failed: (id) => { failedAfter.push(id); },
+      hold: { holding, dir },
+    });
+    hosts.push(b);
+    expect(await b.restore()).toBe(1);
+    // An idle status tick after restore must NOT resurrect the historical 502 error.
+    await b.hook(started.id, token, { event: "AgyStatus", payload: { session_id: "agy-sess-1", agent_state: "idle", at: clock } });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(failedAfter).toEqual([]);
+    expect(b.lastTurn(started.id)).toBeNull();
+
+    // Also simulate upgrading from a legacy meta.json that had NO `agyErrorAt` field at all.
+    b.closeAll();
+    const legacyMeta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    delete legacyMeta.agyErrorAt;
+    writeFileSync(metaPath, JSON.stringify(legacyMeta));
+    clock += 60_000;
+    const failedLegacy: string[] = [];
+    const c = new TerminalHost({
+      launcher: agyLauncher,
+      killGraceMs: 300,
+      autoRetry: false,
+      agyErrorLookMs: 10,
+      now: () => clock,
+      agyError: () => latestErr,
+      failed: (id) => { failedLegacy.push(id); },
+      hold: { holding, dir },
+    });
+    hosts.push(c);
+    expect(await c.restore()).toBe(1);
+    await c.hook(started.id, token, { event: "AgyStatus", payload: { session_id: "agy-sess-1", agent_state: "idle", at: clock } });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(failedLegacy).toEqual([]);
+    expect(c.lastTurn(started.id)).toBeNull();
+
+    // A genuinely NEW error after restore IS still detected and reported.
+    clock += 5_000;
+    await c.hook(started.id, token, { event: "AgyStatus", payload: { session_id: "agy-sess-1", agent_state: "working", at: clock } });
+    clock += 5_000;
+    latestErr = { at: clock, text: "Error: HTTP 503 Service Unavailable" };
+    await c.hook(started.id, token, { event: "AgyStatus", payload: { session_id: "agy-sess-1", agent_state: "idle", at: clock } });
+    expect(c.lastTurn(started.id)).toMatchObject({ ok: false, line: "Error: HTTP 503 Service Unavailable" });
+    expect(failedIds).toEqual([]);
+
+    c.kill(started.id);
+  }, 15_000);
 });
