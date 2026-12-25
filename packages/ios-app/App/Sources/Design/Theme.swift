@@ -8,6 +8,7 @@ import UIKit
 /// switching palettes, without changing `System/Light/Dark` or resetting `NavigationStack` state.
 struct PaletteSignatureTrait: UITraitDefinition {
     static let defaultValue = ""
+    static let affectsColorAppearance = true
 }
 
 /// The shared look (docs/ui-v0.md §7, visual language v1; `#5564` Color Palettes & Holiday Themes):
