@@ -321,16 +321,17 @@ describe("Antigravity CLI native Stop hook", () => {
     expect(out).toBe("{}");
   });
 
-  it("wires AGY_HOOK_NODE/SCRIPT in agentLauncher for native agy only (never ACP)", () => {
+  it("wires AGY_HOOK_NODE/SCRIPT in agentLauncher for native agy only and strips inherited values (#5735)", () => {
     const stateDir = tmp("launch");
+    const inherited = { PATH: "/usr/bin", HOME: "/nowhere", [AGY_HOOK_NODE]: "/stale/node", [AGY_HOOK_SCRIPT]: "/stale/hook.js" };
     let hookCalls = 0;
     const launch = agentLauncher({
-      binaries: { agy: "/bin/agy" },
+      binaries: { agy: "/bin/agy", grok: "/bin/grok", "claude-code": "/bin/claude" },
       hookUrl: () => "http://127.0.0.1:4711",
       stateDir,
       node: "/n/node",
       hookScript: "/h/hook.js",
-      env: { PATH: "/usr/bin", HOME: "/nowhere" },
+      env: inherited,
       agyHooks: () => { hookCalls += 1; return true; },
     });
     const native = launch({ id: "a1", harness: "agy", cwd: "/tmp", mode: "auto", hookToken: "tok" });
@@ -338,14 +339,31 @@ describe("Antigravity CLI native Stop hook", () => {
     expect(native.env[AGY_HOOK_NODE]).toBe("/n/node");
     expect(native.env[AGY_HOOK_SCRIPT]).toBe("/h/hook.js");
 
-    // ACP launch skips agyHooks and leaves hook runner vars unset
+    // Disabled agyHooks (opt-out / enabled:false) and non-hook harnesses strip inherited hook runner vars
+    const disabledLaunch = agentLauncher({
+      binaries: { agy: "/bin/agy", grok: "/bin/grok", "claude-code": "/bin/claude" },
+      hookUrl: () => "http://127.0.0.1:4711",
+      stateDir,
+      node: "/n/node",
+      hookScript: "/h/hook.js",
+      env: inherited,
+      agyHooks: () => false,
+      grokHooks: () => false,
+    });
+    for (const harness of ["agy", "grok", "claude-code"] as const) {
+      const plan = disabledLaunch({ id: `d-${harness}`, harness, cwd: "/tmp", mode: "auto", hookToken: "tok" });
+      expect(plan.env[AGY_HOOK_NODE]).toBeUndefined();
+      expect(plan.env[AGY_HOOK_SCRIPT]).toBeUndefined();
+    }
+
+    // ACP launch skips agyHooks and strips inherited hook runner vars
     const acpLaunch = agentLauncher({
       binaries: { agy: "/bin/agy" },
       hookUrl: () => "http://127.0.0.1:4711",
       stateDir,
       node: "/n/node",
       hookScript: "/h/hook.js",
-      env: { PATH: "/usr/bin", HOME: "/nowhere" },
+      env: inherited,
       acp: (h) => (h === "agy" ? ["/bin/agy", "acp"] : null),
       agyHooks: () => { hookCalls += 1; return true; },
     });
@@ -499,7 +517,20 @@ describe("Antigravity CLI native Stop hook", () => {
 
     // ERROR / USER_CANCELED / MAX_INVOCATIONS never continue and mark PTY dirty
     await host.hook(id, s.hookToken, { event: AGY_STATUS_EVENT, payload: { at: 400, agent_state: "working", session_id: "c1" } });
-    store.post(room.id, { from: "you", to: [handle], text: "wait for clean finish" });
+    const m4 = store.post(room.id, { from: "you", to: [handle], text: "wait for clean finish" });
+    delivery.look();
+    expect(store.get(room.id).receipts[m4.seq]?.[handle]).toBe("queued");
+
+    // Sub-agent or nested `agy` Stop hook (different conversationId) is rejected BEFORE reported/agentCwd/compactFrom (#5735)
+    const subAns = await host.hook(id, s.hookToken, {
+      event: AGY_STOP_EVENT,
+      payload: { at: 420, session_id: "subagent-conv-99", cwd: "/elsewhere/subagent", termination_reason: "NO_TOOL_CALL", last_assistant_message: "subagent output" },
+    });
+    expect(subAns).toBeNull();
+    expect(host.get(id)).toMatchObject({ status: "working", agentSessionId: "c1", workdir: dir });
+    expect(store.get(room.id).receipts[m4.seq]?.[handle]).toBe("queued");
+    expect(store.messages(room.id).some((m) => m.text.includes("subagent output"))).toBe(false);
+
     for (const bad of [
       { termination_reason: "ERROR", error: "502 Bad Gateway" },
       { termination_reason: "USER_CANCELED", error: "" },
@@ -511,8 +542,20 @@ describe("Antigravity CLI native Stop hook", () => {
       expect(s.ptyInput.dirty).toBe(true);
     }
 
-    // ACP agy terminal ignores AgyStop completely
+    // ACP agy terminal rejects AgyStop BEFORE mutating session_id or workdir (#5735)
     s.acp = true;
-    expect(await host.hook(id, s.hookToken, { event: AGY_STOP_EVENT, payload: { at: 500, session_id: "c1", termination_reason: "NO_TOOL_CALL" } })).toBeNull();
+    expect(await host.hook(id, s.hookToken, { event: AGY_STOP_EVENT, payload: { at: 500, session_id: "hijack-acp", cwd: "/hijack", termination_reason: "NO_TOOL_CALL" } })).toBeNull();
+    expect(host.get(id)).toMatchObject({ agentSessionId: "c1", workdir: dir });
+
+    // Non-agy terminal (e.g. grok running nested agy) rejects AgyStop BEFORE mutating session_id/workdir/compactFrom (#5735)
+    const grok = await host.spawn({ harness: "grok", cwd: dir, mode: "auto" });
+    await until(() => host.get(grok.id)?.title === "fake agent");
+    const gs = (host as unknown as { sessions: Map<string, any> }).sessions.get(grok.id)!;
+    await host.hook(grok.id, gs.hookToken, { event: "SessionStart", payload: { session_id: "grok-main", cwd: dir } });
+    await host.hook(grok.id, gs.hookToken, { event: "PreCompact", payload: { session_id: "grok-main" } });
+    expect(gs.compactFrom).not.toBeNull();
+    expect(await host.hook(grok.id, gs.hookToken, { event: AGY_STOP_EVENT, payload: { at: 510, session_id: "nested-agy", cwd: "/nested", termination_reason: "NO_TOOL_CALL" } })).toBeNull();
+    expect(host.get(grok.id)).toMatchObject({ agentSessionId: "grok-main", workdir: dir });
+    expect(gs.compactFrom).not.toBeNull();
   });
 });

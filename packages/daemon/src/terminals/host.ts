@@ -2118,6 +2118,13 @@ export class TerminalHost {
     const call = s.harness === "grok" && !s.acp ? grokCall(said) : s.acp ? acpCall(said) : said;
     if (!call) return null;
     const p = call.payload;
+    // Antigravity's global `hooks.json` fires for sub-agents (own `conversationId`) and nested `agy` subprocesses too:
+    // guard before `reported`/`agentCwd`/`compactFrom` so they never hijack the main session or steal queued room mail (#5735).
+    if (call.event === AGY_STOP_EVENT) {
+      if (s.harness !== "agy" || s.acp) return null;
+      const sid = typeof p.session_id === "string" ? p.session_id : "";
+      if (s.agentSessionId && sid && sid !== s.agentSessionId) return null;
+    }
     if (typeof p.session_id === "string" && p.session_id) {
       this.reported(s, p.session_id);
       s.sessionByHook = true;

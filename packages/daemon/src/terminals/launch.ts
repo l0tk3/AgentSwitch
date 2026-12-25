@@ -368,9 +368,11 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
       AGENTSWITCH_TERMINAL_URL: opts.hookUrl(),
       AGENTSWITCH_TERMINAL_HOOK_TOKEN: req.hookToken,
     };
-    // What another terminal of ours was given for its key is not this one's (the service itself started from one).
+    // What another terminal of ours was given for its key or hook runner is not this one's (the service itself started from one).
     delete env[OPENCODE_KEY_VAR];
     delete env[PI_PROVIDER_VAR];
+    delete env[AGY_HOOK_NODE];
+    delete env[AGY_HOOK_SCRIPT];
     // A profile with a proxy of its own (docs/profiles-v0.md §4): what the agent and the commands it runs send
     // leaves through it. What stays on this Mac — the hook, the browser bridge, a local server — does not.
     const proxied = req.gate ? proxyEnv(req.gate.proxy) : req.proxy ? proxyEnv(req.proxy) : null;
