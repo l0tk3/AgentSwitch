@@ -1660,7 +1660,7 @@ struct RoomMessageRow: View {
     @State private var pullSeen = PullSeen()
     /// `-uiDemoScreen roomswipe`: held pulled.
     @State private var held: CGFloat = 0
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
     private var swipe: CGFloat { panned.offset + held }
     private static let swipeAnswers = ReplySwipe.answers
 
@@ -1696,7 +1696,7 @@ struct RoomMessageRow: View {
             }
             .offset(x: swipe)
             .padding(.horizontal, 14)
-            .padding(.top, row.continues ? (look.isClassic ? 3 : 2) : (appTheme.isChristmas ? 15 : 12))
+            .padding(.top, row.continues ? (look.isClassic ? 3 : 2) : (activeHoliday.decorationsActive ? 15 : 12))
             .padding(.bottom, 2)
             .overlay(alignment: .trailing) { if swipe < 0 { swipeArrow } }
             // Following the finger as it is; let go, it springs back.
@@ -1800,8 +1800,8 @@ struct RoomMessageRow: View {
         }
         .padding(.horizontal, classic ? 11 : 10).padding(.vertical, classic ? 7 : 6)
         .background {
-            if classic { RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).fill(own ? Theme.signal.opacity(0.1) : Theme.panel) }
-            else { Rectangle().fill(own ? Theme.raised : Theme.panel) }
+            if classic { RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).fill(own ? Theme.said : Theme.panel) }
+            else { Rectangle().fill(own ? Theme.said : Theme.panel) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

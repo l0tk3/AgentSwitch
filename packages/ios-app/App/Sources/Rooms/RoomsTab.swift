@@ -13,7 +13,7 @@ import SwiftUI
 struct RoomsTab: View {
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
     @State private var path: [RoomRoute] = []
     /// The row tapped: lit until its page is gone again, then faded (user #620, as a system list does).
     @State private var held: RoomRoute?
@@ -57,7 +57,7 @@ struct RoomsTab: View {
             .navigationTitle("Rooms")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ChristmasToolbarBadge(active: appTheme.isChristmas)
+                ChristmasToolbarBadge(active: activeHoliday.decorationsActive)
                 ToolbarItem(placement: .principal) { MacTabTitle(title: "Rooms") }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {

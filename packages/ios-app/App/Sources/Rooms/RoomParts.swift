@@ -21,10 +21,10 @@ struct RoomFaceView: View {
     var handle: String? = nil
     /// Taken back on Claude's safeguard or by a recall (user #288): an orange `↺` until the user has seen it on its card.
     var rewound = false
-    /// Whether to wear a Santa hat when `AppTheme.christmas` is active (disabled on raw avatar-library template cells).
+    /// Whether to wear a Santa hat when Christmas decorations are active (disabled on raw avatar-library template cells).
     var showHat = true
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
 
     private static let fallback = RoomFace(rows: ["#.#.#", ".###.", "##.##", ".###.", "#.#.#"], color: 5)
 
@@ -46,7 +46,7 @@ struct RoomFaceView: View {
     var body: some View {
         drawn
             .overlay(alignment: .top) {
-                if showHat, appTheme.isChristmas, side >= 18 {
+                if showHat, activeHoliday.decorationsActive, side >= 18 {
                     ChristmasSantaHat(side: side, classic: look.isClassic)
                 }
             }

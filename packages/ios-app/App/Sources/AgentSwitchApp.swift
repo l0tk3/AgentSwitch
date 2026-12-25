@@ -25,7 +25,7 @@ struct AgentSwitchApp: App {
         // The sample screens touch nothing real (review #1150).
         if Self.isDemo { return }
         #endif
-        ChristmasSchedule.reconcile()
+        HolidaySchedule.reconcile()
         FileCache.clear()   // downloaded files are for looking at now, not kept on the phone
     }
 
@@ -50,7 +50,7 @@ struct AgentSwitchApp: App {
             let screen = UserDefaults.standard.string(forKey: "uiDemoScreen")
             let model = AppModel.demo(offline: screen == "offline" || screen == "offlinemac")
             switch screen {
-            case "settings", "settingstopics", "settingsrooms", "safeguardrewind", "about", "licenses", "mac", "offlinemac", "sessions", "transcript", "transcriptfiles",
+            case "settings", "settingstopics", "settingsrooms", "safeguardrewind", "appearance", "holidaythemes", "customlight", "customdark", "about", "licenses", "mac", "offlinemac", "sessions", "transcript", "transcriptfiles",
                  "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "clashhelp", "clashhelpzh", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile", "storage", "storageroom",
                  "passwords", "passwordimport", "password", "passwordshown", "passwordedit": model.tab = .settings
             case "terminals", "terminalsconnecting", "terminalmenu", "terminalmenuprofile", "terminaldelete", "terminalselect", "terminaldeletemany", "terminalsearch", "terminalprofiles": model.tab = .terminals
@@ -110,20 +110,20 @@ struct AgentSwitchApp: App {
                 }
                 .task {
                     guard !Self.isDemo else { return }
-                    ChristmasSchedule.reconcile()
+                    HolidaySchedule.reconcile()
                     while !Task.isCancelled {
-                        let boundary = ChristmasSchedule.nextBoundary(after: Date())
+                        let boundary = HolidaySchedule.nextBoundary(after: Date())
                         let delay = min(max(1, boundary.timeIntervalSinceNow + 0.5), 3600)
                         try? await Task.sleep(for: .seconds(delay))
                         guard !Task.isCancelled else { break }
-                        ChristmasSchedule.reconcile()
+                        HolidaySchedule.reconcile()
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
-                    if !Self.isDemo { ChristmasSchedule.reconcile() }
+                    if !Self.isDemo { HolidaySchedule.reconcile() }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
-                    if !Self.isDemo { ChristmasSchedule.reconcile() }
+                    if !Self.isDemo { HolidaySchedule.reconcile() }
                 }
                 #if DEBUG
                 // Simulator has no camera: `simctl launch <dev> com.agentswitch.ios -pairLink 'agentswitch://pair?p=…'`.
@@ -164,7 +164,7 @@ struct AgentSwitchApp: App {
                 lock.lockIfEnabled(); model.inFront = false; model.wentBehind = true; model.sceneBehind = true
                 model.holdForCard(); model.tellFront(); model.wentBackground()
             case .active:
-                if !Self.isDemo { ChristmasSchedule.reconcile() }
+                if !Self.isDemo { HolidaySchedule.reconcile() }
                 model.inFront = true; model.sceneBehind = false; model.resume(); model.tellFront()
                 // lead #2363: what the card's extension left in the app group, into the app's own log.
                 Task.detached(priority: .utility) { LiveTrail.relay() }

@@ -3,14 +3,14 @@ import SwiftUI
 import UIKit
 
 // Real frontend Christmas visual decorations for iOS (Classic + Pixel, Light + Dark):
-// - Winter sky wash + crisp snowflakes (especially vivid in Light mode)
-// - Delicate fairy lights strip below the navigation bar
+// - Winter sky wash (skipped in `decorationsOnly` mode so custom palettes stay true) + GPU CAEmitterLayer snowfall
+// - Delicate fairy lights strip using static CAShapeLayer wire + GPU CABasicAnimation twinkle (zero SwiftUI timers)
 // - Organic snowdrift caps on Classic cards & compose boxes
-// - Compact top bar holiday badge (`❄ Christmas` / `* XMAS *`)
+// - Compact top bar holiday badge (`❄ Xmas` / `* XMAS *`)
 // - Santa hats for every RoomFaceView member (Classic vector + Pixel 12×8 sprite)
 //
 // All decorative layers are strictly `allowsHitTesting(false)`, never touch raw terminal panes,
-// and freeze cleanly under Reduce Motion, background scenePhase, or `-uiDemo YES`.
+// and pause cleanly under Reduce Motion, Low Power Mode, background scenePhase, window detachment, or `-uiDemo YES`.
 
 enum ChristmasPalette {
     // Winter sky wash
@@ -26,20 +26,10 @@ enum ChristmasPalette {
     static let snowMintDark = Color(uiColor: UIColor(rgb: 0xDDF4EA))
 
     // Fairy lights
-    static let wireLight = Color(uiColor: UIColor(rgb: 0x3B526B))
-    static let wireDark = Color(uiColor: UIColor(rgb: 0xA8C0B4))
-    static let bulbsLight: [Color] = [
-        Color(uiColor: UIColor(rgb: 0xC82834)),
-        Color(uiColor: UIColor(rgb: 0xD98A00)),
-        Color(uiColor: UIColor(rgb: 0x1E874B)),
-        Color(uiColor: UIColor(rgb: 0x5A8EC4)),
-    ]
-    static let bulbsDark: [Color] = [
-        Color(uiColor: UIColor(rgb: 0xE5484D)),
-        Color(uiColor: UIColor(rgb: 0xF5B942)),
-        Color(uiColor: UIColor(rgb: 0x34C77B)),
-        Color(uiColor: UIColor(rgb: 0xE8F3FF)),
-    ]
+    static let wireLightRGB: UInt32 = 0x3B526B
+    static let wireDarkRGB: UInt32 = 0xA8C0B4
+    static let bulbsLightRGB: [UInt32] = [0xC82834, 0xD98A00, 0x1E874B, 0x5A8EC4]
+    static let bulbsDarkRGB: [UInt32] = [0xE5484D, 0xF5B942, 0x34C77B, 0xE8F3FF]
 
     // Snowdrift caps
     static let driftLight = Color.white
@@ -89,9 +79,253 @@ struct ChristmasWinterSky: View {
     }
 }
 
-/// Crisp snowflakes layer (6-pointed vector flakes + snow dots in Classic; 5×5 & 2×2 pixel sprites in Pixel).
-/// In Light mode, snowflakes combine a frosted sky-blue outline/shadow with pure white crystal strokes plus
-/// frosted ice-blue particles so they stand out cleanly against bright winter backgrounds.
+// MARK: - GPU Snowfall (`CAEmitterLayer` + Cached sRGB Sprites, Static Fallback)
+
+/// Cached sRGB `CGImage` sprites shared across all `CAEmitterLayer` snow instances.
+@MainActor
+private enum SnowSpriteCache {
+    enum Kind: String { case crystal, dot, frosted }
+    private static var images: [String: CGImage] = [:]
+
+    static func sprite(classic: Bool, dark: Bool, kind: Kind, scale: CGFloat) -> CGImage? {
+        let s = max(1, Int(scale.rounded()))
+        let key = "\(classic)|\(dark)|\(kind.rawValue)|\(s)"
+        if let hit = images[key] { return hit }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = CGFloat(s)
+        format.opaque = false
+        format.preferredRange = .standard // sRGB
+        let size: CGSize = switch (classic, kind) {
+        case (true, .crystal): CGSize(width: 16, height: 16)
+        case (true, _): CGSize(width: 8, height: 8)
+        case (false, .crystal): CGSize(width: 12, height: 12)
+        case (false, _): CGSize(width: 6, height: 6)
+        }
+        let img = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            if classic {
+                drawClassic(cg, size: size, dark: dark, kind: kind)
+            } else {
+                drawPixel(cg, size: size, dark: dark, kind: kind)
+            }
+        }.cgImage
+        if let img { images[key] = img }
+        return img
+    }
+
+    private static func drawClassic(_ cg: CGContext, size: CGSize, dark: Bool, kind: Kind) {
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        switch kind {
+        case .crystal:
+            let r: CGFloat = 5.4
+            let path = snowflakeCGPath(center: center, radius: r)
+            cg.setLineCap(.round)
+            if dark {
+                cg.setStrokeColor(UIColor(rgb: 0xDDF4EA).withAlphaComponent(0.72).cgColor)
+                cg.setLineWidth(1.1)
+                cg.addPath(path)
+                cg.strokePath()
+            } else {
+                cg.saveGState()
+                cg.translateBy(x: 0, y: 0.6)
+                cg.setStrokeColor(UIColor(rgb: 0x8FB0D0).withAlphaComponent(0.68).cgColor)
+                cg.setLineWidth(2.4)
+                cg.addPath(path)
+                cg.strokePath()
+                cg.restoreGState()
+                cg.setStrokeColor(UIColor.white.withAlphaComponent(0.96).cgColor)
+                cg.setLineWidth(1.1)
+                cg.addPath(path)
+                cg.strokePath()
+            }
+        case .dot:
+            let rect = CGRect(x: center.x - 2.0, y: center.y - 2.0, width: 4.0, height: 4.0)
+            if dark {
+                cg.setFillColor(UIColor.white.withAlphaComponent(0.62).cgColor)
+                cg.fillEllipse(in: rect)
+            } else {
+                cg.setFillColor(UIColor(rgb: 0x8FB0D0).withAlphaComponent(0.45).cgColor)
+                cg.fillEllipse(in: rect.insetBy(dx: -0.7, dy: -0.7))
+                cg.setFillColor(UIColor.white.withAlphaComponent(0.92).cgColor)
+                cg.fillEllipse(in: rect)
+            }
+        case .frosted:
+            let rect = CGRect(x: center.x - 1.9, y: center.y - 1.9, width: 3.8, height: 3.8)
+            let color = dark ? UIColor(rgb: 0xDDF4EA).withAlphaComponent(0.55) : UIColor(rgb: 0x7BA3CB).withAlphaComponent(0.50)
+            cg.setFillColor(color.cgColor)
+            cg.fillEllipse(in: rect)
+        }
+    }
+
+    private static func drawPixel(_ cg: CGContext, size: CGSize, dark: Bool, kind: Kind) {
+        switch kind {
+        case .crystal:
+            let px: CGFloat = 2.0
+            let ox: CGFloat = 1.0, oy: CGFloat = 1.0
+            let coords: [(Int, Int)] = [
+                (2, 0), (1, 1), (2, 1), (3, 1), (0, 2), (1, 2), (2, 2), (3, 2), (4, 2), (1, 3), (2, 3), (3, 3), (2, 4),
+            ]
+            if !dark {
+                cg.setFillColor(UIColor(rgb: 0x8FB0D0).withAlphaComponent(0.65).cgColor)
+                for (gx, gy) in coords {
+                    cg.fill(CGRect(x: ox + CGFloat(gx) * px + 1, y: oy + CGFloat(gy) * px + 1, width: px, height: px))
+                }
+            }
+            cg.setFillColor((dark ? UIColor(rgb: 0xDDF4EA).withAlphaComponent(0.68) : UIColor.white.withAlphaComponent(0.96)).cgColor)
+            for (gx, gy) in coords {
+                cg.fill(CGRect(x: ox + CGFloat(gx) * px, y: oy + CGFloat(gy) * px, width: px, height: px))
+            }
+        case .dot:
+            let r = CGRect(x: 1, y: 1, width: 3, height: 3)
+            if !dark {
+                cg.setFillColor(UIColor(rgb: 0x8FB0D0).withAlphaComponent(0.50).cgColor)
+                cg.fill(r.offsetBy(dx: 1, dy: 1))
+            }
+            cg.setFillColor(UIColor.white.withAlphaComponent(dark ? 0.62 : 0.94).cgColor)
+            cg.fill(r)
+        case .frosted:
+            let r = CGRect(x: 2, y: 2, width: 2, height: 2)
+            let color = dark ? UIColor(rgb: 0xDDF4EA).withAlphaComponent(0.55) : UIColor(rgb: 0x7BA3CB).withAlphaComponent(0.52)
+            cg.setFillColor(color.cgColor)
+            cg.fill(r)
+        }
+    }
+
+    private static func snowflakeCGPath(center: CGPoint, radius: CGFloat) -> CGPath {
+        let path = CGMutablePath()
+        for arm in 0..<6 {
+            let a = Double(arm) * Double.pi / 3.0
+            let dx = cos(a), dy = sin(a)
+            path.move(to: center)
+            path.addLine(to: CGPoint(x: center.x + dx * radius, y: center.y + dy * radius))
+            let mid = CGPoint(x: center.x + dx * radius * 0.58, y: center.y + dy * radius * 0.58)
+            let barb = radius * 0.30
+            for sign in [-1.0, 1.0] {
+                let ba = a + sign * Double.pi / 4.2
+                path.move(to: mid)
+                path.addLine(to: CGPoint(x: mid.x + cos(ba) * barb, y: mid.y + sin(ba) * barb))
+            }
+        }
+        return path
+    }
+}
+
+private final class SnowEmitterUIView: UIView {
+    private let emitter = CAEmitterLayer()
+    private var classic = true
+    private var dark = false
+    private var density = 20
+    private var externallyPaused = false
+    private var configuredSignature = ""
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        clipsToBounds = true
+        emitter.emitterShape = .line
+        emitter.renderMode = .unordered
+        layer.addSublayer(emitter)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(classic: Bool, dark: Bool, density: Int, paused: Bool) {
+        self.classic = classic
+        self.dark = dark
+        self.density = density
+        self.externallyPaused = paused
+        rebuildCellsIfNeeded()
+        syncPlayback()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        rebuildCellsIfNeeded()
+        syncPlayback()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        emitter.frame = bounds
+        emitter.emitterPosition = CGPoint(x: bounds.midX, y: -4)
+        emitter.emitterSize = CGSize(width: max(1, bounds.width), height: 1)
+        CATransaction.commit()
+    }
+
+    private func rebuildCellsIfNeeded() {
+        let scale = window?.screen.scale ?? traitCollection.displayScale
+        let effectiveScale = scale > 0 ? scale : 2.0
+        let sig = "\(classic)|\(dark)|\(density)|\(Int(effectiveScale.rounded()))"
+        guard sig != configuredSignature else { return }
+        configuredSignature = sig
+
+        let factor = Float(max(8, density)) / 24.0
+        func makeCell(kind: SnowSpriteCache.Kind, rate: Float, velocity: CGFloat, range: CGFloat, scale: CGFloat, spin: CGFloat) -> CAEmitterCell? {
+            guard let img = SnowSpriteCache.sprite(classic: classic, dark: dark, kind: kind, scale: effectiveScale) else { return nil }
+            let cell = CAEmitterCell()
+            cell.contents = img
+            cell.contentsScale = effectiveScale
+            cell.birthRate = rate * factor
+            cell.lifetime = 7.5
+            cell.lifetimeRange = 2.0
+            cell.velocity = velocity
+            cell.velocityRange = range
+            cell.yAcceleration = 2.2
+            cell.emissionLongitude = .pi / 2
+            cell.emissionRange = .pi / 9
+            cell.scale = scale
+            cell.scaleRange = scale * 0.25
+            cell.spin = spin
+            cell.spinRange = spin
+            cell.alphaSpeed = -0.11
+            return cell
+        }
+
+        let cells = [
+            makeCell(kind: .crystal, rate: 1.4, velocity: 18, range: 6, scale: 0.85, spin: classic ? 0.35 : 0),
+            makeCell(kind: .dot, rate: 2.2, velocity: 22, range: 7, scale: 0.90, spin: 0),
+            makeCell(kind: .frosted, rate: 1.8, velocity: 16, range: 6, scale: 0.85, spin: 0),
+        ].compactMap { $0 }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        emitter.emitterCells = cells
+        emitter.beginTime = CACurrentMediaTime() - 4.0
+        CATransaction.commit()
+    }
+
+    private func syncPlayback() {
+        let shouldRun = window != nil && !externallyPaused
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        emitter.birthRate = shouldRun ? 1 : 0
+        emitter.speed = shouldRun ? 1 : 0
+        CATransaction.commit()
+    }
+}
+
+private struct SnowEmitterRepresentable: UIViewRepresentable {
+    let classic: Bool
+    let dark: Bool
+    let density: Int
+    let paused: Bool
+
+    func makeUIView(context: Context) -> SnowEmitterUIView {
+        let view = SnowEmitterUIView()
+        view.configure(classic: classic, dark: dark, density: density, paused: paused)
+        return view
+    }
+
+    func updateUIView(_ uiView: SnowEmitterUIView, context: Context) {
+        uiView.configure(classic: classic, dark: dark, density: density, paused: paused)
+    }
+}
+
+/// Crisp snowflakes layer (GPU `CAEmitterLayer` when active; deterministic static `Canvas` under Reduce Motion,
+/// Low Power Mode, background, or `-uiDemo YES` snapshots).
 struct ChristmasSnowflakesLayer: View {
     var height: CGFloat = 82
     var density: Int = 20
@@ -99,20 +333,20 @@ struct ChristmasSnowflakesLayer: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var inBackground = false
 
     private struct Flake {
         let xJitter: Double
         let y: Double
         let size: Double
-        let speed: Double
-        let sway: Double
         let phase: Double
         let isCrystal: Bool
         let isFrosted: Bool
         let opacity: Double
     }
 
-    private static let flakes: [Flake] = {
+    private static let staticFlakes: [Flake] = {
         var state: UInt64 = 0x2026_1225_A6E7_5393
         func next() -> Double {
             state = state &* 6364136223846793005 &+ 1442695040888963407
@@ -123,54 +357,57 @@ struct ChristmasSnowflakesLayer: View {
             let xJitter = next()
             let y = 0.14 + next() * 0.72
             let size = isCrystal ? (3.8 + next() * 3.0) : (1.5 + next() * 1.4)
-            let speed = 0.045 + next() * 0.055
-            let sway = 3.0 + next() * 6.0
+            _ = next() // preserve deterministic sequence
+            _ = next()
             let phase = next() * Double.pi * 2
             let isFrosted = !isCrystal && (i % 2 == 1)
             let opacity = isCrystal ? (0.26 + next() * 0.14) : (0.18 + next() * 0.14)
-            return Flake(xJitter: xJitter, y: y, size: size, speed: speed, sway: sway, phase: phase,
-                         isCrystal: isCrystal, isFrosted: isFrosted, opacity: opacity)
+            return Flake(xJitter: xJitter, y: y, size: size, phase: phase, isCrystal: isCrystal, isFrosted: isFrosted, opacity: opacity)
         }
     }()
 
-    private var animate: Bool { !ChristmasPalette.isDemoSnapshot && !reduceMotion && scenePhase == .active }
+    private var animate: Bool {
+        !ChristmasPalette.isDemoSnapshot && !reduceMotion && !lowPowerMode && !inBackground && scenePhase == .active
+    }
 
     var body: some View {
         Group {
             if animate {
-                TimelineView(.animation(minimumInterval: 1.0 / 20)) { context in
-                    canvas(elapsed: context.date.timeIntervalSinceReferenceDate)
-                }
+                SnowEmitterRepresentable(classic: look.isClassic, dark: scheme == .dark, density: density, paused: !animate)
             } else {
-                canvas(elapsed: 0)
+                staticCanvas
             }
         }
         .frame(height: height)
         .frame(maxWidth: .infinity)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            inBackground = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            inBackground = false
+        }
     }
 
-    private func canvas(elapsed: TimeInterval) -> some View {
+    private var staticCanvas: some View {
         let dark = scheme == .dark
         let classic = look.isClassic
-        let count = min(density, Self.flakes.count)
+        let count = min(density, Self.staticFlakes.count)
         return Canvas { context, size in
             guard size.width > 1, size.height > 1, count > 0 else { return }
             for i in 0..<count {
-                let f = Self.flakes[i]
+                let f = Self.staticFlakes[i]
                 let slot = (Double(i) + 0.15 + f.xJitter * 0.70) / Double(count)
-                let ny = elapsed == 0
-                    ? f.y
-                    : (f.y + elapsed * f.speed).truncatingRemainder(dividingBy: 1.0)
-                let sway = elapsed == 0 ? 0 : sin(elapsed * 0.9 + f.phase) * f.sway
-                let cx = slot * size.width + sway
-                let cy = ny * size.height
-                let edgeFade = min(1.0, max(0.0, (1.0 - ny) / 0.24)) * min(1.0, max(0.35, ny / 0.10))
+                let cx = slot * size.width
+                let cy = f.y * size.height
+                let edgeFade = min(1.0, max(0.0, (1.0 - f.y) / 0.24)) * min(1.0, max(0.35, f.y / 0.10))
                 guard edgeFade > 0.02 else { continue }
-
                 if classic {
-                    drawClassicFlake(&context, flake: f, center: CGPoint(x: cx, y: cy), dark: dark, fade: edgeFade, angle: elapsed * 0.25 + f.phase)
+                    drawClassicFlake(&context, flake: f, center: CGPoint(x: cx, y: cy), dark: dark, fade: edgeFade, angle: f.phase)
                 } else {
                     drawPixelFlake(&context, flake: f, center: CGPoint(x: cx, y: cy), dark: dark, fade: edgeFade)
                 }
@@ -215,11 +452,7 @@ struct ChristmasSnowflakesLayer: View {
         let y0 = center.y.rounded()
         if f.isCrystal {
             let coords: [(Int, Int)] = [
-                (2, 0),
-                (1, 1), (2, 1), (3, 1),
-                (0, 2), (1, 2), (2, 2), (3, 2), (4, 2),
-                (1, 3), (2, 3), (3, 3),
-                (2, 4),
+                (2, 0), (1, 1), (2, 1), (3, 1), (0, 2), (1, 2), (2, 2), (3, 2), (4, 2), (1, 3), (2, 3), (3, 3), (2, 4),
             ]
             let ox = (x0 - 2.5 * px).rounded()
             let oy = (y0 - 2.5 * px).rounded()
@@ -272,97 +505,243 @@ struct ChristmasSnowflakesLayer: View {
     }
 }
 
+// MARK: - GPU Fairy Lights Strip (Static Wire + `CABasicAnimation` Twinkle)
+
+private final class FairyLightsUIView: UIView {
+    private let wireLayer = CAShapeLayer()
+    private let bulbsContainer = CALayer()
+    private var bulbLayers: [CALayer] = []
+    private var classic = true
+    private var dark = false
+    private var animate = true
+    private var lastSignature = ""
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        clipsToBounds = false
+        wireLayer.fillColor = nil
+        wireLayer.lineCap = .round
+        layer.addSublayer(wireLayer)
+        layer.addSublayer(bulbsContainer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(classic: Bool, dark: Bool, animate: Bool) {
+        let needsRebuild = (self.classic != classic || self.dark != dark)
+        self.classic = classic
+        self.dark = dark
+        self.animate = animate
+        if needsRebuild {
+            lastSignature = ""
+            rebuildLayers()
+        } else {
+            syncAnimations()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        rebuildLayers()
+        syncAnimations()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        rebuildLayers()
+    }
+
+    private func rebuildLayers() {
+        let width = bounds.width
+        guard width > 12 else { return }
+        let sig = "\(classic)|\(dark)|\(Int(width.rounded()))"
+        guard sig != lastSignature else { return }
+        lastSignature = sig
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        wireLayer.frame = bounds
+        bulbsContainer.frame = bounds
+        bulbLayers.forEach { $0.removeFromSuperlayer() }
+        bulbLayers.removeAll(keepingCapacity: true)
+
+        let bulbs = dark ? ChristmasPalette.bulbsDarkRGB : ChristmasPalette.bulbsLightRGB
+        if classic {
+            let wireColor = UIColor(rgb: dark ? ChristmasPalette.wireDarkRGB : ChristmasPalette.wireLightRGB)
+                .withAlphaComponent(dark ? 0.24 : 0.22)
+            let span: CGFloat = 68
+            let wire = UIBezierPath()
+            wire.move(to: CGPoint(x: 0, y: 1.5))
+            var x: CGFloat = 0
+            while x < width {
+                let next = min(x + span, width)
+                let mid = (x + next) * 0.5
+                let dip: CGFloat = 5.5 * ((next - x) / span)
+                wire.addQuadCurve(to: CGPoint(x: next, y: 1.5), controlPoint: CGPoint(x: mid, y: 1.5 + dip))
+                x = next
+            }
+            wireLayer.path = wire.cgPath
+            wireLayer.strokeColor = wireColor.cgColor
+            wireLayer.lineWidth = 0.9
+
+            let spacing: CGFloat = 34
+            var bx: CGFloat = 18
+            var idx = 0
+            while bx < width - 12 {
+                let t = (bx.truncatingRemainder(dividingBy: span)) / span
+                let wireY = 1.5 + 2 * (1 - t) * t * 5.5
+                let bulbUIColor = UIColor(rgb: bulbs[idx % bulbs.count])
+
+                let container = CALayer()
+                container.frame = CGRect(x: bx - 6, y: wireY - 1, width: 12, height: 13)
+
+                let halo = CALayer()
+                halo.frame = CGRect(x: 0.5, y: 1.5, width: 11, height: 11)
+                halo.cornerRadius = 5.5
+                halo.backgroundColor = bulbUIColor.withAlphaComponent(dark ? 0.34 : 0.18).cgColor
+                container.addSublayer(halo)
+
+                let cap = CALayer()
+                cap.frame = CGRect(x: 4.8, y: 0.7, width: 2.4, height: 2.0)
+                cap.backgroundColor = wireColor.withAlphaComponent(min(1, (dark ? 0.52 : 0.48))).cgColor
+                container.addSublayer(cap)
+
+                let body = CALayer()
+                body.frame = CGRect(x: 3.7, y: 2.5, width: 4.6, height: 6.2)
+                body.cornerRadius = 2.3
+                body.backgroundColor = bulbUIColor.withAlphaComponent(0.95).cgColor
+                container.addSublayer(body)
+
+                let glint = CALayer()
+                glint.frame = CGRect(x: 5.1, y: 3.6, width: 1.3, height: 1.6)
+                glint.cornerRadius = 0.65
+                glint.backgroundColor = UIColor.white.withAlphaComponent(dark ? 0.65 : 0.72).cgColor
+                container.addSublayer(glint)
+
+                bulbsContainer.addSublayer(container)
+                bulbLayers.append(container)
+                bx += spacing
+                idx += 1
+            }
+        } else {
+            let lineColor = UIColor(Theme.line).resolvedColor(with: traitCollection).withAlphaComponent(dark ? 0.75 : 0.85)
+            let wire = UIBezierPath(rect: CGRect(x: 0, y: 1, width: width, height: 1))
+            wireLayer.path = wire.cgPath
+            wireLayer.strokeColor = nil
+            wireLayer.fillColor = lineColor.cgColor
+
+            let socketColor = UIColor(Theme.secondaryInk).resolvedColor(with: traitCollection).withAlphaComponent(0.55).cgColor
+            let spacing: CGFloat = 26
+            var bx: CGFloat = 13
+            var idx = 0
+            while bx < width - 10 {
+                let x = bx.rounded()
+                let bulbUIColor = UIColor(rgb: bulbs[idx % bulbs.count])
+
+                let container = CALayer()
+                container.frame = CGRect(x: x - 3, y: 2, width: 6, height: 6)
+
+                if dark {
+                    let glow = CALayer()
+                    glow.frame = CGRect(x: 0, y: 0, width: 6, height: 6)
+                    glow.backgroundColor = bulbUIColor.withAlphaComponent(0.26).cgColor
+                    container.addSublayer(glow)
+                }
+                let socket = CALayer()
+                socket.frame = CGRect(x: 2, y: 0, width: 2, height: 1)
+                socket.backgroundColor = socketColor
+                container.addSublayer(socket)
+
+                let body = CALayer()
+                body.frame = CGRect(x: 1, y: 1, width: 4, height: 4)
+                body.backgroundColor = bulbUIColor.withAlphaComponent(0.96).cgColor
+                container.addSublayer(body)
+
+                let glint = CALayer()
+                glint.frame = CGRect(x: 2, y: 1, width: 1, height: 1)
+                glint.backgroundColor = UIColor.white.withAlphaComponent(0.65).cgColor
+                container.addSublayer(glint)
+
+                bulbsContainer.addSublayer(container)
+                bulbLayers.append(container)
+                bx += spacing
+                idx += 1
+            }
+        }
+        CATransaction.commit()
+        syncAnimations()
+    }
+
+    private func syncAnimations() {
+        let shouldRun = window != nil && animate
+        for (idx, bulb) in bulbLayers.enumerated() {
+            if shouldRun {
+                if bulb.animation(forKey: "twinkle") == nil {
+                    let anim = CABasicAnimation(keyPath: "opacity")
+                    anim.fromValue = 0.62
+                    anim.toValue = 1.0
+                    anim.duration = 1.45 + Double(idx % 4) * 0.35
+                    anim.autoreverses = true
+                    anim.repeatCount = .infinity
+                    anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    anim.timeOffset = Double(idx) * 0.45
+                    bulb.add(anim, forKey: "twinkle")
+                }
+            } else {
+                bulb.removeAnimation(forKey: "twinkle")
+                bulb.opacity = 1.0
+            }
+        }
+    }
+}
+
+private struct FairyLightsRepresentable: UIViewRepresentable {
+    let classic: Bool
+    let dark: Bool
+    let animate: Bool
+
+    func makeUIView(context: Context) -> FairyLightsUIView {
+        let view = FairyLightsUIView()
+        view.configure(classic: classic, dark: dark, animate: animate)
+        return view
+    }
+
+    func updateUIView(_ uiView: FairyLightsUIView, context: Context) {
+        uiView.configure(classic: classic, dark: dark, animate: animate)
+    }
+}
+
 /// Delicate fairy lights strip directly under navigation bars (Classic: 14pt curved wire + bulbs; Pixel: 8pt 4×4 pixel dots).
+/// Uses static wire + GPU `CABasicAnimation` twinkle.
 struct ChristmasFairyLightsStrip: View {
     @Environment(\.interfaceLook) private var look
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var inBackground = false
 
-    private var animate: Bool { !ChristmasPalette.isDemoSnapshot && !reduceMotion && scenePhase == .active }
-
-    var body: some View {
-        Group {
-            if animate {
-                TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
-                    strip(elapsed: context.date.timeIntervalSinceReferenceDate)
-                }
-            } else {
-                strip(elapsed: 0)
-            }
-        }
-        .frame(height: look.isClassic ? 14 : 8)
-        .frame(maxWidth: .infinity)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+    private var animate: Bool {
+        !ChristmasPalette.isDemoSnapshot && !reduceMotion && !lowPowerMode && !inBackground && scenePhase == .active
     }
 
-    private func strip(elapsed: TimeInterval) -> some View {
-        let classic = look.isClassic
-        let dark = scheme == .dark
-        let bulbs = dark ? ChristmasPalette.bulbsDark : ChristmasPalette.bulbsLight
-        return Canvas { context, size in
-            guard size.width > 12 else { return }
-            if classic {
-                let wireColor = (dark ? ChristmasPalette.wireDark : ChristmasPalette.wireLight).opacity(dark ? 0.24 : 0.22)
-                let span: CGFloat = 68
-                var wire = Path()
-                wire.move(to: CGPoint(x: 0, y: 1.5))
-                var x: CGFloat = 0
-                while x < size.width {
-                    let next = min(x + span, size.width)
-                    let mid = (x + next) * 0.5
-                    let dip: CGFloat = 5.5 * ((next - x) / span)
-                    wire.addQuadCurve(to: CGPoint(x: next, y: 1.5), control: CGPoint(x: mid, y: 1.5 + dip))
-                    x = next
-                }
-                context.stroke(wire, with: .color(wireColor), style: StrokeStyle(lineWidth: 0.9, lineCap: .round))
-
-                let spacing: CGFloat = 34
-                var bx: CGFloat = 18
-                var idx = 0
-                while bx < size.width - 12 {
-                    let t = (bx.truncatingRemainder(dividingBy: span)) / span
-                    let wireY = 1.5 + 2 * (1 - t) * t * 5.5
-                    let bulbColor = bulbs[idx % bulbs.count]
-                    let twinkle = elapsed == 0 ? 1.0 : (0.76 + 0.24 * sin(elapsed * 2.1 + Double(idx) * 1.15))
-
-                    let haloRect = CGRect(x: bx - 5.5, y: wireY + 0.5, width: 11, height: 11)
-                    context.fill(Path(ellipseIn: haloRect),
-                                 with: .color(bulbColor.opacity((dark ? 0.34 : 0.18) * twinkle)))
-                    let cap = CGRect(x: bx - 1.2, y: wireY - 0.3, width: 2.4, height: 2.0)
-                    context.fill(Path(cap), with: .color(wireColor.opacity(2.2)))
-                    let bulbRect = CGRect(x: bx - 2.3, y: wireY + 1.5, width: 4.6, height: 6.2)
-                    context.fill(Path(ellipseIn: bulbRect), with: .color(bulbColor.opacity(0.95 * twinkle)))
-                    let glint = CGRect(x: bx - 0.9, y: wireY + 2.6, width: 1.3, height: 1.6)
-                    context.fill(Path(ellipseIn: glint), with: .color(ChristmasPalette.snowWhite.opacity(dark ? 0.65 : 0.72)))
-
-                    bx += spacing
-                    idx += 1
-                }
-            } else {
-                let wireRect = CGRect(x: 0, y: 1, width: size.width, height: 1)
-                context.fill(Path(wireRect), with: .color(Theme.line.opacity(dark ? 0.75 : 0.85)))
-
-                let spacing: CGFloat = 26
-                var bx: CGFloat = 13
-                var idx = 0
-                while bx < size.width - 10 {
-                    let x = bx.rounded()
-                    let bulbColor = bulbs[idx % bulbs.count]
-                    let twinkle = elapsed == 0 ? 1.0 : (0.72 + 0.28 * sin(elapsed * 2.3 + Double(idx) * 1.3))
-                    if dark {
-                        let glow = CGRect(x: x - 3, y: 2, width: 6, height: 6)
-                        context.fill(Path(glow), with: .color(bulbColor.opacity(0.26 * twinkle)))
-                    }
-                    context.fill(Path(CGRect(x: x - 1, y: 2, width: 2, height: 1)), with: .color(Theme.secondaryInk.opacity(0.55)))
-                    context.fill(Path(CGRect(x: x - 2, y: 3, width: 4, height: 4)), with: .color(bulbColor.opacity(0.96 * twinkle)))
-                    context.fill(Path(CGRect(x: x - 1, y: 3, width: 1, height: 1)), with: .color(ChristmasPalette.snowWhite.opacity(0.65)))
-                    bx += spacing
-                    idx += 1
-                }
+    var body: some View {
+        FairyLightsRepresentable(classic: look.isClassic, dark: scheme == .dark, animate: animate)
+            .frame(height: look.isClassic ? 14 : 8)
+            .frame(maxWidth: .infinity)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+                lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
             }
-        }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                inBackground = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                inBackground = false
+            }
     }
 }
 
@@ -422,30 +801,35 @@ struct ChristmasSnowdriftCap: View {
 }
 
 extension View {
-    /// Adds a subtle Classic snowdrift cap along the top inner edge of a rounded container when Christmas theme is active.
+    /// Adds a subtle Classic snowdrift cap along the top inner edge of a rounded container when Christmas decorations are active.
     func christmasSnowdrift(radius: CGFloat, compact: Bool = false) -> some View {
         modifier(ChristmasSnowdriftModifier(radius: radius, compact: compact))
     }
 
-    /// Adds the delicate fairy lights strip cleanly along the top edge under the navigation bar when Christmas theme is active.
+    /// Adds the delicate fairy lights strip cleanly along the top edge under the navigation bar when Christmas decorations are active.
     func christmasTopAtmosphere(lights: Bool = true) -> some View {
         modifier(ChristmasTopAtmosphereModifier(lights: lights))
     }
 }
 
-/// Full-page background: `Theme.base`, optional Pixel `Scanlines`, and (when `AppTheme.christmas` is active) a crisp
-/// winter sky gradient + drifting snowflakes extending behind the navigation bar so text & cards stay 100% legible.
+/// Full-page background: `Theme.base`, optional Pixel `Scanlines`, and (when Christmas holiday is active)
+/// optional winter sky wash (skipped in `decorationsOnly` mode so custom palettes stay clean) + GPU snowfall.
 struct ChristmasPageBackground: View {
     var scanlines = true
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
+    @Environment(\.holidayDecorationsOnly) private var decorationsOnly
+    @Environment(\.paletteSignature) private var paletteSignature
 
     var body: some View {
+        let _ = paletteSignature
         ZStack(alignment: .top) {
             Theme.base
             if scanlines, !look.isClassic { Scanlines() }
-            if appTheme.isChristmas {
-                ChristmasWinterSky(height: 200)
+            if activeHoliday.decorationsActive {
+                if !decorationsOnly {
+                    ChristmasWinterSky(height: 200)
+                }
                 ChristmasSnowflakesLayer(height: 150, density: 26)
                     .padding(.top, 56)
             }
@@ -480,11 +864,11 @@ private struct ChristmasSnowdriftModifier: ViewModifier {
     let radius: CGFloat
     let compact: Bool
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .top) {
-            if look.isClassic, appTheme.isChristmas {
+            if look.isClassic, activeHoliday.decorationsActive {
                 ChristmasSnowdriftCap(compact: compact)
                     .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                     .allowsHitTesting(false)
@@ -495,11 +879,11 @@ private struct ChristmasSnowdriftModifier: ViewModifier {
 
 private struct ChristmasTopAtmosphereModifier: ViewModifier {
     let lights: Bool
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .top) {
-            if appTheme.isChristmas, lights {
+            if activeHoliday.decorationsActive, lights {
                 ChristmasFairyLightsStrip()
                     .allowsHitTesting(false)
             }
@@ -511,8 +895,10 @@ private struct ChristmasTopAtmosphereModifier: ViewModifier {
 struct ChristmasBarPill: View {
     @Environment(\.interfaceLook) private var look
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.paletteSignature) private var paletteSignature
 
     var body: some View {
+        let _ = paletteSignature
         if look.isClassic {
             HStack(spacing: 4) {
                 Image(systemName: "snowflake")
@@ -565,14 +951,12 @@ struct ChristmasSantaHat: View {
             let W = size.width
             let H = size.height
 
-            // Soft shadow under the fur brim where it rests on the avatar crown.
             var shadow = Path()
             shadow.move(to: CGPoint(x: W * 0.22, y: H * 0.78))
             shadow.addQuadCurve(to: CGPoint(x: W * 0.87, y: H * 0.80), control: CGPoint(x: W * 0.56, y: H * 0.66))
             shadow.addQuadCurve(to: CGPoint(x: W * 0.22, y: H * 0.78), control: CGPoint(x: W * 0.55, y: H * 0.94))
             context.fill(shadow, with: .color(Color.black.opacity(0.18)))
 
-            // Red cone curving up and drooping down to the left (leaving top-right clear for `↺`).
             var cone = Path()
             cone.move(to: CGPoint(x: W * 0.26, y: H * 0.70))
             cone.addCurve(
@@ -587,7 +971,6 @@ struct ChristmasSantaHat: View {
             )
             cone.closeSubpath()
 
-            // Drooping left tail connecting upper crown to the left pom-pom.
             var tail = Path()
             tail.move(to: CGPoint(x: W * 0.47, y: H * 0.11))
             tail.addQuadCurve(to: CGPoint(x: W * 0.13, y: H * 0.46), control: CGPoint(x: W * 0.20, y: H * 0.14))
@@ -603,20 +986,14 @@ struct ChristmasSantaHat: View {
             context.fill(tail, with: grad)
             context.fill(cone, with: grad)
 
-            // Subtle upper-left specular highlight along the cone.
             var glint = Path()
             glint.move(to: CGPoint(x: W * 0.36, y: H * 0.52))
             glint.addQuadCurve(to: CGPoint(x: W * 0.53, y: H * 0.18), control: CGPoint(x: W * 0.38, y: H * 0.26))
             context.stroke(glint, with: .color(ChristmasPalette.hatHighlight.opacity(0.45)),
                            style: StrokeStyle(lineWidth: max(1.0, W * 0.045), lineCap: .round))
 
-            // Fluffy white scalloped brim hugging the avatar's top arc.
             let puffs: [(CGFloat, CGFloat, CGFloat)] = [
-                (0.28, 0.74, 0.12),
-                (0.40, 0.71, 0.13),
-                (0.54, 0.70, 0.135),
-                (0.68, 0.72, 0.13),
-                (0.80, 0.75, 0.115),
+                (0.28, 0.74, 0.12), (0.40, 0.71, 0.13), (0.54, 0.70, 0.135), (0.68, 0.72, 0.13), (0.80, 0.75, 0.115),
             ]
             for (px, py, pr) in puffs {
                 let r = W * pr
@@ -629,7 +1006,6 @@ struct ChristmasSantaHat: View {
                 context.fill(Path(ellipseIn: rect), with: .color(ChristmasPalette.hatFur))
             }
 
-            // Plump left-drooping white pom-pom.
             let pr = W * 0.125
             let pomCenter = CGPoint(x: W * 0.14, y: H * 0.49)
             context.fill(
@@ -647,8 +1023,6 @@ struct ChristmasSantaHat: View {
         .accessibilityHidden(true)
     }
 
-    // 12×8 crisp pixel Santa hat bitmap:
-    // `.` clear, `R` bright red, `D` shaded red, `W` white fur & left pom-pom, `S` fur shadow.
     private static let pixelRows: [String] = [
         ".....RRR....",
         "...RRRRRD...",

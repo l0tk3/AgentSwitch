@@ -10,7 +10,7 @@ struct RoomAvatarPicker: View {
     let handle: String
     @Environment(AppModel.self) private var app
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
     @Environment(\.dismiss) private var dismiss
 
     enum Tab: Hashable { case pixel, classic }
@@ -149,7 +149,7 @@ struct RoomAvatarPicker: View {
             .buttonStyle(SquareButtonStyle(destructive: true))
             .disabled(tab == .pixel ? shown.pixel == nil : shown.classic == nil)
         }
-        .padding(.top, appTheme.isChristmas ? 18 : 0)
+        .padding(.top, activeHoliday.decorationsActive ? 18 : 0)
     }
 
     // MARK: - the tabs

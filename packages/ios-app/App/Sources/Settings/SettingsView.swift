@@ -31,6 +31,16 @@ enum SettingsRoute: Hashable {
     case licenses
     /// When a member Claude's safeguard flagged goes back (user #2286), set on the Mac.
     case safeguardRewind
+    /// Dedicated Appearance page (`#5564`: Look, System/Light/Dark, Light & Dark Color Palettes, Holiday Themes).
+    case appearance
+    /// Extensible seasonal themes (`#5564`: Auto-Enable, Active Holiday, Decorations Only).
+    case holidayThemes
+}
+
+/// Preserves pushed Appearance route across `Pixel` ↔ `Classic` root rebuilds (`FollowsLook.id(look.rawValue)`).
+@MainActor
+private enum SettingsRestore {
+    static var path: [SettingsRoute]?
 }
 
 /// The Settings tab (app-v0 §5, docs/ui-v0.md): the Mac and its connection on top; the look (Appearance, docs/ui-v0.md
@@ -41,16 +51,26 @@ enum SettingsRoute: Hashable {
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var lock
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
     @State private var confirmForget = false
     @State private var addingMac = false
+    @State private var customPaletteTarget: CustomPaletteTarget?
     @State private var path: [SettingsRoute] = SettingsView.initialPath
     /// Clash status on this Mac; read again when coming back from the Clash page.
     @State private var clash: ClashView?
     /// The rooms' settings on the Mac (lead #2291): kept with the rooms, past this page (review #2331).
     private var roomSettings: RoomSettingsHolder { model.rooms.settings }
 
+    struct CustomPaletteTarget: Identifiable {
+        let dark: Bool
+        var id: Bool { dark }
+    }
+
     private static var initialPath: [SettingsRoute] {
+        if let restored = SettingsRestore.path {
+            SettingsRestore.path = nil
+            return restored
+        }
         #if DEBUG
         return DemoData.settingsPath(UserDefaults.standard.string(forKey: "uiDemoScreen"))
         #else
@@ -65,7 +85,7 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ChristmasToolbarBadge(active: appTheme.isChristmas)
+                ChristmasToolbarBadge(active: activeHoliday.decorationsActive)
             }
             .navigationDestination(for: SettingsRoute.self) { route in destination(route) }
             .confirmationDialog("移除「\(model.profile?.name ?? "Mac")」？", isPresented: $confirmForget, titleVisibility: .visible) {
@@ -74,6 +94,18 @@ struct SettingsView: View {
                 Text(model.macs.servers.count > 1 ? "将切换到其他已配对的 Mac" : "之后需要重新扫码配对")
             }
             .sheet(isPresented: $addingMac) { AddMacSheet() }
+            .sheet(item: $customPaletteTarget) { target in
+                CustomPaletteSheet(initialDark: target.dark).followsLook()
+            }
+            #if DEBUG
+            .onAppear {
+                if customPaletteTarget == nil {
+                    let screen = UserDefaults.standard.string(forKey: "uiDemoScreen")
+                    if screen == "customlight" { customPaletteTarget = CustomPaletteTarget(dark: false) }
+                    else if screen == "customdark" { customPaletteTarget = CustomPaletteTarget(dark: true) }
+                }
+            }
+            #endif
             .task(id: Shown(ticket: model.rooms.turn.ticket, connected: connected)) { await loadClash(); await loadRoomSettings() }
             .refreshable { await loadClash(); await loadRoomSettings() }
             // Back from Clash: what it changed is on its row.
@@ -114,7 +146,7 @@ struct SettingsView: View {
                     SectionLabel("This Mac")
                 }
             }
-            AppearanceSection()
+            AppearanceEntrySection()
             Section {
                 NavigationLink("Rooms & Topics", value: SettingsRoute.roomsAndTopics)
                 NavigationLink(value: SettingsRoute.alertsAndVoice) {
@@ -182,6 +214,8 @@ struct SettingsView: View {
         case .about: AboutView()
         case .licenses: OpenSourceLicensesView()
         case .safeguardRewind: SafeguardRewindPage(holder: roomSettings)
+        case .appearance: AppearancePage(customize: { dark in customPaletteTarget = CustomPaletteTarget(dark: dark) })
+        case .holidayThemes: HolidayThemesView()
         }
     }
 
@@ -215,70 +249,338 @@ struct SettingsView: View {
     }
 }
 
-/// Appearance (docs/ui-v0.md §8, 2026-10-04): `Pixel`, the look of §7 and the default, or `Classic`, a standard app's.
-/// Kept on this iPhone (the Mac keeps its own; the user: 设置各记各的) and in force at once: the root draws everything
-/// again in the look chosen (Look.swift), this sheet staying open.
-private struct AppearanceSection: View {
-    @AppStorage(InterfaceLook.key) private var raw = InterfaceLook.classic.rawValue
-    @AppStorage(AppTheme.key) private var themeRaw = AppTheme.system.rawValue
-    @AppStorage(RecordTextSize.key) private var textStep = 0
-    @Environment(AppModel.self) private var model
+/// Compact `Settings › Appearance` entry row showing the current Look + active palette swatch; drills into `AppearancePage`.
+private struct AppearanceEntrySection: View {
+    @AppStorage(LightPalettePreset.key) private var lightPaletteRaw = LightPalettePreset.default.rawValue
+    @AppStorage(DarkPalettePreset.key) private var darkPaletteRaw = DarkPalettePreset.default.rawValue
     @Environment(\.interfaceLook) private var look
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.activeHoliday) private var activeHoliday
+    @Environment(\.holidayDecorationsOnly) private var decorationsOnly
+    @Environment(\.paletteSignature) private var paletteSignature
 
-    private var textSizeLabel: String {
-        textStep == 0 ? "Default" : (textStep > 0 ? "+\(textStep)" : "\(textStep)")
-    }
-
-    private var themeSelection: Binding<String> {
-        Binding(
-            get: { themeRaw },
-            set: { next in ChristmasSchedule.userChose(AppTheme.load(next)) }
-        )
+    private var summary: String {
+        let paletteName: String = if activeHoliday == .christmas, !decorationsOnly {
+            activeHoliday.displayName
+        } else if scheme == .dark {
+            DarkPalettePreset.load(darkPaletteRaw).label
+        } else {
+            LightPalettePreset.load(lightPaletteRaw).label
+        }
+        return "\(look.label) · \(paletteName)"
     }
 
     var body: some View {
+        let _ = paletteSignature
+        let active = ResolvedPalette.current(dark: scheme == .dark, look: look)
+        let corner: CGFloat = look.isClassic ? 6 : 0
         Section {
-            if look.isClassic {
-                Picker("Appearance", selection: $raw) {
-                    ForEach(InterfaceLook.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
-                }
-                .pickerStyle(.segmented)
-                // The Live Activity showing now is drawn again in the look chosen.
-                .onChange(of: raw) { model.syncLive() }
-                Picker("Theme", selection: themeSelection) {
-                    ForEach(AppTheme.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
-                }
-                .pickerStyle(.segmented)
-                // The conversation's text (2026-10-08, user: 手机上没有调整字体大小的地方).
-                Stepper(value: $textStep, in: RecordTextSize.steps) {
-                    LabeledContent("Text Size", value: textSizeLabel)
-                }
-            } else {
-                PixelSegmentedSwitch(
-                    options: InterfaceLook.allCases.map { ($0.label, $0.rawValue) },
-                    selection: $raw
-                )
-                .onChange(of: raw) { model.syncLive() }
-                PixelSegmentedSwitch(
-                    options: AppTheme.allCases.map { ($0.label, $0.rawValue) },
-                    selection: themeSelection
-                )
-                HStack(spacing: 12) {
-                    Text("Text Size").mono(14).foregroundStyle(Theme.ink)
+            NavigationLink(value: SettingsRoute.appearance) {
+                HStack(spacing: 10) {
+                    Text("Appearance")
+                        .foregroundStyle(Theme.ink)
                     Spacer(minLength: 8)
-                    PixelStepperControl(
-                        label: "Text Size",
-                        valueText: textSizeLabel,
-                        canDecrement: textStep > RecordTextSize.steps.lowerBound,
-                        canIncrement: textStep < RecordTextSize.steps.upperBound,
-                        onDecrement: { textStep = max(RecordTextSize.steps.lowerBound, textStep - 1) },
-                        onIncrement: { textStep = min(RecordTextSize.steps.upperBound, textStep + 1) }
-                    )
+                    Text(summary)
+                        .mono(13)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                    ZStack {
+                        Color(rgb: active.ground)
+                        DiagonalCornerTriangle().fill(Color(rgb: active.signal))
+                    }
+                    .frame(width: 22, height: 18)
+                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: corner, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
                 }
             }
         } header: {
             SectionLabel("Appearance")
         }
+    }
+}
+
+/// Dedicated Appearance page (`Settings › Appearance`, `#5564`):
+/// Look (`Pixel` | `Classic`), Appearance (`System` | `Light` | `Dark`), Text Size,
+/// independent Light & Dark Color Palettes (6 curated + Custom), and Holiday Themes drill-in.
+private struct AppearancePage: View {
+    let customize: (Bool) -> Void
+    @AppStorage(InterfaceLook.key) private var raw = InterfaceLook.classic.rawValue
+    @AppStorage(AppTheme.key) private var themeRaw = AppTheme.system.rawValue
+    @AppStorage(RecordTextSize.key) private var textStep = 0
+    @AppStorage(LightPalettePreset.key) private var lightPaletteRaw = LightPalettePreset.default.rawValue
+    @AppStorage(DarkPalettePreset.key) private var darkPaletteRaw = DarkPalettePreset.default.rawValue
+    @AppStorage(CustomPalette.lightKey) private var customLightRaw = ""
+    @AppStorage(CustomPalette.darkKey) private var customDarkRaw = ""
+    @Environment(AppModel.self) private var model
+    @Environment(\.interfaceLook) private var look
+    @Environment(\.activeHoliday) private var activeHoliday
+    @Environment(\.holidayDecorationsOnly) private var decorationsOnly
+    @Environment(\.paletteSignature) private var paletteSignature
+
+    private var textSizeLabel: String {
+        textStep == 0 ? "Default" : (textStep > 0 ? "+\(textStep)" : "\(textStep)")
+    }
+
+    private var lookSelection: Binding<String> {
+        Binding(
+            get: { raw },
+            set: { next in
+                guard next != raw else { return }
+                SettingsRestore.path = [.appearance]
+                raw = next
+                model.syncLive()
+            }
+        )
+    }
+
+    private var themeSelection: Binding<String> {
+        Binding(
+            get: { AppTheme.load(themeRaw).rawValue },
+            set: { next in themeRaw = AppTheme.load(next).rawValue }
+        )
+    }
+
+    private var holidaySummary: String {
+        guard activeHoliday != .none else { return "Off" }
+        return decorationsOnly ? "\(activeHoliday.displayName) · Decor" : activeHoliday.displayName
+    }
+
+    var body: some View {
+        let _ = paletteSignature
+        let lightPreset = LightPalettePreset.load(lightPaletteRaw)
+        let darkPreset = DarkPalettePreset.load(darkPaletteRaw)
+        LookForm {
+            Section {
+                if look.isClassic {
+                    Picker("Look", selection: lookSelection) {
+                        ForEach(InterfaceLook.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("Appearance", selection: themeSelection) {
+                        ForEach(AppTheme.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+                    }
+                    .pickerStyle(.segmented)
+                    Stepper(value: $textStep, in: RecordTextSize.steps) {
+                        LabeledContent("Text Size", value: textSizeLabel)
+                    }
+                } else {
+                    PixelSegmentedSwitch(
+                        options: InterfaceLook.allCases.map { ($0.label, $0.rawValue) },
+                        selection: lookSelection
+                    )
+                    PixelSegmentedSwitch(
+                        options: AppTheme.allCases.map { ($0.label, $0.rawValue) },
+                        selection: themeSelection
+                    )
+                    HStack(spacing: 12) {
+                        Text("Text Size").mono(14).foregroundStyle(Theme.ink)
+                        Spacer(minLength: 8)
+                        PixelStepperControl(
+                            label: "Text Size",
+                            valueText: textSizeLabel,
+                            canDecrement: textStep > RecordTextSize.steps.lowerBound,
+                            canIncrement: textStep < RecordTextSize.steps.upperBound,
+                            onDecrement: { textStep = max(RecordTextSize.steps.lowerBound, textStep - 1) },
+                            onIncrement: { textStep = min(RecordTextSize.steps.upperBound, textStep + 1) }
+                        )
+                    }
+                }
+            } header: {
+                SectionLabel("Interface")
+            }
+
+            Section {
+                lightPaletteRow(selected: lightPreset)
+                darkPaletteRow(selected: darkPreset)
+            } header: {
+                SectionLabel("Color Palettes")
+            } footer: {
+                Text("Light and Dark palettes apply independently; under System, daytime uses Light Palette and nighttime uses Dark Palette.")
+            }
+
+            Section {
+                NavigationLink(value: SettingsRoute.holidayThemes) {
+                    LabeledContent("Holiday Themes") {
+                        Text(holidaySummary)
+                            .mono(13)
+                            .foregroundStyle(activeHoliday == .none ? Theme.secondaryInk : Theme.signal)
+                    }
+                }
+            } header: {
+                SectionLabel("Seasonal")
+            }
+        }
+        .navigationTitle("Appearance")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func lightPaletteRow(selected: LightPalettePreset) -> some View {
+        let customPreview = CustomPalette.decodeJSON(customLightRaw) ?? CustomPalette.seed(light: .winterFrost)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Light Palette")
+                        .font(look.isClassic ? .body : .system(size: 14, design: .monospaced))
+                        .foregroundStyle(Theme.ink)
+                    Text(selected.label)
+                        .font(.caption)
+                        .foregroundStyle(Theme.secondaryInk)
+                }
+                Spacer()
+                Button("Customize…") { customize(false) }
+                    .font(look.isClassic ? .subheadline : .system(size: 12.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Theme.signal)
+                    .buttonStyle(.plain)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(LightPalettePreset.curatedCases) { preset in
+                        let resolved = ResolvedPalette.preset(light: preset, look: look)
+                        PaletteSwatchChip(
+                            label: preset.shortLabel,
+                            ground: resolved.ground,
+                            accent: resolved.signal,
+                            selected: selected == preset,
+                            isCustom: false
+                        ) {
+                            lightPaletteRaw = preset.rawValue
+                        }
+                    }
+                    let derived = ResolvedPalette.derive(custom: customPreview, dark: false, look: look)
+                    PaletteSwatchChip(
+                        label: "Custom",
+                        ground: derived.ground,
+                        accent: derived.signal,
+                        selected: selected == .custom,
+                        isCustom: true
+                    ) {
+                        customize(false)
+                    }
+                }
+                .padding(.vertical, 2)
+                .padding(.horizontal, 2)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func darkPaletteRow(selected: DarkPalettePreset) -> some View {
+        let customPreview = CustomPalette.decodeJSON(customDarkRaw) ?? CustomPalette.seed(dark: .midnightSlate)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Dark Palette")
+                        .font(look.isClassic ? .body : .system(size: 14, design: .monospaced))
+                        .foregroundStyle(Theme.ink)
+                    Text(selected.label)
+                        .font(.caption)
+                        .foregroundStyle(Theme.secondaryInk)
+                }
+                Spacer()
+                Button("Customize…") { customize(true) }
+                    .font(look.isClassic ? .subheadline : .system(size: 12.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Theme.signal)
+                    .buttonStyle(.plain)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(DarkPalettePreset.curatedCases) { preset in
+                        let resolved = ResolvedPalette.preset(dark: preset, look: look)
+                        PaletteSwatchChip(
+                            label: preset.shortLabel,
+                            ground: resolved.ground,
+                            accent: resolved.signal,
+                            selected: selected == preset,
+                            isCustom: false
+                        ) {
+                            darkPaletteRaw = preset.rawValue
+                        }
+                    }
+                    let derived = ResolvedPalette.derive(custom: customPreview, dark: true, look: look)
+                    PaletteSwatchChip(
+                        label: "Custom",
+                        ground: derived.ground,
+                        accent: derived.signal,
+                        selected: selected == .custom,
+                        isCustom: true
+                    ) {
+                        customize(true)
+                    }
+                }
+                .padding(.vertical, 2)
+                .padding(.horizontal, 2)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// Compact 2-tone diagonal palette swatch chip (matching `04-settings-appearance-holiday.png`) for Light & Dark pickers.
+private struct PaletteSwatchChip: View {
+    let label: String
+    let ground: RGBColor
+    let accent: RGBColor
+    let selected: Bool
+    let isCustom: Bool
+    let tap: () -> Void
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        let corner: CGFloat = look.isClassic ? 10 : 0
+        Button(action: tap) {
+            VStack(spacing: 4) {
+                ZStack {
+                    if isCustom {
+                        AngularGradient(
+                            colors: [.red, .orange, .yellow, .green, .blue, .purple, .pink, .red],
+                            center: .center
+                        )
+                        .opacity(0.85)
+                        Image(systemName: selected ? "checkmark" : "plus")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 22, height: 22)
+                            .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: look.isClassic ? 11 : 0))
+                    } else {
+                        Color(rgb: ground)
+                        DiagonalCornerTriangle()
+                            .fill(Color(rgb: accent))
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Color(rgb: accent.bestOnFill))
+                                .frame(width: 20, height: 20)
+                                .background(Color(rgb: accent), in: RoundedRectangle(cornerRadius: look.isClassic ? 10 : 0))
+                        }
+                    }
+                }
+                .frame(width: 44, height: 34)
+                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .strokeBorder(selected ? Theme.signal : Theme.line, lineWidth: selected ? 2 : 1)
+                )
+                Text(label)
+                    .font(.system(size: 10.5, weight: selected ? .semibold : .regular, design: look.isClassic ? .default : .monospaced))
+                    .foregroundStyle(selected ? Theme.signal : Theme.secondaryInk)
+                    .lineLimit(1)
+            }
+            .frame(width: 50)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(label) palette")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct DiagonalCornerTriangle: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.maxX, y: rect.minY + rect.height * 0.28))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.35, y: rect.maxY))
+        path.closeSubpath()
+        return path
     }
 }
 

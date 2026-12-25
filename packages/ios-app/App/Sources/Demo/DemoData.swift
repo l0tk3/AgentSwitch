@@ -426,6 +426,8 @@ enum DemoData {
         case "profiles": return [.profiles]
         case "storage": return [.storage]
         case "safeguardrewind": return [.safeguardRewind]
+        case "appearance": return [.appearance]
+        case "holidaythemes": return [.appearance, .holidayThemes]
         case "storageroom": return [.storage, .storageRoom(DemoStorage.report.rooms[0], ticket: 0)]
         case "passwords", "passwordimport": return [.passwords]
         case "password", "passwordshown", "passwordedit": return [.passwords, .password(DemoPasswords.entries[0])]

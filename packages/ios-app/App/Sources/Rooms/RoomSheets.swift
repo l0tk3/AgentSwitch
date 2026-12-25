@@ -82,7 +82,7 @@ private struct RoomMemberRow: View {
     /// What it says it is changing (§9), while that holds.
     var claim: RoomClaim?
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
 
     var body: some View {
         HStack(spacing: 12) {
@@ -103,7 +103,7 @@ private struct RoomMemberRow: View {
             if let color = seat.card?.color { ProfileDot(color: color) }
         }
         .padding(.horizontal, Theme.Space.l)
-        .padding(.top, appTheme.isChristmas ? 14 : 11)
+        .padding(.top, activeHoliday.decorationsActive ? 14 : 11)
         .padding(.bottom, 11)
         .overlay(alignment: .bottom) { HairRule().padding(.leading, look.isClassic ? 54 : 0) }
         .contentShape(Rectangle())
@@ -133,7 +133,7 @@ private struct SeatCardPage: View {
     let close: () -> Void
     @Environment(AppModel.self) private var app
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.activeHoliday) private var activeHoliday
     @Environment(\.dismiss) private var dismiss
     /// Who was called what as the card opened (lead #4780): its name another's since, nothing is done from it.
     @State private var mark: Int?
@@ -164,7 +164,7 @@ private struct SeatCardPage: View {
                         SeatStateMark(state: seat.state, mark: seat.mark)
                         if let color = seat.card?.color { ProfileDot(color: color) }
                     }
-                    .padding(.top, appTheme.isChristmas ? 10 : 0)
+                    .padding(.top, activeHoliday.decorationsActive ? 10 : 0)
                     if let error = model.error { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
                 }
                 // What it is at this turn (#1045): what it was asked, thought, did and said, read every two seconds;

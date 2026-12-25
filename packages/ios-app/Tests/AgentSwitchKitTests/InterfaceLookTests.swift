@@ -16,18 +16,16 @@ final class InterfaceLookTests: XCTestCase {
         XCTAssertFalse(InterfaceLook.pixel.isClassic)
     }
 
-    func testAppThemeDefaultsToSystemAndLoadsAllModes() {
+    func testAppThemeDefaultsToSystemAndHasThreeBrightnessModes() {
         XCTAssertEqual(AppTheme.load(nil), .system)
         XCTAssertEqual(AppTheme.load(""), .system)
         XCTAssertEqual(AppTheme.load("Dark"), .system)
+        XCTAssertEqual(AppTheme.load("christmas"), .system, "legacy christmas value is migrated to HolidayTheme, not a top-level AppTheme")
         XCTAssertEqual(AppTheme.load("system"), .system)
         XCTAssertEqual(AppTheme.load("light"), .light)
         XCTAssertEqual(AppTheme.load("dark"), .dark)
-        XCTAssertEqual(AppTheme.load("christmas"), .christmas)
-        XCTAssertTrue(AppTheme.christmas.isChristmas)
-        XCTAssertFalse(AppTheme.system.isChristmas)
         XCTAssertEqual(AppTheme.key, "appTheme")
-        XCTAssertEqual(AppTheme.allCases.map(\.label), ["System", "Light", "Dark", "Christmas"])
+        XCTAssertEqual(AppTheme.allCases.map(\.label), ["System", "Light", "Dark"])
     }
 
     func testTheClassicLookHasItsOwnWordForAFewShortWords() {

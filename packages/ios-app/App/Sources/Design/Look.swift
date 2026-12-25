@@ -12,21 +12,33 @@ import UIKit
 extension EnvironmentValues {
     /// The look the views under this draw in.
     @Entry var interfaceLook = InterfaceLook.classic
-    /// The active colour theme (`System`, `Light`, `Dark`, or `Christmas`).
+    /// The appearance brightness preference (`System`, `Light`, `Dark`).
     @Entry var appTheme = AppTheme.system
+    /// Active seasonal holiday theme (independent of `appTheme` and Light/Dark color palettes).
+    @Entry var activeHoliday = HolidayTheme.none
+    /// When `true`, seasonal decorations overlay the user's chosen Light/Dark palette without changing colors.
+    @Entry var holidayDecorationsOnly = false
+    /// Changes whenever look, Light/Dark palette, Custom palette, or holiday settings change.
+    @Entry var paletteSignature = ""
 }
 
-/// The root of a screen: the look kept in the settings handed down, the system's blue as the tint in the classic look
-/// (the user: 蓝色), and everything under it built again when the look changes. The Home Screen icon is the look's too
-/// (HomeIcon): set when the app comes to the front and when the look changes.
+/// The root of a screen: the look, appearance, color palette, and active holiday kept in settings handed down.
+/// Switching `Look` (`Pixel` ↔ `Classic`) rebuilds the root cleanly; switching palettes or holidays updates via
+/// `paletteSignature` and `Theme` token cache so pushed `NavigationStack` pages stay open in place.
 private struct FollowsLook: ViewModifier {
     @AppStorage(InterfaceLook.key) private var raw = InterfaceLook.classic.rawValue
     @AppStorage(AppTheme.key) private var themeRaw = AppTheme.system.rawValue
+    @AppStorage(LightPalettePreset.key) private var lightPaletteRaw = LightPalettePreset.default.rawValue
+    @AppStorage(DarkPalettePreset.key) private var darkPaletteRaw = DarkPalettePreset.default.rawValue
+    @AppStorage(CustomPalette.lightKey) private var customLightRaw = ""
+    @AppStorage(CustomPalette.darkKey) private var customDarkRaw = ""
+    @AppStorage(HolidayTheme.activeKey) private var holidayRaw = HolidayTheme.none.rawValue
+    @AppStorage(HolidayTheme.decorationsOnlyKey) private var decorationsOnly = false
     @Environment(\.scenePhase) private var scenePhase
 
     private static func applyWindowStyle(_ theme: AppTheme) {
         let style: UIUserInterfaceStyle = switch theme {
-        case .system, .christmas: .unspecified
+        case .system: .unspecified
         case .light: .light
         case .dark: .dark
         }
@@ -41,18 +53,32 @@ private struct FollowsLook: ViewModifier {
     func body(content: Content) -> some View {
         let look = InterfaceLook.load(raw)
         let theme = AppTheme.load(themeRaw)
+        let holiday: HolidayTheme = {
+            if HolidayTheme.isLaunchChristmasOverride() {
+                let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+                if let explicit = args[HolidayTheme.activeKey] as? String {
+                    return HolidayTheme.load(explicit)
+                }
+                return .christmas
+            }
+            return HolidayTheme.load(holidayRaw)
+        }()
+        let signature = "\(look.rawValue)|\(lightPaletteRaw)|\(darkPaletteRaw)|\(customLightRaw)|\(customDarkRaw)|\(holiday.rawValue)|\(decorationsOnly ? "1" : "0")"
         let preferredScheme: ColorScheme? = switch theme {
-        case .system, .christmas: nil
+        case .system: nil
         case .light: .light
         case .dark: .dark
         }
         content
             .environment(\.interfaceLook, look)
             .environment(\.appTheme, theme)
+            .environment(\.activeHoliday, holiday)
+            .environment(\.holidayDecorationsOnly, decorationsOnly)
+            .environment(\.paletteSignature, signature)
             .preferredColorScheme(preferredScheme)
             .tint(look.isClassic ? Theme.signal : nil)
             .modifier(LookToggleModifier())
-            .id("\(look.rawValue)|\(theme.isChristmas)")
+            .id(look.rawValue)
             .onChange(of: scenePhase, initial: true) { _, phase in
                 if phase == .active {
                     HomeIcon.follow(look)
@@ -222,8 +248,10 @@ extension View {
 
 private struct Deck: ViewModifier {
     @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
 
     func body(content: Content) -> some View {
+        let _ = paletteSignature
         if look.isClassic {
             content.background(Theme.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .christmasSnowdrift(radius: 12, compact: true)
@@ -241,8 +269,10 @@ private struct Deck: ViewModifier {
 
 private struct Lifted: ViewModifier {
     @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
 
     func body(content: Content) -> some View {
+        let _ = paletteSignature
         if look.isClassic { content } else { content.background(Rectangle().fill(Theme.pixelShadow).offset(x: 2, y: 2)) }
     }
 }
@@ -253,24 +283,21 @@ private struct Lifted: ViewModifier {
 struct LookForm<Content: View>: View {
     @ViewBuilder var content: Content
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.paletteSignature) private var paletteSignature
 
     var body: some View {
+        let _ = paletteSignature
         if look.isClassic {
-            if appTheme.isChristmas {
-                Form {
-                    Group { content }
-                        .listRowBackground(Theme.panel)
-                }
-                .scrollContentBackground(.hidden)
-                .background { ChristmasPageBackground(scanlines: false) }
-            } else {
-                Form { content }
+            Form {
+                Group { content }
+                    .listRowBackground(Theme.panel)
             }
+            .scrollContentBackground(.hidden)
+            .background { ChristmasPageBackground(scanlines: false) }
         } else {
             List {
                 Group { content }
-                    .listRowBackground(PixelFormRowSurface())
+                    .listRowBackground(PixelFormRowSurface(signature: paletteSignature))
                     .listRowSeparatorTint(Theme.line)
             }
             .listStyle(.grouped)
@@ -287,8 +314,10 @@ struct LookForm<Content: View>: View {
 /// deck decorator on the enclosing `UICollectionView` to draw each section's 1 pt `Theme.line` border and 3 pt solid
 /// `Theme.pixelShadow` hard shadow — matching `deck()` and Android's `FormSection`.
 private struct PixelFormRowSurface: UIViewRepresentable {
+    let signature: String
     func makeUIView(context: Context) -> PixelFormRowMarkerView { PixelFormRowMarkerView() }
     func updateUIView(_ uiView: PixelFormRowMarkerView, context: Context) {
+        let _ = signature
         uiView.backgroundColor = UIColor(Theme.deck)
         uiView.syncDeck()
     }

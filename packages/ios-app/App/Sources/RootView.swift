@@ -98,7 +98,7 @@ struct MainTabs: View {
     @Environment(AppModel.self) private var model
     /// The classic look's tabs: line icons (the system's; the app's mark drawn as lines), the one in use in the accent.
     @Environment(\.interfaceLook) private var look
-    @Environment(\.appTheme) private var appTheme
+    @Environment(\.paletteSignature) private var paletteSignature
     @Environment(\.colorScheme) private var scheme
 
     private struct Watch: Equatable {
@@ -113,30 +113,30 @@ struct MainTabs: View {
             // tab in use, fainter for the others.
             // Terminals first (2026-11-11, user: 应该把dispatch的图标放在终端后面): the app opens on it, and it is used more.
             TerminalsTab()
-                .tabItem { Label { Text("Terminals") } icon: { look.isClassic ? Image(systemName: "terminal") : Image(uiImage: TabIcons.pixel(.terminals, on: model.tab == .terminals, dark: scheme == .dark, christmas: appTheme.isChristmas)) } }
+                .tabItem { Label { Text("Terminals") } icon: { look.isClassic ? Image(systemName: "terminal") : Image(uiImage: TabIcons.pixel(.terminals, on: model.tab == .terminals, dark: scheme == .dark, signature: paletteSignature)) } }
                 .badge(model.terminals.waiting)
                 .tag(MainTab.terminals)
             // The dispatch: the dispatch desk's room (DispatchDeskTab). The badge: the desk's unseen messages while one of
             // them names the user.
             DispatchDeskTab()
-                .tabItem { Label { Text("Dispatch") } icon: { look.isClassic ? Image(uiImage: TabIcons.classicTasks) : Image(uiImage: TabIcons.pixel(.dispatch, on: model.tab == .dispatch, dark: scheme == .dark, christmas: appTheme.isChristmas)) } }
+                .tabItem { Label { Text("Dispatch") } icon: { look.isClassic ? Image(uiImage: TabIcons.classicTasks) : Image(uiImage: TabIcons.pixel(.dispatch, on: model.tab == .dispatch, dark: scheme == .dark, signature: paletteSignature)) } }
                 .badge(model.rooms.rooms.first(where: \.desk).map { $0.forYou ? max($0.unread, 1) : 0 } ?? 0)
                 .tag(MainTab.dispatch)
             // Chat Room (docs/chatroom-v0.md §10; 2026-11-22, user: iPhone/安卓上的file图标放到terminal顶栏，做成弹出式的……
             // 空出来的放这个chatroom): Files left the bar for the Terminals page's top bar, where it comes up as a sheet.
             // The badge: messages not seen yet.
             RoomsTab()
-                .tabItem { Label { Text("Rooms") } icon: { look.isClassic ? Image(systemName: "text.bubble") : Image(uiImage: TabIcons.pixel(.rooms, on: model.tab == .rooms, dark: scheme == .dark, christmas: appTheme.isChristmas)) } }
+                .tabItem { Label { Text("Rooms") } icon: { look.isClassic ? Image(systemName: "text.bubble") : Image(uiImage: TabIcons.pixel(.rooms, on: model.tab == .rooms, dark: scheme == .dark, signature: paletteSignature)) } }
                 .badge(model.rooms.unread)
                 .tag(MainTab.rooms)
             BrowserTab()
-                .tabItem { Label { Text("Browser") } icon: { look.isClassic ? Image(systemName: "globe") : Image(uiImage: TabIcons.pixel(.browser, on: model.tab == .browser, dark: scheme == .dark, christmas: appTheme.isChristmas)) } }
+                .tabItem { Label { Text("Browser") } icon: { look.isClassic ? Image(systemName: "globe") : Image(uiImage: TabIcons.pixel(.browser, on: model.tab == .browser, dark: scheme == .dark, signature: paletteSignature)) } }
                 .badge(model.browser.waiting)
                 .tag(MainTab.browser)
             // Settings is a place of the app like the other three, in the bar with them (2026-10-07, user: 设置也放到下面的
             // 液态玻璃面板里): it was a sheet behind a gear on the Dispatch page only.
             SettingsView()
-                .tabItem { Label { Text("Settings") } icon: { look.isClassic ? Image(systemName: "gearshape") : Image(uiImage: TabIcons.pixel(.settings, on: model.tab == .settings, dark: scheme == .dark, christmas: appTheme.isChristmas)) } }
+                .tabItem { Label { Text("Settings") } icon: { look.isClassic ? Image(systemName: "gearshape") : Image(uiImage: TabIcons.pixel(.settings, on: model.tab == .settings, dark: scheme == .dark, signature: paletteSignature)) } }
                 .tag(MainTab.settings)
         }
         .tint(look.isClassic ? Theme.signal : Theme.ink)
@@ -225,16 +225,12 @@ enum TabIcons {
     }
 
     /// Flat 1–2 tone Pixel Design System v2 tab icon rendered on exact physical pixels (`tier: .nav`).
-    @MainActor static func pixel(_ icon: PixelIcon, on: Bool, dark: Bool, christmas: Bool = false) -> UIImage {
-        let key = "v2|\(icon.rawValue)|\(on)|\(dark)|\(christmas)"
+    @MainActor static func pixel(_ icon: PixelIcon, on: Bool, dark: Bool, signature: String = "") -> UIImage {
+        let palette = ResolvedPalette.current(dark: dark, look: .pixel)
+        let rgb = on ? palette.ink.hex : palette.ink2.hex
+        let key = "v2|\(icon.rawValue)|\(on)|\(dark)|\(rgb)"
         if let made = shadedMade[key] { return made }
         let scale = UITraitCollection.current.displayScale
-        let rgb: UInt32
-        if christmas {
-            rgb = dark ? (on ? 0xECEAE4 : 0xA0B2A6) : (on ? 0x151B22 : 0x485564)
-        } else {
-            rgb = dark ? (on ? 0xECEAE4 : 0xACA9A2) : (on ? 0x151413 : 0x524E48)
-        }
         let image = icon.uiImage(tier: .nav, color: UIColor(rgb: rgb), scale: scale)
         shadedMade[key] = image
         return image
