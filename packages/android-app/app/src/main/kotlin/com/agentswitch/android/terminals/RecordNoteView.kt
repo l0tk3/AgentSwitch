@@ -50,7 +50,6 @@ import androidx.compose.ui.unit.dp
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.code
-import com.agentswitch.android.design.lookShape
 import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
@@ -61,11 +60,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Simple View `.note` renderer (Option B — Linear Inline Stream, `#5617`):
+ * Simple View `.note` renderer (Option B — Linear Inline Stream, `#5617` / `#5744`):
  * - Lifecycle notes (`Compacted`, `Interrupted`, screen notices): quiet centered hairline divider.
  * - Agent turn errors (`Error:` / `API Error:`): zero-box left-aligned inline stream notice with
- *   a 2dp left semantic guide rail, collapsible raw details + 1-tap Copy, and contextual Retry
- *   only on the latest unrecovered retryable failure.
+ *   a 1.5dp soft left guide rail, borderless raw details + plain Copy, and neutral Retry only on
+ *   the latest unrecovered retryable failure.
  * - Historical recovered errors shrink to a single quiet expandable line.
  */
 @Composable
@@ -161,7 +160,7 @@ private fun TurnErrorNoticeRow(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 if (classic) {
-                    Box(Modifier.size(6.dp).background(toneColor.copy(alpha = 0.55f), CircleShape))
+                    Box(Modifier.size(5.5.dp).background(toneColor.copy(alpha = 0.42f), CircleShape))
                     Text(
                         error.title,
                         color = Theme.secondaryInk,
@@ -185,13 +184,13 @@ private fun TurnErrorNoticeRow(
                 } else {
                     Text(
                         if (error.tone == RecordNoteKind.TurnError.Tone.Waiting) "[~]" else "[!]",
-                        color = toneColor.copy(alpha = 0.65f),
-                        style = mono(11, FontWeight.Bold),
+                        color = toneColor.copy(alpha = 0.50f),
+                        style = mono(11),
                         maxLines = 1,
                     )
                     Text(
                         error.title.uppercase(),
-                        color = Theme.inkDim,
+                        color = Theme.secondaryInk,
                         style = mono(11, FontWeight.Medium),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -206,14 +205,14 @@ private fun TurnErrorNoticeRow(
             if (expanded) {
                 ErrorGuideBody(
                     error = error,
-                    toneColor = toneColor.copy(alpha = 0.55f),
+                    railColor = toneColor.copy(alpha = if (classic) 0.28f else 0.52f),
                     expanded = true,
                     showToggle = false,
                     onToggle = { expanded = !expanded },
                 )
             }
         } else {
-            // Active (latest unrecovered) error: crisp header row + indented 2dp guide-rail body.
+            // Active (latest unrecovered) error: soft header row + indented 1.5dp guide-rail body.
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -226,16 +225,16 @@ private fun TurnErrorNoticeRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        Box(Modifier.size(7.dp).background(toneColor, CircleShape))
+                        Box(Modifier.size(6.dp).background(toneColor.copy(alpha = 0.72f), CircleShape))
                         Text(
                             error.title,
-                            color = Theme.ink,
+                            color = Theme.ink.copy(alpha = 0.90f),
                             style = plain(14, FontWeight.SemiBold),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         error.code?.let { c ->
-                            Text(c, color = toneColor, style = code(11, FontWeight.SemiBold), maxLines = 1)
+                            Text(c, color = toneColor.copy(alpha = 0.74f), style = code(11, FontWeight.Medium), maxLines = 1)
                         }
                         if (meta != null) {
                             Text(
@@ -248,7 +247,6 @@ private fun TurnErrorNoticeRow(
                         }
                     }
                     if (showRetry) {
-                        val tint = if (error.tone == RecordNoteKind.TurnError.Tone.Waiting) Theme.waiting else Theme.signal
                         Box(
                             Modifier
                                 .alpha(if (retryBusy) 0.45f else 1f)
@@ -256,7 +254,12 @@ private fun TurnErrorNoticeRow(
                                 .clickable(enabled = !retryBusy, role = Role.Button, onClickLabel = "Retry") { onRetry() }
                                 .padding(horizontal = 6.dp, vertical = 4.dp),
                         ) {
-                            Text("↻ Retry", color = tint, style = mono(12, FontWeight.SemiBold), maxLines = 1)
+                            Text(
+                                if (retryBusy) "…" else "↻ Retry",
+                                color = Theme.secondaryInk,
+                                style = mono(12, FontWeight.Medium),
+                                maxLines = 1,
+                            )
                         }
                     }
                 } else {
@@ -267,30 +270,34 @@ private fun TurnErrorNoticeRow(
                     ) {
                         Text(
                             if (error.tone == RecordNoteKind.TurnError.Tone.Waiting) "[~]" else "[!]",
-                            color = toneColor,
-                            style = mono(12, FontWeight.Bold),
+                            color = toneColor.copy(alpha = 0.78f),
+                            style = mono(12, FontWeight.SemiBold),
                             maxLines = 1,
                         )
                         Text(
                             error.title.uppercase(),
-                            color = Theme.ink,
-                            style = mono(12, FontWeight.Bold),
+                            color = Theme.ink.copy(alpha = 0.90f),
+                            style = mono(12, FontWeight.SemiBold),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         error.code?.let { c ->
-                            Text(c, color = toneColor, style = mono(11, FontWeight.SemiBold), maxLines = 1)
+                            Text(c, color = toneColor.copy(alpha = 0.76f), style = mono(11, FontWeight.Medium), maxLines = 1)
                         }
                     }
                     if (showRetry) {
-                        val tint = if (error.tone == RecordNoteKind.TurnError.Tone.Waiting) Theme.waiting else Theme.signal
                         Box(
                             Modifier
                                 .alpha(if (retryBusy) 0.45f else 1f)
                                 .clickable(enabled = !retryBusy, role = Role.Button, onClickLabel = "Retry") { onRetry() }
                                 .padding(horizontal = 4.dp, vertical = 2.dp),
                         ) {
-                            Text("[ Retry ]", color = tint, style = mono(11, FontWeight.SemiBold), maxLines = 1)
+                            Text(
+                                if (retryBusy) "[ ... ]" else "[ Retry ]",
+                                color = Theme.secondaryInk,
+                                style = mono(11, FontWeight.Medium),
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
@@ -298,7 +305,7 @@ private fun TurnErrorNoticeRow(
 
             ErrorGuideBody(
                 error = error,
-                toneColor = if (classic) toneColor.copy(alpha = 0.45f) else toneColor,
+                railColor = toneColor.copy(alpha = if (classic) 0.28f else 0.52f),
                 expanded = expanded,
                 showToggle = true,
                 onToggle = { expanded = !expanded },
@@ -310,7 +317,7 @@ private fun TurnErrorNoticeRow(
 @Composable
 private fun ErrorGuideBody(
     error: RecordNoteKind.TurnError,
-    toneColor: Color,
+    railColor: Color,
     expanded: Boolean,
     showToggle: Boolean,
     onToggle: () -> Unit,
@@ -330,9 +337,9 @@ private fun ErrorGuideBody(
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(start = if (classic) 2.5.dp else 5.dp)
+            .padding(start = if (classic) 2.25.dp else 5.dp)
             .drawBehind {
-                drawRect(toneColor, Offset.Zero, Size(2.dp.toPx(), size.height))
+                drawRect(railColor, Offset.Zero, Size(1.5.dp.toPx(), size.height))
             }
             .padding(start = 11.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -357,53 +364,40 @@ private fun ErrorGuideBody(
             )
         }
         if (expanded) {
-            val shape = lookShape(8.dp)
-            val boxGround = if (classic) Theme.code else Theme.deck
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .background(boxGround, shape)
-                    .border(1.dp, Theme.line, shape)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            Row(
+                Modifier.fillMaxWidth().padding(top = 2.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Raw error", color = Theme.inkDim, style = mono(10))
-                    Spacer(Modifier.weight(1f))
-                    val copyShape = lookShape(6.dp)
-                    Box(
-                        Modifier
-                            .clip(copyShape)
-                            .background(Theme.panel)
-                            .border(1.dp, Theme.line, copyShape)
-                            .clickable(role = Role.Button, onClickLabel = "Copy error details") {
-                                scope.launch {
-                                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Error details", error.raw)))
-                                    copied = true
-                                }
-                            }
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = if (classic) {
-                                if (copied) "Copied ✓" else "Copy"
-                            } else {
-                                if (copied) "[ Copied ]" else "[ Copy ]"
-                            },
-                            color = if (copied) Theme.done else Theme.secondaryInk,
-                            style = mono(10, FontWeight.SemiBold),
-                            maxLines = 1,
-                        )
-                    }
-                }
-                Box(Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+                Box(Modifier.weight(1f).heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
                     SelectionContainer {
                         Text(
                             error.raw,
-                            color = Theme.secondaryInk,
+                            color = Theme.inkDim,
                             style = code(11),
                         )
                     }
+                }
+                Box(
+                    Modifier
+                        .clickable(role = Role.Button, onClickLabel = "Copy error details") {
+                            scope.launch {
+                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Error details", error.raw)))
+                                copied = true
+                            }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = if (classic) {
+                            if (copied) "Copied" else "Copy"
+                        } else {
+                            if (copied) "[ Copied ]" else "[ Copy ]"
+                        },
+                        color = if (copied) Theme.signal.copy(alpha = 0.80f) else Theme.inkDim,
+                        style = mono(if (classic) 11 else 10, FontWeight.Medium),
+                        maxLines = 1,
+                    )
                 }
             }
         }
@@ -411,8 +405,8 @@ private fun ErrorGuideBody(
 }
 
 /**
- * Compact, dismissible above-composer dock error strip (`page.error`, `#5617` / `#5668`):
- * borderless, zero colored boxes — matches Option B's quiet Linear/Pixel typography.
+ * Compact, dismissible above-composer dock error strip (`page.error`, `#5617` / `#5668` / `#5744`):
+ * softened, borderless inline strip with zero boxes — 1:1 aligned with Mac `DockErrorBanner`.
  */
 @Composable
 internal fun DockErrorBanner(
@@ -431,14 +425,14 @@ internal fun DockErrorBanner(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (classic) {
-            Box(Modifier.size(6.dp).background(failed, CircleShape))
+            Box(Modifier.size(6.dp).background(failed.copy(alpha = 0.72f), CircleShape))
         } else {
-            Text("[!]", color = failed, style = mono(11, FontWeight.Bold), maxLines = 1)
+            Text("[!]", color = failed.copy(alpha = 0.78f), style = mono(11, FontWeight.SemiBold), maxLines = 1)
         }
         Text(
             error,
             Modifier.weight(1f),
-            color = Theme.secondaryInk,
+            color = Theme.ink.copy(alpha = 0.88f),
             style = plain(13),
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
