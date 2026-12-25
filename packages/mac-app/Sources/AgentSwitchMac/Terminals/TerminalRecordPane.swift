@@ -111,9 +111,21 @@ struct TerminalRecordPane: View {
                                         }
                                     }
                                 }
-                                ForEach(record.shown(working: working)) { item in
-                                    RecordRow(item: item, verbose: record.verbose, running: working && item.id == record.items.last?.id && item.kind == .work, source: source,
-                                              own: { place.own = Date() }, showFile: { model.files?.show(file: $0.path) }) {
+                                let shownItems = record.shown(working: working)
+                                let latestErrorId = RecordNoteDisplay.latestUnrecoveredErrorId(in: shownItems)
+                                let canRetryTurn = info != nil && info?.status != "exited" && !working && record.retry == nil && requests.isEmpty
+                                ForEach(shownItems) { item in
+                                    RecordRow(
+                                        item: item,
+                                        verbose: record.verbose,
+                                        running: working && item.id == record.items.last?.id && item.kind == .work,
+                                        isLatestUnrecoveredError: item.id == latestErrorId,
+                                        retrying: record.sending,
+                                        onRetry: canRetryTurn ? { record.answer("continue") } : nil,
+                                        source: source,
+                                        own: { place.own = Date() },
+                                        showFile: { model.files?.show(file: $0.path) }
+                                    ) {
                                         if let session = record.sessionId { changes = ChangesRequest(harness: record.agent, session: session, work: item.id) }
                                     }
                                 }
@@ -307,6 +319,9 @@ private struct RecordRow: View {
     let item: RecordItem
     let verbose: Bool
     let running: Bool
+    let isLatestUnrecoveredError: Bool
+    let retrying: Bool
+    let onRetry: (() -> Void)?
     /// Where a message's pictures and a step whole are asked for (absent before the session is known).
     let source: RecordSource?
     /// The reader is opening or closing a part of it: the record's length changes by their doing.
@@ -369,7 +384,13 @@ private struct RecordRow: View {
         case .work:
             work
         case .note:
-            Text(item.text).mono(Look.size(10.5, look)).foregroundStyle(Look.faint).frame(maxWidth: .infinity)
+            RecordNoteView(
+                item: item,
+                isLatestUnrecovered: isLatestUnrecoveredError,
+                retrying: retrying,
+                onRetry: onRetry,
+                own: own
+            )
         }
     }
 
@@ -686,7 +707,7 @@ private struct RecordDock: View {
         let radius: CGFloat = look.isClassic ? 20 : 0
         VStack(alignment: .leading, spacing: 6) {
             if let error = record.error {
-                Text(error).font(.system(size: Look.size(12, look))).foregroundStyle(Color.failed).lineLimit(2).textSelection(.enabled).padding(.horizontal, 4)
+                DockErrorBanner(message: error, onDismiss: { record.dismissError() })
             }
             // Codex's Daybreak switch and the model it is on do not go together: its next turn would not start, and
             // only its own screen would say so (docs/simple-view-v0.md §5.8).

@@ -243,6 +243,11 @@ final class PaneRecord {
     /// The questions its last answer still asks (Codex), for the screen to offer.
     var openQuestions: [RecordQuestion] { SessionRecord.openQuestions(items: items, sent: sent) }
 
+    /// Dismisses the transient above-composer error banner (`#5617`).
+    func dismissError() {
+        error = nil
+    }
+
     /// One of the answers a question offers, sent as your reply.
     func answer(_ option: String) {
         guard let terminal, !sending else { return }
@@ -829,6 +834,9 @@ final class PaneRecord {
 
     /// The design preview's: what it offers as the next message.
     func stageSuggestion(_ text: String?) { suggestion = text }
+
+    /// The design preview's: transient dock error shown above the reply box (`#5617`).
+    func stageError(_ message: String?) { error = message }
 
     /// The design preview's: what the agent's screen said to commands (user #940: pi's, before and after).
     func stageNotices(_ now: [ScreenNotice]) { notices = now }

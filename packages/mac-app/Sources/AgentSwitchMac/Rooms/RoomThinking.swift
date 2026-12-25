@@ -90,10 +90,12 @@ struct RoomThinkingSheet: View {
             Text(item.text).font(.system(size: 12.5)).foregroundStyle(Look.ink2).lineLimit(6)
                 .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Look.raised))
-        case .answer, .note:
+        case .answer:
             // Model output, read as the simple view reads it: its Markdown drawn, not shown as marks (user #467).
             MarkdownBlocks(text: item.text, size: 13, color: item.thinking ? Look.ink2 : Look.ink, lineSpacing: 3, blockSpacing: 6)
                 .fixedSize(horizontal: false, vertical: true)
+        case .note:
+            RecordNoteView(item: item, isLatestUnrecovered: false, retrying: false, onRetry: nil, own: {})
         case .work:
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(item.steps.enumerated()), id: \.offset) { _, step in stepView(step) }
