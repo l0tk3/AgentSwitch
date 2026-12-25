@@ -6,6 +6,7 @@
  *  The time is kept with the room, so a service started again ends it all the same. */
 
 import { YOU } from "./names.js";
+import type { SeatLookup } from "./state.js";
 import type { RoomStore } from "./store.js";
 
 /** The shortest and the longest a lifetime may be. */
@@ -13,6 +14,8 @@ export const LIFETIME_MIN_MS = 5 * 60_000;
 export const LIFETIME_MAX_MS = 30 * 24 * 3600_000;
 /** How long before its end a room is told. */
 export const ENDS_TOLD_MS = 10 * 60_000;
+/** Default idle timeout before Dispatch-started temporary workers in 调度台 are cleaned out (#5556). */
+export const DESK_WORKER_IDLE_MS = 30 * 60_000;
 
 const UNITS: Readonly<Record<string, number>> = { m: 60_000, min: 60_000, h: 3600_000, d: 24 * 3600_000 };
 
@@ -57,4 +60,72 @@ export async function endRooms(store: RoomStore, end: EndRoom, now: number, chan
     }
   }
   return ended;
+}
+
+/** Sweeps idle agent-started temporary workers in 调度台 (default 30 min idle) and any temporary worker elsewhere with an
+ *  explicit per-seat `idleTtlMs` (#5556, #5560). Never reaps:
+ *  - preexisting user sessions or admin seats (`!byAgent || preexisting || canAdd`)
+ *  - seats pinned with `idleTtlMs === null` (`"off"`)
+ *  - terminals currently busy/waiting/reconnecting/etc., or running background subagents / bg sessions
+ *  - seats owning an unfinished (`doing`/`blocked`) task or holding pending/undelivered receipts
+ *  - terminals with recent PTY output (`lastOutputAt`) within the idle window */
+export async function sweepIdleWorkers(o: {
+  readonly store: RoomStore;
+  readonly seat: SeatLookup;
+  readonly close: (roomId: string, handle: string, by: string) => Promise<void>;
+  readonly changed?: (roomId: string) => void;
+  readonly now: number;
+  readonly defaultDeskIdleMs?: number;
+}): Promise<readonly { readonly room: string; readonly handle: string }[]> {
+  const swept: { room: string; handle: string }[] = [];
+  const deskDefault = o.defaultDeskIdleMs ?? DESK_WORKER_IDLE_MS;
+  for (const room of o.store.list()) {
+    const actor = room.seats.find((s) => s.kind === "session" && s.left === undefined && s.canAdd)?.handle ?? YOU;
+    for (const seat of room.seats) {
+      if (seat.kind !== "session" || seat.left !== undefined) continue;
+      if (!seat.byAgent || seat.preexisting || seat.canAdd) continue;
+      if (seat.idleTtlMs === null) continue;
+      const ttl = typeof seat.idleTtlMs === "number" ? seat.idleTtlMs : (room.desk === true ? deskDefault : null);
+      if (ttl === null) continue;
+
+      const live = seat.terminal ? o.seat(seat.terminal) : null;
+      const activeTask = room.tasks.some((t) => t.owner === seat.handle && (t.state === "doing" || t.state === "blocked"));
+      const pendingReceipt = Object.values(room.receipts).some((of) => {
+        const r = of[seat.handle];
+        return r === "sent" || r === "queued" || r === "delivered";
+      });
+      const activelyWorking = (live !== null && live.state !== "idle" && live.state !== "exited") || Boolean(live?.activeBackground);
+      if (activelyWorking || activeTask || pendingReceipt) {
+        o.store.touchSeat(room.id, seat.handle, o.now);
+        continue;
+      }
+
+      const activeAt = Math.max(seat.joinedAt, seat.lastActiveAt ?? 0, live?.lastOutputAt ?? 0);
+      if (o.now - activeAt < ttl) {
+        if (live?.lastOutputAt && live.lastOutputAt > (seat.lastActiveAt ?? 0)) {
+          o.store.touchSeat(room.id, seat.handle, live.lastOutputAt);
+        }
+        continue;
+      }
+
+      const inOtherRoom = o.store.list().some((other) => other.id !== room.id && other.seats.some((s) =>
+        s.kind === "session" && s.left === undefined && (
+          (seat.terminal && s.terminal === seat.terminal) ||
+          (seat.was?.agent && seat.session?.id && s.was?.agent === seat.was.agent && s.session?.id === seat.session.id)
+        )));
+      try {
+        if (inOtherRoom) {
+          // Still actively seated in another room: unseat from this room only without stopping or deleting its session.
+          o.store.unseat(room.id, seat.handle, actor);
+          o.changed?.(room.id);
+        } else {
+          await o.close(room.id, seat.handle, actor);
+        }
+        swept.push({ room: room.id, handle: seat.handle });
+      } catch (err) {
+        console.error(`rooms: sweeping idle worker ${room.id}/@${seat.handle}`, err);
+      }
+    }
+  }
+  return swept;
 }

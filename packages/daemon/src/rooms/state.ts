@@ -46,6 +46,10 @@ export type SeatLive = {
   readonly sayBlockedTypingOnly?: boolean;
   /** Opened via `claude attach <bgId>`: never joins or takes a room seat (#2939, review #3682). */
   readonly attachedBg?: true;
+  /** Last PTY output timestamp (ms), used so idle worker cleanup never reaps an actively printing background job (#5560). */
+  readonly lastOutputAt?: number;
+  /** True while the terminal has active background subagents or a running Claude background session (#5560). */
+  readonly activeBackground?: true;
 };
 
 /** The session behind a terminal now; null: there is no such terminal any more. */

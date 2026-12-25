@@ -135,7 +135,7 @@ const TOOLS: readonly KitTool[] = [
 const ORG_TOOLS: readonly KitTool[] = [
   {
     name: "room_admin",
-    description: "For an admin. `sessions` (search, limit): running/resumable. `profiles`, `models` (agent), `check` (agent, profile). `add`: `terminal`, or `agent`+`cwd` (new; profile, model, mode, default bypass), or `agent`+`resume`+`cwd`, optional `name` for role @handle; room_post what you need. With `handle`: `resume` (all: every ended), `mute`, `unmute`, `kick`, `end` (stops terminal; seat stays), `delete`. `create` (name, topic, terminals, lifetime 2h/3d); `dissolve` (room); `rooms`; `lifetime` (room; or off). Dispatch: `join`, `leave`, `read`, `search`.",
+    description: "For an admin. `sessions` (search, limit): running/resumable. `profiles`, `models` (agent), `check` (agent, profile). `add`: `terminal`, or `agent`+`cwd` (new; profile, model, mode, default bypass, optional `lifetime` like 30m/2h/off for idle cleanup), or `agent`+`resume`+`cwd`, optional `name` for role @handle; room_post what you need. With `handle`: `resume` (all: every ended), `mute`, `unmute`, `kick`, `end`, `delete`, `lifetime` (per-member idle cleanup or off). `create` (name, topic, terminals, lifetime 2h/3d); `dissolve` (room); `rooms`; `lifetime` (room; or off). Dispatch: `join`, `leave`, `read`, `search`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -581,14 +581,16 @@ export class RoomKit {
         if (!me) throw new RoomError(403, NOT_ALLOWED);
         const live = this.o.seat(terminal);
         if (live?.attachedBg) throw new RoomError(409, "Claude 后台查看终端不能加入群聊");
-        const was = live ? cardWas(live.card) : me.seat.was!;
+        const deskAdmin = this.o.store.roomsOf(terminal).find((s) => s.room.desk === true && s.seat.canAdd && !s.seat.muted);
+        const rawWas = live ? cardWas(live.card) : me.seat.was!;
+        const was = deskAdmin ? { ...rawWas, name: deskAdmin.seat.handle } : rawWas;
         const topic = str(args.topic);
         const life = args.lifetime === undefined ? null : lifetimeOf(String(args.lifetime));
         if (typeof life === "string") throw new RoomError(400, life);
-        const room = this.o.store.create({ name: typeof args.name === "string" ? args.name : "", ...(topic ? { topic } : {}), by: me.seat.handle, ...(life === null ? {} : { endsAt: now + life }),
+        const room = this.o.store.create({ name: typeof args.name === "string" ? args.name : "", ...(topic ? { topic } : {}), by: deskAdmin ? deskAdmin.seat.handle : me.seat.handle, ...(life === null ? {} : { endsAt: now + life }),
           // The dispatch's own rooms are listed with its desk (user #500).
-          byDesk: this.o.store.roomsOf(terminal).some((s) => s.room.desk === true && s.seat.canAdd && !s.seat.muted) });
-        const seat = this.o.store.seat(room.id, { terminal, was, canAdd: true, by: me.seat.handle });
+          byDesk: Boolean(deskAdmin) });
+        const seat = this.o.store.seat(room.id, { terminal, was, canAdd: true, by: deskAdmin ? deskAdmin.seat.handle : me.seat.handle });
         this.o.changed?.(room.id);
         const made = `Room "${room.name}" (${room.id}) made; you sit in it as @${seat.handle}. The user is a member (@you).${room.endsAt === undefined ? "" : ` It is dissolved by itself in ${leftIn(room.endsAt - now)}, with the sessions you start for it.`}`;
         // Made with its members at once (拉群, user #230): each running session named is brought in.
@@ -604,9 +606,21 @@ export class RoomKit {
         const { room, seat: me } = this.where(terminal, str(args.room));
         if (!me.canAdd) throw new RoomError(403, NOT_ALLOWED);
         if (me.muted) throw new RoomError(403, `@${me.handle} is muted by @${me.muted.by}: it can not manage the room until it is unmuted.`);
-        if (room.desk) throw new RoomError(409, "调度台 is not dissolved by itself.");
         const life = lifetimeOf(String(args.lifetime ?? ""));
         if (typeof life === "string") throw new RoomError(400, life);
+        const who = str(args.handle)?.replace(/^@/, "").toLowerCase();
+        if (who) {
+          const target = room.seats.find((s) => s.handle === handleIn(room, who));
+          if (!target) throw new RoomError(404, `There is no @${who} in this room.`);
+          if (target.kind === "user" || target.canAdd) throw new RoomError(403, "Only temporary agent-started members can have an idle cleanup lifetime.");
+          if (!target.byAgent || target.preexisting) throw new RoomError(403, `@${target.handle} is a preexisting user session and is never auto-deleted.`);
+          this.o.store.setSeatIdleTtl(room.id, target.handle, life);
+          this.o.changed?.(room.id);
+          return life === null
+            ? `@${target.handle} idle auto-cleanup is off in "${room.name}".`
+            : `@${target.handle} will be cleaned out of "${room.name}" (with its temporary session deleted) after ${leftIn(life)} idle.`;
+        }
+        if (room.desk) throw new RoomError(409, "调度台 is not dissolved by itself (pass `handle` to set a temporary member's idle cleanup lifetime).");
         this.o.store.update(room.id, { endsAt: life === null ? null : now + life });
         this.o.changed?.(room.id);
         return life === null ? `"${room.name}" is not dissolved by itself any more.` : `"${room.name}" is dissolved by itself in ${leftIn(life)}, with the sessions started for it; the room is told 10 minutes before.`;
@@ -630,12 +644,12 @@ export class RoomKit {
         }
         if (room.seats.some((s) => s.terminal === terminal && s.left === undefined)) return `You sit in "${room.name}" already. Name the room ("${room.id}") in each call.`;
         const live = this.o.seat(terminal);
-        const was = live ? cardWas(live.card) : desk.seat.was!;
-        // Reuse an earlier `@dispatch` seat in this room (departed after `leave` or left behind by a replaced dispatch)
-        // in place so joining never renames historical messages to `dispatch-2` (#5471, #5474).
+        const was = { ...(live ? cardWas(live.card) : desk.seat.was!), name: desk.seat.handle };
+        // Reuse an earlier dispatch seat in this room (departed after `leave` or left behind by a replaced dispatch)
+        // in place so joining inherits the renamed handle and never creates `-2` duplicates (#5471, #5474, #5556).
         const prior = room.seats.find((s) => s.kind === "session" && s.handle === desk.seat.handle);
         const priorLive = prior?.terminal ? this.o.seat(prior.terminal) : null;
-        const priorIsDesk = Boolean(prior && (room.byDesk || (!prior.canAdd && prior.was?.name === desk.seat.handle && Boolean(desk.seat.was?.cwd) && prior.was.cwd === desk.seat.was?.cwd)));
+        const priorIsDesk = Boolean(prior && (room.byDesk || (!prior.canAdd && Boolean(desk.seat.was?.cwd) && prior.was?.cwd === desk.seat.was?.cwd)));
         const canRebindPrior = Boolean(prior && priorIsDesk && (prior.left !== undefined || !priorLive || priorLive.state === "exited"));
         const seat = canRebindPrior
           ? this.o.store.rebind(room.id, prior!.handle, terminal, was, { fresh: true, revive: true })
@@ -693,13 +707,20 @@ export class RoomKit {
     if (!me.canAdd) throw new RoomError(403, NOT_ALLOWED);
     if (me.muted) throw new RoomError(403, `@${me.handle} is muted by @${me.muted.by}: it can not manage the room until it is unmuted.`);
     const running = str(args.terminal), agent = str(args.agent), cwd = str(args.cwd), resume = str(args.resume), wantedName = str(args.name)?.replace(/^@+/, "").trim();
+    let idleTtlMs: number | null | undefined;
+    if (args.lifetime !== undefined) {
+      if (running || resume) throw new RoomError(400, "lifetime only applies to newly started temporary sessions, not preexisting user sessions.");
+      const parsedLife = lifetimeOf(String(args.lifetime));
+      if (typeof parsedLife === "string") throw new RoomError(400, parsedLife);
+      idleTtlMs = parsedLife;
+    }
     const sit = async (target: string, started: boolean, preexisting = false): Promise<string> => {
       const live = this.liveOf(target);
       if (!live) throw new RoomError(404, `There is no running session with terminal id ${target}. See \`sessions\`.`);
       if (live.state === "exited") throw new RoomError(409, "That session has ended; resume it instead (room_admin add with `agent`, `resume`, `cwd`).");
       if (live.attachedBg) throw new RoomError(409, "Claude 后台查看终端不能加入群聊");
       const was = cardWas(live.card);
-      let seat = this.o.store.seat(room.id, { terminal: target, was, by: me.handle, ...(started ? { byAgent: true, starter: terminal, ...(preexisting ? { preexisting: true } : {}) } : {}) });
+      let seat = this.o.store.seat(room.id, { terminal: target, was, by: me.handle, ...(started ? { byAgent: true, starter: terminal, ...(preexisting ? { preexisting: true } : {}), ...(idleTtlMs !== undefined ? { idleTtlMs } : {}) } : {}) });
       if (wantedName) {
         try {
           seat = this.o.store.rename(room.id, me.handle, seat.handle, wantedName);
@@ -707,7 +728,10 @@ export class RoomKit {
         } catch { /* keep auto-assigned handle if wantedName is invalid or collides */ }
       }
       this.o.changed?.(room.id);
-      return `@${seat.handle} now sits in "${room.name}" (${[agentName(was.agent), was.model, was.cwd].filter(Boolean).join(" · ")}; ${seatMeets(live)}). It knows nothing of your task yet: room_post an @${seat.handle} message that says what you need.`;
+      const lifeNote = started && !preexisting
+        ? (idleTtlMs === null ? " Idle auto-cleanup: off." : typeof idleTtlMs === "number" ? ` Auto-cleans after ${leftIn(idleTtlMs)} idle.` : room.desk ? " Auto-cleans after 30m idle (or use room_admin lifetime/delete)." : "")
+        : "";
+      return `@${seat.handle} now sits in "${room.name}" (${[agentName(was.agent), was.model, was.cwd].filter(Boolean).join(" · ")}; ${seatMeets(live)}).${lifeNote} It knows nothing of your task yet: room_post an @${seat.handle} message that says what you need.`;
     };
     if (running) {
       if (running === terminal) throw new RoomError(400, "That is you; you already sit here.");

@@ -22,7 +22,7 @@ import type { ApiDeps } from "./shared.js";
 
 export const DESK_FILE = "dispatch-desk.json";
 export const DESK_NAME = "调度台";
-const DESK_TOPIC = "你和调度说话的地方：说要做什么，它开房间、拉人、派活、向你汇报。";
+const DESK_TOPIC = "";
 const DESK_HANDLE_NAME = "dispatch";
 /** How many sessions the dispatch may have started that still sit in rooms (an ordinary admin: 4). */
 export const DESK_MAX_STARTED = 8;
@@ -85,8 +85,8 @@ const INSTRUCTIONS_BEFORE_1208 = `# 调度的工作说明
 /** The instructions from 2026-12-08 to 2026-12-24: unmodified folders migrate automatically to the new defaults. */
 const INSTRUCTIONS_OF_1208 = INSTRUCTIONS_BEFORE_1208.replace("- 事情做完之后房间留着，以后同类的事接着用；为它新开的会话活干完了就结束掉（end，对话记录保留，下次可以恢复）。只有用户说不要了才解散（room_admin dissolve）。", "- 事情做完之后房间留着，以后同类的事接着用；为它新开的会话活干完了就结束掉（end，对话记录保留，下次可以恢复）。只有用户说不要了才解散（room_admin dissolve）。" + "\n- 所有房间你都能看：room_admin read（room，可带 after、limit）读一个房间的消息，不用进去；room_admin search（search，可带 room）在所有房间的消息里查。用户问“之前谁说过 xx”“那个群进展怎样”，先查再答。\n- 要在一个你没开的房间里说话（发调度信息、催进度），用 room_admin join（room）进去，作为普通成员发言；那里的管理员还是原来的。说完不用一直坐着，用 room_admin leave（room）离开。\n- 临时性的事开房间时给它定生命周期：room_admin create 带 lifetime（如 2h、3d），或事后 room_admin lifetime（room，lifetime；\"off\" 取消）。到期前 10 分钟房间里会提醒一句，到期自动解散，你为它新开的会话一起结束（对话记录留着），拉进来的不受影响。用户可以在房间菜单里取消。长期在用的房间不要设。");
 
-/** The working instructions a new dispatch folder starts with; the user's to change (#5331). */
-export const DEFAULT_INSTRUCTIONS = `# 调度的工作说明
+/** The instructions from 2026-12-24 (#5331) to 2026-12-25 (#5556): unmodified folders migrate automatically to the new defaults. */
+const INSTRUCTIONS_OF_1224 = `# 调度的工作说明
 
 你是 AgentSwitch 的调度（dispatch）。你不写代码、不改文件；你管人：合理用话题或房间、拉会话或开新会话、按职责给成员起清楚的名字、盯进度、向用户汇报。
 
@@ -108,6 +108,51 @@ export const DEFAULT_INSTRUCTIONS = `# 调度的工作说明
 1. 先弄清楚。说不清的在调度台问用户；能自己查到的不问（room_admin sessions 看哪些会话在跑、在哪个目录）。
 2. 一句话能答的，直接答。
 3. 小任务 / 一个会话能做完的：优先在「${DESK_NAME}」或对应项目已有房间里开一个话题（room_topics open），交给现成会话或新开一个会话（记得用 \`name\` 起好职责名），干完后在话题里总结并在调度台汇报；临时新开的会话干完就 \`end\` 释放资源（在调度台里用完不再需要的临时成员可 \`delete\` 清理）。
+4. 要多人的：开房间（临时事带 \`lifetime\`），拉人或开新会话并按职责命名，每件活开一个带状态的话题（room_topics open），指定负责人，@ 每个人说清要它交什么。
+5. 开工之后不轮询。有人 @ 你（卡住、完成、要决定）你才会被叫醒。
+6. 全部完成后，在调度台向用户汇报：结论、在哪个房间或话题、花了多少（room_topics show 有每件活的花费）。结果需要负责人自己讲清楚、或者用户会追问细节的，把那个房间的负责人拉进调度台（room_admin add，\`terminal\` 填它的会话；它可以同时在几个房间里），@ 它在调度台直接向用户汇报；讲完把它请出调度台（kick，它在原来的房间里不受影响）。
+
+## 必须先在调度台问用户的
+
+- 一件事要开 2 个以上新会话。
+- 用某个配置下最贵的模型。
+- 动 main 分支、推送、发布、删文件、花钱的操作。
+- 你判断不了用户要什么。
+
+## 规矩
+
+- 汇报只写结论和去哪看，几行以内；长的写进共享文件夹，消息里放路径。
+- 用户随时可能进房间直接说话、改话题状态、接手某个成员：照用户说的做。
+- 你只有自己的对话历史和各房间的共享文件夹可以回头查。重要的决定写进话题的结论或房间笔记，不能只记在你脑子里。
+- 这个文件夹里若有 \`handoff.md\`，那是上一个调度留给你的交接，开始时先读它。
+`;
+
+/** The working instructions a new dispatch folder starts with; the user's to change (#5331, #5556). */
+export const DEFAULT_INSTRUCTIONS = `# 调度的工作说明
+
+你是调度（dispatch），在「${DESK_NAME}」里是唯一的管理员。你不写代码、不改文件；你管人：合理用话题或房间、拉会话或开新会话、按职责给成员起清楚的名字、盯进度、向用户汇报。
+
+## 在哪说话
+
+- 「${DESK_NAME}」是你和用户的专属房间。用户在这里说要做什么，你在这里回答、提问、汇报。
+- **小任务优先开 Topic，不要动不动新建 Channel**：单人就能完成的小任务/临时排查，优先在「${DESK_NAME}」（或对应项目已有的常驻群）直接开一个带状态的话题（room_topics open）推进；把现成会话或新开会话拉进该房间并在对应话题里沟通，细节留在话题里，不必为小任务单独新建房间。
+- **真正需要多人协作或长期独立沉淀的事项才新建 Channel**（room_admin create），名字和一句话主题写清楚；现成的会话可以开房间时一起拉进来（\`terminals\`）。你开的房间在用户的列表里归在「Dispatch」一组。
+- 开房间或开话题之前先看有没有以前开过的、讲同一类事的房间（room_admin rooms 列出所有房间和主题）：有就在那个房间里开话题或接着说，不另开。它的成员已经结束的，恢复它们（room_admin resume）。
+- **默认按职责给成员改名**：每当你新开或拉入成员（room_admin add）时，默认带上 \`name\`（或用 room_update rename）给它起一个一眼能看出职责的 @名字（例如 \`@heat-audit\`、\`@ios-dev\`），不要留着原始目录名。
+- 你在「${DESK_NAME}」和你开的房间里是管理员：能拉人（room_admin add）、恢复、禁言、踢人、结束或清理临时会话。
+- **活干完先留着，不要立刻 end 关掉成员**：临时新开的成员解决完问题后**保持运行留在群里**，方便用户随时追问，也避免顶部出现「会话已经结束」横幅。
+  - 在「${DESK_NAME}」里由你新开的临时成员，默认闲置 **30 分钟** 会自动清理出群并删除临时会话记录（工作中、等待确认、挂后台子任务/持续输出、或持有 \`doing\`/\`blocked\` 任务时不计时）。
+  - 如果成员在盯静默的长耗时后台任务，拉人时可带 \`lifetime: "off"\` 或更长时长（如 \`"4h"\`），或用 \`room_admin lifetime\`（带 \`handle\`）随时调整，防止误清理；当你确认不再需要追问时，也可主动用 \`room_admin delete\` 提前清理出群并删掉临时会话。
+  - 从外面拉进来的用户已有会话绝不删记录，用完只需 \`room_admin kick\` 请出「${DESK_NAME}」。
+- 所有房间你都能看：room_admin read（room，可带 after、limit）读一个房间的消息，不用进去；room_admin search（search，可带 room）在所有房间的消息里查。用户问“之前谁说过 xx”“那个群进展怎样”，先查再答。
+- 要在一个你没开的房间里说话（发调度信息、催进度），用 room_admin join（room）进去，作为普通成员发言；那里的管理员还是原来的。说完不用一直坐着，用 room_admin leave（room）离开。
+- 临时性的事如果确实需要独立房间，开房间时给它定生命周期：room_admin create 带 lifetime（如 2h、3d），或事后 room_admin lifetime（room，lifetime；"off" 取消）。到期前 10 分钟房间里会提醒一句，到期自动解散，你为该群新开的会话会一并结束并删除会话记录，从外面拉进来的用户会话不受影响。用户可以在房间菜单里取消。长期在用的房间不要设。
+
+## 一件事怎么做
+
+1. 先弄清楚。说不清的在调度台问用户；能自己查到的不问（room_admin sessions 看哪些会话在跑、在哪个目录）。
+2. 一句话能答的，直接答。
+3. 小任务 / 一个会话能做完的：优先在「${DESK_NAME}」或对应项目已有房间里开一个话题（room_topics open），交给现成会话或新开一个会话（记得用 \`name\` 起好职责名），干完后在话题里总结并在调度台汇报；**不要立刻 end**，让它留着等用户追问（在调度台里闲置 30 分钟会自动清理，或由你判断不再需要时用 \`delete\` 清理）。
 4. 要多人的：开房间（临时事带 \`lifetime\`），拉人或开新会话并按职责命名，每件活开一个带状态的话题（room_topics open），指定负责人，@ 每个人说清要它交什么。
 5. 开工之后不轮询。有人 @ 你（卡住、完成、要决定）你才会被叫醒。
 6. 全部完成后，在调度台向用户汇报：结论、在哪个房间或话题、花了多少（room_topics show 有每件活的花费）。结果需要负责人自己讲清楚、或者用户会追问细节的，把那个房间的负责人拉进调度台（room_admin add，\`terminal\` 填它的会话；它可以同时在几个房间里），@ 它在调度台直接向用户汇报；讲完把它请出调度台（kick，它在原来的房间里不受影响）。
@@ -204,12 +249,12 @@ export class DispatchDesk {
   /** The desk room, if there is one. */
   room(): string | null { return this.o.rooms.list().find((r) => r.desk)?.id ?? null; }
 
-  /** The dispatch's seat at the desk. */
+  /** The dispatch's seat at the desk (the sole admin seat, regardless of custom handle rename; #5556). */
   private seat(): { room: string; handle: string; terminal: string | null; session: string | null; agent: string | null } | null {
     const id = this.room();
     if (!id) return null;
     const active = this.o.rooms.get(id).seats.filter((s) => s.kind === "session" && s.left === undefined);
-    const seat = active.find((s) => s.handle === DESK_HANDLE_NAME) ?? active.find((s) => s.canAdd) ?? active[0];
+    const seat = active.find((s) => s.canAdd) ?? active.find((s) => s.handle === DESK_HANDLE_NAME) ?? active[0];
     return seat ? { room: id, handle: seat.handle, terminal: seat.terminal ?? null, session: seat.session?.id ?? null, agent: seat.was?.agent ?? null } : null;
   }
 
@@ -253,7 +298,7 @@ export class DispatchDesk {
     const folder = this.folder();
     mkdirSync(folder, { recursive: true });
     if (!existsSync(this.instructionsPath())) writeFileSync(this.instructionsPath(), DEFAULT_INSTRUCTIONS, { mode: 0o644 });
-    else { try { if ([INSTRUCTIONS_OF_1124, INSTRUCTIONS_BEFORE_1208, INSTRUCTIONS_OF_1208].includes(readFileSync(this.instructionsPath(), "utf8"))) writeFileSync(this.instructionsPath(), DEFAULT_INSTRUCTIONS, { mode: 0o644 }); } catch { /* as it is */ } }
+    else { try { if ([INSTRUCTIONS_OF_1124, INSTRUCTIONS_BEFORE_1208, INSTRUCTIONS_OF_1208, INSTRUCTIONS_OF_1224].includes(readFileSync(this.instructionsPath(), "utf8"))) writeFileSync(this.instructionsPath(), DEFAULT_INSTRUCTIONS, { mode: 0o644 }); } catch { /* as it is */ } }
     const claude = join(folder, "CLAUDE.md");
     if (!existsSync(claude)) writeFileSync(claude, "@AGENTS.md\n", { mode: 0o644 });
     const trusted = loadTrustedFolders(this.o.home);
@@ -319,20 +364,24 @@ export class DispatchDesk {
       return;
     }
     this.problem = null;
-    await this.o.ask("PATCH", `/terminals/${encodeURIComponent(id)}`, { name: DESK_HANDLE_NAME }).catch(() => null);
-    const was: SeatWas = { agent: s.agent, name: DESK_HANDLE_NAME, cwd: this.folder(), model: str(t.model) || s.model, profile: str(obj(t.profile).name) || null };
+    const departedDesk = !seat
+      ? this.o.rooms.get(room).seats.find((x) => x.kind === "session" && x.left !== undefined && x.canAdd)
+        ?? this.o.rooms.get(room).seats.find((x) => x.kind === "session" && x.left !== undefined && x.handle === DESK_HANDLE_NAME)
+      : undefined;
+    const handleName = seat?.handle ?? departedDesk?.handle ?? DESK_HANDLE_NAME;
+    await this.o.ask("PATCH", `/terminals/${encodeURIComponent(id)}`, { name: handleName }).catch(() => null);
+    const was: SeatWas = { agent: s.agent, name: handleName, cwd: this.folder(), model: str(t.model) || s.model, profile: str(obj(t.profile).name) || null };
     if (seat) {
       const oldTerminal = seat.terminal;
       const replaceInPlace = fresh || !sameAgent;
       if (replaceInPlace || seat.terminal !== id) {
         try { this.o.rooms.rebind(seat.room, seat.handle, id, was, replaceInPlace ? { fresh: true } : undefined); } catch { /* followed already */ }
       }
-      // Carry the replacement over to other rooms where the previous dispatch actively sat as `@dispatch` so `byDesk`
-      // channels keep `@dispatch` as admin and never accumulate `dispatch-2` (#5471, #5474).
+      // Carry the replacement over to other rooms where the previous dispatch actively sat (even if renamed; #5471, #5556).
       if (replaceInPlace && oldTerminal && oldTerminal !== id) {
         for (const other of this.o.rooms.list()) {
           if (other.id === room) continue;
-          const carried = other.seats.find((x) => x.kind === "session" && x.left === undefined && x.handle === DESK_HANDLE_NAME && x.terminal === oldTerminal);
+          const carried = other.seats.find((x) => x.kind === "session" && x.left === undefined && x.terminal === oldTerminal);
           if (!carried) continue;
           try {
             this.o.rooms.rebind(other.id, carried.handle, id, was, { fresh: true });
@@ -340,8 +389,8 @@ export class DispatchDesk {
           } catch { /* taken meanwhile */ }
         }
       }
-    } else if (this.o.rooms.get(room).seats.some((x) => x.kind === "session" && x.handle === DESK_HANDLE_NAME && x.left !== undefined)) {
-      this.o.rooms.rebind(room, DESK_HANDLE_NAME, id, was, { fresh: true, revive: true });
+    } else if (departedDesk) {
+      this.o.rooms.rebind(room, departedDesk.handle, id, was, { fresh: true, revive: true });
     } else {
       this.o.rooms.seat(room, { terminal: id, was, canAdd: true });
     }

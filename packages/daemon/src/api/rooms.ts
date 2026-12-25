@@ -156,6 +156,8 @@ export function seatLive(info: TerminalInfo | null, waiter: WaiterState = "none"
     ...(sayBlocked ? { sayBlocked } : {}),
     ...(sayBlocked && (sayBlocked === WAITER_RECONNECTING || isTypingOnlySayBlock(sayBlocked)) ? { sayBlockedTypingOnly: true } : {}),
     ...(info.attachedBg ? { attachedBg: true as const } : {}),
+    ...(info.lastOutputAt ? { lastOutputAt: info.lastOutputAt } : {}),
+    ...((info.activity || info.progress || info.subagents?.length || info.retry || info.permissions?.length || info.choices || info.restartPending || info.startingRecover) ? { activeBackground: true as const } : {}),
   };
 }
 
@@ -718,8 +720,22 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         return c.json({ seat: { ...seatView(rooms.get(id).seats.find((s) => s.handle === YOU)!, host(), hasKit), name } });
       }
       const named = body.data.name === undefined ? handle : rooms.rename(id, YOU, handle, body.data.name).handle;
-      const seat = rooms.get(id).seats.find((s) => s.handle === named);
+      const room = rooms.get(id);
+      const seat = room.seats.find((s) => s.handle === named);
       if (!seat) throw new RoomError(404, `房间里没有 @${handle}`);
+      if (body.data.name !== undefined && room.desk && seat.canAdd && named !== handle) {
+        if (seat.terminal) {
+          try { host()?.rename(seat.terminal, named); } catch { /* gone */ }
+          // Keep Dispatch's custom handle synced across other rooms where this dispatch actively sits (#5556).
+          for (const other of rooms.list()) {
+            if (other.id === id) continue;
+            const sitting = other.seats.find((s) => s.kind === "session" && s.left === undefined && s.terminal === seat.terminal && s.handle === handle);
+            if (!sitting) continue;
+            try { rooms.rename(other.id, YOU, sitting.handle, named); deps.roomsChanged?.(other.id); } catch { /* collision: keep as is */ }
+          }
+        }
+        deps.roomsChanged?.(id);
+      }
       return c.json({ seat: seatView(seat, host(), hasKit, undefined, 0, waiterOf(seat.terminal)) });
     } catch (err) { return refused(c, err); }
   });
@@ -734,9 +750,11 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     if (!body.ok) return c.json({ error: body.error }, 400);
     try {
       const id = c.req.param("id"), handle = c.req.param("handle").replace(/^@/, "").toLowerCase();
-      const seat = rooms.get(id).seats.find((s) => s.handle === handle && s.left === undefined);
+      const room = rooms.get(id);
+      const seat = room.seats.find((s) => s.handle === handle && s.left === undefined);
       const own = seat?.kind === "user";
-      if (!own && (!seat?.terminal || seat.kind !== "session")) throw new RoomError(404, `房间里没有 @${handle} 这个会话`);
+      const deskAdmin = Boolean(seat && room.desk && seat.kind === "session" && seat.canAdd);
+      if (!own && !deskAdmin && (!seat?.terminal || seat.kind !== "session")) throw new RoomError(404, `房间里没有 @${handle} 这个会话`);
       const change: { pixel?: PixelAvatar | null; classic?: ClassicAvatar | null } = {};
       if (body.data.pixel !== undefined) {
         const p = body.data.pixel === null ? null : pixelFrom(body.data.pixel);
@@ -748,8 +766,14 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         if (typeof k === "string") throw new RoomError(400, k);
         change.classic = k;
       }
-      const avatar = own ? rooms.setUserAvatar(change) : rooms.setAvatar(seat!.terminal!, change);
-      deps.roomsChanged?.(id);
+      const avatar = own ? rooms.setUserAvatar(change) : deskAdmin ? rooms.setDeskAvatar(change) : rooms.setAvatar(seat!.terminal!, change);
+      if (deskAdmin || (seat?.terminal && rooms.isDeskSeat(seat, room))) {
+        for (const r of rooms.list()) {
+          if (r.id === id || (seat?.terminal && r.seats.some((s) => s.left === undefined && s.terminal === seat.terminal))) deps.roomsChanged?.(r.id);
+        }
+      } else {
+        deps.roomsChanged?.(id);
+      }
       return c.json({ avatar });
     } catch (err) { return refused(c, err); }
   });

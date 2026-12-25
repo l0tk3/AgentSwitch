@@ -21,6 +21,10 @@ import { ALL, freeHandle, handleFrom, mentions, YOU } from "./names.js";
 const USER_AVATAR = "u:you";
 /** The key the name the user goes by is kept under, beside the avatars (user #591: "You" 要支持改名). */
 const USER_NAME = "u:name";
+/** Persistent avatar key for the dispatch desk admin so replacements/restarts inherit the user's chosen avatar (#5556). */
+const DESK_AVATAR = "d:desk";
+/** Legacy verbose desk topic cleared on startup if unmodified (#5557). */
+const LEGACY_DESK_TOPIC = "你和调度说话的地方：说要做什么，它开房间、拉人、派活、向你汇报。";
 /** The longest name the user goes by. */
 export const MAX_USER_NAME = 24;
 
@@ -124,6 +128,10 @@ export type Seat = {
   /** True once this seat received a quiet-mode ON prompt in this channel: persists across restarts so turning quiet
    *  OFF later emits an explicit channel-scoped reset overriding history (#5424). */
   readonly quietSeen?: true;
+  /** Last known active timestamp (ms) for idle temporary worker cleanup (#5556, #5560). */
+  readonly lastActiveAt?: number;
+  /** Optional per-seat idle cleanup timeout (ms): `null` pins off even in 调度台; `undefined` uses room default (#5556). */
+  readonly idleTtlMs?: number | null;
 };
 
 export type SeatImported = { readonly node: string; readonly at: number; readonly avatar?: Avatar };
@@ -573,6 +581,28 @@ export class RoomStore {
   /** The `limit` before message `seq`, oldest first: the page above what is shown. */
   messagesBefore(id: string, seq: number, limit: number): Message[] { this.get(id); return parsed(this.db.before(id, seq, limit)); }
 
+  /** The sole dispatch admin seat in 调度台, if one exists. */
+  private deskAdminSeat(): { readonly room: Room; readonly seat: Seat } | null {
+    for (const room of this.all().values()) {
+      if (!room.desk) continue;
+      const seat = room.seats.find((s) => s.kind === "session" && s.canAdd && s.left === undefined)
+        ?? room.seats.find((s) => s.kind === "session" && s.canAdd);
+      if (seat) return { room, seat };
+    }
+    return null;
+  }
+
+  /** True when `seat` represents the persistent dispatch identity (the sole admin in 调度台 or its active terminal in
+   *  another room), so avatar changes and inheritance stay consistent everywhere (#5556). */
+  isDeskSeat(seat: Seat, room?: Room): boolean {
+    if (seat.kind !== "session") return false;
+    if (room?.desk && seat.canAdd) return true;
+    const desk = this.deskAdminSeat();
+    if (!desk) return false;
+    if (seat === desk.seat || seat.member === desk.seat.member) return true;
+    return Boolean(desk.seat.terminal && seat.terminal && seat.terminal === desk.seat.terminal);
+  }
+
   /** A seat's avatar (avatars.ts): its session's, whatever room; null: none chosen (its face and its initials). */
   avatarOf(seat: Seat): Avatar | null {
     // The user's own (user #495), one for every room.
@@ -582,11 +612,34 @@ export class RoomStore {
       return null;
     }
     if (seat.kind !== "session") return null;
+    if (this.isDeskSeat(seat)) {
+      const raw = this.db.avatar(DESK_AVATAR);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as Avatar;
+          return parsed.pixel || parsed.classic ? parsed : null;
+        } catch { /* torn: fall through */ }
+      }
+    }
     for (const key of avatarKeys({ session: seat.session?.id ?? null, terminal: seat.terminal ?? null })) {
       const raw = this.db.avatar(key);
       if (raw) { try { return JSON.parse(raw) as Avatar; } catch { /* torn: as none */ } }
     }
     return seat.imported?.avatar ?? null;
+  }
+
+  /** The dispatch's own persistent avatar changed, one look or both; inherited by every future replacement (#5556). */
+  setDeskAvatar(change: { readonly pixel?: Avatar["pixel"]; readonly classic?: Avatar["classic"] }): Avatar {
+    const desk = this.deskAdminSeat();
+    const was = (desk ? this.avatarOf(desk.seat) : null) ?? { pixel: null, classic: null };
+    const next: Avatar = { pixel: change.pixel === undefined ? was.pixel : change.pixel, classic: change.classic === undefined ? was.classic : change.classic };
+    this.db.putAvatar(DESK_AVATAR, JSON.stringify(next));
+    if (desk?.seat.terminal || desk?.seat.session?.id) {
+      for (const key of avatarKeys({ session: desk.seat.session?.id ?? null, terminal: desk.seat.terminal ?? null })) {
+        this.db.putAvatar(key, JSON.stringify(next));
+      }
+    }
+    return next;
   }
 
   /** A seat's avatar kept under `keys` too, where none is yet. */
@@ -636,6 +689,7 @@ export class RoomStore {
   setAvatar(terminal: string, change: { readonly pixel?: Avatar["pixel"]; readonly classic?: Avatar["classic"] }): Avatar {
     const seats = this.roomsOf(terminal).map((s) => s.seat);
     if (!seats.length) throw new RoomError(404, "这个会话不在任何房间里");
+    if (seats.some((s) => this.isDeskSeat(s))) return this.setDeskAvatar(change);
     const was = this.avatarOf(seats[0]!) ?? { pixel: null, classic: null };
     const next: Avatar = { pixel: change.pixel === undefined ? was.pixel : change.pixel, classic: change.classic === undefined ? was.classic : change.classic };
     const session = seats.find((s) => s.session?.id)?.session?.id ?? null;
@@ -920,15 +974,19 @@ export class RoomStore {
   // ---- seats
 
   /** A session takes a seat. One that sat here before takes its old seat again, name and face as they were. */
-  seat(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly byAgent?: boolean; readonly starter?: string; readonly preexisting?: boolean }): Seat {
+  seat(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly byAgent?: boolean; readonly starter?: string; readonly preexisting?: boolean; readonly idleTtlMs?: number | null }): Seat {
     const room = this.get(id);
     const old = room.seats.find((s) => s.terminal === o.terminal);
     if (old && old.left === undefined) throw new RoomError(409, `这个会话已经在房间里了（@${old.handle}）`);
     if (room.seats.filter((s) => s.left === undefined).length >= MAX_SEATS) throw new RoomError(409, `一个房间最多 ${MAX_SEATS} 个成员`);
+    const existingDeskAdmin = room.desk ? room.seats.find((s) => s.kind === "session" && s.canAdd && s.left === undefined && s.terminal !== o.terminal) : undefined;
+    if (existingDeskAdmin && o.canAdd === true) throw new RoomError(403, "调度台只有调度可以是管理员");
     const byAgent = o.byAgent ?? old?.byAgent ?? false;
+    const now = this.now();
     if (old) {
-      const { left: _left, ...rest } = old;
-      const back: Seat = { ...rest, member: newMember(), joinedAt: this.now(), addedBy: o.by ?? YOU, was: o.was, byAgent, canAdd: byAgent && o.by !== undefined && o.by !== YOU ? false : (o.canAdd ?? old.canAdd), ...(o.starter ? { starter: o.starter } : {}), ...(o.preexisting ? { preexisting: true as const } : {}) };
+      const { left: _left, idleTtlMs: _oldTtl, ...rest } = old;
+      const canAdd = existingDeskAdmin ? false : (byAgent && o.by !== undefined && o.by !== YOU ? false : (o.canAdd ?? old.canAdd));
+      const back: Seat = { ...rest, member: newMember(), joinedAt: now, lastActiveAt: now, addedBy: o.by ?? YOU, was: o.was, byAgent, canAdd, ...(o.starter ? { starter: o.starter } : {}), ...(o.preexisting ? { preexisting: true as const } : {}), ...(o.idleTtlMs !== undefined ? { idleTtlMs: o.idleTtlMs } : {}) };
       this.save({ ...room, seats: room.seats.map((s) => (s === old ? back : s)) });
       return back;
     }
@@ -941,12 +999,38 @@ export class RoomStore {
     return this.seatNew(id, o, handle, byAgent);
   }
 
-  private seatNew(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly starter?: string; readonly preexisting?: boolean }, handle: string, byAgent: boolean): Seat {
+  private seatNew(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly starter?: string; readonly preexisting?: boolean; readonly idleTtlMs?: number | null }, handle: string, byAgent: boolean): Seat {
     const room = this.get(id);
     const face = faceOf(handle, room.seats.flatMap((s) => (s.face && s.left === undefined ? [s.face] : [])));
-    const seat: Seat = { member: newMember(), handle, kind: "session", terminal: o.terminal, face, joinedAt: this.now(), addedBy: o.by ?? YOU, canAdd: byAgent ? false : (o.canAdd ?? false), byAgent, was: o.was, ...(o.starter ? { starter: o.starter } : {}), ...(o.preexisting ? { preexisting: true as const } : {}) };
+    const now = this.now();
+    const seat: Seat = { member: newMember(), handle, kind: "session", terminal: o.terminal, face, joinedAt: now, lastActiveAt: now, addedBy: o.by ?? YOU, canAdd: byAgent ? false : (o.canAdd ?? false), byAgent, was: o.was, ...(o.starter ? { starter: o.starter } : {}), ...(o.preexisting ? { preexisting: true as const } : {}), ...(o.idleTtlMs !== undefined ? { idleTtlMs: o.idleTtlMs } : {}) };
     this.save({ ...room, seats: [...room.seats, seat] });
     return seat;
+  }
+
+  /** Records recent activity for a seat so idle cleanup counts from its last active moment (#5556, #5560). */
+  touchSeat(id: string, handle: string, at: number = this.now()): void {
+    const room = this.all().get(id);
+    const seat = room?.seats.find((s) => s.handle === handle && s.left === undefined);
+    if (!room || !seat) return;
+    const prev = seat.lastActiveAt ?? seat.joinedAt;
+    if (at <= prev) return;
+    const updated: Room = { ...room, seats: room.seats.map((s) => (s === seat ? { ...s, lastActiveAt: at } : s)) };
+    if (at - prev >= 60_000) this.save(updated);
+    else this.all().set(id, updated);
+  }
+
+  /** Sets or clears (`null` = pin off) a seat's idle cleanup timeout (#5556, #5560). */
+  setSeatIdleTtl(id: string, handle: string, ttlMs: number | null): Seat {
+    const room = this.get(id);
+    const seat = this.seatOf(room, handle);
+    if (seat.kind === "user") throw new RoomError(400, "你自己的席位不设自动清理");
+    if (seat.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
+    if (seat.canAdd) throw new RoomError(403, "管理员席位不设自动清理");
+    if (!seat.byAgent || seat.preexisting) throw new RoomError(403, "只有由管理员新建的临时会话可以设置自动清理时间");
+    const next: Seat = { ...seat, idleTtlMs: ttlMs, lastActiveAt: this.now() };
+    this.save({ ...room, seats: room.seats.map((s) => (s === seat ? next : s)) });
+    return next;
   }
 
   /** Releases in-progress tasks, file claims, stage items and pending receipts for a seat whose terminal was ended
@@ -1111,10 +1195,15 @@ export class RoomStore {
     if (room.seats.some((s) => s !== seat && s.left === undefined && s.terminal === terminal)) throw new RoomError(409, "这个会话已经在房间里了");
     // A seat brought from another node is this session's now; the avatar it came with stays its own until it chooses.
     // Any seat's avatar goes with it to its new terminal (user #397: a rewind or a resume changes nothing the room sees).
+    if (this.isDeskSeat(seat, room) && !this.db.avatar(DESK_AVATAR)) {
+      const legacy = this.avatarOf(seat);
+      if (legacy) this.db.putAvatar(DESK_AVATAR, JSON.stringify(legacy));
+    }
     this.carryAvatar(seat, avatarKeys({ terminal }));
+    const now = this.now();
     if (opts?.fresh) {
       const { left: _left, imported: _imported, session: _session, rewound: _rewound, quietSeen: _quietSeen, muted: _muted, ...kept } = seat;
-      const next: Seat = { ...kept, member: newMember(), joinedAt: this.now(), terminal, was };
+      const next: Seat = { ...kept, member: newMember(), joinedAt: now, lastActiveAt: now, terminal, was };
       this.save({
         ...room,
         seats: room.seats.map((s) => (s === seat ? next : s)),
@@ -1125,7 +1214,7 @@ export class RoomStore {
       return next;
     }
     const { imported: _imported, ...kept } = seat;
-    const next: Seat = { ...kept, terminal, was };
+    const next: Seat = { ...kept, terminal, was, lastActiveAt: now };
     // What its old terminal was given and never dealt with (it ended in the middle of a turn), and what came for it
     // while nobody was there, waits for it again: the same seat is back to take it.
     const receipts: Record<string, Record<string, Receipt>> = {};
@@ -1142,8 +1231,13 @@ export class RoomStore {
     const seat = this.seatOf(room, handle);
     if (seat.kind === "user") throw new RoomError(400, "用户没有会话");
     if (seat.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
+    if (this.isDeskSeat(seat, room) && !this.db.avatar(DESK_AVATAR)) {
+      const legacy = this.avatarOf(seat);
+      if (legacy) this.db.putAvatar(DESK_AVATAR, JSON.stringify(legacy));
+    }
     const { terminal: _terminal, session: _session, rewound: _rewound, quietSeen: _quietSeen, muted: _muted, imported: _imported, ...kept } = seat;
-    const next: Seat = { ...kept, member: newMember(), joinedAt: this.now() };
+    const now = this.now();
+    const next: Seat = { ...kept, member: newMember(), joinedAt: now, lastActiveAt: now };
     this.save({
       ...room,
       seats: room.seats.map((s) => (s === seat ? next : s)),
@@ -1498,6 +1592,10 @@ export class RoomStore {
     const room = this.get(id);
     const seat = this.seatOf(room, handle);
     if (seat.kind === "user") throw new RoomError(400, "你自己一直可以");
+    if (room.desk) {
+      if (seat.canAdd && !on) throw new RoomError(403, "调度台的调度管理员身份不能取消");
+      if (!seat.canAdd && on) throw new RoomError(403, "调度台只有调度可以是管理员");
+    }
     const next = { ...seat, canAdd: on };
     this.save({ ...room, seats: room.seats.map((s) => (s === seat ? next : s)) });
     return next;
@@ -1586,8 +1684,10 @@ export class RoomStore {
     const people = topic === undefined ? null : this.topicPeople(id, topic);
     // `quiet`: a line of the task list's own, for whoever reads it, waking nobody it does not name.
     // `nobody`: said again for the record, whoever its words name was called when it was said first (review #4588).
+    // At the dispatch desk, dispatch is the sole admin: main talk without @ goes to dispatch (`s.canAdd`) rather than
+    // waking idle temporary workers sitting in the desk, while replies in a topic wake that topic's participants (#5556).
     const to = o.nobody || (o.quiet && named.length === 0) ? []
-      : (named.includes(ALL) || (room.desk && named.length === 0)) && from.kind === "user"
+      : named.includes(ALL) && from.kind === "user"
       ? here.filter((s) => s.kind === "session").map((s) => s.handle)
       : (named.length === 0 || ownAnswer) && from.kind === "user"
         ? here.filter((s) => s.kind === "session" && (people ? people.has(s.handle) : s.canAdd) || named.includes(s.handle)).map((s) => s.handle)
@@ -1601,8 +1701,12 @@ export class RoomStore {
     // The task list's own lines are not what a member said.
     const counted = this.all().get(id);
     if (!o.quiet) this.count(id, from.handle, { posts: 1 }, message.task);
+    const touched = new Set<string>([...(from.kind === "session" ? [from.handle] : []), ...waiting]);
+    const seats = touched.size
+      ? room.seats.map((s) => (s.kind === "session" && s.left === undefined && touched.has(s.handle) ? { ...s, lastActiveAt: Math.max(s.lastActiveAt ?? s.joinedAt, message.at) } : s))
+      : room.seats;
     const next = this.merged({
-      ...room, lastSeq: message.seq,
+      ...room, seats, lastSeq: message.seq,
       // What the user says, the user has seen.
       readSeq: from.kind === "user" ? message.seq : room.readSeq,
       receipts: waiting.length ? { ...room.receipts, [message.seq]: Object.fromEntries(waiting.map((h) => [h, "sent" as Receipt])) } : room.receipts,
@@ -1908,7 +2012,13 @@ export class RoomStore {
       } catch { /* not a room */ }
     }
     this.rooms = rooms;
-    for (const room of [...rooms.values()]) this.mergeLegacyDispatch(room);
+    for (const room of [...rooms.values()]) {
+      this.mergeLegacyDispatch(room);
+      const current = this.all().get(room.id);
+      if (current?.desk && current.topic === LEGACY_DESK_TOPIC) {
+        this.save({ ...current, topic: "" });
+      }
+    }
     return this.rooms;
   }
 
@@ -2152,6 +2262,8 @@ function seatFrom(v: unknown): Seat | null {
     ...(o.preexisting === true ? { preexisting: true as const } : {}),
     ...(muted ? { muted } : {}), ...(session ? { session } : {}), ...(rewound ? { rewound } : {}), ...(imported ? { imported } : {}),
     ...(o.quietSeen === true ? { quietSeen: true as const } : {}),
+    ...(num(o.lastActiveAt) ? { lastActiveAt: o.lastActiveAt } : {}),
+    ...(o.idleTtlMs === null ? { idleTtlMs: null } : num(o.idleTtlMs) ? { idleTtlMs: o.idleTtlMs } : {}),
   };
 }
 

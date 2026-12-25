@@ -2,7 +2,7 @@
  *  AGENTSWITCH_REMOTE=1, on the remote HTTPS port for paired phones (app-v0 §2). */
 
 import { terminalBrowserTabs } from "./api/browser.js";
-import { endRooms } from "./rooms/lifetime.js";
+import { endRooms, sweepIdleWorkers } from "./rooms/lifetime.js";
 import type { ApiDeps } from "./api/shared.js";
 import { cloneRoot, CloneSweeper } from "./core/chromeClones.js";
 import { serve as listen, type ServerType } from "@hono/node-server";
@@ -25,7 +25,7 @@ import { ClashSources } from "./clash/sources.js";
 import { ClashStore } from "./clash/store.js";
 import { filesRoot, RoomStore } from "./rooms/store.js";
 import { RoomDelivery } from "./rooms/delivery.js";
-import { RoomKit } from "./rooms/kit.js";
+import { closeSeat, RoomKit } from "./rooms/kit.js";
 import type { SeatLookup } from "./rooms/state.js";
 import { runningOf, seatLive, sessionOf as seatSessionOf, wasOf as seatWasOf } from "./api/rooms.js";
 import { recordSiblings, SeatRewind } from "./api/roomRewind.js";
@@ -642,17 +642,35 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   roomFollows();
   const roomLooks = setInterval(() => { roomFollows(); roomDelivery.look(); }, ROOM_LOOK_MS);
   roomLooks.unref();
-  // Rooms with a lifetime (rooms/lifetime.ts, user #252): told near their end, dissolved at it by the same route as
-  // the user's Dissolve. One look at a time.
+  // Rooms with a lifetime (rooms/lifetime.ts, user #252) and idle temporary workers in 调度台 (#5556, #5560).
   let roomEnding = false;
   const roomEnds = setInterval(() => {
     if (roomEnding || !roomAsk) return;
     roomEnding = true;
     const ask = roomAsk;
-    void endRooms(rooms, async (id) => {
-      const res = await ask("DELETE", `/rooms/${id}?deleteSessions=1`);
-      if (res.status >= 300) throw new Error(`dissolving refused (${res.status})`);
-    }, Date.now(), () => roomDelivery.look()).finally(() => { roomEnding = false; });
+    const org = roomOrg(ask, roomPolicy);
+    const now = Date.now();
+    void (async () => {
+      await endRooms(rooms, async (id) => {
+        const res = await ask("DELETE", `/rooms/${id}?deleteSessions=1`);
+        if (res.status >= 300) throw new Error(`dissolving refused (${res.status})`);
+      }, now, () => roomDelivery.look());
+      await sweepIdleWorkers({
+        store: rooms,
+        seat: (terminal) => roomSeat(terminal),
+        changed: () => { roomDelivery.look(); modelGate?.changed(); },
+        close: async (roomId, handle, by) => {
+          await closeSeat({
+            store: rooms,
+            stop: (t, transcript, wait) => org.stop(t, transcript, wait),
+            ...(org.deleteSession ? { deleteSession: (a, s) => org.deleteSession!(a, s) } : {}),
+            changed: () => { roomDelivery.look(); modelGate?.changed(); },
+            look: () => roomDelivery.look(),
+          }, roomId, handle, by, true, false, false);
+        },
+        now,
+      });
+    })().catch((err) => { console.error("rooms: lifetime tick", err); }).finally(() => { roomEnding = false; });
   }, ROOM_ENDS_MS);
   roomEnds.unref();
   const terminals = terminalHost ? {

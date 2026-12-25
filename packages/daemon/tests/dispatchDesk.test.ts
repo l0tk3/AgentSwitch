@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { DESK_HANDOFF, DESK_NAME, DEFAULT_INSTRUCTIONS, DispatchDesk, mountDispatchDesk } from "../src/api/dispatchDesk.js";
+import { mountRooms, seatLive } from "../src/api/rooms.js";
 import { mountSessions } from "../src/api/sessions.js";
 import { markRemote } from "../src/core/caller.js";
 import type { Ask } from "../src/api/roomOrg.js";
@@ -11,7 +12,10 @@ import type { ApiDeps } from "../src/api/shared.js";
 import { saveWorkdir } from "../src/files/workdir.js";
 import { RoomDelivery } from "../src/rooms/delivery.js";
 import { dissolveRoom, RoomKit } from "../src/rooms/kit.js";
-import { RoomStore } from "../src/rooms/store.js";
+import { DESK_WORKER_IDLE_MS, sweepIdleWorkers } from "../src/rooms/lifetime.js";
+import type { SeatLive } from "../src/rooms/state.js";
+import { RoomError, RoomStore } from "../src/rooms/store.js";
+import type { TerminalInfo } from "../src/terminals/host.js";
 import { loadTrustedFolders } from "../src/terminals/trustedFolders.js";
 
 /** A service that starts terminals: each start a new id; what was asked kept. */
@@ -55,7 +59,7 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     expect((await desk.status()).settings).toMatchObject({ on: false, agent: "claude-code", mode: "bypass", maxStarted: 8 });
     const s = await desk.apply({ ...desk.settings(), on: true, agent: "codex", model: "gpt-6-sol" });
     expect(s.folder).toBe(join(work, "Dispatch"));
-    expect(readFileSync(join(work, "Dispatch", "AGENTS.md"), "utf8")).toContain("你是 AgentSwitch 的调度");
+    expect(readFileSync(join(work, "Dispatch", "AGENTS.md"), "utf8")).toContain("你是调度（dispatch）");
     expect(readFileSync(join(work, "Dispatch", "CLAUDE.md"), "utf8")).toBe("@AGENTS.md\n");
     expect(loadTrustedFolders(home)).toContain(join(work, "Dispatch"));
     expect(asked.find((a) => a.path === "/terminals")?.body).toEqual({ harness: "codex", cwd: join(work, "Dispatch"), mode: "bypass", model: "gpt-6-sol" });
@@ -547,5 +551,273 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
 
     expect(asked.filter((a) => a.path === "/terminals").length).toBeGreaterThanOrEqual(4);
     expect(existsSync(join(home, "rooms.db"))).toBe(true);
+  });
+
+  it("clears default verbose desk topic and migrates legacy topic on reload while preserving custom topics (#5557)", async () => {
+    const { home, rooms, desk } = made();
+    const s = await desk.apply({ ...desk.settings(), on: true });
+    expect(rooms.get(s.room!).topic).toBe("");
+
+    // Legacy unmodified desk topic is cleared automatically on reload.
+    rooms.update(s.room!, { topic: "你和调度说话的地方：说要做什么，它开房间、拉人、派活、向你汇报。" });
+    expect(rooms.get(s.room!).topic).toContain("你和调度说话的地方");
+    const migrated = new RoomStore(home);
+    expect(migrated.get(s.room!).topic).toBe("");
+
+    // A user-customized desk topic is preserved across reloads.
+    migrated.update(s.room!, { topic: "我的定制调度说明" });
+    const kept = new RoomStore(home);
+    expect(kept.get(s.room!).topic).toBe("我的定制调度说明");
+  });
+
+  it("enforces Dispatch as sole admin of 调度台 and routes unmentioned main talk only to Dispatch (#5556)", async () => {
+    const { home, work, rooms, desk } = made();
+    const s = await desk.apply({ ...desk.settings(), on: true });
+    const deskId = s.room!;
+
+    // Cannot seat another admin in 调度台.
+    expect(() => rooms.seat(deskId, { terminal: "w1", was: { agent: "claude-code", name: "worker", cwd: work, model: null, profile: null }, canAdd: true })).toThrow(RoomError);
+    // Normal temporary worker seats fine without admin.
+    const worker = rooms.seat(deskId, { terminal: "w1", was: { agent: "claude-code", name: "worker", cwd: work, model: null, profile: null }, by: "dispatch", byAgent: true });
+    expect(worker.canAdd).toBe(false);
+
+    // Cannot revoke Dispatch's admin or promote another member in 调度台.
+    expect(() => rooms.setCanAdd(deskId, "dispatch", false)).toThrow(RoomError);
+    expect(() => rooms.setCanAdd(deskId, worker.handle, true)).toThrow(RoomError);
+    expect(rooms.setCanAdd(deskId, "dispatch", true).canAdd).toBe(true);
+
+    // HTTP route also returns 403 for desk admin changes.
+    const app = new Hono();
+    const list: TerminalInfo[] = [
+      { id: "t1", harness: "claude-code", cwd: s.folder, workdir: s.folder, model: "opus", modelNow: null, modelBeforeFallback: null, modeNow: null, suggestion: null, meter: null, sets: false, daybreak: null, effort: null, mode: "bypass", name: "dispatch", customName: true, title: "", status: "idle", pid: 1, cols: 80, rows: 24, createdAt: 1, lastOutputAt: 1, exitCode: null, agentSessionId: null, resumedFrom: null, forked: false, hooks: true, permissions: [], activity: null, progress: null, retry: null, subagents: [], statusSince: 1, profile: null, device: null, notices: [], choices: null } as unknown as TerminalInfo,
+      { id: "w2", harness: "claude-code", cwd: work, workdir: work, model: "opus", modelNow: null, modelBeforeFallback: null, modeNow: null, suggestion: null, meter: null, sets: false, daybreak: null, effort: null, mode: "bypass", name: "w2", customName: false, title: "", status: "idle", pid: 2, cols: 80, rows: 24, createdAt: 1, lastOutputAt: 1, exitCode: null, agentSessionId: null, resumedFrom: null, forked: false, hooks: true, permissions: [], activity: null, progress: null, retry: null, subagents: [], statusSince: 1, profile: null, device: null, notices: [], choices: null } as unknown as TerminalInfo,
+    ];
+    mountRooms(app, { rooms, home, terminals: { host: { list: () => list, get: (id: string) => list.find((t) => t.id === id) ?? null, rename: () => undefined } } } as unknown as ApiDeps);
+    const revokeRes = await app.request(`/rooms/${deskId}/seats/dispatch`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ canAdd: false }) });
+    expect(revokeRes.status).toBe(403);
+    const promoteRes = await app.request(`/rooms/${deskId}/seats/${worker.handle}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ canAdd: true }) });
+    expect(promoteRes.status).toBe(403);
+    const addAdminRes = await app.request(`/rooms/${deskId}/seats`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ terminal: "w2", canAdd: true }) });
+    expect(addAdminRes.status).toBe(403);
+
+    // Main-talk message without @ wakes ONLY Dispatch (not idle temporary workers); @all wakes everyone; topic replies wake topic participants.
+    expect(rooms.post(deskId, { from: "you", text: "帮我看看下一步" }).to).toEqual(["dispatch"]);
+    expect([...rooms.post(deskId, { from: "you", text: "@all 集合" }).to].sort()).toEqual(["dispatch", "worker"]);
+    const opened = rooms.post(deskId, { from: "dispatch", text: "@worker 排查一下 CPU" });
+    expect([...rooms.post(deskId, { from: "you", text: "现在结果怎样", topic: opened.seq }).to].sort()).toEqual(["dispatch", "worker"]);
+  });
+
+  it("inherits renamed handle and chosen avatar across replace, stopped-state edit, reload, create, and join (#5556)", async () => {
+    const { home, rooms, desk, asked } = made();
+    const s = await desk.apply({ ...desk.settings(), on: true, agent: "claude-code" });
+    const deskId = s.room!;
+    const proj = rooms.create({ name: "Proj", topic: "p", byDesk: true });
+    rooms.seat(proj.id, { terminal: "t1", was: { agent: "claude-code", name: "dispatch", cwd: s.folder, model: null, profile: null }, canAdd: true });
+
+    const renamedTerminals: { id: string; name: string }[] = [];
+    const app = new Hono();
+    const tList: TerminalInfo[] = [
+      { id: "t1", harness: "claude-code", cwd: s.folder, workdir: s.folder, model: "opus", modelNow: null, modelBeforeFallback: null, modeNow: null, suggestion: null, meter: null, sets: false, daybreak: null, effort: null, mode: "bypass", name: "dispatch", customName: true, title: "", status: "idle", pid: 1, cols: 80, rows: 24, createdAt: 1, lastOutputAt: 1, exitCode: null, agentSessionId: null, resumedFrom: null, forked: false, hooks: true, permissions: [], activity: null, progress: null, retry: null, subagents: [], statusSince: 1, profile: null, device: null, notices: [], choices: null } as unknown as TerminalInfo,
+    ];
+    mountRooms(app, { rooms, home, terminals: { host: { list: () => tList, get: (id: string) => tList.find((t) => t.id === id) ?? null, rename: (id: string, name: string) => { renamedTerminals.push({ id, name }); } } } } as unknown as ApiDeps);
+
+    // Rename Dispatch via HTTP API: propagates to terminal host and other active rooms where Dispatch sits.
+    const renRes = await app.request(`/rooms/${deskId}/seats/dispatch`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "jarvis" }) });
+    expect(renRes.status).toBe(200);
+    expect(renamedTerminals).toEqual([{ id: "t1", name: "jarvis" }]);
+    expect(rooms.get(deskId).seats.find((x) => x.kind === "session" && x.canAdd)?.handle).toBe("jarvis");
+    expect(rooms.get(proj.id).seats.find((x) => x.terminal === "t1")?.handle).toBe("jarvis");
+
+    // Set Dispatch avatar via HTTP API.
+    const avRes = await app.request(`/rooms/${deskId}/seats/jarvis/avatar`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ classic: { emoji: "🦉", bg: 3 } }) });
+    expect(avRes.status).toBe(200);
+    expect(rooms.avatarOf(rooms.get(deskId).seats.find((x) => x.handle === "jarvis")!)).toEqual({ pixel: null, classic: { kind: "emoji", emoji: "🦉", bg: 3 } });
+
+    // Replace Dispatch with a different agent: keeps handle `@jarvis` and avatar in 调度台 and `Proj`.
+    const keptHandoff = { ...DESK_HANDOFF };
+    Object.assign(DESK_HANDOFF, { waitMs: 20, pollMs: 10 });
+    try {
+      await desk.apply({ ...desk.settings(), on: true, agent: "codex" });
+      await desk.replace();
+    } finally { Object.assign(DESK_HANDOFF, keptHandoff); }
+
+    const deskSeatAfter = rooms.get(deskId).seats.find((x) => x.kind === "session" && x.canAdd)!;
+    expect(deskSeatAfter.handle).toBe("jarvis");
+    expect(deskSeatAfter.terminal).toBe("t2");
+    expect(asked.filter((a) => a.method === "PATCH" && a.path === "/terminals/t2").at(-1)?.body).toEqual({ name: "jarvis" });
+    expect(rooms.avatarOf(deskSeatAfter)).toEqual({ pixel: null, classic: { kind: "emoji", emoji: "🦉", bg: 3 } });
+    const projSeatAfter = rooms.get(proj.id).seats.find((x) => x.terminal === "t2")!;
+    expect(projSeatAfter.handle).toBe("jarvis");
+    expect(rooms.avatarOf(projSeatAfter)).toEqual({ pixel: null, classic: { kind: "emoji", emoji: "🦉", bg: 3 } });
+
+    // Even when Dispatch is reset (stopped, terminal === undefined), changing avatar via HTTP API works and persists across reload & restart.
+    rooms.resetSeat(deskId, "jarvis");
+    expect(rooms.get(deskId).seats.find((x) => x.handle === "jarvis")?.terminal).toBeUndefined();
+    const stoppedAvRes = await app.request(`/rooms/${deskId}/seats/jarvis/avatar`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ classic: { emoji: "🦊", bg: 5 } }) });
+    expect(stoppedAvRes.status).toBe(200);
+
+    const reloaded = new RoomStore(home);
+    const reloadedDeskSeat = reloaded.get(deskId).seats.find((x) => x.handle === "jarvis")!;
+    expect(reloaded.avatarOf(reloadedDeskSeat)).toEqual({ pixel: null, classic: { kind: "emoji", emoji: "🦊", bg: 5 } });
+
+    // Ensure restarts Dispatch under `@jarvis` with the updated avatar intact.
+    const deskReloaded = new DispatchDesk({ home, rooms: reloaded, ask: made().ask });
+    await deskReloaded.ensure();
+    const restarted = reloaded.get(deskId).seats.find((x) => x.kind === "session" && x.canAdd)!;
+    expect(restarted.handle).toBe("jarvis");
+    expect(reloaded.avatarOf(restarted)).toEqual({ pixel: null, classic: { kind: "emoji", emoji: "🦊", bg: 5 } });
+
+    // `room_admin create` and `room_admin join` inherit `@jarvis` handle and avatar without creating `jarvis-2`.
+    const kit = new RoomKit({
+      store: reloaded,
+      kitWaitMs: 0,
+      seat: (t) => (t === restarted.terminal ? { state: "idle", card: { agent: "codex", name: "jarvis", cwd: s.folder, model: "opus", profile: null } } as never : null),
+      delivery: { look: () => undefined, waiterState: () => "none" } as unknown as RoomDelivery,
+      org: () => ({} as never),
+    });
+    const created = await kit.call(restarted.terminal!, "room_admin", { action: "create", name: "NewRoom", topic: "t" });
+    expect(created.isError).toBeUndefined();
+    expect(created.text).toContain("as @jarvis");
+    const newRoom = reloaded.list().find((r) => r.name === "NewRoom")!;
+    const newSeat = newRoom.seats.find((x) => x.terminal === restarted.terminal)!;
+    expect(newSeat.handle).toBe("jarvis");
+    expect(reloaded.avatarOf(newSeat)).toEqual({ pixel: null, classic: { kind: "emoji", emoji: "🦊", bg: 5 } });
+
+    const visit = reloaded.create({ name: "OtherTeam", topic: "o" });
+    const j1 = await kit.call(restarted.terminal!, "room_admin", { action: "join", room: visit.id });
+    expect(j1.isError).toBeUndefined();
+    expect(j1.text).toContain("as @jarvis");
+    await kit.call(restarted.terminal!, "room_admin", { action: "leave", room: visit.id });
+    const j2 = await kit.call(restarted.terminal!, "room_admin", { action: "join", room: visit.id });
+    expect(j2.isError).toBeUndefined();
+    expect(reloaded.get(visit.id).seats.map((x) => x.handle).sort()).toEqual(["jarvis", "you"]);
+
+    // Clearing Dispatch's avatar resets cleanly to null even if terminal-scoped avatar rows exist.
+    reloaded.setDeskAvatar({ pixel: null, classic: null });
+    expect(reloaded.avatarOf(reloaded.get(deskId).seats.find((x) => x.handle === "jarvis")!)).toBeNull();
+  });
+
+  it("sweeps idle temporary workers in 调度台 after TTL while guarding long background work, preexisting sessions, and multi-room members (#5556, #5560)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "desk-sweep-"));
+    const work = mkdtempSync(join(tmpdir(), "desk-sweep-work-"));
+    let clock = 1_000_000;
+    const rooms = new RoomStore(home, () => clock);
+    const desk = rooms.create({ name: DESK_NAME, topic: "", desk: true });
+    rooms.seat(desk.id, { terminal: "d1", was: { agent: "claude-code", name: "dispatch", cwd: work, model: null, profile: null }, canAdd: true });
+
+    // Kit `add` supports `lifetime` for newly started temporary sessions and refuses on preexisting ones.
+    let nextTerm = 10;
+    const liveMap = new Map<string, SeatLive>();
+    liveMap.set("d1", { state: "idle", card: { agent: "claude-code", name: "dispatch", cwd: work, model: "opus", profile: null, mode: "bypass", node: null }, lastOutputAt: clock });
+    liveMap.set("u1", { state: "idle", card: { agent: "claude-code", name: "user-sess", cwd: work, model: "opus", profile: null, mode: "bypass", node: null }, lastOutputAt: clock });
+    const kit = new RoomKit({
+      store: rooms,
+      kitWaitMs: 0,
+      now: () => clock,
+      seat: (t) => liveMap.get(t) ?? null,
+      delivery: { look: () => undefined, waiterState: () => "none" } as unknown as RoomDelivery,
+      org: () => ({
+        start: async (req: { agent: string; cwd: string; model?: string }) => {
+          const id = `w${++nextTerm}`;
+          liveMap.set(id, { state: "idle", card: { agent: req.agent, name: id, cwd: req.cwd, model: req.model ?? "opus", profile: null, mode: "bypass", node: null }, lastOutputAt: clock });
+          return id;
+        },
+        rename: async () => undefined,
+        stop: async () => true,
+      } as never),
+    });
+
+    // Refuses `lifetime` on preexisting user session.
+    const badLife = await kit.call("d1", "room_admin", { action: "add", room: desk.id, terminal: "u1", lifetime: "10m" });
+    expect(badLife.isError).toBe(true);
+    // Adds preexisting user session cleanly without lifetime.
+    expect((await kit.call("d1", "room_admin", { action: "add", room: desk.id, terminal: "u1", name: "existing" })).isError).toBeUndefined();
+    // Adds default-30m worker, custom-10m worker, pinned-off worker, and multi-room worker.
+    expect((await kit.call("d1", "room_admin", { action: "add", room: desk.id, agent: "claude-code", cwd: work, name: "idle30" })).isError).toBeUndefined();
+    expect((await kit.call("d1", "room_admin", { action: "add", room: desk.id, agent: "claude-code", cwd: work, name: "fast10", lifetime: "10m" })).isError).toBeUndefined();
+    expect((await kit.call("d1", "room_admin", { action: "add", room: desk.id, agent: "claude-code", cwd: work, name: "watcher", lifetime: "off" })).isError).toBeUndefined();
+    expect((await kit.call("d1", "room_admin", { action: "add", room: desk.id, agent: "claude-code", cwd: work, name: "guarded" })).isError).toBeUndefined();
+    expect((await kit.call("d1", "room_admin", { action: "add", room: desk.id, agent: "claude-code", cwd: work, name: "shared" })).isError).toBeUndefined();
+
+    // `room_admin lifetime` with `handle` works in 调度台; without `handle` still refuses 409.
+    expect((await kit.call("d1", "room_admin", { action: "lifetime", room: desk.id, lifetime: "1h" })).isError).toBe(true);
+    expect((await kit.call("d1", "room_admin", { action: "lifetime", room: desk.id, handle: "existing", lifetime: "10m" })).isError).toBe(true);
+    expect((await kit.call("d1", "room_admin", { action: "lifetime", room: desk.id, handle: "dispatch", lifetime: "10m" })).isError).toBe(true);
+    const setLife = await kit.call("d1", "room_admin", { action: "lifetime", room: desk.id, handle: "fast10", lifetime: "10m" });
+    expect(setLife.isError).toBeUndefined();
+    expect(setLife.text).toContain("10 分钟");
+
+    // Persistence of `idleTtlMs` (`number` and `null`) across SQLite reload.
+    const reloaded = new RoomStore(home, () => clock);
+    expect(reloaded.get(desk.id).seats.find((x) => x.handle === "fast10")?.idleTtlMs).toBe(10 * 60_000);
+    expect(reloaded.get(desk.id).seats.find((x) => x.handle === "watcher")?.idleTtlMs).toBeNull();
+
+    // Put `shared` in a second active room too so sweep unseats it from 调度台 without closing its terminal.
+    const sharedSeat = reloaded.get(desk.id).seats.find((x) => x.handle === "shared")!;
+    const otherRoom = reloaded.create({ name: "Other", topic: "o" });
+    reloaded.seat(otherRoom.id, { terminal: sharedSeat.terminal!, was: sharedSeat.was!, by: "dispatch" });
+
+    const closed: string[] = [];
+    const closeMock = async (roomId: string, handle: string, by: string) => {
+      closed.push(handle);
+      reloaded.unseat(roomId, handle, by);
+    };
+
+    // Guard 1: at +11 min, ONLY `fast10` is swept; `idle30` stays until 30m.
+    clock += 11 * 60_000;
+    await sweepIdleWorkers({ store: reloaded, seat: (t) => liveMap.get(t) ?? null, close: closeMock, now: clock });
+    expect(closed).toEqual(["fast10"]);
+
+    // Put all anti-false-kill guards on `guarded` (one by one across +35 min ticks).
+    const guardedTerm = reloaded.get(desk.id).seats.find((x) => x.handle === "guarded")!.terminal!;
+
+    // Guard 2: busy state protects worker & refreshes lastActiveAt.
+    liveMap.set(guardedTerm, { ...liveMap.get(guardedTerm)!, state: "busy" });
+    clock += DESK_WORKER_IDLE_MS + 60_000;
+    await sweepIdleWorkers({ store: reloaded, seat: (t) => liveMap.get(t) ?? null, close: closeMock, now: clock });
+    expect(closed).toEqual(["fast10", "idle30"]);
+    // `shared` was unseated from 调度台 WITHOUT calling `close` (still active in `Other`).
+    expect(reloaded.get(desk.id).seats.find((x) => x.handle === "shared")?.left).toBeDefined();
+    expect(reloaded.get(otherRoom.id).seats.find((x) => x.terminal === sharedSeat.terminal)?.left).toBeUndefined();
+    // `dispatch`, `existing`, `watcher`, and `guarded` all survive.
+    expect(reloaded.get(desk.id).seats.filter((x) => x.kind === "session" && x.left === undefined).map((x) => x.handle).sort()).toEqual(["dispatch", "existing", "guarded", "watcher"]);
+
+    // Guard 3: `activeBackground` (e.g. subagents/activity/retry/permissions/choices via `seatLive`) protects even if idle.
+    const bgInfo = { id: guardedTerm, harness: "claude-code", cwd: work, workdir: work, model: "opus", modelNow: null, modelBeforeFallback: null, modeNow: null, suggestion: null, meter: null, sets: false, daybreak: null, effort: null, mode: "bypass", name: "guarded", customName: true, title: "", status: "idle", pid: 1, cols: 80, rows: 24, createdAt: 1, lastOutputAt: 1, exitCode: null, agentSessionId: null, resumedFrom: null, forked: false, hooks: true, permissions: [], activity: null, progress: null, retry: null, subagents: [{ id: "sa1", type: "task", name: "watch-ci", activity: null, since: 1 }], statusSince: 1, profile: null, device: null, notices: [], choices: null } as unknown as TerminalInfo;
+    expect(seatLive(bgInfo)?.activeBackground).toBe(true);
+    liveMap.set(guardedTerm, seatLive(bgInfo)!);
+    clock += DESK_WORKER_IDLE_MS + 60_000;
+    await sweepIdleWorkers({ store: reloaded, seat: (t) => liveMap.get(t) ?? null, close: closeMock, now: clock });
+    expect(closed).not.toContain("guarded");
+
+    // Guard 4: recent PTY `lastOutputAt` protects silent background watcher streaming terminal output.
+    liveMap.set(guardedTerm, { state: "idle", card: liveMap.get(guardedTerm)!.card, lastOutputAt: clock + DESK_WORKER_IDLE_MS - 60_000 });
+    clock += DESK_WORKER_IDLE_MS + 60_000;
+    await sweepIdleWorkers({ store: reloaded, seat: (t) => liveMap.get(t) ?? null, close: closeMock, now: clock });
+    expect(closed).not.toContain("guarded");
+
+    // Guard 5: unfinished `doing` / `blocked` task protects worker (clear its task-open receipt so only the task status guards).
+    liveMap.set(guardedTerm, { state: "idle", card: liveMap.get(guardedTerm)!.card, lastOutputAt: 1 });
+    const task = reloaded.addTask(desk.id, "dispatch", { title: "盯 CI", owner: "guarded" });
+    if (task.topic !== undefined) reloaded.setReceipt(desk.id, task.topic, "guarded", null);
+    reloaded.setTask(desk.id, "guarded", task.n, { state: "doing" });
+    clock += DESK_WORKER_IDLE_MS + 60_000;
+    await sweepIdleWorkers({ store: reloaded, seat: (t) => liveMap.get(t) ?? null, close: closeMock, now: clock });
+    expect(closed).not.toContain("guarded");
+    reloaded.setTask(desk.id, "guarded", task.n, { state: "done" });
+
+    // Guard 6: pending `sent`/`queued`/`delivered` receipt protects worker.
+    const ping = reloaded.post(desk.id, { from: "dispatch", text: "@guarded 还有个事" });
+    clock += DESK_WORKER_IDLE_MS + 60_000;
+    await sweepIdleWorkers({ store: reloaded, seat: (t) => liveMap.get(t) ?? null, close: closeMock, now: clock });
+    expect(closed).not.toContain("guarded");
+    // Once read/settled and idle for >30m with no guards left, `guarded` is finally swept!
+    reloaded.setReceipt(desk.id, ping.seq, "guarded", null);
+    clock += DESK_WORKER_IDLE_MS + 60_000;
+    await sweepIdleWorkers({ store: reloaded, seat: (t) => liveMap.get(t) ?? null, close: closeMock, now: clock });
+    expect(closed).toContain("guarded");
+
+    // Dispatch, preexisting user session, and `lifetime: "off"` watcher are STILL untouched.
+    expect(reloaded.get(desk.id).seats.filter((x) => x.kind === "session" && x.left === undefined).map((x) => x.handle).sort()).toEqual(["dispatch", "existing", "watcher"]);
   });
 });
