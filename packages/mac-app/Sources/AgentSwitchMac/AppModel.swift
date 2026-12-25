@@ -24,6 +24,10 @@ final class AppModel {
     /// Whether the running service was started holding its terminals (`AGENTSWITCH_HOLD_TERMINALS=1`): what a restart,
     /// an update or a quit does to them now.
     private(set) var holdApplied = false
+    /// Live Full Disk Access status of `AgentSwitch Keeper` (#5496).
+    private(set) var keeperFullDiskAccess: PtySpawnerService.FullDiskAccessStatus = .unavailable
+    /// Guard while preparing `AgentSwitch Keeper` and opening System Settings › Full Disk Access.
+    private(set) var openingFullDiskAccess = false
     let baseEnvironment: [String: String]
 
     // MARK: runtime state
@@ -33,7 +37,11 @@ final class AppModel {
     #if DEBUG
     /// A preview (`-designPreviewOnly holdterminals`): Keep Terminals Running as chosen and as the service runs it, kept
     /// in memory only.
-    func previewHold(applied: Bool, chosen: Bool) { holdApplied = applied; holdTerminals = chosen }
+    func previewHold(applied: Bool, chosen: Bool, fda: PtySpawnerService.FullDiskAccessStatus = .unavailable) {
+        holdApplied = applied
+        holdTerminals = chosen
+        keeperFullDiskAccess = fda
+    }
     /// A probe: a service this app does not supervise is up (the probe's `-localPort`).
     func probeServiceUp() { daemonReady = true }
     #endif
@@ -310,21 +318,64 @@ final class AppModel {
         UserDefaults.standard.set(on, forKey: HoldTerminals.key)
         holdTerminals = on
         config.set(makeConfig(ports: ports, path: config.get().path))
-        if on && !isDemo {
-            let homePaths = paths
-            Task.detached { _ = await PtySpawnerService.prepareBinaryOnly(paths: homePaths) }
+        guard !isDemo else { return }
+        let homePaths = paths
+        if on {
+            Task.detached { _ = await PtySpawnerService.prepareRevealTarget(paths: homePaths) }
+        } else {
+            keeperFullDiskAccess = .unavailable
+            if !holdApplied && PtySpawnerService.plistExists(paths: homePaths) {
+                Task.detached { await PtySpawnerService.stopAndRemove(paths: homePaths) }
+            }
         }
     }
 
-    /// Ensures `<home>/bin/pty-hold` exists and reveals it in Finder for Full Disk Access setup (#5471).
-    func revealPtyHold() {
+    /// Prepares `AgentSwitch Keeper.app`, triggers a TCC probe via `launchd` so macOS auto-populates it in
+    /// System Settings › Full Disk Access, and opens that settings pane (#5496).
+    func openFullDiskAccess() {
+        guard !isDemo, !openingFullDiskAccess else { return }
+        openingFullDiskAccess = true
+        let homePaths = paths
+        Task {
+            defer { openingFullDiskAccess = false }
+            let status = await PtySpawnerService.prepareAndProbeFullDiskAccess(paths: homePaths)
+            if status == .unavailable, FileManager.default.fileExists(atPath: homePaths.stableKeeperApp.path) {
+                let openConfig = NSWorkspace.OpenConfiguration()
+                openConfig.arguments = ["--probe-fda"]
+                openConfig.activates = false
+                openConfig.createsNewApplicationInstance = true
+                _ = try? await NSWorkspace.shared.openApplication(at: homePaths.stableKeeperApp, configuration: openConfig)
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            keeperFullDiskAccess = status
+            NSWorkspace.shared.open(PtySpawnerService.fullDiskAccessURL)
+        }
+    }
+
+    /// Passively checks `AgentSwitch Keeper`'s Full Disk Access status without starting `launchd` (#5496).
+    func refreshKeeperFullDiskAccess() {
+        guard !isDemo else { return }
+        guard holdTerminals else {
+            keeperFullDiskAccess = .unavailable
+            return
+        }
+        let homePaths = paths
+        Task {
+            let status = await PtySpawnerService.checkFullDiskAccess(paths: homePaths)
+            guard holdTerminals else { keeperFullDiskAccess = .unavailable; return }
+            keeperFullDiskAccess = status
+        }
+    }
+
+    /// Ensures `<home>/bin/AgentSwitch Keeper.app` (or fallback `pty-hold`) exists and reveals it in Finder (#5496).
+    func revealKeeper() {
         guard !isDemo else { return }
         let homePaths = paths
         Task {
-            if let binary = await PtySpawnerService.prepareBinaryOnly(paths: homePaths) {
-                NSWorkspace.shared.activateFileViewerSelecting([binary])
+            if let target = await PtySpawnerService.prepareRevealTarget(paths: homePaths) {
+                NSWorkspace.shared.activateFileViewerSelecting([target])
             } else {
-                errorMessage = "\(shortPath(homePaths.stablePtyHold)) is not available"
+                errorMessage = "\(shortPath(PtySpawnerService.revealTargetURL(paths: homePaths))) is not available"
             }
         }
     }

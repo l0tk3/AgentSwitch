@@ -23,6 +23,8 @@ public struct RuntimeLayout: Sendable, Equatable {
         guard parts.suffix(3) == ["Contents", "Resources", "runtime"], parts.count > 3, parts[parts.count - 4].hasSuffix(".app") else { return nil }
         return root.standardizedFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     }
+    /// Lightweight signed background app bundle wrapping `pty-hold` (`Contents/Helpers/AgentSwitch Keeper.app`, #5496).
+    public var keeperApp: URL? { appBundle?.appendingPathComponent("Contents/Helpers/AgentSwitch Keeper.app") }
 
     /// Pieces that are absent, as display paths; empty means the runtime is complete.
     public func missing(fileManager: FileManager = .default) -> [String] {
@@ -102,6 +104,8 @@ public struct AppPaths: Sendable, Equatable {
 
     public var runDir: URL { agentswitchHome.appendingPathComponent("run") }
     public var binDir: URL { agentswitchHome.appendingPathComponent("bin") }
+    public var stableKeeperApp: URL { binDir.appendingPathComponent("AgentSwitch Keeper.app") }
+    public var stableKeeperExecutable: URL { stableKeeperApp.appendingPathComponent("Contents/MacOS/pty-hold") }
     public var stablePtyHold: URL { binDir.appendingPathComponent("pty-hold") }
     public var ptySpawnerTokenFile: URL { runDir.appendingPathComponent("pty-spawner.token") }
     public var ptySpawnerLog: URL { logsDir.appendingPathComponent("pty-spawner.log") }

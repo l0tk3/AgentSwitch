@@ -17,6 +17,12 @@ final class UpdateCleanupTests: XCTestCase {
                   executable: "\(rt)/daemon/native/build/pty-hold"),
             .init(pid: 601, ppid: 600, command: "/Users/u/.local/bin/claude", executable: "/Users/u/.local/share/claude/versions/2.1.0"),
             .init(pid: 602, ppid: 601, command: "\(rt)/node/bin/node \(rt)/daemon/dist/terminals/hookClient.js", executable: "\(rt)/node/bin/node"),
+            // #5496: AgentSwitch Keeper.app holder (with spaces in both Application Support and Keeper bundle name)
+            // and a descendant hook running node from the app bundle must both be spared.
+            .init(pid: 610, ppid: 1, command: "/Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold /Users/u/Library/Application Support/AgentSwitch/terminals/ef56/hold.sock",
+                  executable: "/Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold"),
+            .init(pid: 611, ppid: 610, command: "/Users/u/.local/bin/claude", executable: "/Users/u/.local/bin/claude"),
+            .init(pid: 612, ppid: 611, command: "\(rt)/node/bin/node \(rt)/daemon/dist/terminals/hookClient.js", executable: "\(rt)/node/bin/node"),
             .init(pid: 700, ppid: 1, command: "/Applications/AgentSwitch Copy.app/Contents/MacOS/AgentSwitch", executable: "/Applications/AgentSwitch Copy.app/Contents/MacOS/AgentSwitch"),
             // Review #4092: another program given a file in the bundle.
             .init(pid: 800, ppid: 1, command: "/bin/sh -c read a sh \(app)/Contents/Info.plist", executable: "/bin/sh"),
@@ -40,7 +46,13 @@ final class UpdateCleanupTests: XCTestCase {
         XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/Library/Application Support/AgentSwitch/bin/pty-hold /tmp/hold.sock"))
         XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/Library/Application Support/AgentSwitch/bin/pty-hold --spawner /tmp/s.sock /tmp/tok"))
         XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/bin/pty-hold"))
+        XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold"))
+        XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold /Users/u/Library/Application Support/x/hold.sock"))
+        XCTAssertTrue(UpdateCleanup.isHolder("/Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold --spawner /tmp/s.sock /tmp/tok"))
         XCTAssertFalse(UpdateCleanup.isHolder("/usr/bin/grep pty-hold"))
+        XCTAssertFalse(UpdateCleanup.isHolder("/usr/bin/vim /Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold"))
+        XCTAssertFalse(UpdateCleanup.isHolder("/bin/sh -c cat /Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold"))
+        XCTAssertFalse(UpdateCleanup.isHolder("/usr/bin/grep /bin/pty-hold"))
     }
 
     /// Real processes in a made-up bundle with a space in its name (review #4092's case): a "service" compiled into its

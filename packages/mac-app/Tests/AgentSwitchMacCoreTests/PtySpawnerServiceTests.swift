@@ -293,4 +293,239 @@ final class PtySpawnerServiceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: PtySpawnerService.plistURL(paths: paths).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: paths.stablePtyHold.path), "keeps bin/pty-hold to preserve Full Disk Access")
     }
+
+    // MARK: - #5496 AgentSwitch Keeper.app bundle & probe-fda
+
+    private func writeBundledKeeper(at bundle: URL, binaryBody: String = "#!/bin/sh\necho keeper-v1\n", version: String = "1.5.44") throws {
+        let fm = FileManager.default
+        let macos = bundle.appendingPathComponent("Contents/MacOS")
+        let resources = bundle.appendingPathComponent("Contents/Resources")
+        try fm.createDirectory(at: macos, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+        let exe = macos.appendingPathComponent("pty-hold")
+        try Data(binaryBody.utf8).write(to: exe)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.agentswitch.keeper</string>
+          <key>CFBundleExecutable</key><string>pty-hold</string>
+          <key>CFBundleShortVersionString</key><string>\(version)</string>
+          <key>LSBackgroundOnly</key><true/>
+        </dict></plist>
+        """
+        try Data(plist.utf8).write(to: bundle.appendingPathComponent("Contents/Info.plist"))
+        try Data("ICNS".utf8).write(to: resources.appendingPathComponent("AppIcon.icns"))
+    }
+
+    func testKeeperBundleSyncAtomicSwapRejectsSymlinkAndRemovesLegacyBinary() throws {
+        let root = TestSupport.tempDir("keeper-sync")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = makePaths(root: root)
+        let bundledKeeper = try XCTUnwrap(paths.runtime.keeperApp)
+
+        // Before bundled Keeper exists: falls back to bare bin/pty-hold.
+        XCTAssertFalse(PtySpawnerService.hasBundledKeeper(paths: paths))
+        XCTAssertEqual(PtySpawnerService.spawnerExecutableURL(paths: paths), paths.stablePtyHold)
+        XCTAssertEqual(PtySpawnerService.revealTargetURL(paths: paths), paths.stablePtyHold)
+        let fallbackPlist = PtySpawnerService.plistDictionary(paths: paths, uid: 501)
+        XCTAssertEqual((fallbackPlist["ProgramArguments"] as? [String])?.first, paths.stablePtyHold.path)
+        XCTAssertNil(fallbackPlist["AssociatedBundleIdentifiers"])
+
+        // Create bundled Keeper.app inside AgentSwitch.app/Contents/Helpers/.
+        try writeBundledKeeper(at: bundledKeeper, binaryBody: "#!/bin/sh\necho v1\n", version: "1.5.44")
+        XCTAssertTrue(PtySpawnerService.hasBundledKeeper(paths: paths))
+        XCTAssertEqual(PtySpawnerService.spawnerExecutableURL(paths: paths), paths.stableKeeperExecutable)
+        XCTAssertEqual(PtySpawnerService.revealTargetURL(paths: paths), paths.stableKeeperApp)
+
+        let keeperPlist = PtySpawnerService.plistDictionary(paths: paths, uid: 501)
+        XCTAssertEqual((keeperPlist["ProgramArguments"] as? [String])?.first, paths.stableKeeperExecutable.path)
+        XCTAssertEqual(keeperPlist["ProcessType"] as? String, "Interactive")
+        XCTAssertEqual(keeperPlist["AbandonProcessGroup"] as? Bool, true)
+        XCTAssertNil(keeperPlist["AssociatedBundleIdentifiers"])
+
+        // Plant a legacy v1.5.43 bare `bin/pty-hold` file that should be cleaned up on Keeper sync.
+        try FileManager.default.createDirectory(at: paths.binDir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\necho legacy\n".utf8).write(to: paths.stablePtyHold)
+
+        let registered = Box<[URL]>([])
+        let fakeRegister: PtySpawnerService.BundleRegistrar = { url in
+            registered.mutate { $0.append(url) }
+        }
+
+        // 1. Initial sync creates Keeper.app, calls injected register hook, and removes legacy bare pty-hold.
+        XCTAssertTrue(try PtySpawnerService.syncKeeperApp(from: bundledKeeper, to: paths.stableKeeperApp, register: fakeRegister))
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: paths.stableKeeperExecutable.path))
+        XCTAssertEqual(registered.get().map(\.path), [paths.stableKeeperApp.standardizedFileURL.path])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.stablePtyHold.path), "legacy bare pty-hold removed")
+
+        // 2. Repeat sync with identical bundle skips copy and does not re-register.
+        registered.set([])
+        XCTAssertFalse(try PtySpawnerService.syncKeeperApp(from: bundledKeeper, to: paths.stableKeeperApp, register: fakeRegister))
+        XCTAssertTrue(registered.get().isEmpty)
+
+        // 3. Updated bundle swaps atomically (RENAME_SWAP), updates contents, cleans temp, and re-registers.
+        try writeBundledKeeper(at: bundledKeeper, binaryBody: "#!/bin/sh\necho v2-swapped\n", version: "1.5.45")
+        XCTAssertTrue(try PtySpawnerService.syncKeeperApp(from: bundledKeeper, to: paths.stableKeeperApp, register: fakeRegister))
+        XCTAssertEqual(try Data(contentsOf: paths.stableKeeperExecutable), Data("#!/bin/sh\necho v2-swapped\n".utf8))
+        XCTAssertEqual(registered.get().map(\.path), [paths.stableKeeperApp.standardizedFileURL.path])
+        let binEntries = try FileManager.default.contentsOfDirectory(atPath: paths.binDir.path)
+        XCTAssertEqual(binEntries, ["AgentSwitch Keeper.app"], "no leftover swap temp directories")
+
+        // 4. Reject symlink destination (never follow symlinks on sync).
+        let decoy = root.appendingPathComponent("decoy-dir")
+        try FileManager.default.createDirectory(at: decoy, withIntermediateDirectories: true)
+        let symlinkDst = root.appendingPathComponent("symlink-bin/AgentSwitch Keeper.app")
+        try FileManager.default.createDirectory(at: symlinkDst.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDst, withDestinationURL: decoy)
+        XCTAssertThrowsError(try PtySpawnerService.syncKeeperApp(from: bundledKeeper, to: symlinkDst, register: fakeRegister)) { error in
+            guard case PtySpawnerService.SyncError.invalidDirectory = error else {
+                return XCTFail("expected invalidDirectory for symlink destination, got \(error)")
+            }
+        }
+    }
+
+    func testPrepareAndProbeFullDiskAccessReloadsOnBundleChangeAndAlwaysRegisters() throws {
+        let root = TestSupport.tempDir("keeper-probe-life")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = makePaths(root: root)
+        let bundledKeeper = try XCTUnwrap(paths.runtime.keeperApp)
+        try writeBundledKeeper(at: bundledKeeper, binaryBody: "#!/bin/sh\necho v1\n")
+
+        let calls = Box<[String]>([])
+        let registered = Box<Int>(0)
+        let loaded = Box<Bool>(false)
+        let fakeExec: PtySpawnerService.CommandExecutor = { exe, args, timeout in
+            if exe.path == "/usr/bin/ditto" { return try ProcessRunner.runBlocking(exe, args, timeout: timeout) }
+            calls.mutate { $0.append(args.joined(separator: " ")) }
+            switch args.first {
+            case "print": return CommandResult(status: loaded.get() ? 0 : 113, stdout: Data(), stderr: Data(), timedOut: false)
+            case "bootstrap": loaded.set(true); return CommandResult(status: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            case "bootout": loaded.set(false); return CommandResult(status: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            default: return CommandResult(status: 0, stdout: Data(), stderr: Data(), timedOut: false)
+            }
+        }
+        let fakeRegister: PtySpawnerService.BundleRegistrar = { _ in registered.mutate { $0 += 1 } }
+
+        // First run: installs bundle, registers, bootstraps, probes FDA.
+        let s1 = PtySpawnerService.prepareAndProbeFullDiskAccessSync(
+            paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
+            probeSocket: { _ in true }, probeFDA: { _, _ in .denied },
+            pollInterval: 0, waitAttempts: 1, tccCommitDelay: 0
+        )
+        XCTAssertEqual(s1, .denied)
+        XCTAssertEqual(registered.get(), 1)
+        XCTAssertTrue(calls.get().contains(where: { $0.hasPrefix("bootstrap gui/") }))
+
+        // Second run unchanged: still refreshes LaunchServices registration, does not reload launchd.
+        calls.set([])
+        registered.set(0)
+        let s2 = PtySpawnerService.prepareAndProbeFullDiskAccessSync(
+            paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
+            probeSocket: { _ in true }, probeFDA: { _, _ in .granted },
+            pollInterval: 0, waitAttempts: 1, tccCommitDelay: 0
+        )
+        XCTAssertEqual(s2, .granted)
+        XCTAssertEqual(registered.get(), 1, "refreshes LSRegisterURL before opening System Settings even when unchanged")
+        XCTAssertFalse(calls.get().contains(where: { $0.hasPrefix("bootout") }))
+
+        // Third run after bundle update: swaps AND reloads launchd spawner before probing.
+        calls.set([])
+        registered.set(0)
+        try writeBundledKeeper(at: bundledKeeper, binaryBody: "#!/bin/sh\necho v2\n", version: "1.5.45")
+        let s3 = PtySpawnerService.prepareAndProbeFullDiskAccessSync(
+            paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
+            probeSocket: { _ in true }, probeFDA: { _, _ in .granted },
+            pollInterval: 0, waitAttempts: 1, tccCommitDelay: 0
+        )
+        XCTAssertEqual(s3, .granted)
+        XCTAssertEqual(registered.get(), 1)
+        XCTAssertTrue(calls.get().contains(where: { $0.hasPrefix("bootout gui/") }))
+        XCTAssertTrue(calls.get().contains(where: { $0.hasPrefix("bootstrap gui/") }))
+
+        // stopAndRemove preserves AgentSwitch Keeper.app on disk.
+        PtySpawnerService.stopAndRemoveSync(paths: paths, uid: geteuid(), executor: fakeExec)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.stableKeeperExecutable.path))
+    }
+
+    func testProbeSocketFDARoundTripAndWireFormat() throws {
+        // Use a short /tmp path so the test socket always fits sun_path.
+        let sockDir = URL(fileURLWithPath: "/tmp/as-fda-test-\(getpid())-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: sockDir) }
+        let sockPath = sockDir.appendingPathComponent("s.sock").path
+        let tokenFile = sockDir.appendingPathComponent("pty-spawner.token")
+        try PtySpawnerService.ensureTokenFile(at: tokenFile)
+        let expectedToken = try String(contentsOf: tokenFile, encoding: .utf8)
+
+        // Unavailable when no socket is listening.
+        XCTAssertEqual(PtySpawnerService.probeSocketFDA(socketPath: sockPath, tokenFile: tokenFile, timeout: 0.5), .unavailable)
+
+        func runMockRoundTrip(reply: String) throws -> (PtySpawnerService.FullDiskAccessStatus, Data) {
+            try? FileManager.default.removeItem(atPath: sockPath)
+            let lfd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(lfd, 0)
+            defer { Darwin.close(lfd); try? FileManager.default.removeItem(atPath: sockPath) }
+
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(sockPath.utf8)
+            withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+                for (i, b) in bytes.enumerated() { raw[i] = b }
+                raw[bytes.count] = 0
+            }
+            let bindRes = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(lfd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            XCTAssertEqual(bindRes, 0)
+            XCTAssertEqual(Darwin.listen(lfd, 4), 0)
+
+            let received = Box<Data>(Data())
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                defer { done.signal() }
+                let cfd = Darwin.accept(lfd, nil, nil)
+                guard cfd >= 0 else { return }
+                defer { Darwin.close(cfd) }
+                var hdr = [UInt8](repeating: 0, count: 4)
+                var got = 0
+                while got < 4 {
+                    let n = hdr.withUnsafeMutableBytes { Darwin.read(cfd, $0.baseAddress!.advanced(by: got), 4 - got) }
+                    if n <= 0 { return }
+                    got += n
+                }
+                let payloadLen = Int(UInt32(hdr[0]) << 24 | UInt32(hdr[1]) << 16 | UInt32(hdr[2]) << 8 | UInt32(hdr[3]))
+                var body = [UInt8](repeating: 0, count: payloadLen)
+                var bodyGot = 0
+                while bodyGot < payloadLen {
+                    let n = body.withUnsafeMutableBytes { Darwin.read(cfd, $0.baseAddress!.advanced(by: bodyGot), payloadLen - bodyGot) }
+                    if n <= 0 { return }
+                    bodyGot += n
+                }
+                received.set(Data(hdr + body))
+                let replyBytes = Array(reply.utf8)
+                _ = replyBytes.withUnsafeBytes { Darwin.write(cfd, $0.baseAddress!, replyBytes.count) }
+            }
+
+            let status = PtySpawnerService.probeSocketFDA(socketPath: sockPath, tokenFile: tokenFile, timeout: 2.0)
+            XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+            return (status, received.get())
+        }
+
+        let (granted, frame) = try runMockRoundTrip(reply: "fda granted\n")
+        XCTAssertEqual(granted, .granted)
+        let expectedPayload = Data((expectedToken + "\0probe-fda\0").utf8)
+        var expectedLenBE = UInt32(expectedPayload.count).bigEndian
+        let expectedFrame = Data(bytes: &expectedLenBE, count: 4) + expectedPayload
+        XCTAssertEqual(frame, expectedFrame, "wire frame must be u32be + <token>\\0probe-fda\\0")
+
+        let (denied, _) = try runMockRoundTrip(reply: "fda denied\n")
+        XCTAssertEqual(denied, .denied)
+
+        let (badTok, _) = try runMockRoundTrip(reply: "error bad token\n")
+        XCTAssertEqual(badTok, .unavailable)
+    }
 }

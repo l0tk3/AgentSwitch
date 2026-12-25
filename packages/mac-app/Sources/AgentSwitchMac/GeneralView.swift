@@ -218,9 +218,18 @@ struct TerminalsSettingsView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                        if model.keeperFullDiskAccess == .granted {
+                            HStack(spacing: 6) {
+                                StatusDot(level: .ok)
+                                Text("Full Disk Access granted")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         HStack(spacing: 8) {
-                            Button("Reveal pty-hold") { model.revealPtyHold() }
-                            Button("Full Disk Access…") { NSWorkspace.shared.open(PtySpawnerService.fullDiskAccessURL) }
+                            Button("Full Disk Access…") { model.openFullDiskAccess() }
+                                .disabled(model.openingFullDiskAccess)
+                            Button("Reveal Keeper") { model.revealKeeper() }
                         }
                         .controlSize(.small)
                     }
@@ -236,6 +245,12 @@ struct TerminalsSettingsView: View {
         .settingsForm()
         .task(id: model.daemonReady) {
             if model.daemonReady { await model.control.loadWorkDir(model.client) }
+        }
+        .task(id: model.holdTerminals) {
+            model.refreshKeeperFullDiskAccess()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if model.holdTerminals { model.refreshKeeperFullDiskAccess() }
         }
     }
 }

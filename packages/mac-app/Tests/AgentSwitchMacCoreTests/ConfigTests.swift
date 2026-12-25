@@ -167,6 +167,10 @@ final class ChildEnvironmentTests: XCTestCase {
         XCTAssertTrue(HoldTerminals.quitText(holding: false).contains("终端和任务将中断"))
         XCTAssertFalse(HoldTerminals.backgroundServiceNote.hasSuffix("."))
         XCTAssertFalse(HoldTerminals.backgroundServiceNote.contains("。"))
+        XCTAssertTrue(HoldTerminals.backgroundServiceNote.contains("AgentSwitch Keeper"))
+        XCTAssertEqual(paths.runtime.keeperApp?.path, "/A.app/Contents/Helpers/AgentSwitch Keeper.app")
+        XCTAssertEqual(paths.stableKeeperApp.path, "/Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app")
+        XCTAssertEqual(paths.stableKeeperExecutable.path, "/Users/u/Library/Application Support/AgentSwitch/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold")
     }
 
     /// `#5471`: `AGENTSWITCH_PTY_SPAWNER` and `AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE` are passed only when `holdTerminals` is on.

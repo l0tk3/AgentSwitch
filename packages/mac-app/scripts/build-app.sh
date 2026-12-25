@@ -48,7 +48,7 @@ APP="$BUILD/assembling/AgentSwitch.app"
 rm -rf "$BUILD/assembling"
 
 [ "$(uname -m)" = "arm64" ] || die "this build targets Apple silicon (arm64)"
-for tool in curl shasum tar rsync xcodegen xcodebuild codesign ditto strip; do
+for tool in curl shasum tar rsync xcodegen xcodebuild codesign ditto strip plutil; do
   command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
 
@@ -204,6 +204,57 @@ build_app() {
   strip -S -x "$APP/Contents/MacOS/AgentSwitch"
 }
 
+# Lightweight signed background bundle wrapping pty-hold so TCC Full Disk Access attributes cleanly to
+# com.agentswitch.keeper with a proper name and icon (#5496).
+assemble_keeper() {
+  local keeper="$APP/Contents/Helpers/AgentSwitch Keeper.app"
+  local short_ver build_ver
+  [ -x "$RUNTIME/daemon/native/build/pty-hold" ] || die "missing pty-hold in runtime: $RUNTIME/daemon/native/build/pty-hold"
+  [ -f "$APP/Contents/Resources/AppIcon.icns" ] || die "missing AppIcon.icns"
+  short_ver="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")"
+  build_ver="$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")"
+  rm -rf "$keeper"
+  mkdir -p "$keeper/Contents/MacOS" "$keeper/Contents/Resources"
+  cp "$RUNTIME/daemon/native/build/pty-hold" "$keeper/Contents/MacOS/pty-hold"
+  chmod 755 "$keeper/Contents/MacOS/pty-hold"
+  cp "$APP/Contents/Resources/AppIcon.icns" "$keeper/Contents/Resources/AppIcon.icns"
+  cat > "$keeper/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>AgentSwitch Keeper</string>
+	<key>CFBundleExecutable</key>
+	<string>pty-hold</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.agentswitch.keeper</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AgentSwitch Keeper</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${short_ver}</string>
+	<key>CFBundleVersion</key>
+	<string>${build_ver}</string>
+	<key>LSBackgroundOnly</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>AgentSwitch</string>
+</dict>
+</plist>
+EOF
+  plutil -lint "$keeper/Contents/Info.plist" >/dev/null
+}
+
 # The bundle must not carry this machine's paths (user name, checkout location): direct_url.json, .pyc source
 # paths and the executable's debug map used to.
 check_no_build_paths() {
@@ -230,7 +281,9 @@ build_app
 
 log "assembling $APP"
 ditto "$RUNTIME" "$APP/Contents/Resources/runtime"
+assemble_keeper
 check_no_build_paths
+KEEPER="$APP/Contents/Helpers/AgentSwitch Keeper.app"
 # A stable identity keeps macOS's privacy grants (Files and Folders, …) across rebuilds: an ad-hoc signature is known
 # by its hash, so to TCC every new build is a new app and the user is asked again (2026-09-25). SIGN_IDENTITY picks
 # one (`-` = ad-hoc); by default the first "Apple Development" identity in the keychain, else ad-hoc.
@@ -259,10 +312,15 @@ case "$SIGN" in
         HOME="$sign_home" codesign --force --timestamp --options runtime ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$f"
       fi
     done < <(find "$APP/Contents/Resources" -type f \( -perm -u+x -o -name '*.dylib' -o -name '*.so' -o -name '*.node' \) -print0)
+    HOME="$sign_home" codesign --force --timestamp --options runtime ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$KEEPER"
     HOME="$sign_home" codesign --force --timestamp --options runtime --entitlements "$HERE/signing/app.entitlements" ${kc[@]+"${kc[@]}"} --sign "$SIGN" "$APP"
     ;;
-  *) codesign --force --deep --timestamp=none --sign "$SIGN" "$APP" ;;
+  *)
+    codesign --force --timestamp=none --sign "$SIGN" "$KEEPER"
+    codesign --force --deep --timestamp=none --sign "$SIGN" "$APP"
+    ;;
 esac
+codesign --verify --strict "$KEEPER" || die "keeper signature does not verify: $KEEPER"
 codesign --verify --deep --strict "$APP" || die "the signature does not verify: $APP"
 case "$SIGN" in
   -) echo "signature ok (ad-hoc)" ;;

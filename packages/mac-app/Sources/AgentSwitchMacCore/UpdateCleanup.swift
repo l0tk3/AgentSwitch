@@ -21,21 +21,48 @@ public enum UpdateCleanup {
         }
     }
 
-    /// A holder's command line: `<runtime>/daemon/native/build/pty-hold <socket>` or `<home>/bin/pty-hold <socket>`.
-    static let holders = ["/native/build/pty-hold", "/bin/pty-hold"]
+    /// A holder's command line: `<runtime>/daemon/native/build/pty-hold <socket>`,
+    /// `<home>/bin/AgentSwitch Keeper.app/Contents/MacOS/pty-hold ...`, or `<home>/bin/pty-hold <socket>`.
+    static let holders = [
+        "/native/build/pty-hold",
+        "/AgentSwitch Keeper.app/Contents/MacOS/pty-hold",
+        "/bin/pty-hold",
+    ]
 
     public static func isHolder(_ command: String) -> Bool {
-        let program = command.split(separator: " ", maxSplits: 1).first.map(String.init) ?? command
-        return holders.contains { marker in
-            program.hasSuffix(marker) || command.contains(marker + " ")
+        for marker in holders {
+            let range: Range<String.Index>?
+            if let found = command.range(of: marker + " ") {
+                range = found
+            } else if command.hasSuffix(marker) {
+                range = command.index(command.endIndex, offsetBy: -marker.count)..<command.endIndex
+            } else {
+                range = nil
+            }
+            guard let range else { continue }
+            var prefix = command[..<range.lowerBound]
+            if prefix.hasPrefix("/bin/sh /") {
+                prefix = prefix.dropFirst("/bin/sh ".count)
+            }
+            if !prefix.hasSuffix(" ") && !prefix.contains(" /") {
+                return true
+            }
         }
+        return false
+    }
+
+    private static func isHolder(_ process: Process) -> Bool {
+        if let exe = process.executable, holders.contains(where: { exe.hasSuffix($0) }) {
+            return true
+        }
+        return isHolder(process.command)
     }
 
     /// The pids to stop: their program in `bundle`'s Contents, not `own`, not a holder nor under one.
     public static func victims(_ table: [Process], bundle: String, own: Int32) -> [Int32] {
         let marker = (Leftovers.realPath(bundle) ?? bundle) + "/Contents/"
         let parent = Dictionary(table.map { ($0.pid, $0.ppid) }, uniquingKeysWith: { first, _ in first })
-        let holders = Set(table.filter { isHolder($0.command) }.map(\.pid))
+        let holders = Set(table.filter { isHolder($0) }.map(\.pid))
         func held(_ pid: Int32) -> Bool {
             var at = pid, steps = 0
             while at > 1, steps < 64 {
