@@ -204,8 +204,14 @@ struct RoomRowActions {
     var download: ((String) -> Void)?
     /// This Mac's room: opens a local file in its default external app from the context menu (#5274).
     var openExternal: ((String) -> Void)?
-    /// A room on another node: a message's file fetched from there and saved where the user says.
+    /// Saves a copy of a message's file where the user chooses (local copy or remote fetch, #5626).
     var saveAs: ((String) -> Void)?
+    /// Copies an image attachment to the clipboard (#5626).
+    var copyImage: ((String) -> Void)?
+    /// Whether an attachment currently has a local file, cached download, or loaded image ready to drag out (#5626, #5630).
+    var canDrag: ((String) -> Bool)?
+    /// Builds the drag item provider for a room image or file attachment (#5626, #5630).
+    var dragProvider: ((String) -> NSItemProvider?)?
     /// A room on another node: a picture a message comes with, fetched from there (nil until it has come).
     var picture: ((String) -> NSImage?)?
     /// The timeline narrowed to a task's messages (its label clicked).
@@ -255,10 +261,13 @@ struct RoomRowActions {
         let here = model.onThisMac
         a.preview = { RoomPictures.isPicture($0) ? model.view(picture: $0, inTopic: inTopic) : here ? model.preview(file: $0) : model.fetch(file: $0, as: .preview) }
         a.reveal = here ? { model.reveal($0) } : nil
-        a.open = here ? nil : { RoomPictures.isPicture($0) ? model.view(picture: $0, inTopic: inTopic) : model.fetch(file: $0, as: .open) }
+        a.open = here ? nil : { model.fetch(file: $0, as: .open) }
         a.download = here ? nil : { model.fetch(file: $0, as: .download) }
         a.openExternal = here ? { model.openWorkspaceFile(URL(fileURLWithPath: $0)) } : nil
-        a.saveAs = here ? nil : { model.fetch(file: $0, as: .saveAs) }
+        a.saveAs = { model.saveAs(file: $0) }
+        a.copyImage = { model.copyImage(at: $0) }
+        a.canDrag = { model.canDragFile($0) }
+        a.dragProvider = { model.dragProvider(for: $0) }
         a.picture = here ? nil : { model.picture($0) }
         return a
     }
@@ -608,12 +617,15 @@ struct RoomMessageRow: View {
                     .help(path)
                 } else {
                     let isMarkdown = MarkdownFile.named(path)
+                    let isPicture = RoomPictures.isPicture(path)
+                    let renderedImage = actions.picture != nil ? actions.picture?(path) : RoomPictures.thumb(path)
+                    let draggable = actions.canDrag?(path) == true
                     Button {
-                        if isMarkdown || actions.open == nil { actions.preview?(path) } else { actions.open?(path) }
+                        if isMarkdown || isPicture || actions.open == nil { actions.preview?(path) } else { actions.open?(path) }
                     } label: {
                         // Another node's room: only the picture fetched from there. A file of this Mac at the same path
                         // is another one, and was shown in its place until that came.
-                        if let image = actions.picture != nil ? actions.picture?(path) : RoomPictures.thumb(path) {
+                        if let image = renderedImage {
                             // At the picture's own shape, so the round corners are the picture's: in a box 320 wide a
                             // narrow picture had them on its left only, the right ones out on the empty part (user #497).
                             let fit = min((actions.threadRoot == nil ? 320 : 280) / max(image.size.width, 1), 200 / max(image.size.height, 1), 1)
@@ -641,7 +653,7 @@ struct RoomMessageRow: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help(isMarkdown ? "点开：预览 Markdown\n\(path)" : (actions.open == nil ? path : "点开：下载到「下载」文件夹并打开\n\(path)"))
+                    .help(isMarkdown ? "点开：预览 Markdown\n\(path)" : (isPicture || actions.open == nil ? path : "点开：下载到「下载」文件夹并打开\n\(path)"))
                     .contextMenu {
                         Group {
                             if isMarkdown {
@@ -663,12 +675,18 @@ struct RoomMessageRow: View {
                                 }
                                 Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
                             } else {
+                                if isPicture, renderedImage != nil, let copyImage = actions.copyImage {
+                                    Button { copyImage(path) } label: { Label("Copy Image", systemImage: "photo.on.rectangle") }
+                                }
                                 if let open = actions.open {
                                     Button { open(path) } label: { Label("Download and Open", systemImage: "arrow.down.doc") }
                                 }
                                 Button { actions.preview?(path) } label: { Label("Quick Look", systemImage: "eye") }
                                 if let download = actions.download {
                                     Button { download(path) } label: { Label("Download", systemImage: "arrow.down.circle") }
+                                }
+                                if let openExternal = actions.openExternal {
+                                    Button { openExternal(path) } label: { Label("Open in Default App", systemImage: "arrow.up.forward.app") }
                                 }
                                 if let reveal = actions.reveal {
                                     Button { reveal(path) } label: { Label("Show in Finder", systemImage: "folder") }
@@ -681,6 +699,7 @@ struct RoomMessageRow: View {
                         }
                         .labelStyle(.titleAndIcon)
                     }
+                    .modifier(OptionalFileDrag(enabled: draggable) { actions.dragProvider?(path) ?? NSItemProvider() })
                 }
             }
         }
@@ -1417,6 +1436,20 @@ struct RoomFailedBox: View {
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous).fill(Color.failed.opacity(0.12)))
+    }
+}
+
+/// Conditionally attaches `.onDrag` so remote uncached files do not start empty drags (#5626, #5630).
+struct OptionalFileDrag: ViewModifier {
+    let enabled: Bool
+    let provider: () -> NSItemProvider
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onDrag(provider)
+        } else {
+            content
+        }
     }
 }
 

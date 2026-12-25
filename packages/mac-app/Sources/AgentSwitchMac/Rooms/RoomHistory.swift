@@ -191,6 +191,27 @@ struct RoomPictureViewer: View {
                 .clipShape(RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous))
                 .shadow(color: .black.opacity(0.4), radius: 18, y: 6)
                 .onTapGesture {}   // a click on the picture keeps it open
+                .contextMenu {
+                    Group {
+                        Button { model.copyImage(at: path, fallback: image) } label: { Label("Copy Image", systemImage: "photo.on.rectangle") }
+                        Button { model.saveAs(file: path) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
+                        Divider()
+                        if model.onThisMac {
+                            Button { model.openWorkspaceFile(URL(fileURLWithPath: path)) } label: { Label("Open in Default App", systemImage: "arrow.up.forward.app") }
+                            Button { model.reveal(path) } label: { Label("Show in Finder", systemImage: "folder") }
+                        } else {
+                            Button { model.fetch(file: path, as: .download) } label: { Label("Download", systemImage: "arrow.down.circle") }
+                            Button { model.fetch(file: path, as: .open) } label: { Label("Download and Open", systemImage: "arrow.down.doc") }
+                        }
+                        Divider()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(path, forType: .string)
+                        } label: { Label("Copy Path", systemImage: "doc.on.doc") }
+                    }
+                    .labelStyle(.titleAndIcon)
+                }
+                .onDrag { model.dragProvider(for: path, fallbackImage: image) ?? NSItemProvider() }
         } else {
             Text(!model.onThisMac || FileManager.default.fileExists(atPath: path) ? "正在取这张图…" : "图片不在了：\((path as NSString).lastPathComponent)")
                 .font(.system(size: 13)).foregroundStyle(.white.opacity(0.8))

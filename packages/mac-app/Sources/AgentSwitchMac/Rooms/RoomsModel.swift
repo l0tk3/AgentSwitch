@@ -1373,14 +1373,160 @@ final class RoomsModel {
     /// What a file of a room on another node is fetched for (user #255, #258: 点开就下载; #5505: standalone Download).
     enum Fetch { case open, download, preview, saveAs }
 
-    /// Testable hooks for `.open`/`.download` caching, Downloads target folder, Finder highlight, stack bounce, and opening files (#5248, #5505).
+    /// Testable hooks for `.open`/`.download` caching, Downloads target folder, Finder highlight, stack bounce, Save As panel, and opening files (#5248, #5505, #5626).
     @ObservationIgnored var openFileCache: RoomOpenFileCache = .shared
+    /// Incremented whenever a remote attachment is cached locally so SwiftUI views and `RoomTable` activate `.onDrag` (#5626, #5630).
+    private(set) var cachedFilesStamp = 0
     @ObservationIgnored var openDownloadsFolder: () -> URL = {
         FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser
     }
     @ObservationIgnored var openWorkspaceFile: (URL) -> Void = { NSWorkspace.shared.open($0) }
     @ObservationIgnored var revealWorkspaceFile: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
     @ObservationIgnored var notifyDownloadFinished: (URL) -> Void = { FilesDownloadProgress.bounce($0) }
+    @ObservationIgnored var pickSaveDestination: ((String) -> URL?)?
+
+    private func wantedRoomPath(_ path: String) -> String {
+        if let folder = room?.folder, path.hasPrefix(folder + "/") {
+            return String(path.dropFirst(folder.count + 1))
+        }
+        return path
+    }
+
+    private func askSaveDestination(name: String) -> URL? {
+        if let pick = pickSaveDestination { return pick(name) }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = name
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    /// Returns an on-disk URL for a room attachment when available: the local file on this Mac, or the locally
+    /// cached download for a remote room (#5626, #5630).
+    func cachedLocalURL(for path: String) -> URL? {
+        if onThisMac {
+            let url = URL(fileURLWithPath: path)
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        }
+        guard let id = selected else { return nil }
+        let key = RoomOpenFileCache.Key(nodeId: nodeId ?? "", roomId: id, path: wantedRoomPath(path))
+        return openFileCache.existingURL(for: key)
+    }
+
+    /// Non-triggering lookup for a picture already available locally or loaded in memory (#5626).
+    func loadedPicture(for path: String) -> NSImage? {
+        guard RoomPictures.isPicture(path) else { return nil }
+        if onThisMac { return NSImage(contentsOfFile: path) }
+        guard let id = selected else { return nil }
+        let key = "\(id)|\(path)"
+        return largePictures[key] ?? pictures[key]
+    }
+
+    /// Whether `path` currently has a local file, cached download, or loaded image ready to drag out (#5626, #5630).
+    func canDragFile(_ path: String) -> Bool {
+        if onThisMac { return FileManager.default.fileExists(atPath: path) }
+        _ = cachedFilesStamp
+        if cachedLocalURL(for: path) != nil { return true }
+        return loadedPicture(for: path) != nil
+    }
+
+    /// Builds an `NSItemProvider` for dragging a room image or file attachment out to Finder or other apps (#5626, #5630).
+    /// Prefers a real local/cached file URL; falls back to an already-loaded `NSImage` + `public.png` for remote images.
+    func dragProvider(for path: String, fallbackImage: NSImage? = nil) -> NSItemProvider? {
+        if let url = cachedLocalURL(for: path) {
+            let provider = NSItemProvider(contentsOf: url) ?? NSItemProvider()
+            if !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.registerObject(url as NSURL, visibility: .all)
+            }
+            return provider
+        }
+        guard RoomPictures.isPicture(path), let image = fallbackImage ?? loadedPicture(for: path) else { return nil }
+        let provider = NSItemProvider()
+        let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        provider.suggestedName = stem.isEmpty ? "image" : stem
+        if let png = Self.pngData(from: image) {
+            provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
+                completion(png, nil)
+                return nil
+            }
+        }
+        provider.registerObject(image, visibility: .all)
+        return provider
+    }
+
+    /// Copies a room picture to the clipboard as PNG + TIFF (#5626).
+    @discardableResult
+    func copyImage(at path: String, fallback: NSImage? = nil, to board: NSPasteboard = .general) -> Bool {
+        let image: NSImage?
+        let rawPNG: Data?
+        if let url = cachedLocalURL(for: path), let loaded = NSImage(contentsOf: url) {
+            image = loaded
+            rawPNG = url.pathExtension.lowercased() == "png" ? (try? Data(contentsOf: url)) : nil
+        } else {
+            image = fallback ?? loadedPicture(for: path)
+            rawPNG = nil
+        }
+        guard let image else {
+            problem = onThisMac ? "图片不在了：\(path)" : "图片还没加载完"
+            return false
+        }
+        let item = NSPasteboardItem()
+        if let png = rawPNG ?? Self.pngData(from: image) {
+            item.setData(png, forType: .png)
+        }
+        if let tiff = image.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+        }
+        guard !item.types.isEmpty else {
+            problem = "图片没能复制"
+            return false
+        }
+        board.clearContents()
+        board.writeObjects([item])
+        return true
+    }
+
+    /// Saves a copy of a room attachment to a user-chosen location on both local and remote nodes (#5626).
+    func saveAs(file path: String) {
+        guard onThisMac else {
+            fetch(file: path, as: .saveAs)
+            return
+        }
+        let source = URL(fileURLWithPath: path)
+        let name = source.lastPathComponent
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: source.path) else {
+            problem = "文件不在了：\(path)"
+            return
+        }
+        guard let destination = askSaveDestination(name: name) else { return }
+        if source.resolvingSymlinksInPath().standardizedFileURL == destination.resolvingSymlinksInPath().standardizedFileURL {
+            revealWorkspaceFile(destination)
+            return
+        }
+        do {
+            if fm.fileExists(atPath: destination.path) {
+                let stage = destination.deletingLastPathComponent()
+                    .appendingPathComponent(".\(destination.lastPathComponent).agentswitch-\(UUID().uuidString)")
+                defer { try? fm.removeItem(at: stage) }
+                try fm.copyItem(at: source, to: stage)
+                _ = try fm.replaceItemAt(destination, withItemAt: stage)
+            } else {
+                try fm.copyItem(at: source, to: destination)
+            }
+            revealWorkspaceFile(destination)
+        } catch {
+            problem = "\(name) 没能保存：\(error.localizedDescription)"
+        }
+    }
+
+    private static func pngData(from image: NSImage) -> Data? {
+        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            if let png = rep.representation(using: .png, properties: [:]) { return png }
+        }
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
 
     /// A file of a room on another node: fetched from there (the folder's own by its place in it, any other a message
     /// came with by its whole path). `open`: into Downloads and opened in its app; `download`: into Downloads,
@@ -1390,8 +1536,7 @@ final class RoomsModel {
     func fetch(file path: String, as how: Fetch) {
         guard let id = selected else { return }
         let name = (path as NSString).lastPathComponent
-        let wanted: String
-        if let folder = room?.folder, path.hasPrefix(folder + "/") { wanted = String(path.dropFirst(folder.count + 1)) } else { wanted = path }
+        let wanted = wantedRoomPath(path)
         // A Markdown file shown as it reads: its start, as large as is shown, not the whole of it (review #1800).
         if how == .preview, MarkdownFile.named(name) { return fetchMarkdown(wanted, path: path, name: name, in: id) }
         let node = nodeId
@@ -1416,6 +1561,7 @@ final class RoomsModel {
                     try data.write(to: target)
                     try? DispatchQuarantine.mark(target)
                     openFileCache.store(target, for: key)
+                    cachedFilesStamp += 1
                     if how == .download {
                         notifyDownloadFinished(target)
                         revealWorkspaceFile(target)
@@ -1435,9 +1581,7 @@ final class RoomsModel {
         var claim: MacCopyClaim?
         switch how {
         case .saveAs:
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = name
-            guard panel.runModal() == .OK, let url = panel.url else { return }
+            guard let url = askSaveDestination(name: name) else { return }
             target = url
         case .open, .download:
             return
@@ -1596,7 +1740,7 @@ final class RoomsModel {
 
     func reveal(_ path: String) {
         guard onThisMac else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        revealWorkspaceFile(URL(fileURLWithPath: path))
     }
 
     func send() {

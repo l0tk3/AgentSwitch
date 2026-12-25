@@ -211,6 +211,7 @@ struct RoomFilesSheet: View {
                             ForEach(shared.files) { file in
                                 let fullPath = folder.map { $0 + "/" + file.path }
                                 let isMarkdown = MarkdownFile.named(file.path)
+                                let draggable = fullPath.map { model.canDragFile($0) } ?? false
                                 Button { if let fullPath { model.openRoomFile(fullPath) } } label: {
                                     HStack(spacing: 10) {
                                         Text(file.path).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.middle)
@@ -227,20 +228,29 @@ struct RoomFilesSheet: View {
                                             if isMarkdown {
                                                 Button { model.openRoomFile(fullPath) } label: { Label("Preview Markdown", systemImage: "doc.richtext") }
                                             }
+                                            if RoomPictures.isPicture(fullPath), model.onThisMac || model.cachedLocalURL(for: fullPath) != nil || model.loadedPicture(for: fullPath) != nil {
+                                                Button { model.copyImage(at: fullPath) } label: { Label("Copy Image", systemImage: "photo.on.rectangle") }
+                                            }
                                             if model.onThisMac {
                                                 Button { model.openWorkspaceFile(URL(fileURLWithPath: fullPath)) } label: { Label("Open in Default App", systemImage: "arrow.up.forward.app") }
                                                 Button { model.reveal(fullPath) } label: { Label("Show in Finder", systemImage: "folder") }
+                                                Button { model.saveAs(file: fullPath) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
                                             } else {
                                                 Button { model.fetch(file: fullPath, as: .open) } label: { Label("Download and Open", systemImage: "arrow.down.doc") }
                                                 Button { model.fetch(file: fullPath, as: .download) } label: { Label("Download", systemImage: "arrow.down.circle") }
-                                                Button { model.fetch(file: fullPath, as: .saveAs) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
+                                                Button { model.saveAs(file: fullPath) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
                                             }
+                                            Button {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(fullPath, forType: .string)
+                                            } label: { Label("Copy Path", systemImage: "doc.on.doc") }
                                             Divider()
                                         }
                                         Button { model.sheet = nil; model.stagePut(.file, path: file.path) } label: { Label("Put on Stage", systemImage: "rectangle.righthalf.inset.filled") }
                                     }
                                     .labelStyle(.titleAndIcon)
                                 }
+                                .modifier(OptionalFileDrag(enabled: draggable) { fullPath.flatMap { model.dragProvider(for: $0) } ?? NSItemProvider() })
                                 .buttonStyle(.plain)
                                 .help(isMarkdown ? "预览 Markdown" : (model.onThisMac ? "预览" : "点开：下载到「下载」文件夹并打开"))
                                 HairRule(color: Look.line)

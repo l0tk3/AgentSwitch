@@ -1319,7 +1319,14 @@ struct RoomView: View {
         h.combine(row.continues); h.combine(row.answers); h.combine(tight); h.combine(scale); h.combine(look.rawValue); h.combine(holidayTheme.rawValue); h.combine(paletteStamp)
         h.combine(model.openedMessages.contains("\(room.room.id)#\(m.seq)"))
         h.combine(room.receipts(of: m.seq).filter { RoomText.failed($0.receipt) }.count)
-        if !model.onThisMac { h.combine(m.files.filter { model.picture($0) != nil }.count) }
+        if !model.onThisMac {
+            h.combine(m.files.filter { model.picture($0) != nil }.count)
+            let shown = RoomTextFiles.shown(by: m, in: room)
+            if !shown.isEmpty {
+                _ = model.cachedFilesStamp
+                h.combine(shown.filter { model.cachedLocalURL(for: $0) != nil }.count)
+            }
+        }
         // Its topic's foot, come or gone, and the one line it is once closed (user #707: the foot was cut off and the
         // row over it drawn on top, the height kept from before the topic began).
         if m.topic == nil, let info = room.topics[m.seq], info.replies > 0 || info.closed != nil {
