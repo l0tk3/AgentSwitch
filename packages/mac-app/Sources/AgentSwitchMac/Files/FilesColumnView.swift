@@ -332,11 +332,14 @@ private struct FilesCrumb: View {
         .onHover { hovering = $0 }
         .help(level.path == "/" ? "Macintosh HD" : level.path)
         .contextMenu {
-            Button { files.copyPaths([level.path]) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
-            if files.local {
-                Button { files.showInFinder([level.path]) } label: { Label("Show in Finder", systemImage: "folder") }
+            Group {
+                Button { files.copyPaths([level.path]) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
+                if files.local {
+                    Button { files.showInFinder([level.path]) } label: { Label("Show in Finder", systemImage: "folder") }
+                }
+                Button { files.newTerminal(level.path) } label: { Label("New Terminal Here", systemImage: "terminal") }
             }
-            Button { files.newTerminal(level.path) } label: { Label("New Terminal Here", systemImage: "terminal") }
+            .labelStyle(.titleAndIcon)
         }
     }
 }

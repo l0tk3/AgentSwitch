@@ -243,10 +243,22 @@ assemble_keeper() {
 	<string>${short_ver}</string>
 	<key>CFBundleVersion</key>
 	<string>${build_ver}</string>
-	<key>LSBackgroundOnly</key>
+	<key>LSUIElement</key>
 	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>AgentSwitch Keeper runs kept terminal sessions that access projects in your Desktop folder.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>AgentSwitch Keeper runs kept terminal sessions that access projects in your Documents folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>AgentSwitch Keeper runs kept terminal sessions that access files in your Downloads folder.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>AgentSwitch Keeper runs kept terminal sessions that access projects on removable volumes.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>AgentSwitch Keeper runs kept terminal sessions that access projects on network volumes.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>AgentSwitch Keeper runs kept terminal sessions that connect to local development servers and AgentSwitch.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>AgentSwitch</string>
 </dict>

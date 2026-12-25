@@ -304,10 +304,14 @@ final class RoomMessageContextTests: XCTestCase {
         XCTAssertTrue(presentedTitles.contains("Copy"), "got: \(presentedTitles)")
         XCTAssertTrue(presentedTitles.contains("Select"), "got: \(presentedTitles)")
         XCTAssertTrue(presentedTitles.contains("Delete Message…"), "got: \(presentedTitles)")
-        // #5509: Context menu items carry native SF Symbol images.
+        // #5509 & #5537: Context menu items carry native SF Symbol images and set preferredImageVisibility = 1 on macOS 27+.
         for title in ["Reply", "Reply in Topic", "Copy", "Select", "Delete Message…"] {
             let item = try XCTUnwrap(capturedMenu?.items.first(where: { $0.title == title }), "missing \(title)")
             XCTAssertNotNil(item.image, "expected SF Symbol icon on context menu item \(title)")
+            if item.responds(to: NSSelectorFromString("preferredImageVisibility")) {
+                XCTAssertEqual(item.value(forKey: "preferredImageVisibility") as? Int, 1,
+                               "expected NSMenuItemImageVisibilityVisible on macOS 27+ for \(title)")
+            }
         }
 
         // Invoking Reply actually runs the SwiftUI `.contextMenu` action.
@@ -505,6 +509,10 @@ final class RoomMessageContextTests: XCTestCase {
         for title in ["Download and Open", "Quick Look", "Download", "Show in Finder", "Save As…", "Copy Path"] {
             let item = try XCTUnwrap(attachmentMenu?.items.first(where: { $0.title == title }), "missing \(title)")
             XCTAssertNotNil(item.image, "expected SF Symbol icon on attachment menu item \(title)")
+            if item.responds(to: NSSelectorFromString("preferredImageVisibility")) {
+                XCTAssertEqual(item.value(forKey: "preferredImageVisibility") as? Int, 1,
+                               "expected NSMenuItemImageVisibilityVisible on macOS 27+ for \(title)")
+            }
         }
 
         // 2. Multi-select mode (`actions.chosen != nil`): anchor is inactive and unregistered -> passthrough.

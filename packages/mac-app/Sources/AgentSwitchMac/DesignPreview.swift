@@ -37,17 +37,21 @@ enum DesignPreview {
                     exit(0)
                 }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "holdterminals" {
-                    // Settings › General › Terminals: Keep Terminals Running off, on and applied, granted FDA, just turned on, just turned off.
-                    let cases: [(String, Bool, Bool, PtySpawnerService.FullDiskAccessStatus, NSAppearance.Name)] = [
-                        ("off", false, false, .unavailable, .aqua),
-                        ("on", true, true, .denied, .aqua),
-                        ("on-granted", true, true, .granted, .aqua),
-                        ("on-granted-dark", true, true, .granted, .darkAqua),
-                        ("turned-on", false, true, .unavailable, .aqua),
-                        ("turned-off", true, false, .unavailable, .aqua),
+                    // Settings › General › Terminals: Keep Terminals Running off, on, granted/denied folder states, pending.
+                    let mixedFolders: [PtySpawnerService.ProtectedFolder: PtySpawnerService.FolderAccessStatus] = [
+                        .desktop: .granted,
+                        .downloads: .denied,
                     ]
-                    for (name, applied, chosen, fda, appearanceName) in cases {
-                        model.previewHold(applied: applied, chosen: chosen, fda: fda)
+                    let cases: [(String, Bool, Bool, [PtySpawnerService.ProtectedFolder: PtySpawnerService.FolderAccessStatus], NSAppearance.Name)] = [
+                        ("off", false, false, [:], .aqua),
+                        ("on", true, true, [:], .aqua),
+                        ("on-folders", true, true, mixedFolders, .aqua),
+                        ("on-folders-dark", true, true, mixedFolders, .darkAqua),
+                        ("turned-on", false, true, [:], .aqua),
+                        ("turned-off", true, false, [:], .aqua),
+                    ]
+                    for (name, applied, chosen, folders, appearanceName) in cases {
+                        model.previewHold(applied: applied, chosen: chosen, folders: folders)
                         try await renderSettings(.terminals, model: model, appearance: NSAppearance(named: appearanceName), height: 900,
                                                  to: directory.appendingPathComponent("settings-general-hold-\(name).png"))
                     }

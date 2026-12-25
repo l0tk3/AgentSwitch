@@ -218,20 +218,35 @@ struct TerminalsSettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     if model.holdTerminals {
-                        if model.keeperFullDiskAccess == .granted {
-                            HStack(spacing: 6) {
-                                StatusDot(level: .ok)
-                                Text("Full Disk Access granted")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
                         HStack(spacing: 8) {
-                            Button("Full Disk Access…") { model.openFullDiskAccess() }
-                                .disabled(model.openingFullDiskAccess)
-                            Button("Reveal Keeper") { model.revealKeeper() }
+                            ForEach(PtySpawnerService.ProtectedFolder.allCases, id: \.self) { folder in
+                                let status = model.keeperFolderAccess[folder]
+                                let busy = model.requestingKeeperFolders.contains(folder)
+                                Button {
+                                    model.requestKeeperFolderAccess(folder)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if busy {
+                                            if look.isClassic { ProgressView().controlSize(.mini) } else { BrailleSpinner(size: 10) }
+                                        } else if status == .granted {
+                                            StatusDot(level: .ok)
+                                        } else if status == .denied {
+                                            StatusDot(level: .warning)
+                                        }
+                                        Text(folder.label)
+                                    }
+                                }
+                                .disabled(busy)
+                            }
+                            Button("Files & Folders…") { model.openFilesAndFoldersSettings() }
                         }
                         .controlSize(.small)
+                        if model.keeperFolderAccess.values.contains(.denied) {
+                            Text(HoldTerminals.deniedFoldersNote)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             } header: {
@@ -246,11 +261,8 @@ struct TerminalsSettingsView: View {
         .task(id: model.daemonReady) {
             if model.daemonReady { await model.control.loadWorkDir(model.client) }
         }
-        .task(id: model.holdTerminals) {
-            model.refreshKeeperFullDiskAccess()
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if model.holdTerminals { model.refreshKeeperFullDiskAccess() }
+            if model.holdTerminals { model.recheckKnownKeeperFolders() }
         }
     }
 }

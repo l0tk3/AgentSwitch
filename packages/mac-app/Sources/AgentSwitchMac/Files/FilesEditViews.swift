@@ -243,13 +243,16 @@ struct FilesFolderMenu: View {
     let folder: String
 
     var body: some View {
-        Button { files.startNew(folder: false, inside: folder) } label: { Label("New File…", systemImage: "doc.badge.plus") }
-        Button { files.startNew(folder: true, inside: folder) } label: { Label("New Folder…", systemImage: "folder.badge.plus") }
-        Divider()
-        if files.local {
-            Button { files.showInFinder([folder]) } label: { Label("Show in Finder", systemImage: "folder") }
+        Group {
+            Button { files.startNew(folder: false, inside: folder) } label: { Label("New File…", systemImage: "doc.badge.plus") }
+            Button { files.startNew(folder: true, inside: folder) } label: { Label("New Folder…", systemImage: "folder.badge.plus") }
+            Divider()
+            if files.local {
+                Button { files.showInFinder([folder]) } label: { Label("Show in Finder", systemImage: "folder") }
+            }
+            Button { files.copyPaths([folder]) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
+            Button { files.newTerminal(folder) } label: { Label("New Terminal Here", systemImage: "terminal") }
         }
-        Button { files.copyPaths([folder]) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
-        Button { files.newTerminal(folder) } label: { Label("New Terminal Here", systemImage: "terminal") }
+        .labelStyle(.titleAndIcon)
     }
 }

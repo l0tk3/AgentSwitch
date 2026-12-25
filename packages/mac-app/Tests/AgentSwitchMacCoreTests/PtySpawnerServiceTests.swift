@@ -386,12 +386,15 @@ final class PtySpawnerServiceTests: XCTestCase {
         }
     }
 
-    func testPrepareAndProbeFullDiskAccessReloadsOnBundleChangeAndAlwaysRegisters() throws {
-        let root = TestSupport.tempDir("keeper-probe-life")
+    func testRequestFolderAccessReloadsOnBundleChangeAndAlwaysRegisters() throws {
+        let root = TestSupport.tempDir("keeper-folder-life")
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = makePaths(root: root)
         let bundledKeeper = try XCTUnwrap(paths.runtime.keeperApp)
         try writeBundledKeeper(at: bundledKeeper, binaryBody: "#!/bin/sh\necho v1\n")
+
+        XCTAssertEqual(PtySpawnerService.ProtectedFolder.allCases.map(\.label), ["Desktop", "Documents", "Downloads"])
+        XCTAssertEqual(PtySpawnerService.filesAndFoldersURL.absoluteString, "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")
 
         let calls = Box<[String]>([])
         let registered = Box<Int>(0)
@@ -408,36 +411,45 @@ final class PtySpawnerServiceTests: XCTestCase {
         }
         let fakeRegister: PtySpawnerService.BundleRegistrar = { _ in registered.mutate { $0 += 1 } }
 
-        // First run: installs bundle, registers, bootstraps, probes FDA.
-        let s1 = PtySpawnerService.prepareAndProbeFullDiskAccessSync(
-            paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
-            probeSocket: { _ in true }, probeFDA: { _, _ in .denied },
-            pollInterval: 0, waitAttempts: 1, tccCommitDelay: 0
+        // First run: installs bundle, registers, bootstraps, probes Desktop.
+        let s1 = PtySpawnerService.requestFolderAccessSync(
+            .desktop, paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
+            probeSocket: { _ in true }, probeFolder: { folder, _, _ in
+                XCTAssertEqual(folder, .desktop)
+                return .denied
+            },
+            pollInterval: 0, waitAttempts: 1
         )
         XCTAssertEqual(s1, .denied)
         XCTAssertEqual(registered.get(), 1)
         XCTAssertTrue(calls.get().contains(where: { $0.hasPrefix("bootstrap gui/") }))
 
-        // Second run unchanged: still refreshes LaunchServices registration, does not reload launchd.
+        // Second run unchanged: refreshes LaunchServices registration, does not reload launchd.
         calls.set([])
         registered.set(0)
-        let s2 = PtySpawnerService.prepareAndProbeFullDiskAccessSync(
-            paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
-            probeSocket: { _ in true }, probeFDA: { _, _ in .granted },
-            pollInterval: 0, waitAttempts: 1, tccCommitDelay: 0
+        let s2 = PtySpawnerService.requestFolderAccessSync(
+            .documents, paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
+            probeSocket: { _ in true }, probeFolder: { folder, _, _ in
+                XCTAssertEqual(folder, .documents)
+                return .granted
+            },
+            pollInterval: 0, waitAttempts: 1
         )
         XCTAssertEqual(s2, .granted)
-        XCTAssertEqual(registered.get(), 1, "refreshes LSRegisterURL before opening System Settings even when unchanged")
+        XCTAssertEqual(registered.get(), 1, "refreshes LSRegisterURL even when unchanged")
         XCTAssertFalse(calls.get().contains(where: { $0.hasPrefix("bootout") }))
 
         // Third run after bundle update: swaps AND reloads launchd spawner before probing.
         calls.set([])
         registered.set(0)
         try writeBundledKeeper(at: bundledKeeper, binaryBody: "#!/bin/sh\necho v2\n", version: "1.5.45")
-        let s3 = PtySpawnerService.prepareAndProbeFullDiskAccessSync(
-            paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
-            probeSocket: { _ in true }, probeFDA: { _, _ in .granted },
-            pollInterval: 0, waitAttempts: 1, tccCommitDelay: 0
+        let s3 = PtySpawnerService.requestFolderAccessSync(
+            .downloads, paths: paths, uid: geteuid(), executor: fakeExec, register: fakeRegister,
+            probeSocket: { _ in true }, probeFolder: { folder, _, _ in
+                XCTAssertEqual(folder, .downloads)
+                return .granted
+            },
+            pollInterval: 0, waitAttempts: 1
         )
         XCTAssertEqual(s3, .granted)
         XCTAssertEqual(registered.get(), 1)
@@ -449,9 +461,9 @@ final class PtySpawnerServiceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: paths.stableKeeperExecutable.path))
     }
 
-    func testProbeSocketFDARoundTripAndWireFormat() throws {
+    func testProbeSocketFolderRoundTripAndWireFormat() throws {
         // Use a short /tmp path so the test socket always fits sun_path.
-        let sockDir = URL(fileURLWithPath: "/tmp/as-fda-test-\(getpid())-\(UUID().uuidString.prefix(6))")
+        let sockDir = URL(fileURLWithPath: "/tmp/as-fld-test-\(getpid())-\(UUID().uuidString.prefix(6))")
         try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: sockDir) }
         let sockPath = sockDir.appendingPathComponent("s.sock").path
@@ -460,9 +472,9 @@ final class PtySpawnerServiceTests: XCTestCase {
         let expectedToken = try String(contentsOf: tokenFile, encoding: .utf8)
 
         // Unavailable when no socket is listening.
-        XCTAssertEqual(PtySpawnerService.probeSocketFDA(socketPath: sockPath, tokenFile: tokenFile, timeout: 0.5), .unavailable)
+        XCTAssertEqual(PtySpawnerService.probeSocketFolder(.desktop, socketPath: sockPath, tokenFile: tokenFile, timeout: 0.5), .unavailable)
 
-        func runMockRoundTrip(reply: String) throws -> (PtySpawnerService.FullDiskAccessStatus, Data) {
+        func runMockRoundTrip(folder: PtySpawnerService.ProtectedFolder, reply: String) throws -> (PtySpawnerService.FolderAccessStatus, Data) {
             try? FileManager.default.removeItem(atPath: sockPath)
             let lfd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             XCTAssertGreaterThanOrEqual(lfd, 0)
@@ -510,22 +522,27 @@ final class PtySpawnerServiceTests: XCTestCase {
                 _ = replyBytes.withUnsafeBytes { Darwin.write(cfd, $0.baseAddress!, replyBytes.count) }
             }
 
-            let status = PtySpawnerService.probeSocketFDA(socketPath: sockPath, tokenFile: tokenFile, timeout: 2.0)
+            let status = PtySpawnerService.probeSocketFolder(folder, socketPath: sockPath, tokenFile: tokenFile, timeout: 2.0)
             XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
             return (status, received.get())
         }
 
-        let (granted, frame) = try runMockRoundTrip(reply: "fda granted\n")
-        XCTAssertEqual(granted, .granted)
-        let expectedPayload = Data((expectedToken + "\0probe-fda\0").utf8)
-        var expectedLenBE = UInt32(expectedPayload.count).bigEndian
-        let expectedFrame = Data(bytes: &expectedLenBE, count: 4) + expectedPayload
-        XCTAssertEqual(frame, expectedFrame, "wire frame must be u32be + <token>\\0probe-fda\\0")
+        for folder in PtySpawnerService.ProtectedFolder.allCases {
+            let (granted, frame) = try runMockRoundTrip(folder: folder, reply: "folder granted\n")
+            XCTAssertEqual(granted, .granted)
+            let expectedPayload = Data((expectedToken + "\0probe-folder:\(folder.rawValue)\0").utf8)
+            var expectedLenBE = UInt32(expectedPayload.count).bigEndian
+            let expectedFrame = Data(bytes: &expectedLenBE, count: 4) + expectedPayload
+            XCTAssertEqual(frame, expectedFrame, "wire frame must be u32be + <token>\\0probe-folder:\(folder.rawValue)\\0")
+        }
 
-        let (denied, _) = try runMockRoundTrip(reply: "fda denied\n")
+        let (denied, _) = try runMockRoundTrip(folder: .desktop, reply: "folder denied\n")
         XCTAssertEqual(denied, .denied)
 
-        let (badTok, _) = try runMockRoundTrip(reply: "error bad token\n")
+        let (badTok, _) = try runMockRoundTrip(folder: .documents, reply: "error bad token\n")
         XCTAssertEqual(badTok, .unavailable)
+
+        let (unsupported, _) = try runMockRoundTrip(folder: .downloads, reply: "folder unsupported\n")
+        XCTAssertEqual(unsupported, .unavailable)
     }
 }

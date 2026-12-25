@@ -105,8 +105,10 @@ public enum HoldTerminals {
 
     /// Under the switch when Keep Terminals Running is off (#5512).
     public static let summaryNote = "Keeps terminals running across restarts, updates, and quits"
-    /// Under the switch when Keep Terminals Running is turned on (#5471, #5496, #5512).
-    public static let backgroundServiceNote = "Keeps terminals running across restarts, updates, and quits. Enable AgentSwitch Keeper in Full Disk Access for Desktop, Documents, or Downloads"
+    /// Under the switch when Keep Terminals Running is turned on (#5471, #5496, #5546).
+    public static let backgroundServiceNote = "Keeps terminals running across restarts, updates, and quits. Protected folders ask once when used, or pre-authorize below for remote access"
+    /// Shown when one or more pre-authorized protected folders were denied (#5546).
+    public static let deniedFoldersNote = "Denied folders can be re-enabled for AgentSwitch Keeper in Files & Folders…"
 
     /// Under the switch while what was chosen is not what the service runs with.
     public static func pendingNote(applied: Bool, chosen: Bool, running: Bool) -> String? {

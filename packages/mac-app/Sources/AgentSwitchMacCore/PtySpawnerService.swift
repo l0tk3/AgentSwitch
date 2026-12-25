@@ -23,9 +23,23 @@ public enum PtySpawnerService {
     public static let socketEnvironmentKey = "AGENTSWITCH_PTY_SPAWNER"
     public static let tokenFileEnvironmentKey = "AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE"
     public static let maxSocketPathBytes = 100
-    public static let fullDiskAccessURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+    public static let filesAndFoldersURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
 
-    public enum FullDiskAccessStatus: Sendable, Equatable {
+    public enum ProtectedFolder: String, CaseIterable, Sendable, Equatable, Hashable {
+        case desktop
+        case documents
+        case downloads
+
+        public var label: String {
+            switch self {
+            case .desktop: return "Desktop"
+            case .documents: return "Documents"
+            case .downloads: return "Downloads"
+            }
+        }
+    }
+
+    public enum FolderAccessStatus: Sendable, Equatable {
         case granted
         case denied
         case unavailable
@@ -470,10 +484,11 @@ public enum PtySpawnerService {
         }
     }
 
-    /// Sends an authenticated `probe-fda` frame (`u32be + <token>\0probe-fda\0`) to the running spawner so
-    /// `tccd` checks and (if denied) registers `AgentSwitch Keeper` in System Settings › Full Disk Access (#5496).
-    public static func probeSocketFDA(socketPath: String, tokenFile: URL, uid: uid_t = geteuid(),
-                                      timeout: TimeInterval = 3.0) -> FullDiskAccessStatus {
+    /// Sends an authenticated `probe-folder:<name>` frame (`u32be + <token>\0probe-folder:<name>\0`) to the
+    /// running spawner so macOS presents the least-privilege Files & Folders consent dialog for `AgentSwitch Keeper`
+    /// (or returns the recorded decision immediately) (#5546).
+    public static func probeSocketFolder(_ folder: ProtectedFolder, socketPath: String, tokenFile: URL,
+                                         uid: uid_t = geteuid(), timeout: TimeInterval = 60.0) -> FolderAccessStatus {
         guard let token = readTokenBytes(at: tokenFile, uid: uid) else { return .unavailable }
         var st = stat()
         guard lstat(socketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK else { return .unavailable }
@@ -512,12 +527,13 @@ public enum PtySpawnerService {
             guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) == 0, soErr == 0 else { return .unavailable }
         }
 
-        // Wire frame: 4-byte big-endian payload length + `<token>\0probe-fda\0`.
+        // Wire frame: 4-byte big-endian payload length + `<token>\0probe-folder:<name>\0`.
+        let command = "probe-folder:\(folder.rawValue)"
         var payload = [UInt8]()
-        payload.reserveCapacity(token.count + 11)
+        payload.reserveCapacity(token.count + command.utf8.count + 2)
         payload.append(contentsOf: token)
         payload.append(0)
-        payload.append(contentsOf: "probe-fda".utf8)
+        payload.append(contentsOf: command.utf8)
         payload.append(0)
         var lengthBE = UInt32(payload.count).bigEndian
         var frame = withUnsafeBytes(of: &lengthBE) { Array($0) }
@@ -562,8 +578,8 @@ public enum PtySpawnerService {
         }
         let line = String(decoding: lineBytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         switch line {
-        case "fda granted": return .granted
-        case "fda denied": return .denied
+        case "folder granted": return .granted
+        case "folder denied": return .denied
         default: return .unavailable
         }
     }
@@ -627,45 +643,46 @@ public enum PtySpawnerService {
         }
     }
 
-    /// Passively checks Full Disk Access over the already-running spawner socket without starting `launchd` (#5496).
-    public static func checkFullDiskAccess(paths: AppPaths, uid: uid_t = geteuid()) async -> FullDiskAccessStatus {
-        await runSerialized {
+    /// Passively re-checks access for a folder the user ALREADY probed in this session (never starts `launchd`
+    /// and never called for untouched folders, so no unsolicited permission dialogs appear) (#5546).
+    public static func recheckKnownFolderAccess(_ folder: ProtectedFolder, paths: AppPaths, uid: uid_t = geteuid()) async -> FolderAccessStatus {
+        await Task.detached(priority: .utility) {
             let sock = socketPath(paths: paths, uid: uid)
             guard canConnect(socketPath: sock) else { return .unavailable }
-            return probeSocketFDA(socketPath: sock, tokenFile: paths.ptySpawnerTokenFile, uid: uid)
-        }
+            return probeSocketFolder(folder, socketPath: sock, tokenFile: paths.ptySpawnerTokenFile, uid: uid, timeout: 3.0)
+        }.value
     }
 
-    /// Syncs & registers `AgentSwitch Keeper.app`, ensures the `launchd` spawner is running, probes Full Disk Access
-    /// over the authenticated socket so macOS TCC records `com.agentswitch.keeper`, and waits briefly on `.denied`
-    /// for `tccd` to commit `TCC.db` before System Settings opens (#5496).
-    public static func prepareAndProbeFullDiskAccess(paths: AppPaths, uid: uid_t = geteuid()) async -> FullDiskAccessStatus {
-        await runSerialized {
-            prepareAndProbeFullDiskAccessSync(paths: paths, uid: uid)
+    /// Ensures `AgentSwitch Keeper.app` is synced, registered, and running under `launchd` on the serialized queue,
+    /// then probes the requested protected folder **off the serialized queue** with a 60s timeout so other spawner
+    /// lifecycle operations or folder requests are never blocked while the user responds to macOS's consent dialog (#5546).
+    public static func requestFolderAccess(_ folder: ProtectedFolder, paths: AppPaths, uid: uid_t = geteuid()) async -> FolderAccessStatus {
+        guard let endpoint = await runSerialized({
+            ensureRunningSync(paths: paths, uid: uid, forceRegister: true)
+        }) else {
+            return .unavailable
         }
+        return await Task.detached(priority: .userInitiated) {
+            probeSocketFolder(folder, socketPath: endpoint.socket, tokenFile: URL(fileURLWithPath: endpoint.tokenFile), uid: uid, timeout: 60.0)
+        }.value
     }
 
-    public static func prepareAndProbeFullDiskAccessSync(paths: AppPaths, uid: uid_t = geteuid(),
-                                                         executor: CommandExecutor? = nil,
-                                                         register: BundleRegistrar? = nil,
-                                                         probeSocket: ((String) -> Bool)? = nil,
-                                                         probeFDA: ((String, URL) -> FullDiskAccessStatus)? = nil,
-                                                         pollInterval: TimeInterval = 0.05,
-                                                         waitAttempts: Int = 30,
-                                                         tccCommitDelay: TimeInterval = 0.15) -> FullDiskAccessStatus {
+    public static func requestFolderAccessSync(_ folder: ProtectedFolder, paths: AppPaths, uid: uid_t = geteuid(),
+                                               executor: CommandExecutor? = nil,
+                                               register: BundleRegistrar? = nil,
+                                               probeSocket: ((String) -> Bool)? = nil,
+                                               probeFolder: ((ProtectedFolder, String, URL) -> FolderAccessStatus)? = nil,
+                                               pollInterval: TimeInterval = 0.05,
+                                               waitAttempts: Int = 30) -> FolderAccessStatus {
         guard let endpoint = ensureRunningSync(paths: paths, uid: uid, executor: executor, register: register,
                                                forceRegister: true, probeSocket: probeSocket,
                                                pollInterval: pollInterval, waitAttempts: waitAttempts) else {
             return .unavailable
         }
-        let fdaCheck = probeFDA ?? { sock, token in
-            probeSocketFDA(socketPath: sock, tokenFile: token, uid: uid)
+        let check = probeFolder ?? { f, sock, token in
+            probeSocketFolder(f, socketPath: sock, tokenFile: token, uid: uid, timeout: 60.0)
         }
-        let status = fdaCheck(endpoint.socket, URL(fileURLWithPath: endpoint.tokenFile))
-        if status == .denied && tccCommitDelay > 0 {
-            Thread.sleep(forTimeInterval: tccCommitDelay)
-        }
-        return status
+        return check(folder, endpoint.socket, URL(fileURLWithPath: endpoint.tokenFile))
     }
 
     /// Ensures the `pty-spawner` LaunchAgent is synced, bootstrapped, and listening.

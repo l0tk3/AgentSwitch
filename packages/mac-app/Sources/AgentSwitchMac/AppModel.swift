@@ -24,10 +24,10 @@ final class AppModel {
     /// Whether the running service was started holding its terminals (`AGENTSWITCH_HOLD_TERMINALS=1`): what a restart,
     /// an update or a quit does to them now.
     private(set) var holdApplied = false
-    /// Live Full Disk Access status of `AgentSwitch Keeper` (#5496).
-    private(set) var keeperFullDiskAccess: PtySpawnerService.FullDiskAccessStatus = .unavailable
-    /// Guard while preparing `AgentSwitch Keeper` and opening System Settings › Full Disk Access.
-    private(set) var openingFullDiskAccess = false
+    /// Per-folder Files & Folders status probed by the user in this session for `AgentSwitch Keeper` (#5546).
+    private(set) var keeperFolderAccess: [PtySpawnerService.ProtectedFolder: PtySpawnerService.FolderAccessStatus] = [:]
+    /// Folders currently awaiting an interactive macOS Files & Folders consent probe (#5546).
+    private(set) var requestingKeeperFolders: Set<PtySpawnerService.ProtectedFolder> = []
     let baseEnvironment: [String: String]
 
     // MARK: runtime state
@@ -37,10 +37,11 @@ final class AppModel {
     #if DEBUG
     /// A preview (`-designPreviewOnly holdterminals`): Keep Terminals Running as chosen and as the service runs it, kept
     /// in memory only.
-    func previewHold(applied: Bool, chosen: Bool, fda: PtySpawnerService.FullDiskAccessStatus = .unavailable) {
+    func previewHold(applied: Bool, chosen: Bool, folders: [PtySpawnerService.ProtectedFolder: PtySpawnerService.FolderAccessStatus] = [:]) {
         holdApplied = applied
         holdTerminals = chosen
-        keeperFullDiskAccess = fda
+        keeperFolderAccess = folders
+        requestingKeeperFolders = []
     }
     /// A probe: a service this app does not supervise is up (the probe's `-localPort`).
     func probeServiceUp() { daemonReady = true }
@@ -323,61 +324,58 @@ final class AppModel {
         if on {
             Task.detached { _ = await PtySpawnerService.prepareRevealTarget(paths: homePaths) }
         } else {
-            keeperFullDiskAccess = .unavailable
+            keeperFolderAccess.removeAll()
+            requestingKeeperFolders.removeAll()
             if !holdApplied && PtySpawnerService.plistExists(paths: homePaths) {
                 Task.detached { await PtySpawnerService.stopAndRemove(paths: homePaths) }
             }
         }
     }
 
-    /// Prepares `AgentSwitch Keeper.app`, triggers a TCC probe via `launchd` so macOS auto-populates it in
-    /// System Settings › Full Disk Access, and opens that settings pane (#5496).
-    func openFullDiskAccess() {
-        guard !isDemo, !openingFullDiskAccess else { return }
-        openingFullDiskAccess = true
+    /// Manually pre-authorizes a protected folder (`Desktop` / `Documents` / `Downloads`) for `AgentSwitch Keeper`
+    /// via `launchd` `probe-folder:<name>`, falling back to `--probe-folder` if the spawner is unavailable (#5546).
+    func requestKeeperFolderAccess(_ folder: PtySpawnerService.ProtectedFolder) {
+        guard !isDemo, holdTerminals, !requestingKeeperFolders.contains(folder) else { return }
+        requestingKeeperFolders.insert(folder)
         let homePaths = paths
         Task {
-            defer { openingFullDiskAccess = false }
-            let status = await PtySpawnerService.prepareAndProbeFullDiskAccess(paths: homePaths)
+            defer { requestingKeeperFolders.remove(folder) }
+            let status = await PtySpawnerService.requestFolderAccess(folder, paths: homePaths)
             if status == .unavailable, FileManager.default.fileExists(atPath: homePaths.stableKeeperApp.path) {
                 let openConfig = NSWorkspace.OpenConfiguration()
-                openConfig.arguments = ["--probe-fda"]
+                openConfig.arguments = ["--probe-folder", folder.rawValue]
                 openConfig.activates = false
                 openConfig.createsNewApplicationInstance = true
                 _ = try? await NSWorkspace.shared.openApplication(at: homePaths.stableKeeperApp, configuration: openConfig)
-                try? await Task.sleep(for: .milliseconds(250))
             }
-            keeperFullDiskAccess = status
-            NSWorkspace.shared.open(PtySpawnerService.fullDiskAccessURL)
+            guard holdTerminals else { return }
+            if status != .unavailable {
+                keeperFolderAccess[folder] = status
+            }
         }
     }
 
-    /// Passively checks `AgentSwitch Keeper`'s Full Disk Access status without starting `launchd` (#5496).
-    func refreshKeeperFullDiskAccess() {
-        guard !isDemo else { return }
-        guard holdTerminals else {
-            keeperFullDiskAccess = .unavailable
-            return
-        }
+    /// Re-checks ONLY folders the user has already probed in this session (never triggers unsolicited prompts) (#5546).
+    func recheckKnownKeeperFolders() {
+        guard !isDemo, holdTerminals else { return }
+        let known = Array(keeperFolderAccess.keys)
+        guard !known.isEmpty else { return }
         let homePaths = paths
         Task {
-            let status = await PtySpawnerService.checkFullDiskAccess(paths: homePaths)
-            guard holdTerminals else { keeperFullDiskAccess = .unavailable; return }
-            keeperFullDiskAccess = status
+            for folder in known {
+                guard holdTerminals else { return }
+                let status = await PtySpawnerService.recheckKnownFolderAccess(folder, paths: homePaths)
+                guard holdTerminals else { return }
+                if status != .unavailable {
+                    keeperFolderAccess[folder] = status
+                }
+            }
         }
     }
 
-    /// Ensures `<home>/bin/AgentSwitch Keeper.app` (or fallback `pty-hold`) exists and reveals it in Finder (#5496).
-    func revealKeeper() {
-        guard !isDemo else { return }
-        let homePaths = paths
-        Task {
-            if let target = await PtySpawnerService.prepareRevealTarget(paths: homePaths) {
-                NSWorkspace.shared.activateFileViewerSelecting([target])
-            } else {
-                errorMessage = "\(shortPath(PtySpawnerService.revealTargetURL(paths: homePaths))) is not available"
-            }
-        }
+    /// Opens System Settings › Privacy & Security › Files & Folders (#5546).
+    func openFilesAndFoldersSettings() {
+        NSWorkspace.shared.open(PtySpawnerService.filesAndFoldersURL)
     }
 
     private func daemonChanged(_ s: SupervisorState) {

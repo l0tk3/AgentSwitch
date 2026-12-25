@@ -26,7 +26,7 @@ struct FilesList: View {
                         .frame(maxWidth: .infinity, minHeight: 200, alignment: .topLeading)
                         // The list's empty part: the shown folder's own menu (files-v0 §12.2).
                         .contentShape(Rectangle())
-                        .contextMenu { FilesFolderMenu(files: files, folder: root) }
+                        .contextMenu { FilesFolderMenu(files: files, folder: root).labelStyle(.titleAndIcon) }
                 }
                 .scrollIndicators(.automatic)
             }
@@ -120,7 +120,7 @@ extension View {
     /// A row's drag (this Mac's files: as Finder's, onto a pane or anywhere) and its right click.
     @ViewBuilder
     func filesRow(_ files: FilesColumn, _ path: String, entry: FileEntry) -> some View {
-        let base = contentShape(Rectangle()).contextMenu { FilesRowMenu(files: files, path: path, entry: entry) }
+        let base = contentShape(Rectangle()).contextMenu { FilesRowMenu(files: files, path: path, entry: entry).labelStyle(.titleAndIcon) }
         if files.local, !entry.locked {
             base.onDrag { NSItemProvider(contentsOf: URL(fileURLWithPath: path)) ?? NSItemProvider() }
         } else {
@@ -140,51 +140,54 @@ private struct FilesRowMenu: View {
     var body: some View {
         let paths = files.selection.contains(path) ? files.selection : [path]
         if !entry.locked {
-            let isMarkdown = FilesColumn.markdown(entry)
-            if files.target() != nil {
-                Button { files.addToReply(paths) } label: { Label("Add to Reply", systemImage: "paperclip") }
-            }
-            if isMarkdown {
-                Button { files.previewMarkdown(path) } label: { Label("Preview Markdown", systemImage: "doc.richtext") }
-                Button { paths.forEach(files.openExternally) } label: {
-                    Label(files.local ? "Open in Default App" : "Download and Open", systemImage: files.local ? "arrow.up.forward.app" : "arrow.down.doc")
+            Group {
+                let isMarkdown = FilesColumn.markdown(entry)
+                if files.target() != nil {
+                    Button { files.addToReply(paths) } label: { Label("Add to Reply", systemImage: "paperclip") }
                 }
-            } else {
-                if !entry.isFolder {
-                    Button { files.select(path, classic: false); files.toggleQuickLook() } label: { Label("Quick Look", systemImage: "eye") }
+                if isMarkdown {
+                    Button { files.previewMarkdown(path) } label: { Label("Preview Markdown", systemImage: "doc.richtext") }
+                    Button { paths.forEach(files.openExternally) } label: {
+                        Label(files.local ? "Open in Default App" : "Download and Open", systemImage: files.local ? "arrow.up.forward.app" : "arrow.down.doc")
+                    }
+                } else {
+                    if !entry.isFolder {
+                        Button { files.select(path, classic: false); files.toggleQuickLook() } label: { Label("Quick Look", systemImage: "eye") }
+                    }
+                    Button { paths.forEach(files.open) } label: { Label("Open", systemImage: entry.isFolder ? "folder" : "arrow.up.forward.app") }
                 }
-                Button { paths.forEach(files.open) } label: { Label("Open", systemImage: entry.isFolder ? "folder" : "arrow.up.forward.app") }
-            }
-            if entry.isFolder {
+                if entry.isFolder {
+                    Divider()
+                    Button { files.startNew(folder: false, inside: path) } label: { Label("New File…", systemImage: "doc.badge.plus") }
+                    Button { files.startNew(folder: true, inside: path) } label: { Label("New Folder…", systemImage: "folder.badge.plus") }
+                }
                 Divider()
-                Button { files.startNew(folder: false, inside: path) } label: { Label("New File…", systemImage: "doc.badge.plus") }
-                Button { files.startNew(folder: true, inside: path) } label: { Label("New Folder…", systemImage: "folder.badge.plus") }
-            }
-            Divider()
-            if files.local {
-                Button { files.showInFinder(paths) } label: { Label("Show in Finder", systemImage: "folder") }
-            }
-            // Another node's file onto this Mac (docs/files-v0.md §13); this Mac's are here already.
-            if !files.local, !entry.isFolder {
-                Button { files.download(paths) } label: { Label("Download", systemImage: "arrow.down.circle") }
-                if paths.count == 1 {
-                    Button { files.saveAs(path) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
+                if files.local {
+                    Button { files.showInFinder(paths) } label: { Label("Show in Finder", systemImage: "folder") }
+                }
+                // Another node's file onto this Mac (docs/files-v0.md §13); this Mac's are here already.
+                if !files.local, !entry.isFolder {
+                    Button { files.download(paths) } label: { Label("Download", systemImage: "arrow.down.circle") }
+                    if paths.count == 1 {
+                        Button { files.saveAs(path) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
+                    }
+                }
+                Button { files.copyPaths(paths) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
+                if files.relativeAvailable(paths) {
+                    Button { files.copyPaths(paths, relative: true) } label: { Label("Copy Relative Path", systemImage: "doc.on.clipboard") }
+                }
+                if entry.isFolder {
+                    Button { files.newTerminal(entry.kind == .link ? entry.link?.target ?? path : path) } label: { Label("New Terminal Here", systemImage: "terminal") }
+                }
+                if paths.allSatisfy({ files.entry($0)?.changeable ?? false }) {
+                    Divider()
+                    if paths.count == 1 {
+                        Button { files.startRename(path) } label: { Label("Rename…", systemImage: "pencil") }
+                    }
+                    Button { files.trash(paths) } label: { Label("Move to Trash", systemImage: "trash") }
                 }
             }
-            Button { files.copyPaths(paths) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
-            if files.relativeAvailable(paths) {
-                Button { files.copyPaths(paths, relative: true) } label: { Label("Copy Relative Path", systemImage: "doc.on.clipboard") }
-            }
-            if entry.isFolder {
-                Button { files.newTerminal(entry.kind == .link ? entry.link?.target ?? path : path) } label: { Label("New Terminal Here", systemImage: "terminal") }
-            }
-            if paths.allSatisfy({ files.entry($0)?.changeable ?? false }) {
-                Divider()
-                if paths.count == 1 {
-                    Button { files.startRename(path) } label: { Label("Rename…", systemImage: "pencil") }
-                }
-                Button { files.trash(paths) } label: { Label("Move to Trash", systemImage: "trash") }
-            }
+            .labelStyle(.titleAndIcon)
         }
     }
 }
@@ -502,7 +505,7 @@ private struct FilesColumns: View {
                 .padding(.vertical, 4)
                 .frame(maxWidth: .infinity, minHeight: 200, alignment: .topLeading)
                 .contentShape(Rectangle())
-                .contextMenu { FilesFolderMenu(files: files, folder: root) }
+                .contextMenu { FilesFolderMenu(files: files, folder: root).labelStyle(.titleAndIcon) }
             }
             .frame(maxWidth: .infinity)
         }
