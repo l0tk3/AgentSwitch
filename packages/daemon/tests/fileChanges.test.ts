@@ -305,4 +305,32 @@ describe("the routes", () => {
     expect(readdirSync(s.d.p("Projects/lumen")).filter((n) => n.includes("agentswitch-part"))).toEqual([]);
     expect(lstatSync(s.d.p("Projects/lumen")).isDirectory()).toBe(true);
   }, 30_000);
+
+  it("allows remote changes inside room-files while keeping room-files itself and sibling $AGENTSWITCH_HOME locked (#5637)", async () => {
+    const d = disk();
+    mkdirSync(d.p(".agentswitch/room-files/r1"), { recursive: true });
+    writeFileSync(d.p(".agentswitch/room-files/r1/note.md"), "hi");
+    const denied: ProtectedPaths = {
+      roots: [d.p(".agentswitch"), d.p(".secret-gate")],
+      exempt: [],
+      readDenied: [d.p(".secret-gate"), d.p(".agentswitch/nodes"), d.p(".agentswitch/local-token")],
+    };
+    const access: FileAccess = {
+      home: d.home, denied, roomFiles: d.p(".agentswitch/room-files"), trash: d.trash,
+      remote: () => ({ on: true, changes: true, scopeOf: () => ({ mode: "home" }) }),
+    };
+    const app = new Hono();
+    mountFileChanges(app, access);
+    const remote = markRemote({}, { deviceId: "mac-remote" });
+    const post = (route: string, body: unknown, asRemote = true) =>
+      app.request(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }, asRemote ? remote : undefined);
+
+    expect((await post("/files/file", { path: d.p(".agentswitch/room-files/r1/new.md") })).status).toBe(201);
+    expect((await post("/files/rename", { path: d.p(".agentswitch/room-files/r1/note.md"), name: "renamed.md" })).status).toBe(200);
+    // Neither remote nor local viewers may rename or trash the room-files root itself, nor create siblings in $AGENTSWITCH_HOME remotely.
+    expect(await (await post("/files/rename", { path: d.p(".agentswitch/room-files"), name: "oops" }, true)).json()).toEqual({ error: "locked" });
+    expect(await (await post("/files/trash", { paths: [d.p(".agentswitch/room-files")] }, true)).json()).toMatchObject({ error: "locked" });
+    expect(await (await post("/files/trash", { paths: [d.p(".agentswitch/room-files")] }, false)).json()).toMatchObject({ error: "locked" });
+    expect(await (await post("/files/file", { path: d.p(".agentswitch/evil.json") }, true)).json()).toEqual({ error: "locked" });
+  });
 });

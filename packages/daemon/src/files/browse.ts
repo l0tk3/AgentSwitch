@@ -19,8 +19,14 @@ export const DEFAULT_SCOPE: FileScope = { mode: "home" };
 /** Folders one device's scope may name. */
 export const MAX_SCOPE_FOLDERS = 32;
 
-/** AgentSwitch's own credential places: the read-denied table (core/protected.ts `ProtectedPaths`). */
-export type DeniedPlaces = { readonly readDenied?: readonly string[] };
+/** AgentSwitch's own credential places: the read-denied table (core/protected.ts `ProtectedPaths`), optional whole
+ *  roots locked for remote viewers (`$AGENTSWITCH_HOME`), and specific subtrees under those roots that remain
+ *  browsable (`room-files/`). `rootExempt` never overrides `readDenied`. */
+export type DeniedPlaces = {
+  readonly readDenied?: readonly string[];
+  readonly lockedRoots?: readonly string[];
+  readonly rootExempt?: readonly string[];
+};
 /** Who asks. `scope` null: this node's own screens (the local listener). */
 export type Viewer = { readonly denied: DeniedPlaces; readonly home: string; readonly scope: FileScope | null };
 
@@ -110,17 +116,33 @@ function errno(err: unknown): Refusal {
   return code === "EACCES" || code === "EPERM" ? "permission" : code === "ENOTDIR" ? "not-folder" : "not-found";
 }
 
-/** `/` and what is right under it, and every folder holding one of AgentSwitch's credential places: what the Files
- *  column never renames or moves (files/change.ts `fixedPlace` is the same rule, with the locked places themselves). */
+/** `/` and what is right under it, and every folder holding one of AgentSwitch's credential places (or an exempt root
+ *  itself, such as `room-files/`): what the Files column never renames or moves (`files/change.ts` `fixedPlace` is the
+ *  same rule, with the locked places themselves). */
 export function holdsFixed(real: string, viewer: Viewer): boolean {
   if (real === "/" || dirname(real) === "/") return true;
-  return (viewer.denied.readDenied ?? []).some((r) => isWithin(canonicalPath(r), real) || isWithin(r, real));
+  const places = [...(viewer.denied.readDenied ?? []), ...(viewer.denied.lockedRoots ?? []), ...(viewer.denied.rootExempt ?? [])];
+  return places.some((r) => isWithin(canonicalPath(r), real) || isWithin(r, real));
 }
 
-/** True when `real` is one of AgentSwitch's credential places or inside one. */
+/** True when `real` is one of AgentSwitch's credential places or inside a locked root outside `rootExempt`. */
 export function isLocked(real: string, viewer: Viewer): boolean {
   const chain = lineage(real);
-  return (viewer.denied.readDenied ?? []).some((r) => isWithin(real, r, chain));
+  if ((viewer.denied.readDenied ?? []).some((r) => isWithin(real, r, chain))) return true;
+  const roots = viewer.denied.lockedRoots ?? [];
+  if (!roots.length) return false;
+  if ((viewer.denied.rootExempt ?? []).some((e) => isWithin(real, e, chain))) return false;
+  return roots.some((r) => isWithin(real, r, chain));
+}
+
+/** True when `p` itself is an exact canonical exempt directory (not a symlink inside a locked parent). */
+function isExemptDir(p: string, real: string, viewer: Viewer): boolean {
+  try { if (lstatSync(p).isSymbolicLink()) return false; } catch { return false; }
+  const id = fileId(real);
+  return (viewer.denied.rootExempt ?? []).some((e) => {
+    const ce = canonicalPath(e);
+    return ce.toLowerCase() === real.toLowerCase() && (id === null || fileId(ce) === id);
+  });
 }
 
 /** The scope's folders as they really are; `null` for all of the disk. */
@@ -155,11 +177,19 @@ export function startOf(viewer: Viewer): string {
 /** The checks every read makes of a path: there, not locked, in the viewer's scope. `leading` lets a folder above the
  *  scope through (its listing is narrowed to the way in). */
 function reach(p: string, viewer: Viewer, leading = false): Result<{ readonly real: string; readonly scoped: boolean }> {
-  // Asked by a name inside a locked place (a link in it pointing out): the place is not walked into for it either.
-  if (p !== "/") { const up = realOf(dirname(p)); if (up.ok && isLocked(up.value, viewer)) return no("locked"); }
   const real = realOf(p);
-  if (!real.ok) return real;
+  if (!real.ok) {
+    // Missing path under a locked parent still reports `locked` so callers get no existence oracle.
+    if (p !== "/") { const up = realOf(dirname(p)); if (up.ok && isLocked(up.value, viewer)) return no("locked"); }
+    return real;
+  }
   if (isLocked(real.value, viewer)) return no("locked");
+  // Asked by a name inside a locked place (a link in it pointing out): the place is not walked into for it either,
+  // except when `p` itself is an exact exempt directory (e.g. `$AGENTSWITCH_HOME/room-files`).
+  if (p !== "/") {
+    const up = realOf(dirname(p));
+    if (up.ok && isLocked(up.value, viewer) && !isExemptDir(p, real.value, viewer)) return no("locked");
+  }
   if (inScope(real.value, viewer)) return ok({ real: real.value, scoped: false });
   if (leading && leadsIn(real.value, viewer)) return ok({ real: real.value, scoped: true });
   return no("scope");
@@ -168,7 +198,7 @@ function reach(p: string, viewer: Viewer, leading = false): Result<{ readonly re
 /** The identities (device and inode) of the locked places that exist: a listed entry is one of them when its own
  *  identity is (a hard link to a locked file too). */
 function lockedIds(viewer: Viewer): ReadonlySet<string> {
-  return new Set((viewer.denied.readDenied ?? []).map(fileId).filter((x): x is string => x !== null));
+  return new Set([...(viewer.denied.readDenied ?? []), ...(viewer.denied.lockedRoots ?? [])].map(fileId).filter((x): x is string => x !== null));
 }
 
 const idOf = (st: Stats): string => `${st.dev}:${st.ino}`;

@@ -720,7 +720,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // The Files column (docs/files-v0.md §7): what of this node's disk its screens and its paired devices may read.
   const thumbnails = new Thumbnails();
   const fileAccess: FileAccess = {
-    home: process.env.HOME ?? homedir(), denied: prot, thumbnails, audit: new FileAudit(join(cfg.home, "files", "audit.jsonl")),
+    home: process.env.HOME ?? homedir(), denied: prot, roomFiles: roomFilesDir, thumbnails, audit: new FileAudit(join(cfg.home, "files", "audit.jsonl")),
     remote: () => { const m = loadMesh(cfg.home); return { on: m.files, changes: m.changes, scopeOf: (id: string) => m.scopes[id] ?? DEFAULT_SCOPE, platformOf: (id: string) => devices.getDevice(id)?.platform }; },
     // A folder a terminal runs in is asked about before it is renamed or moved (docs/files-v0.md §12.2).
     running: () => (terminalHost?.list() ?? []).filter((t) => t.status !== "exited").map((t) => ({ id: t.id, name: t.name, workdir: t.workdir })),

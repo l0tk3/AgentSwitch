@@ -312,4 +312,63 @@ describe("the routes", () => {
     expect(rangeOf("bytes=10-", 10)).toBe("bad");
     expect(rangeOf("bytes=0-1,4-5", 10)).toBe("bad");
   });
+
+  it("lets paired devices browse room-files under locked $AGENTSWITCH_HOME without exposing sibling internal files (#5637)", async () => {
+    const d = disk();
+    mkdirSync(d.p(".agentswitch/room-files/r1"), { recursive: true });
+    writeFileSync(d.p(".agentswitch/room-files/r1/spec.md"), "# spec\n");
+    writeFileSync(d.p(".agentswitch/rooms.db"), "sqlite-secret");
+    writeFileSync(d.p(".agentswitch/other-internal.json"), "{}");
+    symlinkSync(d.p(".agentswitch/rooms.db"), d.p(".agentswitch/room-files/r1/db-link"));
+    symlinkSync(d.p(".agentswitch"), d.p(".agentswitch/room-files/r1/root-link"));
+    symlinkSync(d.p(".agentswitch/room-files"), d.p(".agentswitch/rf-alias"));
+    linkSync(d.p(".agentswitch/local-token"), d.p(".agentswitch/room-files/r1/token-hardlink"));
+    const denied: ProtectedPaths = {
+      roots: [d.p(".agentswitch"), d.p(".secret-gate")],
+      exempt: [d.p(".agentswitch/uploads")],
+      readDenied: [d.p(".secret-gate"), d.p(".agentswitch/nodes"), d.p(".agentswitch/local-token"), d.p(".agentswitch/rooms.db")],
+    };
+    const access: FileAccess = {
+      home: d.home, denied, roomFiles: d.p(".agentswitch/room-files"),
+      remote: () => ({ on: true, scopeOf: () => ({ mode: "home" }) }),
+    };
+    const app = new Hono();
+    mountBrowse(app, access);
+    const remote = markRemote({}, { deviceId: "mac-remote" });
+    const req = (url: string) => app.request(url, {}, remote);
+    const q = (p: string) => encodeURIComponent(p);
+
+    // Room shared folder and room-files root are readable remotely.
+    const r1 = await req(`/files?path=${q(d.p(".agentswitch/room-files/r1"))}`);
+    expect(r1.status).toBe(200);
+    const r1Body = await r1.json() as { entries: { name: string; locked?: true }[] };
+    expect(r1Body.entries.find((e) => e.name === "spec.md")?.locked).toBeUndefined();
+    expect(r1Body.entries.find((e) => e.name === "db-link")?.locked).toBe(true);
+    expect(r1Body.entries.find((e) => e.name === "root-link")?.locked).toBe(true);
+    expect(r1Body.entries.find((e) => e.name === "token-hardlink")?.locked).toBe(true);
+    expect(await (await req(`/files/preview?path=${q(d.p(".agentswitch/room-files/r1/spec.md"))}`)).json()).toMatchObject({ text: "# spec\n" });
+    const rfRoot = await req(`/files?path=${q(d.p(".agentswitch/room-files"))}`);
+    expect(rfRoot.status).toBe(200);
+    expect(((await rfRoot.json()) as { entries: { name: string }[] }).entries.map((e) => e.name)).toEqual(["r1"]);
+    expect(await (await req(`/files/stat?path=${q(d.p(".agentswitch/room-files"))}`)).json()).toMatchObject({ name: "room-files", fixed: true });
+
+    // $AGENTSWITCH_HOME itself, sibling internal files, missing paths inside it, symlink escapes, hard links, and aliases inside locked parent stay locked.
+    for (const locked of [
+      d.p(".agentswitch"),
+      d.p(".agentswitch/rooms.db"),
+      d.p(".agentswitch/other-internal.json"),
+      d.p(".agentswitch/does-not-exist"),
+      d.p(".agentswitch/rf-alias"),
+      d.p(".agentswitch/room-files/r1/db-link"),
+      d.p(".agentswitch/room-files/r1/root-link"),
+      d.p(".agentswitch/room-files/r1/token-hardlink"),
+    ]) {
+      const res = await req(`/files/stat?path=${q(locked)}`);
+      expect(res.status, locked).toBe(403);
+      expect(await res.json(), locked).toEqual({ error: "locked" });
+    }
+    // Listing home still marks .agentswitch locked for remote viewers.
+    const home = await req(`/files?path=${q(d.home)}&hidden=1`);
+    expect(((await home.json()) as { entries: { name: string; locked?: true }[] }).entries.find((e) => e.name === ".agentswitch")?.locked).toBe(true);
+  });
 });

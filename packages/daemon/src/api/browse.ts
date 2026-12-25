@@ -10,8 +10,9 @@ import { appendFileSync, createReadStream, mkdirSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { Readable } from "node:stream";
 import { remoteCaller } from "../core/caller.js";
+import { canonicalPath } from "../core/paths.js";
 import type { ProtectedPaths } from "../core/protected.js";
-import { askedPath, details, listLevel, readable, startOf, textPreview, type FileScope, type Refusal, type Viewer } from "../files/browse.js";
+import { askedPath, details, listLevel, readable, startOf, textPreview, type DeniedPlaces, type FileScope, type Refusal, type Viewer } from "../files/browse.js";
 import { contentType } from "../files/names.js";
 import type { Running, Trasher } from "../files/change.js";
 import type { Thumbnails } from "../files/thumbnails.js";
@@ -29,6 +30,9 @@ export type FileAccess = {
   readonly home: string;
   /** AgentSwitch's own credential places: the read-denied table (core/protected.ts). */
   readonly denied: ProtectedPaths;
+  /** Shared room-files root (`$AGENTSWITCH_HOME/room-files`), exempted from the remote `roots` lock so paired devices
+   *  can open a room's shared folder in Files without exposing sibling internal files (#5637). */
+  readonly roomFiles?: string;
   /** Whether paired devices may read files here now, may change them (absent: may), each one's scope, and what kind
    *  of device each is (its platform as it paired; absent or unknown: taken for a phone). */
   readonly remote: () => { readonly on: boolean; readonly changes?: boolean; readonly scopeOf: (deviceId: string) => FileScope; readonly platformOf?: (deviceId: string) => string | undefined };
@@ -53,13 +57,16 @@ export class FileAudit {
 
 /** Who asks, as `files/browse.ts` takes it; "files-off" when it is a paired device and they may not read files.
  *  Paired devices are locked out of all `roots` (`$AGENTSWITCH_HOME`, gate home, daemon config) in addition to
- *  `readDenied` so no internal database or config file can be read or overwritten remotely (#5237 H-3). */
+ *  `readDenied` so no internal database or config file can be read or overwritten remotely (#5237 H-3), while
+ *  exempting `roomFiles` (`$AGENTSWITCH_HOME/room-files`) so room shared folders remain browsable (#5637). */
 export function viewerFor(access: FileAccess, env: unknown): Viewer | "files-off" {
   const caller = remoteCaller(env);
-  if (!caller) return { denied: access.denied, home: access.home, scope: null };
+  const readDenied = access.denied.readDenied ? { readDenied: access.denied.readDenied } : {};
+  const exempt = access.roomFiles ? { rootExempt: [canonicalPath(access.roomFiles)] } : {};
+  if (!caller) return { denied: { ...readDenied, ...exempt }, home: access.home, scope: null };
   const remote = access.remote();
   if (!remote.on) return "files-off";
-  const denied = { ...access.denied, readDenied: [...(access.denied.readDenied ?? []), ...access.denied.roots] };
+  const denied: DeniedPlaces = { ...readDenied, lockedRoots: access.denied.roots, ...exempt };
   return { denied, home: access.home, scope: remote.scopeOf(caller.deviceId) };
 }
 
