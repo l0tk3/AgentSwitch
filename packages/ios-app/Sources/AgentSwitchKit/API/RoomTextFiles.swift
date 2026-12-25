@@ -14,6 +14,10 @@ public enum RoomTextFiles {
     /// What splits words around a path: spaces, quotes, brackets, and the CJK punctuation a path stands next to.
     private static let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "`'\"()（）「」『』【】<>，。、；：！？,;|*"))
     private static let link = try! NSRegularExpression(pattern: #"!?\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)"#)
+    private static let attachmentPlaceholder = try! NSRegularExpression(
+        pattern: #"\[(?:图片|文件)(?:\s*[×x]\s*\d+)?\]|\[(?:Image|File)\s+#\d+\]"#,
+        options: [.caseInsensitive]
+    )
 
     /// The whole paths `text` names, in the order they stand, each once; `cwd`: the folder its writer works in (nil:
     /// only whole paths are read).
@@ -44,6 +48,34 @@ public enum RoomTextFiles {
     }
 
     public static func isPicture(_ path: String) -> Bool { pictureKinds.contains((path as NSString).pathExtension.lowercased()) }
+
+    /// True when a message carries files and its text is empty, standard attachment placeholders (`[图片]`, `[图片 × N]`,
+    /// `[文件]`, `[Image #N]`, `[File #N]`), or only the file paths / Markdown links already shown in `files` — so
+    /// long-pressing an attachment tile can offer message actions as a fallback without nesting menus (user #5687).
+    public static func isAttachmentOnly(_ text: String, files: [String], cwd: String? = nil) -> Bool {
+        guard !files.isEmpty else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let fileSet = Set(files)
+        let ns = trimmed as NSString
+        var rest = trimmed
+        for m in link.matches(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
+            let raw = ns.substring(with: m.range(at: 1))
+            if let path = resolved(raw, cwd: cwd), fileSet.contains(path) {
+                rest = rest.replacingOccurrences(of: ns.substring(with: m.range), with: " ")
+            }
+        }
+        let restNS = rest as NSString
+        rest = attachmentPlaceholder.stringByReplacingMatches(in: rest, range: NSRange(location: 0, length: restNS.length), withTemplate: " ")
+        for word in rest.components(separatedBy: separators) {
+            var w = Substring(word)
+            while let last = w.last, ".,!?:".contains(last) { w = w.dropLast() }
+            guard !w.isEmpty else { continue }
+            if let path = resolved(String(w), cwd: cwd), fileSet.contains(path) { continue }
+            return false
+        }
+        return true
+    }
 
     /// `raw` as a whole path: as it is, or under `cwd`; nil for an address, `~`, or what does not look like a path.
     static func resolved(_ raw: String, cwd: String?) -> String? {

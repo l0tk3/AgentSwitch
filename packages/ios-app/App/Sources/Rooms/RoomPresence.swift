@@ -124,6 +124,7 @@ struct RoomTypingRows: View {
         }
         .padding(.top, seats.isEmpty ? 0 : 8)
         .animation(.easeOut(duration: 0.25), value: seats.map(\.handle))
+        .geometryGroup()
     }
 }
 

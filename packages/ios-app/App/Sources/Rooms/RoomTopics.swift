@@ -656,7 +656,7 @@ struct RoomTopicPage: View {
                     withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(seq, anchor: .center) }
                     flash = seq
                     focus = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { withAnimation(.easeOut(duration: 0.4)) { if flash == seq { flash = nil } } }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { if flash == seq { flash = nil } }
                 }
             }
         }

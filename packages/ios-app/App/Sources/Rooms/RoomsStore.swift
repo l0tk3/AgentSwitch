@@ -346,7 +346,11 @@ final class RoomPageModel {
     var older: [RoomMessage] { timeline.older }
     /// When the reading that `detail` now stands for was asked — one the Mac answered (a new room, or "unchanged"
     /// against the version shown) — not a copy kept on the phone: what a Retry kept is let go by (review #1251).
-    private(set) var confirmedAt: ContinuousClock.Instant?
+    /// Kept `@ObservationIgnored` with `onConfirmed` so unchanged 2s polls do not invalidate the timeline view tree.
+    @ObservationIgnored private(set) var confirmedAt: ContinuousClock.Instant?
+    /// Invoked once a reading from the Mac is confirmed (even when unchanged), so retry state settles without
+    /// re-evaluating `RoomPage.body`.
+    @ObservationIgnored var onConfirmed: (@MainActor (ContinuousClock.Instant, [RoomSeat]) -> Void)?
     /// How the room is read again and again (batch2-item5.md): only what is new, now and then whole; answers and
     /// failures in the order the reads were asked, one asked before the one last taken late, and dropped (review #1251,
     /// #2755).
@@ -504,11 +508,12 @@ final class RoomPageModel {
             }
             // What is shown is the Mac's as of when this was asked, not a copy kept from before.
             confirmedAt = startedAt
+            if let seats = detail?.seats { onConfirmed?(startedAt, seats) }
             taken = true
             if first { OpenClock.mark("room read from the Mac in \(OpenClock.ms(since: asking))ms") }
             break
         }
-        error = nil
+        if error != nil { error = nil }
         // One member's alone on the page: the others' are not seen by it.
         guard only == nil else { await readOnly(api); return taken }
         await markRead(api)

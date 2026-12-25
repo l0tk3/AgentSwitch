@@ -58,7 +58,10 @@ struct RoomReplyPan: UIGestureRecognizerRepresentable {
             return t.x < 0 && abs(t.x) > abs(t.y) * 1.5
         }
 
-        /// Alongside the timeline's scrolling and the row's own taps and menus.
-        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+        /// Alongside the timeline's scrolling and the row's taps, but mutually exclusive with long-press / context menu
+        /// recognizers so a thumb drift during a long press cannot jostle the row's swipe offset (user #5687).
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            !(other is UILongPressGestureRecognizer)
+        }
     }
 }

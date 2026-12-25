@@ -43,4 +43,21 @@ final class RoomTextFilesTests: XCTestCase {
         let again = RoomPictureSet.of(messages, tapped: "/w/first.png", in: messages[3], cwd: { folders[$0] })
         XCTAssertEqual(again.items.map(\.seq), [32, 23, 32], "the one tapped, on its one page")
     }
+
+    func testAttachmentOnlyDetectionForContextMenuFallback() {
+        let files = ["/w/shots/a.png", "/w/docs/b.pdf"]
+        XCTAssertFalse(RoomTextFiles.isAttachmentOnly("[图片]", files: []))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("", files: files))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("  \n ", files: files))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("[图片]", files: files))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("[图片 × 2]", files: files))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("[文件]", files: files))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("[文件 × 3]", files: files))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("[Image #1] [File #2]", files: files))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("/w/shots/a.png", files: files))
+        XCTAssertTrue(RoomTextFiles.isAttachmentOnly("![截图](shots/a.png)", files: files, cwd: "/w"))
+        XCTAssertFalse(RoomTextFiles.isAttachmentOnly("收到，订阅卡片今天做完：", files: files))
+        XCTAssertFalse(RoomTextFiles.isAttachmentOnly("[图片] 请看这个效果", files: files))
+        XCTAssertFalse(RoomTextFiles.isAttachmentOnly("![](https://example.com/a.png)", files: files))
+    }
 }

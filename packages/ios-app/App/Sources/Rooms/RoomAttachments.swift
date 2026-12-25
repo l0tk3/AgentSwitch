@@ -259,7 +259,7 @@ final class RoomFileStore {
 /// The files a message came with, and those its words name (RoomTextFiles), under its words: pictures drawn, the rest
 /// as cards. A tap opens one whole — read through the room, or else the Files routes; one neither gives is shown in
 /// its folder on the Files page.
-struct RoomMessageFiles: View {
+struct RoomMessageFiles<ExtraMenu: View>: View {
     let room: String
     /// The room's shared folder on the Mac.
     let folder: String
@@ -269,12 +269,17 @@ struct RoomMessageFiles: View {
     /// A file by where it is on the Mac: the folder it is in, on the Files page.
     let showInFiles: (String) -> Void
     @Environment(AppModel.self) private var app
+    @Environment(\.interfaceLook) private var look
     @Environment(\.roomMac) private var mac
     /// A picture tapped, by its path: opened in the room's viewer, to page through the others (user #813); nil, in
     /// the system's.
     var viewPicture: ((String) -> Void)? = nil
     /// The message is being swiped to answer it: a tap that ends the swipe opens nothing.
     var swiping: () -> Bool = { false }
+    /// Appended after a divider on attachment-only messages so long-pressing a picture still exposes message actions
+    /// without nesting `.contextMenu` inside another `.contextMenu` (user #5687, #5692).
+    var hasExtraMenu = false
+    @ViewBuilder var extraMenu: () -> ExtraMenu
     @State private var preview: URL?
     @State private var opening: String?
     @State private var problem: String?
@@ -286,9 +291,14 @@ struct RoomMessageFiles: View {
             ForEach(paths, id: \.self) { path in
                 let ref = RoomFileRef(mac: mac, room: room, path: path, folder: folder)
                 RoomFileTile(ref: ref, zoomID: RoomPictureSet.zoomID(seq: seq, path: path), opening: opening == path, open: { drawn in open(ref, drawn: drawn) })
+                    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: look.isClassic ? 12 : 0, style: .continuous))
                     .contextMenu {
                         Button("Show in Files", systemImage: "folder") { showInFiles(path) }
                         Button("Copy Path", systemImage: "doc.on.doc") { UIPasteboard.general.string = path }
+                        if hasExtraMenu {
+                            Divider()
+                            extraMenu()
+                        }
                     }
             }
             if let problem { Text(problem).font(.footnote).foregroundStyle(Theme.failed).fixedSize(horizontal: false, vertical: true) }

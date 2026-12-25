@@ -217,6 +217,12 @@ struct RoomPage: View {
             model.read = { [weak rooms = app.rooms] room, messages in rooms?.outbox.seen(room, messages) }
             model.clearedElsewhere = { [weak rooms = app.rooms, id = model.id] in rooms?.clearings.upTo(id) }
             model.tellCleared = { [weak rooms = app.rooms, id = model.id] in rooms?.cleared(id, upTo: $0) }
+            // Retries on its members' failures that are over, as a reading the Mac answered says — asked after they
+            // ended, not a copy kept on the phone — are let go, the card open or not (review #1243, #1251).
+            // Driven by a callback rather than an observed property so unchanged polls do not invalidate the timeline.
+            model.onConfirmed = { [weak rooms = app.rooms, mac = model.mac] at, seats in
+                rooms?.retries.settle(mac: mac, seats: seats, askedAt: at)
+            }
             // Opened, or another address: read whole first, then only what is new (RoomReads).
             model.readWhole()
             while !Task.isCancelled {
@@ -230,12 +236,6 @@ struct RoomPage: View {
                 }
                 try? await Task.sleep(for: RoomPageModel.pollInterval)
             }
-        }
-        // Retries on its members' failures that are over, as a reading the Mac answered says — asked after they ended,
-        // not a copy kept on the phone — are let go, the card open or not (review #1243, #1251).
-        .onChange(of: model.confirmedAt) {
-            guard let at = model.confirmedAt, let seats = model.detail?.seats else { return }
-            app.rooms.retries.settle(mac: model.mac, seats: seats, askedAt: at)
         }
         .modifier(ReadsWholeInFront(model: model))
         .onChange(of: model.onlyChanged) { _, why in
@@ -394,7 +394,7 @@ struct RoomPage: View {
         .onChange(of: model.replyTo) { _, n in
             guard let n else { return }
             flash = n
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { withAnimation(.easeOut(duration: 0.4)) { if flash == n { flash = nil } } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { if flash == n { flash = nil } }
         }
         .navigationBarTitleDisplayMode(.inline)
         .hidesTabBarWhenPushed(tabTitle == nil)
@@ -977,7 +977,7 @@ struct RoomPage: View {
                            openTopic: { openTopic = $0 },
                            topicOf: { topicRoot(of: $0, detail: detail) },
                            viewPicture: { openRoomPictures(RoomPictureSet.of(messages, tapped: $1, in: $0, cwd: detail.cwd(of:)), into: $viewing) },
-                           seen: { withAnimation(.easeOut(duration: 0.8)) { _ = seenForMe.insert(m.seq) } },
+                           seen: { _ = seenForMe.insert(m.seq) },
                            outgoing: waitingOne, rooms: app.rooms, edit: { model.edit($0, in: app.rooms); writing = true })
                 .modifier(RoomPickRow(message: m, on: picks.map { $0.seqs.contains(m.seq) }, sight: sight) { if stands() { pick(m.seq) } })
                 .opacity(flight?.row.id == row.id ? 0 : 1)
@@ -1000,7 +1000,7 @@ struct RoomPage: View {
             // The end of what is drawn is not the timeline's while there is more below it.
             let now = below == 0 && (visibleHeight == 0 || endY <= visibleHeight + 40)
             if now != atEnd {
-                withAnimation(.easeOut(duration: 0.15)) { atEnd = now }
+                atEnd = now
                 if now, drawn != RoomDrawn() { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { restAtEnd(proxy) } }
             }
             if now { unseen = false }
@@ -1038,7 +1038,7 @@ struct RoomPage: View {
                 withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(seq, anchor: .center) }
                 flash = seq
                 model.focus = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { withAnimation(.easeOut(duration: 0.4)) { if flash == seq { flash = nil } } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { if flash == seq { flash = nil } }
             }
         }
         // One more answering at the end, the end in sight: it stays there. The box taking the keyboard: the end
@@ -1046,7 +1046,7 @@ struct RoomPage: View {
         // a message jumped to lands (#3112: the search closed, the box took its focus back with the page still at
         // its end, and the hit was scrolled back off).
         .onChange(of: detail.typing.map(\.handle)) { _, now in
-            if atEnd, !now.isEmpty { DispatchQueue.main.async { followEnd(proxy, animated: true) } }
+            if atEnd, !now.isEmpty, !marks.held { DispatchQueue.main.async { if !marks.held { followEnd(proxy, animated: true) } } }
         }
         // The bar under those being chosen, in the box's place: the end kept in sight too.
         .onChange(of: picks != nil) { if atEnd { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { followEnd(proxy, animated: false) } } }
@@ -1065,13 +1065,16 @@ struct RoomPage: View {
         }
         .overlay(alignment: .bottom) { if picks != nil { RoomSelectToHere(model: model, sight: sight, up: false).padding(.bottom, 8) } }
         .overlay(alignment: .bottomTrailing) {
-            if !atEnd && !rows.isEmpty {
-                LatestButton(unseen: unseen) {
-                    unseen = false
-                    if drawn == RoomDrawn() { marks.keep = nil; withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } } else { toNewest(proxy) }
-                }
+            ZStack {
+                if !atEnd && !rows.isEmpty {
+                    LatestButton(unseen: unseen) {
+                        unseen = false
+                        if drawn == RoomDrawn() { marks.keep = nil; withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } } else { toNewest(proxy) }
+                    }
                     .padding(.trailing, Theme.Space.l)
+                }
             }
+            .animation(.easeOut(duration: 0.15), value: atEnd)
         }
     }
 
@@ -1689,7 +1692,7 @@ struct RoomMessageRow: View {
                     if let title = fromTopic, let n = m.topic, let openTopic { RoomFromTopicLine(title: title) { openTopic(n) } }
                     if row.continues, inRoom { roomTag }
                     if let n = m.replyTo, n != threadRoot { quote(n) }
-                    said(m, own: m.from == RoomSeat.you)
+                    said(m, own: m.from == RoomSeat.you, seat: seat)
                     if let outgoing { RoomOutgoingFoot(outgoing: outgoing, rooms: rooms, edit: edit) } else { readers(m) }
                     if let topic, let openTopic { RoomTopicFoot(info: topic, detail: detail) { openTopic(m.seq) } }
                 }
@@ -1701,6 +1704,7 @@ struct RoomMessageRow: View {
             .overlay(alignment: .trailing) { if swipe < 0 { swipeArrow } }
             // Following the finger as it is; let go, it springs back.
             .animation(panned.sideways == true ? nil : reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.3, dampingFraction: 0.75), value: swipe)
+            .contentShape(Rectangle())
             .replySwipe(enabled: canSwipe, changed: { panned.follow($0) }) { at in
                 let answers = canSwipe && at.map { panned.answers(at: $0) } == true
                 if panned.sideways == true { pullSeen.endedAt = Date() }
@@ -1714,34 +1718,22 @@ struct RoomMessageRow: View {
                 if DemoRooms.isDemo, UserDefaults.standard.string(forKey: "uiDemoScreen") == "roomswipe", m.seq == 38 { held = -Self.swipeAnswers - 6 }
             }
             #endif
-            .background(flashing ? Theme.signal.opacity(0.14) : forMe && look.isClassic ? Theme.waiting.opacity(0.09) : Color.clear)
-            .overlay(alignment: .leading) { if forMe { Theme.waiting.frame(width: 3) } }
-            .modifier(SeenAfter(on: forMe && seen != nil, seconds: 2) { seen?() })
-            .contentShape(Rectangle())
-            .contextMenu {
-                if let outgoing {
-                    // Not on the Mac yet: its words, sent again, or taken off the phone.
-                    Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = m.text }
-                    if outgoing.state == .notSent { Button("Retry", systemImage: "arrow.clockwise") { rooms?.retry(outgoing.cid) } }
-                    if outgoing.canEdit, let edit { Button("Edit", systemImage: "pencil") { edit(outgoing) } }
-                    Button("Delete", systemImage: "trash", role: .destructive) { rooms?.outbox.remove(outgoing.cid) }
-                } else {
-                if !m.deleted, let reply { Button("Reply", systemImage: "arrowshape.turn.up.left") { reply() } }
-                // Its talk on a page of its own (the Mac's #568): the topic it is in, or one hanging from it.
-                if !m.deleted, let openTopic { Button("在话题里回复", systemImage: "bubble.left.and.text.bubble.right") { openTopic(topicOf?(m) ?? m.topic ?? m.seq) } }
-                if m.from != RoomSeat.you, seat?.here == true { Button("Mention", systemImage: "at") { mention(m.from) } }
-                if let only { Button(m.from == RoomSeat.you ? "只看我的消息" : "只看 TA 的消息", systemImage: "line.3.horizontal.decrease.circle") { only(m.from) } }
-                if !m.deleted {
-                    Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = m.text }
-                    if let select { Button("Select", systemImage: "checkmark.circle") { select(m) } }
-                    if let delete {
-                        Divider()
-                        Button("删除消息…", systemImage: "trash", role: .destructive) { delete(m) }
-                    }
-                }
-                }
+            .background { rowHighlight }
+            .overlay(alignment: .leading) {
+                Theme.waiting.frame(width: 3)
+                    .opacity(forMe ? 1 : 0)
+                    .animation(forMe ? nil : .easeOut(duration: 0.8), value: forMe)
+                    .allowsHitTesting(false)
             }
+            .modifier(SeenAfter(on: forMe && seen != nil, seconds: 2) { seen?() })
+            .geometryGroup()
         }
+    }
+
+    private var rowHighlight: some View {
+        (flashing ? Theme.signal.opacity(0.14) : forMe && look.isClassic ? Theme.waiting.opacity(0.09) : Color.clear)
+            .animation(flashing ? nil : .easeOut(duration: 0.4), value: flashing)
+            .animation(forMe ? nil : .easeOut(duration: 0.8), value: forMe)
     }
 
     /// Pulled sideways now, or let go a moment ago: the picture or file the drag began on does not open as it ends.
@@ -1773,37 +1765,99 @@ struct RoomMessageRow: View {
     /// What a message says, with its files, on a block of its own as wide as it is (user #487, #498, #644, as on the
     /// Mac): in the classic look round, the user's own on a light tint of the accent; in the pixel look square, a step
     /// off the page, the user's own a step further (docs/ui-v0.md §9.2).
-    @ViewBuilder private func said(_ m: RoomMessage, own: Bool) -> some View {
+    /// The message's `.contextMenu` lives here on the bubble (before `.offset`/`.animation`/`.replySwipe`, sibling to
+    /// `readers` and `RoomMessageFiles`) with an explicit `.contextMenuPreview` shape so iOS 18/26 anchors it reliably
+    /// instead of falling back to `(0, 0)` during layout churn (user #5687).
+    @ViewBuilder private func said(_ m: RoomMessage, own: Bool, seat: RoomSeat?) -> some View {
         let classic = look.isClassic
+        let h: CGFloat = classic ? 11 : 10
+        let v: CGFloat = classic ? 7 : 6
+        let radius: CGFloat = classic ? Theme.Radius.card : 0
+        let previewShape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        // With the files it came with, those its words name (a picture by its path, a Markdown link's file),
+        // read from where its writer works (§9.3, user #934).
+        let cwd = detail.cwd(of: m.from)
+        let files = RoomTextFiles.shown(under: m, cwd: cwd)
+        if files.isEmpty {
+            saidWords(m)
+                .padding(.horizontal, h).padding(.vertical, v)
+                .background { bubbleFill(own: own, classic: classic) }
+                .contentShape(Rectangle())
+                .contentShape(.contextMenuPreview, previewShape)
+                .contextMenu { messageMenu(m, seat: seat) }
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let hasWords = m.deleted || !m.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let attachmentOnly = RoomTextFiles.isAttachmentOnly(m.text, files: files, cwd: cwd)
+            VStack(alignment: .leading, spacing: 0) {
+                if hasWords {
+                    saidWords(m)
+                        .padding(.horizontal, h).padding(.top, v).padding(.bottom, 3)
+                        .background { bubbleFill(own: own, classic: classic) }
+                        .contentShape(Rectangle())
+                        .contentShape(.contextMenuPreview, previewShape)
+                        .contextMenu { messageMenu(m, seat: seat) }
+                }
+                RoomMessageFiles(room: detail.room.id, folder: detail.folder, paths: files, seq: m.seq,
+                                 showInFiles: openFile, viewPicture: viewPicture.map { view in { view(m, $0) } },
+                                 swiping: { swiping }, hasExtraMenu: attachmentOnly,
+                                 extraMenu: { messageMenu(m, seat: seat) })
+                    .padding(.horizontal, h).padding(.top, hasWords ? 0 : v).padding(.bottom, v)
+            }
+            .background { bubbleFill(own: own, classic: classic) }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private func saidWords(_ m: RoomMessage) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-                    if m.deleted {
-                        Text("这条消息已删除").font(.system(size: 14)).italic().foregroundStyle(Theme.inkDim)
-                    } else {
-                        let long = RoomMessage.isLong(m.text, lines: Self.foldLines)
-                        RoomSaidText(text: m.text, handles: handles, look: look, fold: long && !expanded ? Self.foldLines : nil)
-                            .opacity(m.rewound ? 0.55 : 1)
-                        if m.rewound {
-                            Text("已退回 · 它退回到这之前了，不记得说过这条").font(.system(size: 12)).foregroundStyle(Theme.inkDim)
-                        }
-                        if long {
-                            Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
-                                Text(expanded ? "收起" : "展开全文").font(.system(size: 13)).foregroundStyle(Theme.signal)
-                                    .padding(.vertical, 2).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
+            if m.deleted {
+                Text("这条消息已删除").font(.system(size: 14)).italic().foregroundStyle(Theme.inkDim)
+            } else {
+                let long = RoomMessage.isLong(m.text, lines: Self.foldLines)
+                RoomSaidText(text: m.text, handles: handles, look: look, fold: long && !expanded ? Self.foldLines : nil)
+                    .opacity(m.rewound ? 0.55 : 1)
+                if m.rewound {
+                    Text("已退回 · 它退回到这之前了，不记得说过这条").font(.system(size: 12)).foregroundStyle(Theme.inkDim)
+                }
+                if long {
+                    Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
+                        Text(expanded ? "收起" : "展开全文").font(.system(size: 13)).foregroundStyle(Theme.signal)
+                            .padding(.vertical, 2).contentShape(Rectangle())
                     }
-                    // With the files it came with, those its words name (a picture by its path, a Markdown link's file),
-                    // read from where its writer works (§9.3, user #934).
-                    let files = RoomTextFiles.shown(under: m, cwd: detail.cwd(of: m.from))
-                    if !files.isEmpty { RoomMessageFiles(room: detail.room.id, folder: detail.folder, paths: files, seq: m.seq, showInFiles: openFile, viewPicture: viewPicture.map { view in { view(m, $0) } }, swiping: { swiping }) }
+                    .buttonStyle(.plain)
+                }
+            }
         }
-        .padding(.horizontal, classic ? 11 : 10).padding(.vertical, classic ? 7 : 6)
-        .background {
-            if classic { RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).fill(own ? Theme.said : Theme.panel) }
-            else { Rectangle().fill(own ? Theme.said : Theme.panel) }
+    }
+
+    @ViewBuilder private func bubbleFill(own: Bool, classic: Bool) -> some View {
+        if classic { RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).fill(own ? Theme.said : Theme.panel) }
+        else { Rectangle().fill(own ? Theme.said : Theme.panel) }
+    }
+
+    @ViewBuilder private func messageMenu(_ m: RoomMessage, seat: RoomSeat?) -> some View {
+        if let outgoing {
+            // Not on the Mac yet: its words, sent again, or taken off the phone.
+            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = m.text }
+            if outgoing.state == .notSent { Button("Retry", systemImage: "arrow.clockwise") { rooms?.retry(outgoing.cid) } }
+            if outgoing.canEdit, let edit { Button("Edit", systemImage: "pencil") { edit(outgoing) } }
+            Button("Delete", systemImage: "trash", role: .destructive) { rooms?.outbox.remove(outgoing.cid) }
+        } else {
+            if !m.deleted, let reply { Button("Reply", systemImage: "arrowshape.turn.up.left") { reply() } }
+            // Its talk on a page of its own (the Mac's #568): the topic it is in, or one hanging from it.
+            if !m.deleted, let openTopic { Button("在话题里回复", systemImage: "bubble.left.and.text.bubble.right") { openTopic(topicOf?(m) ?? m.topic ?? m.seq) } }
+            if m.from != RoomSeat.you, seat?.here == true { Button("Mention", systemImage: "at") { mention(m.from) } }
+            if let only { Button(m.from == RoomSeat.you ? "只看我的消息" : "只看 TA 的消息", systemImage: "line.3.horizontal.decrease.circle") { only(m.from) } }
+            if !m.deleted {
+                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = m.text }
+                if let select { Button("Select", systemImage: "checkmark.circle") { select(m) } }
+                if let delete {
+                    Divider()
+                    Button("删除消息…", systemImage: "trash", role: .destructive) { delete(m) }
+                }
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// A line across with the day in it: `今天`, `昨天`, `11月24日`.
@@ -1922,6 +1976,7 @@ struct RoomMessageRow: View {
                 Text(who.word).mono(11).foregroundStyle(failed ? Theme.failed : who.unread.isEmpty ? Theme.inkDim : Theme.secondaryInk)
                     .padding(.vertical, 2).padding(.leading, 12)
                     .contentShape(Rectangle())
+                    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: look.isClassic ? 6 : 0, style: .continuous))
                     .contextMenu {
                         ForEach(who.read, id: \.self) { h in Text("✓ \(h) 已读") }
                         ForEach(who.unread, id: \.self) { h in
