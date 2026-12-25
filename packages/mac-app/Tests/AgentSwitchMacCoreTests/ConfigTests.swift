@@ -165,6 +165,8 @@ final class ChildEnvironmentTests: XCTestCase {
         }
         XCTAssertTrue(HoldTerminals.quitText(holding: true).contains("接回"))
         XCTAssertTrue(HoldTerminals.quitText(holding: false).contains("终端和任务将中断"))
+        XCTAssertFalse(HoldTerminals.summaryNote.hasSuffix("."))
+        XCTAssertFalse(HoldTerminals.summaryNote.contains("。"))
         XCTAssertFalse(HoldTerminals.backgroundServiceNote.hasSuffix("."))
         XCTAssertFalse(HoldTerminals.backgroundServiceNote.contains("。"))
         XCTAssertTrue(HoldTerminals.backgroundServiceNote.contains("AgentSwitch Keeper"))

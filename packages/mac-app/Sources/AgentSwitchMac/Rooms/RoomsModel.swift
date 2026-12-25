@@ -1300,19 +1300,22 @@ final class RoomsModel {
         }
     }
 
-    /// What a file of a room on another node is fetched for (user #255, #258: 点开就下载).
-    enum Fetch { case open, preview, saveAs }
+    /// What a file of a room on another node is fetched for (user #255, #258: 点开就下载; #5505: standalone Download).
+    enum Fetch { case open, download, preview, saveAs }
 
-    /// Testable hooks for `.open` caching, Downloads target folder, and opening files (#5248).
+    /// Testable hooks for `.open`/`.download` caching, Downloads target folder, Finder highlight, stack bounce, and opening files (#5248, #5505).
     @ObservationIgnored var openFileCache: RoomOpenFileCache = .shared
     @ObservationIgnored var openDownloadsFolder: () -> URL = {
         FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser
     }
     @ObservationIgnored var openWorkspaceFile: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    @ObservationIgnored var revealWorkspaceFile: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    @ObservationIgnored var notifyDownloadFinished: (URL) -> Void = { FilesDownloadProgress.bounce($0) }
 
     /// A file of a room on another node: fetched from there (the folder's own by its place in it, any other a message
-    /// came with by its whole path). `open`: into Downloads and opened in its app (cached by node, room and path so
-    /// repeat clicks reuse the downloaded copy and concurrent clicks do not download twice); `preview`: Quick Look;
+    /// came with by its whole path). `open`: into Downloads and opened in its app; `download`: into Downloads,
+    /// quarantined, Downloads stack bounced, and highlighted in Finder without opening; both share `openFileCache` so
+    /// repeat clicks reuse the downloaded copy and concurrent clicks do not download twice; `preview`: Quick Look;
     /// `saveAs`: where the user says.
     func fetch(file path: String, as how: Fetch) {
         guard let id = selected else { return }
@@ -1323,10 +1326,14 @@ final class RoomsModel {
         if how == .preview, MarkdownFile.named(name) { return fetchMarkdown(wanted, path: path, name: name, in: id) }
         let node = nodeId
         let ask = client()
-        if how == .open {
+        if how == .open || how == .download {
             let key = RoomOpenFileCache.Key(nodeId: node ?? "", roomId: id, path: wanted)
             if let cached = openFileCache.existingURL(for: key) {
-                openWorkspaceFile(cached)
+                if how == .download {
+                    revealWorkspaceFile(cached)
+                } else {
+                    openWorkspaceFile(cached)
+                }
                 return
             }
             guard openFileCache.begin(key) else { return }
@@ -1337,8 +1344,14 @@ final class RoomsModel {
                     let data = try await ask.roomFile(wanted, in: id)
                     let target = Self.free(downloads.appendingPathComponent(name))
                     try data.write(to: target)
+                    try? DispatchQuarantine.mark(target)
                     openFileCache.store(target, for: key)
-                    openWorkspaceFile(target)
+                    if how == .download {
+                        notifyDownloadFinished(target)
+                        revealWorkspaceFile(target)
+                    } else {
+                        openWorkspaceFile(target)
+                    }
                 } catch {
                     if nodeId == node, selected == id {
                         problem = "\(name) 取不下来：\(Self.say(error))"
@@ -1356,7 +1369,7 @@ final class RoomsModel {
             panel.nameFieldStringValue = name
             guard panel.runModal() == .OK, let url = panel.url else { return }
             target = url
-        case .open:
+        case .open, .download:
             return
         case .preview:
             // Its own folder each time: two windows' previews of one name never meet (review #1163).
@@ -1377,10 +1390,16 @@ final class RoomsModel {
                 try data.write(to: target)
                 switch how {
                 case .open: openWorkspaceFile(target)
+                case .download:
+                    try? DispatchQuarantine.mark(target)
+                    notifyDownloadFinished(target)
+                    revealWorkspaceFile(target)
                 case .preview:
                     shownCopy = claim
                     if MarkdownFile.named(name) { markdownShown = RoomMarkdown(name: name, local: target, path: path, node: node, room: id) } else { previewing = target }
-                case .saveAs: NSWorkspace.shared.activateFileViewerSelecting([target])
+                case .saveAs:
+                    try? DispatchQuarantine.mark(target)
+                    revealWorkspaceFile(target)
                 }
             } catch {
                 // A stale preview's failure is not told to the room shown now.

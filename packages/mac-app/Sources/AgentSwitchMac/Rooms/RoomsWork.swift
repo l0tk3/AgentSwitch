@@ -128,20 +128,26 @@ struct RoomTasksSheet: View {
         .help(task.topic == nil ? task.title : "打开这个话题")
         .draggable(String(task.n))
         .contextMenu {
-            if task.topic != nil { Button("Open Topic") { open(task) } }
-            Menu("State") {
+            if task.topic != nil {
+                Button { open(task) } label: { Label("Open Topic", systemImage: "bubble.left.and.text.bubble.right") }
+            }
+            Menu {
                 ForEach(Self.columns, id: \.self) { state in
                     Button(RoomTaskStateChip.word(state.rawValue)) { model.setTask(task.n, state: state) }.disabled(task.state == state)
                 }
+            } label: {
+                Label("State", systemImage: "flag")
             }
-            Menu("Owner") {
+            Menu {
                 Button("Nobody") { model.setTask(task.n, owner: nil) }
                 Divider()
                 Button(youWord) { model.setTask(task.n, owner: Room.you) }
                 ForEach(room.sessions, id: \.handle) { seat in Button("@\(seat.handle)") { model.setTask(task.n, owner: seat.handle) } }
+            } label: {
+                Label("Owner", systemImage: "person")
             }
             Divider()
-            Button("Remove Status") { model.deleteTask(task.n) }
+            Button { model.deleteTask(task.n) } label: { Label("Remove Status", systemImage: "minus.circle") }
         }
     }
 
@@ -214,17 +220,20 @@ struct RoomFilesSheet: View {
                                 }
                                 .contextMenu {
                                     if let fullPath {
-                                        if isMarkdown { Button("Preview Markdown") { model.openRoomFile(fullPath) } }
+                                        if isMarkdown {
+                                            Button { model.openRoomFile(fullPath) } label: { Label("Preview Markdown", systemImage: "doc.richtext") }
+                                        }
                                         if model.onThisMac {
-                                            Button("Open in Default App") { model.openWorkspaceFile(URL(fileURLWithPath: fullPath)) }
-                                            Button("Show in Finder") { model.reveal(fullPath) }
+                                            Button { model.openWorkspaceFile(URL(fileURLWithPath: fullPath)) } label: { Label("Open in Default App", systemImage: "arrow.up.forward.app") }
+                                            Button { model.reveal(fullPath) } label: { Label("Show in Finder", systemImage: "folder") }
                                         } else {
-                                            Button("Download and Open") { model.fetch(file: fullPath, as: .open) }
-                                            Button("Save As…") { model.fetch(file: fullPath, as: .saveAs) }
+                                            Button { model.fetch(file: fullPath, as: .open) } label: { Label("Download and Open", systemImage: "arrow.down.doc") }
+                                            Button { model.fetch(file: fullPath, as: .download) } label: { Label("Download", systemImage: "arrow.down.circle") }
+                                            Button { model.fetch(file: fullPath, as: .saveAs) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
                                         }
                                         Divider()
                                     }
-                                    Button("Put on Stage") { model.sheet = nil; model.stagePut(.file, path: file.path) }
+                                    Button { model.sheet = nil; model.stagePut(.file, path: file.path) } label: { Label("Put on Stage", systemImage: "rectangle.righthalf.inset.filled") }
                                 }
                                 .buttonStyle(.plain)
                                 .help(isMarkdown ? "预览 Markdown" : (model.onThisMac ? "预览" : "点开：下载到「下载」文件夹并打开"))

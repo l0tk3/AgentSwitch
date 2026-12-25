@@ -227,4 +227,69 @@ final class RoomsAttachmentFetchTests: XCTestCase {
         try await waitUntil("explicit files markdown external open") { filesOpened.count == 1 }
         XCTAssertEqual(filesOpened[0].lastPathComponent, "GUIDE.MARKDOWN")
     }
+
+    /// Regression test for `#5505`: standalone `.download` saves remote room attachments to Downloads,
+    /// marks quarantine, notifies the Downloads stack, reveals in Finder without opening externally,
+    /// shares `openFileCache` with `.open` (deduplicating concurrent & repeat clicks), and redownloads after deletion.
+    func testRoomDownloadQuarantinesNotifiesRevealsWithoutOpeningAndSharesCache() async throws {
+        let transport = StubFileTransport()
+        await transport.setPayload(Data("archive-bytes".utf8))
+        let cache = RoomOpenFileCache()
+        var opened: [URL] = []
+        var revealed: [URL] = []
+        var notified: [URL] = []
+        let m = try makeModel(transport: transport, cache: cache, opened: { opened.append($0) })
+        m.revealWorkspaceFile = { revealed.append($0) }
+        m.notifyDownloadFinished = { notified.append($0) }
+
+        // 1. First Download fetches once, writes to Downloads, marks quarantine, bounces stack, reveals in Finder, never opens externally.
+        m.fetch(file: "/remote/proj/release.zip", as: .download)
+        try await waitUntil("first download revealed") { revealed.count == 1 }
+        let fileURL = revealed[0]
+        XCTAssertEqual(fileURL.lastPathComponent, "release.zip")
+        XCTAssertEqual(try Data(contentsOf: fileURL), Data("archive-bytes".utf8))
+        XCTAssertEqual(notified, [fileURL])
+        XCTAssertTrue(opened.isEmpty, "Download must reveal in Finder without launching the default app")
+        let quarantine = try fileURL.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties
+        XCTAssertEqual(quarantine?[kLSQuarantineAgentNameKey as String] as? String, DispatchQuarantine.agentName)
+        let reqsAfterFirst = await transport.requests.count
+        XCTAssertEqual(reqsAfterFirst, 1)
+
+        // 2. Repeat Download hits cache: reveals existing copy, zero new network requests, zero duplicate files.
+        m.fetch(file: "/remote/proj/release.zip", as: .download)
+        XCTAssertEqual(revealed.count, 2)
+        XCTAssertEqual(revealed[1], fileURL)
+        XCTAssertEqual(notified.count, 1)
+        let reqsAfterRepeat = await transport.requests.count
+        XCTAssertEqual(reqsAfterRepeat, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tmp.path), ["release.zip"])
+
+        // 3. Subsequent "Download and Open" (.open) reuses the cached file from Download with 0 network requests.
+        m.fetch(file: "/remote/proj/release.zip", as: .open)
+        XCTAssertEqual(opened, [fileURL])
+        let reqsAfterOpen = await transport.requests.count
+        XCTAssertEqual(reqsAfterOpen, 1)
+
+        // 4. After deleting the file from Downloads, Download fetches it fresh and notifies again.
+        try FileManager.default.removeItem(at: fileURL)
+        m.fetch(file: "/remote/proj/release.zip", as: .download)
+        try await waitUntil("redownload after deletion") { revealed.count == 3 }
+        XCTAssertEqual(notified.count, 2)
+        let reqsAfterRedownload = await transport.requests.count
+        XCTAssertEqual(reqsAfterRedownload, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: revealed[2].path))
+
+        // 5. Concurrent rapid clicks on Download are deduplicated into a single request.
+        await transport.hold()
+        m.fetch(file: "/remote/proj/concurrent.bin", as: .download)
+        m.fetch(file: "/remote/proj/concurrent.bin", as: .download)
+        try await waitUntil("concurrent download held") { await transport.waiterCount() == 1 }
+        try await Task.sleep(for: .milliseconds(30))
+        let reqsWhileHeld = await transport.requests.count
+        XCTAssertEqual(reqsWhileHeld, 3)
+        await transport.release()
+        try await waitUntil("concurrent download finished") { revealed.count == 4 }
+        XCTAssertEqual(notified.count, 3)
+        XCTAssertTrue(opened.count == 1)
+    }
 }

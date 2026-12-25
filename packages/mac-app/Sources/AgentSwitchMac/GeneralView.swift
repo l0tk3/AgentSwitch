@@ -212,12 +212,12 @@ struct TerminalsSettingsView: View {
                         Text(note).foregroundStyle(.secondary)
                     }
                 }
-                if model.holdTerminals {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(HoldTerminals.backgroundServiceNote)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(model.holdTerminals ? HoldTerminals.backgroundServiceNote : HoldTerminals.summaryNote)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if model.holdTerminals {
                         if model.keeperFullDiskAccess == .granted {
                             HStack(spacing: 6) {
                                 StatusDot(level: .ok)

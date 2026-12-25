@@ -103,8 +103,10 @@ public enum HoldTerminals {
     /// The service holds its terminals but the switch is off now: they are ended before it stops, not left behind.
     public static func endsHeldAtStop(applied: Bool, chosen: Bool) -> Bool { applied && !chosen }
 
-    /// Under the switch when Keep Terminals Running is turned on (#5471, #5496).
-    public static let backgroundServiceNote = "Kept terminals run in AgentSwitch Keeper outside the app so updates and quits don't leave a second Dock icon. For Desktop, Documents, or Downloads access, click Full Disk Access… and turn on AgentSwitch Keeper"
+    /// Under the switch when Keep Terminals Running is off (#5512).
+    public static let summaryNote = "Keeps terminals running across restarts, updates, and quits"
+    /// Under the switch when Keep Terminals Running is turned on (#5471, #5496, #5512).
+    public static let backgroundServiceNote = "Keeps terminals running across restarts, updates, and quits. Enable AgentSwitch Keeper in Full Disk Access for Desktop, Documents, or Downloads"
 
     /// Under the switch while what was chosen is not what the service runs with.
     public static func pendingNote(applied: Bool, chosen: Bool, running: Bool) -> String? {

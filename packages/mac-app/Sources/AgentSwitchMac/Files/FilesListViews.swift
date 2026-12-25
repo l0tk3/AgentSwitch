@@ -141,33 +141,49 @@ private struct FilesRowMenu: View {
         let paths = files.selection.contains(path) ? files.selection : [path]
         if !entry.locked {
             let isMarkdown = FilesColumn.markdown(entry)
-            if files.target() != nil { Button("Add to Reply") { files.addToReply(paths) } }
+            if files.target() != nil {
+                Button { files.addToReply(paths) } label: { Label("Add to Reply", systemImage: "paperclip") }
+            }
             if isMarkdown {
-                Button("Preview Markdown") { files.previewMarkdown(path) }
-                Button(files.local ? "Open in Default App" : "Download and Open") { paths.forEach(files.openExternally) }
+                Button { files.previewMarkdown(path) } label: { Label("Preview Markdown", systemImage: "doc.richtext") }
+                Button { paths.forEach(files.openExternally) } label: {
+                    Label(files.local ? "Open in Default App" : "Download and Open", systemImage: files.local ? "arrow.up.forward.app" : "arrow.down.doc")
+                }
             } else {
-                if !entry.isFolder { Button("Quick Look") { files.select(path, classic: false); files.toggleQuickLook() } }
-                Button("Open") { paths.forEach(files.open) }
+                if !entry.isFolder {
+                    Button { files.select(path, classic: false); files.toggleQuickLook() } label: { Label("Quick Look", systemImage: "eye") }
+                }
+                Button { paths.forEach(files.open) } label: { Label("Open", systemImage: entry.isFolder ? "folder" : "arrow.up.forward.app") }
             }
             if entry.isFolder {
                 Divider()
-                Button("New File…") { files.startNew(folder: false, inside: path) }
-                Button("New Folder…") { files.startNew(folder: true, inside: path) }
+                Button { files.startNew(folder: false, inside: path) } label: { Label("New File…", systemImage: "doc.badge.plus") }
+                Button { files.startNew(folder: true, inside: path) } label: { Label("New Folder…", systemImage: "folder.badge.plus") }
             }
             Divider()
-            if files.local { Button("Show in Finder") { files.showInFinder(paths) } }
+            if files.local {
+                Button { files.showInFinder(paths) } label: { Label("Show in Finder", systemImage: "folder") }
+            }
             // Another node's file onto this Mac (docs/files-v0.md §13); this Mac's are here already.
             if !files.local, !entry.isFolder {
-                Button("Download") { files.download(paths) }
-                if paths.count == 1 { Button("Save As…") { files.saveAs(path) } }
+                Button { files.download(paths) } label: { Label("Download", systemImage: "arrow.down.circle") }
+                if paths.count == 1 {
+                    Button { files.saveAs(path) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
+                }
             }
-            Button("Copy Path") { files.copyPaths(paths) }
-            if files.relativeAvailable(paths) { Button("Copy Relative Path") { files.copyPaths(paths, relative: true) } }
-            if entry.isFolder { Button("New Terminal Here") { files.newTerminal(entry.kind == .link ? entry.link?.target ?? path : path) } }
+            Button { files.copyPaths(paths) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
+            if files.relativeAvailable(paths) {
+                Button { files.copyPaths(paths, relative: true) } label: { Label("Copy Relative Path", systemImage: "doc.on.clipboard") }
+            }
+            if entry.isFolder {
+                Button { files.newTerminal(entry.kind == .link ? entry.link?.target ?? path : path) } label: { Label("New Terminal Here", systemImage: "terminal") }
+            }
             if paths.allSatisfy({ files.entry($0)?.changeable ?? false }) {
                 Divider()
-                if paths.count == 1 { Button("Rename…") { files.startRename(path) } }
-                Button("Move to Trash") { files.trash(paths) }
+                if paths.count == 1 {
+                    Button { files.startRename(path) } label: { Label("Rename…", systemImage: "pencil") }
+                }
+                Button { files.trash(paths) } label: { Label("Move to Trash", systemImage: "trash") }
             }
         }
     }

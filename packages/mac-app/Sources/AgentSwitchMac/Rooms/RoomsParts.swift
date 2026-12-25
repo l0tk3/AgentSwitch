@@ -200,6 +200,8 @@ struct RoomRowActions {
     var preview: ((String) -> Void)?
     /// A room on another node: a message's file fetched from there into Downloads and opened (a click on it).
     var open: ((String) -> Void)?
+    /// A room on another node: a message's file downloaded into Downloads and revealed in Finder without opening (#5505).
+    var download: ((String) -> Void)?
     /// This Mac's room: opens a local file in its default external app from the context menu (#5274).
     var openExternal: ((String) -> Void)?
     /// A room on another node: a message's file fetched from there and saved where the user says.
@@ -254,6 +256,7 @@ struct RoomRowActions {
         a.preview = { RoomPictures.isPicture($0) ? model.view(picture: $0, inTopic: inTopic) : here ? model.preview(file: $0) : model.fetch(file: $0, as: .preview) }
         a.reveal = here ? { model.reveal($0) } : nil
         a.open = here ? nil : { RoomPictures.isPicture($0) ? model.view(picture: $0, inTopic: inTopic) : model.fetch(file: $0, as: .open) }
+        a.download = here ? nil : { model.fetch(file: $0, as: .download) }
         a.openExternal = here ? { model.openWorkspaceFile(URL(fileURLWithPath: $0)) } : nil
         a.saveAs = here ? nil : { model.fetch(file: $0, as: .saveAs) }
         a.picture = here ? nil : { model.picture($0) }
@@ -309,8 +312,12 @@ struct RoomMessageRow: View {
                         .accessibilityLabel("Select #\(message.seq)").accessibilityAddTraits(chosen ? .isSelected : [])
                         .contextMenu {
                             // Never empty: a right click on a button without a menu presses it.
-                            if let select = actions.select { Button(chosen ? "Deselect" : "Select") { select(message) } }
-                            if let to = actions.selectTo { Button("Select to Here") { to(message) } }
+                            if let select = actions.select {
+                                Button { select(message) } label: { Label(chosen ? "Deselect" : "Select", systemImage: chosen ? "minus.circle" : "checkmark.circle") }
+                            }
+                            if let to = actions.selectTo {
+                                Button { to(message) } label: { Label("Select to Here", systemImage: "checklist") }
+                            }
                         }
                     }
                 }
@@ -464,19 +471,31 @@ struct RoomMessageRow: View {
         .onHover { hovering = $0 }
         .contextMenu {
             if !message.deleted {
-                if actions.canReply { Button("Reply") { actions.reply(message.seq) } }
-                if let openTopic = actions.openTopic { Button("Reply in Topic") { openTopic(message.topic ?? message.seq) } }
-                if row.answers > 0, let replies = actions.replies { Button("Show \(row.answers) Repl\(row.answers == 1 ? "y" : "ies")") { replies(message.seq) } }
-                if let onlyFrom = actions.onlyFrom { Button("Only Messages from \(message.from == Room.you ? youWord : "@" + message.from)") { onlyFrom(message.from) } }
-                Button("Copy") { Clipboard.copy(message.text) }
-                ForEach(Array(RoomText.links(message.text).prefix(3)), id: \.self) { link in
-                    Button("Copy Link  \(link.count > 48 ? String(link.prefix(48)) + "…" : link)") { Clipboard.copy(link) }
+                if actions.canReply {
+                    Button { actions.reply(message.seq) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
                 }
-                if long { Button(expanded ? "Collapse" : "Expand") { toggleExpanded() } }
+                if let openTopic = actions.openTopic {
+                    Button { openTopic(message.topic ?? message.seq) } label: { Label("Reply in Topic", systemImage: "bubble.left.and.text.bubble.right") }
+                }
+                if row.answers > 0, let replies = actions.replies {
+                    Button { replies(message.seq) } label: { Label("Show \(row.answers) Repl\(row.answers == 1 ? "y" : "ies")", systemImage: "bubble.left.and.bubble.right") }
+                }
+                if let onlyFrom = actions.onlyFrom {
+                    Button { onlyFrom(message.from) } label: { Label("Only Messages from \(message.from == Room.you ? youWord : "@" + message.from)", systemImage: "line.3.horizontal.decrease.circle") }
+                }
+                Button { Clipboard.copy(message.text) } label: { Label("Copy", systemImage: "doc.on.doc") }
+                ForEach(Array(RoomText.links(message.text).prefix(3)), id: \.self) { link in
+                    Button { Clipboard.copy(link) } label: { Label("Copy Link  \(link.count > 48 ? String(link.prefix(48)) + "…" : link)", systemImage: "link") }
+                }
+                if long {
+                    Button { toggleExpanded() } label: { Label(expanded ? "Collapse" : "Expand", systemImage: expanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical") }
+                }
                 if let delete = actions.delete {
                     Divider()
-                    if let select = actions.select { Button("Select") { select(message) } }
-                    Button("Delete Message…", role: .destructive) { delete(message) }
+                    if let select = actions.select {
+                        Button { select(message) } label: { Label("Select", systemImage: "checkmark.circle") }
+                    }
+                    Button(role: .destructive) { delete(message) } label: { Label("Delete Message…", systemImage: "trash") }
                 }
             }
         }
@@ -619,18 +638,38 @@ struct RoomMessageRow: View {
                     .help(isMarkdown ? "点开：预览 Markdown\n\(path)" : (actions.open == nil ? path : "点开：下载到「下载」文件夹并打开\n\(path)"))
                     .contextMenu {
                         if isMarkdown {
-                            Button("Preview Markdown") { actions.preview?(path) }
-                            if let open = actions.open { Button("Download and Open") { open(path) } }
-                            if let openExternal = actions.openExternal { Button("Open in Default App") { openExternal(path) } }
-                            if let reveal = actions.reveal { Button("Show in Finder") { reveal(path) } }
-                            if let saveAs = actions.saveAs { Button("Save As…") { saveAs(path) } }
-                            Button("Copy Path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) }
+                            Button { actions.preview?(path) } label: { Label("Preview Markdown", systemImage: "doc.richtext") }
+                            if let open = actions.open {
+                                Button { open(path) } label: { Label("Download and Open", systemImage: "arrow.down.doc") }
+                            }
+                            if let download = actions.download {
+                                Button { download(path) } label: { Label("Download", systemImage: "arrow.down.circle") }
+                            }
+                            if let openExternal = actions.openExternal {
+                                Button { openExternal(path) } label: { Label("Open in Default App", systemImage: "arrow.up.forward.app") }
+                            }
+                            if let reveal = actions.reveal {
+                                Button { reveal(path) } label: { Label("Show in Finder", systemImage: "folder") }
+                            }
+                            if let saveAs = actions.saveAs {
+                                Button { saveAs(path) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
+                            }
+                            Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
                         } else {
-                            if actions.open != nil { Button("Download and Open") { actions.open?(path) } }
-                            Button("Quick Look") { actions.preview?(path) }
-                            if actions.reveal != nil { Button("Show in Finder") { actions.reveal?(path) } }
-                            if actions.saveAs != nil { Button("Save As…") { actions.saveAs?(path) } }
-                            Button("Copy Path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) }
+                            if let open = actions.open {
+                                Button { open(path) } label: { Label("Download and Open", systemImage: "arrow.down.doc") }
+                            }
+                            Button { actions.preview?(path) } label: { Label("Quick Look", systemImage: "eye") }
+                            if let download = actions.download {
+                                Button { download(path) } label: { Label("Download", systemImage: "arrow.down.circle") }
+                            }
+                            if let reveal = actions.reveal {
+                                Button { reveal(path) } label: { Label("Show in Finder", systemImage: "folder") }
+                            }
+                            if let saveAs = actions.saveAs {
+                                Button { saveAs(path) } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
+                            }
+                            Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(path, forType: .string) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
                         }
                     }
                 }

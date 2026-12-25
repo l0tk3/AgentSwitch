@@ -304,6 +304,11 @@ final class RoomMessageContextTests: XCTestCase {
         XCTAssertTrue(presentedTitles.contains("Copy"), "got: \(presentedTitles)")
         XCTAssertTrue(presentedTitles.contains("Select"), "got: \(presentedTitles)")
         XCTAssertTrue(presentedTitles.contains("Delete Message…"), "got: \(presentedTitles)")
+        // #5509: Context menu items carry native SF Symbol images.
+        for title in ["Reply", "Reply in Topic", "Copy", "Select", "Delete Message…"] {
+            let item = try XCTUnwrap(capturedMenu?.items.first(where: { $0.title == title }), "missing \(title)")
+            XCTAssertNotNil(item.image, "expected SF Symbol icon on context menu item \(title)")
+        }
 
         // Invoking Reply actually runs the SwiftUI `.contextMenu` action.
         let replyIdx = try XCTUnwrap(capturedMenu?.items.firstIndex(where: { $0.title == "Reply" }))
@@ -465,7 +470,10 @@ final class RoomMessageContextTests: XCTestCase {
         let (room, row) = try makeRoom(text: "Attached file below", files: ["/tmp/report.txt"])
         var actions = RoomRowActions()
         actions.preview = { _ in }
+        actions.open = { _ in }
+        actions.download = { _ in }
         actions.reveal = { _ in }
+        actions.saveAs = { _ in }
         actions.reply = { _ in }
         actions.delete = { _ in }
         actions.select = { _ in }
@@ -490,8 +498,14 @@ final class RoomMessageContextTests: XCTestCase {
             RoomMessageContextBridge.shared.handle(attachmentEv, windowOverride: window1, locationOverride: attachmentPt),
             .passthrough
         )
-        let attachmentMenuTitles = host1.menu(for: attachmentEv)?.items.map(\.title) ?? []
+        let attachmentMenu = host1.menu(for: attachmentEv)
+        let attachmentMenuTitles = attachmentMenu?.items.map(\.title) ?? []
+        XCTAssertTrue(attachmentMenuTitles.contains("Download"), "remote attachment Download expected, got: \(attachmentMenuTitles)")
         XCTAssertTrue(attachmentMenuTitles.contains("Copy Path"), "attachment menu expected, got: \(attachmentMenuTitles)")
+        for title in ["Download and Open", "Quick Look", "Download", "Show in Finder", "Save As…", "Copy Path"] {
+            let item = try XCTUnwrap(attachmentMenu?.items.first(where: { $0.title == title }), "missing \(title)")
+            XCTAssertNotNil(item.image, "expected SF Symbol icon on attachment menu item \(title)")
+        }
 
         // 2. Multi-select mode (`actions.chosen != nil`): anchor is inactive and unregistered -> passthrough.
         actions.chosen = false
