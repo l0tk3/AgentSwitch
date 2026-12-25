@@ -42,8 +42,8 @@ targets:
       properties:
         CFBundleDisplayName: AgentSwitch
         CFBundleName: AgentSwitch
-        CFBundleShortVersionString: "1.5.46"
-        CFBundleVersion: "59"
+        CFBundleShortVersionString: "1.5.47"
+        CFBundleVersion: "60"
         LSMinimumSystemVersion: "14.0"
         LSApplicationCategoryType: public.app-category.developer-tools
         CFBundleIconFile: AppIcon
