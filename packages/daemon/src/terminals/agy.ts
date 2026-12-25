@@ -126,19 +126,21 @@ export const AGY_RATING_TITLE = "agy 在请你打分";
 export const AGY_RATING_SKIP_LABEL = "跳过";
 const AGY_RATING_PROMPT = "How's the CLI experience so far? Help us improve:";
 const AGY_RATING_OPTIONS = /^\s*\[1\]\s+Good\s+\[2\]\s+Fine\s+\[3\]\s+Bad\s+\[0\]\s+Skip\s*$/;
-/** Maximum non-empty footer/status rows allowed under the rating options row (e.g. `? for shortcuts`, model badge). */
-const AGY_RATING_UNDER = 2;
+/** Maximum non-empty footer/status rows allowed under the rating options row (e.g. `└ Tip:`, `? for shortcuts`, model badge). */
+const AGY_RATING_UNDER = 3;
 /** An active input box or rule below the matched row means the match is conversation text, not the bottom survey. */
 const AGY_INPUT_BELOW = /^\s*(?:[─━═]{3,}|>(?:\s|$))/u;
 /** Compact Antigravity model + effort badge printed by `agy` or `hookClient.ts agy` (e.g. `Gemini 3.1 Pro · low`,
- *  `Gemini 4 Neon (Medium)`): whole-line anchored, requires a known family + version + effort suffix so ordinary prose
- *  such as `Gemini 3.1 Pro is affected.` never matches (review #3643, #3659). */
-const AGY_MODEL_EFFORT = /^(?:Gemini|Claude|GPT)\s+\d+(?:\.\d+)?(?:\s+[A-Za-z][A-Za-z0-9-]*){0,2}(?:\s+·\s*(?:none|low|medium|high|xhigh|max)|\s+\((?:None|Low|Medium|High|XHigh|Max)\))$/i;
+ *  `Gemini 4 Neon (Medium)`, `Orchestrator (Neon)`): whole-line anchored, requires a known family + version + effort
+ *  suffix (or `Orchestrator (<model>)`) so ordinary prose such as `Gemini 3.1 Pro is affected.` never matches (review #3643, #3659). */
+const AGY_MODEL_EFFORT = /^(?:(?:Gemini|Claude|GPT)\s+\d+(?:\.\d+)?(?:\s+[A-Za-z][A-Za-z0-9-]*){0,2}(?:\s+·\s*(?:none|low|medium|high|xhigh|max)|\s+\((?:None|Low|Medium|High|XHigh|Max)\))|Orchestrator\s+\([A-Za-z][A-Za-z0-9-]*\))$/i;
 const AGY_SHORTCUTS_ROW = /^\?\s+for\s+shortcuts(?:\s{2,}(.+))?$/i;
+const AGY_TIP_ROW = /^└\s+Tip:\s+\S/u;
 
 function isAgyRatingFooterRow(trimmed: string, statusLine?: string): boolean {
   const known = statusLine?.trim() || "";
   if (known && trimmed === known) return true;
+  if (AGY_TIP_ROW.test(trimmed)) return true;
   const m = AGY_SHORTCUTS_ROW.exec(trimmed);
   if (m) {
     if (!m[1]) return true;
@@ -174,27 +176,51 @@ export function agyRatingOnScreen(lines: readonly string[], statusLine?: string)
 }
 
 /** What Antigravity shows in its empty input for the permission mode it is in, word for word (all there are in 1.5.31),
- *  drawn faint: dim, or a grey that is not the terminal's dim (user #4120: a seat held back as 输入框里有字 with nothing
- *  typed). Spaces are left out: on a narrow screen the words are broken over rows anywhere. */
-const AGY_MODE_HINTS: ReadonlySet<string> = new Set([
+ *  drawn faint: dim, or a muted colour that is not the terminal's dim (user #4120, #5710: a seat held back as 输入框里有字
+ *  with nothing typed). Spaces are left out: on a narrow screen the words are wrapped or truncated with `...` by
+ *  `PromptModel.View` → `truncateToWidth`. */
+const AGY_MODE_HINT_LIST: readonly string[] = [
   "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
   "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
   "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
   "Plan mode: research & plan only (shift+tab to cycle)",
-].map((hint) => hint.replace(/\s+/gu, "")));
+].map((hint) => hint.replace(/\s+/gu, ""));
+const AGY_MODE_HINTS: ReadonlySet<string> = new Set(AGY_MODE_HINT_LIST);
+/** Minimum non-space prefix length before `...`/`…` for a narrow-screen truncated mode hint (covers down to ~14 cols). */
+const AGY_TRUNCATED_HINT_MIN = 8;
+
+function isAgyModeHint(compact: string): boolean {
+  if (AGY_MODE_HINTS.has(compact)) return true;
+  const cut = compact.endsWith("...") ? compact.slice(0, -3) : compact.endsWith("…") ? compact.slice(0, -1) : null;
+  return cut !== null && cut.length >= AGY_TRUNCATED_HINT_MIN && AGY_MODE_HINT_LIST.some((h) => h.startsWith(cut) && cut.length < h.length);
+}
 
 const AGY_MARK = /^(\s*)>(?:\s|$)/u;
+/** Antigravity's bash (`!`) or code-search (`:`) prompt replacing `>` at column 0 under the box's top rule (`PromptModel.promptChevron`). */
+const AGY_ALT_MARK = /^[!:](?:\s|$)/u;
 
-/** The rule over or under the input box whose mark stands `indent` columns in: what is typed stands further in than the
- *  box's edge, so a line of dashes in a draft is not one. */
-const agyBoxRule = (text: string, indent: number): boolean => { const m = /^(\s*)[─━]{4,}\s*$/u.exec(text); return !!m && m[1]!.length <= indent; };
+/** The rule over or under the input box whose mark stands `indent` columns in: plain `─━`, or Antigravity's post-turn
+ *  bottom divider with its context usage badge (`──── 12% ctx ──`, `renderContextDivider`). What is typed stands further
+ *  in than the box's edge, so a line of dashes in a draft is not one. */
+const agyBoxRule = (text: string, indent: number): boolean => {
+  const m = /^(\s*)(?:[─━]{4,}|[─━]{3,}\s*\d{1,3}%(?:\s*ctx)?\s*[─━]{1,})\s*$/u.exec(text);
+  return !!m && m[1]!.length <= indent;
+};
 
-/** The input box's letters (no spaces), each with whether it is dim and whether it is faint (dim or grey); null when
- *  its mark is not on the screen. The lowest row that begins with `>` is in the box, but may be a line of the draft:
- *  the box begins at the first row under the rule over it, when that is a mark too. */
+/** Lines that only appear below a historical sent `> prompt` (assistant response bullets/results or post-turn cards/surveys),
+ *  never below Antigravity's active input box (user #5710). */
+const AGY_NOT_INPUT_FOOTER = /^\s*(?:[●⏺]\s+\S|⎿\s+\S|How's the CLI experience so far\?|\[1\]\s+Good\s+\[2\]\s+Fine\b)|(?:\bPress Enter\/Esc to dismiss\b|\besc to dismiss\b|\by\/enter confirm\b|↑\/↓ navigate\s*·\s*1-3 select)/iu;
+
+/** The input box's letters (no spaces), each with whether it is dim and whether it is faint (dim or muted); null when
+ *  its mark is not on the screen (or replaced by `!` / `:` mode or a post-turn overlay above which only history `>` exists).
+ *  The lowest row that begins with `>` is in the box, but may be a line of the draft: the box begins at the first row
+ *  under the rule over it, when that is a mark too. */
 function agyInputLetters(rows: readonly ScreenRow[]): { ch: string; dim: boolean; faint: boolean }[] | null {
   let head = rows.length - 1;
-  while (head >= 0 && !AGY_MARK.test(rows[head]!.text)) head -= 1;
+  while (head >= 0 && !AGY_MARK.test(rows[head]!.text)) {
+    if (AGY_ALT_MARK.test(rows[head]!.text) && head > 0 && agyBoxRule(rows[head - 1]!.text, 0) && !rows[head]!.dim[0]) return null;
+    head -= 1;
+  }
   if (head < 0) return null;
   for (let i = head - 1; i >= 0; i--) {
     const m = AGY_MARK.exec(rows[i]!.text);
@@ -206,6 +232,8 @@ function agyInputLetters(rows: readonly ScreenRow[]): { ch: string; dim: boolean
   }
   const mark = AGY_MARK.exec(rows[head]!.text)!;
   const close = rows.findIndex((r, i) => i > head && agyBoxRule(r.text, mark[1]!.length));
+  const below = rows.slice(close < 0 ? head + 1 : close + 1);
+  if (below.some((r) => AGY_NOT_INPUT_FOOTER.test(r.text))) return null;
   const letters: { ch: string; dim: boolean; faint: boolean }[] = [];
   for (let i = head; i < (close < 0 ? head + 1 : close); i++) {
     const row = rows[i]!;
@@ -223,9 +251,9 @@ export function agyInputState(rows: readonly ScreenRow[], statusLine?: string): 
   const letters = agyInputLetters(rows);
   if (!letters) return "missing";
   if (letters.every((l) => l.dim)) return "empty";
-  // Its mode's hint, faint but for at most its first letter (where the cursor stands, drawn reversed): nothing typed.
-  // The same words typed in (not faint) are a draft.
-  return AGY_MODE_HINTS.has(letters.map((l) => l.ch).join("")) && letters.slice(1).every((l) => l.faint) ? "empty" : "draft";
+  // Its mode's hint (full or narrow-truncated `...`), faint but for at most its first letter (where the cursor stands,
+  // drawn reversed): nothing typed. The same words typed in (not faint) are a draft.
+  return isAgyModeHint(letters.map((l) => l.ch).join("")) && letters.slice(1).every((l) => l.faint) ? "empty" : "draft";
 }
 
 /** The first character typed in its input; null: none. A `/` there is a command, on the mark's row or under it. */

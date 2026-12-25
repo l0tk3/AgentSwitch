@@ -795,11 +795,31 @@ export type ScreenRow = { readonly text: string; readonly dim: readonly boolean[
    *  may be grey without being dim (Antigravity 1.5.31, user #4120). Absent: not read. */
   readonly grey?: readonly boolean[] };
 
-/** A cell drawn in a grey: the palette's bright black or one of its greys (232–255 but the brightest), or an RGB
- *  colour whose three parts are within a few steps of each other and not near white. */
+/** Muted grey or low-chroma theme placeholder colour: neither near-black light-theme ink (`max < 55`) nor near-white
+ *  dark-theme ink (`max > 210` / `min > 190`), allowing tinted Antigravity themes (Winter, Tokyo Night, Solarized) whose
+ *  placeholder RGB has a blue/green cast (user #5710). */
+function mutedRgb(r: number, g: number, b: number): boolean {
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), diff = max - min;
+  if (max < 55 || max > 210 || min > 190) return false;
+  return diff <= 24 || (diff <= 80 && diff * 2 <= max);
+}
+
+/** A cell drawn in a faint/muted colour: bright black, mid-tone palette grey (236–250), or a 256-colour cube / RGB
+ *  colour passing `mutedRgb`. */
 function greyCell(cell: import("@xterm/headless").IBufferCell): boolean {
-  if (cell.isFgPalette()) { const c = cell.getFgColor(); return c === 8 || (c >= 232 && c <= 250); }
-  if (cell.isFgRGB()) { const c = cell.getFgColor(), r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255; return Math.max(r, g, b) - Math.min(r, g, b) <= 24 && Math.max(r, g, b) <= 200; }
+  if (cell.isFgPalette()) {
+    const c = cell.getFgColor();
+    if (c === 8 || (c >= 236 && c <= 250)) return true;
+    if (c >= 16 && c <= 231) {
+      const idx = c - 16, steps = [0, 95, 135, 175, 215, 255];
+      return mutedRgb(steps[Math.floor(idx / 36)]!, steps[Math.floor(idx / 6) % 6]!, steps[idx % 6]!);
+    }
+    return false;
+  }
+  if (cell.isFgRGB()) {
+    const c = cell.getFgColor();
+    return mutedRgb((c >> 16) & 255, (c >> 8) & 255, c & 255);
+  }
   return false;
 }
 

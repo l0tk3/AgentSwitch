@@ -19,12 +19,13 @@ import { agyOffer, ModelOffers } from "../src/models/modelOffers.js";
 import { agyGeminiDir, agyHome, agyMessages, agyToolCalls, agyTranscript } from "../src/sessions/agy.js";
 import { SessionMonitor, type SessionSources } from "../src/sessions/monitor.js";
 import { SessionSearch } from "../src/sessions/search.js";
-import { AGY_MCP_SERVER, agyDenyRules, agyInputEmpty, agyMcpEntry, agySettings, agyStatus, ensureAgyMcp } from "../src/terminals/agy.js";
+import { Terminal } from "@xterm/headless";
+import { AGY_MCP_SERVER, agyDenyRules, agyFirstTyped, agyInputEmpty, agyInputState, agyMcpEntry, agySettings, agyStatus, ensureAgyMcp } from "../src/terminals/agy.js";
 import { slashCommands } from "../src/terminals/commands.js";
 import { elsewhereCheck, type Proc } from "../src/terminals/elsewhere.js";
 import { readRecord, readStep, readStepImage } from "../src/sessions/record.js";
 import { probeModels } from "../src/profiles/apiKeys.js";
-import { choicesOnScreen, goesOnWith, TerminalHost, type Launcher, type TerminalInfo } from "../src/terminals/host.js";
+import { choicesOnScreen, goesOnWith, screenRows, TerminalHost, type Launcher, type TerminalInfo } from "../src/terminals/host.js";
 import { AGY_KEYED, agentLauncher, HOOK_SCRIPT } from "../src/terminals/launch.js";
 import { agySettingsFile, pretrust, trustInAgy } from "../src/terminals/trustedFolders.js";
 import { TARGETS_PATH } from "./helpers.js";
@@ -330,6 +331,80 @@ describe("an Antigravity terminal", () => {
       expect(agyInputEmpty([row("────"), ...parts.map((t, i) => grey((i ? "  " : "> ") + t, i ? 0 : 3)), row("────")])).toBe(true);
     }
     expect(agyInputEmpty([row("Requesting permission for:"), row("   rm x")])).toBe(false);
+
+    // Narrow terminals: agy 1.5.31 truncates its mode hint with `...` via `truncateToWidth` instead of wrapping (#5710).
+    expect(agyInputEmpty([row("────"), grey("> Auto mode: edits & safe commands auto-ap...", 3), row("────")])).toBe(true);
+    expect(agyInputEmpty([row("────"), grey("> Accept-edits mode: file edits...", 3), row("────")])).toBe(true);
+    expect(agyInputEmpty([row("────"), grey("> Plan mode: research…", 3), row("────")])).toBe(true);
+    expect(agyInputEmpty([row("────"), grey("> Best-of-N mode: parallel arms...", 3), row("────")])).toBe(true);
+    // Truncated hint guards: bright typed text, too-short prefixes, custom text, or extra suffixes stay draft.
+    expect(agyInputEmpty([row("────"), row("> Auto mode: edits & safe commands auto-ap..."), row("────")])).toBe(false);
+    expect(agyInputEmpty([row("────"), grey("> Auto...", 3), row("────")])).toBe(false);
+    expect(agyInputEmpty([row("────"), grey("> Custom mode: my draft...", 3), row("────")])).toBe(false);
+    expect(agyInputEmpty([row("────"), grey("> Auto mode: edits & safe commands... x", 3), row("────")])).toBe(false);
+    expect(agyInputEmpty([row("────"), grey("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)...", 3), row("────")])).toBe(false);
+
+    // Post-turn bottom rule with context usage badge (`──── 3% ctx ──`, `renderContextDivider`, #5710).
+    expect(agyInputEmpty([row("────"), grey("> Accept-edits mode: file edits", 3), grey("auto-approved (shift+tab to cycle)", 0), row("────────────── 3% ctx ──")])).toBe(true);
+    expect(agyInputEmpty([row("────"), row("> "), row("────────────── 12% ctx ──"), row("────")])).toBe(true);
+    expect(agyInputEmpty([row("────"), row(">"), row("  my draft"), row("────────────── 100% ctx ──")])).toBe(false);
+    expect(agyInputEmpty([row("────"), row(">"), row("  ──── 3% ctx ──"), row("  my draft"), row("────")])).toBe(false);
+
+    // Historical `> user message` above an assistant reply or post-turn card when the bottom input box is absent (#5710):
+    // must report `missing` rather than falsely claiming the user has a draft in the input box.
+    expect(agyInputState([row("────"), row("> [Room Dev · #10]"), row("────"), row("● 好的，已完成")])).toBe("missing");
+    expect(agyInputState([row("────"), row("> check quota"), row("  ok"), row("Confirm banked quota reset?"), row("y/enter confirm · n/esc cancel")])).toBe("missing");
+    expect(agyInputState([row("────"), row("> /btw hi"), row("────"), row("Press Enter/Esc to dismiss")])).toBe("missing");
+    // Bash (`!`) or code-search (`:`) mode replacing `>` under the box top rule: `missing`, not prior `>` draft.
+    const bashMode = [row("────"), row("> /clear"), row("────"), row("  done"), row("────"), row("! ls"), row("────")];
+    expect(agyInputState(bashMode)).toBe("missing");
+    expect(agyFirstTyped(bashMode)).toBeNull();
+    // Real drafts inside an active box (including bullets, indented rules + `!`, or `└ Tip:` below) remain `draft`.
+    expect(agyInputState([row("────"), row("> my draft"), row("● pasted bullet"), row("────")])).toBe("draft");
+    expect(agyInputState([row("────"), row("> my draft"), row("  ! echo hi"), row("────")])).toBe("draft");
+    expect(agyInputState([row("────"), row("> my draft"), row("  ────"), row("  ! echo hi"), row("────")])).toBe("draft");
+    expect(agyInputState([row("────"), row("> my draft"), row("──────────── 3% ctx ──"), row("└ Tip: Press shift+tab")])).toBe("draft");
+    expect(agyInputState([row("────"), row("> "), row("──────────── 3% ctx ──"), row("└ Tip: Press shift+tab")])).toBe("empty");
+    expect(agyInputState([row("────"), row("> prev"), row("────"), row("● answer"), row("────"), row("> new draft"), row("────")])).toBe("draft");
+  });
+
+  it("recognizes tinted Winter/Tokyo-Night/Solarized placeholder RGB & 256-color cells without misclassifying typed text (#5710)", async () => {
+    const render = async (ansi: string, cols = 80, rows = 8) => {
+      const term = new Terminal({ cols, rows, allowProposedApi: true });
+      await new Promise<void>((done) => term.write(ansi, done));
+      const out = screenRows(term, rows);
+      term.dispose();
+      return out;
+    };
+    const hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    // Reversed cursor on `A`, then tinted muted RGB/256-color placeholder text (Winter Ice Crystal, Winter Pine, Tokyo Night, Solarized, xterm-256 steel blue).
+    for (const fg of [
+      "38;2;90;114;160",   // winter ice-crystal dark #5a72a0
+      "38;2;83;101;138",   // winter ice-crystal light #53658a
+      "38;2;139;177;143",  // winter pine #8bb18f
+      "38;2;86;95;137",    // tokyo-night #565f89
+      "38;2;88;110;117",   // solarized #586e75
+      "38;5;67",           // xterm-256 cube steel-blue downgrade of #5a72a0
+    ]) {
+      const wide = await render(`────\r\n> \x1b[7m${hint[0]}\x1b[27m\x1b[${fg}m${hint.slice(1)}\x1b[0m\r\n──────────── 4% ctx ──`);
+      expect(agyInputState(wide)).toBe("empty");
+      const narrow = await render(`────\r\n> \x1b[7mA\x1b[27m\x1b[${fg}muto mode: edits & safe commands...\x1b[0m\r\n──────────── 4% ctx ──`, 44, 8);
+      expect(agyInputState(narrow)).toBe("empty");
+    }
+    // Primary dark-theme ink, near-black light-theme ink, bright accents, and default fg typing the exact hint text stay `draft`.
+    for (const fg of [
+      "0",                 // default terminal fg
+      "38;2;232;234;237",  // default-dark primary #e8eaed
+      "38;2;250;241;223",  // winter-pine primary #faf1df
+      "38;2;192;202;245",  // tokyo-night primary #c0caf5
+      "38;2;32;33;36",     // default-light primary #202124
+      "38;2;25;39;32",     // winter-snow primary #192720
+      "38;2;11;18;48",     // ice-crystal light primary #0b1230
+      "38;2;66;133;244",   // bright blue accent #4285f4
+    ]) {
+      const typed = await render(`────\r\n> \x1b[${fg}m${hint}\x1b[0m\r\n────`);
+      expect(agyInputState(typed)).toBe("draft");
+    }
   });
 });
 

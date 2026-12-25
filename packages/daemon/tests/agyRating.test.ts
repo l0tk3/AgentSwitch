@@ -133,12 +133,28 @@ describe("agy proactive rating prompt (#2956, #2962, #3631)", () => {
       }
     }
 
-    // Actual two-row footer (`? for shortcuts` + model badge) and custom session model status line -> MUST match (review #3643, #3659).
+    // Actual two-row footer (`? for shortcuts` + model badge), three-row footer with `└ Tip:` + `Orchestrator (Neon)`,
+    // and custom session model status line -> MUST match (review #3643, #3659, user #5710).
     expect(choicesOnScreen([...survey, "? for shortcuts", "Gemini 3.1 Pro · low"], 90, "agy")).toEqual({
       title: "agy 在请你打分",
       options: [{ label: "跳过", key: "0" }],
       selected: 0,
     });
+    const withTipAndOrchestrator = [
+      "────────────────────────────────────────────────────────────",
+      "> previous prompt",
+      "● done",
+      ...survey,
+      "└ Tip: Press shift+tab to cycle modes",
+      "? for shortcuts",
+      "Orchestrator (Neon)",
+    ];
+    expect(choicesOnScreen(withTipAndOrchestrator, 90, "agy")).toEqual({
+      title: "agy 在请你打分",
+      options: [{ label: "跳过", key: "0" }],
+      selected: 0,
+    });
+    expect(agyInputState(withTipAndOrchestrator.map((text) => ({ text, dim: Array(text.length).fill(false) })))).toBe("missing");
     expect(choicesOnScreen([...survey, "CustomRelayModel"], 90, "agy")).toBeNull();
     expect(choicesOnScreen([...survey, "CustomRelayModel"], 90, "agy", "CustomRelayModel")).toEqual({
       title: "agy 在请你打分",
