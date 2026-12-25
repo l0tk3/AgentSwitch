@@ -127,9 +127,11 @@ enum MainWindowPreview {
                 keptArgs.merging([InterfaceLook.key: look.rawValue, AppTheme.key: theme.rawValue]) { _, new in new },
                 forName: UserDefaults.argumentDomain
             )
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
         }
         defer {
             UserDefaults.standard.setVolatileDomain(keptArgs, forName: UserDefaults.argumentDomain)
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
             RoomsDemo.instead = nil
             showcaseTerminals = nil
         }

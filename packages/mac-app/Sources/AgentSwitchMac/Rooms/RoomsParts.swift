@@ -1054,6 +1054,8 @@ struct RoomMemberCard: View {
     @Environment(\.youWord) var youWord
     let seat: RoomSeat
     let home: String
+    /// Whether this card is opened inside the Dispatch desk channel (`room.desk == true`), where Dispatch is sole admin.
+    var isDesk: Bool = false
     /// What it says it is changing now (§9).
     var claim: RoomClaim? = nil
     let setCanAdd: (Bool) -> Void
@@ -1155,23 +1157,25 @@ struct RoomMemberCard: View {
             .padding(.bottom, 12)
             if seat.here {
                 HairRule(color: Look.line)
-                Button { setCanAdd(!seat.canAdd) } label: {
-                    HStack(spacing: 10) {
-                        Text("Admin").mono(12.5)
-                        Spacer()
-                        if look.isClassic {
-                            Toggle("", isOn: .constant(seat.canAdd)).labelsHidden().toggleStyle(.switch).controlSize(.mini).allowsHitTesting(false)
-                        } else {
-                            Text(seat.canAdd ? "[x]" : "[ ]").code(12.5)
+                if !isDesk {
+                    Button { setCanAdd(!seat.canAdd) } label: {
+                        HStack(spacing: 10) {
+                            Text("Admin").mono(12.5)
+                            Spacer()
+                            if look.isClassic {
+                                Toggle("", isOn: .constant(seat.canAdd)).labelsHidden().toggleStyle(.switch).controlSize(.mini).allowsHitTesting(false)
+                            } else {
+                                Text(seat.canAdd ? "[x]" : "[ ]").code(12.5)
+                            }
                         }
+                        .foregroundStyle(Look.ink)
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(Look.ink)
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .help("管理员：可以拉人、恢复已结束的会话、禁言和踢人。")
+                    HairRule(color: Look.line)
                 }
-                .buttonStyle(.plain)
-                .help("管理员：可以拉人、恢复已结束的会话、禁言和踢人。")
-                HairRule(color: Look.line)
                 if seat.needsResume {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         BlinkingSquare()

@@ -199,4 +199,60 @@ final class RoomsSeatModelTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testDeskMemberCardHidesAdminToggleForStoppedDispatch() throws {
+        let json = """
+        {
+          "handle": "captain",
+          "kind": "session",
+          "joinedAt": 1700000000000,
+          "addedBy": "you",
+          "canAdd": true,
+          "byAgent": false,
+          "state": "exited",
+          "card": {
+            "agent": "claude-code",
+            "cwd": "/Users/you/Projects/AgentSwitch",
+            "model": "claude-sonnet-4-6"
+          }
+        }
+        """
+        let seat = try JSONDecoder().decode(RoomSeat.self, from: Data(json.utf8))
+        XCTAssertNil(seat.terminal)
+        XCTAssertTrue(seat.here)
+        XCTAssertTrue(seat.canAdd)
+
+        for look in [InterfaceLook.classic, .pixel] {
+            let normal = NSHostingView(rootView: RoomMemberCard(
+                seat: seat,
+                home: "/Users/you",
+                isDesk: false,
+                setCanAdd: { _ in },
+                setMuted: { _ in },
+                resume: {},
+                mention: {},
+                kick: {},
+                avatar: {}
+            ).environment(\.interfaceLook, look))
+
+            let desk = NSHostingView(rootView: RoomMemberCard(
+                seat: seat,
+                home: "/Users/you",
+                isDesk: true,
+                setCanAdd: { _ in },
+                setMuted: { _ in },
+                resume: {},
+                mention: {},
+                kick: {},
+                avatar: {}
+            ).environment(\.interfaceLook, look))
+
+            let normalSize = normal.fittingSize
+            let deskSize = desk.fittingSize
+            XCTAssertGreaterThan(deskSize.width, 280)
+            XCTAssertGreaterThan(deskSize.height, 180)
+            XCTAssertLessThan(deskSize.height, normalSize.height, "Desk card should omit the interactive Admin toggle row in \(look)")
+        }
+    }
 }

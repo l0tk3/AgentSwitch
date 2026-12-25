@@ -1,15 +1,18 @@
 import AgentSwitchMacCore
+import AppKit
+import QuartzCore
 import SwiftUI
 
 // Real frontend Christmas visual decorations (Classic + Pixel, Light + Dark):
-// - Winter sky wash + crisp snowflakes (especially vivid in Light mode)
-// - Delicate fairy lights strip under MainBar
+// - Winter sky wash + crisp snowflakes (Core Animation CAEmitterLayer + sRGB sprite cache + static fallback)
+// - Delicate fairy lights strip under MainBar (static wire + Core Animation GPU alternating bulb opacity)
 // - Organic snowdrift caps on Classic cards & compose boxes
 // - Compact top bar holiday pill
 // - Santa hats for every RoomFaceView member (Classic vector + Pixel 12×8 sprite)
 //
-// All decorative layers are strictly `allowsHitTesting(false)`, never touch raw terminal panes,
-// and freeze cleanly under Reduce Motion, off-screen windows, or `-designPreview`.
+// All decorative layers are strictly non-interactive (`allowsHitTesting(false)` / `hitTest(_) -> nil`),
+// run entirely on the GPU without SwiftUI display-graph ticks, never touch raw terminal panes, and freeze
+// cleanly under Reduce Motion, Low Power Mode, hidden/occluded/minimized windows, or `-designPreview`.
 
 /// Soft winter sky gradient wash along top window chrome and non-terminal page headers.
 struct ChristmasWinterSky: View {
@@ -34,9 +37,325 @@ struct ChristmasWinterSky: View {
     }
 }
 
+// MARK: - Core Animation motion monitor & sRGB bitmap helpers
+
+/// Observes window occlusion/miniaturization, Low Power Mode, and Reduce Motion for Christmas AppKit layers,
+/// feeding `ChristmasMotionPolicy.shouldAnimate(...)` and cleaning up every observer on detach and `deinit`.
+@MainActor
+private final class ChristmasMotionMonitor {
+    private weak var view: NSView?
+    private var onScreen: Bool = true
+    private var reduceMotion: Bool = false
+    private var closing: Bool = false
+    private var current: Bool?
+    private let onChange: (Bool) -> Void
+
+    private nonisolated(unsafe) var defaultObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
+
+    init(view: NSView, onChange: @escaping (Bool) -> Void) {
+        self.view = view
+        self.onChange = onChange
+
+        let center = NotificationCenter.default
+        defaultObservers = [
+            center.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            },
+        ]
+        workspaceObservers = [
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            },
+        ]
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for observer in defaultObservers { center.removeObserver(observer) }
+        for observer in windowObservers { center.removeObserver(observer) }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers { wsCenter.removeObserver(observer) }
+    }
+
+    func update(onScreen: Bool, reduceMotion: Bool) {
+        self.onScreen = onScreen
+        self.reduceMotion = reduceMotion
+        refresh()
+    }
+
+    func detachWindow(resetState: Bool = false) {
+        let center = NotificationCenter.default
+        for observer in windowObservers { center.removeObserver(observer) }
+        windowObservers = []
+        if resetState {
+            closing = false
+            current = nil
+        }
+    }
+
+    func attachWindow(_ window: NSWindow?) {
+        detachWindow()
+        closing = false
+        guard let window else {
+            refresh(forceWindowDetached: true)
+            return
+        }
+        let center = NotificationCenter.default
+        let names: [NSNotification.Name] = [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+        ]
+        windowObservers = names.map { name in
+            center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.closing = false
+                    self?.refresh()
+                }
+            }
+        }
+        windowObservers.append(
+            center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.closing = true
+                    self?.refresh()
+                }
+            }
+        )
+        refresh()
+    }
+
+    func refresh(forceWindowDetached: Bool = false) {
+        let next = evaluate(forceWindowDetached: forceWindowDetached)
+        guard next != current else { return }
+        current = next
+        onChange(next)
+    }
+
+    private func evaluate(forceWindowDetached: Bool) -> Bool {
+        let window = (forceWindowDetached || closing) ? nil : view?.window
+        let windowVisible = (window?.isVisible ?? false)
+            && (window?.occlusionState.contains(.visible) ?? false)
+            && !(view?.isHiddenOrHasHiddenAncestor ?? true)
+        let windowMiniaturized = window?.isMiniaturized ?? false
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let reduced = reduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        return ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: AppDelegate.previewOnly,
+            reduceMotion: reduced,
+            lowPowerMode: lowPower,
+            onScreen: onScreen,
+            windowVisible: windowVisible,
+            windowMiniaturized: windowMiniaturized
+        )
+    }
+}
+
+/// Creates a top-down sRGB bitmap `CGContext` at `scale` backing scale so decorative sprites and static
+/// fallbacks never hit XDR HDR `ColorBox.resolveHDR` / ColorSync lookups.
+private func makeSRGBContext(logicalSize: CGSize, scale: CGFloat, antialias: Bool) -> CGContext? {
+    let pxW = Int((logicalSize.width * scale).rounded(.up))
+    let pxH = Int((logicalSize.height * scale).rounded(.up))
+    guard pxW > 0, pxH > 0 else { return nil }
+    guard let ctx = CGContext(
+        data: nil,
+        width: pxW,
+        height: pxH,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: ChristmasPalette.sRGB,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    ctx.setAllowsAntialiasing(antialias)
+    ctx.setShouldAntialias(antialias)
+    ctx.translateBy(x: 0, y: CGFloat(pxH))
+    ctx.scaleBy(x: scale, y: -scale)
+    return ctx
+}
+
+private func quantizedScaleHalf(_ scale: CGFloat) -> Int {
+    max(2, Int((scale * 2).rounded()))
+}
+
+// MARK: - Snowflakes (CAEmitterLayer + sRGB sprite cache + static fallback)
+
+/// Pre-rendered sRGB snowflake sprite set cached once per `(classic, dark, scale)`.
+@MainActor
+private final class ChristmasSnowSpriteCache {
+    struct Key: Hashable {
+        let classic: Bool
+        let dark: Bool
+        let scaleHalf: Int
+    }
+
+    struct Sprites {
+        let crystalPrimary: CGImage
+        let crystalAlt: CGImage
+        let dotPrimary: CGImage
+        let dotFrosted: CGImage
+    }
+
+    static let shared = ChristmasSnowSpriteCache()
+    private var cache: [Key: Sprites] = [:]
+
+    func sprites(classic: Bool, dark: Bool, scale: CGFloat) -> Sprites? {
+        let key = Key(classic: classic, dark: dark, scaleHalf: quantizedScaleHalf(scale))
+        if let hit = cache[key] { return hit }
+        let renderScale = CGFloat(key.scaleHalf) / 2.0
+        guard let built = build(classic: classic, dark: dark, scale: renderScale) else { return nil }
+        if cache.count >= 16 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = built
+        return built
+    }
+
+    private func build(classic: Bool, dark: Bool, scale: CGFloat) -> Sprites? {
+        if classic {
+            guard
+                let c1 = renderClassicCrystal(radius: 5.4, dark: dark, mint: false, scale: scale),
+                let c2 = renderClassicCrystal(radius: 4.1, dark: dark, mint: true, scale: scale),
+                let d1 = renderClassicDot(radius: 2.1, dark: dark, frosted: false, scale: scale),
+                let d2 = renderClassicDot(radius: 2.0, dark: dark, frosted: true, scale: scale)
+            else { return nil }
+            return Sprites(crystalPrimary: c1, crystalAlt: c2, dotPrimary: d1, dotFrosted: d2)
+        } else {
+            guard
+                let c1 = renderPixelCrystal(px: 2.0, dark: dark, mint: false, scale: scale),
+                let c2 = renderPixelCrystal(px: 1.5, dark: dark, mint: true, scale: scale),
+                let d1 = renderPixelDot(px: 2.0, dark: dark, frosted: false, scale: scale),
+                let d2 = renderPixelDot(px: 3.0, dark: dark, frosted: true, scale: scale)
+            else { return nil }
+            return Sprites(crystalPrimary: c1, crystalAlt: c2, dotPrimary: d1, dotFrosted: d2)
+        }
+    }
+
+    private func renderClassicCrystal(radius r: CGFloat, dark: Bool, mint: Bool, scale: CGFloat) -> CGImage? {
+        let side = ceil((r + 3.0) * 2.0)
+        guard let ctx = makeSRGBContext(logicalSize: CGSize(width: side, height: side), scale: scale, antialias: true) else { return nil }
+        let center = CGPoint(x: side * 0.5, y: side * 0.5)
+        let lineW = max(0.85, r * 0.19)
+        ctx.setLineCap(.round)
+        if dark {
+            let hex = mint ? ChristmasPalette.snowMintDarkHex : ChristmasPalette.snowWhiteHex
+            ctx.setStrokeColor(ChristmasPalette.cg(hex, alpha: 0.34))
+            ctx.setLineWidth(lineW)
+            Self.addSnowflakePath(to: ctx, center: center, radius: r, rotation: 0)
+            ctx.strokePath()
+        } else {
+            ctx.setStrokeColor(ChristmasPalette.cg(ChristmasPalette.snowOutlineLightHex, alpha: 0.68))
+            ctx.setLineWidth(lineW + 1.4)
+            Self.addSnowflakePath(to: ctx, center: CGPoint(x: center.x, y: center.y + 0.6), radius: r, rotation: 0)
+            ctx.strokePath()
+
+            ctx.setStrokeColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.96))
+            ctx.setLineWidth(lineW)
+            Self.addSnowflakePath(to: ctx, center: center, radius: r, rotation: 0)
+            ctx.strokePath()
+        }
+        return ctx.makeImage()
+    }
+
+    private func renderClassicDot(radius r: CGFloat, dark: Bool, frosted: Bool, scale: CGFloat) -> CGImage? {
+        let side = ceil((r + 2.0) * 2.0)
+        guard let ctx = makeSRGBContext(logicalSize: CGSize(width: side, height: side), scale: scale, antialias: true) else { return nil }
+        let c = side * 0.5
+        let rect = CGRect(x: c - r, y: c - r, width: r * 2, height: r * 2)
+        if dark {
+            let hex = frosted ? ChristmasPalette.snowMintDarkHex : ChristmasPalette.snowWhiteHex
+            ctx.setFillColor(ChristmasPalette.cg(hex, alpha: 0.28))
+            ctx.fillEllipse(in: rect)
+        } else if frosted {
+            ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowFrostLightHex, alpha: 0.46))
+            ctx.fillEllipse(in: rect)
+        } else {
+            let halo = rect.insetBy(dx: -0.7, dy: -0.7)
+            ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowOutlineLightHex, alpha: 0.45))
+            ctx.fillEllipse(in: halo)
+            ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.92))
+            ctx.fillEllipse(in: rect)
+        }
+        return ctx.makeImage()
+    }
+
+    private func renderPixelCrystal(px: CGFloat, dark: Bool, mint: Bool, scale: CGFloat) -> CGImage? {
+        let side = ceil(5 * px + 2)
+        guard let ctx = makeSRGBContext(logicalSize: CGSize(width: side, height: side), scale: scale, antialias: false) else { return nil }
+        let ox = ((side - 5 * px) * 0.5).rounded(.down)
+        let oy = ((side - 5 * px) * 0.5).rounded(.down)
+        if dark {
+            let hex = mint ? ChristmasPalette.snowMintDarkHex : ChristmasPalette.snowWhiteHex
+            ctx.setFillColor(ChristmasPalette.cg(hex, alpha: 0.34))
+            for (gx, gy) in Self.pixelCrystalCoords {
+                ctx.fill(CGRect(x: ox + CGFloat(gx) * px, y: oy + CGFloat(gy) * px, width: px, height: px))
+            }
+        } else {
+            ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowOutlineLightHex, alpha: 0.65))
+            for (gx, gy) in Self.pixelCrystalCoords {
+                ctx.fill(CGRect(x: ox + CGFloat(gx) * px + 1, y: oy + CGFloat(gy) * px + 1, width: px, height: px))
+            }
+            ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.96))
+            for (gx, gy) in Self.pixelCrystalCoords {
+                ctx.fill(CGRect(x: ox + CGFloat(gx) * px, y: oy + CGFloat(gy) * px, width: px, height: px))
+            }
+        }
+        return ctx.makeImage()
+    }
+
+    private func renderPixelDot(px: CGFloat, dark: Bool, frosted: Bool, scale: CGFloat) -> CGImage? {
+        let side = ceil(px + 2)
+        guard let ctx = makeSRGBContext(logicalSize: CGSize(width: side, height: side), scale: scale, antialias: false) else { return nil }
+        let r = CGRect(x: 0, y: 0, width: px, height: px)
+        if dark {
+            let hex = frosted ? ChristmasPalette.snowMintDarkHex : ChristmasPalette.snowWhiteHex
+            ctx.setFillColor(ChristmasPalette.cg(hex, alpha: 0.28))
+            ctx.fill(r)
+        } else if frosted {
+            ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowFrostLightHex, alpha: 0.50))
+            ctx.fill(r)
+        } else {
+            ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowOutlineLightHex, alpha: 0.50))
+            ctx.fill(r.offsetBy(dx: 1, dy: 1))
+            ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.94))
+            ctx.fill(r)
+        }
+        return ctx.makeImage()
+    }
+
+    static let pixelCrystalCoords: [(Int, Int)] = [
+        (2, 0),
+        (1, 1), (2, 1), (3, 1),
+        (0, 2), (1, 2), (2, 2), (3, 2), (4, 2),
+        (1, 3), (2, 3), (3, 3),
+        (2, 4),
+    ]
+
+    static func addSnowflakePath(to ctx: CGContext, center: CGPoint, radius: CGFloat, rotation: Double) {
+        for arm in 0..<6 {
+            let a = rotation + Double(arm) * Double.pi / 3.0
+            let dx = cos(a), dy = sin(a)
+            ctx.move(to: center)
+            ctx.addLine(to: CGPoint(x: center.x + dx * radius, y: center.y + dy * radius))
+            if radius >= 4.2 {
+                let mid = CGPoint(x: center.x + dx * radius * 0.58, y: center.y + dy * radius * 0.58)
+                let barb = radius * 0.30
+                for sign in [-1.0, 1.0] {
+                    let ba = a + sign * Double.pi / 4.2
+                    ctx.move(to: mid)
+                    ctx.addLine(to: CGPoint(x: mid.x + cos(ba) * barb, y: mid.y + sin(ba) * barb))
+                }
+            }
+        }
+    }
+}
+
 /// Crisp snowflakes layer (6-pointed vector flakes + snow dots in Classic; 5×5 & 2×2 pixel sprites in Pixel).
-/// In Light mode, snowflakes combine a frosted sky-blue outline/shadow with pure white crystal strokes plus
-/// frosted ice-blue particles so they stand out cleanly against bright winter backgrounds.
+/// Driven purely by Core Animation (`CAEmitterLayer` + sRGB pre-rendered sprites) with a zero-CPU static
+/// fallback `CALayer` under `-designPreview`, Reduce Motion, Low Power Mode, or off-screen/minimized windows.
 struct ChristmasSnowflakesLayer: View {
     var height: CGFloat = 78
     var density: Int = 34
@@ -45,19 +364,75 @@ struct ChristmasSnowflakesLayer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.onScreen) private var onScreen
 
+    var body: some View {
+        ChristmasSnowflakesRepresentable(
+            height: height,
+            density: density,
+            classic: look.isClassic,
+            dark: scheme == .dark,
+            reduceMotion: reduceMotion,
+            onScreen: onScreen
+        )
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ChristmasSnowflakesRepresentable: NSViewRepresentable {
+    let height: CGFloat
+    let density: Int
+    let classic: Bool
+    let dark: Bool
+    let reduceMotion: Bool
+    let onScreen: Bool
+
+    func makeNSView(context: Context) -> ChristmasSnowflakesNSView {
+        ChristmasSnowflakesNSView()
+    }
+
+    func updateNSView(_ view: ChristmasSnowflakesNSView, context: Context) {
+        view.configure(
+            density: density,
+            classic: classic,
+            dark: dark,
+            reduceMotion: reduceMotion,
+            onScreen: onScreen
+        )
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ChristmasSnowflakesNSView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 0, height: height)
+    }
+}
+
+@MainActor
+private final class ChristmasSnowflakesNSView: NSView {
+    private struct Config: Equatable {
+        let density: Int
+        let classic: Bool
+        let dark: Bool
+    }
+
+    private struct StaticKey: Equatable {
+        let widthPx: Int
+        let heightPx: Int
+        let scaleHalf: Int
+        let config: Config
+    }
+
     private struct Flake {
-        let xJitter: Double // 0...1 jitter inside slot
-        let y: Double       // 0...1
-        let size: Double    // radius in pt (Classic) or scale factor (Pixel)
-        let speed: Double   // cycles per second vertically
-        let sway: Double    // horizontal sway amplitude in pt
+        let xJitter: Double
+        let y: Double
+        let size: Double
         let phase: Double
-        let isCrystal: Bool // 6-pointed / 5×5 sprite vs dot
-        let isFrosted: Bool // ice-blue particle in light mode
+        let isCrystal: Bool
+        let isFrosted: Bool
         let opacity: Double
     }
 
-    private static let flakes: [Flake] = {
+    private static let staticFlakes: [Flake] = {
         var state: UInt64 = 0x2026_1225_A6E7_5393
         func next() -> Double {
             state = state &* 6364136223846793005 &+ 1442695040888963407
@@ -68,155 +443,352 @@ struct ChristmasSnowflakesLayer: View {
             let xJitter = next()
             let y = 0.08 + next() * 0.78
             let size = isCrystal ? (3.6 + next() * 3.2) : (1.5 + next() * 1.4)
-            let speed = 0.045 + next() * 0.055
-            let sway = 3.0 + next() * 6.0
+            _ = next() // preserve deterministic sequence (speed)
+            _ = next() // preserve deterministic sequence (sway)
             let phase = next() * Double.pi * 2
             let isFrosted = !isCrystal && (i % 2 == 1)
             let opacity = isCrystal ? (0.24 + next() * 0.14) : (0.16 + next() * 0.14)
-            return Flake(xJitter: xJitter, y: y, size: size, speed: speed, sway: sway, phase: phase,
+            return Flake(xJitter: xJitter, y: y, size: size, phase: phase,
                          isCrystal: isCrystal, isFrosted: isFrosted, opacity: opacity)
         }
     }()
 
-    private var animate: Bool { !AppDelegate.previewOnly && !reduceMotion && onScreen }
+    private let emitterLayer = CAEmitterLayer()
+    private let emitterMask = CAGradientLayer()
+    private let staticLayer = CALayer()
+    private var monitor: ChristmasMotionMonitor!
 
-    var body: some View {
-        Group {
-            if animate {
-                TimelineView(.animation(minimumInterval: 1.0 / 20)) { context in
-                    canvas(elapsed: context.date.timeIntervalSinceReferenceDate)
-                }
+    private var config = Config(density: 34, classic: true, dark: false)
+    private var animating = false
+    private var lastBoundsSize: CGSize = .zero
+    private var lastScaleHalf: Int = 0
+    private var cellsKey: (Config, Int, Int)?
+    private var staticKey: StaticKey?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        clipsToBounds = true
+        layer?.masksToBounds = true
+
+        // Soft vertical fade mask on GPU so falling particles never clip abruptly at the band edges.
+        // Standard macOS non-flipped unit coords: y=1 is top, y=0 is bottom.
+        emitterMask.startPoint = CGPoint(x: 0.5, y: 1.0)
+        emitterMask.endPoint = CGPoint(x: 0.5, y: 0.0)
+        emitterMask.colors = [
+            ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.35),
+            ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 1.0),
+            ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 1.0),
+            ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.0),
+        ]
+        emitterMask.locations = [0.0, 0.10, 0.76, 1.0]
+
+        emitterLayer.emitterShape = .rectangle
+        emitterLayer.emitterMode = .volume
+        emitterLayer.renderMode = .unordered
+        emitterLayer.mask = emitterMask
+        emitterLayer.birthRate = 0
+        emitterLayer.speed = 0
+        emitterLayer.isHidden = true
+
+        staticLayer.contentsGravity = .resize
+        staticLayer.isHidden = false
+
+        layer?.addSublayer(emitterLayer)
+        layer?.addSublayer(staticLayer)
+
+        monitor = ChristmasMotionMonitor(view: self) { [weak self] shouldAnimate in
+            self?.applyMotionState(shouldAnimate)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private var currentScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    func configure(density: Int, classic: Bool, dark: Bool, reduceMotion: Bool, onScreen: Bool) {
+        let next = Config(density: density, classic: classic, dark: dark)
+        let changed = next != config
+        config = next
+        if changed {
+            cellsKey = nil
+            staticKey = nil
+        }
+        monitor.update(onScreen: onScreen, reduceMotion: reduceMotion)
+        if changed {
+            syncPresentation(prewarmIfStarting: false)
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        monitor.detachWindow(resetState: newWindow == nil)
+        if newWindow == nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            emitterLayer.birthRate = 0
+            emitterLayer.speed = 0
+            emitterLayer.isHidden = true
+            emitterLayer.emitterCells = nil
+            CATransaction.commit()
+            cellsKey = nil
+            animating = false
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        monitor.attachWindow(window)
+        let scaleHalf = quantizedScaleHalf(currentScale)
+        if scaleHalf != lastScaleHalf {
+            lastScaleHalf = scaleHalf
+            cellsKey = nil
+            staticKey = nil
+        }
+        syncPresentation(prewarmIfStarting: animating)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scaleHalf = quantizedScaleHalf(currentScale)
+        guard scaleHalf != lastScaleHalf else { return }
+        lastScaleHalf = scaleHalf
+        cellsKey = nil
+        staticKey = nil
+        syncPresentation(prewarmIfStarting: false)
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        monitor.refresh()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        monitor.refresh()
+    }
+
+    override func layout() {
+        super.layout()
+        let size = bounds.size
+        let scaleHalf = quantizedScaleHalf(currentScale)
+        guard size != lastBoundsSize || scaleHalf != lastScaleHalf else { return }
+        lastBoundsSize = size
+        lastScaleHalf = scaleHalf
+        syncPresentation(prewarmIfStarting: false)
+    }
+
+    private func applyMotionState(_ shouldAnimate: Bool) {
+        let wasAnimating = animating
+        animating = shouldAnimate
+        syncPresentation(prewarmIfStarting: shouldAnimate && !wasAnimating)
+    }
+
+    private func syncPresentation(prewarmIfStarting: Bool) {
+        let size = bounds.size
+        let scale = currentScale
+        let scaleHalf = quantizedScaleHalf(scale)
+        lastScaleHalf = scaleHalf
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        emitterLayer.frame = bounds
+        emitterMask.frame = bounds
+        staticLayer.frame = bounds
+        staticLayer.contentsScale = scale
+
+        guard size.width > 1, size.height > 1 else {
+            emitterLayer.birthRate = 0
+            emitterLayer.speed = 0
+            emitterLayer.isHidden = true
+            staticLayer.contents = nil
+            return
+        }
+
+        if animating {
+            emitterLayer.emitterPosition = CGPoint(x: size.width * 0.5, y: size.height * 0.78)
+            emitterLayer.emitterSize = CGSize(width: size.width, height: max(8, size.height * 0.44))
+            rebuildCellsIfNeeded(height: size.height, scale: scale, scaleHalf: scaleHalf)
+            if prewarmIfStarting || emitterLayer.isHidden {
+                emitterLayer.beginTime = CACurrentMediaTime() - 10.0
+            }
+            emitterLayer.speed = 1.0
+            emitterLayer.birthRate = 1.0
+            emitterLayer.isHidden = false
+            staticLayer.isHidden = true
+        } else {
+            emitterLayer.birthRate = 0.0
+            emitterLayer.speed = 0.0
+            emitterLayer.isHidden = true
+            renderStaticFallbackIfNeeded(size: size, scale: scale, scaleHalf: scaleHalf)
+            staticLayer.isHidden = false
+        }
+    }
+
+    private func rebuildCellsIfNeeded(height: CGFloat, scale: CGFloat, scaleHalf: Int) {
+        let heightBucket = max(16, Int((height / 8).rounded()) * 8)
+        if let current = cellsKey, current.0 == config, current.1 == scaleHalf, current.2 == heightBucket,
+           emitterLayer.emitterCells != nil {
+            return
+        }
+        guard let sprites = ChristmasSnowSpriteCache.shared.sprites(classic: config.classic, dark: config.dark, scale: scale) else {
+            return
+        }
+
+        let lifetime = Float(max(5.5, Double(height) / 10.5))
+        let totalBirthRate = max(0.8, Float(config.density) / lifetime)
+        let classic = config.classic
+
+        func makeCell(image: CGImage, weight: Float, velocity: CGFloat, velocityRange: CGFloat, spin: CGFloat) -> CAEmitterCell {
+            let cell = CAEmitterCell()
+            cell.contents = image
+            cell.contentsScale = scale
+            cell.birthRate = totalBirthRate * weight
+            cell.lifetime = lifetime
+            cell.lifetimeRange = lifetime * 0.25
+            cell.velocity = velocity
+            cell.velocityRange = velocityRange
+            // Non-flipped macOS coords: -pi/2 is straight down.
+            cell.emissionLongitude = -.pi / 2
+            cell.emissionRange = .pi / 9
+            cell.xAcceleration = 0.6
+            cell.yAcceleration = -1.2
+            cell.spin = spin
+            cell.spinRange = spin == 0 ? 0 : 0.35
+            cell.scale = 1.0
+            cell.scaleRange = classic ? 0.20 : 0.0
+            cell.alphaSpeed = -0.04
+            return cell
+        }
+
+        emitterLayer.emitterCells = [
+            makeCell(image: sprites.crystalPrimary, weight: 0.18, velocity: 9.5, velocityRange: 4.0, spin: classic ? 0.22 : 0),
+            makeCell(image: sprites.crystalAlt, weight: 0.15, velocity: 8.5, velocityRange: 3.5, spin: classic ? -0.20 : 0),
+            makeCell(image: sprites.dotPrimary, weight: 0.34, velocity: 11.0, velocityRange: 5.0, spin: 0),
+            makeCell(image: sprites.dotFrosted, weight: 0.33, velocity: 10.0, velocityRange: 4.5, spin: 0),
+        ]
+        cellsKey = (config, scaleHalf, heightBucket)
+    }
+
+    private func renderStaticFallbackIfNeeded(size: CGSize, scale: CGFloat, scaleHalf: Int) {
+        let pxW = Int((size.width * scale).rounded(.up))
+        let pxH = Int((size.height * scale).rounded(.up))
+        let key = StaticKey(widthPx: pxW, heightPx: pxH, scaleHalf: scaleHalf, config: config)
+        guard key != staticKey else { return }
+        staticKey = key
+
+        let classic = config.classic
+        let dark = config.dark
+        let count = min(config.density, Self.staticFlakes.count)
+        guard count > 0, let ctx = makeSRGBContext(logicalSize: size, scale: scale, antialias: classic) else {
+            staticLayer.contents = nil
+            return
+        }
+
+        for i in 0..<count {
+            let f = Self.staticFlakes[i]
+            let slot = (Double(i) + 0.15 + f.xJitter * 0.70) / Double(count)
+            let cx = slot * size.width
+            let cy = f.y * size.height
+            let edgeFade = min(1.0, max(0.0, (1.0 - f.y) / 0.24)) * min(1.0, max(0.35, f.y / 0.10))
+            guard edgeFade > 0.02 else { continue }
+
+            if classic {
+                drawStaticClassicFlake(ctx, flake: f, center: CGPoint(x: cx, y: cy), dark: dark, fade: edgeFade)
             } else {
-                canvas(elapsed: 0)
+                drawStaticPixelFlake(ctx, flake: f, center: CGPoint(x: cx, y: cy), dark: dark, fade: edgeFade)
             }
         }
-        .frame(height: height)
-        .frame(maxWidth: .infinity)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+        staticLayer.contents = ctx.makeImage()
     }
 
-    private func canvas(elapsed: TimeInterval) -> some View {
-        let dark = scheme == .dark
-        let classic = look.isClassic
-        let count = min(density, Self.flakes.count)
-        return Canvas { context, size in
-            guard size.width > 1, size.height > 1, count > 0 else { return }
-            for i in 0..<count {
-                let f = Self.flakes[i]
-                let slot = (Double(i) + 0.15 + f.xJitter * 0.70) / Double(count)
-                let ny = elapsed == 0
-                    ? f.y
-                    : (f.y + elapsed * f.speed).truncatingRemainder(dividingBy: 1.0)
-                let sway = elapsed == 0 ? 0 : sin(elapsed * 0.9 + f.phase) * f.sway
-                let cx = slot * size.width + sway
-                let cy = ny * size.height
-                // Softly fade near bottom edge so particles never clip abruptly.
-                let edgeFade = min(1.0, max(0.0, (1.0 - ny) / 0.24)) * min(1.0, max(0.35, ny / 0.10))
-                guard edgeFade > 0.02 else { continue }
-
-                if classic {
-                    drawClassicFlake(&context, flake: f, center: CGPoint(x: cx, y: cy), dark: dark, fade: edgeFade, angle: elapsed * 0.25 + f.phase)
-                } else {
-                    drawPixelFlake(&context, flake: f, center: CGPoint(x: cx, y: cy), dark: dark, fade: edgeFade)
-                }
-            }
-        }
-    }
-
-    private func drawClassicFlake(_ context: inout GraphicsContext, flake f: Flake, center: CGPoint, dark: Bool, fade: Double, angle: Double) {
+    private func drawStaticClassicFlake(_ ctx: CGContext, flake f: Flake, center: CGPoint, dark: Bool, fade: Double) {
         if f.isCrystal {
             let r = f.size
-            let path = Self.snowflakePath(center: center, radius: r, rotation: angle)
             let lineW = max(0.85, r * 0.19)
+            ctx.setLineCap(.round)
             if dark {
-                let tint = (f.phase > 3.1 ? ChristmasPalette.snowMintDark : ChristmasPalette.snowWhite).opacity(f.opacity * fade)
-                context.stroke(path, with: .color(tint), style: StrokeStyle(lineWidth: lineW, lineCap: .round))
+                let hex = f.phase > 3.1 ? ChristmasPalette.snowMintDarkHex : ChristmasPalette.snowWhiteHex
+                ctx.setStrokeColor(ChristmasPalette.cg(hex, alpha: f.opacity * fade))
+                ctx.setLineWidth(lineW)
+                ChristmasSnowSpriteCache.addSnowflakePath(to: ctx, center: center, radius: r, rotation: f.phase)
+                ctx.strokePath()
             } else {
-                // Light mode: frosted sky-blue shadow halo behind crisp pure-white crystal.
-                let shadowPath = Self.snowflakePath(center: CGPoint(x: center.x, y: center.y + 0.6), radius: r, rotation: angle)
-                context.stroke(shadowPath, with: .color(ChristmasPalette.snowOutlineLight.opacity(0.68 * fade)),
-                               style: StrokeStyle(lineWidth: lineW + 1.4, lineCap: .round))
-                context.stroke(path, with: .color(ChristmasPalette.snowWhite.opacity(0.96 * fade)),
-                               style: StrokeStyle(lineWidth: lineW, lineCap: .round))
+                ctx.setStrokeColor(ChristmasPalette.cg(ChristmasPalette.snowOutlineLightHex, alpha: 0.68 * fade))
+                ctx.setLineWidth(lineW + 1.4)
+                ChristmasSnowSpriteCache.addSnowflakePath(to: ctx, center: CGPoint(x: center.x, y: center.y + 0.6), radius: r, rotation: f.phase)
+                ctx.strokePath()
+
+                ctx.setStrokeColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.96 * fade))
+                ctx.setLineWidth(lineW)
+                ChristmasSnowSpriteCache.addSnowflakePath(to: ctx, center: center, radius: r, rotation: f.phase)
+                ctx.strokePath()
             }
         } else {
             let r = f.size
             let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
             if dark {
-                let tint = (f.isFrosted ? ChristmasPalette.snowMintDark : ChristmasPalette.snowWhite).opacity(f.opacity * fade)
-                context.fill(Path(ellipseIn: rect), with: .color(tint))
+                let hex = f.isFrosted ? ChristmasPalette.snowMintDarkHex : ChristmasPalette.snowWhiteHex
+                ctx.setFillColor(ChristmasPalette.cg(hex, alpha: f.opacity * fade))
+                ctx.fillEllipse(in: rect)
             } else if f.isFrosted {
-                context.fill(Path(ellipseIn: rect), with: .color(ChristmasPalette.snowFrostLight.opacity(0.46 * fade)))
+                ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowFrostLightHex, alpha: 0.46 * fade))
+                ctx.fillEllipse(in: rect)
             } else {
                 let halo = rect.insetBy(dx: -0.7, dy: -0.7)
-                context.fill(Path(ellipseIn: halo), with: .color(ChristmasPalette.snowOutlineLight.opacity(0.45 * fade)))
-                context.fill(Path(ellipseIn: rect), with: .color(ChristmasPalette.snowWhite.opacity(0.92 * fade)))
+                ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowOutlineLightHex, alpha: 0.45 * fade))
+                ctx.fillEllipse(in: halo)
+                ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.92 * fade))
+                ctx.fillEllipse(in: rect)
             }
         }
     }
 
-    private func drawPixelFlake(_ context: inout GraphicsContext, flake f: Flake, center: CGPoint, dark: Bool, fade: Double) {
+    private func drawStaticPixelFlake(_ ctx: CGContext, flake f: Flake, center: CGPoint, dark: Bool, fade: Double) {
         let px: CGFloat = f.isCrystal ? (f.size > 5.2 ? 2.0 : 1.5) : (f.size > 2.2 ? 3.0 : 2.0)
         let x0 = center.x.rounded()
         let y0 = center.y.rounded()
         if f.isCrystal {
-            // 5×5 crisp pixel crystal sprite.
-            let coords: [(Int, Int)] = [
-                (2, 0),
-                (1, 1), (2, 1), (3, 1),
-                (0, 2), (1, 2), (2, 2), (3, 2), (4, 2),
-                (1, 3), (2, 3), (3, 3),
-                (2, 4),
-            ]
             let ox = (x0 - 2.5 * px).rounded()
             let oy = (y0 - 2.5 * px).rounded()
-            var main = Path()
-            var shadow = Path()
-            for (gx, gy) in coords {
-                let r = CGRect(x: ox + CGFloat(gx) * px, y: oy + CGFloat(gy) * px, width: px, height: px)
-                main.addRect(r)
-                shadow.addRect(r.offsetBy(dx: 1, dy: 1))
-            }
             if dark {
-                let tint = (f.phase > 3.1 ? ChristmasPalette.snowMintDark : ChristmasPalette.snowWhite).opacity(f.opacity * fade)
-                context.fill(main, with: .color(tint))
+                let hex = f.phase > 3.1 ? ChristmasPalette.snowMintDarkHex : ChristmasPalette.snowWhiteHex
+                ctx.setFillColor(ChristmasPalette.cg(hex, alpha: f.opacity * fade))
+                for (gx, gy) in ChristmasSnowSpriteCache.pixelCrystalCoords {
+                    ctx.fill(CGRect(x: ox + CGFloat(gx) * px, y: oy + CGFloat(gy) * px, width: px, height: px))
+                }
             } else {
-                context.fill(shadow, with: .color(ChristmasPalette.snowOutlineLight.opacity(0.65 * fade)))
-                context.fill(main, with: .color(ChristmasPalette.snowWhite.opacity(0.96 * fade)))
+                ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowOutlineLightHex, alpha: 0.65 * fade))
+                for (gx, gy) in ChristmasSnowSpriteCache.pixelCrystalCoords {
+                    ctx.fill(CGRect(x: ox + CGFloat(gx) * px + 1, y: oy + CGFloat(gy) * px + 1, width: px, height: px))
+                }
+                ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.96 * fade))
+                for (gx, gy) in ChristmasSnowSpriteCache.pixelCrystalCoords {
+                    ctx.fill(CGRect(x: ox + CGFloat(gx) * px, y: oy + CGFloat(gy) * px, width: px, height: px))
+                }
             }
         } else {
             let r = CGRect(x: x0, y: y0, width: px, height: px)
             if dark {
-                let tint = (f.isFrosted ? ChristmasPalette.snowMintDark : ChristmasPalette.snowWhite).opacity(f.opacity * fade)
-                context.fill(Path(r), with: .color(tint))
+                let hex = f.isFrosted ? ChristmasPalette.snowMintDarkHex : ChristmasPalette.snowWhiteHex
+                ctx.setFillColor(ChristmasPalette.cg(hex, alpha: f.opacity * fade))
+                ctx.fill(r)
             } else if f.isFrosted {
-                context.fill(Path(r), with: .color(ChristmasPalette.snowFrostLight.opacity(0.50 * fade)))
+                ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowFrostLightHex, alpha: 0.50 * fade))
+                ctx.fill(r)
             } else {
-                context.fill(Path(r.offsetBy(dx: 1, dy: 1)), with: .color(ChristmasPalette.snowOutlineLight.opacity(0.50 * fade)))
-                context.fill(Path(r), with: .color(ChristmasPalette.snowWhite.opacity(0.94 * fade)))
+                ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowOutlineLightHex, alpha: 0.50 * fade))
+                ctx.fill(r.offsetBy(dx: 1, dy: 1))
+                ctx.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.94 * fade))
+                ctx.fill(r)
             }
         }
-    }
-
-    private static func snowflakePath(center: CGPoint, radius: CGFloat, rotation: Double) -> Path {
-        var path = Path()
-        for arm in 0..<6 {
-            let a = rotation + Double(arm) * Double.pi / 3.0
-            let dx = cos(a), dy = sin(a)
-            path.move(to: center)
-            path.addLine(to: CGPoint(x: center.x + dx * radius, y: center.y + dy * radius))
-            if radius >= 4.2 {
-                let mid = CGPoint(x: center.x + dx * radius * 0.58, y: center.y + dy * radius * 0.58)
-                let barb = radius * 0.30
-                for sign in [-1.0, 1.0] {
-                    let ba = a + sign * Double.pi / 4.2
-                    path.move(to: mid)
-                    path.addLine(to: CGPoint(x: mid.x + cos(ba) * barb, y: mid.y + sin(ba) * barb))
-                }
-            }
-        }
-        return path
     }
 }
 
@@ -236,105 +808,335 @@ struct ChristmasSnowfallBand: View {
     }
 }
 
+// MARK: - Fairy Lights (static wire + Core Animation GPU alternating opacity)
+
 /// Delicate fairy lights strip directly under `MainBar` (Classic: 14pt curved wire + glowing bulbs; Pixel: 8pt 4×4 pixel dots).
+/// Uses a static wire layer plus two alternating bulb layers animated purely on the GPU via `CABasicAnimation`.
 struct ChristmasFairyLightsStrip: View {
     @Environment(\.interfaceLook) private var look
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.onScreen) private var onScreen
 
-    private var animate: Bool { !AppDelegate.previewOnly && !reduceMotion && onScreen }
-
     var body: some View {
-        Group {
-            if animate {
-                TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
-                    strip(elapsed: context.date.timeIntervalSinceReferenceDate)
-                }
-            } else {
-                strip(elapsed: 0)
-            }
-        }
-        .frame(height: look.isClassic ? 14 : 8)
+        let height: CGFloat = look.isClassic ? 14 : 8
+        ChristmasFairyLightsRepresentable(
+            height: height,
+            classic: look.isClassic,
+            dark: scheme == .dark,
+            reduceMotion: reduceMotion,
+            onScreen: onScreen
+        )
+        .frame(height: height)
         .frame(maxWidth: .infinity)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
+}
 
-    private func strip(elapsed: TimeInterval) -> some View {
-        let classic = look.isClassic
-        let dark = scheme == .dark
-        let bulbs = dark ? ChristmasPalette.bulbsDark : ChristmasPalette.bulbsLight
-        return Canvas { context, size in
-            guard size.width > 12 else { return }
-            if classic {
-                let wireColor = (dark ? ChristmasPalette.wireDark : ChristmasPalette.wireLight).opacity(dark ? 0.24 : 0.22)
-                let span: CGFloat = 76
-                var wire = Path()
-                wire.move(to: CGPoint(x: 0, y: 1.5))
-                var x: CGFloat = 0
-                while x < size.width {
-                    let next = min(x + span, size.width)
-                    let mid = (x + next) * 0.5
-                    let dip: CGFloat = 6.0 * ((next - x) / span)
-                    wire.addQuadCurve(to: CGPoint(x: next, y: 1.5), control: CGPoint(x: mid, y: 1.5 + dip))
-                    x = next
+private struct ChristmasFairyLightsRepresentable: NSViewRepresentable {
+    let height: CGFloat
+    let classic: Bool
+    let dark: Bool
+    let reduceMotion: Bool
+    let onScreen: Bool
+
+    func makeNSView(context: Context) -> ChristmasFairyLightsNSView {
+        ChristmasFairyLightsNSView()
+    }
+
+    func updateNSView(_ view: ChristmasFairyLightsNSView, context: Context) {
+        view.configure(
+            classic: classic,
+            dark: dark,
+            reduceMotion: reduceMotion,
+            onScreen: onScreen
+        )
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ChristmasFairyLightsNSView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 0, height: height)
+    }
+}
+
+@MainActor
+private final class ChristmasFairyLightsNSView: NSView {
+    private struct RenderKey: Equatable {
+        let widthPx: Int
+        let heightPx: Int
+        let scaleHalf: Int
+        let classic: Bool
+        let dark: Bool
+    }
+
+    private let wireLayer = CALayer()
+    private let evenBulbsLayer = CALayer()
+    private let oddBulbsLayer = CALayer()
+    private var monitor: ChristmasMotionMonitor!
+
+    private var classic = true
+    private var dark = false
+    private var animating = false
+    private var lastBoundsSize: CGSize = .zero
+    private var lastScaleHalf: Int = 0
+    private var renderKey: RenderKey?
+
+    private static let twinkleKey = "christmas.fairy.twinkle"
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        clipsToBounds = true
+        layer?.masksToBounds = true
+
+        for sub in [wireLayer, evenBulbsLayer, oddBulbsLayer] {
+            sub.contentsGravity = .resize
+            layer?.addSublayer(sub)
+        }
+
+        monitor = ChristmasMotionMonitor(view: self) { [weak self] shouldAnimate in
+            self?.applyMotionState(shouldAnimate)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private var currentScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    func configure(classic: Bool, dark: Bool, reduceMotion: Bool, onScreen: Bool) {
+        let changed = self.classic != classic || self.dark != dark
+        self.classic = classic
+        self.dark = dark
+        if changed { renderKey = nil }
+        monitor.update(onScreen: onScreen, reduceMotion: reduceMotion)
+        if changed {
+            syncLayers()
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        monitor.detachWindow(resetState: newWindow == nil)
+        if newWindow == nil {
+            stopAnimations()
+            animating = false
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        monitor.attachWindow(window)
+        let scaleHalf = quantizedScaleHalf(currentScale)
+        if scaleHalf != lastScaleHalf {
+            lastScaleHalf = scaleHalf
+            renderKey = nil
+        }
+        syncLayers()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scaleHalf = quantizedScaleHalf(currentScale)
+        guard scaleHalf != lastScaleHalf else { return }
+        lastScaleHalf = scaleHalf
+        renderKey = nil
+        syncLayers()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        monitor.refresh()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        monitor.refresh()
+    }
+
+    override func layout() {
+        super.layout()
+        let size = bounds.size
+        let scaleHalf = quantizedScaleHalf(currentScale)
+        guard size != lastBoundsSize || scaleHalf != lastScaleHalf else { return }
+        lastBoundsSize = size
+        lastScaleHalf = scaleHalf
+        syncLayers()
+    }
+
+    private func applyMotionState(_ shouldAnimate: Bool) {
+        animating = shouldAnimate
+        updateAnimations()
+    }
+
+    private func syncLayers() {
+        let size = bounds.size
+        let scale = currentScale
+        let scaleHalf = quantizedScaleHalf(scale)
+        lastScaleHalf = scaleHalf
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for sub in [wireLayer, evenBulbsLayer, oddBulbsLayer] {
+            sub.frame = bounds
+            sub.contentsScale = scale
+        }
+
+        if size.width <= 12 || size.height <= 1 {
+            wireLayer.contents = nil
+            evenBulbsLayer.contents = nil
+            oddBulbsLayer.contents = nil
+            renderKey = nil
+            CATransaction.commit()
+            stopAnimations()
+            return
+        }
+
+        let pxW = Int((size.width * scale).rounded(.up))
+        let pxH = Int((size.height * scale).rounded(.up))
+        let key = RenderKey(widthPx: pxW, heightPx: pxH, scaleHalf: scaleHalf, classic: classic, dark: dark)
+        if key != renderKey {
+            renderKey = key
+            let rendered = renderBitmaps(size: size, scale: scale)
+            wireLayer.contents = rendered.wire
+            evenBulbsLayer.contents = rendered.even
+            oddBulbsLayer.contents = rendered.odd
+        }
+        CATransaction.commit()
+        updateAnimations()
+    }
+
+    private func updateAnimations() {
+        guard animating, bounds.width > 12, bounds.height > 1 else {
+            stopAnimations()
+            return
+        }
+        guard evenBulbsLayer.animation(forKey: Self.twinkleKey) == nil else { return }
+        evenBulbsLayer.add(makeTwinkleAnimation(from: 1.0, to: 0.62), forKey: Self.twinkleKey)
+        oddBulbsLayer.add(makeTwinkleAnimation(from: 0.62, to: 1.0), forKey: Self.twinkleKey)
+    }
+
+    private func stopAnimations() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        evenBulbsLayer.removeAllAnimations()
+        oddBulbsLayer.removeAllAnimations()
+        evenBulbsLayer.opacity = 1.0
+        oddBulbsLayer.opacity = 1.0
+        CATransaction.commit()
+    }
+
+    private func makeTwinkleAnimation(from: Float, to: Float) -> CABasicAnimation {
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = 2.4
+        anim.autoreverses = true
+        anim.repeatCount = .infinity
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        anim.isRemovedOnCompletion = false
+        return anim
+    }
+
+    private func renderBitmaps(size: CGSize, scale: CGFloat) -> (wire: CGImage?, even: CGImage?, odd: CGImage?) {
+        let antialias = classic
+        guard
+            let wireCtx = makeSRGBContext(logicalSize: size, scale: scale, antialias: antialias),
+            let evenCtx = makeSRGBContext(logicalSize: size, scale: scale, antialias: antialias),
+            let oddCtx = makeSRGBContext(logicalSize: size, scale: scale, antialias: antialias)
+        else { return (nil, nil, nil) }
+
+        let bulbsHex = dark ? ChristmasPalette.bulbsDarkHex : ChristmasPalette.bulbsLightHex
+
+        if classic {
+            let wireHex = dark ? ChristmasPalette.wireDarkHex : ChristmasPalette.wireLightHex
+            let wireAlpha: CGFloat = dark ? 0.24 : 0.22
+            let span: CGFloat = 76
+
+            wireCtx.setStrokeColor(ChristmasPalette.cg(wireHex, alpha: wireAlpha))
+            wireCtx.setLineWidth(0.9)
+            wireCtx.setLineCap(.round)
+            wireCtx.move(to: CGPoint(x: 0, y: 1.5))
+            var x: CGFloat = 0
+            while x < size.width {
+                let next = min(x + span, size.width)
+                let mid = (x + next) * 0.5
+                let dip: CGFloat = 6.0 * ((next - x) / span)
+                wireCtx.addQuadCurve(to: CGPoint(x: next, y: 1.5), control: CGPoint(x: mid, y: 1.5 + dip))
+                x = next
+            }
+            wireCtx.strokePath()
+
+            // Hanging bulbs spaced gracefully along the scalloped wire.
+            let spacing: CGFloat = 38
+            var bx: CGFloat = 20
+            var idx = 0
+            wireCtx.setFillColor(ChristmasPalette.cg(wireHex, alpha: min(1.0, wireAlpha * 2.2)))
+            while bx < size.width - 14 {
+                let t = (bx.truncatingRemainder(dividingBy: span)) / span
+                let wireY = 1.5 + 2 * (1 - t) * t * 6.0
+                let bulbHex = bulbsHex[idx % bulbsHex.count]
+                let target = (idx % 2 == 0) ? evenCtx : oddCtx
+
+                // Tiny socket on the static wire layer.
+                wireCtx.fill(CGRect(x: bx - 1.2, y: wireY - 0.3, width: 2.4, height: 2.0))
+
+                // Subtle halo glow.
+                let haloRect = CGRect(x: bx - 5.5, y: wireY + 0.5, width: 11, height: 11)
+                target.setFillColor(ChristmasPalette.cg(bulbHex, alpha: dark ? 0.34 : 0.18))
+                target.fillEllipse(in: haloRect)
+
+                // Teardrop / oval bulb.
+                let bulbRect = CGRect(x: bx - 2.3, y: wireY + 1.5, width: 4.6, height: 6.2)
+                target.setFillColor(ChristmasPalette.cg(bulbHex, alpha: 0.95))
+                target.fillEllipse(in: bulbRect)
+
+                // Specular highlight.
+                let glint = CGRect(x: bx - 0.9, y: wireY + 2.6, width: 1.3, height: 1.6)
+                target.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: dark ? 0.65 : 0.72))
+                target.fillEllipse(in: glint)
+
+                bx += spacing
+                idx += 1
+            }
+        } else {
+            // Pixel mode: 1px crisp wire + 4×4 pixel holiday bulbs.
+            let wireHex = dark ? ChristmasPalette.pixelWireDarkHex : ChristmasPalette.pixelWireLightHex
+            let socketHex = dark ? ChristmasPalette.pixelSocketDarkHex : ChristmasPalette.pixelSocketLightHex
+            wireCtx.setFillColor(ChristmasPalette.cg(wireHex, alpha: dark ? 0.75 : 0.85))
+            wireCtx.fill(CGRect(x: 0, y: 1, width: size.width, height: 1))
+
+            let spacing: CGFloat = 28
+            var bx: CGFloat = 14
+            var idx = 0
+            wireCtx.setFillColor(ChristmasPalette.cg(socketHex, alpha: 0.55))
+            while bx < size.width - 10 {
+                let x = bx.rounded()
+                let bulbHex = bulbsHex[idx % bulbsHex.count]
+                let target = (idx % 2 == 0) ? evenCtx : oddCtx
+
+                // 2×1 socket on the static wire layer.
+                wireCtx.fill(CGRect(x: x - 1, y: 2, width: 2, height: 1))
+
+                if dark {
+                    target.setFillColor(ChristmasPalette.cg(bulbHex, alpha: 0.26))
+                    target.fill(CGRect(x: x - 3, y: 2, width: 6, height: 6))
                 }
-                context.stroke(wire, with: .color(wireColor), style: StrokeStyle(lineWidth: 0.9, lineCap: .round))
+                // 4×4 pixel bulb + 1×1 white glint.
+                target.setFillColor(ChristmasPalette.cg(bulbHex, alpha: 0.96))
+                target.fill(CGRect(x: x - 2, y: 3, width: 4, height: 4))
+                target.setFillColor(ChristmasPalette.cg(ChristmasPalette.snowWhiteHex, alpha: 0.65))
+                target.fill(CGRect(x: x - 1, y: 3, width: 1, height: 1))
 
-                // Hanging bulbs spaced gracefully along the scalloped wire.
-                let spacing: CGFloat = 38
-                var bx: CGFloat = 20
-                var idx = 0
-                while bx < size.width - 14 {
-                    let t = (bx.truncatingRemainder(dividingBy: span)) / span
-                    // Quadratic Bezier Y at parameter t: (1-t)^2 * y0 + 2(1-t)t * cy + t^2 * y0
-                    let wireY = 1.5 + 2 * (1 - t) * t * 6.0
-                    let bulbColor = bulbs[idx % bulbs.count]
-                    let twinkle = elapsed == 0 ? 1.0 : (0.76 + 0.24 * sin(elapsed * 2.1 + Double(idx) * 1.15))
-
-                    // Subtle halo glow.
-                    let haloRect = CGRect(x: bx - 5.5, y: wireY + 0.5, width: 11, height: 11)
-                    context.fill(Path(ellipseIn: haloRect),
-                                 with: .color(bulbColor.opacity((dark ? 0.34 : 0.18) * twinkle)))
-                    // Tiny socket.
-                    let cap = CGRect(x: bx - 1.2, y: wireY - 0.3, width: 2.4, height: 2.0)
-                    context.fill(Path(cap), with: .color(wireColor.opacity(2.2)))
-                    // Teardrop / oval bulb.
-                    let bulbRect = CGRect(x: bx - 2.3, y: wireY + 1.5, width: 4.6, height: 6.2)
-                    context.fill(Path(ellipseIn: bulbRect), with: .color(bulbColor.opacity(0.95 * twinkle)))
-                    // Specular highlight.
-                    let glint = CGRect(x: bx - 0.9, y: wireY + 2.6, width: 1.3, height: 1.6)
-                    context.fill(Path(ellipseIn: glint), with: .color(ChristmasPalette.snowWhite.opacity(dark ? 0.65 : 0.72)))
-
-                    bx += spacing
-                    idx += 1
-                }
-            } else {
-                // Pixel mode: 1px crisp wire + 4×4 pixel holiday bulbs.
-                let wireRect = CGRect(x: 0, y: 1, width: size.width, height: 1)
-                context.fill(Path(wireRect), with: .color(Look.line.opacity(dark ? 0.75 : 0.85)))
-
-                let spacing: CGFloat = 28
-                var bx: CGFloat = 14
-                var idx = 0
-                while bx < size.width - 10 {
-                    let x = bx.rounded()
-                    let bulbColor = bulbs[idx % bulbs.count]
-                    let twinkle = elapsed == 0 ? 1.0 : (0.72 + 0.28 * sin(elapsed * 2.3 + Double(idx) * 1.3))
-                    if dark {
-                        let glow = CGRect(x: x - 3, y: 2, width: 6, height: 6)
-                        context.fill(Path(glow), with: .color(bulbColor.opacity(0.26 * twinkle)))
-                    }
-                    // 2×1 socket + 4×4 pixel bulb.
-                    context.fill(Path(CGRect(x: x - 1, y: 2, width: 2, height: 1)), with: .color(Look.ink2.opacity(0.55)))
-                    context.fill(Path(CGRect(x: x - 2, y: 3, width: 4, height: 4)), with: .color(bulbColor.opacity(0.96 * twinkle)))
-                    context.fill(Path(CGRect(x: x - 1, y: 3, width: 1, height: 1)), with: .color(ChristmasPalette.snowWhite.opacity(0.65)))
-                    bx += spacing
-                    idx += 1
-                }
+                bx += spacing
+                idx += 1
             }
         }
+
+        return (wireCtx.makeImage(), evenCtx.makeImage(), oddCtx.makeImage())
     }
 }
 

@@ -104,7 +104,55 @@ public enum AppTheme: String, CaseIterable, Sendable {
         load(defaults.string(forKey: key), defaults: defaults)
     }
 
-    public static var current: AppTheme { load() }
+    public static var current: AppTheme { ThemeCache.shared.value }
+}
+
+/// `AppTheme.current`, cached in memory so dynamic `NSColor` draws do not read `UserDefaults` on every frame.
+/// Mirrors `LookCache` and invalidates on both `UserDefaults.didChangeNotification` and `AppTheme.changed`.
+final class ThemeCache: @unchecked Sendable {
+    static let shared = ThemeCache()
+    private let lock = NSLock()
+    private let defaults: UserDefaults
+    private let center: NotificationCenter
+    private let loader: (UserDefaults) -> AppTheme
+    private var kept: AppTheme?
+    private var observers: [NSObjectProtocol] = []
+
+    init(
+        defaults: UserDefaults = .standard,
+        center: NotificationCenter = .default,
+        loader: @escaping (UserDefaults) -> AppTheme = { AppTheme.load(from: $0) }
+    ) {
+        self.defaults = defaults
+        self.center = center
+        self.loader = loader
+        observers = [
+            center.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.forget()
+            },
+            center.addObserver(forName: AppTheme.changed, object: nil, queue: nil) { [weak self] _ in
+                self?.forget()
+            },
+        ]
+    }
+
+    deinit {
+        for observer in observers { center.removeObserver(observer) }
+    }
+
+    var value: AppTheme {
+        lock.lock(); defer { lock.unlock() }
+        if let kept { return kept }
+        let read = loader(defaults)
+        kept = read
+        return read
+    }
+
+    func forget() {
+        lock.lock()
+        kept = nil
+        lock.unlock()
+    }
 }
 
 /// What a page has going on: Terminals' terminals from `GET /live`; the Browser's from its tab list

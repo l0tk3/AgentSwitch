@@ -1147,7 +1147,7 @@ struct RoomView: View {
             let running = seat.terminal.flatMap { id in model.terminals.first { $0.id == id } }
             ZStack(alignment: .topTrailing) {
                 Color.clear.contentShape(Rectangle()).onTapGesture { model.card = nil }
-                RoomMemberCard(seat: seat, home: home, claim: room.claim(of: handle), setCanAdd: { on in model.named(mark) { model.setCanAdd(on, seat: handle) } },
+                RoomMemberCard(seat: seat, home: home, isDesk: room.room.desk == true, claim: room.claim(of: handle), setCanAdd: { on in model.named(mark) { model.setCanAdd(on, seat: handle) } },
                                setMuted: { on in model.named(mark) { model.setMuted(on, seat: handle) } }, resume: { model.named(mark) { model.resume(seat: handle) } },
                                sessions: model.terminals.filter { t in !room.seats.contains { $0.here && $0.terminal == t.id } },
                                takeSeat: seat.waitsForSession ? { id in model.named(mark) { model.takeSeat(handle, terminal: id) } } : nil, loadSessions: { model.loadTerminals() },

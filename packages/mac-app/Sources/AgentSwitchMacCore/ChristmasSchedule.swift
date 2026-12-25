@@ -83,3 +83,18 @@ public enum ChristmasSchedule {
             ?? Date(timeIntervalSinceNow: 86_400)
     }
 }
+
+/// Pure policy deciding whether Christmas decorative Core Animation layers should animate.
+/// Returns `true` only when every gate allows motion; otherwise layers pause on their static fallback.
+public enum ChristmasMotionPolicy {
+    public static func shouldAnimate(
+        previewOnly: Bool,
+        reduceMotion: Bool,
+        lowPowerMode: Bool,
+        onScreen: Bool,
+        windowVisible: Bool,
+        windowMiniaturized: Bool
+    ) -> Bool {
+        !previewOnly && !reduceMotion && !lowPowerMode && onScreen && windowVisible && !windowMiniaturized
+    }
+}

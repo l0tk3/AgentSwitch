@@ -156,4 +156,138 @@ final class ChristmasScheduleTests: XCTestCase {
             date(2027, 12, 25, 8, 0, 0)
         )
     }
+
+    func testThemeCacheHitsAndInvalidatesOnNotifications() {
+        let center = NotificationCenter()
+        var loads = 0
+        let cache = ThemeCache(defaults: defaults, center: center) { store in
+            loads += 1
+            return AppTheme.load(from: store)
+        }
+
+        defaults.set(AppTheme.christmas.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(cache.value, .christmas)
+        XCTAssertEqual(loads, 1)
+
+        // Second read hits in-memory cache without re-reading UserDefaults.
+        XCTAssertEqual(cache.value, .christmas)
+        XCTAssertEqual(loads, 1)
+
+        // Mutating UserDefaults without notification still returns cached value until invalidated.
+        defaults.set(AppTheme.dark.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(cache.value, .christmas)
+        XCTAssertEqual(loads, 1)
+
+        // UserDefaults.didChangeNotification invalidates cache.
+        center.post(name: UserDefaults.didChangeNotification, object: defaults)
+        XCTAssertEqual(cache.value, .dark)
+        XCTAssertEqual(loads, 2)
+        XCTAssertEqual(cache.value, .dark)
+        XCTAssertEqual(loads, 2)
+
+        // AppTheme.changed invalidates cache.
+        defaults.set(AppTheme.light.rawValue, forKey: AppTheme.key)
+        center.post(name: AppTheme.changed, object: nil)
+        XCTAssertEqual(cache.value, .light)
+        XCTAssertEqual(loads, 3)
+
+        // Legacy pagesFollowSystem == false fallback when appTheme is unset.
+        defaults.removeObject(forKey: AppTheme.key)
+        defaults.set(false, forKey: MainPage.followSystemKey)
+        center.post(name: AppTheme.changed, object: nil)
+        XCTAssertEqual(cache.value, .dark)
+        XCTAssertEqual(loads, 4)
+
+        defaults.set(true, forKey: MainPage.followSystemKey)
+        center.post(name: UserDefaults.didChangeNotification, object: defaults)
+        XCTAssertEqual(cache.value, .system)
+        XCTAssertEqual(loads, 5)
+    }
+
+    func testAppThemeCurrentCacheAndLegacyFallback() {
+        let std = UserDefaults.standard
+        let savedTheme = std.object(forKey: AppTheme.key)
+        let savedFollow = std.object(forKey: MainPage.followSystemKey)
+        defer {
+            if let savedTheme { std.set(savedTheme, forKey: AppTheme.key) }
+            else { std.removeObject(forKey: AppTheme.key) }
+            if let savedFollow { std.set(savedFollow, forKey: MainPage.followSystemKey) }
+            else { std.removeObject(forKey: MainPage.followSystemKey) }
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+        }
+
+        std.set(AppTheme.christmas.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.current, .christmas)
+        XCTAssertEqual(AppTheme.current, .christmas)
+
+        std.set(AppTheme.light.rawValue, forKey: AppTheme.key)
+        XCTAssertEqual(AppTheme.current, .light)
+
+        std.removeObject(forKey: AppTheme.key)
+        std.set(false, forKey: MainPage.followSystemKey)
+        XCTAssertEqual(AppTheme.current, .dark)
+
+        std.set(true, forKey: MainPage.followSystemKey)
+        XCTAssertEqual(AppTheme.current, .system)
+    }
+
+    func testChristmasMotionPolicyGates() {
+        XCTAssertTrue(ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: false,
+            reduceMotion: false,
+            lowPowerMode: false,
+            onScreen: true,
+            windowVisible: true,
+            windowMiniaturized: false
+        ))
+
+        XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: true,
+            reduceMotion: false,
+            lowPowerMode: false,
+            onScreen: true,
+            windowVisible: true,
+            windowMiniaturized: false
+        ))
+        XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: false,
+            reduceMotion: true,
+            lowPowerMode: false,
+            onScreen: true,
+            windowVisible: true,
+            windowMiniaturized: false
+        ))
+        XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: false,
+            reduceMotion: false,
+            lowPowerMode: true,
+            onScreen: true,
+            windowVisible: true,
+            windowMiniaturized: false
+        ))
+        XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: false,
+            reduceMotion: false,
+            lowPowerMode: false,
+            onScreen: false,
+            windowVisible: true,
+            windowMiniaturized: false
+        ))
+        XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: false,
+            reduceMotion: false,
+            lowPowerMode: false,
+            onScreen: true,
+            windowVisible: false,
+            windowMiniaturized: false
+        ))
+        XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: false,
+            reduceMotion: false,
+            lowPowerMode: false,
+            onScreen: true,
+            windowVisible: true,
+            windowMiniaturized: true
+        ))
+    }
 }

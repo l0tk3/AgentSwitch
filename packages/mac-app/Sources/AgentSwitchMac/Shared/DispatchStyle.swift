@@ -119,33 +119,45 @@ enum Look {
 
 /// Named colour tokens for Christmas decorative accents (kept here so views hold zero raw hex literals).
 enum ChristmasPalette {
+    static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    /// Explicit sRGB `CGColor` for Core Graphics / Core Animation decorative bitmaps (avoids HDR ColorSync lookups).
+    static func cg(_ hex: UInt32, alpha: CGFloat = 1) -> CGColor {
+        let r = CGFloat((hex >> 16) & 0xFF) / 255
+        let g = CGFloat((hex >> 8) & 0xFF) / 255
+        let b = CGFloat(hex & 0xFF) / 255
+        return CGColor(colorSpace: sRGB, components: [r, g, b, alpha])!
+    }
+
     // Winter sky wash
     static let skyTopLight = Color(nsColor: .rgb(0xD2E3F4))
     static let skyMidLight = Color(nsColor: .rgb(0xE6F0FA))
     static let skyTopDark = Color(nsColor: .rgb(0x162A20))
     static let skyMidDark = Color(nsColor: .rgb(0x0F1E17))
 
-    // Snowflakes
+    // Snowflakes (hex + SwiftUI Color)
+    static let snowWhiteHex: UInt32 = 0xFFFFFF
+    static let snowOutlineLightHex: UInt32 = 0x8FB0D0
+    static let snowFrostLightHex: UInt32 = 0x7BA3CB
+    static let snowMintDarkHex: UInt32 = 0xDDF4EA
     static let snowWhite = Color.white
-    static let snowOutlineLight = Color(nsColor: .rgb(0x8FB0D0))
-    static let snowFrostLight = Color(nsColor: .rgb(0x7BA3CB))
-    static let snowMintDark = Color(nsColor: .rgb(0xDDF4EA))
+    static let snowOutlineLight = Color(nsColor: .rgb(snowOutlineLightHex))
+    static let snowFrostLight = Color(nsColor: .rgb(snowFrostLightHex))
+    static let snowMintDark = Color(nsColor: .rgb(snowMintDarkHex))
 
-    // Fairy lights
-    static let wireLight = Color(nsColor: .rgb(0x3B526B))
-    static let wireDark = Color(nsColor: .rgb(0xA8C0B4))
-    static let bulbsLight: [Color] = [
-        Color(nsColor: .rgb(0xC82834)),
-        Color(nsColor: .rgb(0xD98A00)),
-        Color(nsColor: .rgb(0x1E874B)),
-        Color(nsColor: .rgb(0x5A8EC4)),
-    ]
-    static let bulbsDark: [Color] = [
-        Color(nsColor: .rgb(0xE5484D)),
-        Color(nsColor: .rgb(0xF5B942)),
-        Color(nsColor: .rgb(0x34C77B)),
-        Color(nsColor: .rgb(0xE8F3FF)),
-    ]
+    // Fairy lights (hex + SwiftUI Color)
+    static let wireLightHex: UInt32 = 0x3B526B
+    static let wireDarkHex: UInt32 = 0xA8C0B4
+    static let pixelWireLightHex: UInt32 = 0xC7D4E3
+    static let pixelWireDarkHex: UInt32 = 0x24352B
+    static let pixelSocketLightHex: UInt32 = 0x485564
+    static let pixelSocketDarkHex: UInt32 = 0xA0B2A6
+    static let bulbsLightHex: [UInt32] = [0xC82834, 0xD98A00, 0x1E874B, 0x5A8EC4]
+    static let bulbsDarkHex: [UInt32] = [0xE5484D, 0xF5B942, 0x34C77B, 0xE8F3FF]
+    static let wireLight = Color(nsColor: .rgb(wireLightHex))
+    static let wireDark = Color(nsColor: .rgb(wireDarkHex))
+    static let bulbsLight: [Color] = bulbsLightHex.map { Color(nsColor: .rgb($0)) }
+    static let bulbsDark: [Color] = bulbsDarkHex.map { Color(nsColor: .rgb($0)) }
 
     // Snowdrift caps
     static let driftLight = Color.white
