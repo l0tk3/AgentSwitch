@@ -491,6 +491,25 @@ static void write_reply_line(int fd, const char *line) {
   }
 }
 
+static int probe_fda(void) {
+#if defined(__APPLE__)
+  int fd = open("/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    close(fd);
+    return 1;
+  }
+  return 0;
+#else
+  return -1;
+#endif
+}
+
+static const char *fda_reply_line(int r) {
+  if (r > 0) return "fda granted\n";
+  if (r == 0) return "fda denied\n";
+  return "fda unsupported\n";
+}
+
 static void handle_spawner_client(int fd, const char *self_exe, const char *spawner_token) {
   if (!peer_same_uid(fd)) { write_reply_line(fd, "error wrong user\n"); return; }
   nonblock(fd);
@@ -506,7 +525,9 @@ static void handle_spawner_client(int fd, const char *self_exe, const char *spaw
     write_reply_line(fd, "error request truncated\n");
     return;
   }
-  /* Wire: <token>\0<hold_sock>\0<spec_bytes...> */
+  /* Wire:
+   *   spawn:     <token>\0<hold_sock>\0<spec_bytes...>   (hold_sock starts with '/')
+   *   probe-fda: <token>\0probe-fda\0                    (no trailing bytes) */
   unsigned char *nul1 = memchr(buf, 0, payload_len);
   if (!nul1) { free(buf); write_reply_line(fd, "error bad request\n"); return; }
   size_t tok_len = (size_t)(nul1 - buf);
@@ -516,6 +537,14 @@ static void handle_spawner_client(int fd, const char *self_exe, const char *spaw
   unsigned char *nul2 = memchr(sock_ptr, 0, after_tok);
   if (!nul2) { free(buf); write_reply_line(fd, "error bad request\n"); return; }
   size_t sock_len = (size_t)(nul2 - sock_ptr);
+  unsigned char *spec_ptr = nul2 + 1;
+  size_t spec_n = payload_len - (size_t)(spec_ptr - buf);
+  if (sock_len == 9 && memcmp(sock_ptr, "probe-fda", 9) == 0) {
+    free(buf);
+    if (spec_n != 0) { write_reply_line(fd, "error bad request\n"); return; }
+    write_reply_line(fd, fda_reply_line(probe_fda()));
+    return;
+  }
   struct sockaddr_un check_un;
   if (sock_len == 0 || sock_len >= sizeof check_un.sun_path || sock_ptr[0] != '/' ||
       memchr(sock_ptr, '\n', sock_len) != NULL || memchr(sock_ptr, '\r', sock_len) != NULL) {
@@ -526,8 +555,6 @@ static void handle_spawner_client(int fd, const char *self_exe, const char *spaw
   char hold_sock[sizeof check_un.sun_path];
   memcpy(hold_sock, sock_ptr, sock_len);
   hold_sock[sock_len] = '\0';
-  unsigned char *spec_ptr = nul2 + 1;
-  size_t spec_n = payload_len - (size_t)(spec_ptr - buf);
   if (spec_n == 0 || spec_n > MAX_SPEC) { free(buf); write_reply_line(fd, "error bad spec\n"); return; }
 
   int in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 };
@@ -696,8 +723,18 @@ static int run_spawner(const char *argv0, const char *spawner_sock, const char *
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && strcmp(argv[1], "--probe-fda") == 0) {
+    int r = probe_fda();
+    fputs(fda_reply_line(r), stdout);
+    return r == 0 ? 1 : 0;
+  }
   if (argc == 4 && strcmp(argv[1], "--spawner") == 0) return run_spawner(argv[0], argv[2], argv[3]);
-  if (argc != 2) { fprintf(stderr, "usage: pty-hold <socket>   (the spec on stdin)\n       pty-hold --spawner <socket> <token-file>\n"); return 2; }
+  if (argc != 2) {
+    fprintf(stderr, "usage: pty-hold <socket>   (the spec on stdin)\n"
+                    "       pty-hold --spawner <socket> <token-file>\n"
+                    "       pty-hold --probe-fda\n");
+    return 2;
+  }
   sock_path = argv[1];
   signal(SIGHUP, SIG_IGN);
   signal(SIGPIPE, SIG_IGN);

@@ -5,6 +5,7 @@
 
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -546,5 +547,62 @@ describe.skipIf(!compiler)("pty-hold --spawner (out-of-coalition holder spawner,
     await until(() => fbOut.includes("fallback-ok"));
     fb.kill("SIGKILL");
     await until(() => !existsSync(fallbackPlace.socket));
+  }, 15_000);
+
+  it("handles authenticated probe-fda control requests over spawner socket and standalone --probe-fda (#5496)", async () => {
+    const d = mkdtempSync(join(base, "sp-fda"));
+    const spawnerSock = join(d, "spawner.sock");
+    const tokenFile = join(d, "spawner.token");
+    const secret = "fda-spawner-token-0123456789abcdef";
+    writeFileSync(tokenFile, `${secret}\n`, { mode: 0o600 });
+
+    const sp = spawn(binary, ["--spawner", spawnerSock, tokenFile], { stdio: ["ignore", "ignore", "pipe"] });
+    spawners.push(sp);
+    await until(() => existsSync(spawnerSock));
+
+    const sendRaw = (payload: Buffer) => new Promise<string>((resolve, reject) => {
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32BE(payload.length, 0);
+      const sock = createConnection(spawnerSock);
+      let out = "";
+      sock.on("error", reject);
+      sock.on("data", (chunk) => { out += chunk.toString("utf8"); });
+      sock.on("end", () => resolve(out));
+      sock.end(Buffer.concat([hdr, payload]));
+    });
+
+    // Wrong token rejected.
+    expect(await sendRaw(Buffer.from("wrong-token\0probe-fda\0"))).toBe("error bad token\n");
+    // Trailing bytes rejected.
+    expect(await sendRaw(Buffer.from(`${secret}\0probe-fda\0extra`))).toBe("error bad request\n");
+    // Valid authenticated probe-fda replies cleanly.
+    const reply = await sendRaw(Buffer.from(`${secret}\0probe-fda\0`));
+    if (process.platform === "darwin") {
+      expect(["fda granted\n", "fda denied\n"]).toContain(reply);
+    } else {
+      expect(reply).toBe("fda unsupported\n");
+    }
+
+    // Spawner stays healthy and serves normal holder spawns right after probe-fda.
+    const h = probeHolding({ binary, ringBytes: 65536, env: { AGENTSWITCH_PTY_SPAWNER: spawnerSock, AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE: tokenFile } });
+    const place = { socket: join(d, "after-fda.sock"), token: "tok" };
+    const held = await startHeld(h!, place, {
+      file: "sh", args: ["-c", "echo after-fda-ok; read end"], cwd: tmpdir(), env: { PATH: "/usr/bin:/bin" }, cols: 80, rows: 24, ringBytes: 65536,
+    }, "unused");
+    let out = "";
+    held.onData((chunk) => { out += chunk; });
+    await until(() => out.includes("after-fda-ok"));
+    held.kill("SIGKILL");
+    await until(() => !existsSync(place.socket));
+
+    // Standalone CLI --probe-fda.
+    const cli = spawnSync(binary, ["--probe-fda"], { encoding: "utf8" });
+    if (process.platform === "darwin") {
+      expect(["fda granted\n", "fda denied\n"]).toContain(cli.stdout);
+      expect(cli.status).toBe(cli.stdout === "fda granted\n" ? 0 : 1);
+    } else {
+      expect(cli.stdout).toBe("fda unsupported\n");
+      expect(cli.status).toBe(0);
+    }
   }, 15_000);
 });
