@@ -16,6 +16,12 @@ struct RecordItemRow: View {
     var changes: (() -> Void)?
     /// Which session the pictures sent with a message are asked of (absent before it is known).
     var pictures: RecordPictureSource?
+    /// True only for the latest unrecovered turn error in a live terminal's Simple View (`#5617`).
+    var isLatestUnrecovered = false
+    /// True while a retry send is currently in flight.
+    var isRetrying = false
+    /// Invokes `"continue"` retry when eligible (always `nil` in read-only transcripts).
+    var onRetry: (() -> Void)? = nil
 
     var body: some View {
         switch item.kind {
@@ -24,7 +30,7 @@ struct RecordItemRow: View {
         case .answer: AnswerRow(item: item)
         case .work: WorkRow(item: item, verbose: verbose, running: running, changes: changes, source: pictures)
         case .note:
-            LookWord(item.text).mono(11).foregroundStyle(.tertiary).frame(maxWidth: .infinity, alignment: .center)
+            RecordNoteRow(item: item, isLatestUnrecovered: isLatestUnrecovered, isRetrying: isRetrying, onRetry: onRetry)
         }
     }
 }

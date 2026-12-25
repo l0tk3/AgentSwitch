@@ -150,6 +150,17 @@ struct TerminalPage: View {
                 screen
             }
         }
+        #if DEBUG
+        .onAppear {
+            if page.error == nil, let demo = UserDefaults.standard.string(forKey: "uiDemoScreen") {
+                if demo == "simpleerror" || demo == "simpleerrorpixel" {
+                    page.error = "Attachment skipped: screenshot-4k.png exceeds 25 MB limit"
+                } else if demo == "simpleerrorrate" || demo == "simpleerrorauth" {
+                    page.error = "Failed to switch model — wait for current turn to finish"
+                }
+            }
+        }
+        #endif
         .background { (simple ? Theme.base : Color.black).ignoresSafeArea() }
         // The connection, under the terminal's title as on the lists (lead #2490): once it has not been well for a second.
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -577,14 +588,10 @@ struct TerminalPage: View {
             }
             HairRule()
             if let error = page.error {
-                HStack {
-                    Text(error).font(.footnote).foregroundStyle(Theme.failed).lineLimit(2)
-                    Spacer()
-                    Button { page.error = nil } label: { LookGlyph(glyph: "×", symbol: "xmark", size: 15) }.buttonStyle(.plain).foregroundStyle(.secondary)
-                        .accessibilityLabel("close")
-                }
-                .padding(.horizontal, Theme.Space.l).padding(.top, 6)
-                .glitch(on: error, onAppear: true)
+                DockErrorBanner(message: error) { page.error = nil }
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.top, 8)
+                    .glitch(on: error, onAppear: true)
             }
             if simple { TasksRow(plan: record.plan) }
             if !simple || showKeys || prompting {

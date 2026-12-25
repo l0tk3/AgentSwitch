@@ -79,7 +79,9 @@ enum DemoData {
         // `simpledaybreak`: a Codex terminal with its Daybreak switch on (§5.8); `simpledaybreakclash`: on a model that
         // Codex lists without a Daybreak program.
         let clash = screen == "simpledaybreakclash", daybreak = screen == "simpledaybreak" || clash
-        let retry = screen == "simpleretry", busy = screen == "simplebusy" || retry || compact, prompt = screen == "simpleprompt", idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest"
+        let retry = screen == "simpleretry", busy = screen == "simplebusy" || retry || compact, prompt = screen == "simpleprompt",
+            errorDemo = screen == "simpleerror" || screen == "simpleerrorrate" || screen == "simpleerrorauth" || screen == "simpleerrorpixel",
+            idle = daybreak || errorDemo || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest"
         let five = ["low", "medium", "high", "xhigh", "max"]
         return TerminalList(terminals: ([
             TerminalInfo(id: "a1b2c3d4", harness: daybreak ? "codex" : "claude-code", cwd: repo, model: clash ? "gpt-6.1-sol" : daybreak ? "gpt-6-sol" : "claude-opus-5-5", mode: daybreak ? "manual" : "auto", name: "iPhone 终端标签页",
@@ -241,6 +243,39 @@ enum DemoData {
         }
         // An earlier compaction, a line in the record.
         if compact { items.append(RecordItem(id: "560", kind: .note, at: ago(200), text: "Compacted · 899k → 15k")) }
+        // `#5617` Simple View error notice demos (Option B Linear Inline Stream).
+        if demo == "simpleerror" || demo == "simpleerrorpixel" {
+            items = [
+                RecordItem(id: "e1", kind: .user, at: ago(420), text: "Run unit tests & verify WCAG AA contrast."),
+                RecordItem(id: "e2", kind: .work, at: ago(410), seconds: 24, steps: [
+                    RecordStep(kind: .read, text: "Sources/AgentSwitchKit/Design/ColorPalette.swift"),
+                    RecordStep(kind: .run, text: "swift test --filter ColorPaletteTests"),
+                ]),
+                RecordItem(id: "e3", kind: .note, at: ago(360), text: "Error: rpc error: code = Unknown desc = HTTP 502 Bad Gateway: upstream connect error before headers"),
+                RecordItem(id: "e4", kind: .answer, at: ago(300), text: "Retried and completed — all 746 tests in `AgentSwitchKitTests` passed."),
+                RecordItem(id: "e5", kind: .note, at: ago(240), text: "Compacted · 899k → 15k"),
+                RecordItem(id: "e6", kind: .user, at: ago(30), text: "Now capture the simulator screenshots and inspect."),
+                RecordItem(id: "e7", kind: .note, at: ago(5), text: "Error: rpc error: code = Unknown desc = HTTP 502 Bad Gateway: upstream connect error before headers"),
+            ]
+        } else if demo == "simpleerrorrate" {
+            items = [
+                RecordItem(id: "r1", kind: .user, at: ago(600), text: "Check daemon auth middleware & run suite."),
+                RecordItem(id: "r2", kind: .note, at: ago(540), text: "Error: HTTP 401 Unauthorized: invalid_api_key for selected profile"),
+                RecordItem(id: "r3", kind: .answer, at: ago(420), text: "Switched to Default profile and verified all daemon routes."),
+                RecordItem(id: "r4", kind: .note, at: ago(300), text: "Interrupted"),
+                RecordItem(id: "r5", kind: .user, at: ago(45), text: "Generate the full release audit summary."),
+                RecordItem(id: "r6", kind: .note, at: ago(10), text: "API Error: 429 rate_limit_exceeded — quota exhausted, resets in 4m 18s"),
+            ]
+        } else if demo == "simpleerrorauth" {
+            items = [
+                RecordItem(id: "a1", kind: .user, at: ago(480), text: "Verify token refresh on staging node."),
+                RecordItem(id: "a2", kind: .note, at: ago(420), text: "API Error: 429 too many requests — try again in 2m 10s"),
+                RecordItem(id: "a3", kind: .answer, at: ago(300), text: "Retried successfully and refreshed the session state."),
+                RecordItem(id: "a4", kind: .note, at: ago(180), text: "Interrupted"),
+                RecordItem(id: "a5", kind: .user, at: ago(25), text: "Run the authenticated deployment check."),
+                RecordItem(id: "a6", kind: .note, at: ago(4), text: "API Error: 401 invalid_api_key — session credentials rejected by upstream gateway"),
+            ]
+        }
         // The first run of work alone, so a step opened on its picture is in view.
         if UserDefaults.standard.string(forKey: "uiDemoScreen") == "simplestep" { items = Array(items.prefix(3)) }
         return SessionRecord(session: summary, items: items, more: true, cursor: 100, rev: "demo",

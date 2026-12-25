@@ -89,10 +89,16 @@ struct TerminalRecordView: View {
                         }
                     }
                     // What was sent and is not in the record yet stands at its end (2026-10-08).
-                    ForEach(SentReply.appended(to: ScreenNotice.placed(in: record.items, notices: page.shownNotices), sent: page.sent, working: working)) { item in
+                    let displayedItems = SentReply.appended(to: ScreenNotice.placed(in: record.items, notices: page.shownNotices), sent: page.sent, working: working)
+                    let latestErrorId = RecordErrorClassifier.latestUnrecoveredErrorId(in: displayedItems)
+                    let canRetryError = !working && page.status != .exited && page.retry == nil && page.permissions.isEmpty && page.choices == nil
+                    ForEach(displayedItems) { item in
                         RecordItemRow(item: item, verbose: verbose, running: working && item.id == record.items.last?.id && item.kind == .work,
                                       changes: canShowChanges ? { changes = ChangesRequest(work: item.id) } : nil,
-                                      pictures: terminal.agentSessionId.map { RecordPictureSource(harness: terminal.harness, session: $0) })
+                                      pictures: terminal.agentSessionId.map { RecordPictureSource(harness: terminal.harness, session: $0) },
+                                      isLatestUnrecovered: item.id == latestErrorId,
+                                      isRetrying: page.sending,
+                                      onRetry: canRetryError ? { Task { _ = await page.send("continue", sealed: false) } } : nil)
                     }
                     // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14).
                     if let writing = page.writing {
