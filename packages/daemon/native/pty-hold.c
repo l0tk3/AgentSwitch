@@ -34,10 +34,12 @@
 #define _GNU_SOURCE
 #include <pty.h>
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -510,7 +512,45 @@ static const char *fda_reply_line(int r) {
   return "fda unsupported\n";
 }
 
-static void handle_spawner_client(int fd, const char *self_exe, const char *spawner_token) {
+static const char *folder_subdir(const char *name) {
+  if (strcmp(name, "desktop") == 0) return "Desktop";
+  if (strcmp(name, "documents") == 0) return "Documents";
+  if (strcmp(name, "downloads") == 0) return "Downloads";
+  return NULL;
+}
+
+static int probe_folder(const char *name) {
+  const char *sub = folder_subdir(name);
+  if (!sub) return -2;
+#if defined(__APPLE__)
+  const char *home = getenv("HOME");
+  if (!home || home[0] != '/') {
+    struct passwd *pw = getpwuid(geteuid());
+    home = pw ? pw->pw_dir : NULL;
+  }
+  if (!home || home[0] != '/') return 0;
+  char path[PATH_MAX];
+  int n = snprintf(path, sizeof path, "%s/%s", home, sub);
+  if (n < 0 || (size_t)n >= sizeof path) return 0;
+  DIR *d = opendir(path);
+  if (d) {
+    closedir(d);
+    return 1;
+  }
+  return 0;
+#else
+  (void)sub;
+  return -1;
+#endif
+}
+
+static const char *folder_reply_line(int r) {
+  if (r > 0) return "folder granted\n";
+  if (r == 0) return "folder denied\n";
+  return "folder unsupported\n";
+}
+
+static void handle_spawner_client(int fd, int listen_fd_spawner, const char *self_exe, const char *spawner_token) {
   if (!peer_same_uid(fd)) { write_reply_line(fd, "error wrong user\n"); return; }
   nonblock(fd);
   long long req_deadline = now_ms() + 5000;
@@ -526,8 +566,9 @@ static void handle_spawner_client(int fd, const char *self_exe, const char *spaw
     return;
   }
   /* Wire:
-   *   spawn:     <token>\0<hold_sock>\0<spec_bytes...>   (hold_sock starts with '/')
-   *   probe-fda: <token>\0probe-fda\0                    (no trailing bytes) */
+   *   spawn:        <token>\0<hold_sock>\0<spec_bytes...>   (hold_sock starts with '/')
+   *   probe-folder: <token>\0probe-folder:<name>\0          (name in {desktop,documents,downloads}, no trailing bytes)
+   *   probe-fda:    <token>\0probe-fda\0                    (no trailing bytes; legacy) */
   unsigned char *nul1 = memchr(buf, 0, payload_len);
   if (!nul1) { free(buf); write_reply_line(fd, "error bad request\n"); return; }
   size_t tok_len = (size_t)(nul1 - buf);
@@ -543,6 +584,42 @@ static void handle_spawner_client(int fd, const char *self_exe, const char *spaw
     free(buf);
     if (spec_n != 0) { write_reply_line(fd, "error bad request\n"); return; }
     write_reply_line(fd, fda_reply_line(probe_fda()));
+    return;
+  }
+  if (sock_len >= 13 && memcmp(sock_ptr, "probe-folder:", 13) == 0) {
+    size_t flen = sock_len - 13;
+    char fname[32];
+    if (spec_n != 0 || flen >= sizeof fname) {
+      free(buf);
+      write_reply_line(fd, "error bad request\n");
+      return;
+    }
+    memcpy(fname, sock_ptr + 13, flen);
+    fname[flen] = '\0';
+    free(buf);
+    if (!folder_subdir(fname)) {
+      write_reply_line(fd, "error bad folder\n");
+      return;
+    }
+    /* Double-fork worker so opendir() blocking on a macOS TCC consent dialog never stalls the spawner accept loop. */
+    pid_t p1 = fork();
+    if (p1 < 0) { write_reply_line(fd, "error fork failed\n"); return; }
+    if (p1 == 0) {
+      pid_t p2 = fork();
+      if (p2 == 0) {
+        close(listen_fd_spawner);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_IGN);
+        int r = probe_folder(fname);
+        write_reply_line(fd, folder_reply_line(r));
+        close(fd);
+        _exit(0);
+      }
+      _exit(p2 < 0 ? 1 : 0);
+    }
+    while (waitpid(p1, NULL, 0) < 0 && errno == EINTR) {}
     return;
   }
   struct sockaddr_un check_un;
@@ -711,7 +788,7 @@ static int run_spawner(const char *argv0, const char *spawner_sock, const char *
     int cfd = accept(lfd, NULL, NULL);
     if (cfd < 0) continue;
     cloexec(cfd);
-    handle_spawner_client(cfd, self_exe, spawner_token);
+    handle_spawner_client(cfd, lfd, self_exe, spawner_token);
     close(cfd);
   }
   close(lfd);
@@ -728,10 +805,17 @@ int main(int argc, char **argv) {
     fputs(fda_reply_line(r), stdout);
     return r == 0 ? 1 : 0;
   }
+  if (argc == 3 && strcmp(argv[1], "--probe-folder") == 0) {
+    int r = probe_folder(argv[2]);
+    if (r == -2) { fprintf(stderr, "pty-hold --probe-folder: unknown folder\n"); return 2; }
+    fputs(folder_reply_line(r), stdout);
+    return r == 0 ? 1 : 0;
+  }
   if (argc == 4 && strcmp(argv[1], "--spawner") == 0) return run_spawner(argv[0], argv[2], argv[3]);
   if (argc != 2) {
     fprintf(stderr, "usage: pty-hold <socket>   (the spec on stdin)\n"
                     "       pty-hold --spawner <socket> <token-file>\n"
+                    "       pty-hold --probe-folder <desktop|documents|downloads>\n"
                     "       pty-hold --probe-fda\n");
     return 2;
   }

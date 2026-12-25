@@ -4,7 +4,7 @@
  *  meanwhile seen; a holder that is gone forgotten. No model is called; no systemd scope is made (`scope: false`). */
 
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -603,6 +603,90 @@ describe.skipIf(!compiler)("pty-hold --spawner (out-of-coalition holder spawner,
     } else {
       expect(cli.stdout).toBe("fda unsupported\n");
       expect(cli.status).toBe(0);
+    }
+  }, 15_000);
+
+  it("handles authenticated non-blocking probe-folder requests and standalone --probe-folder with strict whitelist (#5546)", async () => {
+    const d = mkdtempSync(join(base, "sp-folder"));
+    const fakeHome = join(d, "home");
+    mkdirSync(join(fakeHome, "Desktop"), { recursive: true });
+    mkdirSync(join(fakeHome, "Documents"), { recursive: true });
+    chmodSync(join(fakeHome, "Documents"), 0o000);
+    // Downloads intentionally omitted -> ENOENT -> denied.
+
+    const spawnerSock = join(d, "spawner.sock");
+    const tokenFile = join(d, "spawner.token");
+    const secret = "folder-spawner-token-0123456789abcdef";
+    writeFileSync(tokenFile, `${secret}\n`, { mode: 0o600 });
+
+    const sp = spawn(binary, ["--spawner", spawnerSock, tokenFile], {
+      stdio: ["ignore", "ignore", "pipe"],
+      env: { ...process.env, HOME: fakeHome },
+    });
+    spawners.push(sp);
+    try {
+      await until(() => existsSync(spawnerSock));
+
+      const sendRaw = (payload: Buffer) => new Promise<string>((resolve, reject) => {
+        const hdr = Buffer.alloc(4);
+        hdr.writeUInt32BE(payload.length, 0);
+        const sock = createConnection(spawnerSock);
+        let out = "";
+        sock.on("error", reject);
+        sock.on("data", (chunk) => { out += chunk.toString("utf8"); });
+        sock.on("end", () => resolve(out));
+        sock.end(Buffer.concat([hdr, payload]));
+      });
+
+      // Security checks: wrong token, trailing bytes, arbitrary path/folder rejected.
+      expect(await sendRaw(Buffer.from("wrong-token\0probe-folder:desktop\0"))).toBe("error bad token\n");
+      expect(await sendRaw(Buffer.from(`${secret}\0probe-folder:desktop\0extra`))).toBe("error bad request\n");
+      expect(await sendRaw(Buffer.from(`${secret}\0probe-folder:../etc\0`))).toBe("error bad folder\n");
+      expect(await sendRaw(Buffer.from(`${secret}\0probe-folder:library\0`))).toBe("error bad folder\n");
+
+      const desktop = await sendRaw(Buffer.from(`${secret}\0probe-folder:desktop\0`));
+      const docs = await sendRaw(Buffer.from(`${secret}\0probe-folder:documents\0`));
+      const downloads = await sendRaw(Buffer.from(`${secret}\0probe-folder:downloads\0`));
+      if (process.platform === "darwin") {
+        expect(desktop).toBe("folder granted\n");
+        expect(docs).toBe("folder denied\n");
+        expect(downloads).toBe("folder denied\n");
+      } else {
+        expect(desktop).toBe("folder unsupported\n");
+        expect(docs).toBe("folder unsupported\n");
+        expect(downloads).toBe("folder unsupported\n");
+      }
+
+      // Spawner stays healthy and serves holder spawns right after double-forked folder probes.
+      const h = probeHolding({ binary, ringBytes: 65536, env: { AGENTSWITCH_PTY_SPAWNER: spawnerSock, AGENTSWITCH_PTY_SPAWNER_TOKEN_FILE: tokenFile } });
+      const place = { socket: join(d, "after-folder.sock"), token: "tok" };
+      const held = await startHeld(h!, place, {
+        file: "sh", args: ["-c", "echo after-folder-ok; read end"], cwd: tmpdir(), env: { PATH: "/usr/bin:/bin" }, cols: 80, rows: 24, ringBytes: 65536,
+      }, "unused");
+      let out = "";
+      held.onData((chunk) => { out += chunk; });
+      await until(() => out.includes("after-folder-ok"));
+      held.kill("SIGKILL");
+      await until(() => !existsSync(place.socket));
+
+      // Standalone CLI --probe-folder.
+      const badCli = spawnSync(binary, ["--probe-folder", "../etc"], { encoding: "utf8", env: { ...process.env, HOME: fakeHome } });
+      expect(badCli.status).toBe(2);
+      const okCli = spawnSync(binary, ["--probe-folder", "desktop"], { encoding: "utf8", env: { ...process.env, HOME: fakeHome } });
+      const deniedCli = spawnSync(binary, ["--probe-folder", "downloads"], { encoding: "utf8", env: { ...process.env, HOME: fakeHome } });
+      if (process.platform === "darwin") {
+        expect(okCli.stdout).toBe("folder granted\n");
+        expect(okCli.status).toBe(0);
+        expect(deniedCli.stdout).toBe("folder denied\n");
+        expect(deniedCli.status).toBe(1);
+      } else {
+        expect(okCli.stdout).toBe("folder unsupported\n");
+        expect(okCli.status).toBe(0);
+        expect(deniedCli.stdout).toBe("folder unsupported\n");
+        expect(deniedCli.status).toBe(0);
+      }
+    } finally {
+      try { chmodSync(join(fakeHome, "Documents"), 0o700); } catch { /* cleanup */ }
     }
   }, 15_000);
 });
