@@ -282,7 +282,9 @@ jobs:
       # runtime without a build.
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: packages/linux/scripts/install.sh
+          sparse-checkout: |
+            packages/linux/scripts/install.sh
+            CHANGELOG.md
           sparse-checkout-cone-mode: false
           path: source
       - uses: actions/download-artifact@v8
