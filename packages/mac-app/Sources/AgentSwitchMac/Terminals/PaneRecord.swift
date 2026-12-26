@@ -24,6 +24,10 @@ final class PaneRecord {
     private(set) var loadingEarlier = false
     private(set) var activity: TerminalActivity?
     private(set) var subagents: [TerminalSubagent] = []
+    /// Historical + live subagent summaries fetched from `GET /sessions/:harness/:id/subagents` (`#5887`).
+    private(set) var fetchedSubagents: [SubagentSummary] = []
+    /// Currently open subagent id in the Option A modal overlay (`nil` when closed).
+    private(set) var openSubagentId: String?
     /// When what it is doing now began.
     private(set) var activitySince: Date?
     /// How far the turn has come, as the agent's own screen counts it (nil: it says nothing).
@@ -130,13 +134,63 @@ final class PaneRecord {
     /// The record's pages read one at a time, started over with each session (review #2552).
     @ObservationIgnored private let reads = RecordReads()
     @ObservationIgnored private var following: Task<Void, Never>?
+    @ObservationIgnored private var subagentsVersion: String?
+    @ObservationIgnored private var subagentsFetchGen = 0
+    @ObservationIgnored private var subagentsTask: Task<Void, Never>?
     @ObservationIgnored private var client: () -> DaemonClient = { DaemonClient(port: 1) }
     /// The design preview put a record here: nothing is asked of a service.
     @ObservationIgnored private var staged = false
+    #if DEBUG
+    /// Staged subagent transcripts for design previews & UI tests (`#5887`).
+    private(set) var stagedSubagentRecords: [String: SubagentRecordResponse] = [:]
+    #endif
 
     var hasSession: Bool { session != nil }
     var sessionId: String? { session }
     var agent: String { harness }
+
+    /// Merged live + fetched subagent summaries in deterministic chronological order.
+    var allSubagents: [SubagentSummary] {
+        SubagentTree.merge(live: subagents, fetched: fetchedSubagents, rootSessionId: session)
+    }
+
+    /// Currently running subagents (for the pinned above-composer bar).
+    var runningSubagents: [SubagentSummary] {
+        allSubagents.filter { $0.status == .running }
+    }
+
+    /// Opens the Option A modal viewer on `id` and refreshes the subagent list.
+    func openSubagent(_ id: String) {
+        guard !id.isEmpty else { return }
+        openSubagentId = id
+        refreshSubagents()
+    }
+
+    /// Closes the Option A modal viewer without disturbing scroll position or parent state.
+    func closeSubagent() {
+        if openSubagentId != nil { openSubagentId = nil }
+    }
+
+    /// Conditionally fetches `GET /sessions/:harness/:id/subagents` (304 ETag) and merges into `fetchedSubagents`.
+    func refreshSubagents() {
+        guard !staged, let id = session else { return }
+        subagentsFetchGen += 1
+        let gen = subagentsFetchGen
+        let harness = harness
+        let version = subagentsVersion
+        let fetchClient = client
+        subagentsTask?.cancel()
+        subagentsTask = Task { [weak self] in
+            do {
+                guard let answer = try await fetchClient().sessionSubagents(harness: harness, id: id, unless: version) else { return }
+                guard let self, !Task.isCancelled, gen == self.subagentsFetchGen, id == self.session else { return }
+                self.subagentsVersion = answer.version
+                if self.fetchedSubagents != answer.value { self.fetchedSubagents = answer.value }
+            } catch {
+                // Older daemons or brand-new sessions may return 404/notSupported; fail quietly.
+            }
+        }
+    }
 
     /// Follows `terminal` (already following it: only what the list now knows of it is taken). `frame`: each of the
     /// stream's frames, for the terminal's own model (status, requests, exit).
@@ -147,6 +201,9 @@ final class PaneRecord {
         if newTerminal {
             stop()
             terminal = info.id
+            if info.status == "working", !info.subagents.isEmpty {
+                subagents = info.subagents
+            }
             if let kept = Self.kept.removeValue(forKey: info.id) { draft = kept.text; draftFiles = kept.files }
             let id = info.id
             following = Task { [weak self] in
@@ -171,22 +228,29 @@ final class PaneRecord {
         session = id
         items = []; plan = []; usage = nil; mode = nil; more = false; cursor = 0; error = nil; effortAsked = nil; start = nil
         openFiles = []; diffs = [:]
+        fetchedSubagents = []; openSubagentId = nil; subagentsVersion = nil; subagentsFetchGen += 1
+        subagentsTask?.cancel(); subagentsTask = nil
         loaded = session == nil
         // What was being read was of the record before: let go, and this one read at once (review #2552).
         reads.restart()
         refresh()
+        refreshSubagents()
     }
 
     func stop() {
         if !staged, let terminal { Self.kept[terminal] = draft.isEmpty && draftFiles.isEmpty ? nil : (draft, draftFiles) }
         following?.cancel()
         following = nil
+        subagentsTask?.cancel()
+        subagentsTask = nil
+        subagentsFetchGen += 1
+        subagentsVersion = nil
         reads.restart()
         terminal = nil
         session = nil
         toldSession = nil
         items = []; plan = []; usage = nil; mode = nil; more = false; cursor = 0; loaded = false; error = nil; start = nil
-        activity = nil; subagents = []; activitySince = nil; modelNow = nil; effortAsked = nil; modeNow = nil; suggestion = nil; meter = nil; daybreakNow = nil
+        activity = nil; subagents = []; fetchedSubagents = []; openSubagentId = nil; activitySince = nil; modelNow = nil; effortAsked = nil; modeNow = nil; suggestion = nil; meter = nil; daybreakNow = nil
         progress = nil; retry = nil; sent = []; choices = nil; notices = []
         writingTimer?.cancel(); writingTimer = nil; writing = nil; writingDone = false
         draft = ""
@@ -207,7 +271,10 @@ final class PaneRecord {
         switch TerminalRecordEvent.decode(event: event, data: data) {
         case .activity(let now, let agents):
             if now != activity { activity = now; activitySince = Date() }
-            if subagents != agents { subagents = agents }
+            if subagents != agents {
+                subagents = agents
+                refreshSubagents()
+            }
         case .progress(let now):
             if progress != now { progress = now }
         case .retry(let now):
@@ -284,7 +351,12 @@ final class PaneRecord {
         if progress != nil { progress = nil }
         if retry != nil { retry = nil }
         if activity != nil { activity = nil }
-        if !subagents.isEmpty { subagents = [] }
+        if !subagents.isEmpty {
+            subagents = []
+            refreshSubagents()
+        } else if openSubagentId != nil || fetchedSubagents.contains(where: { $0.status == .running }) {
+            refreshSubagents()
+        }
     }
 
     /// The latest page. Asked for again while one is on its way, it is read once more after that one; a reading of the
@@ -341,6 +413,10 @@ final class PaneRecord {
         if replaced { cursor = page.cursor; more = page.more }
         loaded = true
         error = nil
+        if !subagents.isEmpty || !fetchedSubagents.isEmpty || openSubagentId != nil
+            || page.items.contains(where: { $0.kind == .work && $0.steps.contains(where: { $0.kind == .agent }) }) {
+            refreshSubagents()
+        }
     }
 
     /// What is before the earliest shown: what the pane holds first, then the service's page before that.
@@ -866,6 +942,19 @@ final class PaneRecord {
             return DraftFile(token: TerminalDraft.token(image: image, number: n + 1), number: n + 1, isImage: image, name: file.name, thumbnail: file.thumbnail, path: "/tmp/\(file.name)", pasted: nil)
         }
         draft = text
+    }
+
+    /// The design preview's: staged subagent summaries, live list, transcripts, and optional open modal id (`#5887`).
+    func stageSubagents(
+        _ fetched: [SubagentSummary],
+        live: [TerminalSubagent] = [],
+        records: [String: SubagentRecordResponse] = [:],
+        open: String? = nil
+    ) {
+        fetchedSubagents = fetched
+        subagents = live
+        stagedSubagentRecords = records
+        openSubagentId = open
     }
     #endif
 }

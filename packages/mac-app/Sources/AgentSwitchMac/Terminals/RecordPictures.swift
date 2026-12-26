@@ -10,13 +10,18 @@ import SwiftUI
 struct RecordSource {
     let harness: String
     let session: String
+    var subagentId: String? = nil
     let client: () -> DaemonClient
 
-    func key(_ item: String, _ n: Int) -> String { "\(harness)/\(session)/\(item)/\(n)" }
+    private var scope: String {
+        subagentId.map { "\(harness)/\(session)/sub/\($0)" } ?? "\(harness)/\(session)"
+    }
+
+    func key(_ item: String, _ n: Int) -> String { "\(scope)/\(item)/\(n)" }
 
     /// The `n`-th picture of `item`: one sent with a message, or — `step` given — one the step of that place in a run
     /// of work brought back.
-    func key(_ item: String, step: Int?, _ n: Int) -> String { step.map { "\(harness)/\(session)/\(item)/s\($0)/\(n)" } ?? key(item, n) }
+    func key(_ item: String, step: Int?, _ n: Int) -> String { step.map { "\(scope)/\(item)/s\($0)/\(n)" } ?? key(item, n) }
 
     @MainActor
     func picture(_ item: String, step: Int?, _ n: Int) async throws -> Data {

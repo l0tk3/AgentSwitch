@@ -15,7 +15,13 @@ final class RecordStepStore {
 
     func detail(_ source: RecordSource, work: String, n: Int, key: String) async -> RecordStepDetail? {
         if let detail = held[key] { return detail }
-        guard let detail = await source.client().sessionStep(harness: source.harness, id: source.session, work: work, n: n) else { return nil }
+        let fetched: RecordStepDetail?
+        if let subId = source.subagentId {
+            fetched = await source.client().subagentStep(harness: source.harness, id: source.session, subId: subId, work: work, n: n)
+        } else {
+            fetched = await source.client().sessionStep(harness: source.harness, id: source.session, work: work, n: n)
+        }
+        guard let detail = fetched else { return nil }
         if held.count > 400 { held.removeAll() }
         held[key] = detail
         return detail
@@ -38,6 +44,8 @@ struct RecordStepLine: View {
     var opened = false
     /// The reader is opening or closing it (the record's length changes by their doing).
     var own: () -> Void = {}
+    /// Optional drill-down action when this step is a subagent (`kind == .agent`).
+    var onOpenSubagent: ((RecordStep) -> Void)? = nil
     @State private var whole = false
     @State private var detail: RecordStepDetail?
     @Environment(\.interfaceLook) private var look
@@ -45,6 +53,7 @@ struct RecordStepLine: View {
     /// A command opens into itself whole, a step that brought pictures back into them (2026-10-07, user: 这种readpng
     /// 能不能展开后看到真的png内容呢); the other steps say all there is on their line.
     private var opens: Bool { (step.kind == .run || step.images > 0) && source != nil }
+    private var opensSubagent: Bool { step.kind == .agent && onOpenSubagent != nil }
     private var isCommand: Bool { step.kind == .run }
     /// Asked again once it has printed (a command still running has not).
     private var key: String { "\(source?.key(work, index) ?? "")/\(step.out?.count ?? -1)" }
@@ -54,6 +63,8 @@ struct RecordStepLine: View {
         VStack(alignment: .leading, spacing: 4) {
             if opens {
                 Button { own(); whole.toggle() } label: { head(open: shown).contentShape(Rectangle()) }.buttonStyle(.plain)
+            } else if opensSubagent, let onOpenSubagent {
+                Button { onOpenSubagent(step) } label: { head(open: false, chevron: true).contentShape(Rectangle()) }.buttonStyle(.plain)
             } else {
                 head(open: false)
             }
@@ -81,7 +92,7 @@ struct RecordStepLine: View {
         }
     }
 
-    private func head(open: Bool) -> some View {
+    private func head(open: Bool, chevron: Bool = false) -> some View {
         let file = RecordDisplay.namesFile(step)
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             // The classic look puts a small picture of the kind before the line; the pixel look's word is its mark.
@@ -103,6 +114,9 @@ struct RecordStepLine: View {
             if opens { RecordFold(open: open) }
             Spacer(minLength: 0)
             if step.added != nil || step.removed != nil { RecordDiffStat(added: step.added ?? 0, removed: step.removed ?? 0, plain: true) }
+            if chevron {
+                LookGlyph(glyph: ">", symbol: "chevron.right", size: 9.5).foregroundStyle(Look.faint)
+            }
         }
     }
 

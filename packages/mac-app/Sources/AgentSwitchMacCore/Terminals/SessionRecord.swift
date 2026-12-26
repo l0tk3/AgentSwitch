@@ -25,9 +25,11 @@ public struct RecordStep: Decodable, Sendable, Hashable {
     public let removed: Int?
     /// Pictures the step brought back (a picture file read, a screenshot taken): how many.
     public let images: Int
+    /// For `kind == .agent`, the subagent's id when the daemon links this step to a subagent session (`#5887`).
+    public let subagentId: String?
 
     public init(kind: Kind, text: String, tool: String? = nil, note: String? = nil, out: String? = nil, failed: Bool = false, added: Int? = nil, removed: Int? = nil,
-                images: Int = 0) {
+                images: Int = 0, subagentId: String? = nil) {
         self.images = max(0, images)
         self.kind = kind
         self.text = text
@@ -37,9 +39,10 @@ public struct RecordStep: Decodable, Sendable, Hashable {
         self.failed = failed
         self.added = added
         self.removed = removed
+        self.subagentId = subagentId.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    private enum CodingKeys: String, CodingKey { case kind, text, tool, note, out, failed, added, removed, images }
+    private enum CodingKeys: String, CodingKey { case kind, text, tool, note, out, failed, added, removed, images, subagentId }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -53,6 +56,7 @@ public struct RecordStep: Decodable, Sendable, Hashable {
         failed = (try? c.decodeIfPresent(Bool.self, forKey: .failed)) ?? false
         added = try? c.decodeIfPresent(Int.self, forKey: .added)
         removed = try? c.decodeIfPresent(Int.self, forKey: .removed)
+        subagentId = (try? c.decodeIfPresent(String.self, forKey: .subagentId)).flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 

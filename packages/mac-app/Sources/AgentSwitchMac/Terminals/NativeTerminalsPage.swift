@@ -281,6 +281,12 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
             return true
         }
         let session = model.creating ? nil : model.focused?.session
+        // An open subagent modal takes Esc first so closing it never interrupts the main session (`#5887`).
+        if model.focusedSimple, press.keyCode == 53, !press.command, !press.control, !press.option, !press.shift,
+           !plain, !marking, model.focused?.record.openSubagentId != nil {
+            model.focused?.record.closeSubagent()
+            return true
+        }
         // A record in the pane in focus: esc stops the agent while it works, as it does in the terminal (a card's keys
         // and a composition come first).
         if model.focusedSimple, press.keyCode == 53, !press.command, !press.option, !press.shift, !plain, !marking,

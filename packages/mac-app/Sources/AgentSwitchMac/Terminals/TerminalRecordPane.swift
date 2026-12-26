@@ -40,6 +40,7 @@ struct TerminalRecordPane: View {
         let id = UUID()
         let harness: String
         let session: String
+        var subagentId: String? = nil
         let work: String?
     }
 
@@ -114,6 +115,7 @@ struct TerminalRecordPane: View {
                                 let shownItems = record.shown(working: working)
                                 let latestErrorId = RecordNoteDisplay.latestUnrecoveredErrorId(in: shownItems)
                                 let canRetryTurn = info != nil && info?.status != "exited" && !working && record.retry == nil && requests.isEmpty
+                                let allSubagents = record.allSubagents
                                 ForEach(shownItems) { item in
                                     RecordRow(
                                         item: item,
@@ -123,6 +125,8 @@ struct TerminalRecordPane: View {
                                         retrying: record.sending,
                                         onRetry: canRetryTurn ? { record.answer("continue") } : nil,
                                         source: source,
+                                        subagents: allSubagents,
+                                        onOpenSubagent: { record.openSubagent($0) },
                                         own: { place.own = Date() },
                                         showFile: { model.files?.show(file: $0.path) }
                                     ) {
@@ -132,7 +136,9 @@ struct TerminalRecordPane: View {
                                 // What it is writing now (docs/simple-view-v0.md §5.14), as its answer will read.
                                 if let writing = record.writing { RecordWriting(writing: writing) }
                                 if working, requests.isEmpty {
-                                    RecordNowLine(activity: record.activity, subagents: record.subagents, since: record.activitySince, progress: record.progress, retry: record.retry)
+                                    // Running subagents are pinned in `RecordDock` above the composer (`#5887`),
+                                    // so skip duplicating them in `RecordNowLine`.
+                                    RecordNowLine(activity: record.activity, subagents: [], since: record.activitySince, progress: record.progress, retry: record.retry)
                                 }
                                 if let session = state.session {
                                     ForEach(requests) { request in
@@ -258,9 +264,33 @@ struct TerminalRecordPane: View {
             return true
         }
         .overlay { if dropping { Rectangle().strokeBorder(Color.signal, lineWidth: 1).allowsHitTesting(false) } }
+        .overlay {
+            if let subId = record.openSubagentId, let sessionId = record.sessionId {
+                SubagentViewerModal(
+                    initialSubId: subId,
+                    harness: record.agent,
+                    sessionId: sessionId,
+                    subagents: record.allSubagents,
+                    parentRequests: requests,
+                    client: model.client,
+                    stagedRecords: stagedSubagentRecords(of: record),
+                    onSelectSubagent: { record.openSubagent($0) },
+                    onShowFile: { model.files?.show(file: $0.path) },
+                    onClose: { record.closeSubagent() }
+                )
+            }
+        }
         .sheet(item: $changes) { request in
             RecordChangesSheet(request: request, client: model.client)
         }
+    }
+
+    private func stagedSubagentRecords(of record: PaneRecord) -> [String: SubagentRecordResponse] {
+        #if DEBUG
+        record.stagedSubagentRecords
+        #else
+        [:]
+        #endif
     }
 
     /// The end or the foot laid out anew: whether the reader is at the end now — said to the record too, which lets go
@@ -315,7 +345,7 @@ private struct RecordFootEdge: PreferenceKey {
 }
 
 /// One item of the record.
-private struct RecordRow: View {
+struct RecordRow: View {
     let item: RecordItem
     let verbose: Bool
     let running: Bool
@@ -324,6 +354,10 @@ private struct RecordRow: View {
     let onRetry: (() -> Void)?
     /// Where a message's pictures and a step whole are asked for (absent before the session is known).
     let source: RecordSource?
+    /// Known subagent summaries for matching `.agent` steps into clickable drill-down rows (`#5887`).
+    var subagents: [SubagentSummary] = []
+    /// Opens a matched subagent id in the Option A modal viewer.
+    var onOpenSubagent: ((String) -> Void)? = nil
     /// The reader is opening or closing a part of it: the record's length changes by their doing.
     let own: () -> Void
     /// An answer's file (docs/simple-view-v0.md §5.16): the Files column at it.
@@ -399,36 +433,96 @@ private struct RecordRow: View {
     private var work: some View {
         // Each with its place among the run's steps: that is how one is asked for whole.
         let steps = Array(item.steps.enumerated()).filter { verbose || $0.element.kind != .think }
+        let agentSteps = steps.filter { $0.element.kind == .agent }
+        let clickableAgents = agentSteps.compactMap { entry -> (offset: Int, row: SubagentInlineRow)? in
+            guard let row = clickableSubagentStep(entry.element) else { return nil }
+            return (entry.offset, row)
+        }
+        let onlyAgents = !steps.isEmpty && agentSteps.count == steps.count && clickableAgents.count == agentSteps.count && onOpenSubagent != nil
         let shown = open || verbose || PaneRecord.previewOpenStep?.hasPrefix("\(item.id)/") == true
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Button { own(); open.toggle() } label: {
-                    HStack(spacing: 6) {
-                        // In the classic look a line of the text's own size in grey, its chevron after it (2026-11-11,
-                        // 简略模式的美术风格用户反馈不好看: a small line with its chevron in front before).
-                        if !look.isClassic { RecordFold(open: shown) }
-                        Text(RecordDisplay.summary(item, running: running)).mono(look.isClassic ? Look.prose(look).size : Look.size(11.5, look)).foregroundStyle(Look.ink2).lineLimit(1)
-                            .shimmer(running)
-                        if look.isClassic, !verbose, !steps.isEmpty {
-                            Image(systemName: shown ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Look.faint)
+            if !onlyAgents {
+                HStack(spacing: 8) {
+                    Button { own(); open.toggle() } label: {
+                        HStack(spacing: 6) {
+                            // In the classic look a line of the text's own size in grey, its chevron after it (2026-11-11,
+                            // 简略模式的美术风格用户反馈不好看: a small line with its chevron in front before).
+                            if !look.isClassic { RecordFold(open: shown) }
+                            Text(RecordDisplay.summary(item, running: running)).mono(look.isClassic ? Look.prose(look).size : Look.size(11.5, look)).foregroundStyle(Look.ink2).lineLimit(1)
+                                .shimmer(running)
+                            if look.isClassic, !verbose, !steps.isEmpty {
+                                Image(systemName: shown ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Look.faint)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        Spacer(minLength: 0)
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(verbose || steps.isEmpty)
-                if let stat = RecordDisplay.stat(item.steps) {
-                    Button(action: showChanges) { RecordDiffStat(added: stat.added, removed: stat.removed) }
-                        .buttonStyle(.plain)
-                        .help("Changes")
+                    .buttonStyle(.plain)
+                    .disabled(verbose || steps.isEmpty)
+                    if let stat = RecordDisplay.stat(item.steps) {
+                        Button(action: showChanges) { RecordDiffStat(added: stat.added, removed: stat.removed) }
+                            .buttonStyle(.plain)
+                            .help("Changes")
+                    }
                 }
             }
-            if shown {
+            if onlyAgents {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(clickableAgents, id: \.offset) { entry in
+                        entry.row
+                    }
+                }
+            } else if shown {
                 ForEach(steps, id: \.offset) { index, step in
-                    RecordStepLine(step: step, verbose: verbose, source: source, work: item.id, index: index, opened: PaneRecord.previewOpenStep == "\(item.id)/\(index)", own: own)
+                    if step.kind == .agent, let row = clickableSubagentStep(step) {
+                        row.padding(.leading, 17)
+                    } else {
+                        RecordStepLine(
+                            step: step,
+                            verbose: verbose,
+                            source: source,
+                            work: item.id,
+                            index: index,
+                            opened: PaneRecord.previewOpenStep == "\(item.id)/\(index)",
+                            own: own,
+                            onOpenSubagent: step.kind == .agent ? subagentTapAction(for: step) : nil
+                        )
+                    }
+                }
+            } else if !clickableAgents.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(clickableAgents, id: \.offset) { entry in
+                        entry.row
+                    }
                 }
             }
+        }
+    }
+
+    private func subagentTapAction(for step: RecordStep) -> ((RecordStep) -> Void)? {
+        guard let onOpenSubagent else { return nil }
+        let targetId = SubagentTree.match(step: step, in: subagents)?.id ?? step.subagentId
+        guard let targetId, !targetId.isEmpty else { return nil }
+        return { _ in onOpenSubagent(targetId) }
+    }
+
+    private func clickableSubagentStep(_ step: RecordStep) -> SubagentInlineRow? {
+        guard let onOpenSubagent else { return nil }
+        if let matched = SubagentTree.match(step: step, in: subagents) {
+            return SubagentInlineRow(summary: matched, fallbackNote: step.note) { onOpenSubagent(matched.id) }
+        }
+        if let sid = step.subagentId, !sid.isEmpty {
+            return SubagentInlineRow(step: step) { onOpenSubagent(sid) }
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func subagentStepRow(_ step: RecordStep) -> some View {
+        if let row = clickableSubagentStep(step) {
+            row
+        } else {
+            RecordStepLine(step: step, verbose: verbose, source: source, work: item.id, index: 0, opened: false, own: own)
         }
     }
 }
@@ -716,6 +810,12 @@ private struct RecordDock: View {
             }
             // Files that may hold a password, asked about before they go in (docs/files-v0.md §4).
             if let ask = state.asking { FilesAskCard(ask: ask, answer: state.answer).frame(maxWidth: 460, alignment: .leading) }
+            // Pinned running subagents bar right above the floating composer (`#5887`).
+            if !record.runningSubagents.isEmpty {
+                SubagentRunningBar(subagents: record.runningSubagents) { id in
+                    record.openSubagent(id)
+                }
+            }
             VStack(alignment: .leading, spacing: 0) {
                 if !beside, let line = RecordDisplay.plan(record.plan) {
                     VStack(alignment: .leading, spacing: 5) {
@@ -1012,7 +1112,7 @@ private struct RecordDock: View {
 }
 
 /// What a run of work, or the last turn, changed: each file with its lines in and out, then its hunks.
-private struct RecordChangesSheet: View {
+struct RecordChangesSheet: View {
     let request: TerminalRecordPane.ChangesRequest
     let client: () -> DaemonClient
     @Environment(\.dismiss) private var dismiss
@@ -1043,7 +1143,13 @@ private struct RecordChangesSheet: View {
         }
         .frame(width: 720, height: 520)
         .background(Look.ground)
-        .task { files = (try? await client().sessionChanges(harness: request.harness, id: request.session, work: request.work)) ?? [] }
+        .task {
+            if let subId = request.subagentId {
+                files = (try? await client().subagentChanges(harness: request.harness, id: request.session, subId: subId, work: request.work)) ?? []
+            } else {
+                files = (try? await client().sessionChanges(harness: request.harness, id: request.session, work: request.work)) ?? []
+            }
+        }
     }
 }
 

@@ -788,7 +788,7 @@ private struct SubagentRow: View {
         } actions: {
             Text(agent.type).font(.system(size: 11, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Look.faint)
         }
-        .onTapGesture { model.select(terminal) }
+        .onTapGesture { model.openSubagent(agent.id, in: terminal) }
         .help([agent.type, agent.doing].filter { !$0.isEmpty }.joined(separator: " · "))
     }
 }
