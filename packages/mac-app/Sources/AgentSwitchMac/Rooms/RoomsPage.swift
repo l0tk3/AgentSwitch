@@ -419,7 +419,7 @@ private struct RoomsColumns: View {
             case .tasks: RoomTasksSheet(model: model)
             case .files: RoomFilesSheet(model: model)
             case .models: RoomModelsSheet(model: model)
-            case .avatar: RoomAvatarSheet(model: model)
+            case .avatar: RoomAvatarSheet(model: model, initialLook: look)
             case .words: RoomWordsSheet(model: model)
             case .thinking: if let handle = model.thinkingOf { RoomThinkingSheet(model: model, handle: handle) }
             default: RoomSheet(model: model, kind: model.sheet ?? .new)

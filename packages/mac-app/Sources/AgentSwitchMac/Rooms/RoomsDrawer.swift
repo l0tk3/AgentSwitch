@@ -199,10 +199,19 @@ struct RoomAvatarSheet: View {
     /// What the user is called on this page's node (audit #1069).
     @Environment(\.youWord) var youWord
     @Bindable var model: RoomsModel
-    @State private var classicTab = false
+    @State private var classicTab: Bool
     @State private var bg = 0
     @State private var name = ""
     @Environment(\.interfaceLook) private var look
+
+    static func defaultClassicTab(for look: InterfaceLook) -> Bool {
+        look.isClassic
+    }
+
+    init(model: RoomsModel, initialLook: InterfaceLook = InterfaceLook.current) {
+        _model = Bindable(model)
+        _classicTab = State(initialValue: Self.defaultClassicTab(for: initialLook))
+    }
 
     private var seat: RoomSeat? { model.avatarSeat.flatMap { model.room?.seat($0) } }
 
