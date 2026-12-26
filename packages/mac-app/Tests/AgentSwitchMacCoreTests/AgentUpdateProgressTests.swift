@@ -315,6 +315,78 @@ final class AgentUpdateProgressTests: XCTestCase {
                        "Downloading 112 / 233 MB")
         XCTAssertEqual(AgentText.status(phase: .checking, detail: nil, fraction: nil), "Checking 98%")
     }
+
+    func testStripsOSCBELAndSTSequencesBeforeParsing() {
+        var parser = AgentUpdateProgress()
+        // OSC with BEL terminator (\x07), including a misleading percentage inside the terminal title.
+        let bel = parser.parseLine("\u{1B}]0;Updating agy 99%\u{07}Checking for updates...")
+        XCTAssertEqual(bel, AgentUpdateSnapshot(detail: "Checking for updates…", fraction: nil))
+
+        // OSC with ST terminator (\x1B\), e.g. ConEmu/iTerm progress escape `OSC 9;4;1;50 ST`.
+        let st = parser.parseLine("\u{1B}]9;4;1;50\u{1B}\\Extracting files...")
+        XCTAssertEqual(st, AgentUpdateSnapshot(detail: "Extracting…", fraction: 0.85))
+
+        // OSC hyperlink with BEL followed by a real stage line.
+        let link = parser.parseLine("\u{1B}]8;;https://example.com/100%25\u{07}Installing update...\u{1B}]8;;\u{07}")
+        XCTAssertEqual(link, AgentUpdateSnapshot(detail: "Installing…", fraction: 0.96))
+    }
+
+    func testOrdinaryProsePercentageLinesDoNotTriggerDownloading() {
+        var parser = AgentUpdateProgress()
+        XCTAssertNil(parser.parseLine("Saved 20% disk space"))
+        XCTAssertNil(parser.parseLine("100% backwards compatible"))
+        XCTAssertNil(parser.parseLine("Cache hit rate: 73.5%"))
+
+        // Even while downloading, unrelated prose containing `%` must not hijack progress.
+        XCTAssertEqual(parser.parseLine("Downloading update..."), AgentUpdateSnapshot(detail: "Downloading…", fraction: nil))
+        XCTAssertNil(parser.parseLine("Note: 20% faster startup"))
+
+        // Explicit meter lines (with speed/ETA or bar glyphs) and download lines still parse cleanly.
+        XCTAssertEqual(parser.parseLine("####### 42.4%"), AgentUpdateSnapshot(detail: "Downloading 42%", fraction: 0.424))
+        XCTAssertEqual(parser.parseLine("  65%  12.4 MB/s  ETA 00:03"), AgentUpdateSnapshot(detail: "Downloading 65%", fraction: 0.65))
+        XCTAssertEqual(parser.parseLine("Downloading archive 88%"), AgentUpdateSnapshot(detail: "Downloading 88%", fraction: 0.88))
+    }
+
+    func testStableCheckedAtGatesFailedMissingStableUnknownVersionAndNewer() {
+        let checked = Date(timeIntervalSince1970: 1_798_245_000)
+        func makeBoard(releases: AgentReleaseInfo?) -> AgentsBoard {
+            AgentsBoard(home: "/Users/demo", store: "/Users/demo/store", storeExists: true, agents: [],
+                        releases: releases, checking: false, use: [:], applied: [:], running: true,
+                        jobs: [:], pathNotes: [], uninstallPaths: [:])
+        }
+        let claudeStable = AgentInstall(agent: .claude, source: .stable, key: "stable", binary: "/Users/demo/.local/bin/claude",
+                                        command: "claude", location: "/Users/demo/.local/bin/claude", version: "2.1.291")
+        let claudeUnknownVersion = AgentInstall(agent: .claude, source: .stable, key: "stable", binary: "/Users/demo/.local/bin/claude",
+                                                command: "claude", location: "/Users/demo/.local/bin/claude", version: nil)
+        let claudeBeta = AgentInstall(agent: .claude, source: .beta, key: "beta", binary: "/Users/demo/store/claude",
+                                      command: "claude", location: "/Users/demo/store/claude", version: "2.1.291")
+
+        // 1. All conditions satisfied -> returns checkedAt.
+        let okBoard = makeBoard(releases: AgentReleaseInfo(channels: ["claude-code": AgentChannels(stable: "2.1.291")], checkedAt: checked))
+        XCTAssertEqual(okBoard.stableCheckedAt(for: claudeStable), checked)
+
+        // 2. Agent lookup failed (e.g. offline / vendor outage) -> nil even though checkedAt is non-nil.
+        let failedBoard = makeBoard(releases: AgentReleaseInfo(channels: ["claude-code": AgentChannels(stable: "2.1.291")],
+                                                               checkedAt: checked, failed: ["claude-code"]))
+        XCTAssertNil(failedBoard.stableCheckedAt(for: claudeStable))
+
+        // 3. No stable channel version returned -> nil.
+        let noStableBoard = makeBoard(releases: AgentReleaseInfo(channels: ["claude-code": AgentChannels(stable: nil, beta: "2.2.0")],
+                                                                 checkedAt: checked))
+        XCTAssertNil(noStableBoard.stableCheckedAt(for: claudeStable))
+        let emptyChannelsBoard = makeBoard(releases: AgentReleaseInfo(channels: [:], checkedAt: checked))
+        XCTAssertNil(emptyChannelsBoard.stableCheckedAt(for: claudeStable))
+
+        // 4. Installed version unknown (`install.version == nil`) -> nil.
+        XCTAssertNil(okBoard.stableCheckedAt(for: claudeUnknownVersion))
+
+        // 5. Non-stable source -> nil.
+        XCTAssertNil(okBoard.stableCheckedAt(for: claudeBeta))
+
+        // 6. Newer stable version available -> nil (row shows Update button instead of Up to Date).
+        let newerBoard = makeBoard(releases: AgentReleaseInfo(channels: ["claude-code": AgentChannels(stable: "2.2.0")], checkedAt: checked))
+        XCTAssertNil(newerBoard.stableCheckedAt(for: claudeStable))
+    }
 }
 
 private final class StampedChunks: @unchecked Sendable {

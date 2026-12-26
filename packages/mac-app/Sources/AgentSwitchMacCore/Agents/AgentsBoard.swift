@@ -57,6 +57,18 @@ public struct AgentsBoard: Codable, Equatable, Sendable {
     public func applied(_ agent: AgentCLI) -> String? { applied[agent.rawValue] }
     public func isCheckingExtra(_ id: String) -> Bool { extraChecking?.contains(id) == true }
 
+    /// When a `stable` install was confirmed up to date against a successful release check (`#5817`):
+    /// requires `.stable`, known installed `version`, a non-failed lookup with a `stable` channel version, and no newer release.
+    public func stableCheckedAt(for install: AgentInstall) -> Date? {
+        guard install.source == .stable,
+              install.version != nil,
+              let releases,
+              !releases.failed.contains(install.agent.rawValue),
+              releases.channels(install.agent)?.stable != nil,
+              newer(for: install) == nil else { return nil }
+        return releases.checkedAt
+    }
+
     /// The agents the service runs another program for than the one now chosen.
     public var pending: Set<AgentCLI> {
         guard running, !agents.isEmpty else { return [] }

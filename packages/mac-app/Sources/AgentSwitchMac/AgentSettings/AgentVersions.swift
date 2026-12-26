@@ -28,7 +28,7 @@ struct AgentVersionSection: View {
                     let newer = board.newer(for: install)
                     let managed = install.source == .stable || install.source == .beta || install.source == .pinned
                     InstallRow(install: install, used: used?.key == install.key, newer: newer, detail: AgentText.detail(install, home: board.home),
-                               checkedAt: install.source == .stable ? board.releases?.checkedAt : nil,
+                               checkedAt: board.stableCheckedAt(for: install),
                                checking: install.source == .stable ? board.checking : false,
                                job: job?.row == install.key ? job : nil, busy: busy,
                                use: { act.run(AgentsAction(.use, agent: agent, key: install.key)) },

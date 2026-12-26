@@ -64,7 +64,7 @@ public struct AgentUpdateProgress: Sendable {
         // Cursor move/erase codes act as visual line rewrites in spinners/progress bars.
         let split = raw
             .replacingOccurrences(of: #"\x1B\[[0-9;]*[DGJK]"#, with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: #"\x1B\][^\u{07}\u{1B}]*(?:\u{07}|\x1B\\)"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\x1B\[[0-9;?]*[A-Za-z]"#, with: "", options: .regularExpression)
 
         var updates: [AgentUpdateSnapshot] = []
@@ -105,10 +105,10 @@ public struct AgentUpdateProgress: Sendable {
                 return AgentUpdateSnapshot(detail: "Verifying \(rounded)%", fraction: fraction)
             }
             if lower.contains("download") || lower.contains("upgrad") || lower.contains("updat") || lower.contains("fetch")
-                || Self.isMeterLine(line) || current.detail?.hasPrefix("Downloading") == true || current.detail?.hasPrefix("Updating") == true {
+                || Self.isMeterLine(line) {
                 return AgentUpdateSnapshot(detail: "Downloading \(rounded)%", fraction: fraction)
             }
-            return AgentUpdateSnapshot(detail: "Downloading \(rounded)%", fraction: fraction)
+            return nil
         }
 
         // 3. Stage keywords (agy 7 stages + claude/codex/grok/pi/opencode).
@@ -147,7 +147,10 @@ public struct AgentUpdateProgress: Sendable {
     }
 
     private static func isMeterLine(_ line: String) -> Bool {
-        let stripped = line.replacingOccurrences(of: #"[#=\->\[\]\(\)\|\s0-9\.%/:KMGTPBiB/s]+"#, with: "", options: .regularExpression)
+        let withoutUnits = line
+            .replacingOccurrences(of: #"(?i)\b(?:eta|kib|mib|gib|tib|kb|mb|gb|tb|bytes?|sec|ms)\b"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)/s\b"#, with: "", options: .regularExpression)
+        let stripped = withoutUnits.replacingOccurrences(of: #"[#=\->\[\]\(\)\|\s0-9\.%/:~,_•·─━╸╺█▉▊▋▌▍▎▏░▒▓]+"#, with: "", options: .regularExpression)
         return stripped.isEmpty
     }
 
