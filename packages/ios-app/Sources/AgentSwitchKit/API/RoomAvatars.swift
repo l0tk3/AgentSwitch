@@ -87,6 +87,16 @@ public struct RoomAvatar: Decodable, Sendable, Hashable {
     }
 }
 
+/// Which avatar style tab is shown in the picker (`#5877`): defaults to match the active `InterfaceLook`.
+public enum RoomAvatarTab: String, Sendable, Hashable {
+    case pixel
+    case classic
+
+    public static func defaultTab(for look: InterfaceLook) -> RoomAvatarTab {
+        look.isClassic ? .classic : .pixel
+    }
+}
+
 /// A 16 × 16 character's cells, by palette index.
 public enum RoomGrid {
     /// The palette index a row's character stands for (`0-9a-zA-Z`); nil for `.` and anything else.

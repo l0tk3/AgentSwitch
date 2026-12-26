@@ -324,7 +324,7 @@ private struct SeatCardPage: View {
             }
         }
         .sheet(isPresented: $pickingAvatar) {
-            RoomAvatarPicker(model: model, handle: handle).followsLook()
+            RoomAvatarPicker(model: model, handle: handle, initialLook: look).followsLook()
         }
         .confirmationDialog("把 @\(handle) 的头像恢复成默认？", isPresented: $confirmResetAvatar, titleVisibility: .visible) {
             Button("Reset", role: .destructive) {

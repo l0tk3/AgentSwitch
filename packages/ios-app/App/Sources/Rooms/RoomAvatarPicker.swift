@@ -13,7 +13,7 @@ struct RoomAvatarPicker: View {
     @Environment(\.activeHoliday) private var activeHoliday
     @Environment(\.dismiss) private var dismiss
 
-    enum Tab: Hashable { case pixel, classic }
+    typealias Tab = RoomAvatarTab
 
     /// One look's choice: as it is, a library id, or back to the seat's own.
     enum Pick: Equatable {
@@ -22,7 +22,7 @@ struct RoomAvatarPicker: View {
         case reset
     }
 
-    @State private var tab: Tab = .pixel
+    @State private var tab: Tab
     @State private var library: RoomAvatarLibrary?
     @State private var pixel: Pick = .kept
     @State private var emoji: Pick = .kept
@@ -34,6 +34,12 @@ struct RoomAvatarPicker: View {
     @State private var error: String?
     /// The user's name as typed; nil: not touched.
     @State private var name: String?
+
+    init(model: RoomPageModel, handle: String, initialLook: InterfaceLook = .current) {
+        self.model = model
+        self.handle = handle
+        _tab = State(initialValue: Tab.defaultTab(for: initialLook))
+    }
 
     private var seat: RoomSeat? { model.detail?.seat(handle) }
     private var isYou: Bool { handle == RoomSeat.you }
@@ -219,7 +225,6 @@ struct RoomAvatarPicker: View {
     // MARK: - reading and saving
 
     private func load() async {
-        tab = look.isClassic ? .classic : .pixel
         #if DEBUG
         if DemoRooms.isDemo {
             library = DemoAvatars.library

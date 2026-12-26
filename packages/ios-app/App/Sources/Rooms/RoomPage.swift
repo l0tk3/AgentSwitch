@@ -273,7 +273,7 @@ struct RoomPage: View {
     private func pageWithPrimarySheets<V: View>(_ content: V, detail: RoomDetail?) -> some View {
         content
         // The user's own avatar, one for every room (user #495).
-        .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: model, handle: RoomSeat.you).followsLook() }
+        .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: model, handle: RoomSeat.you, initialLook: look).followsLook() }
         .sheet(item: $members) { asked in
             RoomMembersSheet(model: model, opening: asked.card, add: { adding = true }, mention: only == nil ? { mention($0) } : nil,
                              only: only == nil ? { showOnly($0, after: 0.45) } : nil).followsLook()

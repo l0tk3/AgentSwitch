@@ -1195,6 +1195,12 @@ final class RoomTests: XCTestCase {
         XCTAssertEqual(library.emoji.first?.emoji, "🦊")
     }
 
+    /// User #5877: the avatar picker opens on the tab matching the active InterfaceLook.
+    func testAvatarPickerDefaultTabFollowsInterfaceLook() {
+        XCTAssertEqual(RoomAvatarTab.defaultTab(for: .classic), .classic)
+        XCTAssertEqual(RoomAvatarTab.defaultTab(for: .pixel), .pixel)
+    }
+
     /// 等你处理 in a notification: no warning mark, the member with its `@`; its identity is what a new one is told by.
     func testAnAttentionItemIsToldInANotification() {
         let permission = RoomAttentionItem(room: "r", roomName: "登录", kind: .permission, handle: "ios")

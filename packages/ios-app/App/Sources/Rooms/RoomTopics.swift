@@ -526,7 +526,7 @@ struct RoomTopicPage: View {
         .fullScreenCover(item: $viewing) { set in
             if let detail { RoomPictureViewer(set: set, mac: room.mac, room: detail.room.id, folder: detail.folder, zoom: pictureZoom).followsLook() }
         }
-        .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: room, handle: RoomSeat.you).followsLook() }
+        .sheet(isPresented: $ownAvatar) { RoomAvatarPicker(model: room, handle: RoomSeat.you, initialLook: look).followsLook() }
         .sheet(item: $members) { asked in
             RoomMembersSheet(model: room, opening: asked.card, add: { adding = true }, mention: { mention($0) },
                              only: room.only == nil ? { member in DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { if let said = room.notStill(member) { app.banner = said } else { onlyOf = member } } } : nil).followsLook()
