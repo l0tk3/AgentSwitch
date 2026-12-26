@@ -146,7 +146,144 @@ final class AgentExtrasTests: XCTestCase {
         // A board from an app of before them decodes with none.
         let old = Data(#"{"home":"/Users/x","store":"/s","storeExists":false,"agents":[],"checking":false,"use":{},"applied":{},"running":false,"jobs":{},"pathNotes":[],"uninstallPaths":{}}"#.utf8)
         XCTAssertNil(try JSONDecoder().decode(AgentsBoard.self, from: old).extras)
+        // Install action for an extra encodes cleanly for local and remote nodes (#5867).
+        let installAction = try JSONEncoder().encode(AgentsAction(.install, extra: "agy"))
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: installAction) as? [String: String], ["kind": "install", "extra": "agy"])
     }
+
+    func testInstallRunsOfficialScriptStreamsProgressAndVerifiesBinary() async throws {
+        let agySpec = try XCTUnwrap(AgentExtras.spec("agy"))
+        let grokSpec = try XCTUnwrap(AgentExtras.spec("grok"))
+        XCTAssertTrue(AgentReleases.allowed(URL(string: agySpec.installScript)))
+        XCTAssertTrue(AgentReleases.allowed(URL(string: grokSpec.installScript)))
+
+        let script = """
+        #!/bin/bash
+        # Simulated official installer script (>100 bytes to satisfy shebang + minimum length validation)
+        set -e
+        echo "Downloading update..."
+        echo "Downloading 62%"
+        mkdir -p "$HOME/.local/bin"
+        cat > "$HOME/.local/bin/agy" <<'EOF'
+        #!/bin/sh
+        echo "1.7.0"
+        EOF
+        chmod +x "$HOME/.local/bin/agy"
+        echo "Installing update..."
+        """
+        let scriptData = Data(script.utf8)
+        let lines = Lines()
+        let phases = Phases()
+        let snaps = Snapshots()
+
+        try await AgentExtras.install(
+            agySpec,
+            home: root.path,
+            environment: ["HOME": root.path, "HTTP_PROXY": "http://127.0.0.1:7897"],
+            path: "/usr/bin:/bin",
+            fetch: { url in
+                XCTAssertEqual(url.absoluteString, agySpec.installScript)
+                return scriptData
+            },
+            log: { lines.add($0) },
+            report: { phases.add($0) },
+            onProgress: { snaps.add($0) }
+        )
+
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: root.appendingPathComponent(".local/bin/agy").path))
+        XCTAssertEqual(phases.all, [.resolving, .installing, .checking])
+        XCTAssertTrue(lines.all.contains { $0.contains("sha256:") && $0.contains(agySpec.installScript) })
+        XCTAssertTrue(snaps.all.contains { $0.detail == "Downloading 62%" && abs(($0.fraction ?? 0) - 0.62) < 0.01 })
+    }
+
+    func testInstallRejectsNonShebangScriptWithoutExecuting() async throws {
+        let grokSpec = try XCTUnwrap(AgentExtras.spec("grok"))
+        let html = Data(String(repeating: "<html>not a shell script</html>", count: 6).utf8)
+        do {
+            try await AgentExtras.install(
+                grokSpec,
+                home: root.path,
+                environment: ["HOME": root.path],
+                path: "/usr/bin:/bin",
+                fetch: { _ in html }
+            )
+            XCTFail("non-shebang payload must be rejected")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("不是安装脚本"), error.localizedDescription)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(".grok/bin/grok").path))
+    }
+
+    func testInstallRejectsDisallowedHostWithoutFetching() async throws {
+        let agySpec = try XCTUnwrap(AgentExtras.spec("agy"))
+        do {
+            try await AgentExtras.install(
+                agySpec,
+                home: root.path,
+                environment: ["HOME": root.path],
+                path: "/usr/bin:/bin",
+                fetch: { _ in
+                    XCTFail("disallowed host must never be fetched")
+                    return Data()
+                },
+                scriptURL: "https://evil.example/install.sh"
+            )
+            XCTFail("disallowed host must throw")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("不在允许的发布地址之内"), error.localizedDescription)
+        }
+    }
+
+    func testInstallFailureSurfacesExitCodeAndReasonAndMissingBinaryThrows() async throws {
+        let grokSpec = try XCTUnwrap(AgentExtras.spec("grok"))
+        let failingScript = Data("""
+        #!/bin/bash
+        # Simulated failing installer script (>100 bytes for shebang + size validation)
+        echo "curl: (7) Failed to connect to x.ai" >&2
+        exit 7
+        """.utf8)
+        do {
+            try await AgentExtras.install(
+                grokSpec,
+                home: root.path,
+                environment: ["HOME": root.path],
+                path: "/usr/bin:/bin",
+                fetch: { _ in failingScript }
+            )
+            XCTFail("exit 7 must throw")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("7"), error.localizedDescription)
+            XCTAssertTrue(error.localizedDescription.contains("Failed to connect"), error.localizedDescription)
+            XCTAssertTrue(SettingsSaid(error.localizedDescription).text.contains("The install failed (exit code 7)"))
+        }
+
+        // Script exits 0 without placing the binary -> verification fails cleanly.
+        let noopScript = Data("""
+        #!/bin/bash
+        # Simulated installer that exits 0 without actually installing anything (>100 bytes)
+        echo "done"
+        exit 0
+        """.utf8)
+        do {
+            try await AgentExtras.install(
+                grokSpec,
+                home: root.path,
+                environment: ["HOME": root.path],
+                path: "/usr/bin:/bin",
+                fetch: { _ in noopScript }
+            )
+            XCTFail("missing binary after exit 0 must throw")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("没有找到 Grok 的安装"), error.localizedDescription)
+        }
+    }
+}
+
+private final class Snapshots: @unchecked Sendable {
+    private let lock = NSLock()
+    private var kept: [AgentUpdateSnapshot] = []
+    func add(_ snap: AgentUpdateSnapshot) { lock.lock(); kept.append(snap); lock.unlock() }
+    var all: [AgentUpdateSnapshot] { lock.lock(); defer { lock.unlock() }; return kept }
 }
 
 /// What an updater logged, from its own thread.

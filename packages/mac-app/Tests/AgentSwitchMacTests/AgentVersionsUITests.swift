@@ -138,4 +138,61 @@ final class AgentVersionsUITests: XCTestCase {
             try saveSnapshotIfRequested(hosting, name: "mac-5816-\(variant.name)")
         }
     }
+
+    /// UI rendering verification for `#5867` (Antigravity & Grok one-click Install, progress bar, and failure states).
+    func testAgentExtraInstallStatesRenderCleanlyAcrossClassicAndPixel() async throws {
+        let model = AppModel()
+        let home = "/Users/demo"
+        let agyMissing = AgentExtra(id: "agy", title: "Antigravity", command: "agy", binary: nil, version: nil, canCheck: false)
+        let grokMissing = AgentExtra(id: "grok", title: "Grok", command: "grok", binary: nil, version: nil, canCheck: true)
+        let agyInstalling = AgentExtraJob(id: "agy", phase: .installing, detail: "Installing…", fraction: nil)
+        let grokDownloading = AgentExtraJob(id: "grok", phase: .installing, detail: "Downloading 62%", fraction: 0.62)
+        let agyFailed = AgentExtraJob(id: "agy", phase: .installing, error: "安装未完成（退出码 7）：curl: Failed to connect to antigravity.google")
+
+        let showcase = Form {
+            AgentExtraSection(extra: agyMissing, home: home, job: nil, checking: false, check: {}, install: {}, update: {})
+            AgentExtraSection(extra: grokMissing, home: home, job: nil, checking: false, check: {}, install: {}, update: {})
+            AgentExtraSection(extra: agyMissing, home: home, job: agyInstalling, checking: false, check: {}, install: {}, update: {})
+            AgentExtraSection(extra: grokMissing, home: home, job: grokDownloading, checking: false, check: {}, install: {}, update: {})
+            AgentExtraSection(extra: agyMissing, home: home, job: agyFailed, checking: false, check: {}, install: {}, update: {})
+        }
+        .settingsForm()
+        .environment(model)
+        .background(Look.ground)
+
+        let variants: [(name: String, look: InterfaceLook, appearance: NSAppearance.Name)] = [
+            ("classic-light", .classic, .aqua),
+            ("classic-dark", .classic, .darkAqua),
+            ("pixel-dark", .pixel, .darkAqua),
+        ]
+
+        for variant in variants {
+            let savedLook = UserDefaults.standard.string(forKey: InterfaceLook.key)
+            UserDefaults.standard.set(variant.look.rawValue, forKey: InterfaceLook.key)
+            InterfaceLook.forgetCache()
+            PaletteColorTokens.shared.syncIfNeeded()
+            defer {
+                if let savedLook { UserDefaults.standard.set(savedLook, forKey: InterfaceLook.key) }
+                else { UserDefaults.standard.removeObject(forKey: InterfaceLook.key) }
+                InterfaceLook.forgetCache()
+                PaletteColorTokens.shared.syncIfNeeded()
+            }
+
+            let height: CGFloat = variant.look.isClassic ? 620 : 660
+            let (window, hosting) = host(showcase, appearance: variant.appearance, look: variant.look, size: NSSize(width: 620, height: height))
+            defer { window.close() }
+            await settle(hosting)
+
+            XCTAssertGreaterThan(hosting.bounds.width, 500)
+            XCTAssertGreaterThan(hosting.bounds.height, 550)
+            if let dir = ProcessInfo.processInfo.environment["AGENTSWITCH_RENDER_5867_DIR"], !dir.isEmpty {
+                let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                let folder = URL(fileURLWithPath: dir, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try png.write(to: folder.appendingPathComponent("mac-5867-\(variant.name).png"))
+            }
+        }
+    }
 }

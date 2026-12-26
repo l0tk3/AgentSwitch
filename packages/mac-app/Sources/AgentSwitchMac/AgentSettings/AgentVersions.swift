@@ -92,6 +92,7 @@ struct AgentExtraSection: View {
     let job: AgentExtraJob?
     var checking = false
     var check: () -> Void = {}
+    var install: () -> Void = {}
     let update: () -> Void
 
     private var detail: String {
@@ -185,6 +186,10 @@ struct AgentExtraSection: View {
                     .fixedSize()
                     .help("Check for and install \(extra.title) updates")
             }
+        } else {
+            Button("Install", action: install)
+                .controlSize(.small)
+                .fixedSize()
         }
     }
 }

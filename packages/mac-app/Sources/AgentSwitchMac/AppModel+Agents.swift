@@ -324,6 +324,48 @@ extension AppModel {
     /// The agent's last operation, one file each.
     func agentExtraLogFile(_ id: String) -> URL { paths.logsDir.appendingPathComponent("agent-\(id).log") }
 
+    /// `Install`: runs the vendor's official one-line shell installer for Grok or Antigravity (`#5867`) with streaming
+    /// progress and macOS system proxy injection, then reloads PATH and rescans extras/environment.
+    func installAgentExtra(_ extra: AgentExtra) {
+        guard !isDemo, agentExtraTasks[extra.id] == nil, let spec = AgentExtras.spec(extra.id) else { return }
+        let home = paths.userHome.path
+        let path = loginPath?.shell ?? config.get().path
+        let env = SystemProxyEnvironment.merging(into: baseEnvironment)
+        agentExtraJobs[extra.id] = AgentExtraJob(id: extra.id, phase: .resolving)
+        let gate = AgentProgressGate()
+        let log = AgentLog(file: agentExtraLogFile(extra.id), title: "Install \(extra.title)")
+        let onPhase: @Sendable (AgentStore.Phase) -> Void = { [weak self] phase in
+            guard gate.pass(phase) else { return }
+            Task { @MainActor in self?.agentExtraProgress(extra.id, phase) }
+        }
+        let onProgress: @Sendable (AgentUpdateSnapshot) -> Void = { [weak self] snapshot in
+            Task { @MainActor in self?.agentExtraDetailProgress(extra.id, snapshot) }
+        }
+        agentExtraTasks[extra.id] = Task {
+            var succeeded = false
+            do {
+                try await AgentExtras.install(spec, home: home, environment: env, path: path, log: { log.add($0) },
+                                              report: onPhase, onProgress: onProgress)
+                log.add("done")
+                let now = Date()
+                AgentExtraCheckedStore.record(extra.id, at: now)
+                agentExtraJobs[extra.id] = nil
+                succeeded = true
+            } catch {
+                log.add("failed: \(error.localizedDescription)")
+                agentExtraJobs[extra.id]?.error = error.localizedDescription
+            }
+            agentExtraTasks[extra.id] = nil
+            if succeeded {
+                await reloadLoginPath()
+                refreshAgentExtras(force: true)
+                detectEnvironment()
+            } else {
+                refreshAgentExtras(force: false)
+            }
+        }
+    }
+
     /// `Update` / `Check for Updates`: the program's own updater at work on the row, streaming stages/percentages
     /// live, logging output, and keeping a failure until dismissed. One at a time for each.
     func updateAgentExtra(_ extra: AgentExtra) {
@@ -364,6 +406,10 @@ extension AppModel {
 
     private func agentExtraProgress(_ id: String, _ phase: AgentStore.Phase) {
         guard agentExtraTasks[id] != nil, agentExtraJobs[id]?.failed == false else { return }
+        if agentExtraJobs[id]?.phase != phase {
+            agentExtraJobs[id]?.detail = nil
+            agentExtraJobs[id]?.fraction = nil
+        }
         agentExtraJobs[id]?.phase = phase
     }
 
@@ -422,6 +468,7 @@ extension AppModel {
             case .check:
                 if extra.canCheck { Task { await checkAgentExtras(only: id) } }
                 else { refreshAgentExtras(force: false) }
+            case .install: installAgentExtra(extra)
             case .update: updateAgentExtra(extra)
             case .dismiss: dismissAgentExtraJob(id)
             default: break

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The two agents AgentSwitch runs in terminals but keeps no versions of its own for (docs/agents-v0.md §13): Grok
@@ -99,11 +100,15 @@ public enum AgentExtras {
         public let homePath: String
         /// It says what the newest version is.
         public let checksNewest: Bool
+        /// Official one-line shell installer URL (`#5867`).
+        public let installScript: String
     }
 
     public static let all: [Spec] = [
-        Spec(id: "grok", title: "Grok", command: "grok", environmentKey: "GROK_BIN", homePath: ".grok/bin/grok", checksNewest: true),
-        Spec(id: "agy", title: "Antigravity", command: "agy", environmentKey: "AGY_BIN", homePath: ".local/bin/agy", checksNewest: false),
+        Spec(id: "grok", title: "Grok", command: "grok", environmentKey: "GROK_BIN", homePath: ".grok/bin/grok", checksNewest: true,
+             installScript: "https://x.ai/cli/install.sh"),
+        Spec(id: "agy", title: "Antigravity", command: "agy", environmentKey: "AGY_BIN", homePath: ".local/bin/agy", checksNewest: false,
+             installScript: "https://antigravity.google/cli/install.sh"),
     ]
 
     public static func spec(_ id: String) -> Spec? { all.first { $0.id == id } }
@@ -190,6 +195,74 @@ public enum AgentExtras {
             let said = AgentNative.lastWords(result.stderrText + "\n" + result.stdoutText, lines: 1, limit: 160)
             let reason = said.isEmpty ? "" : "：\(said)"
             throw AgentError("更新失败（退出码 \(result.status)）\(reason)")
+        }
+    }
+
+    /// Installs Grok or Antigravity via its official shell installer (`#5867`): enforces `AgentReleases.allowed`,
+    /// checks `#!` shebang + minimum size, logs SHA256, runs via `/bin/bash` with streaming progress, and verifies the
+    /// installed binary is present before returning.
+    public static func install(_ spec: Spec, home: String, environment: [String: String], path: String,
+                               fetch: AgentReleases.Fetch = AgentReleases.fetch,
+                               scriptURL: String? = nil,
+                               log: @escaping @Sendable (String) -> Void = { _ in },
+                               report: @escaping @Sendable (AgentStore.Phase) -> Void = { _ in },
+                               onProgress: (@Sendable (AgentUpdateSnapshot) -> Void)? = nil,
+                               fileManager fm: FileManager = .default) async throws {
+        guard binary(spec, home: home, path: path, environment: environment, fileManager: fm) == nil else {
+            throw AgentError("\(spec.title) 已经安装")
+        }
+        let address = scriptURL ?? spec.installScript
+        guard let url = URL(string: address), AgentReleases.allowed(url) else {
+            throw AgentError("不在允许的发布地址之内：\(address)")
+        }
+        report(.resolving)
+        let data: Data
+        do {
+            data = try await fetch(url)
+        } catch {
+            log("fetch failed: \(error.localizedDescription)")
+            throw AgentError("未能取得官方安装脚本：\(error.localizedDescription)")
+        }
+        guard data.count > 100, data.prefix(2) == Data("#!".utf8) else {
+            throw AgentError("\(url.host ?? "") 给出的不是安装脚本")
+        }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        log("installer \(address) sha256:\(digest) \(data.count) bytes")
+
+        let jobDir = fm.temporaryDirectory.appendingPathComponent("agentswitch-extra-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: jobDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: jobDir) }
+        let scriptPath = jobDir.appendingPathComponent("install.sh").path
+        guard fm.createFile(atPath: scriptPath, contents: data, attributes: [.posixPermissions: 0o700]) else {
+            throw AgentError("无法保存安装脚本")
+        }
+
+        var env = environment.merging(["PATH": path]) { _, new in new }
+        if env["HOME"] == nil { env["HOME"] = home }
+        report(.installing)
+        log("$ /bin/bash \(scriptPath)")
+        let stream = onProgress.map { AgentUpdateStream(emit: $0) }
+        let onOutput: (@Sendable (Data) -> Void)? = stream.map { s in { @Sendable chunk in s.feed(chunk) } }
+        let result: CommandResult
+        do {
+            result = try await ProcessRunner.run(URL(fileURLWithPath: "/bin/bash"), [scriptPath], environment: env,
+                                                 timeout: AgentNative.installTimeout, onOutput: onOutput)
+        } catch {
+            log("could not start: \(error.localizedDescription)")
+            throw AgentError("安装未能开始：\(error.localizedDescription)")
+        }
+        stream?.finish()
+        for line in AgentNative.plainLines(result.stdoutText + "\n" + result.stderrText).suffix(80) { log("  \(line)") }
+        log(result.timedOut ? "timed out" : "exit \(result.status)")
+        guard result.ok else {
+            if result.timedOut { throw AgentError("安装超时，已停止") }
+            let said = AgentNative.lastWords(result.stderrText + "\n" + result.stdoutText, lines: 1, limit: 160)
+            let reason = said.isEmpty ? "" : "：\(said)"
+            throw AgentError("安装未完成（退出码 \(result.status)）\(reason)")
+        }
+        report(.checking)
+        guard binary(spec, home: home, path: path, environment: env, fileManager: fm) != nil else {
+            throw AgentError("安装程序已运行，但没有找到 \(spec.title) 的安装")
         }
     }
 

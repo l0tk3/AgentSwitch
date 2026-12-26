@@ -30,6 +30,7 @@ struct AgentPage: View {
                 AgentExtraSection(extra: extra, home: board.home, job: board.extraJobs?[extra.id],
                                   checking: board.isCheckingExtra(extra.id),
                                   check: { state.act(AgentsAction(.check, extra: extra.id), model) },
+                                  install: { state.act(AgentsAction(.install, extra: extra.id), model) },
                                   update: { state.act(AgentsAction(.update, extra: extra.id), model) })
             }
             if AcpRow.agents.contains(agent.id) || agent.isClaude {

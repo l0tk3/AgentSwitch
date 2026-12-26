@@ -175,6 +175,7 @@ public struct SettingsSaid: Equatable, Sendable {
         ("安装超时，已停止", "The install timed out"),
         ("(?:更新失败|更新未完成)（退出码 (-?\\d+)）：(.*)", "The update failed (exit code {1})<2>"),
         ("(?:更新失败|更新未完成)（退出码 (-?\\d+)）", "The update failed (exit code {1})"),
+        ("安装未完成（退出码 (-?\\d+)）：(.*)", "The install failed (exit code {1})<2>"),
         ("安装未完成（退出码 (-?\\d+)）", "The install failed (exit code {1})"),
         ("更新未完成：(.*)", "The update failed<1>"),
         ("安装未完成：(.*)", "The install failed<1>"),

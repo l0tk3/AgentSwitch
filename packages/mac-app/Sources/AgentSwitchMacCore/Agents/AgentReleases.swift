@@ -87,6 +87,7 @@ public enum AgentReleases {
     public static let allowedHosts: Set<String> = [
         "downloads.claude.ai", "releases.openai.com", "api.github.com", "github.com", "objects.githubusercontent.com",
         "release-assets.githubusercontent.com", "registry.npmjs.org", "opencode.ai", "pi.dev", "chatgpt.com",
+        "antigravity.google", "x.ai",
     ]
 
     public static func allowed(_ url: URL?) -> Bool {
