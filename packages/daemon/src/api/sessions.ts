@@ -4,6 +4,7 @@
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { SessionMonitor } from "../sessions/monitor.js";
+import type { SubagentSummary } from "../sessions/subagents.js";
 import type { SessionHarness } from "../sessions/types.js";
 import { MAX_RECORD_LIMIT, RECORD_LIMIT } from "../sessions/record.js";
 import { PROFILE_AGENTS } from "../profiles/store.js";
@@ -75,7 +76,73 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
   });
   // A terminal of ours reads its own session wherever it runs (a scratch folder the list leaves out, a session with
   // nothing said yet): the simple view shows it. Any other unlisted session stays unreadable by its id.
+  const terminalOf = (harness: string, id: string) => deps.terminals?.host.list().find((t) => t.agentSessionId === id && t.harness === harness);
   const ours = (id: string): boolean => deps.terminals?.host.list().some((t) => t.agentSessionId === id) ?? false;
+  const mergeLiveSubagents = (harness: string, id: string, disk: readonly SubagentSummary[]): SubagentSummary[] => {
+    const live = terminalOf(harness, id);
+    if (!live || !live.subagents.length) return [...disk];
+    const byId = new Map(disk.map((s) => [s.id, s]));
+    const out: SubagentSummary[] = disk.map((s) => {
+      const running = live.subagents.find((a) => a.id === s.id);
+      if (!running) return s;
+      const summary = running.activity ? [running.activity.tool, running.activity.target].filter(Boolean).join(" ") : s.summary;
+      return { ...s, status: "running", ...(running.name && s.name === s.id ? { name: running.name } : {}), ...(running.type && s.type === "subagent" ? { type: running.type } : {}), ...(summary ? { summary } : {}), ...(running.activity ? { activity: running.activity } : {}) };
+    });
+    for (const a of live.subagents) {
+      if (byId.has(a.id)) continue;
+      const summary = a.activity ? [a.activity.tool, a.activity.target].filter(Boolean).join(" ") : undefined;
+      out.push({ id: a.id, parentId: id, name: a.name || a.type || a.id, type: a.type || "subagent", status: "running", startedAt: a.since, updatedAt: a.since, ...(summary ? { summary } : {}), ...(a.activity ? { activity: a.activity } : {}) });
+    }
+    return out.sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+  };
+  // All sub-agents of a session (live + on-disk history across Claude Code, Codex, Antigravity, OpenCode, Grok; #5887).
+  app.get("/sessions/:harness/:id/subagents", (c) => {
+    const harness = c.req.param("harness"), id = c.req.param("id");
+    if (!HARNESSES.has(harness)) return c.json({ error: "unknown harness" }, 404);
+    const live = terminalOf(harness, id);
+    const parentBusy = live?.status === "working" || live?.status === "waiting";
+    const disk = monitor.subagents(harness as SessionHarness, id, ours(id), parentBusy);
+    if (!disk) {
+      if (live && live.subagents.length) return versionedJson(c, { subagents: mergeLiveSubagents(harness, id, []) });
+      return c.json({ error: "no such session" }, 404);
+    }
+    return versionedJson(c, { subagents: mergeLiveSubagents(harness, id, disk) });
+  });
+  app.get("/sessions/:harness/:id/subagents/:subId/record", (c) => {
+    const harness = c.req.param("harness"), id = c.req.param("id"), subId = c.req.param("subId");
+    if (!HARNESSES.has(harness)) return c.json({ error: "unknown harness" }, 404);
+    const before = c.req.query("before");
+    if (before !== undefined && !/^\d{1,15}$/.test(before)) return c.json({ error: "before: a page's cursor" }, 400);
+    const live = terminalOf(harness, id);
+    const parentBusy = live?.status === "working" || live?.status === "waiting";
+    const found = monitor.subagentRecord(harness as SessionHarness, id, subId, { limit: limitParam(c, RECORD_LIMIT, MAX_RECORD_LIMIT), ...(before !== undefined ? { before: Number(before) } : {}) }, ours(id), parentBusy);
+    if (found) {
+      const merged = mergeLiveSubagents(harness, id, [found.subagent]).find((s) => s.id === subId) ?? found.subagent;
+      return versionedJson(c, { subagent: merged, ...found.record });
+    }
+    const running = live?.subagents.find((a) => a.id === subId);
+    if (running) {
+      const subagent = mergeLiveSubagents(harness, id, []).find((s) => s.id === subId)!;
+      return versionedJson(c, { subagent, items: [], more: false, cursor: 0, rev: `live-${running.since.toString(36)}`, plan: [], usage: null, mode: null });
+    }
+    return c.json({ error: "no such subagent" }, 404);
+  });
+  app.get("/sessions/:harness/:id/subagents/:subId/steps/:item/:n", (c) => {
+    const harness = c.req.param("harness"), id = c.req.param("id"), subId = c.req.param("subId");
+    if (!HARNESSES.has(harness)) return c.json({ error: "unknown harness" }, 404);
+    const item = c.req.param("item"), n = c.req.param("n");
+    if (!/^\d{1,15}(\.\d{1,4})?$/.test(item) || !/^\d{1,4}$/.test(n)) return c.json({ error: "no such step" }, 400);
+    const step = monitor.subagentStep(harness as SessionHarness, id, subId, item, Number(n), ours(id));
+    return step ? c.json(step) : c.json({ error: "no such step" }, 404);
+  });
+  app.get("/sessions/:harness/:id/subagents/:subId/changes", (c) => {
+    const harness = c.req.param("harness"), id = c.req.param("id"), subId = c.req.param("subId");
+    if (!HARNESSES.has(harness)) return c.json({ error: "unknown harness" }, 404);
+    const work = c.req.query("work");
+    if (work !== undefined && !/^\d{1,15}(\.\d{1,4})?$/.test(work)) return c.json({ error: "work: an item's id" }, 400);
+    const files = monitor.subagentChanges(harness as SessionHarness, id, subId, work, ours(id));
+    return files ? c.json({ files }) : c.json({ error: "no changes recorded" }, 404);
+  });
   // The simple view's record (docs/simple-view-v0.md §4): what was said and each run of work as its steps, the last
   // `limit` items before `before` (a page's `cursor`). Asked again with the version it has, an unchanged one is a 304.
   app.get("/sessions/:harness/:id/record", (c) => {

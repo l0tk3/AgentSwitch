@@ -1,0 +1,721 @@
+/** Sub-agent discovery and metadata across all five subagent-capable harnesses (Claude Code, Codex, Antigravity,
+ *  OpenCode, Grok; #5887). Strictly scoped to direct and nested descendants of a parent session id so an arbitrary
+ *  unrelated session id can never be resolved through a parent's subagent routes. */
+
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { OWN_OPENCODE_AGENTS } from "../core/probes.js";
+import { agyFolder, agyPrompt, agyTime, agyTranscript } from "./agy.js";
+import { GROK_RECORD, grokChildren } from "./grok.js";
+import { headLines, isTypedText, obj, str, tailLines, time, unwrapPastes, type Json } from "./jsonl.js";
+import { oneLine } from "./types.js";
+
+export type SubagentStatus = "running" | "done" | "error";
+
+export type SubagentActivity = {
+  readonly tool: string;
+  readonly target: string;
+  readonly note?: string;
+};
+
+export type SubagentSummary = {
+  readonly id: string;
+  readonly parentId: string;
+  readonly name: string;
+  readonly type: string;
+  readonly status: SubagentStatus;
+  readonly startedAt: number;
+  readonly updatedAt: number;
+  readonly steps?: number;
+  readonly summary?: string;
+  readonly model?: string;
+  readonly activity?: SubagentActivity | null;
+};
+
+export type ResolvedSubagent = {
+  readonly info: SubagentSummary;
+  /** On-disk transcript file path (undefined for OpenCode which lives in SQLite). */
+  readonly path?: string;
+  readonly cwd: string;
+};
+
+/** Safe sub-agent id token (never a path segment or traversal). */
+export const SUBAGENT_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const AGY_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Disk-inferred live window for harnesses without push subagent hooks (Codex, Antigravity). */
+export const DISK_LIVE_MS = 25_000;
+const MAX_DEPTH = 8;
+const MAX_SUBAGENTS = 100;
+const SUMMARY_CHARS = 160;
+const NAME_CHARS = 96;
+const BUSY_MS = 1_500;
+const CODEX_SCAN_AGE_MS = 90 * 24 * 3600_000;
+
+function safeEntries(dir: string): { name: string; isDir: boolean; isFile: boolean }[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).map((e) => ({ name: e.name, isDir: e.isDirectory(), isFile: e.isFile() }));
+  } catch {
+    return [];
+  }
+}
+
+function readJson(path: string): Json {
+  try { return obj(JSON.parse(readFileSync(path, "utf8"))); } catch { return {}; }
+}
+
+function withDb<T>(path: string, fallback: T, read: (db: DatabaseSync) => T): T {
+  if (!existsSync(path)) return fallback;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout=${BUSY_MS}`);
+    return read(db);
+  } catch {
+    return fallback;
+  } finally {
+    try { db?.close(); } catch { /* closed */ }
+  }
+}
+
+function clipName(text: string, fallback: string): string {
+  const clean = oneLine(text, NAME_CHARS);
+  return clean || fallback;
+}
+
+function summaryProp(text: string): { readonly summary: string } | Record<string, never> {
+  const clean = oneLine(text, SUMMARY_CHARS);
+  return clean ? { summary: clean } : {};
+}
+
+function argStr(v: unknown): string {
+  if (typeof v !== "string") return "";
+  try { const parsed: unknown = JSON.parse(v); return typeof parsed === "string" ? parsed : v; } catch { return v; }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1. Claude Code (`<project>/<parentId>/subagents/agent-<id>.jsonl` + `.meta.json`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+function claudeContent(line: Json): Json[] {
+  const c = obj(line.message).content;
+  return Array.isArray(c) ? c.map(obj) : typeof c === "string" ? [{ type: "text", text: c }] : [];
+}
+
+function claudePrompt(line: Json): string | null {
+  if (line.type !== "user" || line.isMeta) return null;
+  const text = unwrapPastes(claudeContent(line).map((p) => (p.type === "text" ? str(p.text) : "")).join("\n")).trim();
+  return isTypedText(text) ? text : null;
+}
+
+function claudeToolHint(name: string, input: Json): SubagentActivity {
+  const target = str(input.file_path) || str(input.path) || str(input.command) || str(input.pattern) || str(input.query) || str(input.url) || str(input.description);
+  const note = str(input.description);
+  return { tool: name, target: oneLine(target, 120), ...(note && note !== target ? { note: oneLine(note, 120) } : {}) };
+}
+
+export function claudeSubagents(parentPath: string, parentId: string, cwd: string): ResolvedSubagent[] {
+  const dir = join(dirname(parentPath), parentId, "subagents");
+  const out: ResolvedSubagent[] = [];
+  for (const entry of safeEntries(dir)) {
+    if (!entry.isFile || !entry.name.startsWith("agent-") || !entry.name.endsWith(".jsonl")) continue;
+    const id = entry.name.slice("agent-".length, -".jsonl".length);
+    if (!SUBAGENT_ID.test(id)) continue;
+    const path = join(dir, entry.name);
+    let st;
+    try { st = statSync(path); } catch { continue; }
+    const meta = readJson(join(dir, `agent-${id}.meta.json`));
+    const head = headLines(path).map(obj);
+    const tail = tailLines(path).map(obj);
+    const last = [...tail].reverse();
+
+    const firstPrompt = head.map(claudePrompt).find((t) => t !== null) ?? "";
+    const model = last.map((l) => (l.type === "assistant" ? str(obj(l.message).model) : "")).find((m) => m && !m.startsWith("<"));
+    let summary = "";
+    let status: SubagentStatus = "done";
+    let steps = 0;
+    let lastActivity: SubagentActivity | null = null;
+    for (const l of tail) {
+      if (l.type !== "assistant") continue;
+      for (const p of claudeContent(l)) if (p.type === "tool_use") steps++;
+    }
+    for (const l of last) {
+      if (l.type !== "assistant") continue;
+      if (l.isApiErrorMessage === true) {
+        status = "error";
+        summary = claudeContent(l).map((p) => (p.type === "text" ? str(p.text) : "")).join(" ").trim();
+        break;
+      }
+      const text = claudeContent(l).map((p) => (p.type === "text" ? str(p.text) : "")).join(" ").trim();
+      if (text) { summary = text; break; }
+      const tool = [...claudeContent(l)].reverse().find((p) => p.type === "tool_use");
+      if (tool && str(tool.name)) {
+        lastActivity = claudeToolHint(str(tool.name), obj(tool.input));
+        summary = [lastActivity.tool, lastActivity.target].filter(Boolean).join(" ");
+        break;
+      }
+    }
+    const startedAt = Math.round(head.map((l) => time(l.timestamp)).find((t) => t > 0) || st.birthtimeMs || st.ctimeMs || st.mtimeMs);
+    const updatedAt = Math.round(Math.max(last.map((l) => time(l.timestamp)).find((t) => t > 0) || 0, st.mtimeMs));
+    const type = str(meta.agentType) || "subagent";
+    const name = clipName(str(meta.description) || firstPrompt || type, id);
+    out.push({
+      path,
+      cwd: str(last.find((l) => str(l.cwd))?.cwd) || cwd,
+      info: {
+        id, parentId, name, type, status,
+        startedAt: Math.min(startedAt, updatedAt), updatedAt,
+        ...(steps > 0 ? { steps } : {}),
+        ...summaryProp(summary),
+        ...(model ? { model } : {}),
+        ...(lastActivity ? { activity: lastActivity } : {}),
+      },
+    });
+    if (out.length >= MAX_SUBAGENTS) break;
+  }
+  return out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2. Codex (`rollout-*.jsonl` with `session_meta.payload.source.subagent.thread_spawn.parent_thread_id`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+type CodexSubCached = {
+  readonly mtime: number;
+  readonly size: number;
+  readonly entry: {
+    readonly id: string;
+    readonly parentId: string;
+    readonly path: string;
+    readonly cwd: string;
+    readonly name: string;
+    readonly type: string;
+    readonly status: SubagentStatus;
+    readonly finished: boolean;
+    readonly startedAt: number;
+    readonly updatedAt: number;
+    readonly steps: number;
+    readonly summary?: string;
+    readonly model?: string;
+    readonly activity?: SubagentActivity | null;
+  } | null;
+};
+
+const CODEX_SUB_CACHE = new Map<string, CodexSubCached>();
+const CODEX_SUB_CACHE_MAX = 2000;
+
+function codexSubEntry(path: string, mtime: number, size: number, born: number): CodexSubCached["entry"] {
+  const hit = CODEX_SUB_CACHE.get(path);
+  if (hit && hit.mtime === mtime && hit.size === size) return hit.entry;
+
+  let entry: CodexSubCached["entry"] = null;
+  try {
+    const head = headLines(path).map(obj);
+    const meta = obj(head.find((l) => l.type === "session_meta")?.payload);
+    const spawn = obj(obj(obj(meta.source).subagent).thread_spawn);
+    const parentId = str(spawn.parent_thread_id);
+    const id = str(meta.id) || str(meta.session_id);
+    const isSub = str(meta.thread_source) === "subagent" || Boolean(obj(meta.source).subagent);
+    if (isSub && parentId && id && SUBAGENT_ID.test(id)) {
+      const tail = tailLines(path).map(obj);
+      const last = [...tail].reverse();
+      const firstPrompt = head
+        .filter((l) => l.type === "response_item")
+        .map((l) => obj(l.payload))
+        .filter((p) => p.type === "message" && p.role === "user")
+        .map((p) => (Array.isArray(p.content) ? p.content.map((x) => str(obj(x).text)).join(" ").trim() : ""))
+        .find((t) => isTypedText(t)) ?? "";
+
+      const model = last.map((l) => (l.type === "turn_context" ? str(obj(l.payload).model) : "")).find(Boolean);
+      const cwd = last.map((l) => (l.type === "turn_context" ? str(obj(l.payload).cwd) : "")).find(Boolean) || str(meta.cwd);
+      let steps = 0;
+      let summary = "";
+      let activity: SubagentActivity | null = null;
+      let finished = false;
+      let status: SubagentStatus = "done";
+
+      for (const l of tail) {
+        if (l.type === "event_msg" && obj(l.payload).type === "item_completed") {
+          const kind = str(obj(obj(l.payload).item).type);
+          if (kind && kind !== "UserMessage" && kind !== "AgentMessage") steps++;
+        } else if (l.type === "response_item") {
+          const pt = str(obj(l.payload).type);
+          if (pt === "function_call" || pt === "custom_tool_call" || pt === "local_shell_call") steps++;
+        }
+      }
+
+      for (const l of last) {
+        if (l.type === "event_msg") {
+          const ev = obj(l.payload);
+          if (ev.type === "task_complete") {
+            finished = true;
+            if (ev.error) {
+              status = "error";
+              summary = str(obj(ev.error).message) || (typeof ev.error === "string" ? ev.error : "Error");
+            }
+            break;
+          }
+          if (ev.type === "turn_aborted") {
+            finished = true;
+            break;
+          }
+        }
+      }
+
+      for (const l of last) {
+        if (summary) break;
+        if (l.type === "response_item") {
+          const p = obj(l.payload);
+          if (p.type === "message" && p.role === "assistant") {
+            const text = (Array.isArray(p.content) ? p.content.map((x) => str(obj(x).text)).join(" ") : "").trim();
+            if (text) { summary = text; break; }
+          }
+          if (p.type === "function_call" || p.type === "custom_tool_call" || p.type === "local_shell_call") {
+            const tool = str(p.name) || "shell";
+            const target = str(p.arguments) || str(p.input);
+            activity = { tool, target: oneLine(target, 120) };
+            summary = [tool, activity.target].filter(Boolean).join(" ");
+            break;
+          }
+        }
+        if (l.type === "event_msg" && obj(l.payload).type === "item_completed") {
+          const item = obj(obj(l.payload).item);
+          if (item.type === "AgentMessage") {
+            const text = (Array.isArray(item.content) ? item.content.map((x) => str(obj(x).text)).join(" ") : str(item.text)).trim();
+            if (text) { summary = text; break; }
+          }
+          if (item.type === "CommandExecution") {
+            const cmd = str(item.command);
+            activity = { tool: "shell", target: oneLine(cmd, 120) };
+            summary = oneLine(cmd, SUMMARY_CHARS);
+            break;
+          }
+        }
+      }
+
+      const startedAt = Math.round(head.map((l) => time(l.timestamp)).find((t) => t > 0) || born || mtime);
+      const updatedAt = Math.round(Math.max(last.map((l) => time(l.timestamp)).find((t) => t > 0) || 0, mtime));
+      const pathSlug = str(spawn.agent_path).split("/").filter(Boolean).pop() ?? "";
+      const nick = str(spawn.agent_nickname) || str(meta.agent_nickname);
+      const role = str(spawn.agent_role) || str(meta.agent_role);
+      const label = [nick, pathSlug && pathSlug !== nick ? pathSlug : ""].filter(Boolean).join(" · ") || firstPrompt || id;
+      entry = {
+        id, parentId, path, cwd,
+        name: clipName(label, id),
+        type: role || "subagent",
+        status, finished,
+        startedAt: Math.min(startedAt, updatedAt), updatedAt,
+        steps,
+        ...summaryProp(summary),
+        ...(model ? { model } : {}),
+        ...(activity ? { activity } : {}),
+      };
+    }
+  } catch { entry = null; }
+
+  if (CODEX_SUB_CACHE.size >= CODEX_SUB_CACHE_MAX) {
+    const oldest = CODEX_SUB_CACHE.keys().next().value;
+    if (oldest !== undefined) CODEX_SUB_CACHE.delete(oldest);
+  }
+  CODEX_SUB_CACHE.set(path, { mtime, size, entry });
+  return entry;
+}
+
+export function codexSubagents(roots: readonly string[], rootId: string, cwd: string, now: number, parentBusy = false, maxAgeMs = CODEX_SCAN_AGE_MS): ResolvedSubagent[] {
+  const byParent = new Map<string, NonNullable<CodexSubCached["entry"]>[]>();
+  const bestById = new Map<string, NonNullable<CodexSubCached["entry"]>>();
+
+  const walk = (dir: string, left: number) => {
+    for (const e of safeEntries(dir)) {
+      const p = join(dir, e.name);
+      if (left > 0) {
+        if (e.isDir) walk(p, left - 1);
+        continue;
+      }
+      if (!e.isFile || !e.name.startsWith("rollout-") || !e.name.endsWith(".jsonl")) continue;
+      let st;
+      try { st = statSync(p); } catch { continue; }
+      if (now - st.mtimeMs > maxAgeMs) continue;
+      const sub = codexSubEntry(p, st.mtimeMs, st.size, st.birthtimeMs || st.ctimeMs);
+      if (!sub) continue;
+      const prev = bestById.get(sub.id);
+      if (!prev || sub.updatedAt > prev.updatedAt) bestById.set(sub.id, sub);
+    }
+  };
+  for (const root of roots) walk(root, 3);
+
+  for (const sub of bestById.values()) {
+    const arr = byParent.get(sub.parentId);
+    if (arr) arr.push(sub); else byParent.set(sub.parentId, [sub]);
+  }
+
+  const out: ResolvedSubagent[] = [];
+  const seen = new Set<string>([rootId]);
+  let frontier = [rootId];
+  for (let depth = 0; depth < MAX_DEPTH && frontier.length && out.length < MAX_SUBAGENTS; depth++) {
+    const next: string[] = [];
+    for (const pid of frontier) {
+      const children = (byParent.get(pid) ?? []).sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+      for (const c of children) {
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        next.push(c.id);
+        const live = !c.finished && c.status !== "error" && (parentBusy || now - c.updatedAt < DISK_LIVE_MS) && now - c.updatedAt < DISK_LIVE_MS * 2;
+        out.push({
+          path: c.path,
+          cwd: c.cwd || cwd,
+          info: {
+            id: c.id, parentId: c.parentId, name: c.name, type: c.type,
+            status: live ? "running" : c.status,
+            startedAt: c.startedAt, updatedAt: c.updatedAt,
+            ...(c.steps > 0 ? { steps: c.steps } : {}),
+            ...(c.summary ? { summary: c.summary } : {}),
+            ...(c.model ? { model: c.model } : {}),
+            ...(live && c.activity ? { activity: c.activity } : {}),
+          },
+        });
+        if (out.length >= MAX_SUBAGENTS) break;
+      }
+      if (out.length >= MAX_SUBAGENTS) break;
+    }
+    frontier = next;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3. Antigravity (`conversation_summaries.db` `parent_conversation_id` + `brain/<id>/.../transcript.jsonl`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+type AgyInvokeHint = { readonly role: string; readonly typeName: string; readonly prompt: string };
+
+/** Maps child `conversationId` → `{ role, typeName, prompt }` from `invoke_subagent` calls in a parent transcript. */
+function agyInvokeHints(transcriptPath: string): Map<string, AgyInvokeHint> {
+  const hints = new Map<string, AgyInvokeHint>();
+  if (!existsSync(transcriptPath)) return hints;
+  const lines = [...headLines(transcriptPath).map(obj), ...tailLines(transcriptPath).map(obj)];
+  // Deduplicate by step_index when head & tail overlap on short files.
+  const seenStep = new Set<number>();
+  let pending: (AgyInvokeHint | null)[] = [];
+  for (const line of lines) {
+    const idx = typeof line.step_index === "number" ? line.step_index : null;
+    if (idx !== null) {
+      if (seenStep.has(idx)) continue;
+      seenStep.add(idx);
+    }
+    const type = str(line.type);
+    if (type === "PLANNER_RESPONSE") {
+      pending = [];
+      const calls = Array.isArray(line.tool_calls) ? line.tool_calls.map(obj) : [];
+      for (const c of calls) {
+        const name = str(c.name);
+        if (name === "invoke_subagent" || name === "browser_subagent") {
+          const args = obj(c.args);
+          pending.push({
+            role: argStr(args.Role).trim() || argStr(args.TaskName).trim(),
+            typeName: argStr(args.TypeName).trim() || (name === "browser_subagent" ? "browser" : "subagent"),
+            prompt: argStr(args.Prompt).trim() || argStr(args.Task).trim(),
+          });
+        } else {
+          pending.push(null);
+        }
+      }
+      continue;
+    }
+    if (type === "GENERIC" && str(line.source) !== "SYSTEM") {
+      const hint = pending.shift();
+      if (!hint) continue;
+      const m = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i.exec(str(line.content));
+      if (m) hints.set(m[1]!, hint);
+    }
+  }
+  return hints;
+}
+
+export function agySubagents(home: string, rootId: string, cwd: string, now: number, parentBusy = false): ResolvedSubagent[] {
+  if (!AGY_UUID.test(rootId)) return [];
+  type Row = { conversation_id: string; parent_conversation_id: string; title: string; preview: string; last_modified_time: string; workspace_uris: string };
+  const rows = withDb(join(home, "conversation_summaries.db"), [] as Row[], (db) => {
+    const out: Row[] = [];
+    const seen = new Set<string>([rootId]);
+    let frontier = [rootId];
+    for (let depth = 0; depth < MAX_DEPTH && frontier.length && out.length < MAX_SUBAGENTS; depth++) {
+      const placeholders = frontier.map(() => "?").join(", ");
+      const found = db.prepare(`SELECT conversation_id, parent_conversation_id, title, preview, last_modified_time, workspace_uris FROM conversation_summaries WHERE parent_conversation_id IN (${placeholders}) AND killed = 0 ORDER BY last_modified_time ASC`).all(...frontier) as Row[];
+      const next: string[] = [];
+      for (const r of found) {
+        const cid = str(r.conversation_id);
+        if (!AGY_UUID.test(cid) || seen.has(cid)) continue;
+        seen.add(cid);
+        out.push(r);
+        next.push(cid);
+        if (out.length >= MAX_SUBAGENTS) break;
+      }
+      frontier = next;
+    }
+    return out;
+  });
+
+  if (!rows.length) return [];
+  const hintsByParent = new Map<string, Map<string, AgyInvokeHint>>();
+  const hintFor = (parentId: string, childId: string): AgyInvokeHint | undefined => {
+    let m = hintsByParent.get(parentId);
+    if (!m) { m = agyInvokeHints(agyTranscript(home, parentId)); hintsByParent.set(parentId, m); }
+    return m.get(childId);
+  };
+
+  const out: ResolvedSubagent[] = [];
+  for (const r of rows) {
+    const id = str(r.conversation_id);
+    const parentId = str(r.parent_conversation_id);
+    const path = agyTranscript(home, id);
+    const hasTranscript = existsSync(path);
+    const hasDb = existsSync(join(home, "conversations", `${id}.db`));
+    if (!hasTranscript && !hasDb) continue;
+
+    let stMtime = 0, stBorn = 0;
+    if (hasTranscript) {
+      try { const st = statSync(path); stMtime = st.mtimeMs; stBorn = st.birthtimeMs || st.ctimeMs; } catch { /* gone */ }
+    }
+    const head = hasTranscript ? headLines(path).map(obj) : [];
+    const tail = hasTranscript ? tailLines(path).map(obj) : [];
+    const last = [...tail].reverse();
+
+    const firstPrompt = head.map((l) => (l.type === "USER_INPUT" ? agyPrompt(str(l.content)) : "")).find(Boolean) ?? "";
+    const model = last.map((l) => str(l.model)).find(Boolean);
+    let steps = 0;
+    for (const l of tail) {
+      if (l.type === "PLANNER_RESPONSE" && Array.isArray(l.tool_calls)) steps += l.tool_calls.length;
+    }
+
+    let summary = "";
+    let status: SubagentStatus = "done";
+    let finished = false;
+    let activity: SubagentActivity | null = null;
+    for (const l of last) {
+      const t = str(l.type);
+      if (t === "ERROR_MESSAGE" || (l.status === "ERROR" && str(l.error).trim())) {
+        status = "error";
+        finished = true;
+        summary = str(l.error).trim() || str(l.content).trim();
+        break;
+      }
+      if (t === "PLANNER_RESPONSE") {
+        const calls = Array.isArray(l.tool_calls) ? l.tool_calls.map(obj) : [];
+        const reply = str(l.content).trim();
+        if (calls.length) {
+          const c = calls[calls.length - 1]!;
+          const tool = str(c.name) || "tool";
+          const args = obj(c.args);
+          const target = argStr(args.CommandLine) || argStr(args.Path) || argStr(args.AbsolutePath) || argStr(args.Query) || argStr(args.toolSummary);
+          activity = { tool, target: oneLine(target, 120) };
+          summary = reply || [tool, activity.target].filter(Boolean).join(" ");
+        } else if (reply) {
+          finished = true;
+          summary = reply;
+        }
+        break;
+      }
+      if (t === "GENERIC" && str(l.source) !== "SYSTEM") {
+        // Tool finished, planner is still thinking next step.
+        continue;
+      }
+    }
+
+    const dbTime = agyTime(r.last_modified_time);
+    const tailTime = last.map((l) => time(l.created_at)).find((t) => t > 0) || 0;
+    const updatedAt = Math.round(Math.max(dbTime, stMtime, tailTime));
+    const startedAt = Math.round(head.map((l) => time(l.created_at)).find((t) => t > 0) || stBorn || updatedAt);
+    const live = !finished && status !== "error" && (parentBusy || now - updatedAt < DISK_LIVE_MS) && now - updatedAt < DISK_LIVE_MS * 2;
+    const hint = hintFor(parentId, id);
+    const name = clipName(hint?.role || str(r.title).trim() || hint?.prompt || firstPrompt || str(r.preview).trim(), id);
+    const type = hint?.typeName || "subagent";
+
+    out.push({
+      ...(hasTranscript ? { path } : {}),
+      cwd: agyFolder(r.workspace_uris) || cwd,
+      info: {
+        id, parentId, name, type,
+        status: live ? "running" : status,
+        startedAt: Math.min(startedAt, updatedAt), updatedAt,
+        ...(steps > 0 ? { steps } : {}),
+        ...summaryProp(summary),
+        ...(model ? { model } : {}),
+        ...(live && activity ? { activity } : {}),
+      },
+    });
+  }
+  return out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 4. OpenCode (`opencode.db` `session_v2.parent_id`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+export function openCodeSubagents(dbPath: string, rootId: string, cwd: string, now: number): ResolvedSubagent[] {
+  if (!SUBAGENT_ID.test(rootId)) return [];
+  return withDb(dbPath, [] as ResolvedSubagent[], (db) => {
+    const columns = (db.prepare("PRAGMA table_info(session_v2)").all() as { name: string }[]).map((c) => c.name);
+    if (!columns.includes("parent_id")) return [];
+    const hasAgent = columns.includes("agent");
+    const created = columns.includes("time_created") ? "time_created" : "NULL AS time_created";
+    const agentCol = hasAgent ? "agent" : "NULL AS agent";
+    const notOurs = hasAgent ? ` AND (agent IS NULL OR agent NOT IN (${OWN_OPENCODE_AGENTS.map(() => "?").join(", ")}))` : "";
+
+    type Row = { id: string; parent_id: string; directory: string; title: string; model: string; agent: string | null; time_created: number | null; time_updated: number };
+    const rows: Row[] = [];
+    const seen = new Set<string>([rootId]);
+    let frontier = [rootId];
+    for (let depth = 0; depth < MAX_DEPTH && frontier.length && rows.length < MAX_SUBAGENTS; depth++) {
+      const marks = frontier.map(() => "?").join(", ");
+      const found = db.prepare(`SELECT id, parent_id, directory, title, model, ${agentCol}, ${created}, time_updated FROM session_v2 WHERE parent_id IN (${marks})${notOurs} ORDER BY time_updated ASC`)
+        .all(...frontier, ...(hasAgent ? OWN_OPENCODE_AGENTS : [])) as Row[];
+      const next: string[] = [];
+      for (const r of found) {
+        const cid = String(r.id ?? "");
+        if (!SUBAGENT_ID.test(cid) || seen.has(cid)) continue;
+        seen.add(cid);
+        rows.push(r);
+        next.push(cid);
+        if (rows.length >= MAX_SUBAGENTS) break;
+      }
+      frontier = next;
+    }
+
+    const msgStmt = db.prepare("SELECT type, data FROM session_message WHERE session_id = ? AND type IN ('assistant', 'idle') ORDER BY seq DESC LIMIT 5");
+    const countStmt = db.prepare("SELECT COUNT(*) AS n FROM session_message WHERE session_id = ? AND type = 'assistant'");
+    return rows.map((r) => {
+      const id = String(r.id);
+      const msgs = msgStmt.all(id) as { type: string; data: string }[];
+      let status: SubagentStatus = "done";
+      let summary = "";
+      let finished = false;
+      for (const m of msgs) {
+        let data: Json = {};
+        try { data = obj(JSON.parse(m.data)); } catch { /* malformed */ }
+        if (m.type === "idle") {
+          finished = true;
+          if (data.outcome === "failed") { status = "error"; summary = summary || str(obj(data.error).message); }
+          continue;
+        }
+        if (!summary && m.type === "assistant") {
+          const parts = Array.isArray(data.content) ? data.content.map(obj) : [];
+          const text = parts.filter((p) => p.type === "text").map((p) => str(p.text)).join(" ").trim();
+          if (text) summary = text;
+          else {
+            const tool = [...parts].reverse().find((p) => p.type === "tool" || p.type === "tool-call");
+            if (tool) summary = str(tool.tool) || str(tool.name);
+          }
+        }
+      }
+      let model = "";
+      try { model = str(obj(JSON.parse(str(r.model))).id); } catch { /* plain */ }
+      const updatedAt = Math.round(Number(r.time_updated) || 0);
+      const startedAt = Math.round(Number(r.time_created) || updatedAt);
+      const live = !finished && status !== "error" && now - updatedAt < DISK_LIVE_MS;
+      const steps = Number((countStmt.get(id) as { n?: number } | undefined)?.n) || 0;
+      const finalStatus: SubagentStatus = live ? "running" : status;
+      return {
+        cwd: str(r.directory) || cwd,
+        info: {
+          id, parentId: String(r.parent_id),
+          name: clipName(str(r.title) || str(r.agent), id),
+          type: str(r.agent) || "subagent",
+          status: finalStatus,
+          startedAt: Math.min(startedAt, updatedAt), updatedAt,
+          ...(steps > 0 ? { steps } : {}),
+          ...summaryProp(summary),
+          ...(model ? { model } : {}),
+        },
+      };
+    }).sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5. Grok (`<parentDir>/subagents/<childId>` → `<group>/<childId>/updates.jsonl` + `summary.json`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+export function grokSubagents(parentPath: string, roots: readonly string[], rootId: string, cwd: string): ResolvedSubagent[] {
+  const locateChild = (groupDir: string, childId: string): string | null => {
+    const sibling = join(groupDir, childId, GROK_RECORD);
+    if (existsSync(sibling)) return sibling;
+    for (const root of roots) {
+      for (const e of safeEntries(root)) {
+        if (!e.isDir) continue;
+        const p = join(root, e.name, childId, GROK_RECORD);
+        if (existsSync(p)) return p;
+      }
+    }
+    return null;
+  };
+
+  const out: ResolvedSubagent[] = [];
+  const seen = new Set<string>([rootId]);
+  let frontier: { id: string; dir: string }[] = [{ id: rootId, dir: dirname(parentPath) }];
+  for (let depth = 0; depth < MAX_DEPTH && frontier.length && out.length < MAX_SUBAGENTS; depth++) {
+    const next: { id: string; dir: string }[] = [];
+    for (const { id: pid, dir } of frontier) {
+      const groupDir = dirname(dir);
+      const children = grokChildren(dir, (d) => safeEntries(d).map((e) => e.name));
+      for (const cid of children) {
+        if (!SUBAGENT_ID.test(cid) || seen.has(cid)) continue;
+        const childPath = locateChild(groupDir, cid);
+        if (!childPath) continue;
+        seen.add(cid);
+        const childDir = dirname(childPath);
+        next.push({ id: cid, dir: childDir });
+
+        let st;
+        try { st = statSync(childPath); } catch { continue; }
+        const summaryJson = readJson(join(childDir, "summary.json"));
+        const lines = tailLines(childPath).map(obj);
+        const last = [...lines].reverse();
+        let steps = 0;
+        let lastText = "";
+        let firstUser = "";
+        for (const l of lines) {
+          const u = obj(obj(l.params).update);
+          const k = str(u.sessionUpdate);
+          if (k === "tool_call") steps++;
+          if (!firstUser && k === "user_message_chunk") {
+            const c = obj(u.content);
+            if (c.type === "text" && isTypedText(str(c.text).trim())) firstUser = str(c.text).trim();
+          }
+        }
+        for (const l of last) {
+          const u = obj(obj(l.params).update);
+          const k = str(u.sessionUpdate);
+          if (k === "agent_message_chunk") {
+            const c = obj(u.content);
+            if (c.type === "text" && str(c.text).trim()) { lastText = str(c.text).trim(); break; }
+          }
+          if (k === "tool_call") {
+            const tool = str(obj(obj(u._meta)["x.ai/tool"]).name) || str(u.title);
+            if (tool) { lastText = tool; break; }
+          }
+        }
+        const info = obj(summaryJson.info);
+        const startedAt = Math.round(time(summaryJson.created_at) || st.birthtimeMs || st.ctimeMs || st.mtimeMs);
+        const updatedAt = Math.round(Math.max(time(summaryJson.updated_at), time(summaryJson.last_active_at), st.mtimeMs));
+        const model = str(summaryJson.current_model_id);
+        const name = clipName(str(summaryJson.generated_title) || str(summaryJson.session_summary) || firstUser, cid);
+        out.push({
+          path: childPath,
+          cwd: str(info.cwd) || cwd,
+          info: {
+            id: cid, parentId: pid, name, type: "subagent", status: "done",
+            startedAt: Math.min(startedAt, updatedAt), updatedAt,
+            ...(steps > 0 ? { steps } : {}),
+            ...summaryProp(lastText),
+            ...(model ? { model } : {}),
+          },
+        });
+        if (out.length >= MAX_SUBAGENTS) break;
+      }
+      if (out.length >= MAX_SUBAGENTS) break;
+    }
+    frontier = next;
+  }
+  return out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+}

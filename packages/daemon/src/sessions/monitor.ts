@@ -17,6 +17,7 @@ import { openCodeMessages, openCodeSessions, type OpenCodeDelete } from "./openc
 import { piFacts, piMessages } from "./pi.js";
 import type { KeptPictures } from "./pictures.js";
 import { MAX_RECORD_LIMIT, readChanges, readImage, readRecord, readStep, readStepImage, recordFromMessages, type FileDiff, type RecordImage, type SessionRecord, type StepDetail } from "./record.js";
+import { agySubagents, claudeSubagents, codexSubagents, DISK_LIVE_MS, grokSubagents, openCodeSubagents, SUBAGENT_ID, type ResolvedSubagent, type SubagentActivity, type SubagentSummary } from "./subagents.js";
 import { ACTIVE_MS, MESSAGE_CHARS, oneLine, TITLE_CHARS, type SessionHarness, type SessionMessage, type SessionMode, type SessionSummary } from "./types.js";
 
 export type SessionSources = {
@@ -237,6 +238,72 @@ export class SessionMonitor {
     const found = this.open(harness, id, ours);
     if (!found?.path || (harness !== "claude-code" && harness !== "codex")) return null;
     try { return readImage(harness, found.path, item, n, this.sources.pictures?.sent); } catch { return null; }
+  }
+
+  /** All sub-agents (direct and nested descendants) of session `(:harness, :id)` found on disk (#5887). Null when the
+   *  parent session itself does not exist or is not accessible. */
+  subagents(harness: SessionHarness, id: string, ours = false, parentBusy = false): SubagentSummary[] | null {
+    const resolved = this.resolveSubagents(harness, id, ours, parentBusy);
+    return resolved ? resolved.map((r) => r.info) : null;
+  }
+
+  /** Currently running sub-agents inferred from disk for harnesses without push subagent hooks (Codex, Antigravity),
+   *  fed into `TerminalHost` so the sidebar tree and bottom live bar show them while busy (#5887). */
+  activeSubagents(harness: SessionHarness, id: string): readonly { readonly id: string; readonly type: string; readonly name: string; readonly activity: SubagentActivity | null; readonly since: number }[] {
+    if (harness !== "codex" && harness !== "agy") return [];
+    const resolved = this.resolveSubagents(harness, id, true, true, DISK_LIVE_MS * 3);
+    if (!resolved) return [];
+    return resolved
+      .filter((r) => r.info.status === "running")
+      .map((r) => ({ id: r.info.id, type: r.info.type, name: r.info.name, activity: r.info.activity ?? null, since: r.info.startedAt }));
+  }
+
+  /** One sub-agent's full Simple View record (`SessionRecord`), strictly scoped to verified descendants of `parentId`. */
+  subagentRecord(harness: SessionHarness, id: string, subId: string, o: { limit?: number; before?: number } = {}, ours = false, parentBusy = false): { subagent: SubagentSummary; record: SessionRecord } | null {
+    const hit = this.findSubagent(harness, id, subId, ours, parentBusy);
+    if (!hit) return null;
+    const { info, path, cwd } = hit;
+    if (path && (harness === "claude-code" || harness === "codex" || (harness === "agy" && existsSync(path)))) {
+      const record = readRecord(harness, path, { ...o, cwd, includeSidechain: harness === "claude-code" });
+      if (record) return { subagent: info, record };
+    }
+    const messages = harness === "opencode" ? openCodeMessages(this.sources.opencodeDb, subId, MAX_RECORD_LIMIT, Infinity) : path ? messagesOf(harness, path, MAX_RECORD_LIMIT, Infinity) : null;
+    if (!messages) return { subagent: info, record: { items: [], more: false, cursor: 0, rev: `u${info.updatedAt.toString(36)}`, plan: [], usage: null, mode: null } };
+    return { subagent: info, record: recordFromMessages(messages, `u${info.updatedAt.toString(36)}`) };
+  }
+
+  /** One expanded step of a sub-agent's record, strictly scoped to verified descendants of `parentId`. */
+  subagentStep(harness: SessionHarness, id: string, subId: string, work: string, n: number, ours = false): StepDetail | null {
+    const hit = this.findSubagent(harness, id, subId, ours, false);
+    if (!hit?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy")) return null;
+    try { return readStep(harness, hit.path, { work, n, cwd: hit.cwd, includeSidechain: harness === "claude-code" }); } catch { return null; }
+  }
+
+  /** File diffs changed by a sub-agent, strictly scoped to verified descendants of `parentId`. */
+  subagentChanges(harness: SessionHarness, id: string, subId: string, work?: string, ours = false): FileDiff[] | null {
+    const hit = this.findSubagent(harness, id, subId, ours, false);
+    if (!hit?.path || (harness !== "claude-code" && harness !== "codex")) return null;
+    try { return readChanges(harness, hit.path, { ...(work !== undefined ? { work } : {}), cwd: hit.cwd, includeSidechain: harness === "claude-code" }); } catch { return null; }
+  }
+
+  private findSubagent(harness: SessionHarness, id: string, subId: string, ours: boolean, parentBusy: boolean): ResolvedSubagent | null {
+    if (!SUBAGENT_ID.test(subId)) return null;
+    const all = this.resolveSubagents(harness, id, ours, parentBusy);
+    return all?.find((r) => r.info.id === subId) ?? null;
+  }
+
+  private resolveSubagents(harness: SessionHarness, id: string, ours: boolean, parentBusy: boolean, codexMaxAgeMs?: number): ResolvedSubagent[] | null {
+    if (!SESSION_ID.test(id)) return null;
+    const found = this.open(harness, id, ours);
+    if (!found) return null;
+    const { session, path } = found;
+    const now = this.now();
+    if (harness === "claude-code") return path ? claudeSubagents(path, id, session.cwd) : [];
+    if (harness === "codex") return codexSubagents(this.codexRoots(), id, session.cwd, now, parentBusy, codexMaxAgeMs);
+    if (harness === "agy") return this.sources.agyHome ? agySubagents(this.sources.agyHome, id, session.cwd, now, parentBusy) : [];
+    if (harness === "opencode") return openCodeSubagents(this.sources.opencodeDb, id, session.cwd, now);
+    if (harness === "grok") return path ? grokSubagents(path, this.grokRoots(), id, session.cwd) : [];
+    return [];
   }
 
   /** A session and where it is kept. `ours`: it is the session of a terminal of ours, read wherever it runs — the list

@@ -32,6 +32,8 @@ export type RecordStep = {
   readonly removed?: number;
   /** Pictures the step brought back (a picture file read, a screenshot taken): how many, each read by its place. */
   readonly images?: number;
+  /** Linked child sub-agent session/agent id when this step spawned a sub-agent (#5887). */
+  readonly subagentId?: string;
 };
 
 export type RecordItem =
@@ -126,6 +128,7 @@ type Step = { kind: StepKind; text: string; tool?: string; note?: string; out?: 
   /** A command and what it printed, whole: for the one step a screen opens (`readStep`), never in the record. */
   cmd?: string; printed?: string;
   images?: number;
+  subagentId?: string;
   /** Where the step's pictures are, never in the record: the line its result is on and the result's id (Claude Code
    *  keeps them there), the file it looked at (Codex), or the files its media array named (Antigravity). */
   shots?: { at: number; id: string } | { file: string } | { files: readonly string[] } };
@@ -290,6 +293,11 @@ function claudeResult(step: Step, part: Json, result: unknown, cwd: string): voi
     if (r.interrupted === true) step.failed = true;
     return;
   }
+  if (step.kind === "agent") {
+    const aid = str(r.agentId) || str(r.agent_id) || /\bagentId:\s*([A-Za-z0-9_-]{6,80})\b/.exec(said)?.[1] || "";
+    if (aid) step.subagentId = aid;
+    return;
+  }
   if (step.kind !== "edit" && step.kind !== "write") return;
   const path = shortPath(str(r.filePath) || str(r.file_path), cwd) || step.text;
   const patch = Array.isArray(r.structuredPatch) ? r.structuredPatch.map(obj) : [];
@@ -331,13 +339,13 @@ export function peerMessage(origin: Json, said: string): { from: string; text: s
   return text ? { from, text } : null;
 }
 
-function claudeBuild(lines: readonly Line[]): Builder {
+function claudeBuild(lines: readonly Line[], includeSidechain = false): Builder {
   const b = new Builder();
   const waiting = new Map<string, Step>();
   let queue: { at: number; ts: number; text: string }[] = [];
   for (const { at, value: line } of lines) {
     if (str(line.permissionMode)) b.mode = str(line.permissionMode);
-    if (line.isSidechain) continue;
+    if (line.isSidechain && !includeSidechain) continue;
     const ts = time(line.timestamp);
     const cwd = str(line.cwd);
     if (line.type === "queue-operation") {
@@ -556,7 +564,10 @@ function codexItem(b: Builder, at: number, ts: number, payload: Json, cwd: strin
       else if (kind !== "clock.sleep") b.step(at, began, { kind: "tool", tool: kind, text: firstLine(str(item.revisedPrompt) || str(item.query)) }, ended);
       return;
     }
-    case "SubAgentActivity": if (item.kind === "started") b.step(at, began, { kind: "agent", text: firstLine(str(item.agent_path).split("/").pop() ?? "") }, ended); return;
+    case "SubAgentActivity": if (item.kind === "started") {
+      const subId = str(item.thread_id) || str(item.agent_thread_id) || str(item.session_id);
+      b.step(at, began, { kind: "agent", text: firstLine(str(item.agent_path).split("/").pop() ?? ""), ...(subId ? { subagentId: subId } : {}) }, ended);
+    } return;
     case "ImageView": {
       const file = str(item.path);
       const shown = file.startsWith("/") && IMAGE_TYPES[file.split(".").pop()?.toLowerCase() ?? ""];
@@ -735,6 +746,10 @@ function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = t
       const failed = line.status === "ERROR" || !!err || (typeof line.exit_code === "number" && line.exit_code !== 0);
       if (failed) step.failed = true;
       const body = err ? (out.trim() ? `${err}\n${out}` : err) : out;
+      if (step.kind === "agent" && !step.subagentId) {
+        const m = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i.exec(out);
+        if (m) step.subagentId = m[1]!;
+      }
       if (body.trim() && (step.kind === "run" || failed)) {
         step.out = tail(body);
         step.printed = body;
@@ -792,15 +807,15 @@ function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = t
   return b;
 }
 
-function build(harness: RecordHarness, lines: readonly Line[], cwd: string, path?: string, atTail = true): Builder | null {
-  if (harness === "claude-code") return claudeBuild(lines);
+function build(harness: RecordHarness, lines: readonly Line[], cwd: string, path?: string, atTail = true, includeSidechain = false): Builder | null {
+  if (harness === "claude-code") return claudeBuild(lines, includeSidechain);
   if (harness === "agy") return agyBuild(lines, cwd, path, atTail);
   return hasItems(lines) ? codexBuild(lines, cwd) : null;
 }
 
 /** The last `limit` items before `before` (the file's end without it). Null when the file holds no record this reads
  *  (an older Codex rollout): the caller falls back to the coarse messages. */
-export function readRecord(harness: RecordHarness, path: string, o: { limit?: number; before?: number; cwd?: string } = {}): SessionRecord | null {
+export function readRecord(harness: RecordHarness, path: string, o: { limit?: number; before?: number; cwd?: string; includeSidechain?: boolean } = {}): SessionRecord | null {
   const { rev, size } = fileRev(path);
   const limit = Math.max(1, Math.min(o.limit ?? RECORD_LIMIT, MAX_RECORD_LIMIT));
   const end = Math.max(0, Math.min(o.before ?? size, size));
@@ -810,7 +825,7 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
     const start = Math.max(0, end - window);
     const read = readLines(path, start, end);
     from = read.from;
-    built = build(harness, read.lines, o.cwd ?? "", path, o.before === undefined);
+    built = build(harness, read.lines, o.cwd ?? "", path, o.before === undefined, o.includeSidechain === true);
     // One more than asked for: the first may be a run of work the window cut in two.
     if (start === 0 || (built && built.items.length > limit)) break;
     // A rollout with no items in its last megabytes has none earlier either.
@@ -829,20 +844,20 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
 }
 
 /** What changed, file by file: in one run of work (`work`, its id), else in the last turn (since the user last spoke). */
-export function readChanges(harness: RecordHarness, path: string, o: { work?: string; cwd?: string } = {}): FileDiff[] | null {
+export function readChanges(harness: RecordHarness, path: string, o: { work?: string; cwd?: string; includeSidechain?: boolean } = {}): FileDiff[] | null {
   const { size } = fileRev(path);
   let works: Extract<Built, { type: "work" }>[];
   if (o.work !== undefined) {
     const at = Number(o.work.split(".")[0]);
     if (!Number.isInteger(at) || at < 0 || at >= size) return null;
-    const built = build(harness, readLines(path, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "");
+    const built = build(harness, readLines(path, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
     const all = built?.items ?? [];
     const i = ids(all).indexOf(o.work);
     const hit = all[i];
     if (!hit || hit.type !== "work" || hit.at !== at) return null;
     works = [hit];
   } else {
-    const built = build(harness, readLines(path, Math.max(0, size - WINDOWS[1]!), size).lines, o.cwd ?? "");
+    const built = build(harness, readLines(path, Math.max(0, size - WINDOWS[1]!), size).lines, o.cwd ?? "", undefined, true, o.includeSidechain === true);
     if (!built) return null;
     const last = built.items.findLastIndex((it) => it.type === "user" && !it.queued);
     works = built.items.slice(last + 1).filter((it): it is Extract<Built, { type: "work" }> => it.type === "work");
@@ -878,7 +893,7 @@ export type StepDetail = { readonly kind: StepKind; readonly text: string; reado
 
 /** The `n`-th step of the run of work `work`, with its command whole (its lines kept) and all it printed — the record
  *  itself carries one line and the end of the output. Null: no such run, no such step. */
-export function readStep(harness: RecordHarness, path: string, o: { work: string; n: number; cwd?: string }): StepDetail | null {
+export function readStep(harness: RecordHarness, path: string, o: { work: string; n: number; cwd?: string; includeSidechain?: boolean }): StepDetail | null {
   const step = stepOf(harness, path, o);
   if (!step) return null;
   const text = (step.cmd ?? step.text).replace(/\r\n?/g, "\n").trim();
@@ -891,11 +906,11 @@ export function readStep(harness: RecordHarness, path: string, o: { work: string
   };
 }
 
-function stepOf(harness: RecordHarness, path: string, o: { work: string; n: number; cwd?: string }): Step | null {
+function stepOf(harness: RecordHarness, path: string, o: { work: string; n: number; cwd?: string; includeSidechain?: boolean }): Step | null {
   const { size } = fileRev(path);
   const at = Number(o.work.split(".")[0]);
   if (!Number.isInteger(at) || at < 0 || at >= size || !Number.isInteger(o.n) || o.n < 0) return null;
-  const built = build(harness, readLines(path, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "");
+  const built = build(harness, readLines(path, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
   const all = built?.items ?? [];
   const hit = all[ids(all).indexOf(o.work)];
   if (!hit || hit.type !== "work" || hit.at !== at) return null;

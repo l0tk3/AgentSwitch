@@ -518,6 +518,8 @@ export type TerminalHostOptions = {
    *  the model as the menus list it, and the level; null: not one of the listed. */
   readonly modelNamed?: (harness: TerminalHarness, name: string) => { readonly model: string; readonly effort: string | null } | null;
   readonly customTitle?: (harness: TerminalHarness, sessionId: string) => string | null;
+  /** Disk-inferred live sub-agents for harnesses without push subagent hooks (Codex, Antigravity; #5887). */
+  readonly activeSubagents?: (harness: TerminalHarness, sessionId: string) => readonly { readonly id: string; readonly type: string; readonly name: string; readonly activity?: { readonly tool: string; readonly target: string; readonly note?: string } | null; readonly since?: number }[];
   /** What the list of sessions calls this one (its first message, cut short); null while it has none. */
   readonly saidTitle?: (harness: TerminalHarness, sessionId: string) => string | null;
   readonly onRename?: (harness: TerminalHarness, sessionId: string, title: string | null) => void;
@@ -1136,6 +1138,7 @@ class Session {
   agyRatingSkipTries = 0;
   agyRatingSkipAt = 0;
   agyRatingTimer: NodeJS.Timeout | null = null;
+  subagentPoll: NodeJS.Timeout | null = null;
   launches: { type: string; name: string; at: number }[] = [];
   /** How the last turn ended (assistant-v0 §4 "结果要提示"): the agent said it ended, or it failed (an API error the
    *  agent reported, the program exiting with an error). `line`: what to read — kept in memory only. */
@@ -1337,7 +1340,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -2942,6 +2945,7 @@ export class TerminalHost {
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
     this.clearAgyRatingTimer(s);
+    this.stopSubagentPoll(s);
     s.modesResumeQueue.length = 0;
     this.stopRelay(s, true);
     this.stopAutoRetry(s, true);
@@ -2972,6 +2976,7 @@ export class TerminalHost {
         for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
         s.modePersistTimer = null;
         s.agyRatingTimer = null;
+        this.stopSubagentPoll(s);
         s.modesResumeQueue.length = 0;
         this.stopRelay(s, true);
         this.stopAutoRetry(s, true);
@@ -3089,6 +3094,7 @@ export class TerminalHost {
     for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
     s.modePersistTimer = null;
     s.agyRatingTimer = null;
+    this.stopSubagentPoll(s);
     s.modesResumeQueue.length = 0;
     this.stopRelay(s, true);
     this.stopAutoRetry(s, true);
@@ -3110,6 +3116,7 @@ export class TerminalHost {
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
     this.clearAgyRatingTimer(s);
+    this.stopSubagentPoll(s);
     s.exitCode = code;
     // Ending on an error by itself is a failed turn; one the service ended (close, quit) is not.
     if (code !== 0 && !s.killTimer) {
@@ -4118,6 +4125,7 @@ export class TerminalHost {
       s.agyRatingSkipTries = 0;
       s.agyRatingSkipAt = 0;
       this.clearAgyRatingTimer(s);
+      this.stopSubagentPoll(s);
       s.subagentWaits.clear();
       s.activity = null; s.compactFrom = null; this.progressed(s, null); this.writes(s, null);
       this.retries(s, null);
@@ -4125,6 +4133,8 @@ export class TerminalHost {
       this.stopAutoRetry(s, true);
     } else if (next === "idle") {
       s.mainPromptWait = false;
+      this.stopSubagentPoll(s);
+      if (s.harness === "codex" || s.harness === "agy") this.clearIdleSubagents(s);
       if (prev !== "idle") {
         s.activity = null; s.compactFrom = null; this.progressed(s, null); this.writes(s, null);
         this.retries(s, null);
@@ -4133,6 +4143,7 @@ export class TerminalHost {
       this.retryAgyRatingSkip(s);
     } else if (next === "working") {
       s.mainPromptWait = false;
+      this.startSubagentPoll(s);
       s.agyRatingSeen = false;
       s.agyRatingWait = false;
       s.agyRatingSkipTries = 0;
@@ -4271,20 +4282,49 @@ export class TerminalHost {
     s.launches = [...s.launches, { type, name, at: this.o.now() }].slice(-MAX_LAUNCHES);
   }
 
-  /** The sub-agents at work as a companion lists them (OpenCode has no hooks to say one started or stopped): those no
-   *  longer listed go, new ones are added in the order given. What each is doing is not known. */
-  private subagentsAre(s: Session, list: readonly { readonly id: string; readonly type: string; readonly name: string }[]): void {
+  /** The sub-agents at work as a companion or disk watcher lists them (OpenCode, Codex, Antigravity): those no longer
+   *  listed go, new ones are added in order, and changed activity/name updates emit live. */
+  private subagentsAre(s: Session, list: readonly { readonly id: string; readonly type: string; readonly name: string; readonly activity?: { readonly tool: string; readonly target: string; readonly note?: string } | null; readonly since?: number }[]): void {
     const now = this.o.now();
     const listed = new Set(list.map((a) => a.id));
     let changed = false;
     for (const id of [...s.subagents.keys()]) if (!listed.has(id)) { s.subagents.delete(id); changed = true; }
     for (const a of list) {
-      if (!a.id || s.subagents.has(a.id)) continue;
-      const name = a.name.replace(/\s+/g, " ").trim().slice(0, MAX_NAME);
-      s.subagents.set(a.id, { id: a.id, type: a.type || "agent", name: name || a.type || "agent", activity: null, since: now });
-      changed = true;
+      if (!a.id) continue;
+      const name = a.name.replace(/\s+/g, " ").trim().slice(0, MAX_NAME) || a.type || "agent";
+      const type = a.type || "agent";
+      const act = a.activity ?? null;
+      const had = s.subagents.get(a.id);
+      if (!had) {
+        s.subagents.set(a.id, { id: a.id, type, name, activity: act, since: a.since ?? now });
+        changed = true;
+      } else if (had.name !== name || had.type !== type || had.activity?.tool !== act?.tool || had.activity?.target !== act?.target || had.activity?.note !== act?.note) {
+        had.name = name;
+        had.type = type;
+        had.activity = act;
+        changed = true;
+      }
     }
     if (changed) this.doing(s);
+  }
+
+  private startSubagentPoll(s: Session): void {
+    if ((s.harness !== "codex" && s.harness !== "agy") || !this.opts.activeSubagents || s.subagentPoll) return;
+    const poll = () => {
+      if (!this.sessions.has(s.id) || s.mainStatus !== "working") { this.stopSubagentPoll(s); return; }
+      if (!s.agentSessionId) return;
+      try {
+        const list = this.opts.activeSubagents?.(s.harness, s.agentSessionId) ?? [];
+        this.subagentsAre(s, list);
+      } catch { /* disk busy */ }
+    };
+    poll();
+    s.subagentPoll = setInterval(poll, 1_500);
+    s.subagentPoll.unref();
+  }
+
+  private stopSubagentPoll(s: Session): void {
+    if (s.subagentPoll) { clearInterval(s.subagentPoll); s.subagentPoll = null; }
   }
 
   /** Clears sub-agents that are not currently waiting on a permission card or prompt; waiting background sub-agents

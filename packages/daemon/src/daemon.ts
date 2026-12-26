@@ -516,6 +516,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     stageSources: { tabsOf: (t) => terminalBrowserTabs({ ...(terminals ? { terminals } : {}), ...(profileBrowsers ? { profileBrowsers } : {}), ...(browser ? { browser } : {}) }, t) },
     ...(passwordTools ? { extra: passwordTools } : {}) });
   let seatRewind: SeatRewind | null = null;
+  let activeSubagentsOf: ((harness: TerminalHarness, sessionId: string) => readonly { readonly id: string; readonly type: string; readonly name: string; readonly activity: { readonly tool: string; readonly target: string; readonly note?: string } | null; readonly since: number }[]) | null = null;
   const terminalHost = cfg.terminals || overrides.terminalLauncher
     ? new TerminalHost({
       holdForDraft: () => roomSettings.get().holdForDraft,
@@ -585,6 +586,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       // Antigravity's turn that ended on an error: in its conversation's own file alone (sessions/agy.ts).
       // The latest error step, unless it is a turn you stopped (an `Interrupted` note of the record, not a failure).
       agyError: (conversation) => agyErrors(agyHome(), conversation, 1).find((e) => !e.cancelled) ?? null,
+      // Disk-inferred live sub-agents for harnesses without push subagent hooks (Codex, Antigravity; #5887).
+      activeSubagents: (harness, sessionId) => (activeSubagentsOf ? activeSubagentsOf(harness, sessionId) : []),
       // Antigravity under an API-key profile stuck on `Loading...` (user #2575): probe its relay once per turn.
       relayProbe: async ({ harness, profileId, baseUrl, signal, timeoutMs }) => {
         const agent = PROFILE_AGENTS.find((a) => a === harness);
@@ -714,7 +717,10 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     ownIds: () => oldSessions, ownFolders: () => (taskFolderRoot ? [taskFolderRoot()] : []),
     agentTitle: (harness, id) => sessionTitles.get(harness, id), customTitle: (harness, id) => sessionTitles.custom(harness, id), ranHere: (harness, id) => sessionTitles.ran(harness, id) || profiles.sessionProfile(harness, id) !== null, folders: () => sessionFolders.get(),
   }) : undefined;
-  if (sessions) saidTitle = (harness, id) => sessions.find(harness as SessionHarness, id)?.title || null;
+  if (sessions) {
+    saidTitle = (harness, id) => sessions.find(harness as SessionHarness, id)?.title || null;
+    activeSubagentsOf = (harness, id) => (harness === "codex" || harness === "agy" ? sessions.activeSubagents(harness, id) : []);
+  }
   const clashStore = new ClashStore(cfg.home);
   const clashPhone: Daemon["clashPhone"] = { reach: { port: null, lan: [], tailnet: [], problem: null }, changed: null };
   const clash = new ClashIntegration({ store: clashStore, reach: () => clashPhone.reach, phoneChanged: (on) => clashPhone.changed?.(on), source: new ClashSources(cfg.home, undefined, undefined, undefined, () => clashStore.settings().autoUpdateHours), base: () => `http://127.0.0.1:${localPort}`,
