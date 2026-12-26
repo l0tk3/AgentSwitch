@@ -307,7 +307,7 @@ export class DispatchDesk {
         terminal = { id: seat.terminal, status, model: str(t.modelNow) || str(t.model) || null };
         if (status === "exited" && exitCode !== null && exitCode !== 0 && this.settings().on && !this.replacing && this.lastAttempt?.terminalId === seat.terminal) {
           const rapidExit = this.lastAttempt.crashed || this.livedMs(t, this.lastAttempt.at) < FRESH_CRASH_WINDOW_MS;
-          if (this.lastAttempt.kind === "resume" && rapidExit && !this.busy) {
+          if (this.lastAttempt.kind === "resume" && rapidExit && !this.busy && !this.problem) {
             void this.ensure().catch(() => { /* said in status */ });
           } else if (this.lastAttempt.kind === "fresh" && rapidExit) {
             this.lastAttempt.crashed = true;
@@ -428,6 +428,10 @@ export class DispatchDesk {
         res = await this.o.ask("POST", "/terminals", base);
       } else {
         res = await this.o.ask("POST", "/terminals/resume", { harness: s.agent, cwd: this.folder(), mode: s.mode, agentSessionId: seat!.session, ...(s.profile ? { profile: s.profile } : {}) });
+        if (res.status === 409 && obj(res.body).contextTransferRequired) {
+          canResume = false;
+          res = await this.o.ask("POST", "/terminals", base);
+        }
       }
     }
     const t = obj(obj(res.body).terminal);

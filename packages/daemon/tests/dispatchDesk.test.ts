@@ -833,12 +833,23 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     const asked: { method: string; path: string; body?: unknown }[] = [];
     let seq = 0;
     let rejectNextResumeWith409 = false;
+    let failFreshStartCount = 0;
+    let rejectModelResumeThen409 = false;
     const ask: Ask = async (method, path, body) => {
       asked.push({ method, path, ...(body === undefined ? {} : { body }) });
       const id = decodeURIComponent(path.split("/")[2] ?? "");
+      if (method === "POST" && path === "/terminals/resume" && rejectModelResumeThen409) {
+        if ((body as { model?: string } | undefined)?.model) return { status: 400, body: { error: "bad model" } };
+        rejectModelResumeThen409 = false;
+        return { status: 409, body: { error: "跨 Profile 继续会传递旧上下文，请确认后重试。", contextTransferRequired: true } };
+      }
       if (method === "POST" && path === "/terminals/resume" && rejectNextResumeWith409) {
         rejectNextResumeWith409 = false;
         return { status: 409, body: { error: "跨 Profile 继续会传递旧上下文，请确认后重试。", contextTransferRequired: true } };
+      }
+      if (method === "POST" && path === "/terminals" && failFreshStartCount > 0) {
+        failFreshStartCount--;
+        return { status: 400, body: { error: "no such profile" } };
       }
       if (method === "POST" && (path === "/terminals" || path === "/terminals/resume")) {
         const b = body as { harness: string; agentSessionId?: string };
@@ -977,5 +988,46 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     const retried = await desk.apply({ ...desk.settings(), on: true, profile: "default" });
     expect(retried.problem).toBeNull();
     expect(retried.terminal).toMatchObject({ id: "t10", status: "idle" });
+
+    // 7. `status()` does not storm `POST /terminals` on repeated 3s polls when auto-recovery from a failed `--resume` returns >=300 (#5973).
+    rooms.note(roomId, "dispatch", { id: "storm-sess-10", cwd: s1.folder });
+    existingSessions.add("claude-code:storm-sess-10");
+    sessionProfiles.set("claude-code:storm-sess-10", null);
+    terminals.get("t10")!.status = "exited";
+    terminals.get("t10")!.exitCode = 0;
+    terminals.get("t10")!.statusSince = clock + 10_000;
+    clock += 15_000;
+    await desk.ensure(); // resumes t11
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t11");
+    terminals.get("t11")!.status = "exited";
+    terminals.get("t11")!.exitCode = 1;
+    terminals.get("t11")!.statusSince = clock + 1500;
+    clock += 2000;
+    failFreshStartCount = 5;
+    await desk.status();
+    await new Promise((r) => setTimeout(r, 20));
+    const afterFirstFail = await desk.status();
+    expect(afterFirstFail.problem).toContain("no such profile");
+    const postCountAfterFail = asked.filter((a) => a.method === "POST").length;
+    await desk.status();
+    await desk.status();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(asked.filter((a) => a.method === "POST").length).toBe(postCountAfterFail);
+
+    // 8. Model-less retry of `/terminals/resume` returning 409 contextTransferRequired also falls back cleanly to fresh (#5973).
+    failFreshStartCount = 0;
+    const recovered = await desk.apply({ ...desk.settings(), on: true, model: "opus" }); // fresh t12
+    expect(recovered.terminal?.id).toBe("t12");
+    rooms.note(roomId, "dispatch", { id: "retry409-sess-12", cwd: s1.folder });
+    existingSessions.add("claude-code:retry409-sess-12");
+    sessionProfiles.set("claude-code:retry409-sess-12", null);
+    terminals.get("t12")!.status = "exited";
+    terminals.get("t12")!.exitCode = 0;
+    terminals.get("t12")!.statusSince = clock + 10_000;
+    clock += 15_000;
+    rejectModelResumeThen409 = true;
+    await desk.ensure();
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t13");
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.session).toBeUndefined();
   });
 });
