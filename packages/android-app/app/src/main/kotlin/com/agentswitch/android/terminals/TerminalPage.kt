@@ -367,7 +367,13 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
         record.refresh(model.api)
         refreshSubagents()
         while (true) {
-            delay(if (page.recordRev == null) (if (page.status == TerminalStatus.Working || runningSubagents.isNotEmpty()) 3_000 else 10_000) else 20_000)
+            delay(
+                when {
+                    runningSubagents.isNotEmpty() -> 3_000L
+                    page.recordRev == null -> if (page.status == TerminalStatus.Working) 3_000L else 10_000L
+                    else -> 20_000L
+                },
+            )
             record.refresh(model.api)
             refreshSubagents()
         }

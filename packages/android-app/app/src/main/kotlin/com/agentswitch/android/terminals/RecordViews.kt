@@ -400,9 +400,9 @@ private fun StepRow(
     val customLoader = LocalStepLoader.current
     val classic = LocalLook.current.isClassic
     val isFile = step.kind in listOf(RecordStep.Kind.Read, RecordStep.Kind.Edit, RecordStep.Kind.Write, RecordStep.Kind.List)
-    // A command opens into itself whole, a step that brought pictures back into them (2026-10-07, user: 这种readpng
-    // 能不能展开后看到真的png内容呢).
-    val opens = (step.kind == RecordStep.Kind.Run || step.images > 0) && (source != null || customLoader != null)
+    // A command opens into itself whole (including via a sub-agent's customLoader), while a step that brought pictures
+    // back only opens when a real session picture source exists (never fetching parent-session images for a sub-agent).
+    val opens = (step.kind == RecordStep.Kind.Run && (source != null || customLoader != null)) || (step.images > 0 && source != null)
     val isCommand = step.kind == RecordStep.Kind.Run
     var whole by remember(work, index) { mutableStateOf(demoOpen && opens && (step.note != null || step.images > 0)) }
     var detail by remember(work, index) { mutableStateOf<RecordStepDetail?>(null) }

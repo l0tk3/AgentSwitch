@@ -511,7 +511,7 @@ fun SubagentSheetOverlay(
                             changes = if (canShowChanges) ({
                                 nav.present("changes") { ChangesSheet(harness = harness, session = sessionId, work = item.id, subagentId = activeId) }
                             }) else null,
-                            pictures = RecordPictureSource(harness, sessionId),
+                            pictures = null,
                             isHistorical = true,
                             subagents = nestedChildren,
                             onOpenSubagent = { childId -> activeId = childId },

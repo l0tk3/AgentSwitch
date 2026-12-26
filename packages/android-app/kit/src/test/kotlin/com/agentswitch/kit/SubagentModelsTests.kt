@@ -236,6 +236,26 @@ class SubagentModelsTests {
     }
 
     @Test
+    fun topLevelSiblingsStayUnifiedWhenDaemonSetsRootSessionIdAndLiveMergesNullParent() {
+        // Daemon sets parentId = rootSessionId for top-level sub-agents, while live SSE sub-agents have parentId = null.
+        val polled = listOf(
+            SubagentSummary(id = "sub-1", parentId = "root-session-42", name = "Researcher"),
+            SubagentSummary(id = "sub-2", parentId = "root-session-42", name = "Auditor"),
+            SubagentSummary(id = "sub-2a", parentId = "sub-2", name = "Nested Check"),
+        )
+        val live = listOf(
+            TerminalSubagent(id = "sub-3", type = "general-purpose", name = "Runner", doing = "Running tests"),
+        )
+        val merged = SubagentDisplay.mergeLive(polled, live)
+        assertEquals(listOf("sub-1", "sub-2", "sub-3"), SubagentDisplay.topLevel(merged).map { it.id })
+        assertEquals(listOf("sub-1", "sub-2", "sub-3"), SubagentDisplay.siblingsOf("sub-1", merged).map { it.id })
+        assertEquals(listOf("sub-1", "sub-2", "sub-3"), SubagentDisplay.siblingsOf("sub-3", merged).map { it.id })
+        assertEquals(listOf("sub-2a"), SubagentDisplay.siblingsOf("sub-2a", merged).map { it.id })
+        assertEquals(listOf("sub-1"), SubagentDisplay.breadcrumbFor("sub-1", merged).map { it.id })
+        assertEquals(listOf("sub-2", "sub-2a"), SubagentDisplay.breadcrumbFor("sub-2a", merged).map { it.id })
+    }
+
+    @Test
     fun formatsDurationsAndMetaLine() {
         assertEquals("18s", SubagentDisplay.formatDuration(18))
         assertEquals("2m", SubagentDisplay.formatDuration(120))

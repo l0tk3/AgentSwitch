@@ -245,10 +245,17 @@ object SubagentDisplay {
         return null
     }
 
-    /** Siblings sharing the same `parentId` as [targetId], in list order. */
+    /**
+     * Siblings sharing the same effective parent as [targetId], in list order.
+     * Any `parentId` not present in [all] (such as Daemon's `rootSessionId` on top-level sub-agents) is normalized to
+     * top-level (`null`) so polled top-level sub-agents and live-merged SSE sub-agents always stay in one sibling bar.
+     */
     fun siblingsOf(targetId: String, all: List<SubagentSummary>): List<SubagentSummary> {
         val target = all.firstOrNull { it.id == targetId } ?: return emptyList()
-        return all.filter { it.parentId == target.parentId }
+        val ids = all.mapTo(HashSet()) { it.id }
+        fun effectiveParent(s: SubagentSummary): String? = s.parentId?.takeIf { it in ids }
+        val want = effectiveParent(target)
+        return all.filter { effectiveParent(it) == want }
     }
 
     /** Direct nested children of [parentId]. */
