@@ -13,6 +13,9 @@ struct RecordSource {
     var subagentId: String? = nil
     let client: () -> DaemonClient
 
+    /// Subagent records have no daemon image routes; only parent session records fetch pictures (`#5946`).
+    var supportsPictures: Bool { subagentId == nil }
+
     private var scope: String {
         subagentId.map { "\(harness)/\(session)/sub/\($0)" } ?? "\(harness)/\(session)"
     }
@@ -25,6 +28,7 @@ struct RecordSource {
 
     @MainActor
     func picture(_ item: String, step: Int?, _ n: Int) async throws -> Data {
+        guard supportsPictures else { throw DaemonError.notSupported("subagent pictures are not supported") }
         let client = client(), harness = harness, session = session
         if let step { return try await client.sessionStepImage(harness: harness, id: session, work: item, n: step, k: n) }
         return try await client.sessionImage(harness: harness, id: session, item: item, n: n)

@@ -395,7 +395,7 @@ struct RecordRow: View {
                 }
                 if !item.text.isEmpty { UserBox(text: item.text, faded: item.queued).help(item.queued ? "" : TerminalListText.age(since: item.at, classic: look.isClassic)) }
                 if item.images > 0 {
-                    if let source { RecordPictures(source: source, item: item.id, count: item.images) }
+                    if let source, source.supportsPictures { RecordPictures(source: source, item: item.id, count: item.images) }
                     else { Text(item.images == 1 ? "1 image" : "\(item.images) images").mono(Look.size(10.5, look)).foregroundStyle(Look.ink2) }
                 }
             }
@@ -515,15 +515,6 @@ struct RecordRow: View {
             return SubagentInlineRow(step: step) { onOpenSubagent(sid) }
         }
         return nil
-    }
-
-    @ViewBuilder
-    private func subagentStepRow(_ step: RecordStep) -> some View {
-        if let row = clickableSubagentStep(step) {
-            row
-        } else {
-            RecordStepLine(step: step, verbose: verbose, source: source, work: item.id, index: 0, opened: false, own: own)
-        }
     }
 }
 

@@ -130,6 +130,89 @@ final class SubagentViewerTests: XCTestCase {
         XCTAssertNil(model.focused?.record.openSubagentId)
     }
 
+    func testSubagentRecordSourceDisablesPictureFetchingAndNeverQueriesParentSessionImages() async throws {
+        actor CountingTransport: HTTPTransport {
+            private(set) var paths: [String] = []
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                paths.append(request.url?.path ?? "")
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+
+        let transport = CountingTransport()
+        let client = DaemonClient(port: 4711, transport: transport)
+        let parentSource = RecordSource(harness: "claude-code", session: "sess-parent", subagentId: nil, client: { client })
+        let subSource = RecordSource(harness: "claude-code", session: "sess-parent", subagentId: "sub-1", client: { client })
+
+        XCTAssertTrue(parentSource.supportsPictures)
+        XCTAssertFalse(subSource.supportsPictures)
+
+        do {
+            _ = try await subSource.picture("10", step: nil, 0)
+            XCTFail("Expected DaemonError.notSupported for subagent message image")
+        } catch DaemonError.notSupported(_) {
+            // Expected
+        }
+
+        do {
+            _ = try await subSource.picture("20", step: 0, 0)
+            XCTFail("Expected DaemonError.notSupported for subagent step image")
+        } catch DaemonError.notSupported(_) {
+            // Expected
+        }
+
+        // Render both a subagent user item with images and an opened work step with images — zero image requests allowed.
+        let imageUserItem = RecordItem(id: "u-img", kind: .user, at: 1000, text: "Check screenshot", images: 2)
+        let imageWorkItem = RecordItem(
+            id: "w-img",
+            kind: .work,
+            at: 2000,
+            seconds: 3,
+            steps: [
+                RecordStep(kind: .read, text: "screenshot.png", images: 1),
+                RecordStep(kind: .run, text: "echo ok", images: 1),
+            ]
+        )
+        let view = VStack(alignment: .leading, spacing: 10) {
+            RecordRow(
+                item: imageUserItem,
+                verbose: true,
+                running: false,
+                isLatestUnrecoveredError: false,
+                retrying: false,
+                onRetry: nil,
+                source: subSource,
+                own: {},
+                showFile: { _ in },
+                showChanges: {}
+            )
+            RecordRow(
+                item: imageWorkItem,
+                verbose: true,
+                running: false,
+                isLatestUnrecoveredError: false,
+                retrying: false,
+                onRetry: nil,
+                source: subSource,
+                own: {},
+                showFile: { _ in },
+                showChanges: {}
+            )
+        }
+        .environment(\.interfaceLook, .classic)
+
+        let (window, hosting) = host(view, appearance: .aqua, size: NSSize(width: 600, height: 320))
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        let requestedPaths = await transport.paths
+        XCTAssertTrue(
+            requestedPaths.filter { $0.contains("/images/") }.isEmpty,
+            "Subagent record views must never query parent session image routes: \(requestedPaths)"
+        )
+    }
+
     // MARK: - Real Component UI Render & Visual Snapshot Verification
 
     private func host<V: View>(_ view: V, appearance: NSAppearance.Name, size: NSSize) -> (NSWindow, NSView) {

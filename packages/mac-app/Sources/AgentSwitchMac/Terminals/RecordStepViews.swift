@@ -52,7 +52,10 @@ struct RecordStepLine: View {
 
     /// A command opens into itself whole, a step that brought pictures back into them (2026-10-07, user: 这种readpng
     /// 能不能展开后看到真的png内容呢); the other steps say all there is on their line.
-    private var opens: Bool { (step.kind == .run || step.images > 0) && source != nil }
+    private var opens: Bool {
+        guard let source else { return false }
+        return step.kind == .run || (step.images > 0 && source.supportsPictures)
+    }
     private var opensSubagent: Bool { step.kind == .agent && onOpenSubagent != nil }
     private var isCommand: Bool { step.kind == .run }
     /// Asked again once it has printed (a command still running has not).
@@ -74,7 +77,7 @@ struct RecordStepLine: View {
                     if let out = detail?.out ?? step.out, !out.isEmpty { output(out, lines: nil) }
                     if detail?.clipped == true { Text("很长：只有命令的开头和输出的末尾。").font(.system(size: Look.size(11, look))).foregroundStyle(Look.faint) }
                 }
-                if step.images > 0, let source { RecordPictures(source: source, item: work, count: step.images, step: index, height: 150).padding(.top, 2) }
+                if step.images > 0, let source, source.supportsPictures { RecordPictures(source: source, item: work, count: step.images, step: index, height: 150).padding(.top, 2) }
             } else {
                 // Under what it is for, the command itself on a line.
                 if step.note != nil, step.kind == .run {

@@ -640,7 +640,7 @@ struct SubagentViewerModal: View {
                     emptyTranscript
                 } else {
                     ForEach(Array(viewer.items.enumerated()), id: \.element.id) { index, item in
-                        if index == 0, item.kind == .user, !item.text.isEmpty {
+                        if index == 0, !viewer.more, item.kind == .user, !item.text.isEmpty {
                             taskPromptBlock(item.text)
                         } else {
                             RecordRow(
