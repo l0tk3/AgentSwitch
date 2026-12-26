@@ -495,6 +495,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   rooms.sweep();
   // The tasks of before, each a topic now (user #837).
   try { const given = rooms.giveTopics(); if (given) console.error(`rooms: ${given} task(s) given a topic of their own`); } catch (err) { console.error(`rooms: tasks not given topics: ${String(err)}`); }
+  // Historical task topics misattributed to `you` by pre-#5605 `giveTopics()` (#5892, #5898).
+  try { const healed = rooms.healMisattributedTaskTopics(); if (healed) console.error(`rooms: ${healed} misattributed task topic(s) restored to original author`); } catch (err) { console.error(`rooms: task topic heal failed: ${String(err)}`); }
   let roomSeat: SeatLookup = () => null;
   let roomSay: (terminal: string, text: string) => Promise<boolean> = async () => false;
   let roomSettle: (terminal: string) => boolean = () => false;

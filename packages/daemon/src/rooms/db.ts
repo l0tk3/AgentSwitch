@@ -421,6 +421,12 @@ export class RoomDb {
     if (!seqs.length) return new Map();
     return new Map((this.db.prepare(`SELECT seq, sender FROM messages WHERE room = ? AND seq IN (${seqs.map(() => "?").join(",")})`).all(room, ...seqs) as { seq: number; sender: string }[]).map((r) => [r.seq, r.sender]));
   }
+  /** Updates both the indexed `sender` column and `$.from` inside JSON `body` atomically (#5898). */
+  setSender(room: string, seq: number, sender: string): boolean {
+    const res = this.db.prepare("UPDATE messages SET sender = ?, body = json_set(body, '$.from', ?) WHERE room = ? AND seq = ? AND sender != ?")
+      .run(sender, sender, room, seq, sender);
+    return Number(res.changes) > 0;
+  }
 
   /** How many replies said in the room each of these begins a chain of (an answer to an answer counts for the first,
    *  user #1493). */

@@ -1384,6 +1384,55 @@ export class RoomStore {
     return this.list().reduce((n, room) => n + this.topicsFor(room.id), 0);
   }
 
+  /** Historical tasks backfilled by pre-#5605 `giveTopics()` when an agent's topic opening exceeded 800 chars, or when
+   *  its creator was muted or had left, were written with `from: "you"` even though `task.by` still records the real
+   *  agent seat (#5892, #5898). Repair those legacy root messages in-place without touching genuine user messages
+   *  (including user messages an agent later attached a task to via `trackTopic`). */
+  healMisattributedTaskTopics(): number {
+    return this.list().reduce((n, room) => n + this.healTaskTopicsFor(room.id), 0);
+  }
+
+  private healTaskTopicsFor(id: string): number {
+    const room = this.get(id);
+    const candidates = room.tasks.filter((t) => t.topic !== undefined && t.by !== YOU);
+    if (!candidates.length) return 0;
+    const rows = new Map(this.db.bodies(id, candidates.map((t) => t.topic!)).map((r) => [r.seq, r.body]));
+    let healed = 0;
+    let nextTopics: Room["topics"] | null = null;
+    let savedRoom: Room | null = null;
+    this.db.tx(() => {
+      for (const task of candidates) {
+        const seq = task.topic!;
+        const raw = rows.get(seq);
+        if (!raw) continue;
+        let msg: Message | null = null;
+        try { msg = messageFrom(JSON.parse(raw)); } catch { continue; }
+        // Strict legacy `giveTopics()` signature:
+        // - root message (`topic === undefined`), not deleted, never client-sent (`cid === undefined`)
+        // - attributed to `from: "you"` with `task === task.n`, `expects: "none"`, `to: []`
+        //   (`trackTopic` on a user's own message never sets `msg.task` or `expects: "none"`).
+        if (!msg || msg.deleted || msg.from !== YOU || msg.task !== task.n || msg.topic !== undefined || msg.cid !== undefined || msg.expects !== "none" || msg.to.length !== 0) continue;
+        const resolvedBy = handleIn(room, task.by);
+        const authorSeat = room.seats.find((s) => s.handle === resolvedBy && s.kind === "session");
+        if (!authorSeat) continue;
+        if (!this.db.setSender(id, seq, authorSeat.handle)) continue;
+        healed++;
+        // Legacy `giveTopics()` also called `closeTopic(room.id, root.seq, YOU, ...)` immediately for done tasks.
+        const state = (nextTopics ?? room.topics)[seq];
+        if (state?.closed && state.closed.by === YOU && Math.abs(state.closed.at - msg.at) <= 5_000) {
+          nextTopics = { ...(nextTopics ?? room.topics), [seq]: { ...state, closed: { ...state.closed, by: authorSeat.handle } } };
+        }
+      }
+      if (nextTopics) {
+        savedRoom = this.merged({ ...room, topics: nextTopics });
+        this.db.putRoom(id, JSON.stringify(savedRoom));
+      }
+    });
+    if (savedRoom) this.all().set(id, savedRoom);
+    if (healed > 0) this.rewriteLog(this.get(id));
+    return healed;
+  }
+
   private topicsFor(id: string): number {
     let given = 0;
     {

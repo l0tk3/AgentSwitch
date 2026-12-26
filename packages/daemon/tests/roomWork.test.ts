@@ -286,6 +286,78 @@ describe("the room's work: topics with a status (user #837; the task list of bef
     expect(() => again.post(room.id, { from: "ui", text: "still gone" })).toThrow(/已经离开房间/);
   });
 
+  it("heals historical pre-#5605 giveTopics() messages misattributed to You without touching real user messages (#5892, #5898)", async () => {
+    const { home, store, room, call } = made();
+    const longDetail = "前".repeat(900);
+
+    // 1. Genuine user message later tracked by an agent (`trackTopic`) — must NEVER be rewritten.
+    const userSent = await call("POST", `/rooms/${room.id}/messages`, { text: "请前端改一下代理切换" });
+    expect(userSent.status).toBe(201);
+    const userSeq: number = userSent.body.message.seq;
+    store.addTask(room.id, "api", { title: "代理切换", topic: userSeq });
+
+    // 2. Genuine user-created task — must NEVER be rewritten.
+    const userTask = store.addTask(room.id, "you", { title: "用户建的任务", detail: "由我本人发起" });
+
+    // 3. Simulate three pre-#5605 `giveTopics()` misattributed roots persisted in SQLite as `from: "you"`:
+    //    - T10: over-long task created by `api` (later renamed to `api-v2`)
+    //    - T11: done task created by departed `ui` (also auto-closed by `you` within the same second)
+    //    - T12: done task created by `api`, manually closed by `you` much later (> 5s after root)
+    store.rename(room.id, "you", "api", "api-v2");
+    store.unseat(room.id, "ui");
+    const baseAt = Date.now() - 60_000;
+    const before = store.get(room.id);
+    (store as any).save({
+      ...before,
+      lastTask: 12,
+      tasks: [
+        ...before.tasks,
+        { n: 10, title: "代理切换：主账号页与控制台统一前端入口", detail: longDetail, state: "todo", by: "api", createdAt: baseAt, updatedAt: baseAt },
+        { n: 11, title: "离座成员遗留任务", state: "done", note: "完成", by: "ui", createdAt: baseAt, updatedAt: baseAt },
+        { n: 12, title: "后来由用户手动关闭的任务", state: "done", note: "手动关", by: "api", createdAt: baseAt, updatedAt: baseAt },
+      ],
+    });
+    const m10 = store.post(room.id, { from: "you", text: `代理切换：主账号页与控制台统一前端入口\n\n${longDetail}`, expects: "none", task: 10, quiet: true, nobody: true });
+    const m11 = store.post(room.id, { from: "you", text: "离座成员遗留任务", expects: "none", task: 11, quiet: true, nobody: true });
+    const m12 = store.post(room.id, { from: "you", text: "后来由用户手动关闭的任务", expects: "none", task: 12, quiet: true, nobody: true });
+
+    const cur = store.get(room.id);
+    (store as any).save({
+      ...cur,
+      tasks: cur.tasks.map((t) => (t.n === 10 ? { ...t, topic: m10.seq } : t.n === 11 ? { ...t, topic: m11.seq } : t.n === 12 ? { ...t, topic: m12.seq } : t)),
+      topics: {
+        ...cur.topics,
+        [m11.seq]: { closed: { at: m11.at + 50, by: "you", text: "完成" } },
+        [m12.seq]: { closed: { at: m12.at + 30_000, by: "you", text: "手动关" } },
+      },
+    });
+
+    // Restart and run startup heal — must fix all 3 legacy roots and be idempotent on subsequent runs.
+    const again = new RoomStore(home);
+    expect(again.healMisattributedTaskTopics()).toBe(3);
+    expect(again.healMisattributedTaskTopics()).toBe(0);
+
+    const bySeq = new Map(again.messages(room.id).map((m) => [m.seq, m]));
+    expect(bySeq.get(userSeq)!.from).toBe("you");
+    expect(bySeq.get(userTask.topic!)!.from).toBe("you");
+    expect(bySeq.get(m10.seq)!.from).toBe("api-v2");
+    expect(bySeq.get(m11.seq)!.from).toBe("ui");
+    expect(bySeq.get(m12.seq)!.from).toBe("api-v2");
+
+    // Indexed `sender` column must also match (verified via `find({ from })`).
+    expect(again.find(room.id, { from: "api-v2" }, 20).messages.map((m) => m.seq)).toEqual(expect.arrayContaining([m10.seq, m12.seq]));
+    expect(again.find(room.id, { from: "ui" }, 20).messages.map((m) => m.seq)).toContain(m11.seq);
+    expect(again.find(room.id, { from: "you" }, 20).messages.map((m) => m.seq)).not.toEqual(expect.arrayContaining([m10.seq, m11.seq, m12.seq]));
+
+    // Auto-closed topic `closed.by` repaired; manually-closed topic `closed.by` preserved as `you`.
+    expect(again.get(room.id).topics[m11.seq]!.closed).toMatchObject({ by: "ui", text: "完成" });
+    expect(again.get(room.id).topics[m12.seq]!.closed).toMatchObject({ by: "you", text: "手动关" });
+
+    // Room markdown log rewritten with healed authors.
+    const log = readFileSync(join(again.folder(room.id), "_room", "log.md"), "utf8");
+    expect(log).toContain("api-v2");
+  });
+
   it("is the user's to change from the screens, survives a restart, and frees what a leaving member was doing", async () => {
     const { home, store, room, call, say } = made();
     const added = await call("POST", `/rooms/${room.id}/tasks`, { title: "Write the tests", owner: "api" });
