@@ -110,7 +110,7 @@ extension AppModel {
     /// What Grok says the newest version is, asked of Grok itself (Antigravity does not say).
     func checkAgentExtras(only id: String? = nil) async {
         guard !isDemo else { return }
-        let path = config.get().path, env = baseEnvironment
+        let path = config.get().path, env = SystemProxyEnvironment.merging(into: baseEnvironment)
         let targets = agentExtras.filter { $0.canCheck && $0.binary != nil && (id == nil || $0.id == id) && !agentExtraChecking.contains($0.id) }
         guard !targets.isEmpty else { return }
         for target in targets { agentExtraChecking.insert(target.id) }
@@ -159,9 +159,12 @@ extension AppModel {
     }
 
     /// The vendors' own installers and updaters, run with the PATH a terminal of the user's has — so each does what
-    /// it would do run there by hand, to the adding of its folder to the shell profile when the PATH lacks it.
+    /// it would do run there by hand, to the adding of its folder to the shell profile when the PATH lacks it — plus
+    /// macOS system proxy variables so Clash/system proxies work without polluting `ChildEnvironment.base` (`#5860`).
     var agentNative: AgentNative {
-        AgentNative(layout: agentLayout, environment: baseEnvironment.merging(["PATH": loginPath?.shell ?? config.get().path]) { _, new in new })
+        let env = SystemProxyEnvironment.merging(into: baseEnvironment)
+            .merging(["PATH": loginPath?.shell ?? config.get().path]) { _, new in new }
+        return AgentNative(layout: agentLayout, environment: env)
     }
 
     /// The agent's last operation, one file each (agents-v0 §6).
@@ -325,7 +328,7 @@ extension AppModel {
     /// live, logging output, and keeping a failure until dismissed. One at a time for each.
     func updateAgentExtra(_ extra: AgentExtra) {
         guard !isDemo, agentExtraTasks[extra.id] == nil else { return }
-        let path = config.get().path, env = baseEnvironment
+        let path = config.get().path, env = SystemProxyEnvironment.merging(into: baseEnvironment)
         agentExtraJobs[extra.id] = AgentExtraJob(id: extra.id, detail: extra.canCheck ? nil : "Checking for updates…")
         let gate = AgentProgressGate()
         let log = AgentLog(file: agentExtraLogFile(extra.id), title: "Update \(extra.title) \(extra.version ?? "")")
