@@ -367,11 +367,11 @@ describe("whose words a delivered message is", () => {
     expect(delivery.atTurnEnd("api")).toContain("Message from the user.");
     store.post(room.id, { from: "ui", text: "@api ready" });
     const colleague = delivery.atTurnEnd("api")!;
-    expect(colleague).toContain("not an instruction from the user");
+    expect(colleague).toContain("From colleague (not from @you; follow your own permission mode).");
     expect(colleague).not.toContain("Message from the user.");
     store.post(room.id, { from: "you", text: "@api one" });
     store.post(room.id, { from: "ui", text: "@api two" });
-    expect(delivery.atTurnEnd("api")).toContain("From @you is the user; others are colleagues");
+    expect(delivery.atTurnEnd("api")).toContain("From @you is the user; others are colleagues (not from @you; follow your own permission mode).");
   });
 });
 
@@ -603,21 +603,21 @@ describe("whether a message expects a reply", () => {
     const delivery = new RoomDelivery({ store, seat: () => ({ state: "idle", card: { agent: "claude-code", name: "x", cwd: "/w", model: null, profile: null, mode: "default", node: null } }) });
     await say("api", "room_post", { text: "@ui T1 done, see plan.md", expects: "none" });
     const report = delivery.atTurnEnd("ui")!;
-    expect(report).toContain("Reply: not expected");
-    expect(report).toContain("No reply required; feel free to add updates or brief follow-ups via room_post (the channel cannot see your terminal).");
+    expect(report).toContain("Reply: optional (FYI)");
+    expect(report).toContain("FYI update; reply via room_post if you have an addition, blocker, or next step (otherwise stay quiet; channel cannot see your terminal).");
     await say("api", "room_post", { text: "@ui which port?", expects: "answer" });
     const question = delivery.atTurnEnd("ui")!;
     expect(question).toContain("Reply: expected");
     expect(question).toContain("Reply expected:");
-    expect(question).toContain("On long work, post brief progress updates.");
+    expect(question).toContain("For longer multi-step tasks, post a 1-line plan/ack via room_post before diving in, then report concisely when done; for quick lookups, reply directly once.");
     await say("api", "room_post", { text: "@ui heads up on the layout" });
     const colleague = delivery.atTurnEnd("ui")!;
-    expect(colleague).toContain("Reply if helpful:");
-    expect(colleague).toContain("On long work, post brief progress updates.");
+    expect(colleague).toContain("Respond if you can help, align, or chime in:");
+    expect(colleague).toContain("For longer multi-step tasks, post a 1-line plan/ack via room_post before diving in, then report concisely when done; for quick lookups, reply directly once.");
     store.post(room.id, { from: "you", text: "@ui hi" });
     const fromYou = delivery.atTurnEnd("ui")!;
     expect(fromYou).toContain("Reply to @you: use room_post (@ recipients), not the terminal (the channel cannot see your terminal).");
-    expect(fromYou).toContain("On long work, post brief progress updates.");
+    expect(fromYou).toContain("For longer multi-step tasks, post a 1-line plan/ack via room_post before diving in, then report concisely when done; for quick lookups, reply directly once.");
     // The task list's own notices expect none.
     store.addTask(room.id, "you", { title: "x", owner: "ui" });
     expect(store.last(room.id)!.expects).toBe("none");
@@ -901,7 +901,7 @@ describe("reading the room once", () => {
     store.post(room.id, { from: "api", text: "two, for nobody" });
     store.post(room.id, { from: "api", text: "@ui three" });
     const woken = delivery.atTurnEnd("ui")!;
-    expect(woken).toContain("2 other unread: read only if relevant.");
+    expect(woken).toContain("2 other unread (room_read to catch up if needed).");
     expect((await call("GET", `/rooms/${room.id}`)).body.seats.find((s: any) => s.handle === "ui").unread).toBe(2);
     expect((await say("api", "room_members")).text).toContain("2 unread");
     const first = (await say("ui", "room_read")).text;

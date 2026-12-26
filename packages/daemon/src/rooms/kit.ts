@@ -51,7 +51,7 @@ const ROOM_ARG = { type: "string", description: "Room name or id; only if you si
 const TOOLS: readonly KitTool[] = [
   {
     name: "room_post",
-    description: `Post in a channel (user sees it too). @name or \`to\` wakes members; no @ wakes nobody. Max ${MAX_SESSION_TEXT} chars (longer → shared folder via room_info files). \`topic\` n: post in topic #n (\`also_room\`: main channel too). No credentials or private data.`,
+    description: `Post in a channel (user sees all posts, even without @you). @name or \`to\` wakes that agent; no @ wakes no agent. Max ${MAX_SESSION_TEXT} chars (longer → shared folder via room_info files). \`topic\` n: topic #n (\`also_room\`: main channel too). No credentials or private data.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -59,7 +59,7 @@ const TOOLS: readonly KitTool[] = [
         to: { type: "array", items: { type: "string" }, description: "Members to address besides @names." },
         files: { type: "array", items: { type: "string" }, description: "Absolute paths to point at." },
         reply_to: { type: "integer", description: "The #n this answers (its author gets it if you name nobody)." },
-        expects: { type: "string", enum: ["none", "answer"], description: "none: a report; answer: you need a reply." },
+        expects: { type: "string", enum: ["none", "answer"], description: "none: fyi/status (optional follow-up); answer: reply needed." },
         topic: { type: "integer" },
         also_room: { type: "boolean" },
         room: ROOM_ARG,

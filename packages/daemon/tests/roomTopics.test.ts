@@ -98,7 +98,7 @@ describe("topics (user #568: 类似飞书的 topic 机制)", () => {
     // A report in a topic is not taken for a question (review #1968).
     await kit.call("t2", "room_post", { text: "@lead 回调改好了", topic: 1, expects: "none" });
     await kit.call("t2", "room_post", { text: "@lead 明早发版" });
-    expect(delivery.atTurnEnd("t1")!).toContain("回调改好了 [in topic #1: no reply expected; only add via room_post { topic: 1 }]");
+    expect(delivery.atTurnEnd("t1")!).toContain("回调改好了 [in topic #1: FYI; follow up via room_post { topic: 1 } if needed]");
   });
 
   it("are read in their topic by a session, and the room's pages show their first message with how far they went", async () => {

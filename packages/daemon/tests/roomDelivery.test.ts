@@ -480,7 +480,7 @@ describe("quiet mentions & multi-channel isolation (#5424)", () => {
       store.update(alpha.id, { quiet: true });
       store.post(alpha.id, { from: "you", text: "@dev alpha quiet" });
       const a1 = delivery.atTurnEnd("t1")!;
-      expect(a1).toContain('Channel "Alpha" quiet mode ON:');
+      expect(a1).toContain('Channel "Alpha" quiet mode ON: still post normal updates via room_post');
       expect(store.get(alpha.id).seats.find((s) => s.handle === "dev")?.quietSeen).toBe(true);
 
       store.post(beta.id, { from: "you", text: "@dev beta normal" });
