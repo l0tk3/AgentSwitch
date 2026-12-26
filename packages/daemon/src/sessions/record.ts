@@ -286,16 +286,16 @@ function claudeStep(name: string, input: Json, cwd: string): Step {
 function claudeResult(step: Step, part: Json, result: unknown, cwd: string): void {
   const r = obj(result);
   const said = Array.isArray(part.content) ? part.content.map((p) => str(obj(p).text)).join("\n") : str(part.content);
+  if (step.kind === "agent") {
+    const aid = str(r.agentId) || str(r.agent_id) || /\bagentId:\s*([A-Za-z0-9_-]{6,80})\b/.exec(said)?.[1] || "";
+    if (aid) step.subagentId = aid;
+  }
   if (part.is_error === true) { step.failed = true; step.out = tail(typeof result === "string" ? result : said); return; }
+  if (step.kind === "agent") return;
   if (step.kind === "run") {
     const out = [str(r.stdout), str(r.stderr)].filter((s) => s.trim()).join("\n");
     if (out.trim()) { step.out = tail(out); step.printed = out; }
     if (r.interrupted === true) step.failed = true;
-    return;
-  }
-  if (step.kind === "agent") {
-    const aid = str(r.agentId) || str(r.agent_id) || /\bagentId:\s*([A-Za-z0-9_-]{6,80})\b/.exec(said)?.[1] || "";
-    if (aid) step.subagentId = aid;
     return;
   }
   if (step.kind !== "edit" && step.kind !== "write") return;

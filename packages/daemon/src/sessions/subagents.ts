@@ -43,8 +43,12 @@ export type ResolvedSubagent = {
 /** Safe sub-agent id token (never a path segment or traversal). */
 export const SUBAGENT_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const AGY_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** Disk-inferred live window for harnesses without push subagent hooks (Codex, Antigravity). */
+/** Disk-inferred live window when the parent terminal is idle/detached (25 s). */
 export const DISK_LIVE_MS = 25_000;
+/** Disk-inferred live window while the parent terminal is actively busy (15 min: long test/build tool calls). */
+export const BUSY_LIVE_MS = 15 * 60_000;
+/** Codex scan window for active-subagent polling: keeps multi-hour parent→nested-child chains intact. */
+export const CODEX_ACTIVE_SCAN_MS = 24 * 3600_000;
 const MAX_DEPTH = 8;
 const MAX_SUBAGENTS = 100;
 const SUMMARY_CHARS = 160;
@@ -259,6 +263,13 @@ function codexSubEntry(path: string, mtime: number, size: number, born: number):
             finished = true;
             break;
           }
+          // A newer turn began or produced items after any older `task_complete`: stop so old terminal markers never
+          // overwrite an active multi-turn sub-agent (#5928).
+          if (ev.type === "task_started" || ev.type === "item_completed") break;
+        }
+        if (l.type === "response_item") {
+          const pt = str(obj(l.payload).type);
+          if (pt === "message" || pt === "function_call" || pt === "custom_tool_call" || pt === "local_shell_call" || pt === "function_call_output") break;
         }
       }
 
@@ -360,7 +371,8 @@ export function codexSubagents(roots: readonly string[], rootId: string, cwd: st
         if (seen.has(c.id)) continue;
         seen.add(c.id);
         next.push(c.id);
-        const live = !c.finished && c.status !== "error" && (parentBusy || now - c.updatedAt < DISK_LIVE_MS) && now - c.updatedAt < DISK_LIVE_MS * 2;
+        const liveWindow = parentBusy ? BUSY_LIVE_MS : DISK_LIVE_MS;
+        const live = !c.finished && c.status !== "error" && now - c.updatedAt < liveWindow;
         out.push({
           path: c.path,
           cwd: c.cwd || cwd,
@@ -494,6 +506,8 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
     let activity: SubagentActivity | null = null;
     for (const l of last) {
       const t = str(l.type);
+      // A newer turn's prompt arrived after an earlier reply: never fall through to a prior turn's PLANNER_RESPONSE (#5928).
+      if (t === "USER_INPUT") break;
       if (t === "ERROR_MESSAGE" || (l.status === "ERROR" && str(l.error).trim())) {
         status = "error";
         finished = true;
@@ -526,7 +540,8 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
     const tailTime = last.map((l) => time(l.created_at)).find((t) => t > 0) || 0;
     const updatedAt = Math.round(Math.max(dbTime, stMtime, tailTime));
     const startedAt = Math.round(head.map((l) => time(l.created_at)).find((t) => t > 0) || stBorn || updatedAt);
-    const live = !finished && status !== "error" && (parentBusy || now - updatedAt < DISK_LIVE_MS) && now - updatedAt < DISK_LIVE_MS * 2;
+    const liveWindow = parentBusy ? BUSY_LIVE_MS : DISK_LIVE_MS;
+    const live = !finished && status !== "error" && now - updatedAt < liveWindow;
     const hint = hintFor(parentId, id);
     const name = clipName(hint?.role || str(r.title).trim() || hint?.prompt || firstPrompt || str(r.preview).trim(), id);
     const type = hint?.typeName || "subagent";
@@ -552,7 +567,7 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
 // 4. OpenCode (`opencode.db` `session_v2.parent_id`)
 // ---------------------------------------------------------------------------------------------------------------------
 
-export function openCodeSubagents(dbPath: string, rootId: string, cwd: string, now: number): ResolvedSubagent[] {
+export function openCodeSubagents(dbPath: string, rootId: string, cwd: string, now: number, parentBusy = false): ResolvedSubagent[] {
   if (!SUBAGENT_ID.test(rootId)) return [];
   return withDb(dbPath, [] as ResolvedSubagent[], (db) => {
     const columns = (db.prepare("PRAGMA table_info(session_v2)").all() as { name: string }[]).map((c) => c.name);
@@ -582,37 +597,42 @@ export function openCodeSubagents(dbPath: string, rootId: string, cwd: string, n
       frontier = next;
     }
 
-    const msgStmt = db.prepare("SELECT type, data FROM session_message WHERE session_id = ? AND type IN ('assistant', 'idle') ORDER BY seq DESC LIMIT 5");
+    const msgStmt = db.prepare("SELECT type, data FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant', 'idle') ORDER BY seq DESC LIMIT 5");
     const countStmt = db.prepare("SELECT COUNT(*) AS n FROM session_message WHERE session_id = ? AND type = 'assistant'");
     return rows.map((r) => {
       const id = String(r.id);
       const msgs = msgStmt.all(id) as { type: string; data: string }[];
       let status: SubagentStatus = "done";
       let summary = "";
+      // Only treat the sub-agent as finished when its newest message is `idle`; an older turn's `idle` must never
+      // overwrite a newly started multi-turn prompt/response (#5928).
+      const newest = msgs[0];
       let finished = false;
+      if (newest?.type === "idle") {
+        finished = true;
+        let data: Json = {};
+        try { data = obj(JSON.parse(newest.data)); } catch { /* malformed */ }
+        if (data.outcome === "failed") { status = "error"; summary = str(obj(data.error).message); }
+      }
       for (const m of msgs) {
+        if (summary) break;
+        if (m.type !== "assistant") continue;
         let data: Json = {};
         try { data = obj(JSON.parse(m.data)); } catch { /* malformed */ }
-        if (m.type === "idle") {
-          finished = true;
-          if (data.outcome === "failed") { status = "error"; summary = summary || str(obj(data.error).message); }
-          continue;
-        }
-        if (!summary && m.type === "assistant") {
-          const parts = Array.isArray(data.content) ? data.content.map(obj) : [];
-          const text = parts.filter((p) => p.type === "text").map((p) => str(p.text)).join(" ").trim();
-          if (text) summary = text;
-          else {
-            const tool = [...parts].reverse().find((p) => p.type === "tool" || p.type === "tool-call");
-            if (tool) summary = str(tool.tool) || str(tool.name);
-          }
+        const parts = Array.isArray(data.content) ? data.content.map(obj) : [];
+        const text = parts.filter((p) => p.type === "text").map((p) => str(p.text)).join(" ").trim();
+        if (text) summary = text;
+        else {
+          const tool = [...parts].reverse().find((p) => p.type === "tool" || p.type === "tool-call");
+          if (tool) summary = str(tool.tool) || str(tool.name);
         }
       }
       let model = "";
       try { model = str(obj(JSON.parse(str(r.model))).id); } catch { /* plain */ }
       const updatedAt = Math.round(Number(r.time_updated) || 0);
       const startedAt = Math.round(Number(r.time_created) || updatedAt);
-      const live = !finished && status !== "error" && now - updatedAt < DISK_LIVE_MS;
+      const liveWindow = parentBusy ? BUSY_LIVE_MS : DISK_LIVE_MS;
+      const live = !finished && status !== "error" && now - updatedAt < liveWindow;
       const steps = Number((countStmt.get(id) as { n?: number } | undefined)?.n) || 0;
       const finalStatus: SubagentStatus = live ? "running" : status;
       return {

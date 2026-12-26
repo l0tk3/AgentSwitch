@@ -17,7 +17,7 @@ import { openCodeMessages, openCodeSessions, type OpenCodeDelete } from "./openc
 import { piFacts, piMessages } from "./pi.js";
 import type { KeptPictures } from "./pictures.js";
 import { MAX_RECORD_LIMIT, readChanges, readImage, readRecord, readStep, readStepImage, recordFromMessages, type FileDiff, type RecordImage, type SessionRecord, type StepDetail } from "./record.js";
-import { agySubagents, claudeSubagents, codexSubagents, DISK_LIVE_MS, grokSubagents, openCodeSubagents, SUBAGENT_ID, type ResolvedSubagent, type SubagentActivity, type SubagentSummary } from "./subagents.js";
+import { agySubagents, claudeSubagents, CODEX_ACTIVE_SCAN_MS, codexSubagents, grokSubagents, openCodeSubagents, SUBAGENT_ID, type ResolvedSubagent, type SubagentActivity, type SubagentSummary } from "./subagents.js";
 import { ACTIVE_MS, MESSAGE_CHARS, oneLine, TITLE_CHARS, type SessionHarness, type SessionMessage, type SessionMode, type SessionSummary } from "./types.js";
 
 export type SessionSources = {
@@ -251,7 +251,7 @@ export class SessionMonitor {
    *  fed into `TerminalHost` so the sidebar tree and bottom live bar show them while busy (#5887). */
   activeSubagents(harness: SessionHarness, id: string): readonly { readonly id: string; readonly type: string; readonly name: string; readonly activity: SubagentActivity | null; readonly since: number }[] {
     if (harness !== "codex" && harness !== "agy") return [];
-    const resolved = this.resolveSubagents(harness, id, true, true, DISK_LIVE_MS * 3);
+    const resolved = this.resolveSubagents(harness, id, true, true, CODEX_ACTIVE_SCAN_MS);
     if (!resolved) return [];
     return resolved
       .filter((r) => r.info.status === "running")
@@ -301,7 +301,7 @@ export class SessionMonitor {
     if (harness === "claude-code") return path ? claudeSubagents(path, id, session.cwd) : [];
     if (harness === "codex") return codexSubagents(this.codexRoots(), id, session.cwd, now, parentBusy, codexMaxAgeMs);
     if (harness === "agy") return this.sources.agyHome ? agySubagents(this.sources.agyHome, id, session.cwd, now, parentBusy) : [];
-    if (harness === "opencode") return openCodeSubagents(this.sources.opencodeDb, id, session.cwd, now);
+    if (harness === "opencode") return openCodeSubagents(this.sources.opencodeDb, id, session.cwd, now, parentBusy);
     if (harness === "grok") return path ? grokSubagents(path, this.grokRoots(), id, session.cwd) : [];
     return [];
   }

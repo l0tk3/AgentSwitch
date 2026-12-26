@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -328,5 +328,112 @@ describe("subagents across all 5 harnesses (#5887)", () => {
     } finally {
       host.closeAll();
     }
+  });
+
+  it("handles multi-turn running subagents, long >50s tool calls under parentBusy, and failed Claude Agent subagentId (#5928)", () => {
+    const { project, claudeProjects, codexSessions, opencodeDb, agyHome, monitor } = makeFixture();
+    const nowMs = Date.now();
+    const threeMinAgoMs = nowMs - 3 * 60_000;
+    const twoHoursAgoMs = nowMs - 2 * 3600_000;
+    const nowIso = new Date(nowMs).toISOString();
+    const threeMinAgoIso = new Date(threeMinAgoMs).toISOString();
+    const twoHoursAgoIso = new Date(twoHoursAgoMs).toISOString();
+
+    // 1. Failed Claude Agent step (`is_error: true`) must still preserve `subagentId`.
+    const projDir = join(claudeProjects, "-work-project");
+    const claudeParent = "parent-claude-err";
+    const claudeFailSub = "afail1234567890ab";
+    writeJsonl(join(projDir, `${claudeParent}.jsonl`), [
+      { type: "user", cwd: project, timestamp: nowIso, message: { content: [{ type: "text", text: "Run failing subagent" }] } },
+      { type: "assistant", cwd: project, timestamp: nowIso, message: { model: "claude-opus-4-6", content: [{ type: "tool_use", id: "tu-err", name: "Agent", input: { description: "Failing Auditor" } }] } },
+      { type: "user", cwd: project, timestamp: nowIso, toolUseResult: { agentId: claudeFailSub }, message: { content: [{ type: "tool_result", tool_use_id: "tu-err", is_error: true, content: "Subagent crashed" }] } },
+    ]);
+    const claudeWork = monitor.record("claude-code", claudeParent)!.record.items.find((i) => i.type === "work")!;
+    if (claudeWork.type === "work") {
+      expect(claudeWork.steps[0]).toMatchObject({ kind: "agent", failed: true, subagentId: claudeFailSub });
+    }
+
+    // 2. Codex: (a) multi-turn child with prior `task_complete` followed by `task_started` stays `running`,
+    //           (b) long-running child untouched for 3 min stays `running` while `parentBusy` and drops to `done` when idle,
+    //           (c) nested grandchild whose parent child finished 2 h ago still appears in `activeSubagents`.
+    const dayDir = join(codexSessions, "2026", "12", "26");
+    const cxParent = "01b259ae-cb93-7193-aa29-735ff0eba37c";
+    const cxMulti = "01b2874a-ce7c-75e2-a5b2-40d7e5e3778f";
+    const cxOldParentChild = "01b2874a-ce7c-75e2-a5b2-40d7e5e37790";
+    const cxLongGrand = "01b2874a-ce7c-75e2-a5b2-40d7e5e37791";
+
+    writeJsonl(join(dayDir, `rollout-2026-12-26T14-00-00-${cxParent}.jsonl`), [
+      { timestamp: twoHoursAgoIso, type: "session_meta", payload: { id: cxParent, cwd: project } },
+      { timestamp: twoHoursAgoIso, type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Multi-turn Codex" }] } },
+    ]);
+    const multiPath = join(dayDir, `rollout-2026-12-26T16-00-01-${cxMulti}.jsonl`);
+    writeJsonl(multiPath, [
+      { timestamp: threeMinAgoIso, type: "session_meta", payload: { id: cxMulti, cwd: project, thread_source: "subagent", source: { subagent: { thread_spawn: { parent_thread_id: cxParent, depth: 1, agent_nickname: "Bohr" } } } } },
+      { timestamp: threeMinAgoIso, type: "event_msg", payload: { type: "task_complete" } },
+      { timestamp: threeMinAgoIso, type: "event_msg", payload: { type: "task_started" } },
+    ]);
+    utimesSync(multiPath, new Date(threeMinAgoMs), new Date(threeMinAgoMs));
+
+    const oldMidPath = join(dayDir, `rollout-2026-12-26T14-05-00-${cxOldParentChild}.jsonl`);
+    writeJsonl(oldMidPath, [
+      { timestamp: twoHoursAgoIso, type: "session_meta", payload: { id: cxOldParentChild, cwd: project, thread_source: "subagent", source: { subagent: { thread_spawn: { parent_thread_id: cxParent, depth: 1, agent_nickname: "Fermi" } } } } },
+      { timestamp: twoHoursAgoIso, type: "event_msg", payload: { type: "task_complete" } },
+    ]);
+    utimesSync(oldMidPath, new Date(twoHoursAgoMs), new Date(twoHoursAgoMs));
+
+    const grandPath = join(dayDir, `rollout-2026-12-26T16-00-02-${cxLongGrand}.jsonl`);
+    writeJsonl(grandPath, [
+      { timestamp: threeMinAgoIso, type: "session_meta", payload: { id: cxLongGrand, cwd: project, thread_source: "subagent", source: { subagent: { thread_spawn: { parent_thread_id: cxOldParentChild, depth: 2, agent_nickname: "Dirac" } } } } },
+      { timestamp: threeMinAgoIso, type: "response_item", payload: { type: "function_call", name: "shell", arguments: "{\"command\":\"swift build -c release\"}" } },
+    ]);
+    utimesSync(grandPath, new Date(threeMinAgoMs), new Date(threeMinAgoMs));
+
+    const cxBusy = monitor.subagents("codex", cxParent, false, true)!;
+    expect(new Map(cxBusy.map((s) => [s.id, s.status]))).toEqual(new Map([
+      [cxOldParentChild, "done"],
+      [cxMulti, "running"],
+      [cxLongGrand, "running"],
+    ]));
+    expect(monitor.activeSubagents("codex", cxParent).map((a) => a.id).sort()).toEqual([cxMulti, cxLongGrand].sort());
+    // When parent is idle, 3-minute-old unclosed child drops back to done (25s window).
+    const cxIdle = monitor.subagents("codex", cxParent, false, false)!;
+    expect(cxIdle.every((s) => s.status === "done")).toBe(true);
+
+    // 3. Antigravity: multi-turn child with earlier PLANNER_RESPONSE followed by new USER_INPUT + 3min wait under parentBusy stays `running`.
+    const agyParent = "29503583-4ef8-40be-a1b7-bb8184275d2b";
+    const agyChild = "5aef55f3-4cf2-4c50-9988-664c23f5c910";
+    const agyDb = new DatabaseSync(join(agyHome, "conversation_summaries.db"));
+    agyDb.exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT, workspace_uris TEXT, killed INTEGER)`);
+    agyDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, 0)").run(agyParent, "", "Agy Parent", "", nowIso, JSON.stringify([`file://${project}`]));
+    agyDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, 0)").run(agyChild, agyParent, "Agy Multi", "", threeMinAgoIso, JSON.stringify([`file://${project}`]));
+    agyDb.close();
+    writeFileSync(join(agyHome, "conversations", `${agyParent}.db`), "");
+    writeFileSync(join(agyHome, "conversations", `${agyChild}.db`), "");
+    const agyChildTranscript = join(agyHome, "brain", agyChild, ".system_generated", "logs", "transcript.jsonl");
+    writeJsonl(agyChildTranscript, [
+      { step_index: 1, type: "USER_INPUT", created_at: twoHoursAgoIso, content: "<USER_REQUEST>Turn 1</USER_REQUEST>" },
+      { step_index: 2, type: "PLANNER_RESPONSE", created_at: twoHoursAgoIso, content: "Turn 1 answer." },
+      { step_index: 3, type: "USER_INPUT", created_at: threeMinAgoIso, content: "<USER_REQUEST>Turn 2 long check</USER_REQUEST>" },
+    ]);
+    utimesSync(agyChildTranscript, new Date(threeMinAgoMs), new Date(threeMinAgoMs));
+
+    expect(monitor.subagents("agy", agyParent, false, true)![0]!.status).toBe("running");
+    expect(monitor.activeSubagents("agy", agyParent).map((a) => a.id)).toEqual([agyChild]);
+    expect(monitor.subagents("agy", agyParent, false, false)![0]!.status).toBe("done");
+
+    // 4. OpenCode: multi-turn child with old `idle` followed by new `user` stays `running` under parentBusy.
+    const ocDb = new DatabaseSync(opencodeDb);
+    ocDb.exec(`CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, agent TEXT, time_created INTEGER, time_updated INTEGER)`);
+    ocDb.exec(`CREATE TABLE IF NOT EXISTS session_message (session_id TEXT, seq INTEGER, type TEXT, data TEXT, time_created INTEGER)`);
+    ocDb.prepare("INSERT INTO session_v2 VALUES (?, NULL, ?, ?, ?, NULL, ?, ?)").run("ses_oc_p", project, "OC Main", "{}", twoHoursAgoMs, nowMs);
+    ocDb.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run("ses_oc_c", "ses_oc_p", project, "OC Multi", "{}", "explore", twoHoursAgoMs, threeMinAgoMs);
+    ocDb.prepare("INSERT INTO session_message VALUES (?, 1, 'user', ?, ?)").run("ses_oc_p", JSON.stringify({ text: "Main" }), twoHoursAgoMs);
+    ocDb.prepare("INSERT INTO session_message VALUES (?, 1, 'assistant', ?, ?)").run("ses_oc_c", JSON.stringify({ content: [{ type: "text", text: "Turn 1 done" }] }), twoHoursAgoMs);
+    ocDb.prepare("INSERT INTO session_message VALUES (?, 2, 'idle', ?, ?)").run("ses_oc_c", JSON.stringify({ outcome: "succeeded" }), twoHoursAgoMs);
+    ocDb.prepare("INSERT INTO session_message VALUES (?, 3, 'user', ?, ?)").run("ses_oc_c", JSON.stringify({ text: "Turn 2 follow-up" }), threeMinAgoMs);
+    ocDb.close();
+
+    expect(monitor.subagents("opencode", "ses_oc_p", false, true)![0]!.status).toBe("running");
+    expect(monitor.subagents("opencode", "ses_oc_p", false, false)![0]!.status).toBe("done");
   });
 });
