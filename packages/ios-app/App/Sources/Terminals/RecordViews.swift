@@ -22,13 +22,17 @@ struct RecordItemRow: View {
     var isRetrying = false
     /// Invokes `"continue"` retry when eligible (always `nil` in read-only transcripts).
     var onRetry: (() -> Void)? = nil
+    /// Discovered sub-agents for inline `.agent` timeline rows (`#5887`).
+    var subagents: [SubagentSummary] = []
+    /// Opens the Option A sub-agent viewer for a sub-agent id (`#5887`).
+    var onOpenSubagent: ((String) -> Void)? = nil
 
     var body: some View {
         switch item.kind {
         case .user where item.from != nil: PeerRow(item: item)
         case .user: UserRow(item: item, pictures: pictures)
         case .answer: AnswerRow(item: item)
-        case .work: WorkRow(item: item, verbose: verbose, running: running, changes: changes, source: pictures)
+        case .work: WorkRow(item: item, verbose: verbose, running: running, changes: changes, source: pictures, subagents: subagents, onOpenSubagent: onOpenSubagent)
         case .note:
             RecordNoteRow(item: item, isLatestUnrecovered: isLatestUnrecovered, isRetrying: isRetrying, onRetry: onRetry)
         }
@@ -114,11 +118,39 @@ private struct WorkRow: View {
     let changes: (() -> Void)?
     /// Where a step is read whole (absent before the session is known).
     let source: RecordPictureSource?
+    let subagents: [SubagentSummary]
+    let onOpenSubagent: ((String) -> Void)?
     @State private var open = false
+
+    private var linkedSubagents: [(offset: Int, summary: SubagentSummary)] {
+        guard onOpenSubagent != nil else { return [] }
+        var seenIds = Set<String>()
+        var out: [(offset: Int, summary: SubagentSummary)] = []
+        for (offset, step) in item.steps.enumerated() where step.kind == .agent {
+            if let matched = SubagentResolver.match(step: step, in: subagents) {
+                if seenIds.insert(matched.id).inserted { out.append((offset, matched)) }
+            } else if let subId = step.subagentId, !subId.isEmpty, seenIds.insert(subId).inserted {
+                let fallbackName = (step.note?.isEmpty == false ? step.note! : step.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = SubagentSummary(
+                    id: subId,
+                    parentId: source?.session ?? "",
+                    name: fallbackName.isEmpty ? subId : fallbackName,
+                    type: "subagent",
+                    status: step.failed ? .error : (running ? .running : .done)
+                )
+                out.append((offset, fallback))
+            }
+        }
+        return out
+    }
 
     var body: some View {
         // Each with its place among the run's steps: that is how one is asked for whole.
-        let steps = Array(item.steps.enumerated()).filter { verbose || $0.element.kind != .think }
+        let linked = linkedSubagents
+        let linkedOffsets = Set(linked.map(\.offset))
+        let steps = Array(item.steps.enumerated()).filter {
+            (verbose || $0.element.kind != .think) && !linkedOffsets.contains($0.offset)
+        }
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button { withAnimation(.snappy(duration: 0.2)) { open.toggle() } } label: {
@@ -137,6 +169,13 @@ private struct WorkRow: View {
                         .buttonStyle(.plain)
                         .disabled(changes == nil)
                         .accessibilityLabel("changes")
+                }
+            }
+            if !linked.isEmpty, let onOpenSubagent {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(linked, id: \.summary.id) { entry in
+                        SubagentTimelineRow(summary: entry.summary) { onOpenSubagent(entry.summary.id) }
+                    }
                 }
             }
             if open || verbose {
@@ -201,7 +240,11 @@ private struct StepRow: View {
                 #endif
                 return
             }
-            if let read = try? await api.sessionStep(harness: source.harness, id: source.session, work: work, n: index) { detail = read }
+            if let subId = source.subagentId {
+                if let read = try? await api.subagentStep(harness: source.harness, id: source.session, subId: subId, work: work, n: index) { detail = read }
+            } else if let read = try? await api.sessionStep(harness: source.harness, id: source.session, work: work, n: index) {
+                detail = read
+            }
         }
         #if DEBUG
         .onAppear { if opens, step.note != nil || step.images > 0, UserDefaults.standard.bool(forKey: "uiDemoOpenTools") { whole = true } }
@@ -317,24 +360,40 @@ struct NowLine: View {
     /// What it waits for before it tries its service again: said in place of the tool, with the countdown, in the
     /// waiting colour (user #943: 只看到它在转、不知道卡在网络重试).
     var retry: TerminalRetry? = nil
+    /// Opens Option A sub-agent viewer when tapping a running sub-agent row (`#5887`).
+    var onOpenSubagent: ((String) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let retry { retryRow(retry) } else { workRow }
             ForEach(subagents) { agent in
-                HStack(spacing: 7) {
-                    if look.isClassic {
-                        Image(systemName: RecordDisplay.symbol(.agent)).font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 20, alignment: .center)
-                    }
+                if let onOpenSubagent {
+                    SubagentTimelineRow(
+                        summary: SubagentSummary(
+                            id: agent.id,
+                            parentId: "",
+                            name: agent.name.isEmpty ? agent.type : agent.name,
+                            type: agent.type,
+                            status: .running,
+                            summary: agent.doing.isEmpty ? nil : agent.doing
+                        ),
+                        onOpen: { onOpenSubagent(agent.id) }
+                    )
+                } else {
                     HStack(spacing: 7) {
-                        Text(agent.name).mono(12, weight: .medium).lineLimit(1)
-                        Text(agent.doing).font(.caption.monospaced()).lineLimit(1)
+                        if look.isClassic {
+                            Image(systemName: RecordDisplay.symbol(.agent)).font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 20, alignment: .center)
+                        }
+                        HStack(spacing: 7) {
+                            Text(agent.name).mono(12, weight: .medium).lineLimit(1)
+                            Text(agent.doing).font(.caption.monospaced()).lineLimit(1)
+                        }
+                        .foregroundStyle(Theme.secondaryInk)
+                        .shimmer()
+                        Spacer(minLength: 0)
                     }
-                    .foregroundStyle(Theme.secondaryInk)
-                    .shimmer()
-                    Spacer(minLength: 0)
+                    .padding(.leading, 18)
                 }
-                .padding(.leading, 18)
             }
         }
     }
@@ -400,6 +459,8 @@ struct ChangesSheet: View {
     let session: String
     /// The run of work, or nil for the last turn.
     let work: String?
+    /// Optional sub-agent id when showing diffs for a sub-agent (`#5887`).
+    var subagentId: String? = nil
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.interfaceLook) private var look
@@ -443,7 +504,13 @@ struct ChangesSheet: View {
                 #endif
                 return
             }
-            do { files = try await api.sessionChanges(harness: harness, id: session, work: work) } catch { self.error = error.localizedDescription }
+            do {
+                if let subagentId {
+                    files = try await api.subagentChanges(harness: harness, id: session, subId: subagentId, work: work)
+                } else {
+                    files = try await api.sessionChanges(harness: harness, id: session, work: work)
+                }
+            } catch { self.error = error.localizedDescription }
         }
     }
 }
@@ -492,22 +559,28 @@ private struct FileDiffView: View {
     }
 }
 
-/// The agent's own task list, on one line above the reply box (`Tasks 2/4` and the one in progress); opened, the list.
+/// The agent's own task list, pinned quietly above the reply capsule (`Tasks 2/4 · ...`); opened, the list.
 struct TasksRow: View {
     let plan: [PlanEntry]
     @State private var open = false
     @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
 
     var body: some View {
+        let _ = paletteSignature
         if let line = RecordDisplay.plan(plan) {
             VStack(alignment: .leading, spacing: 6) {
                 Button { withAnimation(.snappy(duration: 0.2)) { open.toggle() } } label: {
                     HStack(spacing: 6) {
-                        LookGlyph.fold(open: open).foregroundStyle(.tertiary)
-                        Text("Tasks \(line.done)/\(line.total)").mono(12, weight: .semibold).foregroundStyle(Theme.ink)
-                        Text(line.now).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                        LookGlyph.fold(open: open).foregroundStyle(Theme.inkDim)
+                        Text("Tasks \(line.done)/\(line.total)").mono(12, weight: .semibold).foregroundStyle(Theme.ink).fixedSize()
+                        if !line.now.isEmpty {
+                            Text("·").mono(12).foregroundStyle(Theme.inkDim)
+                            Text(line.now).font(.footnote).foregroundStyle(Theme.secondaryInk).lineLimit(1)
+                        }
                         Spacer(minLength: 0)
                     }
+                    .padding(.vertical, 6)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -518,32 +591,33 @@ struct TasksRow: View {
                                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                                     mark(entry.state)
                                     Text(entry.text).font(.footnote)
-                                        .foregroundStyle(entry.state == .done ? .secondary : .primary)
-                                        .strikethrough(entry.state == .done, color: .secondary)
+                                        .foregroundStyle(entry.state == .done ? Theme.inkDim : Theme.ink)
+                                        .strikethrough(entry.state == .done, color: Theme.inkDim)
                                     Spacer(minLength: 0)
                                 }
                             }
                         }
                         .padding(.leading, 18)
+                        .padding(.bottom, 6)
                     }
                     .frame(maxHeight: 180)
                     .fixedSize(horizontal: false, vertical: plan.count <= 7)
                 }
             }
-            .padding(.horizontal, Theme.Space.l).padding(.vertical, 8)
+            .padding(.horizontal, Theme.Space.l + 4)
         }
     }
 
     @ViewBuilder private func mark(_ state: PlanEntry.State) -> some View {
         if look.isClassic {
             switch state {
-            case .done: Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(Theme.done)
+            case .done: Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(Theme.done.opacity(0.85))
             case .doing: Image(systemName: "circle.dotted.circle").font(.system(size: 13)).foregroundStyle(Theme.signal)
-            case .todo: Image(systemName: "circle").font(.system(size: 13)).foregroundStyle(.tertiary)
+            case .todo: Image(systemName: "circle").font(.system(size: 13)).foregroundStyle(Theme.inkDim)
             }
         } else {
             Text(state == .done ? "[x]" : state == .doing ? "[>]" : "[ ]").mono(12)
-                .foregroundStyle(state == .doing ? Theme.busy : state == .done ? Theme.done : Color.secondary)
+                .foregroundStyle(state == .doing ? Theme.busy : state == .done ? Theme.done : Theme.inkDim)
         }
     }
 }

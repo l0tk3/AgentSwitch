@@ -32,6 +32,10 @@ struct TerminalRecordView: View {
     let terminal: TerminalInfo
     let git: String?
     let verbose: Bool
+    /// Merged sub-agents (disk + live) for inline timeline rows (`#5887`).
+    var subagents: [SubagentSummary] = []
+    /// Opens Option A sub-agent viewer (`#5887`).
+    var onOpenSubagent: ((String) -> Void)? = nil
     /// To the program's own screen (a prompt it drew itself).
     let openTerminal: () -> Void
     @Environment(AppModel.self) private var model
@@ -98,7 +102,9 @@ struct TerminalRecordView: View {
                                       pictures: terminal.agentSessionId.map { RecordPictureSource(harness: terminal.harness, session: $0) },
                                       isLatestUnrecovered: item.id == latestErrorId,
                                       isRetrying: page.sending,
-                                      onRetry: canRetryError ? { Task { _ = await page.send("continue", sealed: false) } } : nil)
+                                      onRetry: canRetryError ? { Task { _ = await page.send("continue", sealed: false) } } : nil,
+                                      subagents: subagents,
+                                      onOpenSubagent: onOpenSubagent)
                     }
                     // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14).
                     if let writing = page.writing {
@@ -107,7 +113,7 @@ struct TerminalRecordView: View {
                             .accessibilityLabel(writing.thinking ? "Thinking" : "Writing")
                     }
                     if working && page.permissions.isEmpty {
-                        NowLine(activity: page.activity ?? terminal.activity, subagents: page.activityKnown ? page.subagents : terminal.subagents, since: page.activitySince, progress: page.progress, retry: page.retry)
+                        NowLine(activity: page.activity ?? terminal.activity, subagents: page.activityKnown ? page.subagents : terminal.subagents, since: page.activitySince, progress: page.progress, retry: page.retry, onOpenSubagent: onOpenSubagent)
                     }
                     ForEach(page.permissions) { p in
                         if p.isQuestion { TerminalQuestionCard(page: page, permission: p) } else { TerminalPermissionCard(page: page, permission: p) }

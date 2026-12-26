@@ -47,6 +47,42 @@ extension AgentSwitchAPI {
         }
     }
 
+    /// All sub-agents (direct and nested descendants, live + historical) of a session (`#5887`).
+    /// Returns `[]` on older daemons that predate the route (404).
+    public func sessionSubagents(harness: String, id: String) async throws -> [SubagentSummary] {
+        do {
+            return (try await get(["sessions", harness, id, "subagents"]) as SubagentList).subagents
+        } catch APIError.http(status: 404, message: _) {
+            return []
+        }
+    }
+
+    /// One sub-agent's Simple View record (`GET /sessions/:harness/:id/subagents/:subId/record`, `#5887`).
+    public func subagentRecord(harness: String, id: String, subId: String, limit: Int = 60, before: Int64? = nil) async throws -> SubagentRecord {
+        var query = [URLQueryItem(name: "limit", value: String(limit))]
+        if let before { query.append(URLQueryItem(name: "before", value: String(before))) }
+        return try await get(["sessions", harness, id, "subagents", subId, "record"], query: query)
+    }
+
+    /// One expanded step of a sub-agent's record (`#5887`); nil when unavailable (404).
+    public func subagentStep(harness: String, id: String, subId: String, work: String, n: Int) async throws -> RecordStepDetail? {
+        do {
+            return try await get(["sessions", harness, id, "subagents", subId, "steps", work, String(n)])
+        } catch APIError.http(status: 404, message: _) {
+            return nil
+        }
+    }
+
+    /// File diffs changed by a sub-agent (`#5887`); empty when unavailable (404).
+    public func subagentChanges(harness: String, id: String, subId: String, work: String? = nil) async throws -> [FileDiff] {
+        do {
+            return (try await get(["sessions", harness, id, "subagents", subId, "changes"],
+                                   query: work.map { [URLQueryItem(name: "work", value: $0)] } ?? []) as FileDiffList).files
+        } catch APIError.http(status: 404, message: _) {
+            return []
+        }
+    }
+
     /// Deletes a session's record on the Mac (terminal-v0 §5): refused while it is open anywhere (409); OpenCode's
     /// cannot be deleted there yet (400).
     public func deleteSession(harness: String, id: String) async throws {

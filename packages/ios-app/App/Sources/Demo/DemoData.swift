@@ -79,7 +79,7 @@ enum DemoData {
         // `simpledaybreak`: a Codex terminal with its Daybreak switch on (§5.8); `simpledaybreakclash`: on a model that
         // Codex lists without a Daybreak program.
         let clash = screen == "simpledaybreakclash", daybreak = screen == "simpledaybreak" || clash
-        let retry = screen == "simpleretry", busy = screen == "simplebusy" || retry || compact, prompt = screen == "simpleprompt",
+        let retry = screen == "simpleretry", busy = screen == "simplebusy" || retry || compact || screen == "simplesubagents" || screen == "simplesubagentssheet", prompt = screen == "simpleprompt",
             errorDemo = screen == "simpleerror" || screen == "simpleerrorrate" || screen == "simpleerrorauth" || screen == "simpleerrorpixel",
             idle = daybreak || errorDemo || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest"
         let five = ["low", "medium", "high", "xhigh", "max"]
@@ -91,8 +91,12 @@ enum DemoData {
                                          : TerminalPermission(id: "p1", tool: "Bash", summary: "Bash: swift test --filter TerminalTests")],
                          activity: compact ? TerminalActivity(tool: "Compact", target: "") : busy ? TerminalActivity(tool: "Bash", target: "swift build -c release", note: "Build the release app") : nil,
                          statusSince: busy ? ago(compact ? 65 : 41) : nil,
-                         subagents: prompt || idle || compact || retry ? [] : [TerminalSubagent(id: "s1", type: "code-reviewer", name: "审查改动", doing: "运行 git diff"),
-                                                   TerminalSubagent(id: "s2", type: "Explore", name: "查终端路由", doing: "读取 src/api/terminals.ts")],
+                         subagents: prompt || idle || compact || retry ? []
+                                    : (screen == "simplesubagents" || screen == "simplesubagentssheet")
+                                    ? [TerminalSubagent(id: "sub-api-auditor", type: "Explore", name: "API Auditor", doing: "Grep packages/daemon/src/api/sessions.ts"),
+                                       TerminalSubagent(id: "sub-ui-reviewer", type: "code-reviewer", name: "UI Reviewer", doing: "Read App/Sources/Terminals/TerminalPage.swift")]
+                                    : [TerminalSubagent(id: "s1", type: "code-reviewer", name: "审查改动", doing: "运行 git diff"),
+                                       TerminalSubagent(id: "s2", type: "Explore", name: "查终端路由", doing: "读取 src/api/terminals.ts")],
                          suggestion: screen == "simplesuggest" ? "跑一遍测试确认" : nil, daybreak: daybreak ? true : nil, sets: daybreak ? true : nil,
                          // `simplebusy`: the tokens its own screen counts, and a message sent a moment ago that it has not taken yet.
                          progress: screen == "simplebusy" ? TurnProgress(tokens: 3300) : nil,
@@ -275,6 +279,17 @@ enum DemoData {
                 RecordItem(id: "a5", kind: .user, at: ago(25), text: "Run the authenticated deployment check."),
                 RecordItem(id: "a6", kind: .note, at: ago(4), text: "API Error: 401 invalid_api_key — session credentials rejected by upstream gateway"),
             ]
+        } else if demo == "simplesubagents" || demo == "simplesubagentssheet" {
+            items = [
+                RecordItem(id: "sa1", kind: .user, at: ago(180), text: "Audit the auth middleware and review the new composer UI in parallel."),
+                RecordItem(id: "sa2", kind: .work, at: ago(160), seconds: 34, steps: [
+                    RecordStep(kind: .read, text: "packages/daemon/src/api/sessions.ts"),
+                    RecordStep(kind: .agent, text: "API Auditor", note: "Audit subagent route scoping and token checks", subagentId: "sub-api-auditor"),
+                    RecordStep(kind: .agent, text: "UI Reviewer", note: "Check composer spacing across Classic and Pixel", subagentId: "sub-ui-reviewer"),
+                    RecordStep(kind: .agent, text: "Test Runner", note: "Verify Kit unit tests", subagentId: "sub-test-runner"),
+                ]),
+                RecordItem(id: "sa3", kind: .answer, at: ago(40), text: "Dispatched parallel subagents for route security audit and UI spacing review. `Test Runner` has already completed; waiting on `API Auditor` and `UI Reviewer`."),
+            ]
         }
         // The first run of work alone, so a step opened on its picture is in view.
         if UserDefaults.standard.string(forKey: "uiDemoScreen") == "simplestep" { items = Array(items.prefix(3)) }
@@ -282,6 +297,96 @@ enum DemoData {
                              plan: [PlanEntry(text: "找出所有用到删除按钮的地方", state: .done), PlanEntry(text: "删除按钮标红", state: .done),
                                     PlanEntry(text: "重新构建", state: .doing), PlanEntry(text: "跑测试", state: .todo)],
                              usage: RecordUsage(model: daybreak ? codexModel : "claude-opus-5-5", used: 124_000, window: 200_000, effort: "medium"), mode: daybreak ? nil : "acceptEdits")
+    }
+
+    /// Demo sub-agents for `#5887` (`simplesubagents` / `simplesubagentssheet`).
+    static func sessionSubagents(harness: String, id: String) -> [SubagentSummary] {
+        let demo = UserDefaults.standard.string(forKey: "uiDemoScreen")
+        guard demo == "simplesubagents" || demo == "simplesubagentssheet" else { return [] }
+        return [
+            SubagentSummary(
+                id: "sub-api-auditor",
+                parentId: id,
+                name: "API Auditor",
+                type: "Explore",
+                status: .running,
+                startedAt: ago(24),
+                updatedAt: ago(1),
+                steps: 3,
+                summary: "Grep subagent route scoping in sessions.ts",
+                model: "claude-sonnet-4-6",
+                activity: TerminalActivity(tool: "Grep", target: "packages/daemon/src/api/sessions.ts")
+            ),
+            SubagentSummary(
+                id: "sub-ui-reviewer",
+                parentId: id,
+                name: "UI Reviewer",
+                type: "code-reviewer",
+                status: .running,
+                startedAt: ago(21),
+                updatedAt: ago(2),
+                steps: 2,
+                summary: "Read TerminalPage.swift composer layout",
+                model: "claude-sonnet-4-6",
+                activity: TerminalActivity(tool: "Read", target: "App/Sources/Terminals/TerminalPage.swift")
+            ),
+            SubagentSummary(
+                id: "sub-test-runner",
+                parentId: id,
+                name: "Test Runner",
+                type: "general-purpose",
+                status: .done,
+                startedAt: ago(95),
+                updatedAt: ago(48),
+                steps: 4,
+                summary: "All 755 Kit tests passed",
+                model: "claude-haiku-4-5"
+            ),
+        ]
+    }
+
+    static func subagentRecord(harness: String, id: String, subId: String) -> SubagentRecord? {
+        guard let summary = sessionSubagents(harness: harness, id: id).first(where: { $0.id == subId }) else { return nil }
+        switch subId {
+        case "sub-api-auditor":
+            return SubagentRecord(
+                subagent: summary,
+                items: [
+                    RecordItem(id: "1", kind: .user, at: ago(24), text: "Verify that `/sessions/:harness/:id/subagents/:subId/*` routes strictly validate descendant lineage and cannot resolve unrelated session IDs."),
+                    RecordItem(id: "2", kind: .work, at: ago(20), seconds: 18, steps: [
+                        RecordStep(kind: .read, text: "packages/daemon/src/api/sessions.ts"),
+                        RecordStep(kind: .search, text: "resolveSubagents"),
+                        RecordStep(kind: .read, text: "packages/daemon/src/remote/routes.ts"),
+                    ]),
+                    RecordItem(id: "3", kind: .answer, at: ago(5), text: "**Preliminary findings**\n- `SUBAGENT_ID` rejects path traversal and non-token characters.\n- `findSubagent` walks verified descendants of `parentId` up to `MAX_DEPTH = 8`.\n- Checking `remote/routes.ts` allowlist next."),
+                ],
+                rev: "demo-sub-1"
+            )
+        case "sub-ui-reviewer":
+            return SubagentRecord(
+                subagent: summary,
+                items: [
+                    RecordItem(id: "1", kind: .user, at: ago(21), text: "Review iOS Classic and Pixel composer capsule alignment, hairline weight, and Tasks/Subagents pinned bar spacing."),
+                    RecordItem(id: "2", kind: .work, at: ago(15), seconds: 12, steps: [
+                        RecordStep(kind: .read, text: "packages/ios-app/App/Sources/Terminals/TerminalPage.swift"),
+                        RecordStep(kind: .read, text: "packages/ios-app/App/Sources/Terminals/SubagentViews.swift"),
+                    ]),
+                ],
+                rev: "demo-sub-2"
+            )
+        default:
+            return SubagentRecord(
+                subagent: summary,
+                items: [
+                    RecordItem(id: "1", kind: .user, at: ago(95), text: "Run the AgentSwitchKit unit test suite and summarize failures."),
+                    RecordItem(id: "2", kind: .work, at: ago(90), seconds: 42, steps: [
+                        RecordStep(kind: .run, text: "cd packages/ios-app && swift test", note: "Run Kit unit tests", out: "Executed 755 tests, with 0 failures"),
+                    ]),
+                    RecordItem(id: "3", kind: .answer, at: ago(48), text: "All **755** tests in `AgentSwitchKitTests` passed with 0 failures."),
+                ],
+                rev: "demo-sub-3"
+            )
+        }
     }
 
     /// What a run of work changed (the simple view's Changes).

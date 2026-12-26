@@ -24,9 +24,11 @@ public struct RecordStep: Decodable, Sendable, Hashable {
     public let removed: Int?
     /// Pictures the step brought back (a picture file read, a screenshot taken): how many.
     public let images: Int
+    /// Linked sub-agent identifier when `kind == .agent` (daemon `#5887`; nil on older daemons or unmatched steps).
+    public let subagentId: String?
 
     public init(kind: Kind, text: String, tool: String? = nil, note: String? = nil, out: String? = nil, failed: Bool = false, added: Int? = nil, removed: Int? = nil,
-                images: Int = 0) {
+                images: Int = 0, subagentId: String? = nil) {
         self.images = max(0, images)
         self.kind = kind
         self.text = text
@@ -36,9 +38,10 @@ public struct RecordStep: Decodable, Sendable, Hashable {
         self.failed = failed
         self.added = added
         self.removed = removed
+        self.subagentId = subagentId.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    private enum CodingKeys: String, CodingKey { case kind, text, tool, note, out, failed, added, removed, images }
+    private enum CodingKeys: String, CodingKey { case kind, text, tool, note, out, failed, added, removed, images, subagentId }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -52,6 +55,7 @@ public struct RecordStep: Decodable, Sendable, Hashable {
         failed = (try? c.decodeIfPresent(Bool.self, forKey: .failed)) ?? false
         added = try? c.decodeIfPresent(Int.self, forKey: .added)
         removed = try? c.decodeIfPresent(Int.self, forKey: .removed)
+        subagentId = (try? c.decodeIfPresent(String.self, forKey: .subagentId)).flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -583,5 +587,155 @@ public struct RecordStepDetail: Decodable, Sendable, Hashable {
         self.out = out
         self.failed = failed
         self.clipped = clipped
+    }
+}
+
+// MARK: - Subagents (#5887)
+
+/// Lifecycle status of a sub-agent across Claude Code, Codex, Antigravity, OpenCode, and Grok.
+public enum SubagentStatus: String, Sendable, Hashable, Decodable {
+    case running, done, error
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = SubagentStatus(rawValue: raw) ?? .done
+    }
+
+    public var label: String {
+        switch self {
+        case .running: "Running"
+        case .done: "Done"
+        case .error: "Error"
+        }
+    }
+}
+
+/// Summary metadata of one sub-agent returned by `GET /sessions/:harness/:id/subagents`.
+public struct SubagentSummary: Decodable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let parentId: String
+    public let name: String
+    public let type: String
+    public let status: SubagentStatus
+    public let startedAt: Int64
+    public let updatedAt: Int64
+    public let steps: Int?
+    public let summary: String?
+    public let model: String?
+    public let activity: TerminalActivity?
+
+    public var isRunning: Bool { status == .running }
+
+    public init(id: String, parentId: String, name: String, type: String = "subagent", status: SubagentStatus = .done,
+                startedAt: Int64 = 0, updatedAt: Int64 = 0, steps: Int? = nil, summary: String? = nil,
+                model: String? = nil, activity: TerminalActivity? = nil) {
+        self.id = id
+        self.parentId = parentId
+        self.name = name
+        self.type = type
+        self.status = status
+        self.startedAt = startedAt
+        self.updatedAt = updatedAt
+        self.steps = steps
+        self.summary = summary.flatMap { $0.isEmpty ? nil : $0 }
+        self.model = model.flatMap { $0.isEmpty ? nil : $0 }
+        self.activity = activity
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, parentId, name, type, status, startedAt, updatedAt, steps, summary, model, activity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        parentId = (try? c.decodeIfPresent(String.self, forKey: .parentId)) ?? ""
+        let decodedType = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? "subagent"
+        type = decodedType.isEmpty ? "subagent" : decodedType
+        let decodedName = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        name = decodedName.isEmpty ? (type.isEmpty ? id : type) : decodedName
+        status = (try? c.decodeIfPresent(SubagentStatus.self, forKey: .status)) ?? .done
+        startedAt = Int64((try? c.decodeIfPresent(Double.self, forKey: .startedAt)) ?? 0)
+        updatedAt = Int64((try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? Double(startedAt))
+        steps = try? c.decodeIfPresent(Int.self, forKey: .steps)
+        summary = (try? c.decodeIfPresent(String.self, forKey: .summary)).flatMap { $0.isEmpty ? nil : $0 }
+        model = (try? c.decodeIfPresent(String.self, forKey: .model)).flatMap { $0.isEmpty ? nil : $0 }
+        activity = (try? c.decodeIfPresent(TerminalActivity.self, forKey: .activity)).flatMap { $0 }
+    }
+
+    /// Elapsed duration in seconds when timestamps are known.
+    public func durationSeconds(nowMs: Int64) -> Int? {
+        guard startedAt > 0 else { return nil }
+        let end = status == .running ? max(nowMs, startedAt) : max(updatedAt, startedAt)
+        return max(0, Int((end - startedAt) / 1000))
+    }
+
+    /// Concise one-line description of current live activity or last summary.
+    public var activityLine: String? {
+        if let activity {
+            let word = ToolDisplay.word(activity.tool)
+            let detail = (activity.note?.isEmpty == false ? activity.note! : MessageDisplay.readable(activity.target))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return detail.isEmpty ? word : "\(word) \(detail)"
+        }
+        return summary
+    }
+}
+
+struct SubagentList: Decodable {
+    private struct Lossy<T: Decodable>: Decodable {
+        let value: T?
+        init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+    }
+    let subagents: [SubagentSummary]
+
+    private enum CodingKeys: String, CodingKey { case subagents }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        subagents = (try? c.decode([Lossy<SubagentSummary>].self, forKey: .subagents).compactMap(\.value)) ?? []
+    }
+}
+
+/// `GET /sessions/:harness/:id/subagents/:subId/record`.
+public struct SubagentRecord: Decodable, Sendable, Hashable {
+    public let subagent: SubagentSummary
+    public let items: [RecordItem]
+    public let more: Bool
+    public let cursor: Int64
+    public let rev: String
+    public let plan: [PlanEntry]
+    public let usage: RecordUsage?
+    public let mode: String?
+
+    public init(subagent: SubagentSummary, items: [RecordItem], more: Bool = false, cursor: Int64 = 0, rev: String = "",
+                plan: [PlanEntry] = [], usage: RecordUsage? = nil, mode: String? = nil) {
+        self.subagent = subagent
+        self.items = items
+        self.more = more
+        self.cursor = cursor
+        self.rev = rev
+        self.plan = plan
+        self.usage = usage
+        self.mode = mode
+    }
+
+    private enum CodingKeys: String, CodingKey { case subagent, items, more, cursor, rev, plan, usage, mode }
+
+    private struct Lossy<T: Decodable>: Decodable {
+        let value: T?
+        init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        subagent = try c.decode(SubagentSummary.self, forKey: .subagent)
+        items = (try? c.decode([Lossy<RecordItem>].self, forKey: .items).compactMap(\.value)) ?? []
+        more = (try? c.decode(Bool.self, forKey: .more)) ?? false
+        cursor = Int64((try? c.decode(Double.self, forKey: .cursor)) ?? 0)
+        rev = (try? c.decode(String.self, forKey: .rev)) ?? ""
+        plan = (try? c.decode([Lossy<PlanEntry>].self, forKey: .plan).compactMap(\.value)) ?? []
+        usage = try? c.decodeIfPresent(RecordUsage.self, forKey: .usage)
+        mode = try? c.decodeIfPresent(String.self, forKey: .mode)
     }
 }

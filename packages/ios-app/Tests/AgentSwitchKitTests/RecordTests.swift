@@ -634,4 +634,125 @@ final class RecordTests: XCTestCase {
         XCTAssertEqual(RecordDisplay.modelLabel("claude-sonnet-4-6", in: options), "Sonnet 4.6")
         XCTAssertNil(RecordDisplay.modelLabel(nil, in: options))
     }
+
+    /// #5887: subagent models, RecordStep.subagentId, SubagentResolver matching/merging/nesting, and API routes.
+    func testSubagentModelsResolverAndRoutes() async throws {
+        // 1) RecordStep.subagentId decoding (present, empty, omitted)
+        let stepsJson = #"[{"kind":"agent","text":"API Auditor","subagentId":"sub-1"},{"kind":"agent","text":"Other","subagentId":""},{"kind":"read","text":"a.swift"}]"#
+        let steps = try JSONDecoder().decode([RecordStep].self, from: Data(stepsJson.utf8))
+        XCTAssertEqual(steps.map(\.subagentId), ["sub-1", nil, nil])
+
+        // 2) SubagentSummary & SubagentRecord decoding (including live-only record without `session` and unknown status)
+        let recordJson = """
+        {
+          "subagent": {
+            "id": "sub-1",
+            "parentId": "root-sess",
+            "name": "API Auditor",
+            "type": "Explore",
+            "status": "running",
+            "startedAt": 10000,
+            "updatedAt": 22000,
+            "steps": 3,
+            "summary": "Grep auth.ts",
+            "model": "claude-sonnet-4-6",
+            "activity": {"tool": "Grep", "target": "src/auth.ts"}
+          },
+          "items": [
+            {"type": "user", "id": "1", "ts": 10000, "text": "Audit routes"},
+            {"type": "work", "id": "2", "ts": 12000, "secs": 5, "steps": [{"kind": "search", "text": "auth"}]}
+          ],
+          "more": false,
+          "cursor": 0,
+          "rev": "live-1",
+          "plan": [],
+          "usage": null,
+          "mode": null
+        }
+        """
+        let decoded = try JSONDecoder().decode(SubagentRecord.self, from: Data(recordJson.utf8))
+        XCTAssertEqual(decoded.subagent.id, "sub-1")
+        XCTAssertEqual(decoded.subagent.status, .running)
+        XCTAssertEqual(decoded.subagent.durationSeconds(nowMs: 34_000), 24)
+        XCTAssertEqual(decoded.subagent.activityLine, "Search src/auth.ts")
+        XCTAssertEqual(decoded.items.count, 2)
+
+        let unknownStatus = try JSONDecoder().decode(SubagentSummary.self, from: Data(#"{"id":"s2","parentId":"root","name":"","type":"worker","status":"future_state","startedAt":1000,"updatedAt":5000}"#.utf8))
+        XCTAssertEqual(unknownStatus.status, .done)
+        XCTAssertEqual(unknownStatus.name, "worker")
+        XCTAssertEqual(unknownStatus.durationSeconds(nowMs: 99_000), 4)
+
+        // 3) SubagentResolver matching, merging, siblings, nested breadcrumbs (+ cycle safety), and running banner
+        let rootSub1 = decoded.subagent
+        let rootSub2 = SubagentSummary(id: "sub-2", parentId: "root-sess", name: "UI Reviewer", type: "reviewer", status: .done, startedAt: 11_000, updatedAt: 19_000, steps: 2)
+        let grandChild = SubagentSummary(id: "sub-1a", parentId: "sub-1", name: "Token Checker", type: "Explore", status: .running, startedAt: 15_000, updatedAt: 16_000)
+        let all = [rootSub1, rootSub2, grandChild]
+
+        XCTAssertEqual(SubagentResolver.match(step: RecordStep(kind: .agent, text: "anything", subagentId: "sub-2"), in: all)?.id, "sub-2")
+        XCTAssertEqual(SubagentResolver.match(step: RecordStep(kind: .agent, text: "ui reviewer"), in: all)?.id, "sub-2")
+        XCTAssertNil(SubagentResolver.match(step: RecordStep(kind: .read, text: "UI Reviewer"), in: all))
+
+        let merged = SubagentResolver.merged(
+            disk: [rootSub2],
+            live: [TerminalSubagent(id: "sub-2", type: "reviewer", name: "UI Reviewer", doing: "Read View.swift"),
+                   TerminalSubagent(id: "sub-3", type: "Explore", name: "Fresh Agent", doing: "Grep foo")],
+            parentSessionId: "root-sess",
+            nowMs: 30_000
+        )
+        XCTAssertEqual(merged.map(\.id), ["sub-2", "sub-3"])
+        XCTAssertEqual(merged[0].status, .running)
+        XCTAssertEqual(merged[0].summary, "Read View.swift")
+        XCTAssertEqual(merged[1].parentId, "root-sess")
+
+        XCTAssertEqual(SubagentResolver.siblings(of: "sub-1", in: all, rootSessionId: "root-sess").map(\.id), ["sub-1", "sub-2"])
+        XCTAssertEqual(SubagentResolver.siblings(of: "sub-1a", in: all, rootSessionId: "root-sess").map(\.id), ["sub-1a"])
+        XCTAssertEqual(SubagentResolver.breadcrumbs(for: "sub-1a", in: all, rootSessionId: "root-sess").map(\.id), ["sub-1", "sub-1a"])
+        XCTAssertEqual(SubagentResolver.breadcrumbs(for: "sub-1", in: all, rootSessionId: "root-sess").map(\.id), ["sub-1"])
+
+        // Cycle protection in breadcrumbs
+        let cycA = SubagentSummary(id: "a", parentId: "b", name: "A")
+        let cycB = SubagentSummary(id: "b", parentId: "a", name: "B")
+        XCTAssertEqual(SubagentResolver.breadcrumbs(for: "a", in: [cycA, cycB], rootSessionId: "root").count, 2)
+
+        let banner = SubagentResolver.runningBanner(
+            live: [TerminalSubagent(id: "sub-live", type: "Explore", name: "Extra")],
+            all: all
+        )
+        XCTAssertEqual(banner?.count, 3)
+        XCTAssertEqual(banner?.title, "3 subagents running")
+        XCTAssertEqual(banner?.namesText, "API Auditor, Token Checker +1")
+        XCTAssertNil(SubagentResolver.runningBanner(live: [], all: [rootSub2]))
+
+        // 4) API routes + 404 compatibility for older daemons
+        let transport = FakeTransport { req, _ in
+            switch req.url?.path {
+            case "/sessions/claude-code/root-sess/subagents":
+                return (Data(#"{"subagents":[{"id":"sub-1","parentId":"root-sess","name":"API Auditor","type":"Explore","status":"done","startedAt":1000,"updatedAt":2000}]}"#.utf8), httpResponse(req.url))
+            case "/sessions/claude-code/root-sess/subagents/sub-1/record":
+                return (Data(recordJson.utf8), httpResponse(req.url))
+            case "/sessions/claude-code/root-sess/subagents/sub-1/steps/2/0":
+                return (Data(#"{"text":"rg auth","out":"match"}"#.utf8), httpResponse(req.url))
+            case "/sessions/claude-code/root-sess/subagents/sub-1/changes":
+                return (Data(#"{"files":[{"path":"a.ts","added":2,"removed":1,"hunks":[]}]}"#.utf8), httpResponse(req.url))
+            default:
+                return (json(["error": "not found"]), httpResponse(req.url, status: 404))
+            }
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4400, kind: .lan)), transport: transport, token: "tok")
+        let listed = try await api.sessionSubagents(harness: "claude-code", id: "root-sess")
+        XCTAssertEqual(listed.map(\.id), ["sub-1"])
+        let rec = try await api.subagentRecord(harness: "claude-code", id: "root-sess", subId: "sub-1", limit: 40, before: 999)
+        XCTAssertEqual(rec.subagent.id, "sub-1")
+        let stepDetail = try await api.subagentStep(harness: "claude-code", id: "root-sess", subId: "sub-1", work: "2", n: 0)
+        XCTAssertEqual(stepDetail?.text, "rg auth")
+        let diffs = try await api.subagentChanges(harness: "claude-code", id: "root-sess", subId: "sub-1", work: "2")
+        XCTAssertEqual(diffs.map(\.path), ["a.ts"])
+        // Older daemon 404 fallbacks
+        let oldList = try await api.sessionSubagents(harness: "claude-code", id: "missing")
+        XCTAssertTrue(oldList.isEmpty)
+        let oldStep = try await api.subagentStep(harness: "claude-code", id: "missing", subId: "sub-1", work: "2", n: 0)
+        XCTAssertNil(oldStep)
+        let oldDiffs = try await api.subagentChanges(harness: "claude-code", id: "missing", subId: "sub-1")
+        XCTAssertTrue(oldDiffs.isEmpty)
+    }
 }

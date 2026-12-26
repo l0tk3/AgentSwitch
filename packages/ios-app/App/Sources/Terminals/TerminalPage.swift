@@ -17,6 +17,7 @@ struct TerminalPage: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
     @AppStorage("terminal.fontSize") private var fontSize: Double = 10
     @AppStorage(RecordTextSize.key) private var textStep = 0
     @State private var page: TerminalPageModel
@@ -63,6 +64,8 @@ struct TerminalPage: View {
     /// The session's record (the simple view) or the program's own screen: what this terminal was last shown as here.
     @State private var viewMode: TerminalViewMode
     @State private var record = SessionRecordModel()
+    @State private var subagentsModel = SessionSubagentsModel()
+    @State private var viewingSubagent: SubagentPresentation?
     /// The transcript in full: every run of work open, thinking shown.
     @AppStorage("record.verbose") private var verbose = false
     /// The key bar under the record (the simple view keeps it away until it is wanted).
@@ -90,6 +93,16 @@ struct TerminalPage: View {
     private var listed: TerminalInfo { now ?? opened }
     /// The session whose record the page shows: as the record's stream last said, else as the list says.
     private var recordSession: String? { page.recordSession ?? listed.agentSessionId }
+    /// Live sub-agents from SSE or terminal list.
+    private var liveSubagents: [TerminalSubagent] { page.activityKnown ? page.subagents : listed.subagents }
+    /// Merged disk + live sub-agents for inline timeline rows, pinned bar, and Option A sheet (`#5887`).
+    private var mergedSubagents: [SubagentSummary] {
+        SubagentResolver.merged(disk: subagentsModel.subagents, live: liveSubagents, parentSessionId: recordSession ?? "")
+    }
+    /// Pinned bottom running-subagents banner (nil when none are running).
+    private var runningSubagentsBanner: SubagentResolver.RunningBanner? {
+        SubagentResolver.runningBanner(live: liveSubagents, all: mergedSubagents)
+    }
     /// The program waits on something it drew itself: the keys come out on their own.
     private var prompting: Bool { page.status == .waiting && page.permissions.isEmpty }
 
@@ -121,28 +134,71 @@ struct TerminalPage: View {
         .sheet(isPresented: $lastTurnChanges) {
             if let session = recordSession { ChangesSheet(harness: listed.harness, session: session, work: nil) }
         }
+        .background {
+            Color.clear.sheet(item: $viewingSubagent) { presentation in
+                if let session = recordSession {
+                    SubagentSheet(
+                        harness: listed.harness,
+                        sessionId: session,
+                        initialSubagentId: presentation.id,
+                        subagentsModel: subagentsModel,
+                        liveSubagents: liveSubagents,
+                        verbose: verbose
+                    )
+                    .followsLook()
+                }
+            }
+        }
         // The record of the terminal's session: read when the page opens in the simple view and when the agent says
         // which session it is; again whenever the Mac says it changed, and on a timer besides (OpenCode's sessions
         // share one database, and an older Mac says nothing).
         .task(id: "\(listed.harness)|\(recordSession ?? "")|\(simple)") {
             guard simple else { return }
             record.follow(harness: listed.harness, session: recordSession)
+            subagentsModel.follow(harness: listed.harness, session: recordSession)
             await record.refresh(model.api)
+            await subagentsModel.refresh(model.api)
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(page.recordRev == nil ? (page.status == .working ? 3 : 10) : 20))
+                let hasRunningSub = !liveSubagents.isEmpty || subagentsModel.subagents.contains(where: \.isRunning)
+                let delay: Duration = hasRunningSub ? .seconds(3) : (page.recordRev == nil ? (page.status == .working ? .seconds(3) : .seconds(10)) : .seconds(20))
+                try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { break }
                 await record.refresh(model.api)
+                await subagentsModel.refresh(model.api)
             }
         }
-        .onChange(of: page.recordRev) { Task { await record.refresh(model.api) } }
-        .onChange(of: page.status) { if simple { Task { await record.refresh(model.api) } } }
+        .onChange(of: page.recordRev) {
+            Task {
+                await record.refresh(model.api)
+                await subagentsModel.refresh(model.api)
+            }
+        }
+        .onChange(of: page.status) {
+            if simple {
+                Task {
+                    await record.refresh(model.api)
+                    await subagentsModel.refresh(model.api)
+                }
+            }
+        }
+        .onChange(of: page.subagents) {
+            if simple { Task { await subagentsModel.refresh(model.api) } }
+        }
     }
 
     /// The record or the screen, under the page's bar and over its controls.
     private var framed: some View {
         Group {
             if simple {
-                TerminalRecordView(page: page, record: record, terminal: listed, git: model.terminals.git[workdir]?.said, verbose: verbose) { show(.terminal) }
+                TerminalRecordView(
+                    page: page,
+                    record: record,
+                    terminal: listed,
+                    git: model.terminals.git[workdir]?.said,
+                    verbose: verbose,
+                    subagents: mergedSubagents,
+                    onOpenSubagent: recordSession != nil ? { subId in viewingSubagent = SubagentPresentation(id: subId) } : nil
+                ) { show(.terminal) }
                     // An answer's file: this page's Files browser over it, the file's preview on top (§5.16).
                     .environment(\.openMacFile) { file in browsing = MacBrowse(start: file.folder, file: file.path) }
                     .recordTextSize(textStep)
@@ -200,6 +256,13 @@ struct TerminalPage: View {
                 Button(simple ? "Terminal View" : "Simple View", systemImage: simple ? "terminal" : "text.alignleft") { show(simple ? .terminal : .simple) }
                 if simple {
                     Button(verbose ? "Transcript: Normal" : "Transcript: Verbose", systemImage: "list.bullet.indent") { verbose.toggle() }
+                    if !mergedSubagents.isEmpty, recordSession != nil {
+                        Button("Subagents (\(mergedSubagents.count))", systemImage: "arrow.triangle.branch") {
+                            if let first = runningSubagentsBanner?.firstId ?? mergedSubagents.first?.id {
+                                viewingSubagent = SubagentPresentation(id: first)
+                            }
+                        }
+                    }
                     if record.hasSession, page.harness == "claude-code" || page.harness == "codex" {
                         Button("Changes", systemImage: "plusminus") { lastTurnChanges = true }
                     }
@@ -358,6 +421,7 @@ struct TerminalPage: View {
             case "terminalslash": reply = "/co"
             // What the last turn changed, as the menu's Changes would open it.
             case "simplechanges": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { lastTurnChanges = true }
+            case "simplesubagentssheet": DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { viewingSubagent = SubagentPresentation(id: "sub-api-auditor") }
             case "simpleeffort": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { choosingEffort = true }
             case "terminalkeyboard": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { replying = true }
             case "terminalclose": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { confirmClose = true }
@@ -577,7 +641,8 @@ struct TerminalPage: View {
                                                 (.left, "←"), (.right, "→"), (.pageUp, "pgup"), (.pageDown, "pgdn"), (.ctrlC, "^C")]
 
     private var controls: some View {
-        VStack(spacing: 0) {
+        let _ = paletteSignature
+        return VStack(spacing: 0) {
             if !suggestions.isEmpty { suggestionList }
             if let offered { offeredRow(offered) }
             if commandsMissing {
@@ -586,33 +651,40 @@ struct TerminalPage: View {
                     .padding(.horizontal, Theme.Space.l).padding(.vertical, 8)
                     .background(Theme.raised)
             }
-            HairRule()
+            if !simple {
+                HairRule()
+            } else {
+                Color.clear.frame(height: 8)
+            }
             if let error = page.error {
                 DockErrorBanner(message: error) { page.error = nil }
                     .padding(.horizontal, Theme.Space.l)
-                    .padding(.top, 8)
+                    .padding(.bottom, 6)
                     .glitch(on: error, onAppear: true)
             }
             if simple { TasksRow(plan: record.plan) }
-            if !simple || showKeys || prompting {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if replying {
-                        Button { replying = false } label: { LookGlyph(icon: .keyboardHide, symbol: "keyboard.chevron.compact.down", size: 14, tier: .inline) }
-                            .buttonStyle(KeyCapStyle())
-                            .accessibilityLabel("hide keyboard")
-                    }
-                    ForEach(Self.keys, id: \.0) { key, label in
-                        Button { Task { await page.press(key) } } label: { Text(label).mono(13, weight: key == .enter ? .semibold : .regular) }
-                            .buttonStyle(KeyCapStyle(solid: key == .enter))
-                            .disabled(page.status == .exited)
-                    }
+            if simple, let banner = runningSubagentsBanner, recordSession != nil {
+                PinnedSubagentsRow(banner: banner, showsTopHairline: RecordDisplay.plan(record.plan) != nil) {
+                    viewingSubagent = SubagentPresentation(id: banner.firstId)
                 }
-                .padding(.horizontal, Theme.Space.l)
-                .padding(.vertical, 8)
             }
-            } else {
-                Color.clear.frame(height: 8)
+            if !simple || showKeys || prompting {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if replying {
+                            Button { replying = false } label: { LookGlyph(icon: .keyboardHide, symbol: "keyboard.chevron.compact.down", size: 14, tier: .inline) }
+                                .buttonStyle(KeyCapStyle())
+                                .accessibilityLabel("hide keyboard")
+                        }
+                        ForEach(Self.keys, id: \.0) { key, label in
+                            Button { Task { await page.press(key) } } label: { Text(label).mono(13, weight: key == .enter ? .semibold : .regular) }
+                                .buttonStyle(KeyCapStyle(solid: key == .enter))
+                                .disabled(page.status == .exited)
+                        }
+                    }
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.vertical, 8)
+                }
             }
             composer
             if let note = page.sealedNote {
@@ -628,8 +700,19 @@ struct TerminalPage: View {
             if simple { sessionLine }
         }
         // Down to the screen's bottom edge, under the keyboard too: its rounded corners and the gap above it would
-        // otherwise show the window's light ground.
-        .background { (simple ? Theme.base : page.ground).ignoresSafeArea(edges: .bottom) }
+        // otherwise show the window's light ground. In Simple View, fade softly at the top edge instead of a hard rule.
+        .background {
+            if simple {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [Theme.base.opacity(0), Theme.base], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 10)
+                    Theme.base
+                }
+                .ignoresSafeArea(edges: .bottom)
+            } else {
+                page.ground.ignoresSafeArea(edges: .bottom)
+            }
+        }
         // One dark block with the screen whatever the phone's appearance (ui-v0 §7): the keys, the reply box, the
         // sealed box and its keyboard take the dark palette. Under the record they follow the phone.
         .modifier(DarkBlock(on: !simple))
@@ -641,8 +724,8 @@ struct TerminalPage: View {
         let usage = RecordDisplay.usageLine(record.usage, meter: page.meter, now: Int64(Date().timeIntervalSince1970 * 1000))
         let session = HStack(spacing: 6) {
             // Skipping every permission is said in the colour of a warning (2026-10-07, as on the Mac).
-            Text(mode).lineLimit(1).fixedSize().layoutPriority(1).foregroundStyle(mode == "Bypass" ? AnyShapeStyle(Theme.failed) : AnyShapeStyle(.tertiary))
-            Text("·")
+            Text(mode).lineLimit(1).fixedSize().layoutPriority(1).foregroundStyle(mode == "Bypass" ? AnyShapeStyle(Theme.failed) : AnyShapeStyle(Theme.inkDim))
+            Text("·").foregroundStyle(Theme.inkDim.opacity(0.65))
             modelMenu.layoutPriority(0)
             effortButton.layoutPriority(1)
             daybreakMenu.layoutPriority(1)
@@ -656,8 +739,8 @@ struct TerminalPage: View {
                 usageWords(usage)
             }
         }
-        .mono(11).foregroundStyle(.tertiary)
-        .padding(.horizontal, Theme.Space.l).padding(.bottom, 6)
+        .mono(11).foregroundStyle(Theme.inkDim)
+        .padding(.horizontal, Theme.Space.l + 4).padding(.bottom, 6)
     }
 
     /// `Context 28% · 5h 12% · 7d 84%`: an allowance at 80% or over in the colour of what needs you. A long press says
@@ -712,7 +795,7 @@ struct TerminalPage: View {
                     LookGlyph(glyph: "▾", symbol: "chevron.down", size: 10)
                 }
                 .mono(12, weight: .medium).foregroundStyle(.secondary)
-                .padding(.vertical, 8).padding(.trailing, 10)
+                .padding(.vertical, 8).padding(.horizontal, 2)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -767,7 +850,7 @@ struct TerminalPage: View {
                     LookGlyph(glyph: "▾", symbol: "chevron.down", size: 10)
                 }
                 .mono(12, weight: .medium).foregroundStyle(.secondary)
-                .padding(.vertical, 8).padding(.trailing, 10)
+                .padding(.vertical, 8).padding(.horizontal, 2)
                 .contentShape(Rectangle())
             }
             .padding(.vertical, -8)
@@ -821,7 +904,7 @@ struct TerminalPage: View {
             .mono(12, weight: .medium)
             .foregroundStyle(.secondary)
             // A line of small words is hard to hit: the menu takes the room around its own.
-            .padding(.vertical, 8).padding(.trailing, 10)
+            .padding(.vertical, 8).padding(.horizontal, 2)
             .contentShape(Rectangle())
         }
         .padding(.vertical, -8)
@@ -847,12 +930,18 @@ struct TerminalPage: View {
     }
 
     /// One box for both ways of replying, so switching keeps the text and the keyboard as they were (one text field,
-    /// never swapped): typed as it is, with the lock beside it; or, from the lock, the desktop's sealed composer
-    /// (ui-v0 §7.4) — a framed box with a signal head bar naming the terminal and a hard dithered shadow, glitching as it
-    /// opens; the reply then goes through the sealer and the box closes.
+    /// never swapped): a unified floating capsule (aligned with Mac's RecordDock) with `+` and send/stop nestled inside,
+    /// or, from the lock, the desktop's sealed composer (ui-v0 §7.4).
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if !page.draftFiles.isEmpty { draftStrip }
+        let capsuleRadius: CGFloat = look.isClassic ? (page.draftFiles.isEmpty ? 22 : 18) : 0
+        let boxRadius: CGFloat = sealing ? (look.isClassic ? 14 : 0) : capsuleRadius
+        return VStack(alignment: .leading, spacing: 0) {
+            if !page.draftFiles.isEmpty {
+                draftStrip
+                if !sealing {
+                    Theme.line.opacity(0.6).frame(height: 1)
+                }
+            }
             if sealing {
                 // The head: black on the signal colour; in the classic look the lock in the accent and plain words.
                 HStack(spacing: 8) {
@@ -868,50 +957,20 @@ struct TerminalPage: View {
                 .frame(height: look.isClassic ? 34 : 26)
                 .background(look.isClassic ? Color.clear : Theme.signal)
             }
-            HStack(alignment: .bottom, spacing: Theme.Space.s) {
+            HStack(alignment: .bottom, spacing: 8) {
                 if !sealing {
-                    // Pictures and files for the agent: their paths go into its prompt (Claude Code: [Image #n]); write on
-                    // and send. The same words as the task composer's "+".
-                    Menu {
-                        Button("Camera", systemImage: "camera") { replying = false; takingPhoto = true }
-                            .disabled(!CameraPicker.isAvailable)
-                        Button("Photos", systemImage: "photo.on.rectangle") { replying = false; pickingPhotos = true }
-                        Button("Files", systemImage: "folder") { replying = false; pickingFiles = true }
-                        Button("Files on Mac", systemImage: "laptopcomputer") { replying = false; browsing = MacBrowse(start: workdir) }
-                        Button("Paste Image", systemImage: "doc.on.clipboard") { pasteImages() }
-                        // The keys are out of the way under the record until they are wanted.
-                        if simple { Button(showKeys ? "Hide Keys" : "Keys", systemImage: "keyboard") { showKeys.toggle() } }
-                    } label: {
-                        if look.isClassic {
-                            Image(systemName: "plus.circle").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.ink.opacity(0.72))
-                                .frame(width: 34, height: 38)
-                        } else {
-                            Text("+").font(.system(size: 20, weight: .regular, design: .monospaced)).foregroundStyle(Theme.ink.opacity(0.72))
-                                .frame(width: 38, height: 38)
-                                .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
-                        }
-                    }
-                    .tint(Theme.ink)
-                    .disabled(page.sending || page.status == .exited)
-                    .accessibilityLabel("attach")
-                    // (The lock — a sealed reply — is gone with the gate from terminals, docs/profiles-v0.md §8.)
+                    attachMenu
                 }
                 // The system's Paste takes a picture here (not into a sealed reply, which is text).
                 replyText
-                    .padding(.horizontal, look.isClassic && !sealing ? 14 : 12)
-                    .padding(.vertical, 9)
-                    // A framed line; a round field on its own ground in the classic look.
-                    .grounded(look.isClassic && !sealing ? Theme.raised : Color.clear, radius: Theme.Radius.bubble)
-                    .framed(sealing || look.isClassic ? Color.clear : Theme.line, radius: Theme.Radius.bubble)
+                    .padding(.horizontal, sealing ? 12 : 2)
+                    .padding(.vertical, sealing ? 9 : 6)
                 if !sealing {
-                    Button { Task { if stops { await page.press(.esc) } else { await sendDirect() } } } label: { sendLabel }
-                        .buttonStyle(SquareIconButtonStyle(active: canSend || page.sending || stops))
-                        .disabled(!canSend && !stops)
-                        .accessibilityLabel(stops ? "stop" : "send")
+                    capsuleSendButton
                 }
             }
-            .padding(.horizontal, sealing ? 0 : Theme.Space.l)
-            .padding(.top, sealing ? 4 : 0)
+            .padding(.horizontal, sealing ? 0 : 8)
+            .padding(.vertical, sealing ? 4 : 6)
             if sealing {
                 HStack(spacing: Theme.Space.s) {
                     Text("凭据在 Mac 上换成密文后再交给 agent").font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -927,14 +986,66 @@ struct TerminalPage: View {
                 .padding(.vertical, 10)
             }
         }
-        // The sealed box: an ink frame over a dithered shadow; a round card in the classic look.
-        .grounded(sealing ? (look.isClassic ? Theme.panel : Theme.base) : Color.clear, radius: 14)
-        .framed(sealing ? (look.isClassic ? Theme.line : Theme.ink) : Color.clear, radius: 14)
+        .grounded(sealing ? (look.isClassic ? Theme.panel : Theme.base) : Theme.panel, radius: boxRadius)
+        .framed(sealing ? (look.isClassic ? Theme.line : Theme.ink) : Theme.line, radius: boxRadius)
+        .shadow(color: !sealing && look.isClassic && simple ? .black.opacity(0.05) : .clear, radius: 4, y: 1)
         .background(DitherShadow().offset(x: 6, y: 6).opacity(sealing ? 1 : 0))
         .glitch(on: sealing)
-        .padding(.leading, sealing ? Theme.Space.l : 0)
-        .padding(.trailing, sealing ? Theme.Space.l + 6 : 0)
-        .padding(.bottom, sealing ? Theme.Space.m + 6 : Theme.Space.s)
+        .padding(.leading, Theme.Space.l)
+        .padding(.trailing, sealing ? Theme.Space.l + 6 : Theme.Space.l)
+        .padding(.bottom, sealing ? Theme.Space.m + 6 : 6)
+    }
+
+    /// `+` menu nestled inside the composer capsule: camera, photos, files, Files on Mac, paste image, and keys toggle.
+    private var attachMenu: some View {
+        Menu {
+            Button("Camera", systemImage: "camera") { replying = false; takingPhoto = true }
+                .disabled(!CameraPicker.isAvailable)
+            Button("Photos", systemImage: "photo.on.rectangle") { replying = false; pickingPhotos = true }
+            Button("Files", systemImage: "folder") { replying = false; pickingFiles = true }
+            Button("Files on Mac", systemImage: "laptopcomputer") { replying = false; browsing = MacBrowse(start: workdir) }
+            Button("Paste Image", systemImage: "doc.on.clipboard") { pasteImages() }
+            // The keys are out of the way under the record until they are wanted.
+            if simple { Button(showKeys ? "Hide Keys" : "Keys", systemImage: "keyboard") { showKeys.toggle() } }
+        } label: {
+            Group {
+                if look.isClassic {
+                    Image(systemName: "plus").font(.system(size: 17, weight: .medium))
+                } else {
+                    Text("+").font(.system(size: 18, weight: .medium, design: .monospaced))
+                }
+            }
+            .foregroundStyle(Theme.secondaryInk)
+            .frame(width: 32, height: 32)
+            .contentShape(Rectangle())
+        }
+        .tint(Theme.ink)
+        .disabled(page.sending || page.status == .exited)
+        .accessibilityLabel("attach")
+    }
+
+    /// Compact send / stop disc (or square in Pixel) nestled inside the trailing edge of the composer capsule.
+    private var capsuleSendButton: some View {
+        let active = canSend || page.sending || stops
+        return Button { Task { if stops { await page.press(.esc) } else { await sendDirect() } } } label: {
+            sendLabel
+                .foregroundStyle(active ? (look.isClassic ? Theme.onFill : Theme.base) : Theme.inkDim)
+                .frame(width: 30, height: 30)
+                .background {
+                    if look.isClassic {
+                        Circle().fill(active ? Theme.fill : Theme.raised)
+                    } else {
+                        Rectangle()
+                            .fill(active ? Theme.fill : Color.clear)
+                            .overlay(Rectangle().strokeBorder(active ? Color.clear : Theme.line, lineWidth: 1))
+                    }
+                }
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canSend && !stops)
+        .accessibilityLabel(stops ? "stop" : "send")
     }
 
     private var replyText: ReplyTextView {
@@ -1048,11 +1159,11 @@ struct TerminalPage: View {
     @ViewBuilder
     private var sendLabel: some View {
         if page.sending {
-            BrailleSpinner(color: Theme.base)
+            BrailleSpinner(color: look.isClassic ? Theme.onFill : Theme.base)
         } else if stops {
-            if look.isClassic { Image(systemName: "stop.fill").font(.system(size: 13, weight: .bold)) } else { PixelIconView(icon: .stop, tier: .bar) }
+            if look.isClassic { Image(systemName: "stop.fill").font(.system(size: 11, weight: .bold)) } else { PixelIconView(icon: .stop, tier: .bar) }
         } else if look.isClassic {
-            Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
+            Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
         } else {
             PixelIconView(icon: .send, tier: .bar)
         }

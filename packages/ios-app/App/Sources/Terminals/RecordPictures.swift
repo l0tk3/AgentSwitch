@@ -7,15 +7,18 @@ import UIKit
 // The pictures you sent with a message, in a session's record (docs/simple-view-v0.md §4, §5.1): small under the message,
 // one opened whole with the system's viewer.
 
-/// Which session a record's pictures are asked of.
+/// Which session (or sub-agent within it) a record's pictures and step details are asked of.
 struct RecordPictureSource: Equatable {
     let harness: String
     let session: String
+    var subagentId: String? = nil
 
-    func key(_ item: String, _ n: Int) -> String { "\(harness)/\(session)/\(item)/\(n)" }
+    private var scope: String { subagentId.map { "\(harness)/\(session)/sub/\($0)" } ?? "\(harness)/\(session)" }
+
+    func key(_ item: String, _ n: Int) -> String { "\(scope)/\(item)/\(n)" }
     /// The `n`-th picture of `item`: one sent with a message, or — `step` given — one the step of that place in a run
     /// of work brought back.
-    func key(_ item: String, step: Int?, _ n: Int) -> String { step.map { "\(harness)/\(session)/\(item)/s\($0)/\(n)" } ?? key(item, n) }
+    func key(_ item: String, step: Int?, _ n: Int) -> String { step.map { "\(scope)/\(item)/s\($0)/\(n)" } ?? key(item, n) }
 }
 
 /// The pictures read so far, small: a message's pictures never change (an item's id is its place in a file that only

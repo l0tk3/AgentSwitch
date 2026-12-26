@@ -16,6 +16,8 @@ struct SessionTranscriptView: View {
     /// `Show in Files`: the session's folder over this page.
     @State private var showingFiles = false
     @State private var record = SessionRecordModel()
+    @State private var subagentsModel = SessionSubagentsModel()
+    @State private var viewingSubagent: SubagentPresentation?
     @State private var changes: Changes?
 
     private struct Changes: Identifiable {
@@ -51,8 +53,13 @@ struct SessionTranscriptView: View {
                             .disabled(record.loadingEarlier)
                         }
                         ForEach(record.items) { item in
-                            RecordItemRow(item: item, changes: hasChanges ? { changes = Changes(work: item.id) } : nil,
-                                          pictures: RecordPictureSource(harness: session.harness, session: session.sessionId))
+                            RecordItemRow(
+                                item: item,
+                                changes: hasChanges ? { changes = Changes(work: item.id) } : nil,
+                                pictures: RecordPictureSource(harness: session.harness, session: session.sessionId),
+                                subagents: subagentsModel.subagents,
+                                onOpenSubagent: { subId in viewingSubagent = SubagentPresentation(id: subId) }
+                            )
                         }
                     } else if record.error == nil {
                         BrailleSpinner(color: .secondary).frame(maxWidth: .infinity).padding(.top, Theme.Space.xl)
@@ -106,6 +113,17 @@ struct SessionTranscriptView: View {
         .task { if UserDefaults.standard.string(forKey: "uiDemoScreen") == "transcriptfiles" { try? await Task.sleep(for: .milliseconds(800)); showingFiles = true } }
         #endif
         .sheet(item: $changes) { ChangesSheet(harness: session.harness, session: session.sessionId, work: $0.work) }
+        .background {
+            Color.clear.sheet(item: $viewingSubagent) { presentation in
+                SubagentSheet(
+                    harness: session.harness,
+                    sessionId: session.sessionId,
+                    initialSubagentId: presentation.id,
+                    subagentsModel: subagentsModel
+                )
+                .followsLook()
+            }
+        }
         .refreshable { await load() }
         .task {
             await load()
@@ -145,6 +163,8 @@ struct SessionTranscriptView: View {
 
     private func load() async {
         record.follow(harness: session.harness, session: session.sessionId)
+        subagentsModel.follow(harness: session.harness, session: session.sessionId)
         await record.refresh(model.api)
+        await subagentsModel.refresh(model.api)
     }
 }

@@ -1,0 +1,170 @@
+import AgentSwitchKit
+import Foundation
+import Observation
+
+/// Sheet presentation item for opening the Option A sub-agent viewer (`#5887`).
+struct SubagentPresentation: Identifiable, Hashable {
+    let id: String
+}
+
+/// Discovered sub-agents for one parent session (`GET /sessions/:harness/:id/subagents`, `#5887`).
+@MainActor
+@Observable
+final class SessionSubagentsModel {
+    private(set) var subagents: [SubagentSummary] = []
+    private(set) var loaded = false
+    @ObservationIgnored private var harness = ""
+    @ObservationIgnored private var sessionId: String?
+    @ObservationIgnored private var reading = false
+    @ObservationIgnored private var again = false
+
+    func follow(harness: String, session: String?) {
+        guard harness != self.harness || session != sessionId else { return }
+        self.harness = harness
+        sessionId = session
+        subagents = []
+        loaded = session == nil
+    }
+
+    func refresh(_ api: AgentSwitchAPI?) async {
+        guard let id = sessionId else { return }
+        if reading { again = true; return }
+        reading = true
+        defer { reading = false }
+        repeat {
+            again = false
+            guard let api else {
+                #if DEBUG
+                subagents = DemoData.sessionSubagents(harness: harness, id: id)
+                loaded = true
+                #endif
+                return
+            }
+            if !loaded, let kept = api.cached(["sessions", harness, id, "subagents"], as: SubagentListEnvelope.self) {
+                subagents = kept.value.subagents
+            }
+            do {
+                let list = try await api.sessionSubagents(harness: harness, id: id)
+                guard id == sessionId else { return }
+                subagents = list
+                loaded = true
+            } catch is CancellationError {
+                return
+            } catch {
+                loaded = true
+            }
+        } while again
+    }
+}
+
+private struct SubagentListEnvelope: Decodable {
+    let subagents: [SubagentSummary]
+}
+
+/// One sub-agent's transcript record inside the Option A Sheet (`GET /sessions/:harness/:id/subagents/:subId/record`).
+@MainActor
+@Observable
+final class SubagentRecordModel {
+    private(set) var subagent: SubagentSummary?
+    private(set) var items: [RecordItem] = []
+    private(set) var plan: [PlanEntry] = []
+    private(set) var more = false
+    private(set) var loaded = false
+    private(set) var loadingEarlier = false
+    var error: String?
+    @ObservationIgnored private var cursor: Int64 = 0
+    @ObservationIgnored private var harness = ""
+    @ObservationIgnored private var sessionId = ""
+    @ObservationIgnored private var subagentId = ""
+    @ObservationIgnored private var reading = false
+    @ObservationIgnored private var again = false
+
+    func follow(harness: String, session: String, subagentId: String, seed: SubagentSummary? = nil) {
+        if harness == self.harness, session == sessionId, subagentId == self.subagentId {
+            if let seed, subagent == nil { subagent = seed }
+            return
+        }
+        self.harness = harness
+        sessionId = session
+        self.subagentId = subagentId
+        subagent = seed
+        items = []
+        plan = []
+        more = false
+        cursor = 0
+        loaded = false
+        error = nil
+    }
+
+    func refresh(_ api: AgentSwitchAPI?) async {
+        let currentSub = subagentId
+        let currentSession = sessionId
+        guard !currentSub.isEmpty, !currentSession.isEmpty else { return }
+        if reading { again = true; return }
+        reading = true
+        defer { reading = false }
+        repeat {
+            again = false
+            guard let api else {
+                #if DEBUG
+                if let demo = DemoData.subagentRecord(harness: harness, id: currentSession, subId: currentSub) {
+                    take(demo)
+                    error = nil
+                } else {
+                    loaded = true
+                }
+                #endif
+                return
+            }
+            if !loaded, let kept = api.cached(["sessions", harness, currentSession, "subagents", currentSub, "record"], as: SubagentRecord.self) {
+                take(kept.value)
+            }
+            do {
+                let page = try await api.subagentRecord(harness: harness, id: currentSession, subId: currentSub)
+                guard currentSub == subagentId, currentSession == sessionId else { return }
+                take(page)
+                error = nil
+            } catch APIError.http(status: 404, message: _) {
+                guard currentSub == subagentId, currentSession == sessionId else { return }
+                loaded = true
+            } catch is CancellationError {
+                return
+            } catch {
+                guard currentSub == subagentId, currentSession == sessionId else { return }
+                if !loaded { self.error = error.localizedDescription }
+            }
+        } while again
+    }
+
+    func earlier(_ api: AgentSwitchAPI?) async {
+        guard let api, !subagentId.isEmpty, !sessionId.isEmpty, more, !loadingEarlier else { return }
+        let currentSub = subagentId
+        let currentSession = sessionId
+        loadingEarlier = true
+        defer { loadingEarlier = false }
+        do {
+            let page = try await api.subagentRecord(harness: harness, id: currentSession, subId: currentSub, limit: 80, before: cursor)
+            guard currentSub == subagentId, currentSession == sessionId else { return }
+            let known = Set(items.map(\.id))
+            items = page.items.filter { !known.contains($0.id) } + items
+            cursor = page.cursor
+            more = page.more
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func take(_ page: SubagentRecord) {
+        subagent = page.subagent
+        plan = page.plan
+        defer { loaded = true }
+        guard let first = page.items.first?.offset, let earliest = items.first?.offset, earliest < first,
+              let last = items.last(where: { $0.offset != nil })?.offset, last >= first else {
+            items = page.items
+            cursor = page.cursor
+            more = page.more
+            return
+        }
+        items = items.filter { ($0.offset ?? .max) < first } + page.items
+    }
+}
