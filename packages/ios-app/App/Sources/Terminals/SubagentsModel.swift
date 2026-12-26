@@ -15,11 +15,11 @@ final class SessionSubagentsModel {
     private(set) var loaded = false
     @ObservationIgnored private var harness = ""
     @ObservationIgnored private var sessionId: String?
-    @ObservationIgnored private var reading = false
-    @ObservationIgnored private var again = false
+    @ObservationIgnored private var gate = SubagentRefreshGate()
 
     func follow(harness: String, session: String?) {
         guard harness != self.harness || session != sessionId else { return }
+        gate.advance()
         self.harness = harness
         sessionId = session
         subagents = []
@@ -27,33 +27,34 @@ final class SessionSubagentsModel {
     }
 
     func refresh(_ api: AgentSwitchAPI?) async {
-        guard let id = sessionId else { return }
-        if reading { again = true; return }
-        reading = true
-        defer { reading = false }
+        guard sessionId != nil else { return }
+        guard let gen = gate.begin() else { return }
+        defer { gate.end(gen) }
         repeat {
-            again = false
+            guard gate.isCurrent(gen), let id = sessionId else { return }
+            let targetHarness = harness
             guard let api else {
                 #if DEBUG
-                subagents = DemoData.sessionSubagents(harness: harness, id: id)
+                subagents = DemoData.sessionSubagents(harness: targetHarness, id: id)
                 loaded = true
                 #endif
                 return
             }
-            if !loaded, let kept = api.cached(["sessions", harness, id, "subagents"], as: SubagentListEnvelope.self) {
+            if !loaded, let kept = api.cached(["sessions", targetHarness, id, "subagents"], as: SubagentListEnvelope.self) {
                 subagents = kept.value.subagents
             }
             do {
-                let list = try await api.sessionSubagents(harness: harness, id: id)
-                guard id == sessionId else { return }
+                let list = try await api.sessionSubagents(harness: targetHarness, id: id)
+                guard gate.isCurrent(gen) else { return }
                 subagents = list
                 loaded = true
             } catch is CancellationError {
                 return
             } catch {
+                guard gate.isCurrent(gen) else { return }
                 loaded = true
             }
-        } while again
+        } while gate.takeAgain(for: gen)
     }
 }
 
@@ -76,14 +77,14 @@ final class SubagentRecordModel {
     @ObservationIgnored private var harness = ""
     @ObservationIgnored private var sessionId = ""
     @ObservationIgnored private var subagentId = ""
-    @ObservationIgnored private var reading = false
-    @ObservationIgnored private var again = false
+    @ObservationIgnored private var gate = SubagentRefreshGate()
 
     func follow(harness: String, session: String, subagentId: String, seed: SubagentSummary? = nil) {
         if harness == self.harness, session == sessionId, subagentId == self.subagentId {
             if let seed, subagent == nil { subagent = seed }
             return
         }
+        gate.advance()
         self.harness = harness
         sessionId = session
         self.subagentId = subagentId
@@ -93,21 +94,23 @@ final class SubagentRecordModel {
         more = false
         cursor = 0
         loaded = false
+        loadingEarlier = false
         error = nil
     }
 
     func refresh(_ api: AgentSwitchAPI?) async {
-        let currentSub = subagentId
-        let currentSession = sessionId
-        guard !currentSub.isEmpty, !currentSession.isEmpty else { return }
-        if reading { again = true; return }
-        reading = true
-        defer { reading = false }
+        guard !subagentId.isEmpty, !sessionId.isEmpty else { return }
+        guard let gen = gate.begin() else { return }
+        defer { gate.end(gen) }
         repeat {
-            again = false
+            guard gate.isCurrent(gen) else { return }
+            let targetHarness = harness
+            let targetSession = sessionId
+            let targetSub = subagentId
+            guard !targetSub.isEmpty, !targetSession.isEmpty else { return }
             guard let api else {
                 #if DEBUG
-                if let demo = DemoData.subagentRecord(harness: harness, id: currentSession, subId: currentSub) {
+                if let demo = DemoData.subagentRecord(harness: targetHarness, id: targetSession, subId: targetSub) {
                     take(demo)
                     error = nil
                 } else {
@@ -116,41 +119,43 @@ final class SubagentRecordModel {
                 #endif
                 return
             }
-            if !loaded, let kept = api.cached(["sessions", harness, currentSession, "subagents", currentSub, "record"], as: SubagentRecord.self) {
+            if !loaded, let kept = api.cached(["sessions", targetHarness, targetSession, "subagents", targetSub, "record"], as: SubagentRecord.self) {
                 take(kept.value)
             }
             do {
-                let page = try await api.subagentRecord(harness: harness, id: currentSession, subId: currentSub)
-                guard currentSub == subagentId, currentSession == sessionId else { return }
+                let page = try await api.subagentRecord(harness: targetHarness, id: targetSession, subId: targetSub)
+                guard gate.isCurrent(gen) else { return }
                 take(page)
                 error = nil
             } catch APIError.http(status: 404, message: _) {
-                guard currentSub == subagentId, currentSession == sessionId else { return }
+                guard gate.isCurrent(gen) else { return }
                 loaded = true
             } catch is CancellationError {
                 return
             } catch {
-                guard currentSub == subagentId, currentSession == sessionId else { return }
+                guard gate.isCurrent(gen) else { return }
                 if !loaded { self.error = error.localizedDescription }
             }
-        } while again
+        } while gate.takeAgain(for: gen)
     }
 
     func earlier(_ api: AgentSwitchAPI?) async {
         guard let api, !subagentId.isEmpty, !sessionId.isEmpty, more, !loadingEarlier else { return }
-        let currentSub = subagentId
-        let currentSession = sessionId
+        let gen = gate.generation
+        let targetHarness = harness
+        let targetSession = sessionId
+        let targetSub = subagentId
         loadingEarlier = true
-        defer { loadingEarlier = false }
+        defer { if gate.isCurrent(gen) { loadingEarlier = false } }
         do {
-            let page = try await api.subagentRecord(harness: harness, id: currentSession, subId: currentSub, limit: 80, before: cursor)
-            guard currentSub == subagentId, currentSession == sessionId else { return }
+            let page = try await api.subagentRecord(harness: targetHarness, id: targetSession, subId: targetSub, limit: 80, before: cursor)
+            guard gate.isCurrent(gen) else { return }
             let known = Set(items.map(\.id))
             items = page.items.filter { !known.contains($0.id) } + items
             cursor = page.cursor
             more = page.more
         } catch {
-            self.error = error.localizedDescription
+            if gate.isCurrent(gen) { self.error = error.localizedDescription }
         }
     }
 

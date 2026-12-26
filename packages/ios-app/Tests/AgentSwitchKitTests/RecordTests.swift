@@ -755,4 +755,46 @@ final class RecordTests: XCTestCase {
         let oldDiffs = try await api.subagentChanges(harness: "claude-code", id: "missing", subId: "sub-1")
         XCTAssertTrue(oldDiffs.isEmpty)
     }
+
+    /// #5940: switching sibling tabs or sessions while an earlier request is in-flight must admit the new target's
+    /// refresh immediately without being blocked or having `again` swallowed when the stale request cancels/returns.
+    func testSubagentRefreshGateAdmitsNewTargetWhileOldInFlight() {
+        var gate = SubagentRefreshGate()
+
+        // 1) Target A begins fetching (gen 1)
+        let genA = gate.advance()
+        XCTAssertEqual(gate.begin(), genA)
+        XCTAssertTrue(gate.isCurrent(genA))
+
+        // Concurrent refresh for same target A coalesces via `again`
+        XCTAssertNil(gate.begin())
+        XCTAssertTrue(gate.takeAgain(for: genA))
+        XCTAssertFalse(gate.takeAgain(for: genA))
+
+        // 2) Switch to Target B while Target A is STILL in-flight (gen 2)
+        let genB = gate.advance()
+        XCTAssertNotEqual(genA, genB)
+        XCTAssertFalse(gate.isCurrent(genA))
+        XCTAssertTrue(gate.isCurrent(genB))
+        // Target B MUST be admitted immediately (not blocked by Target A!)
+        XCTAssertEqual(gate.begin(), genB)
+
+        // 3) Stale Target A finishes / cancels — must NOT clear Target B's in-flight ownership
+        XCTAssertFalse(gate.takeAgain(for: genA))
+        gate.end(genA)
+        // Target B is still in-flight, so a concurrent refresh for B still coalesces
+        XCTAssertNil(gate.begin())
+        XCTAssertTrue(gate.takeAgain(for: genB))
+
+        // 4) Target B finishes cleanly and releases ownership
+        gate.end(genB)
+        XCTAssertEqual(gate.begin(), genB)
+        gate.end(genB)
+
+        // 5) Returning back to Target A gets a fresh monotonic generation (never collides with stale genA)
+        let genA2 = gate.advance()
+        XCTAssertNotEqual(genA2, genA)
+        XCTAssertEqual(gate.begin(), genA2)
+        gate.end(genA2)
+    }
 }

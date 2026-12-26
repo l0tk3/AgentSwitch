@@ -146,3 +146,56 @@ public enum SubagentResolver {
         return RunningBanner(count: running.count, namesText: shownNames, firstId: first.id)
     }
 }
+
+/// Generation-based refresh gate for sub-agent list and transcript loaders (`#5887`, review `#5940`).
+/// Switching targets advances `generation` so a new target's refresh is never blocked or swallowed by an
+/// in-flight request from a previous target, while concurrent refreshes for the same target still coalesce.
+public struct SubagentRefreshGate: Sendable {
+    public private(set) var generation: UInt64 = 0
+    private var inFlightGeneration: UInt64?
+    private var needsAgain = false
+
+    public init() {}
+
+    /// Advances the active generation when switching to a new session or sub-agent target.
+    @discardableResult
+    public mutating func advance() -> UInt64 {
+        generation &+= 1
+        needsAgain = false
+        return generation
+    }
+
+    /// Attempts to start a refresh for the current generation.
+    /// Returns the claimed generation if caller should execute the fetch loop, or `nil` if an active
+    /// fetch for the same generation is already running (scheduling one follow-up pass for that generation).
+    public mutating func begin() -> UInt64? {
+        let gen = generation
+        if inFlightGeneration == gen {
+            needsAgain = true
+            return nil
+        }
+        inFlightGeneration = gen
+        needsAgain = false
+        return gen
+    }
+
+    /// True if `gen` is still the active generation (stale responses must be discarded when false).
+    public func isCurrent(_ gen: UInt64) -> Bool {
+        gen == generation
+    }
+
+    /// Checks whether the loop for `gen` should run one more pass (consumes `needsAgain` if still current).
+    public mutating func takeAgain(for gen: UInt64) -> Bool {
+        guard gen == generation, inFlightGeneration == gen, needsAgain else { return false }
+        needsAgain = false
+        return true
+    }
+
+    /// Releases ownership of `gen` if it is still the active in-flight generation.
+    public mutating func end(_ gen: UInt64) {
+        if inFlightGeneration == gen {
+            inFlightGeneration = nil
+            needsAgain = false
+        }
+    }
+}

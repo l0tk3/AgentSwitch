@@ -224,7 +224,7 @@ struct SubagentSheet: View {
     }
 
     private var canShowChanges: Bool {
-        harness == "claude-code" || harness == "codex" || harness == "agy"
+        harness == "claude-code" || harness == "codex"
     }
 
     private var shouldPoll: Bool {

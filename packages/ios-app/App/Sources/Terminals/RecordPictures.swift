@@ -79,6 +79,8 @@ final class RecordPictureStore {
     }
 
     private func read(_ api: AgentSwitchAPI?, _ source: RecordPictureSource, item: String, step: Int?, n: Int) async -> Read {
+        // Sub-agent records use their own item offsets; never query the parent session's `/images` route with them (#5940).
+        guard source.subagentId == nil else { return .none }
         guard let api else {
             #if DEBUG
             return DemoData.picture(n).map(Read.picture) ?? .none
