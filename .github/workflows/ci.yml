@@ -321,16 +321,15 @@ jobs:
           tar -tzf agentswitch-runtime-linux-x86_64.tar.gz > /dev/null
           tar -tzf agentswitch-runtime-linux-aarch64.tar.gz > /dev/null
           sha256sum "${assets[@]}" > SHA256SUMS.txt
-          cat > release-notes.md <<'NOTES'
-          Packages built and tested from this version tag:
-          - macOS Apple Silicon: AgentSwitch-mac-arm64.zip (signed with a Developer ID and notarized by Apple).
-          - Linux: self-contained runtimes for x86_64 and aarch64, and agentswitch-install.sh, which installs or updates
-            one without a build: `curl -fLO https://github.com/${{ github.repository }}/releases/latest/download/agentswitch-install.sh && bash agentswitch-install.sh`
-          - SHA256SUMS.txt: SHA-256 checksums for all of them.
-
-          This release does not include an iOS IPA (distributed via TestFlight) or Android APK.
-          Downloading or publishing this release does not update an existing installation automatically.
-          NOTES
+          # Use the concise version section from CHANGELOG.md when present (#5920), else fall back to GitHub auto notes.
+          rm -f release-notes.md
+          if [[ -f ../source/CHANGELOG.md ]]; then
+            awk -v tag="$RELEASE_TAG" '
+              $0 == "## " tag { found = 1; next }
+              /^## / && found { exit }
+              found { print }
+            ' ../source/CHANGELOG.md > release-notes.md
+          fi
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$draft" != true ]]; then
               echo "Release $RELEASE_TAG is already published; leaving its assets unchanged."
@@ -339,8 +338,13 @@ jobs:
           else
             options=()
             if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "AgentSwitch $RELEASE_TAG" \
-              --generate-notes --notes-file release-notes.md "${options[@]}"
+            if [[ -s release-notes.md ]] && grep -q '[^[:space:]]' release-notes.md; then
+              gh release create "$RELEASE_TAG" --verify-tag --draft --title "AgentSwitch $RELEASE_TAG" \
+                --notes-file release-notes.md "${options[@]}"
+            else
+              gh release create "$RELEASE_TAG" --verify-tag --draft --title "AgentSwitch $RELEASE_TAG" \
+                --generate-notes "${options[@]}"
+            fi
           fi
           gh release upload "$RELEASE_TAG" "${assets[@]}" SHA256SUMS.txt --clobber
           gh release edit "$RELEASE_TAG" --draft=false

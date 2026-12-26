@@ -65,7 +65,23 @@ function positiveBytes(value: unknown): number | undefined {
 }
 export type ReleaseProgress = { stage: "downloading" | "verifying"; downloaded: number; total?: number };
 type Offer = { version: string; url: string; digest: string; asset: string; size?: number };
-type State = { current: string; supported: boolean; reason?: string; phase: string; available?: string; staged?: string; progress?: ReleaseProgress; error?: string; last?: unknown };
+type State = { current: string; supported: boolean; reason?: string; phase: string; available?: string; staged?: string; notes?: string; publishedAt?: string; releaseUrl?: string; progress?: ReleaseProgress; error?: string; last?: unknown };
+
+const MAX_RELEASE_NOTES_CHARS = 8_000;
+const LEGACY_BOILERPLATE = /^Packages built and tested from this version tag:[\s\S]*?Downloading or publishing this release does not update an existing installation automatically\.\s*/i;
+
+/** Normalizes GitHub Release body into concise, readable changelog markdown (#5920). */
+export function summarizeReleaseNotes(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw
+    .replace(/\r\n?/g, "\n")
+    .replace(LEGACY_BOILERPLATE, "")
+    .replace(/^\*\*Full Changelog\*\*:.*$/gim, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > MAX_RELEASE_NOTES_CHARS ? `${cleaned.slice(0, MAX_RELEASE_NOTES_CHARS - 1).trimEnd()}…` : cleaned;
+}
 
 /** All network input comes from this repository's release API. Preparing never restarts anything. */
 export class ReleaseUpdater {
@@ -98,7 +114,7 @@ export class ReleaseUpdater {
     const op = ++this.op;
     const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "AgentSwitch" }, signal: AbortSignal.timeout(20_000) });
     if (!r.ok) throw new Error(`检查 GitHub 更新失败（HTTP ${r.status}）`);
-    const v = await r.json() as { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: { name: string; browser_download_url: string; digest?: string; size?: number }[] };
+    const v = await r.json() as { tag_name?: string; draft?: boolean; prerelease?: boolean; body?: string; published_at?: string; assets?: { name: string; browser_download_url: string; digest?: string; size?: number }[] };
     if (op !== this.op) return this.snapshot();
     const version = v.tag_name?.replace(/^v/, "") ?? "";
     if (v.draft || v.prerelease || !/^v\d+\.\d+\.\d+$/.test(v.tag_name ?? "")) throw new Error("发布版本格式无效");
@@ -113,7 +129,20 @@ export class ReleaseUpdater {
       this.offer = { version, asset: file.name, url: file.browser_download_url, digest: file.digest!.slice(7), ...(size !== undefined ? { size } : {}) };
     }
     const stillReady = staged !== undefined && this.offer?.version === staged;
-    this.state = { current: this.current, supported: this.state.supported, ...(this.state.reason ? { reason: this.state.reason } : {}), phase: stillReady ? "ready" : "checked", ...(this.offer ? { available: version } : {}), ...(stillReady ? { staged } : {}) };
+    const notes = this.offer ? summarizeReleaseNotes(v.body) : undefined;
+    const publishedAt = this.offer && typeof v.published_at === "string" && /^\d{4}-\d{2}-\d{2}T/.test(v.published_at) ? v.published_at : undefined;
+    const releaseUrl = this.offer ? `https://github.com/${REPO}/releases/tag/v${version}` : undefined;
+    this.state = {
+      current: this.current,
+      supported: this.state.supported,
+      ...(this.state.reason ? { reason: this.state.reason } : {}),
+      phase: stillReady ? "ready" : "checked",
+      ...(this.offer ? { available: version } : {}),
+      ...(stillReady ? { staged } : {}),
+      ...(notes ? { notes } : {}),
+      ...(publishedAt ? { publishedAt } : {}),
+      ...(releaseUrl ? { releaseUrl } : {}),
+    };
     return this.snapshot();
   }
   prepare(version: string): State {

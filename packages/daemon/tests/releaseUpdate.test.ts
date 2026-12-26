@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ReleaseUpdater, releaseAsset, newerRelease, LINUX_INSTALL_HELPER } from "../src/files/releaseUpdate.js";
+import { ReleaseUpdater, releaseAsset, newerRelease, summarizeReleaseNotes, LINUX_INSTALL_HELPER } from "../src/files/releaseUpdate.js";
 
 afterEach(() => vi.unstubAllGlobals());
 describe("explicit node release updates", () => {
@@ -116,6 +116,46 @@ describe("explicit node release updates", () => {
       await vi.waitFor(() => expect(updater.snapshot().phase).toBe("ready"));
       expect(updater.snapshot().staged).toBe("0.2.0");
       expect(updater.snapshot().progress).toBeUndefined();
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("exposes concise changelog notes, publishedAt, and pinned releaseUrl when a newer release is found (#5920)", async () => {
+    expect(summarizeReleaseNotes("Packages built and tested from this version tag:\n- macOS\n\nDownloading or publishing this release does not update an existing installation automatically.\n\n- Added subagent viewer\n- Fixed profile sync\n\n**Full Changelog**: https://github.com/l0tk3/AgentSwitch/compare/v1.5.54...v1.6.0\n")).toBe("- Added subagent viewer\n- Fixed profile sync");
+    expect(summarizeReleaseNotes("   \n\n ")).toBeUndefined();
+    expect(summarizeReleaseNotes("a".repeat(9000))!.length).toBe(8000);
+
+    const home = mkdtempSync(join(tmpdir(), "as-release-notes-"));
+    try {
+      const asset = releaseAsset(process.platform, process.arch)!;
+      const fetcher = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+        tag_name: "v1.6.0",
+        draft: false,
+        prerelease: false,
+        published_at: "2026-12-26T08:00:00Z",
+        body: "- Subagent live view & drill-down for all 5 agents\n- Setup wizard progress bars & one-click Antigravity/Grok install\n",
+        assets: [{ name: asset, browser_download_url: `https://github.com/l0tk3/AgentSwitch/releases/download/v1.6.0/${asset}`, digest: `sha256:${"a".repeat(64)}` }],
+      }))).mockResolvedValueOnce(new Response(JSON.stringify({
+        tag_name: "v1.6.0",
+        draft: false,
+        prerelease: false,
+        published_at: "2026-12-26T08:00:00Z",
+        body: "- Should not appear when already up to date",
+        assets: [{ name: asset, browser_download_url: `https://github.com/l0tk3/AgentSwitch/releases/download/v1.6.0/${asset}`, digest: `sha256:${"a".repeat(64)}` }],
+      })));
+      vi.stubGlobal("fetch", fetcher);
+
+      const updater = new ReleaseUpdater(home, "1.5.54", join(home, "AgentSwitch.app"));
+      const checked = await updater.check();
+      expect(checked.available).toBe("1.6.0");
+      expect(checked.notes).toBe("- Subagent live view & drill-down for all 5 agents\n- Setup wizard progress bars & one-click Antigravity/Grok install");
+      expect(checked.publishedAt).toBe("2026-12-26T08:00:00Z");
+      expect(checked.releaseUrl).toBe("https://github.com/l0tk3/AgentSwitch/releases/tag/v1.6.0");
+
+      const currentUpdater = new ReleaseUpdater(home, "1.6.0", join(home, "AgentSwitch.app"));
+      const upToDate = await currentUpdater.check();
+      expect(upToDate.available).toBeUndefined();
+      expect(upToDate.notes).toBeUndefined();
+      expect(upToDate.releaseUrl).toBeUndefined();
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
