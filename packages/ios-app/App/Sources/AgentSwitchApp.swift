@@ -50,7 +50,7 @@ struct AgentSwitchApp: App {
             let screen = UserDefaults.standard.string(forKey: "uiDemoScreen")
             let model = AppModel.demo(offline: screen == "offline" || screen == "offlinemac")
             switch screen {
-            case "settings", "settingstopics", "settingsrooms", "safeguardrewind", "appearance", "holidaythemes", "customlight", "customdark", "about", "licenses", "mac", "offlinemac", "sessions", "transcript", "transcriptfiles",
+            case "settings", "settingstopics", "settingsrooms", "safeguardrewind", "appearance", "holidaythemes", "customlight", "customdark", "about", "licenses", "mac", "offlinemac", "macappupdate", "macappchangelog", "sessions", "transcript", "transcriptfiles",
                  "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "clashhelp", "clashhelpzh", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile", "storage", "storageroom",
                  "passwords", "passwordimport", "password", "passwordshown", "passwordedit": model.tab = .settings
             case "terminals", "terminalsconnecting", "terminalmenu", "terminalmenuprofile", "terminaldelete", "terminalselect", "terminaldeletemany", "terminalsearch", "terminalprofiles": model.tab = .terminals

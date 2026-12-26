@@ -89,6 +89,30 @@ public struct AgentSwitchAPI: Sendable {
         let _: InstallRequested = try await send("POST", ["update", "install"], body: [String: String]())
     }
 
+    /// Online GitHub release update state (`GET /update/release`, `#5920`); nil on older Macs (404).
+    public func releaseUpdate() async throws -> ReleaseUpdateInfo? {
+        do {
+            return try await get(["update", "release"])
+        } catch APIError.http(status: 404, message: _) {
+            return nil
+        }
+    }
+
+    /// Checks GitHub Releases for a newer version (`POST /update/release/check`, `#5920`).
+    public func checkReleaseUpdate() async throws -> ReleaseUpdateInfo {
+        try await send("POST", ["update", "release", "check"], body: [String: String](), timeout: 30)
+    }
+
+    /// Downloads & verifies a release package on the Mac (`POST /update/release/prepare`).
+    public func prepareReleaseUpdate(version: String) async throws -> ReleaseUpdateInfo {
+        try await send("POST", ["update", "release", "prepare"], body: ["version": version], timeout: 30)
+    }
+
+    /// Installs a verified release package on the Mac (`POST /update/release/install`).
+    public func installReleaseUpdate(version: String) async throws -> ReleaseUpdateInfo {
+        try await send("POST", ["update", "release", "install"], body: ["version": version], timeout: 30)
+    }
+
     // MARK: - plumbing
 
     /// Tried twice where the first did not get through. `alone`: not shared with the same read on its way (`exchange`).

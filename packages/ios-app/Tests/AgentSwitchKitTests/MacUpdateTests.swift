@@ -85,4 +85,65 @@ final class MacUpdateTests: XCTestCase {
         var late = InstallWait(before: before, asked: asked)
         XCTAssertEqual(late.step(AppUpdateInfo(running: "b", staged: nil, last: nil), at: asked.addingTimeInterval(InstallWait.span + 5)), .done)
     }
+
+    /// #5920: ReleaseUpdateInfo decoding (notes, publishedAt, releaseUrl, progress, URL safety) and API routes.
+    func testReleaseUpdateChangelogDecodingAndRoutes() async throws {
+        let fullJson = """
+        {
+          "current": "1.5.54",
+          "supported": true,
+          "phase": "checked",
+          "available": "1.5.55",
+          "notes": "  - Added subagent viewer\\n- Added changelog sheet  ",
+          "publishedAt": "2026-12-26T08:30:00Z",
+          "releaseUrl": "https://github.com/l0tk3/AgentSwitch/releases/tag/v1.5.55",
+          "progress": {"stage": "downloading", "downloaded": 50, "total": 200}
+        }
+        """
+        let full = try JSONDecoder().decode(ReleaseUpdateInfo.self, from: Data(fullJson.utf8))
+        XCTAssertEqual(full.current, "1.5.54")
+        XCTAssertEqual(full.available, "1.5.55")
+        XCTAssertEqual(full.notes, "- Added subagent viewer\n- Added changelog sheet")
+        XCTAssertEqual(full.publishedDateText, "2026-12-26")
+        XCTAssertEqual(full.validatedReleaseURL?.absoluteString, "https://github.com/l0tk3/AgentSwitch/releases/tag/v1.5.55")
+        XCTAssertTrue(full.hasChangelog)
+        XCTAssertEqual(full.progress?.percent, 25)
+
+        // Older daemon without changelog fields & non-HTTPS URL rejection
+        let minimal = try JSONDecoder().decode(ReleaseUpdateInfo.self, from: Data(#"{"current":"1.5.50","supported":true,"phase":"checked","available":"1.5.51","notes":"   ","releaseUrl":"javascript:alert(1)"}"#.utf8))
+        XCTAssertNil(minimal.notes)
+        XCTAssertNil(minimal.validatedReleaseURL)
+        XCTAssertFalse(minimal.hasChangelog)
+        XCTAssertNil(minimal.publishedDateText)
+
+        // Routes + 404 compatibility
+        let transport = FakeTransport { req, _ in
+            switch (req.httpMethod, req.url?.path) {
+            case ("GET", "/update/release"):
+                return (Data(fullJson.utf8), httpResponse(req.url))
+            case ("POST", "/update/release/check"):
+                return (Data(fullJson.utf8), httpResponse(req.url))
+            case ("POST", "/update/release/prepare"):
+                return (Data(#"{"current":"1.5.54","supported":true,"phase":"downloading","available":"1.5.55"}"#.utf8), httpResponse(req.url))
+            case ("POST", "/update/release/install"):
+                return (Data(#"{"current":"1.5.54","supported":true,"phase":"installing","available":"1.5.55","staged":"1.5.55"}"#.utf8), httpResponse(req.url))
+            default:
+                return (json(["error": "not found"]), httpResponse(req.url, status: 404))
+            }
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4400, kind: .lan)), transport: transport, token: "tok")
+        let fetched = try await api.releaseUpdate()
+        XCTAssertEqual(fetched?.available, "1.5.55")
+        let checked = try await api.checkReleaseUpdate()
+        XCTAssertEqual(checked.notes, "- Added subagent viewer\n- Added changelog sheet")
+        let prepped = try await api.prepareReleaseUpdate(version: "1.5.55")
+        XCTAssertEqual(prepped.phase, "downloading")
+        let installed = try await api.installReleaseUpdate(version: "1.5.55")
+        XCTAssertEqual(installed.phase, "installing")
+
+        let oldTransport = FakeTransport { req, _ in (json(["error": "not found"]), httpResponse(req.url, status: 404)) }
+        let oldApi = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4400, kind: .lan)), transport: oldTransport, token: "tok")
+        let nilRelease = try await oldApi.releaseUpdate()
+        XCTAssertNil(nilRelease)
+    }
 }

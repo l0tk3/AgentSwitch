@@ -447,12 +447,29 @@ enum DemoData {
         }
     }
 
+    /// Demo online release update with concise changelog notes (`#5920`).
+    static let releaseUpdate = ReleaseUpdateInfo(
+        current: "1.5.54",
+        supported: true,
+        phase: "checked",
+        available: "1.5.55",
+        notes: """
+        ### What's New
+        - **Simple View Subagents**: Inspect live and historical sub-agents across Claude Code, Codex, Antigravity, OpenCode, and Grok with instant modal switching.
+        - **Unified Composer**: Mac-aligned floating capsule input bar with pinned `Tasks` and running sub-agent indicators.
+        - **Release Changelog**: View concise release notes directly before downloading or installing a Mac update.
+        """,
+        publishedAt: "2026-12-26T08:30:00Z",
+        releaseUrl: "https://github.com/l0tk3/AgentSwitch/releases/tag/v1.5.55"
+    )
+
     /// Where 设置 opens for a demo screen.
     static func settingsPath(_ screen: String?) -> [SettingsRoute] {
         switch screen {
         case "settingstopics": return [.roomsAndTopics]
         case "settingsrooms": return [.roomsOnMac]
         case "about": return [.about]
+        case "macappupdate", "macappchangelog": return [.macApp]
         case "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "clashhelp", "clashhelpzh": return [.clash]
         case "proxybrowser": return [.proxy(.browser)]
         case "proxyprofile": return proxyProfiles["claude-code"]?.profiles.first.map { [.proxy(.profile(agent: "claude-code", profile: $0))] } ?? []

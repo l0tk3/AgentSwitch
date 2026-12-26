@@ -682,12 +682,23 @@ private struct RoomsOnMacPage: View {
 }
 
 private struct MacAppPage: View {
+    @State private var changelog: ReleaseChangelog?
+
     var body: some View {
         LookForm {
-            MacAppSection()
+            MacAppSection { changelog = $0 }
         }
         .navigationTitle("Mac App")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $changelog) { item in
+            ReleaseChangelogSheet(
+                version: item.version,
+                notes: item.notes,
+                publishedDate: item.publishedDate,
+                releaseURL: item.releaseURL
+            )
+            .followsLook()
+        }
     }
 }
 
