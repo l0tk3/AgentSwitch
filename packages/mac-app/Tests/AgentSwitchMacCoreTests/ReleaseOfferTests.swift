@@ -86,4 +86,50 @@ final class ReleaseOfferTests: XCTestCase {
             XCTAssertFalse(s.contains("。"), s)
         }
     }
+
+    func testChangelogMetadataDecodingAndValidation() throws {
+        let withNotes = try state("""
+        {
+          "current": "1.5.54",
+          "supported": true,
+          "phase": "checked",
+          "available": "1.5.55",
+          "notes": "- Subagent drill-down modal\\n- Concise release changelog viewer",
+          "publishedAt": "2026-12-26T08:30:00Z",
+          "releaseUrl": "https://github.com/agentswitch/AgentSwitch/releases/tag/v1.5.55"
+        }
+        """)
+        XCTAssertTrue(withNotes.hasChangelog)
+        XCTAssertEqual(withNotes.notes, "- Subagent drill-down modal\n- Concise release changelog viewer")
+        XCTAssertNotNil(withNotes.publishedDate)
+        XCTAssertEqual(withNotes.releaseURL?.absoluteString, "https://github.com/agentswitch/AgentSwitch/releases/tag/v1.5.55")
+
+        // Legacy daemon response omits notes/publishedAt/releaseUrl.
+        let legacy = try state(#"{"current":"1.5.54","supported":true,"phase":"checked","available":"1.5.55"}"#)
+        XCTAssertNil(legacy.notes)
+        XCTAssertNil(legacy.publishedDate)
+        XCTAssertNil(legacy.releaseURL)
+        XCTAssertFalse(legacy.hasChangelog)
+
+        // Blank strings and non-HTTPS URLs are ignored safely.
+        let sanitized = try state("""
+        {
+          "current": "1.5.54",
+          "supported": true,
+          "phase": "checked",
+          "available": "1.5.55",
+          "notes": "   \\n  ",
+          "publishedAt": "not-a-date",
+          "releaseUrl": "javascript:alert(1)"
+        }
+        """)
+        XCTAssertNil(sanitized.notes)
+        XCTAssertNil(sanitized.publishedDate)
+        XCTAssertNil(sanitized.releaseURL)
+        XCTAssertFalse(sanitized.hasChangelog)
+
+        // Notes without available version never claim a changelog for an update.
+        let noUpdate = try state(#"{"current":"1.5.55","supported":true,"phase":"checked","notes":"- stray"}"#)
+        XCTAssertFalse(noUpdate.hasChangelog)
+    }
 }

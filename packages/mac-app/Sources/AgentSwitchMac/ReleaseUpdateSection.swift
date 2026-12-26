@@ -10,6 +10,7 @@ struct ReleaseUpdateSection: View {
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
     @State private var confirm = false
+    @State private var showingChangelog = false
 
     private var releases: ReleaseUpdates { model.releases }
     private var state: NodeReleaseUpdate? { releases.state }
@@ -63,6 +64,12 @@ struct ReleaseUpdateSection: View {
         } message: {
             Text(ReleaseUpdates.confirmText)
         }
+        .sheet(isPresented: $showingChangelog) {
+            if let state {
+                ReleaseChangelogSheet(state: state)
+                    .environment(\.interfaceLook, look)
+            }
+        }
         // Downloading, the app's model follows it every two seconds.
         .task { await releases.refresh() }
     }
@@ -82,7 +89,11 @@ struct ReleaseUpdateSection: View {
     @ViewBuilder
     private var actionControls: some View {
         HStack(spacing: 8) {
-            PixelSettingsLink(title: "View Releases…", destination: ReleaseCheck.releasesURL).fixedSize()
+            if state?.hasChangelog == true {
+                ReleaseChangelogButton { showingChangelog = true }.fixedSize()
+            } else {
+                PixelSettingsLink(title: "View Releases…", destination: ReleaseCheck.releasesURL).fixedSize()
+            }
             if state?.phase == "ready", let staged = state?.staged {
                 if look.isClassic {
                     Button("Install \(staged)…") { confirm = true }.disabled(busy || installing).fixedSize()

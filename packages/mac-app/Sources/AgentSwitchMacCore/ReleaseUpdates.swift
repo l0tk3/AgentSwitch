@@ -247,4 +247,13 @@ public final class ReleaseUpdates {
         askWhenReady = nil
         if now.phase == "ready", now.staged == asked, offer == asked, inFront() { askToInstall(asked) }
     }
+
+    #if DEBUG
+    /// Stages a release state for previews and UI tests without touching a live daemon (`#5920`).
+    public func stage(_ next: NodeReleaseUpdate?, checkedAt: Date? = nil) {
+        client = { nil }
+        state = next
+        self.checkedAt = checkedAt
+    }
+    #endif
 }

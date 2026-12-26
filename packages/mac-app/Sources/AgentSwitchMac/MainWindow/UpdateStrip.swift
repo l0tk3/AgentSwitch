@@ -6,6 +6,8 @@ import SwiftUI
 /// Version` (quiet until a newer one), `Don't Remind Me` (the looking off, Settings › General › App Updates turns it on).
 struct UpdateStrip: View {
     let releases: ReleaseUpdates
+    @Environment(\.interfaceLook) private var look
+    @State private var showingChangelog = false
 
     static let height: CGFloat = 24
 
@@ -27,6 +29,10 @@ struct UpdateStrip: View {
                         .frame(width: 96)
                         .layoutPriority(1)
                 } else if !line.busy {
+                    if releases.state?.hasChangelog == true {
+                        ReleaseChangelogButton { showingChangelog = true }
+                            .layoutPriority(1)
+                    }
                     Button { releases.update() } label: { BracketLabel(word: releases.readyToInstall ? "Install…" : "Update…") }
                         .buttonStyle(BracketButtonStyle(role: .primary, size: 12))
                         .disabled(!line.actionable || releases.busy)
@@ -45,6 +51,12 @@ struct UpdateStrip: View {
             .padding(.horizontal, 12)
             .frame(height: Self.height)
             .background(Color.signal.opacity(0.07))
+            .sheet(isPresented: $showingChangelog) {
+                if let state = releases.state {
+                    ReleaseChangelogSheet(state: state)
+                        .environment(\.interfaceLook, look)
+                }
+            }
         }
     }
 }

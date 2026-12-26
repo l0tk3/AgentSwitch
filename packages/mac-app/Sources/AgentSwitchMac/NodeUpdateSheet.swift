@@ -4,11 +4,13 @@ import SwiftUI
 struct NodeUpdateSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.interfaceLook) private var look
     let node: NodeStatus
     @State private var state: NodeReleaseUpdate?
     @State private var problem: String?
     @State private var busy = false
     @State private var confirm = false
+    @State private var showingChangelog = false
     @State private var installing = false
     @State private var expected: String?
     @State private var completed = false
@@ -19,7 +21,16 @@ struct NodeUpdateSheet: View {
             Text("Update · \(node.name)").font(.headline)
             if let state {
                 LabeledContent("Current", value: state.current)
-                if let available = state.available { LabeledContent("Available", value: available) }
+                if let available = state.available {
+                    LabeledContent("Available") {
+                        HStack(spacing: 10) {
+                            Text(available)
+                            if state.hasChangelog {
+                                ReleaseChangelogButton { showingChangelog = true }
+                            }
+                        }
+                    }
+                }
                 if let reason = state.reason { Text(reason).foregroundStyle(.secondary) }
                 if let error = state.error { Text(error).foregroundStyle(.red) }
                 if state.phase == "downloading" {
@@ -55,6 +66,12 @@ struct NodeUpdateSheet: View {
         .confirmationDialog("更新 \(node.name)？", isPresented: $confirm) {
             Button("Install & Restart") { expected = state?.staged; run("install", version: expected) }
         } message: { Text("仅在此确认后替换远程节点版本并重启服务。") }
+        .sheet(isPresented: $showingChangelog) {
+            if let state {
+                ReleaseChangelogSheet(state: state)
+                    .environment(\.interfaceLook, look)
+            }
+        }
         .task {
             await refresh()
             while !Task.isCancelled {
