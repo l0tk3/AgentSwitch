@@ -150,6 +150,7 @@ final class TerminalsModel {
     /// (docs/profiles-v0.md §3.3); not kept here — the service remembers the one last started under.
     var profiles: [String: AgentProfiles] = [:]
     var pickedProfiles: [String: String] = [:]
+    @ObservationIgnored var profilesFetchGen = 0
     var folderText = ""
     var createError = ""
     var starting = false

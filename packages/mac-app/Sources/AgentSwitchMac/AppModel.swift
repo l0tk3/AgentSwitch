@@ -70,6 +70,17 @@ final class AppModel {
 
     /// Every install of the four agent CLIs found on this Mac, with versions and sizes as they come in.
     var agents: [AgentReport] = []
+    /// Per-node profile mutation counter (`""` for this Mac) bumped by `AgentSettingsState` so Terminals and Rooms
+    /// refresh profiles immediately when a profile is added, renamed, edited, or deleted (`#5881`).
+    private(set) var profilesRevisions: [String: Int] = [:]
+
+    func profilesRevision(for node: String?) -> Int {
+        profilesRevisions[node ?? "", default: 0]
+    }
+
+    func notifyProfilesChanged(node: String?) {
+        profilesRevisions[node ?? "", default: 0] += 1
+    }
     /// What the vendors published when last asked: the saved answer until the first check of this launch.
     var agentReleases: AgentReleaseInfo?
     var agentsChecking = false

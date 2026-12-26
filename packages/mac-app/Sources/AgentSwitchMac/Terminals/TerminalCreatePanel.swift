@@ -12,6 +12,7 @@ struct TerminalCreatePanel: View {
     /// In a pane among several: no wordmark, closer set.
     let compact: Bool
     @Environment(\.interfaceLook) private var look
+    @Environment(\.onScreen) private var onScreen
     @State private var pickingFolder = false
     @State private var completion = PathCompleter()
 
@@ -54,6 +55,9 @@ struct TerminalCreatePanel: View {
         }
         // Over a pane of the simple view's look, the panel takes it too.
         .background(model.focusedLight ? Look.ground : Color(nsColor: model.ground))
+        .task(id: onScreen) {
+            if onScreen { await model.refreshProfiles() }
+        }
     }
 
     // MARK: the agent
@@ -444,6 +448,7 @@ struct TerminalSheetView: View {
     let sheet: TerminalSheet
     let model: TerminalsModel
     @Environment(\.interfaceLook) private var look
+    @Environment(\.onScreen) private var onScreen
     @State private var pickingFolder = false
     @State private var completion = PathCompleter()
 

@@ -26,14 +26,20 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
     /// keeps its screens' streams but takes nothing.
     var onScreen = false { didSet { if onScreen != oldValue { seenChanged() } } }
     private var visible = true
+    private weak var appModel: AppModel?
+    private let node: String?
+    private var lastProfilesRevision: Int
     private var keyMonitor: Any?
     private var clickMonitor: Any?
     private var stopped = false
 
     /// `node`: the node whose terminals these are (docs/mesh-v0.md §5.2); nil: this Mac's. Each node's page remembers
     /// its own layout (`defaults(node:)`), apart from this Mac's page and from every other node's.
-    init(model appModel: AppModel, node: String? = nil) {
-        model = TerminalsModel(client: { appModel.client(on: node) }, defaults: node.map(Self.defaults(node:)) ?? Self.defaults)
+    init(model appModel: AppModel, node: String? = nil, client customClient: (() -> DaemonClient)? = nil) {
+        self.appModel = appModel
+        self.node = node
+        lastProfilesRevision = appModel.profilesRevision(for: node)
+        model = TerminalsModel(client: customClient ?? { appModel.client(on: node) }, defaults: node.map(Self.defaults(node:)) ?? Self.defaults)
         host = NSHostingView(rootView: TerminalsPageView(model: model))
         host.sizingOptions = []
         super.init()
@@ -114,9 +120,11 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
     }
 
     func windowKeyChanged(_ key: Bool) {
-        // Brought to the front: each terminal's size is this window's when nobody else has it.
+        // Brought to the front: each terminal's size is this window's when nobody else has it, and profiles sync in case
+        // Settings edited them while another window had focus (`#5881`).
         guard key, onScreen else { return }
         for pane in model.panes.values { pane.screen.windowBecameKey() }
+        Task { await model.refreshProfiles() }
     }
 
     func windowVisible(_ visible: Bool) {
@@ -129,6 +137,7 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
         guard !stopped else { return }
         model.setActive(onScreen && visible)
         guard onScreen else { return }
+        if visible { Task { await model.refreshProfiles() } }
         if window?.isKeyWindow == true { for pane in model.panes.values { pane.screen.windowBecameKey() } }
         focus()
     }
@@ -176,6 +185,11 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
     }
 
     private func tell() {
+        let rev = appModel?.profilesRevision(for: node) ?? lastProfilesRevision
+        if rev != lastProfilesRevision {
+            lastProfilesRevision = rev
+            Task { await model.refreshProfiles() }
+        }
         let terminal = model.current
         let session = model.focused?.session
         let name = terminal.map { TerminalWindowText.folder($0.workdir) } ?? ""

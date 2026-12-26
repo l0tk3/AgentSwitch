@@ -56,6 +56,7 @@ struct RoomsPage: View {
                     tell()
                     return
                 }
+                if shown { model.loadProfiles() }
                 while !Task.isCancelled {
                     if desk {
                         // The node shown's own dispatch, this Mac's or another's (user #263).
@@ -69,6 +70,8 @@ struct RoomsPage: View {
                 }
             }
             .onChange(of: state.nodeId) { model.reset(); model.pinned = nil; dispatch = nil }
+            .onChange(of: app.profilesRevision(for: state.nodeId)) { model.loadProfiles() }
+            .onChange(of: shown) { _, isShown in if isShown { model.loadProfiles() } }
             .onChange(of: state.newRoomRequests) { if !desk { model.open(.new) } }
             .onChange(of: state.importRoomRequests) { if !desk { model.importRooms() } }
             .onChange(of: state.roomRequest?.n) { if !desk, let id = state.takeRoomRequest() { model.selected = id } }

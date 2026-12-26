@@ -195,8 +195,15 @@ extension TerminalsModel {
 
     /// Each agent's profiles (docs/profiles-v0.md §3.3): what the new-terminal panel and `Resume As` choose between.
     func refreshProfiles() async {
-        guard let all = try? await client().profiles() else { return }
-        if profiles != all { profiles = all }
+        profilesFetchGen += 1
+        let gen = profilesFetchGen
+        guard let all = try? await client().profiles(), gen == profilesFetchGen else { return }
+        if profiles != all {
+            profiles = all
+            for (agent, id) in pickedProfiles where all[agent]?.profiles.contains(where: { $0.id == id }) != true {
+                pickedProfiles.removeValue(forKey: agent)
+            }
+        }
     }
 
     /// The profile the panel has chosen for the agent picked: nil when the agent has only the Mac's own.

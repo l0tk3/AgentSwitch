@@ -2632,7 +2632,13 @@ final class RoomsModel {
     /// Every agent's profiles (`profiles`, below) read again, for `Continue As` on a member's card (user #503).
     func loadProfiles() {
         guard !demo else { return }
-        Task { if let all = try? await client().profiles() { profiles = all } }
+        profilesFetchGen += 1
+        let gen = profilesFetchGen
+        let expectedNode = nodeId
+        Task {
+            guard let all = try? await client().profiles(), gen == profilesFetchGen, expectedNode == nodeId else { return }
+            if profiles != all { profiles = all }
+        }
     }
 
     /// The profiles a member's terminal could go on under (`Continue As`): its agent's, but the one it runs under now;
@@ -2848,6 +2854,7 @@ final class RoomsModel {
     /// name and topic changed.
     /// Each agent's profiles, for a session started from the sheet (user #504).
     private(set) var profiles: [String: AgentProfiles] = [:]
+    @ObservationIgnored private var profilesFetchGen = 0
     /// Each agent's models, and the thinking levels of its default one, for the same sheet (user #506).
     private(set) var models: [String: [TerminalModelOption]] = [:]
     private(set) var efforts: [String: [String]] = [:]

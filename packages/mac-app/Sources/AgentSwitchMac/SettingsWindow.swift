@@ -211,6 +211,9 @@ final class SettingsWindowController {
 
     init(model: AppModel) {
         self.model = model
+        navigation.agents.onProfilesChanged = { [weak model] node in
+            model?.notifyProfilesChanged(node: node)
+        }
         pageObserver = NotificationCenter.default.addObserver(forName: Self.pageRequest, object: nil, queue: .main) { [weak self] note in
             let tab = (note.userInfo?["tab"] as? String).flatMap(SettingsTab.init(rawValue:))
             MainActor.assumeIsolated { self?.show(tab) }

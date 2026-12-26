@@ -24,6 +24,8 @@ final class AgentSettingsState {
     private(set) var boardProblem: String?
     /// Counts what changes the profiles here: a list asked for before a change is not put over it.
     @ObservationIgnored private var changes = 0
+    /// Notifies `AppModel` when profiles on `node` (`nil`: this Mac) change so Terminals/Rooms refresh immediately (`#5881`).
+    @ObservationIgnored var onProfilesChanged: ((String?) -> Void)?
 
     // MARK: where one is
 
@@ -125,6 +127,7 @@ final class AgentSettingsState {
     func take(_ agents: [String: AgentProfiles]) {
         changes += 1
         show(agents)
+        onProfilesChanged?(node)
     }
 
     private func show(_ agents: [String: AgentProfiles]) {
