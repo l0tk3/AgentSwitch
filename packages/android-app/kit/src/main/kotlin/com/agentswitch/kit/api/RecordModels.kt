@@ -32,6 +32,8 @@ data class RecordStep(
     val removed: Int? = null,
     /** Pictures the step brought back (a picture file read, a screenshot taken): how many (never below 0 when read). */
     val images: Int = 0,
+    /** Linked sub-agent id for `kind == Agent` steps (daemon-5887; null from older daemons). */
+    val subagentId: String? = null,
 ) {
     enum class Kind(val rawValue: String) {
         Read("read"), Search("search"), List("list"), Run("run"), Edit("edit"), Write("write"), Web("web"), Agent("agent"),
@@ -57,6 +59,7 @@ internal object RecordStepSerializer : ObjectReader<RecordStep>("RecordStep") {
             added = o.lenientInt("added"),
             removed = o.lenientInt("removed"),
             images = maxOf(0, o.lenientInt("images") ?: 0),
+            subagentId = o.lenientString("subagentId")?.takeIf { it.isNotEmpty() },
         )
     }
 }

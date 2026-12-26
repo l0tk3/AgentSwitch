@@ -57,10 +57,16 @@ import com.agentswitch.android.design.lookShape
 import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
+import com.agentswitch.kit.api.RecordItem
+import com.agentswitch.kit.api.RecordStep
 import com.agentswitch.kit.api.SessionSummary
+import com.agentswitch.kit.api.SubagentDisplay
+import com.agentswitch.kit.api.SubagentSummary
+import com.agentswitch.kit.api.sessionSubagents
 import com.agentswitch.kit.feed.MessageDisplay
 import com.agentswitch.kit.feed.ModelName
 import com.agentswitch.kit.support.PathDisplay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -94,10 +100,27 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
     val listState = rememberLazyListState()
     var menu by remember { mutableStateOf(false) }
     var anchor by remember { mutableStateOf<Rect?>(null) }
+    var subagents by remember(session.id) { mutableStateOf<List<SubagentSummary>>(emptyList()) }
+    var openSubagentId by remember(session.id) { mutableStateOf<String?>(null) }
+
+    suspend fun loadSubagents() {
+        val api = model.api
+        if (api == null) {
+            if (BuildConfig.DEBUG) subagents = DemoData.subagents(screen)
+            return
+        }
+        try {
+            subagents = api.sessionSubagents(session.harness, session.sessionId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
 
     suspend fun load() {
         record.follow(session.harness, session.sessionId)
         record.refresh(model.api)
+        loadSubagents()
     }
     WhileStarted(session.id) {
         load()
@@ -125,67 +148,104 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
         PixelBox(anchor = anchor, cancel = null, actions = listOf(PixelBox.Action("Show in Files") { showInFiles() }))
     }
 
-    Column(Modifier.fillMaxSize().background(Theme.base)) {
-        NavBar(
-            MessageDisplay.readable(shown.displayTitle),
-            leading = { BarBack({ nav.pop() }) },
-            trailing = {
-                BarWord(
-                    "⋯", { menu = true }, enabled = shown.cwd.isNotEmpty(),
-                    modifier = Modifier.onGloballyPositioned { anchor = it.boundsInRoot() },
-                    color = if (LocalLook.current.isClassic) Theme.signal else Theme.ink,
-                )
-            },
-        )
-        LazyColumn(
-            Modifier.weight(1f).fillMaxWidth(), listState,
-            contentPadding = PaddingValues(horizontal = Theme.Space.l, vertical = Theme.Space.m),
-            verticalArrangement = Arrangement.spacedBy(Theme.Space.l),
-        ) {
-            item(key = "header") { Header(shown) }
-            record.error?.let { error -> item(key = "error") { Text(error, color = Theme.failed, style = plain(13)) } }
-            if (record.loaded) {
-                if (record.items.isEmpty() && record.error == null) {
-                    item(key = "empty") { Text("无记录。会话可能已被删除。", color = Theme.inkDim, style = plain(13)) }
-                }
-                if (record.more) {
-                    item(key = "earlier") {
-                        Row(
-                            Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, null, enabled = !record.loadingEarlier, role = Role.Button) {
-                                scope.launch { record.earlier(model.api) }
-                            }.padding(vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (record.loadingEarlier) BrailleSpinner(color = Theme.secondaryInk)
-                            Text(lookWord("Earlier"), color = Theme.signal, style = mono(13, FontWeight.Medium))
-                        }
+    val unmatchedTopSubagents = remember(record.items, subagents) {
+        if (subagents.isEmpty()) emptyList()
+        else {
+            val matchedIds = HashSet<String>()
+            for (item in record.items) {
+                if (item.kind != RecordItem.Kind.Work) continue
+                for (step in item.steps) {
+                    if (step.kind == RecordStep.Kind.Agent) {
+                        SubagentDisplay.matchStep(step, subagents)?.let { matchedIds.add(it.id) }
                     }
                 }
-                items(record.items, key = { it.id }) { item ->
-                    RecordItemRow(
-                        item,
-                        changes = if (hasChanges) ({ nav.present("changes") { ChangesSheet(session.harness, session.sessionId, item.id) } }) else null,
-                        pictures = RecordPictureSource(session.harness, session.sessionId),
-                    )
-                }
-            } else if (record.error == null) {
-                item(key = "loading") {
-                    Box(Modifier.fillMaxWidth().padding(top = Theme.Space.xl), contentAlignment = Alignment.Center) { BrailleSpinner(color = Theme.secondaryInk) }
-                }
             }
-            item(key = "end") { Spacer(Modifier.height(1.dp)) }
+            SubagentDisplay.topLevel(subagents).filter { it.id !in matchedIds }
         }
-        if (resume != null && session.harness in resumable) {
-            Box(Modifier.fillMaxWidth().background(Theme.base).windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = Theme.Space.l, vertical = Theme.Space.s)) {
-                if (resuming) {
-                    Box(
-                        Modifier.fillMaxWidth().background(Theme.fill, lookShape(10.dp)).padding(vertical = 10.dp),
-                        contentAlignment = Alignment.Center,
-                    ) { BrailleSpinner(color = if (LocalLook.current.isClassic) Theme.onFill else Theme.base) }
-                } else {
-                    SquareButton("Resume", resume, prominent = true)
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().background(Theme.base)) {
+            NavBar(
+                MessageDisplay.readable(shown.displayTitle),
+                leading = { BarBack({ nav.pop() }) },
+                trailing = {
+                    BarWord(
+                        "⋯", { menu = true }, enabled = shown.cwd.isNotEmpty(),
+                        modifier = Modifier.onGloballyPositioned { anchor = it.boundsInRoot() },
+                        color = if (LocalLook.current.isClassic) Theme.signal else Theme.ink,
+                    )
+                },
+            )
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(), listState,
+                contentPadding = PaddingValues(horizontal = Theme.Space.l, vertical = Theme.Space.m),
+                verticalArrangement = Arrangement.spacedBy(Theme.Space.l),
+            ) {
+                item(key = "header") { Header(shown) }
+                record.error?.let { error -> item(key = "error") { Text(error, color = Theme.failed, style = plain(13)) } }
+                if (record.loaded) {
+                    if (record.items.isEmpty() && record.error == null) {
+                        item(key = "empty") { Text("无记录。会话可能已被删除。", color = Theme.inkDim, style = plain(13)) }
+                    }
+                    if (record.more) {
+                        item(key = "earlier") {
+                            Row(
+                                Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, null, enabled = !record.loadingEarlier, role = Role.Button) {
+                                    scope.launch { record.earlier(model.api) }
+                                }.padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (record.loadingEarlier) BrailleSpinner(color = Theme.secondaryInk)
+                                Text(lookWord("Earlier"), color = Theme.signal, style = mono(13, FontWeight.Medium))
+                            }
+                        }
+                    }
+                    items(record.items, key = { it.id }) { item ->
+                        RecordItemRow(
+                            item,
+                            changes = if (hasChanges) ({ nav.present("changes") { ChangesSheet(session.harness, session.sessionId, item.id) } }) else null,
+                            pictures = RecordPictureSource(session.harness, session.sessionId),
+                            subagents = subagents,
+                            onOpenSubagent = { subId -> openSubagentId = subId },
+                        )
+                    }
+                    if (unmatchedTopSubagents.isNotEmpty()) {
+                        item(key = "subagents-unmatched") {
+                            SubagentInlineList(unmatchedTopSubagents, onOpen = { subId -> openSubagentId = subId })
+                        }
+                    }
+                } else if (record.error == null) {
+                    item(key = "loading") {
+                        Box(Modifier.fillMaxWidth().padding(top = Theme.Space.xl), contentAlignment = Alignment.Center) { BrailleSpinner(color = Theme.secondaryInk) }
+                    }
+                }
+                item(key = "end") { Spacer(Modifier.height(1.dp)) }
+            }
+            if (resume != null && session.harness in resumable) {
+                Box(Modifier.fillMaxWidth().background(Theme.base).windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = Theme.Space.l, vertical = Theme.Space.s)) {
+                    if (resuming) {
+                        Box(
+                            Modifier.fillMaxWidth().background(Theme.fill, lookShape(10.dp)).padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { BrailleSpinner(color = if (LocalLook.current.isClassic) Theme.onFill else Theme.base) }
+                    } else {
+                        SquareButton("Resume", resume, prominent = true)
+                    }
                 }
             }
+        }
+        val activeSheetId = openSubagentId
+        if (activeSheetId != null) {
+            SubagentSheetOverlay(
+                harness = session.harness,
+                sessionId = session.sessionId,
+                initialId = activeSheetId,
+                subagents = subagents,
+                onRefreshSubagents = { loadSubagents() },
+                onDismiss = { openSubagentId = null },
+                demoRecord = if (BuildConfig.DEBUG) ({ subId -> DemoData.subagentRecord(subId) }) else null,
+            )
         }
     }
 }

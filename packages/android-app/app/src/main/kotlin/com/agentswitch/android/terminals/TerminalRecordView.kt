@@ -61,9 +61,12 @@ import com.agentswitch.android.design.plain
 import com.agentswitch.android.design.rememberBeat
 import com.agentswitch.kit.api.RecordItem
 import com.agentswitch.kit.api.RecordQuestion
+import com.agentswitch.kit.api.RecordStep
 import com.agentswitch.kit.api.ScreenChoices
 import com.agentswitch.kit.api.ScreenNotice
 import com.agentswitch.kit.api.SentReply
+import com.agentswitch.kit.api.SubagentDisplay
+import com.agentswitch.kit.api.SubagentSummary
 import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.feed.MessageDisplay
@@ -84,7 +87,19 @@ import kotlinx.coroutines.launch
  * (the page's shell owns them on Android): putting the keyboard away on a tap in the record.
  */
 @Composable
-fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, terminal: TerminalInfo, git: String?, verbose: Boolean, openTerminal: () -> Unit, modelName: String? = null, modifier: Modifier = Modifier) {
+fun TerminalRecordView(
+    page: TerminalPageModel,
+    record: SessionRecordModel,
+    terminal: TerminalInfo,
+    git: String?,
+    verbose: Boolean,
+    openTerminal: () -> Unit,
+    modelName: String? = null,
+    subagents: List<SubagentSummary> = emptyList(),
+    onOpenSubagent: ((String) -> Unit)? = null,
+    showInlineLiveSubagents: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
     val model = LocalAppModel.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
@@ -102,6 +117,21 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
     val latestUnrecoveredErrorId = remember(shown) { RecordNoteDisplay.latestUnrecoveredErrorId(shown) }
     val canRetryError = !working && page.status != TerminalStatus.Exited && page.retry == null && page.permissions.isEmpty() && page.choices == null
     val demoScreen = if (LocalDemo.current) LocalDemoScreen.current else null
+    val unmatchedTopSubagents = remember(shown, subagents, onOpenSubagent) {
+        if (onOpenSubagent == null || subagents.isEmpty()) emptyList()
+        else {
+            val matchedIds = HashSet<String>()
+            for (item in shown) {
+                if (item.kind != RecordItem.Kind.Work) continue
+                for (step in item.steps) {
+                    if (step.kind == RecordStep.Kind.Agent) {
+                        SubagentDisplay.matchStep(step, subagents)?.let { matchedIds.add(it.id) }
+                    }
+                }
+            }
+            SubagentDisplay.topLevel(subagents).filter { it.id !in matchedIds }
+        }
+    }
 
     var atEnd by remember { mutableStateOf(true) }
     var unseen by remember { mutableStateOf(false) }
@@ -176,7 +206,14 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
                     onRetry = if (isLatestError && canRetryError) ({ scope.launch { page.send("continue", sealed = false, fromBox = false) } }) else null,
                     retryBusy = page.sending,
                     demoExpand = isLatestError && (demoScreen == "simpleerrors" || demoScreen == "simpleerrorsdark"),
+                    subagents = subagents,
+                    onOpenSubagent = onOpenSubagent,
                 )
+            }
+            if (unmatchedTopSubagents.isNotEmpty() && onOpenSubagent != null) {
+                item(key = "subagents-unmatched") {
+                    SubagentInlineList(unmatchedTopSubagents, onOpen = onOpenSubagent)
+                }
             }
             // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14).
             page.writing?.let { writing ->
@@ -185,9 +222,15 @@ fun TerminalRecordView(page: TerminalPageModel, record: SessionRecordModel, term
                     MarkdownView(writing.text + " ▍", Modifier.fillMaxWidth().alpha(if (writing.thinking) 0.62f else 1f).semantics { contentDescription = said })
                 }
             }
-            if (working && page.permissions.isEmpty()) {
+            val activeActivity = page.activity ?: terminal.activity
+            val hasRunningSubagents = subagents.any { it.isRunning } || (if (page.activityKnown) page.subagents else terminal.subagents).isNotEmpty()
+            val showNow = working && page.permissions.isEmpty() && (
+                showInlineLiveSubagents || !hasRunningSubagents || activeActivity != null || page.retry != null || page.progress != null
+                )
+            if (showNow) {
                 item(key = "now") {
-                    NowLine(page.activity ?: terminal.activity, if (page.activityKnown) page.subagents else terminal.subagents, page.activitySince, progress = page.progress, retry = page.retry)
+                    val liveSubs = if (showInlineLiveSubagents) (if (page.activityKnown) page.subagents else terminal.subagents) else emptyList()
+                    NowLine(activeActivity, liveSubs, page.activitySince, progress = page.progress, retry = page.retry)
                 }
             }
             items(page.permissions, key = { "permission-${it.id}" }) { p ->

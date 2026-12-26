@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -39,6 +40,8 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -55,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
@@ -147,12 +151,17 @@ import com.agentswitch.android.demo.LocalDemo
 import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.platform.ImagePrep
 import com.agentswitch.android.platform.PhoneScreen
+import com.agentswitch.kit.api.SubagentDisplay
+import com.agentswitch.kit.api.SubagentSummary
 import com.agentswitch.kit.api.TerminalDaybreak
 import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.TerminalKey
 import com.agentswitch.kit.api.TerminalModelMenu
 import com.agentswitch.kit.api.TerminalModelOption
 import com.agentswitch.kit.api.TerminalStatus
+import com.agentswitch.kit.api.TerminalSubagent
+import com.agentswitch.kit.api.sessionSubagents
+import kotlinx.coroutines.CancellationException
 import com.agentswitch.kit.design.PixelArt
 import com.agentswitch.kit.design.PixelIcon
 import com.agentswitch.kit.feed.EffortDisplay
@@ -286,6 +295,9 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
     var wheelStamp by remember { mutableIntStateOf(0) }
     var screenOrigin by remember { mutableStateOf(Offset.Zero) }
     val focus = remember { FocusRequester() }
+    val demo = LocalDemo.current
+    var fetchedSubagents by remember(opened.harness, id) { mutableStateOf<List<SubagentSummary>>(emptyList()) }
+    var openSubagentId by remember(id) { mutableStateOf<String?>(null) }
 
     val listed = model.terminals.terminals.firstOrNull { it.id == page.id } ?: opened
     val workdir = listed.workdir
@@ -323,6 +335,29 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
             delay(10_000)
         }
     }
+    val liveSubagents = if (page.activityKnown) page.subagents else listed.subagents
+    val mergedSubagents = remember(fetchedSubagents, liveSubagents) { SubagentDisplay.mergeLive(fetchedSubagents, liveSubagents) }
+    val runningSubagents = remember(mergedSubagents) { SubagentDisplay.runningOf(mergedSubagents) }
+
+    suspend fun refreshSubagents() {
+        val sid = recordSession
+        if (demo) {
+            fetchedSubagents = DemoData.subagents(demoScreen)
+            return
+        }
+        val api = model.api ?: return
+        if (sid == null) {
+            fetchedSubagents = emptyList()
+            return
+        }
+        try {
+            fetchedSubagents = api.sessionSubagents(listed.harness, sid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
     // The record of the terminal's session: read when the page opens in the simple view and when the agent says which
     // session it is; again whenever the Mac says it changed, and on a timer besides (OpenCode's sessions share one
     // database, and an older Mac says nothing).
@@ -330,13 +365,25 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
         if (!simple) return@LaunchedEffect
         record.follow(listed.harness, recordSession)
         record.refresh(model.api)
+        refreshSubagents()
         while (true) {
-            delay(if (page.recordRev == null) (if (page.status == TerminalStatus.Working) 3_000 else 10_000) else 20_000)
+            delay(if (page.recordRev == null) (if (page.status == TerminalStatus.Working || runningSubagents.isNotEmpty()) 3_000 else 10_000) else 20_000)
             record.refresh(model.api)
+            refreshSubagents()
         }
     }
-    LaunchedEffect(page.recordRev) { if (simple && page.recordRev != null) record.refresh(model.api) }
-    LaunchedEffect(page.status) { if (simple) record.refresh(model.api) }
+    LaunchedEffect(page.recordRev) {
+        if (simple && page.recordRev != null) {
+            record.refresh(model.api)
+            refreshSubagents()
+        }
+    }
+    LaunchedEffect(page.status, liveSubagents.size) {
+        if (simple) {
+            record.refresh(model.api)
+            refreshSubagents()
+        }
+    }
     // Restarted on its agent's new version (lead #4183): the new terminal takes this page's place, while the page is
     // still here (left, it is not brought back).
     val navKey = "terminal/${page.id}"
@@ -792,64 +839,94 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
                 delay(1500)
                 DemoData.pasteBoardImage?.let { addFiles(listOf(UploadFile("pasted.png", "image/png", it))) }
             }
+            "simplesubagentsheet" -> {
+                fetchedSubagents = DemoData.subagents(demoScreen)
+                openSubagentId = "sub-2"
+            }
         }
     }
 
     // MARK: the page
 
     val bodyGround = if (simple) Theme.base else Color.Black
-    Column(Modifier.fillMaxSize().background(bodyGround).imePadding()) {
-        PageBar(
-            ground = bodyGround, title = TerminalTree.lastComponent(workdir), git = model.terminals.git[workdir]?.said, status = status,
-            statusWord = if (page.permissions.isEmpty()) page.status.label else "Waiting", mark = restartMark, simple = simple,
-            from = from, onBack = { nav.pop() }, onToggle = { show(if (simple) TerminalViewMode.Terminal else TerminalViewMode.Simple) }, onMore = { openMoreMenu(it) },
-        )
-        // The connection, under the title as on the lists (user #2488): once it has not been well for a second.
-        if (model.showsConnectionLine) ConnectionBanner(Modifier.padding(horizontal = Theme.Space.l, vertical = Theme.Space.xs))
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (simple) {
-                RecordTextSized(textStep) {
-                    androidx.compose.runtime.CompositionLocalProvider(LocalOpenMacFile provides { file -> hideKeyboard(); presentMacFiles(start = file.folder, file = file.path) }) {
-                        TerminalRecordView(
-                            page, record, listed, model.terminals.git[workdir]?.said, verbose, openTerminal = { show(TerminalViewMode.Terminal) },
-                            modelName = currentModelDisplay,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().background(bodyGround).imePadding()) {
+            PageBar(
+                ground = bodyGround, title = TerminalTree.lastComponent(workdir), git = model.terminals.git[workdir]?.said, status = status,
+                statusWord = if (page.permissions.isEmpty()) page.status.label else "Waiting", mark = restartMark, simple = simple,
+                from = from, onBack = { nav.pop() }, onToggle = { show(if (simple) TerminalViewMode.Terminal else TerminalViewMode.Simple) }, onMore = { openMoreMenu(it) },
+            )
+            // The connection, under the title as on the lists (user #2488): once it has not been well for a second.
+            if (model.showsConnectionLine) ConnectionBanner(Modifier.padding(horizontal = Theme.Space.l, vertical = Theme.Space.xs))
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (simple) {
+                    RecordTextSized(textStep) {
+                        androidx.compose.runtime.CompositionLocalProvider(LocalOpenMacFile provides { file -> hideKeyboard(); presentMacFiles(start = file.folder, file = file.path) }) {
+                            TerminalRecordView(
+                                page, record, listed, model.terminals.git[workdir]?.said, verbose, openTerminal = { show(TerminalViewMode.Terminal) },
+                                modelName = currentModelDisplay,
+                                subagents = mergedSubagents,
+                                onOpenSubagent = { subId -> hideKeyboard(); openSubagentId = subId },
+                                showInlineLiveSubagents = false,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
+                    // What the page says for a moment, over the record as over the screen (a picture refused while a reply
+                    // goes, lead #3182).
+                    said?.let { Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp)) { Chip(it.words) } }
+                } else {
+                    ScreenBody(page, wheeled, said?.words, onOrigin = { screenOrigin = it }, onTap = ::tapped, onHold = ::held, onWheel = ::wheel,
+                        onPinchEnded = { settings.putFloat("terminal.fontSize", it) })
                 }
-                // What the page says for a moment, over the record as over the screen (a picture refused while a reply
-                // goes, lead #3182).
-                said?.let { Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp)) { Chip(it.words) } }
-            } else {
-                ScreenBody(page, wheeled, said?.words, onOrigin = { screenOrigin = it }, onTap = ::tapped, onHold = ::held, onWheel = ::wheel,
-                    onPinchEnded = { settings.putFloat("terminal.fontSize", it) })
+            }
+            Controls(
+                page = page, record = record, simple = simple, ground = if (simple) Theme.base else page.ground, reply = reply,
+                sealing = sealing, onCloseSealing = { sealing = false }, replying = replying, onFocus = { replying = it }, focus = focus, canSend = canSend, stops = stops,
+                showKeys = showKeys || prompting, prompting = prompting,
+                onHideKeyboard = { hideKeyboard() }, onKey = { key -> scope.launch { page.press(key) } },
+                onSend = { scope.launch { if (stopsNow()) page.press(TerminalKey.Esc) else if (canSendNow()) send(reply.text.toString(), sealed = false) } },
+                onSendSealed = { scope.launch { if (canSendNow()) send(reply.text.toString(), sealed = true) } },
+                onPlus = { openPlusMenu(it) }, onImages = if (sealing) null else ({ uris -> takeOffered(uris) }),
+                onSuggest = { text -> reply.become(text, text.length); focusReply() },
+                modelLabel = listOfNotNull(currentModelDisplay ?: "Model", if (slidesEffort) null else currentEffort?.let(EffortDisplay::name)).joinToString(" · "),
+                mode = RecordDisplay.mode(record.mode) ?: RecordDisplay.mode(listed.mode) ?: listed.mode.replaceFirstChar { it.uppercase() },
+                onModelMenu = { openModelMenu(it) },
+                effort = if (!slidesEffort) null else EffortLine(
+                    label = currentEffort?.let(EffortDisplay::name) ?: EffortDisplay.word(page.harness), levels = effortLevels, level = currentEffort,
+                    locked = if (answering) "它正在等待回答，回答后再调整。" else if (levelTaken != true && page.status != TerminalStatus.Idle) "它正在工作，结束后再调整。" else null,
+                    note = EffortDisplay.persistenceNote(page.harness),
+                    heading = EffortDisplay.word(page.harness), choose = { level -> scope.launch { page.setEffort(level) } },
+                    autoOpen = demoScreen == "simpleeffort",
+                ),
+                daybreakLabel = if (daybreak != null && page.status != TerminalStatus.Exited) TerminalDaybreak.word(daybreak) else null,
+                onDaybreakMenu = { openDaybreakMenu(it) },
+                daybreakClash = if (simple) daybreakClash else null,
+                usage = RecordDisplay.usageLine(record.usage, page.meter, System.currentTimeMillis()), hasDaybreak = daybreak != null,
+                suggestion = page.suggestion?.takeIf { !sealing && reply.text.isEmpty() && page.status == TerminalStatus.Idle && it.isNotEmpty() },
+                runningSubagents = runningSubagents,
+                onOpenSubagents = if (runningSubagents.isNotEmpty()) ({
+                    hideKeyboard()
+                    openSubagentId = runningSubagents.first().id
+                }) else null,
+            )
+        }
+        val activeSheetId = openSubagentId
+        if (simple && activeSheetId != null && recordSession != null) {
+            RecordTextSized(textStep) {
+                androidx.compose.runtime.CompositionLocalProvider(LocalOpenMacFile provides { file -> hideKeyboard(); presentMacFiles(start = file.folder, file = file.path) }) {
+                    SubagentSheetOverlay(
+                        harness = listed.harness,
+                        sessionId = recordSession,
+                        initialId = activeSheetId,
+                        subagents = mergedSubagents,
+                        onRefreshSubagents = { refreshSubagents() },
+                        onDismiss = { openSubagentId = null },
+                        demoRecord = if (demo) ({ subId -> DemoData.subagentRecord(subId) }) else null,
+                    )
+                }
             }
         }
-        Controls(
-            page = page, record = record, simple = simple, ground = if (simple) Theme.base else page.ground, reply = reply,
-            sealing = sealing, onCloseSealing = { sealing = false }, replying = replying, onFocus = { replying = it }, focus = focus, canSend = canSend, stops = stops,
-            showKeys = showKeys || prompting, prompting = prompting,
-            onHideKeyboard = { hideKeyboard() }, onKey = { key -> scope.launch { page.press(key) } },
-            onSend = { scope.launch { if (stopsNow()) page.press(TerminalKey.Esc) else if (canSendNow()) send(reply.text.toString(), sealed = false) } },
-            onSendSealed = { scope.launch { if (canSendNow()) send(reply.text.toString(), sealed = true) } },
-            onPlus = { openPlusMenu(it) }, onImages = if (sealing) null else ({ uris -> takeOffered(uris) }),
-            onSuggest = { text -> reply.become(text, text.length); focusReply() },
-            modelLabel = listOfNotNull(currentModelDisplay ?: "Model", if (slidesEffort) null else currentEffort?.let(EffortDisplay::name)).joinToString(" · "),
-            mode = RecordDisplay.mode(record.mode) ?: RecordDisplay.mode(listed.mode) ?: listed.mode.replaceFirstChar { it.uppercase() },
-            onModelMenu = { openModelMenu(it) },
-            effort = if (!slidesEffort) null else EffortLine(
-                label = currentEffort?.let(EffortDisplay::name) ?: EffortDisplay.word(page.harness), levels = effortLevels, level = currentEffort,
-                locked = if (answering) "它正在等待回答，回答后再调整。" else if (levelTaken != true && page.status != TerminalStatus.Idle) "它正在工作，结束后再调整。" else null,
-                note = EffortDisplay.persistenceNote(page.harness),
-                heading = EffortDisplay.word(page.harness), choose = { level -> scope.launch { page.setEffort(level) } },
-                autoOpen = demoScreen == "simpleeffort",
-            ),
-            daybreakLabel = if (daybreak != null && page.status != TerminalStatus.Exited) TerminalDaybreak.word(daybreak) else null,
-            onDaybreakMenu = { openDaybreakMenu(it) },
-            daybreakClash = if (simple) daybreakClash else null,
-            usage = RecordDisplay.usageLine(record.usage, page.meter, System.currentTimeMillis()), hasDaybreak = daybreak != null,
-            suggestion = page.suggestion?.takeIf { !sealing && reply.text.isEmpty() && page.status == TerminalStatus.Idle && it.isNotEmpty() },
-        )
     }
 }
 
@@ -1074,7 +1151,9 @@ private fun Controls(
     onSend: () -> Unit, onSendSealed: () -> Unit, onPlus: (Rect) -> Unit, onImages: ((List<Uri>) -> Unit)?,
     onSuggest: (String) -> Unit, modelLabel: String, mode: String, onModelMenu: (Rect) -> Unit, effort: EffortLine?,
     daybreakLabel: String?, onDaybreakMenu: (Rect) -> Unit, daybreakClash: String?, usage: com.agentswitch.kit.feed.UsageLine, hasDaybreak: Boolean, suggestion: String?,
+    runningSubagents: List<SubagentSummary> = emptyList(), onOpenSubagents: (() -> Unit)? = null,
 ) {
+    val classic = LocalLook.current.isClassic
     val suggestions = if (sealing) emptyList() else SlashCommand.matching(reply.text.toString(), page.commands)
     val commandsMissing = !sealing && page.commandsUnavailable && reply.text.startsWith("/") && reply.text.none { it.isWhitespace() }
     Column(Modifier.fillMaxWidth().background(ground).navigationBarsPadding()) {
@@ -1086,24 +1165,29 @@ private fun Controls(
                 color = Theme.secondaryInk, style = plain(13),
             )
         }
-        HairRule()
+        // Classic Simple View floats the dock seamlessly over the paper ground without a harsh full-width divider;
+        // Pixel look and raw terminal keep the crisp 1dp boundary.
+        if (!classic || !simple) HairRule() else Spacer(Modifier.height(4.dp))
         page.error?.let { error ->
             DockErrorBanner(
                 error = error,
                 onDismiss = { page.error = null },
-                modifier = Modifier.padding(horizontal = Theme.Space.l).padding(top = 8.dp).glitch(error, onAppear = true),
+                modifier = Modifier.padding(horizontal = Theme.Space.l).padding(top = 4.dp, bottom = 2.dp).glitch(error, onAppear = true),
             )
         }
         if (simple) TasksRow(record.plan)
+        if (simple && runningSubagents.isNotEmpty() && onOpenSubagents != null) {
+            SubagentsDockRow(runningSubagents, onOpen = onOpenSubagents)
+        }
         if (!simple || showKeys) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Theme.Space.l, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (replying) KeyCapBox(onHideKeyboard, label = "收起键盘") { color -> KeyboardGlyph(color) }
                 for ((key, label) in keys) KeyCap(label, { onKey(key) }, solid = key == TerminalKey.Enter, enabled = page.status != TerminalStatus.Exited)
             }
-        } else {
+        } else if (!classic) {
             Spacer(Modifier.height(8.dp))
         }
-        Composer(page, sealing, onCloseSealing, reply, focus, onFocus, canSend, stops, onSend, onSendSealed, onPlus, onImages)
+        Composer(page, simple, sealing, onCloseSealing, reply, focus, onFocus, canSend, stops, onSend, onSendSealed, onPlus, onImages)
         page.sealedNote?.let { note ->
             Text(note, Modifier.fillMaxWidth().padding(horizontal = Theme.Space.l).padding(bottom = 6.dp), color = Theme.secondaryInk, style = mono(11))
         }
@@ -1117,6 +1201,59 @@ private fun Controls(
 }
 
 /**
+ * Pinned strip right above the composer when sub-agents are actively running, so live progress is never scrolled out
+ * of sight by new messages in the main transcript (aligned with Mac & iOS v2).
+ */
+@Composable
+private fun SubagentsDockRow(subagents: List<SubagentSummary>, onOpen: () -> Unit) {
+    val classic = LocalLook.current.isClassic
+    val countLabel = if (subagents.size == 1) "1 subagent running" else "${subagents.size} subagents running"
+    val names = subagents.joinToString(", ") { it.displayName }
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClickLabel = "View running subagents", onClick = onOpen)
+            .padding(horizontal = Theme.Space.l, vertical = if (classic) 4.dp else 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (classic) {
+                Box(Modifier.size(6.dp).background(Theme.busy.copy(alpha = 0.85f), CircleShape))
+            } else {
+                Box(Modifier.size(5.dp).background(Theme.busy))
+            }
+            Text(
+                countLabel,
+                color = Theme.ink,
+                style = if (classic) plain(13, FontWeight.SemiBold) else mono(12, FontWeight.SemiBold),
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (names.isNotEmpty()) {
+                Text("·", color = Theme.inkDim, style = if (classic) plain(13) else mono(12), maxLines = 1)
+                Text(
+                    names,
+                    Modifier.weight(1f, fill = false),
+                    color = Theme.secondaryInk,
+                    style = if (classic) plain(13) else mono(12),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                lookWord("View"),
+                color = Theme.ink,
+                style = if (classic) plain(13, FontWeight.Medium) else mono(12, FontWeight.Medium),
+                maxLines = 1,
+            )
+            if (classic) SmallChevronRightGlyph(Theme.inkDim) else Text(">", color = Theme.inkDim, style = mono(12))
+        }
+    }
+}
+
+/**
  * One box for both ways of replying, so switching keeps the text and the keyboard as they were (one text field, never
  * swapped): typed as it is; or, in the sealed box, the desktop's sealed composer (ui-v0 §7.4) — a framed box with a
  * signal head bar naming the terminal and a hard dithered shadow, glitching as it opens; the reply then goes through
@@ -1125,13 +1262,14 @@ private fun Controls(
  */
 @Composable
 private fun Composer(
-    page: TerminalPageModel, sealing: Boolean, onCloseSealing: () -> Unit, reply: TextFieldState,
+    page: TerminalPageModel, simple: Boolean, sealing: Boolean, onCloseSealing: () -> Unit, reply: TextFieldState,
     focus: FocusRequester, onFocus: (Boolean) -> Unit, canSend: Boolean, stops: Boolean, onSend: () -> Unit, onSendSealed: () -> Unit,
     onPlus: (Rect) -> Unit, onImages: ((List<Uri>) -> Unit)?,
 ) {
     val classic = LocalLook.current.isClassic
     val radius = Theme.Radius.bubble
     var plus by remember { mutableStateOf(Rect.Zero) }
+    val unifiedCapsule = classic && simple && !sealing
     Column {
         if (page.draftFiles.isNotEmpty()) DraftStrip(page) { d ->
             val text = TerminalDraft.remove(d.token, reply.text.toString())
@@ -1139,13 +1277,31 @@ private fun Composer(
             page.removeDraftFile(d)
         }
         Box(
-            Modifier.padding(start = if (sealing) Theme.Space.l else 0.dp, end = if (sealing) Theme.Space.l + 6.dp else 0.dp, bottom = if (sealing) Theme.Space.m + 6.dp else Theme.Space.s)
-                .glitch(sealing),
+            Modifier.padding(
+                start = if (sealing || unifiedCapsule) Theme.Space.l else 0.dp,
+                end = if (sealing) Theme.Space.l + 6.dp else if (unifiedCapsule) Theme.Space.l else 0.dp,
+                top = if (unifiedCapsule) 5.dp else 0.dp,
+                bottom = if (sealing) Theme.Space.m + 6.dp else if (unifiedCapsule) 6.dp else Theme.Space.s,
+            ).glitch(sealing),
         ) {
             if (sealing) DitherShadow(Modifier.matchParentSize().offset(6.dp, 6.dp))
+            val capsuleShape = RoundedCornerShape(24.dp)
             Column(
-                Modifier.grounded(if (sealing) (if (classic) Theme.panel else Theme.base) else Color.Transparent, 14.dp)
-                    .framed(if (sealing) (if (classic) Theme.line else Theme.ink) else Color.Transparent, 14.dp),
+                if (unifiedCapsule) {
+                    Modifier.fillMaxWidth()
+                        .shadow(
+                            elevation = if (Theme.isDark) 0.dp else 1.5.dp,
+                            shape = capsuleShape,
+                            ambientColor = Color.Black.copy(alpha = 0.08f),
+                            spotColor = Color.Black.copy(alpha = 0.08f),
+                        )
+                        .clip(capsuleShape)
+                        .background(Theme.panel, capsuleShape)
+                        .border(1.dp, Theme.line, capsuleShape)
+                } else {
+                    Modifier.grounded(if (sealing) (if (classic) Theme.panel else Theme.base) else Color.Transparent, 14.dp)
+                        .framed(if (sealing) (if (classic) Theme.line else Theme.ink) else Color.Transparent, 14.dp)
+                },
             ) {
                 if (sealing) {
                     // The head: black on the signal colour; in the classic look the lock in the accent and plain words.
@@ -1160,44 +1316,80 @@ private fun Composer(
                     }
                 }
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = if (sealing) 0.dp else Theme.Space.l).padding(top = if (sealing) 4.dp else 0.dp),
-                    verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(Theme.Space.s),
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = if (unifiedCapsule) 6.dp else if (sealing) 0.dp else Theme.Space.l)
+                        .padding(top = if (unifiedCapsule) 5.dp else if (sealing) 4.dp else 0.dp, bottom = if (unifiedCapsule) 5.dp else 0.dp),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(if (unifiedCapsule) 4.dp else Theme.Space.s),
                 ) {
                     if (!sealing) {
                         // Pictures and files for the agent: their paths go into its prompt (Claude Code: [Image #n]); write on and send.
                         val enabled = !page.sending && page.status != TerminalStatus.Exited
                         Box(
                             Modifier.onGloballyPositioned { plus = it.boundsInRoot() }.then(
-                                if (classic) Modifier.size(width = 34.dp, height = 38.dp) else Modifier.size(38.dp).border(1.dp, Theme.line, RectangleShape),
+                                when {
+                                    unifiedCapsule -> Modifier.size(34.dp)
+                                    classic -> Modifier.size(width = 34.dp, height = 38.dp)
+                                    else -> Modifier.size(38.dp).border(1.dp, Theme.line, RectangleShape)
+                                },
                             ).clickable(enabled, role = Role.Button, onClickLabel = "attach") { onPlus(plus) }
                                 .semantics { contentDescription = "attach" }
                                 .alpha(if (enabled) 1f else 0.4f),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (classic) PlusCircleGlyph(Theme.ink.copy(alpha = 0.72f))
-                            else PixelIconView(PixelIcon.plus, tier = PixelIcon.Tier.Inline, color = Theme.ink.copy(alpha = 0.72f))
+                            when {
+                                unifiedCapsule -> BarePlusGlyph(Theme.ink.copy(alpha = 0.65f))
+                                classic -> PlusCircleGlyph(Theme.ink.copy(alpha = 0.72f))
+                                else -> PixelIconView(PixelIcon.plus, tier = PixelIcon.Tier.Inline, color = Theme.ink.copy(alpha = 0.72f))
+                            }
                         }
                     }
-                    // A framed line; a round field on its own ground in the classic look.
+                    // A framed line; a unified floating capsule in Classic Simple View, or a round field in raw Terminal.
                     Box(
-                        Modifier.weight(1f)
-                            .grounded(if (classic && !sealing) Theme.raised else Color.Transparent, radius)
-                            .framed(if (sealing || classic) Color.Transparent else Theme.line, radius)
-                            .padding(horizontal = if (classic && !sealing) 14.dp else 12.dp, vertical = 9.dp),
+                        Modifier.weight(1f).then(
+                            if (unifiedCapsule) {
+                                Modifier.heightIn(min = 34.dp).padding(horizontal = 2.dp, vertical = 5.dp)
+                            } else {
+                                Modifier.grounded(if (classic && !sealing) Theme.raised else Color.Transparent, radius)
+                                    .framed(if (sealing || classic) Color.Transparent else Theme.line, radius)
+                                    .padding(horizontal = if (classic && !sealing) 14.dp else 12.dp, vertical = 9.dp)
+                            },
+                        ),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
                         ReplyBox(
-                            state = reply, prompt = if (sealing) "Message" else "回复", monospaced = sealing,
+                            state = reply, prompt = if (sealing) "Message" else if (unifiedCapsule) "Reply..." else "回复", monospaced = sealing,
                             minLines = if (sealing) 2 else 1, maxLines = if (sealing) 6 else 5, focus = focus, onFocus = onFocus, onImages = onImages,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     if (!sealing) {
-                        SquareIconButton(onSend, if (stops) "stop" else "send", active = canSend || page.sending || stops) { color ->
-                            when {
-                                page.sending -> BrailleSpinner(color = Theme.base)
-                                stops -> if (classic) Box(Modifier.size(13.dp).background(color, androidx.compose.foundation.shape.RoundedCornerShape(2.dp))) else PixelIconView(PixelIcon.stop, tier = PixelIcon.Tier.Inline, color = color)
-                                classic -> ArrowUpGlyph(color)
-                                else -> PixelIconView(PixelIcon.send, tier = PixelIcon.Tier.Inline, color = color)
+                        if (unifiedCapsule) {
+                            val active = canSend || page.sending || stops
+                            val fill = if (active) Theme.ink else Theme.ink.copy(alpha = 0.12f)
+                            val iconTint = if (active) Theme.base else Theme.inkDim
+                            Box(
+                                Modifier.size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(fill, CircleShape)
+                                    .clickable(enabled = active, role = Role.Button, onClickLabel = if (stops) "stop" else "send", onClick = onSend)
+                                    .semantics { contentDescription = if (stops) "stop" else "send" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                when {
+                                    page.sending -> BrailleSpinner(color = iconTint)
+                                    stops -> Box(Modifier.size(11.dp).background(iconTint, RoundedCornerShape(2.dp)))
+                                    else -> ArrowUpGlyph(iconTint)
+                                }
+                            }
+                        } else {
+                            SquareIconButton(onSend, if (stops) "stop" else "send", active = canSend || page.sending || stops) { color ->
+                                when {
+                                    page.sending -> BrailleSpinner(color = Theme.base)
+                                    stops -> if (classic) Box(Modifier.size(13.dp).background(color, RoundedCornerShape(2.dp))) else PixelIconView(PixelIcon.stop, tier = PixelIcon.Tier.Inline, color = color)
+                                    classic -> ArrowUpGlyph(color)
+                                    else -> PixelIconView(PixelIcon.send, tier = PixelIcon.Tier.Inline, color = color)
+                                }
                             }
                         }
                     }
@@ -1301,25 +1493,49 @@ private fun SessionLine(
     page: TerminalPageModel, mode: String, modelLabel: String, onModelMenu: (Rect) -> Unit, effort: EffortLine?,
     daybreakLabel: String?, onDaybreakMenu: (Rect) -> Unit, usage: com.agentswitch.kit.feed.UsageLine, hasDaybreak: Boolean,
 ) {
+    val classic = LocalLook.current.isClassic
     val tertiary = Theme.inkDim
-    Row(Modifier.fillMaxWidth().padding(horizontal = Theme.Space.l).padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        // Skipping every permission is said in the colour of a warning (2026-10-07, as on the Mac).
-        Text(mode, color = if (mode == "Bypass") Theme.failed else tertiary, style = mono(11), maxLines = 1)
-        Text("·", color = tertiary, style = mono(11))
-        Box(Modifier.weight(1f, fill = false)) { MenuWord(modelLabel, page.changingModel, onModelMenu) }
-        if (effort != null) {
-            Text("·", color = tertiary, style = mono(11))
-            EffortButton(effort)
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = if (classic) Theme.Space.l + 4.dp else Theme.Space.l)
+            .padding(bottom = if (classic) 8.dp else 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (classic) 12.dp else 6.dp),
+        ) {
+            // Skipping every permission is said in the colour of a warning (2026-10-07, as on the Mac).
+            Text(
+                mode,
+                color = if (mode == "Bypass") Theme.failed else if (classic) Theme.secondaryInk else tertiary,
+                style = if (classic) plain(12, FontWeight.Medium) else mono(11),
+                maxLines = 1,
+            )
+            if (!classic) Text("·", color = tertiary, style = mono(11))
+            Box(Modifier.weight(1f, fill = false)) { MenuWord(modelLabel, page.changingModel, onModelMenu) }
+            if (effort != null) {
+                if (!classic) Text("·", color = tertiary, style = mono(11))
+                EffortButton(effort)
+            }
+            if (daybreakLabel != null) {
+                if (!classic) Text("·", color = tertiary, style = mono(11))
+                MenuWord(daybreakLabel, false, onDaybreakMenu)
+            }
         }
-        if (daybreakLabel != null) {
-            Text("·", color = tertiary, style = mono(11))
-            MenuWord(daybreakLabel, false, onDaybreakMenu)
-        }
-        Spacer(Modifier.weight(1f))
         // With Codex's Daybreak switch in the row there is no room for the word: the figure alone. With the account's
         // allowances the whole line has one of its own, below.
         val context = usage.context
-        if (context != null && usage.limits.isEmpty()) Text(if (!hasDaybreak) context else context.removePrefix("Context "), color = tertiary, style = mono(11), maxLines = 1)
+        if (context != null && usage.limits.isEmpty()) {
+            Text(
+                if (!hasDaybreak) context else context.removePrefix("Context "),
+                color = tertiary,
+                style = if (classic) plain(12) else mono(11),
+                maxLines = 1,
+            )
+        }
     }
     if (usage.limits.isNotEmpty()) UsageFoot(usage)
 }
@@ -1330,6 +1546,7 @@ private fun SessionLine(
  */
 @Composable
 private fun UsageFoot(usage: com.agentswitch.kit.feed.UsageLine) {
+    val classic = LocalLook.current.isClassic
     val tertiary = Theme.inkDim
     val parts = listOfNotNull(usage.context?.let { it to false }) + usage.limits.map { it.text to it.near }
     Text(
@@ -1339,37 +1556,48 @@ private fun UsageFoot(usage: com.agentswitch.kit.feed.UsageLine) {
                 if (near) withStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting)) { append(text) } else append(text)
             }
         },
-        Modifier.fillMaxWidth().padding(horizontal = Theme.Space.l).padding(bottom = 6.dp),
-        color = tertiary, style = mono(11), maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.End,
+        Modifier.fillMaxWidth().padding(horizontal = if (classic) Theme.Space.l + 4.dp else Theme.Space.l).padding(bottom = 6.dp),
+        color = tertiary, style = if (classic) plain(11) else mono(11), maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.End,
     )
 }
 
-/** A word that opens a menu, with its ▾. A line of small words is hard to hit: it takes the room around its own. */
+/** A word that opens a menu, with its ▾ in Pixel look (quiet word button in Classic). */
 @Composable
 private fun MenuWord(word: String, busy: Boolean, open: (Rect) -> Unit) {
+    val classic = LocalLook.current.isClassic
     var bounds by remember { mutableStateOf(Rect.Zero) }
     Row(
-        Modifier.onGloballyPositioned { bounds = it.boundsInRoot() }.clickable(role = Role.Button) { open(bounds) }.padding(top = 5.dp, bottom = 5.dp, end = 8.dp),
+        Modifier.onGloballyPositioned { bounds = it.boundsInRoot() }
+            .clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { open(bounds) }
+            .padding(top = 4.dp, bottom = 4.dp, end = if (classic) 2.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         if (busy) BrailleSpinner(color = Theme.secondaryInk)
-        Text(word, Modifier.widthIn(max = 220.dp), color = Theme.secondaryInk, style = mono(12, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        DownGlyph(Theme.secondaryInk)
+        Text(
+            word, Modifier.widthIn(max = 220.dp), color = Theme.secondaryInk,
+            style = if (classic) plain(12, FontWeight.Medium) else mono(12, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        if (!classic) DownGlyph(Theme.secondaryInk)
     }
 }
 
 /** How hard it thinks, and a slider to change it (2026-10-07, user: 思考强度改成滑块调节), in a popover over the word. */
 @Composable
 private fun EffortButton(line: EffortLine) {
+    val classic = LocalLook.current.isClassic
     var open by remember { mutableStateOf(false) }
     LaunchedEffect(line.autoOpen) { if (line.autoOpen) { delay(2000); open = true } }
     Box {
         Row(
-            Modifier.clickable(role = Role.Button) { open = true }.padding(top = 5.dp, bottom = 5.dp, end = 8.dp),
+            Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { open = true }
+                .padding(top = 4.dp, bottom = 4.dp, end = if (classic) 2.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text(line.label, color = Theme.secondaryInk, style = mono(12, FontWeight.Medium), maxLines = 1)
-            DownGlyph(Theme.secondaryInk)
+            Text(
+                line.label, color = Theme.secondaryInk,
+                style = if (classic) plain(12, FontWeight.Medium) else mono(12, FontWeight.Medium), maxLines = 1,
+            )
+            if (!classic) DownGlyph(Theme.secondaryInk)
         }
         if (open) {
             Popup(popupPositionProvider = AbovePopup, onDismissRequest = { open = false }, properties = PopupProperties(focusable = true)) {
@@ -1532,6 +1760,24 @@ private fun KeyboardGlyph(color: Color) {
         for (r in 0 until 2) for (c in 0 until 5) drawRect(color, Offset(4.dp.toPx() + c * 3.2.dp.toPx(), 3.5.dp.toPx() + r * 3.6.dp.toPx()), Size(dot, dot))
         drawLine(color, Offset(size.width * 0.32f, size.height * 0.82f), Offset(size.width * 0.5f, size.height * 0.98f), w, StrokeCap.Round)
         drawLine(color, Offset(size.width * 0.68f, size.height * 0.82f), Offset(size.width * 0.5f, size.height * 0.98f), w, StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun BarePlusGlyph(color: Color) {
+    Canvas(Modifier.size(16.dp)) {
+        val w = 1.6.dp.toPx()
+        drawLine(color, Offset(0f, size.height / 2), Offset(size.width, size.height / 2), w, StrokeCap.Round)
+        drawLine(color, Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), w, StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun SmallChevronRightGlyph(color: Color) {
+    Canvas(Modifier.size(width = 6.dp, height = 10.dp)) {
+        val w = 1.5.dp.toPx()
+        drawLine(color, Offset(0f, 0f), Offset(size.width, size.height / 2), w, StrokeCap.Round)
+        drawLine(color, Offset(size.width, size.height / 2), Offset(0f, size.height), w, StrokeCap.Round)
     }
 }
 

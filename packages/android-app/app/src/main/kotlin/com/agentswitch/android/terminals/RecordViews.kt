@@ -35,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -94,6 +95,8 @@ import com.agentswitch.kit.api.RecordFile
 import com.agentswitch.kit.api.RecordItem
 import com.agentswitch.kit.api.RecordStep
 import com.agentswitch.kit.api.RecordStepDetail
+import com.agentswitch.kit.api.SubagentDisplay
+import com.agentswitch.kit.api.SubagentSummary
 import com.agentswitch.kit.api.TerminalActivity
 import com.agentswitch.kit.api.TerminalSubagent
 import com.agentswitch.kit.api.ToolDisplay
@@ -101,6 +104,7 @@ import com.agentswitch.kit.api.TerminalRetry
 import com.agentswitch.kit.api.TurnProgress
 import com.agentswitch.kit.api.sessionChanges
 import com.agentswitch.kit.api.sessionStep
+import com.agentswitch.kit.api.subagentChanges
 import com.agentswitch.kit.feed.MessageDisplay
 import com.agentswitch.kit.feed.RecordDisplay
 import kotlinx.coroutines.CancellationException
@@ -133,6 +137,9 @@ internal fun recordRelative(ms: Long, now: Long = System.currentTimeMillis()): S
     return "${at.monthValue}/${at.dayOfMonth}"
 }
 
+/** Optional override for loading full step details inside a sub-agent sheet (`subagentStep`). */
+internal val LocalStepLoader = compositionLocalOf<(suspend (work: String, index: Int) -> RecordStepDetail?)?> { null }
+
 /** One item of a record: what you said, an answer, a run of work, or a note/error notice. `changes`: opens what that run changed. */
 @Composable
 fun RecordItemRow(
@@ -146,13 +153,16 @@ fun RecordItemRow(
     onRetry: (() -> Unit)? = null,
     retryBusy: Boolean = false,
     demoExpand: Boolean = false,
+    subagents: List<SubagentSummary> = emptyList(),
+    onOpenSubagent: ((String) -> Unit)? = null,
+    defaultExpandWork: Boolean = false,
 ) {
     Box(modifier) {
         when {
             item.kind == RecordItem.Kind.User && item.from != null -> PeerRow(item)
             item.kind == RecordItem.Kind.User -> UserRow(item, pictures)
             item.kind == RecordItem.Kind.Answer -> AnswerRow(item)
-            item.kind == RecordItem.Kind.Work -> WorkRow(item, verbose, running, changes, pictures)
+            item.kind == RecordItem.Kind.Work -> WorkRow(item, verbose, running, changes, pictures, subagents, onOpenSubagent, defaultExpandWork)
             else -> RecordNoteRow(item, isHistorical = isHistorical, onRetry = onRetry, retryBusy = retryBusy, demoExpand = demoExpand)
         }
     }
@@ -246,39 +256,72 @@ private fun AnswerRow(item: RecordItem) {
 
 /**
  * A run of work: one line (`Worked 1m 12s · Read 1 · Ran 2 · Edited 1`) with the lines it added and took away beside
- * it; opened, each step on a line.
+ * it; opened, each step on a line. Sub-agent invocations surface as quiet clickable left-rail rows directly in stream.
  */
 @Composable
-private fun WorkRow(item: RecordItem, verbose: Boolean, running: Boolean, changes: (() -> Unit)?, source: RecordPictureSource?) {
+private fun WorkRow(
+    item: RecordItem,
+    verbose: Boolean,
+    running: Boolean,
+    changes: (() -> Unit)?,
+    source: RecordPictureSource?,
+    subagents: List<SubagentSummary>,
+    onOpenSubagent: ((String) -> Unit)?,
+    defaultExpandWork: Boolean,
+) {
     // The sample screen `simplestep` shows a step opened (the iPhone's `-uiDemoOpenTools`).
     val demoOpen = BuildConfig.DEBUG && LocalDemoScreen.current == "simplestep"
-    var open by remember(item.id) { mutableStateOf(demoOpen) }
+    var open by remember(item.id) { mutableStateOf(demoOpen || defaultExpandWork) }
     // Each with its place among the run's steps: that is how one is asked for whole.
     val steps = remember(item.steps, verbose) { item.steps.withIndex().filter { verbose || it.value.kind != RecordStep.Kind.Think } }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            val toggles = !(verbose || steps.isEmpty())
-            Row(
-                Modifier.weight(1f).then(
-                    if (toggles) Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { open = !open } else Modifier,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                FoldGlyph(open || verbose)
-                Text(
-                    RecordDisplay.summary(item, running = running), Modifier.weight(1f, fill = false).shimmer(running),
-                    color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
+    val matchedSubagents = remember(steps, subagents, onOpenSubagent) {
+        if (onOpenSubagent == null || subagents.isEmpty()) emptyList()
+        else {
+            val seen = HashSet<String>()
+            steps.mapNotNull { (_, step) ->
+                if (step.kind != RecordStep.Kind.Agent) null
+                else SubagentDisplay.matchStep(step, subagents)?.takeIf { seen.add(it.id) }
             }
-            val stat = RecordDisplay.stat(item.steps)
-            if (stat != null) {
-                Box(Modifier.then(if (changes != null) Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { changes() } else Modifier).semantics { contentDescription = "changes" }) {
-                    DiffStat(stat.added, stat.removed)
+        }
+    }
+    val onlyMatchedAgents = onOpenSubagent != null && steps.isNotEmpty() && matchedSubagents.isNotEmpty() &&
+        steps.all { (_, step) -> step.kind == RecordStep.Kind.Agent && SubagentDisplay.matchStep(step, subagents) != null }
+    if (onlyMatchedAgents) {
+        SubagentInlineList(matchedSubagents, onOpen = onOpenSubagent)
+        return
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                val toggles = !(verbose || steps.isEmpty())
+                Row(
+                    Modifier.weight(1f).then(
+                        if (toggles) Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { open = !open } else Modifier,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FoldGlyph(open || verbose)
+                    Text(
+                        RecordDisplay.summary(item, running = running), Modifier.weight(1f, fill = false).shimmer(running),
+                        color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val stat = RecordDisplay.stat(item.steps)
+                if (stat != null) {
+                    Box(Modifier.then(if (changes != null) Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { changes() } else Modifier).semantics { contentDescription = "changes" }) {
+                        DiffStat(stat.added, stat.removed)
+                    }
+                }
+            }
+            if (open || verbose) {
+                for ((index, step) in steps) {
+                    val linked = if (onOpenSubagent != null && step.kind == RecordStep.Kind.Agent) SubagentDisplay.matchStep(step, subagents) else null
+                    StepRow(step, verbose, source, item.id, index, demoOpen, onOpenLinkedSubagent = linked?.let { sub -> { onOpenSubagent?.invoke(sub.id) } })
                 }
             }
         }
-        if (open || verbose) {
-            for ((index, step) in steps) StepRow(step, verbose, source, item.id, index, demoOpen)
+        if (onOpenSubagent != null && matchedSubagents.isNotEmpty() && !(open || verbose)) {
+            SubagentInlineList(matchedSubagents, onOpen = onOpenSubagent)
         }
     }
 }
@@ -344,27 +387,41 @@ private fun DrawScope.drawKind(symbol: String, color: Color) {
  * written, whole, in colour — and all it printed.
  */
 @Composable
-private fun StepRow(step: RecordStep, verbose: Boolean, source: RecordPictureSource?, work: String, index: Int, demoOpen: Boolean) {
+private fun StepRow(
+    step: RecordStep,
+    verbose: Boolean,
+    source: RecordPictureSource?,
+    work: String,
+    index: Int,
+    demoOpen: Boolean,
+    onOpenLinkedSubagent: (() -> Unit)? = null,
+) {
     val model = LocalAppModel.current
+    val customLoader = LocalStepLoader.current
     val classic = LocalLook.current.isClassic
     val isFile = step.kind in listOf(RecordStep.Kind.Read, RecordStep.Kind.Edit, RecordStep.Kind.Write, RecordStep.Kind.List)
     // A command opens into itself whole, a step that brought pictures back into them (2026-10-07, user: 这种readpng
     // 能不能展开后看到真的png内容呢).
-    val opens = (step.kind == RecordStep.Kind.Run || step.images > 0) && source != null
+    val opens = (step.kind == RecordStep.Kind.Run || step.images > 0) && (source != null || customLoader != null)
     val isCommand = step.kind == RecordStep.Kind.Run
     var whole by remember(work, index) { mutableStateOf(demoOpen && opens && (step.note != null || step.images > 0)) }
     var detail by remember(work, index) { mutableStateOf<RecordStepDetail?>(null) }
 
     // Asked again once it has printed (a command still running has not).
     LaunchedEffect(if (whole && opens && isCommand) "$work/$index/${step.out?.length ?: -1}" else "") {
-        if (!(whole && opens && isCommand) || source == null) return@LaunchedEffect
-        val api = model.api
-        if (api == null) {
-            if (BuildConfig.DEBUG) detail = DemoData.stepDetail
-            return@LaunchedEffect
-        }
+        if (!(whole && opens && isCommand)) return@LaunchedEffect
         try {
-            api.sessionStep(source.harness, source.session, work, index)?.let { detail = it }
+            if (customLoader != null) {
+                customLoader(work, index)?.let { detail = it }
+                return@LaunchedEffect
+            }
+            val src = source ?: return@LaunchedEffect
+            val api = model.api
+            if (api == null) {
+                if (BuildConfig.DEBUG) detail = DemoData.stepDetail
+                return@LaunchedEffect
+            }
+            api.sessionStep(src.harness, src.session, work, index)?.let { detail = it }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -372,8 +429,12 @@ private fun StepRow(step: RecordStep, verbose: Boolean, source: RecordPictureSou
     }
 
     Column(Modifier.fillMaxWidth().padding(start = 18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val headModifier = if (opens) Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { whole = !whole } else Modifier
-        Box(headModifier) { StepHead(step, verbose, classic, isFile, opens, isCommand, whole) }
+        val headModifier = when {
+            onOpenLinkedSubagent != null -> Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { onOpenLinkedSubagent() }
+            opens -> Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { whole = !whole }
+            else -> Modifier
+        }
+        Box(headModifier) { StepHead(step, verbose, classic, isFile, opens, isCommand, whole, linkedSubagent = onOpenLinkedSubagent != null) }
         if (whole && opens) {
             if (isCommand) {
                 CommandBlock(detail?.text ?: step.text)
@@ -395,7 +456,16 @@ private fun StepRow(step: RecordStep, verbose: Boolean, source: RecordPictureSou
 }
 
 @Composable
-private fun StepHead(step: RecordStep, verbose: Boolean, classic: Boolean, isFile: Boolean, opens: Boolean, isCommand: Boolean, whole: Boolean) {
+private fun StepHead(
+    step: RecordStep,
+    verbose: Boolean,
+    classic: Boolean,
+    isFile: Boolean,
+    opens: Boolean,
+    isCommand: Boolean,
+    whole: Boolean,
+    linkedSubagent: Boolean = false,
+) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
         // The classic look puts a small picture of the kind before the line; the pixel look's word is its mark.
         if (classic) {
@@ -424,6 +494,7 @@ private fun StepHead(step: RecordStep, verbose: Boolean, classic: Boolean, isFil
                 }
             }
             if (opens) FoldGlyph(whole, Modifier.padding(top = 2.dp))
+            else if (linkedSubagent) FoldGlyph(false, Modifier.padding(top = 2.dp))
         }
         if (step.added != null || step.removed != null) DiffStat(step.added ?: 0, step.removed ?: 0, plain = true, modifier = Modifier.padding(top = 1.dp))
     }
@@ -551,23 +622,24 @@ private fun RetryRow(retry: TerminalRetry, since: Long?, classic: Boolean) {
 }
 
 /**
- * What a session changed (`work` null: all of it), as a page of its own: present it with
+ * What a session or sub-agent changed (`work` null: all of it), as a page of its own: present it with
  * `LocalNav.current.present("changes") { ChangesSheet(…) }`; it closes itself.
  */
 @Composable
-fun ChangesSheet(harness: String, session: String, work: String?) {
+fun ChangesSheet(harness: String, session: String, work: String?, subagentId: String? = null) {
     val model = LocalAppModel.current
     val nav = LocalNav.current
     var files by remember { mutableStateOf<List<FileDiff>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(harness, session, work) {
+    LaunchedEffect(harness, session, work, subagentId) {
         val api = model.api
         if (api == null) {
             if (BuildConfig.DEBUG) files = DemoData.changes
             return@LaunchedEffect
         }
         try {
-            files = api.sessionChanges(harness, session, work)
+            files = if (subagentId != null) api.subagentChanges(harness, session, subagentId, work)
+            else api.sessionChanges(harness, session, work)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -650,14 +722,32 @@ fun TasksRow(plan: List<PlanEntry>, modifier: Modifier = Modifier) {
     val line = RecordDisplay.plan(plan) ?: return
     var open by remember { mutableStateOf(false) }
     val classic = LocalLook.current.isClassic
-    Column(modifier.fillMaxWidth().padding(horizontal = Theme.Space.l, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(
+        modifier.fillMaxWidth().padding(horizontal = Theme.Space.l, vertical = if (classic) 4.dp else 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         Row(
             Modifier.fillMaxWidth().clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { open = !open },
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
             FoldGlyph(open)
-            Text("Tasks ${line.done}/${line.total}", color = Theme.ink, style = mono(12, FontWeight.SemiBold), maxLines = 1)
-            Text(line.now, Modifier.weight(1f), color = Theme.secondaryInk, style = plain(13), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                "Tasks ${line.done}/${line.total}",
+                color = Theme.ink,
+                style = if (classic) plain(13, FontWeight.Medium) else mono(12, FontWeight.SemiBold),
+                maxLines = 1,
+            )
+            if (line.now.isNotEmpty()) {
+                if (classic) Text("·", color = Theme.inkDim, style = plain(13), maxLines = 1)
+                Text(
+                    line.now,
+                    Modifier.weight(1f),
+                    color = Theme.secondaryInk,
+                    style = if (classic) plain(13) else plain(13),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (open) {
             Column(

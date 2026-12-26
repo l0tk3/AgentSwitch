@@ -23,6 +23,8 @@ import com.agentswitch.kit.api.ReleaseUpdateInfo
 import com.agentswitch.kit.api.SentReply
 import com.agentswitch.kit.api.SessionRecord
 import com.agentswitch.kit.api.SessionSummary
+import com.agentswitch.kit.api.SubagentRecord
+import com.agentswitch.kit.api.SubagentSummary
 import com.agentswitch.kit.api.TerminalActivity
 import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.TerminalList
@@ -169,7 +171,7 @@ object DemoData {
         // Codex lists without a Daybreak program.
         val clash = screen == "simpledaybreakclash"
         val daybreak = screen == "simpledaybreak" || clash
-        val busy = screen == "simplebusy" || compact
+        val busy = screen == "simplebusy" || compact || screen == "simplesubagents" || screen == "simplesubagentsheet"
         val prompt = screen == "simpleprompt"
         val idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest" ||
             screen == "simpleerrors" || screen == "simpleerrorsdark"
@@ -184,7 +186,10 @@ object DemoData {
             status = if (busy) TerminalStatus.Working else if (idle) TerminalStatus.Idle else TerminalStatus.Waiting, cols = 52, rows = 30,
             createdAt = ago(1800), lastOutputAt = ago(20), agentSessionId = "c9",
             // The line under the reply box (docs/simple-view-v0.md §5.25): `Context 28% · 5h 12% · 7d 84%`.
-            meter = if (daybreak) null else com.agentswitch.kit.api.TerminalMeter(
+            meter = if (daybreak) null else if (screen == "simplesubagents" || screen == "simplesubagentsheet") com.agentswitch.kit.api.TerminalMeter(
+                com.agentswitch.kit.api.TerminalMeter.Context(28.0, used = 280_000, window = 1_000_000),
+                emptyList(),
+            ) else com.agentswitch.kit.api.TerminalMeter(
                 com.agentswitch.kit.api.TerminalMeter.Context(28.0, used = 280_000, window = 1_000_000),
                 listOf(com.agentswitch.kit.api.UsageLimit("5h", 12.0, ago(-7260)), com.agentswitch.kit.api.UsageLimit("7d", 84.0, ago(-460_800))),
             ),
@@ -194,9 +199,14 @@ object DemoData {
                 else TerminalPermission(id = "p1", tool = "Bash", summary = "Bash: swift test --filter TerminalTests"),
             ),
             activity = if (compact) TerminalActivity(tool = "Compact", target = "")
+            else if (screen == "simplesubagents" || screen == "simplesubagentsheet") null
             else if (busy) TerminalActivity(tool = "Bash", target = "swift build -c release", note = "Build the release app") else null,
             statusSince = if (busy) ago(if (compact) 65 else 41) else null,
             subagents = if (prompt || idle || compact) emptyList()
+            else if (screen == "simplesubagents" || screen == "simplesubagentsheet") listOf(
+                TerminalSubagent(id = "sub-2", type = "审事件钩子", name = "API Auditor", doing = "Checking SubagentStop & parent_thread_id in host.ts"),
+                TerminalSubagent(id = "sub-3", type = "查移动端交互", name = "UI Reviewer", doing = "核对 iOS / Android 底部弹窗与输入栏对齐"),
+            )
             else listOf(
                 TerminalSubagent(id = "s1", type = "code-reviewer", name = "审查改动", doing = "运行 git diff"),
                 TerminalSubagent(id = "s2", type = "Explore", name = "查终端路由", doing = "读取 src/api/terminals.ts"),
@@ -411,6 +421,33 @@ object DemoData {
         } else {
             items.add(RecordItem(id = "550", kind = RecordItem.Kind.Answer, at = ago(250), text = "改好了：换成应用里已有的红字删除按钮，禁用时变淡。接下来跑一遍测试确认。"))
         }
+        // Demo screens for #5884/#5887 Sub-Agent Simple View Entry + Option A Bottom Sheet.
+        if (screen == "simplesubagents" || screen == "simplesubagentsheet") {
+            val subItems = listOf(
+                RecordItem(id = "sa-u1", kind = RecordItem.Kind.User, at = ago(70), text = "核查 Claude / Codex / Agy / OpenCode / Grok 子代理机制，给出简略模式查看方案"),
+                RecordItem(id = "sa-a1", kind = RecordItem.Kind.Answer, at = ago(55), text = "正在并行派发 3 个子 Agent 分别排查日志结构、事件钩子与移动端交互："),
+                RecordItem(
+                    id = "sa-w1", kind = RecordItem.Kind.Work, at = ago(50), seconds = 24,
+                    steps = listOf(
+                        RecordStep(kind = RecordStep.Kind.Agent, text = "找日志结构", note = "Codebase Researcher", subagentId = "sub-1"),
+                        RecordStep(kind = RecordStep.Kind.Agent, text = "审事件钩子", note = "API Auditor", subagentId = "sub-2"),
+                        RecordStep(kind = RecordStep.Kind.Agent, text = "查移动端交互", note = "UI Reviewer", subagentId = "sub-3"),
+                    ),
+                ),
+                RecordItem(id = "sa-a2", kind = RecordItem.Kind.Answer, at = ago(20), text = "Codebase Researcher 已完成磁盘关联核对，等 API Auditor 确认事件协议后一起汇总。"),
+            )
+            return SessionRecord(
+                session = summary, items = subItems, more = false, cursor = 0, rev = "demo-subagents",
+                plan = listOf(
+                    PlanEntry(text = "排查 Claude / Codex 磁盘父子关联", state = PlanEntry.State.Done),
+                    PlanEntry(text = "补齐 Agy / OpenCode / Grok 子代理路由", state = PlanEntry.State.Done),
+                    PlanEntry(text = "核对 5 家 Agent 子代理日志路径", state = PlanEntry.State.Doing),
+                    PlanEntry(text = "三端同步落地 Option A 弹出查看器", state = PlanEntry.State.Todo),
+                ),
+                usage = RecordUsage(model = "claude-opus-5-5", used = 56_000, window = 200_000, effort = "medium"),
+                mode = "acceptEdits",
+            )
+        }
         // Demo screens for #5617 Simple View error notices (Option B + dismissible dock error bar).
         if (screen == "simpleerrors" || screen == "simpleerrorsdark") {
             val demoItems = if (screen == "simpleerrors") listOf(
@@ -466,6 +503,83 @@ object DemoData {
             ),
             usage = RecordUsage(model = if (daybreak) codexModel else "claude-opus-5-5", used = 124_000, window = 200_000, effort = "medium"),
             mode = if (daybreak) null else "acceptEdits",
+        )
+    }
+
+    /** Demo sub-agents list for `simplesubagents` / `simplesubagentsheet` (daemon-5887). */
+    fun subagents(screen: String?): List<SubagentSummary> {
+        if (screen != "simplesubagents" && screen != "simplesubagentsheet") return emptyList()
+        return listOf(
+            SubagentSummary(
+                id = "sub-1", parentId = null, name = "Codebase Researcher", type = "找日志结构",
+                status = SubagentSummary.Status.Done, startedAt = ago(48), updatedAt = ago(30),
+                steps = 4, summary = "已完成 Codex / Agy / Claude 磁盘父子关联核对", model = "claude-opus-5-5",
+            ),
+            SubagentSummary(
+                id = "sub-2", parentId = null, name = "API Auditor", type = "审事件钩子",
+                status = SubagentSummary.Status.Running, startedAt = ago(24), updatedAt = ago(1),
+                steps = 6, summary = "Checking SubagentStop & parent_thread_id in host.ts", model = "claude-opus-5-5",
+                activity = TerminalActivity(tool = "Grep", target = "SubagentStop in packages/daemon/src/", note = "Grep SubagentStop in packages/daemon/src/"),
+            ),
+            SubagentSummary(
+                id = "sub-3", parentId = null, name = "UI Reviewer", type = "查移动端交互",
+                status = SubagentSummary.Status.Running, startedAt = ago(11), updatedAt = ago(1),
+                steps = 2, summary = "核对 iOS / Android 底部弹窗与输入栏对齐", model = "claude-opus-5-5",
+            ),
+            SubagentSummary(
+                id = "sub-2a", parentId = "sub-2", name = "Hook Schema Check", type = "嵌套校验",
+                status = SubagentSummary.Status.Done, startedAt = ago(16), updatedAt = ago(8),
+                steps = 2, summary = "Verified SubagentStart/SubagentStop JSON payload fields", model = "claude-opus-5-5",
+            ),
+        )
+    }
+
+    /** Demo sub-agent transcript for Option A sheet (`simplesubagentsheet`). */
+    fun subagentRecord(subId: String): SubagentRecord {
+        val list = subagents("simplesubagents")
+        val sub = list.firstOrNull { it.id == subId } ?: list[1]
+        val summary = SessionSummary(
+            harness = "claude-code", sessionId = sub.id, cwd = "/Users/me/Projects/AgentSwitch",
+            title = sub.displayName, updatedAt = ago(2), startedAt = sub.startedAt, active = sub.isRunning, model = sub.model,
+        )
+        val items = when (sub.id) {
+            "sub-1" -> listOf(
+                RecordItem(id = "s1-u", kind = RecordItem.Kind.User, at = ago(48), text = "Inspect Claude Code, Codex, Agy, OpenCode, and Grok session directories to map parent-child subagent links."),
+                RecordItem(
+                    id = "s1-w", kind = RecordItem.Kind.Work, at = ago(45), seconds = 18,
+                    steps = listOf(
+                        RecordStep(kind = RecordStep.Kind.Read, text = "packages/daemon/src/sessions/claude.ts"),
+                        RecordStep(kind = RecordStep.Kind.Read, text = "packages/daemon/src/sessions/codex.ts"),
+                        RecordStep(kind = RecordStep.Kind.Read, text = "packages/daemon/src/sessions/agy.ts"),
+                    ),
+                ),
+                RecordItem(id = "s1-a", kind = RecordItem.Kind.Answer, at = ago(30), text = "All 5 harnesses persist explicit parent IDs on disk and can reuse the existing Simple View parser."),
+            )
+            else -> listOf(
+                RecordItem(id = "s2-u", kind = RecordItem.Kind.User, at = ago(24), text = "Audit packages/daemon/src/terminals/host.ts and session parsers for subagent parent links across 5 agents."),
+                RecordItem(
+                    id = "s2-w", kind = RecordItem.Kind.Work, at = ago(22), seconds = 24,
+                    steps = listOf(
+                        RecordStep(kind = RecordStep.Kind.Read, text = "sessions/codex.ts (parent_thread_id)"),
+                        RecordStep(kind = RecordStep.Kind.Search, text = "parent_conversation_id in sessions/agy.ts"),
+                        RecordStep(kind = RecordStep.Kind.Read, text = "terminals/host.ts (SubagentStart/Stop)"),
+                    ),
+                ),
+                RecordItem(
+                    id = "s2-a", kind = RecordItem.Kind.Answer, at = ago(5),
+                    text = """
+                        Preliminary findings:
+
+                        - Codex, Agy, OpenCode, Claude Code, and Grok all persist explicit parent-child IDs on disk.
+                        - Subagent transcripts reuse the existing Simple View parser with zero new log format.
+                        - Nested subagents append to the header breadcrumb for 1-tap return.
+                    """.trimIndent(),
+                ),
+            )
+        }
+        return SubagentRecord(
+            subagent = sub,
+            record = SessionRecord(session = summary, items = items, more = false, cursor = 0, rev = "demo-${sub.id}"),
         )
     }
 

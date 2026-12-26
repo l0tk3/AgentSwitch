@@ -57,6 +57,73 @@ suspend fun AgentSwitchAPI.sessionChanges(harness: String, id: String, work: Str
     }
 
 /**
+ * All sub-agents of a session (live + historical, including nested `parentId`; daemon-5887). Empty on an older Mac
+ * that returns 404.
+ */
+suspend fun AgentSwitchAPI.sessionSubagents(harness: String, id: String): List<SubagentSummary> =
+    try {
+        get(listOf("sessions", harness, id, "subagents"), SubagentList.serializer()).subagents
+    } catch (e: APIError.Http) {
+        if (e.status == 404) emptyList() else throw e
+    }
+
+/**
+ * One sub-agent's transcript record (`GET /sessions/:harness/:id/subagents/:subId/record`, daemon-5887). Null when
+ * the Mac returns 404 (older daemon or sub-agent log not written yet).
+ */
+suspend fun AgentSwitchAPI.subagentRecord(
+    harness: String,
+    id: String,
+    subId: String,
+    limit: Int = 60,
+    before: Long? = null,
+): SubagentRecord? {
+    val query = mutableListOf(URLQueryItem("limit", limit.toString()))
+    if (before != null) query.add(URLQueryItem("before", before.toString()))
+    return try {
+        get(listOf("sessions", harness, id, "subagents", subId, "record"), SubagentRecord.serializer(), query = query)
+    } catch (e: APIError.Http) {
+        if (e.status == 404) null else throw e
+    }
+}
+
+/**
+ * One step of a sub-agent's run of work, whole (`GET /sessions/:harness/:id/subagents/:subId/steps/:item/:n`). Null on
+ * 404.
+ */
+suspend fun AgentSwitchAPI.subagentStep(
+    harness: String,
+    id: String,
+    subId: String,
+    work: String,
+    n: Int,
+): RecordStepDetail? =
+    try {
+        get(listOf("sessions", harness, id, "subagents", subId, "steps", work, n.toString()), RecordStepDetail.serializer())
+    } catch (e: APIError.Http) {
+        if (e.status == 404) null else throw e
+    }
+
+/**
+ * What a sub-agent changed (`GET /sessions/:harness/:id/subagents/:subId/changes?work=`). Empty on 404.
+ */
+suspend fun AgentSwitchAPI.subagentChanges(
+    harness: String,
+    id: String,
+    subId: String,
+    work: String? = null,
+): List<FileDiff> =
+    try {
+        get(
+            listOf("sessions", harness, id, "subagents", subId, "changes"),
+            FileDiffList.serializer(),
+            query = work?.let { listOf(URLQueryItem("work", it)) } ?: emptyList(),
+        ).files
+    } catch (e: APIError.Http) {
+        if (e.status == 404) emptyList() else throw e
+    }
+
+/**
  * Deletes a session's record on the Mac (terminal-v0 §5): refused while it is open anywhere (409); OpenCode's
  * cannot be deleted there yet (400).
  */
