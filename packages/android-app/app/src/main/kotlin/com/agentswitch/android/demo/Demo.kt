@@ -173,7 +173,7 @@ object Demo {
         "clashrules", "clashcore", "clashcheck", "clashhelp", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile",
         "passwords", "password", "passwordedit", "about", "licenses", "license",
         // Settings › Rooms on Mac & Rooms & Topics (lead #4153, Batch 1C).
-        "roomsettings", "roomsettingsoff", "roomsettingsold", "safeguardrewind", "settingstopics",
+        "roomsettings", "roomsettingsoff", "roomsettingsold", "safeguardrewind", "settingstopics", "macapp", "macappchangelog",
         // Settings › Storage (user #1032): the page, after a clearing, one room's files.
         "storage", "storagecleared", "storageroom",
         // Settings › Appearance › Color Palettes, Customizer & Holiday Themes (#5564).

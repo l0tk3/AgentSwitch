@@ -143,6 +143,26 @@ class AgentSwitchAPI(
             InstallRequested.serializer())
     }
 
+    /** Current GitHub Release update state on the Mac (`GET /update/release`); null on 404/503 (older Mac or unsupported). */
+    suspend fun releaseUpdate(): ReleaseUpdateInfo? =
+        try {
+            get(listOf("update", "release"), ReleaseUpdateInfo.serializer())
+        } catch (e: APIError.Http) {
+            if (e.status == 404 || e.status == 503) null else throw e
+        }
+
+    /** Checks GitHub Releases for a newer version (`POST /update/release/check`; #5920 includes `notes`/`publishedAt`/`releaseUrl`). */
+    suspend fun checkReleaseUpdate(): ReleaseUpdateInfo =
+        perform("POST", listOf("update", "release", "check"), emptyList(), null, ReleaseUpdateInfo.serializer(), timeout = 30.seconds)
+
+    /** Downloads and verifies a release on the Mac (`POST /update/release/prepare`). */
+    suspend fun prepareReleaseUpdate(version: String): ReleaseUpdateInfo =
+        send("POST", listOf("update", "release", "prepare"), ReleaseVersionBody(version), ReleaseVersionBody.serializer(), ReleaseUpdateInfo.serializer(), timeout = 90.seconds)
+
+    /** Installs a verified release on the Mac (`POST /update/release/install`). */
+    suspend fun installReleaseUpdate(version: String): ReleaseUpdateInfo =
+        send("POST", listOf("update", "release", "install"), ReleaseVersionBody(version), ReleaseVersionBody.serializer(), ReleaseUpdateInfo.serializer(), timeout = 90.seconds)
+
     // MARK: - plumbing
 
     /**

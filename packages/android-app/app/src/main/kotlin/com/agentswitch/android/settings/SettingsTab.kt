@@ -1,8 +1,10 @@
 package com.agentswitch.android.settings
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -98,6 +100,7 @@ fun SettingsTab() {
             "passwordedit" -> { PasswordBook.keep(model.profile?.fingerprint, demoPasswords); proxyNav.openPasswords(); proxyNav.openPassword("d1"); proxyNav.openPasswordForm("d1") }
             // Rooms on Mac / Rooms & Topics / About subpages (Batch 1C).
             "roomsettings", "roomsettingsoff", "roomsettingsold" -> open(SettingsRoute.RoomsOnMac)
+            "macapp", "macappchangelog" -> open(SettingsRoute.MacApp)
             "settingstopics" -> open(SettingsRoute.RoomsAndTopics)
             "about" -> open(SettingsRoute.About)
             // Appearance › Color Palettes, Customizer & Holiday Themes (#5564).
@@ -330,11 +333,21 @@ private fun FeedbackSection(open: (SettingsRoute) -> Unit) {
     }
 }
 
-/** Settings › This Mac › Mac App page (Batch 1C). */
+/** Settings › This Mac › Mac App page (Batch 1C, #5920 release changelog sheet). */
 @Composable
 internal fun MacAppPage() {
-    SettingsPage("Mac App", leading = { BarBack(rememberBack(), "Settings") }) {
-        MacAppSection()
+    val demo = LocalDemo.current
+    val screen = LocalDemoScreen.current
+    var changelog by remember {
+        mutableStateOf(if (demo && BuildConfig.DEBUG && screen == "macappchangelog") DemoData.releaseUpdate else null)
+    }
+    Box(Modifier.fillMaxSize()) {
+        SettingsPage("Mac App", leading = { BarBack(rememberBack(), "Settings") }) {
+            MacAppSection(onShowChangelog = { changelog = it })
+        }
+        changelog?.let { rel ->
+            ReleaseChangelogSheet(rel, onDismiss = { changelog = null })
+        }
     }
 }
 

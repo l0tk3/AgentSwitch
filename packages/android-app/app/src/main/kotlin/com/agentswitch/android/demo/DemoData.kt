@@ -19,6 +19,7 @@ import com.agentswitch.kit.api.RecordItem
 import com.agentswitch.kit.api.RecordStep
 import com.agentswitch.kit.api.RecordStepDetail
 import com.agentswitch.kit.api.RecordUsage
+import com.agentswitch.kit.api.ReleaseUpdateInfo
 import com.agentswitch.kit.api.SentReply
 import com.agentswitch.kit.api.SessionRecord
 import com.agentswitch.kit.api.SessionSummary
@@ -81,6 +82,21 @@ object DemoData {
     private inline fun <reified T> decode(obj: Any?): T = KitJson.decodeFromJsonElement(json(obj))
 
     // MARK: - control-v0
+
+    val releaseUpdate = ReleaseUpdateInfo(
+        current = "1.5.53",
+        supported = true,
+        phase = "checked",
+        available = "1.5.54",
+        notes = """
+            ### What's New
+            - **Sub-Agent Viewer**: Inspect Claude Code, Codex, Antigravity, OpenCode, and Grok sub-agent runs in Simple View via the borderless Option A sheet
+            - **Unified Composer Capsule**: Cleaner single-capsule reply bar with pinned Tasks & running sub-agents strip
+            - **Release Changelog**: View concise version highlights right next to available updates
+        """.trimIndent(),
+        publishedAt = "2026-12-26T08:30:00Z",
+        releaseUrl = "https://github.com/l0tk3/AgentSwitch/releases/tag/v1.5.54",
+    )
 
     val workdir = WorkdirSetting(path = "/Users/me/AgentSwitch", defaultPath = "/Users/me/AgentSwitch")
 
