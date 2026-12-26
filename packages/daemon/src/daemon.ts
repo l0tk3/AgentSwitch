@@ -510,7 +510,15 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     settle: (terminal) => roomSettle(terminal), quietMentions: () => roomSettings.get().quietMentions });
   let roomAsk: Ask | null = null;
   // The new dispatch (api/dispatchDesk.ts): a session at the 调度台 room; it may start more sessions than an admin.
-  const dispatchDesk = new DispatchDesk({ home: cfg.home, rooms, ask: (method, path, body) => (roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } })), changed: () => roomDelivery.look() });
+  let deskHasSession: ((harness: string, sessionId: string) => boolean) | null = null;
+  const dispatchDesk = new DispatchDesk({
+    home: cfg.home,
+    rooms,
+    ask: (method, path, body) => (roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } })),
+    changed: () => roomDelivery.look(),
+    hasSession: (harness, sessionId) => (deskHasSession ? deskHasSession(harness, sessionId) : true),
+    sessionProfile: (harness, sessionId) => (PROFILE_AGENTS.includes(harness as never) ? profiles.sessionProfile(harness as never, sessionId) : null),
+  });
   const roomKit: RoomKit = new RoomKit({ store: rooms, seat: (terminal) => roomSeat(terminal), delivery: roomDelivery, org: () => (roomAsk ? roomOrg(roomAsk, roomPolicy) : null), startLimit: (terminal) => dispatchDesk.limitOf(terminal),
     protected: prot,
     stageSources: { tabsOf: (t) => terminalBrowserTabs({ ...(terminals ? { terminals } : {}), ...(profileBrowsers ? { profileBrowsers } : {}), ...(browser ? { browser } : {}) }, t) },
@@ -720,6 +728,11 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   if (sessions) {
     saidTitle = (harness, id) => sessions.find(harness as SessionHarness, id)?.title || null;
     activeSubagentsOf = (harness, id) => (harness === "codex" || harness === "agy" ? sessions.activeSubagents(harness, id) : []);
+    deskHasSession = (harness, id) => {
+      if (harness === "opencode") return sessions.find("opencode", id) !== null;
+      if (harness === "agy") return sessions.locate("agy", id) !== null || sessions.find("agy", id) !== null;
+      return sessions.locate(harness as SessionHarness, id) !== null;
+    };
   }
   const clashStore = new ClashStore(cfg.home);
   const clashPhone: Daemon["clashPhone"] = { reach: { port: null, lan: [], tailnet: [], problem: null }, changed: null };

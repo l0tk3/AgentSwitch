@@ -213,6 +213,10 @@ const INSTRUCTIONS_OF_1124 = `# 调度的工作说明
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" ? v as Obj : {});
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
+/** Normalizes `null`, `undefined`, and `"default"` to `null` so Dispatch settings align with `ProfileStore.sessionProfile` (#5969). */
+const normProfile = (p: string | null | undefined): string | null => (!p || p === "default" ? null : p);
+/** How long a fresh Dispatch terminal must survive before a non-zero exit is treated as a mid-session crash rather than a startup failure (#5969). */
+const FRESH_CRASH_WINDOW_MS = 60_000;
 
 export type DeskStatus = {
   readonly settings: DeskSettings;
@@ -228,13 +232,40 @@ export type DeskStatus = {
   readonly replacing: boolean;
 };
 
+type LastAttempt = {
+  readonly terminalId: string;
+  readonly kind: "resume" | "fresh";
+  readonly sessionId: string | null;
+  readonly at: number;
+  /** Latched once a fresh start dies non-zero within `FRESH_CRASH_WINDOW_MS`, stopping blind 30s respawns until user action (#5969). */
+  crashed: boolean;
+};
+
 export class DispatchDesk {
   private problem: string | null = null;
   private replacing = false;
   private busy: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
+  /** Tracks the last spawn/resume attempt so a rapid non-zero exit on `--resume` auto-recovers with a fresh session,
+   *  and a rapid non-zero exit on a fresh start surfaces a clear error instead of looping forever (#5969). */
+  private lastAttempt: LastAttempt | null = null;
 
-  constructor(private readonly o: { readonly home: string; readonly ask: Ask; readonly rooms: RoomStore; readonly changed?: (room: string) => void; readonly now?: () => number }) {}
+  constructor(private readonly o: {
+    readonly home: string;
+    readonly ask: Ask;
+    readonly rooms: RoomStore;
+    readonly changed?: (room: string) => void;
+    readonly now?: () => number;
+    /** Whether `(harness, sessionId)` actually exists on disk before attempting `--resume` (#5969). */
+    readonly hasSession?: (harness: string, sessionId: string) => boolean;
+    /** The profile id `(harness, sessionId)` last ran under, or null for the default profile (#5969). */
+    readonly sessionProfile?: (harness: string, sessionId: string) => string | null;
+  }) {}
+
+  private livedMs(term: Obj, startedAt: number): number {
+    if (typeof term.createdAt === "number" && typeof term.statusSince === "number") return Math.max(0, term.statusSince - term.createdAt);
+    return Math.max(0, (this.o.now ?? Date.now)() - startedAt);
+  }
 
   settings(): DeskSettings {
     try { return DeskSettings.parse({ ...DEFAULTS, ...obj(JSON.parse(readFileSync(join(this.o.home, DESK_FILE), "utf8"))) }); }
@@ -270,7 +301,20 @@ export class DispatchDesk {
     if (seat?.terminal) {
       const res = await this.o.ask("GET", `/terminals/${encodeURIComponent(seat.terminal)}`).catch(() => null);
       const t = obj(obj(res?.body).terminal);
-      if (res?.status === 200) terminal = { id: seat.terminal, status: str(t.status), model: str(t.modelNow) || str(t.model) || null };
+      if (res?.status === 200) {
+        const status = str(t.status);
+        const exitCode = typeof t.exitCode === "number" ? t.exitCode : null;
+        terminal = { id: seat.terminal, status, model: str(t.modelNow) || str(t.model) || null };
+        if (status === "exited" && exitCode !== null && exitCode !== 0 && this.settings().on && !this.replacing && this.lastAttempt?.terminalId === seat.terminal) {
+          const rapidExit = this.lastAttempt.crashed || this.livedMs(t, this.lastAttempt.at) < FRESH_CRASH_WINDOW_MS;
+          if (this.lastAttempt.kind === "resume" && rapidExit && !this.busy) {
+            void this.ensure().catch(() => { /* said in status */ });
+          } else if (this.lastAttempt.kind === "fresh" && rapidExit) {
+            this.lastAttempt.crashed = true;
+            if (!this.problem) this.problem = `调度终端异常退出（exit ${exitCode}），请检查配置或点击「更换调度」`;
+          }
+        }
+      }
     }
     return { settings: this.settings(), folder: this.folder(), instructions: this.instructionsPath(), room: this.room(), terminal, problem: this.problem, replacing: this.replacing };
   }
@@ -288,6 +332,8 @@ export class DispatchDesk {
    *  change of agent, profile or model does not touch one running: `replace` does that, after its handover. */
   async apply(next: DeskSettings): Promise<DeskStatus> {
     this.save(next);
+    if (this.lastAttempt?.crashed) this.lastAttempt = null;
+    this.problem = null;
     if (next.on) await this.ensure();
     else await this.stop();
     return this.status();
@@ -309,20 +355,22 @@ export class DispatchDesk {
 
   /** One at a time: a second call waits for the first. With `fresh: true` (from `replace`), starts a new conversation
    *  and rebinds the existing `@dispatch` seat in place rather than resuming or creating a `dispatch-2` seat (#5471). */
-  ensure(opts?: { readonly fresh?: boolean }): Promise<void> {
+  ensure(opts?: { readonly fresh?: boolean; readonly fromWatch?: boolean }): Promise<void> {
     if (opts?.fresh) {
+      this.lastAttempt = null;
+      this.problem = null;
       const wait = this.busy ?? Promise.resolve();
-      const run = wait.catch(() => undefined).then(() => this.ensureOnce(true)).finally(() => { if (this.busy === run) this.busy = null; });
+      const run = wait.catch(() => undefined).then(() => this.ensureOnce(true, false)).finally(() => { if (this.busy === run) this.busy = null; });
       this.busy = run;
       return run;
     }
     if (this.busy) return this.busy;
-    const run = this.ensureOnce(false).finally(() => { if (this.busy === run) this.busy = null; });
+    const run = this.ensureOnce(false, opts?.fromWatch === true).finally(() => { if (this.busy === run) this.busy = null; });
     this.busy = run;
     return run;
   }
 
-  private async ensureOnce(fresh: boolean): Promise<void> {
+  private async ensureOnce(fresh: boolean, fromWatch: boolean): Promise<void> {
     const s = this.settings();
     if (!s.on) {
       if (fresh) {
@@ -341,18 +389,47 @@ export class DispatchDesk {
       this.o.changed?.(room);
     }
     const seat = this.seat();
+    let resumeFailed = false;
     if (!fresh && seat?.terminal) {
       const res = await this.o.ask("GET", `/terminals/${encodeURIComponent(seat.terminal)}`).catch(() => null);
-      if (res?.status === 200 && str(obj(obj(res.body).terminal).status) !== "exited") { this.problem = null; return; }
+      const prev = obj(obj(res?.body).terminal);
+      const prevStatus = res?.status === 200 ? str(prev.status) : "";
+      if (res?.status === 200 && prevStatus !== "exited") {
+        this.problem = null;
+        return;
+      }
+      const exitCode = typeof prev.exitCode === "number" ? prev.exitCode : null;
+      if (res?.status === 200 && prevStatus === "exited" && exitCode !== null && exitCode !== 0 && this.lastAttempt?.terminalId === seat.terminal) {
+        const rapidExit = this.lastAttempt.crashed || this.livedMs(prev, this.lastAttempt.at) < FRESH_CRASH_WINDOW_MS;
+        if (this.lastAttempt.kind === "resume" && rapidExit) {
+          // Resuming that session id immediately exited non-zero (e.g. `No conversation found with session ID`):
+          // fall back to a fresh session instead of looping forever (#5969).
+          resumeFailed = true;
+        } else if (this.lastAttempt.kind === "fresh" && rapidExit) {
+          this.lastAttempt.crashed = true;
+          this.problem = `调度终端异常退出（exit ${exitCode}），请检查配置或点击「更换调度」`;
+          if (fromWatch) return;
+        }
+      }
     }
-    // Its conversation goes on when there is one of the same agent (the seat follows it by itself, rooms/follow.ts);
-    // if replaced or the user switched to a different agent before restarting, start a fresh session instead of resuming
-    // the old one (#4996, #5471).
+    // Its conversation goes on when there is one of the same agent, matching explicit profile, and the session still
+    // exists on disk (the seat follows it by itself, rooms/follow.ts); otherwise start a fresh session instead of
+    // failing on a ghost or cross-profile session id (#4996, #5471, #5969). When `s.profile === null` ("follow the
+    // agent's current profile"), `POST /terminals/resume` omits `profile` and resumes under the session's own profile.
     const sameAgent = !seat?.agent || seat.agent === s.agent;
-    const canResume = !fresh && Boolean(seat?.session && sameAgent);
+    const sameProfile = !seat?.session || s.profile === null || !this.o.sessionProfile || normProfile(this.o.sessionProfile(s.agent, seat.session)) === normProfile(s.profile);
+    const sessionPresent = !seat?.session || !this.o.hasSession || this.o.hasSession(s.agent, seat.session);
+    let canResume = !fresh && !resumeFailed && Boolean(seat?.session && sameAgent && sameProfile && sessionPresent);
     const base = { harness: s.agent, cwd: this.folder(), mode: s.mode, ...(s.profile ? { profile: s.profile } : {}), ...(s.model ? { model: s.model } : {}) };
     let res = canResume ? await this.o.ask("POST", "/terminals/resume", { ...base, agentSessionId: seat!.session }) : await this.o.ask("POST", "/terminals", base);
-    if (canResume && res.status >= 300) res = await this.o.ask("POST", "/terminals/resume", { harness: s.agent, cwd: this.folder(), mode: s.mode, agentSessionId: seat!.session, ...(s.profile ? { profile: s.profile } : {}) });
+    if (canResume && res.status >= 300) {
+      if (res.status === 409 && obj(res.body).contextTransferRequired) {
+        canResume = false;
+        res = await this.o.ask("POST", "/terminals", base);
+      } else {
+        res = await this.o.ask("POST", "/terminals/resume", { harness: s.agent, cwd: this.folder(), mode: s.mode, agentSessionId: seat!.session, ...(s.profile ? { profile: s.profile } : {}) });
+      }
+    }
     const t = obj(obj(res.body).terminal);
     const id = str(t.id);
     if (res.status >= 300 || !id) {
@@ -364,6 +441,7 @@ export class DispatchDesk {
       return;
     }
     this.problem = null;
+    this.lastAttempt = { terminalId: id, kind: canResume ? "resume" : "fresh", sessionId: canResume ? seat!.session : null, at: (this.o.now ?? Date.now)(), crashed: false };
     const departedDesk = !seat
       ? this.o.rooms.get(room).seats.find((x) => x.kind === "session" && x.left !== undefined && x.canAdd)
         ?? this.o.rooms.get(room).seats.find((x) => x.kind === "session" && x.left !== undefined && x.handle === DESK_HANDLE_NAME)
@@ -373,7 +451,7 @@ export class DispatchDesk {
     const was: SeatWas = { agent: s.agent, name: handleName, cwd: this.folder(), model: str(t.model) || s.model, profile: str(obj(t.profile).name) || null };
     if (seat) {
       const oldTerminal = seat.terminal;
-      const replaceInPlace = fresh || !sameAgent;
+      const replaceInPlace = fresh || !canResume;
       if (replaceInPlace || seat.terminal !== id) {
         try { this.o.rooms.rebind(seat.room, seat.handle, id, was, replaceInPlace ? { fresh: true } : undefined); } catch { /* followed already */ }
       }
@@ -399,6 +477,8 @@ export class DispatchDesk {
 
   /** It stops: its terminal closed, its seat and conversation kept for the next time it is turned on. */
   async stop(): Promise<void> {
+    this.lastAttempt = null;
+    this.problem = null;
     const seat = this.seat();
     if (seat?.terminal) await this.o.ask("DELETE", `/terminals/${encodeURIComponent(seat.terminal)}`).catch(() => null);
   }
@@ -434,7 +514,7 @@ export class DispatchDesk {
   /** While on, an ended dispatch is brought back. */
   watch(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => { if (this.settings().on && !this.replacing) void this.ensure().catch(() => { /* said in status */ }); }, WATCH_MS);
+    this.timer = setInterval(() => { if (this.settings().on && !this.replacing) void this.ensure({ fromWatch: true }).catch(() => { /* said in status */ }); }, WATCH_MS);
     this.timer.unref?.();
   }
 

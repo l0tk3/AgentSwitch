@@ -820,4 +820,162 @@ describe("the new dispatch: a session at the 调度台 (2026-11-24)", () => {
     // Dispatch, preexisting user session, and `lifetime: "off"` watcher are STILL untouched.
     expect(reloaded.get(desk.id).seats.filter((x) => x.kind === "session" && x.left === undefined).map((x) => x.handle).sort()).toEqual(["dispatch", "existing", "watcher"]);
   });
+
+  it("recovers from missing/cross-profile/exit-1 resume loops and surfaces rapid fresh crashes instead of sticking on starting (#5969)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "desk-5969-"));
+    const work = mkdtempSync(join(tmpdir(), "desk-5969-work-"));
+    saveWorkdir(home, work);
+    let clock = 1_000_000;
+    const rooms = new RoomStore(home, () => clock);
+
+    type FakeTerm = { status: string; harness: string; session?: string; exitCode: number | null; createdAt: number; statusSince: number };
+    const terminals = new Map<string, FakeTerm>();
+    const asked: { method: string; path: string; body?: unknown }[] = [];
+    let seq = 0;
+    let rejectNextResumeWith409 = false;
+    const ask: Ask = async (method, path, body) => {
+      asked.push({ method, path, ...(body === undefined ? {} : { body }) });
+      const id = decodeURIComponent(path.split("/")[2] ?? "");
+      if (method === "POST" && path === "/terminals/resume" && rejectNextResumeWith409) {
+        rejectNextResumeWith409 = false;
+        return { status: 409, body: { error: "跨 Profile 继续会传递旧上下文，请确认后重试。", contextTransferRequired: true } };
+      }
+      if (method === "POST" && (path === "/terminals" || path === "/terminals/resume")) {
+        const b = body as { harness: string; agentSessionId?: string };
+        const t = `t${++seq}`;
+        terminals.set(t, { status: "idle", harness: b.harness, ...(b.agentSessionId ? { session: b.agentSessionId } : {}), exitCode: null, createdAt: clock, statusSince: clock });
+        return { status: 201, body: { terminal: { id: t, model: "opus" } } };
+      }
+      if (method === "GET" && path.startsWith("/terminals/")) {
+        const t = terminals.get(id);
+        return t ? { status: 200, body: { terminal: { id, status: t.status, model: "opus", exitCode: t.exitCode, createdAt: t.createdAt, statusSince: t.statusSince } } } : { status: 404, body: { error: "not found" } };
+      }
+      if (method === "DELETE" && path.startsWith("/terminals/")) {
+        const t = terminals.get(id);
+        if (t) { t.status = "exited"; t.exitCode = 0; t.statusSince = clock; }
+        return { status: 200, body: { ok: true } };
+      }
+      if (method === "PATCH") return { status: 200, body: {} };
+      return { status: 404, body: { error: "no route" } };
+    };
+
+    const existingSessions = new Set<string>();
+    const sessionProfiles = new Map<string, string | null>();
+    const desk = new DispatchDesk({
+      home,
+      rooms,
+      ask,
+      now: () => clock,
+      hasSession: (h, id) => existingSessions.has(`${h}:${id}`),
+      sessionProfile: (h, id) => sessionProfiles.get(`${h}:${id}`) ?? null,
+    });
+
+    // 1. Missing session on disk (e.g. Claude Code SessionStart before any turn wrote .jsonl): skips --resume and starts fresh.
+    const s1 = await desk.apply({ ...desk.settings(), on: true, agent: "claude-code", profile: "dpsk" });
+    const roomId = s1.room!;
+    rooms.note(roomId, "dispatch", { id: "ghost-sess-1", cwd: s1.folder });
+    sessionProfiles.set("claude-code:ghost-sess-1", "dpsk");
+    terminals.get("t1")!.status = "exited";
+    terminals.get("t1")!.exitCode = 0;
+    terminals.get("t1")!.statusSince = clock + 2000;
+    clock += 5000;
+    await desk.ensure();
+    expect(asked.filter((a) => a.path === "/terminals/resume")).toHaveLength(0);
+    expect(asked.filter((a) => a.path === "/terminals")).toHaveLength(2);
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t2");
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.session).toBeUndefined();
+
+    // 2. Explicit profile mismatch skips --resume; matching explicit profile or `profile: null` ("follow current") resumes cleanly.
+    rooms.note(roomId, "dispatch", { id: "real-sess-2", cwd: s1.folder });
+    existingSessions.add("claude-code:real-sess-2");
+    sessionProfiles.set("claude-code:real-sess-2", null); // ran under Default, while settings ask for "dpsk"
+    terminals.get("t2")!.status = "exited";
+    terminals.get("t2")!.exitCode = 0;
+    terminals.get("t2")!.statusSince = clock + 10_000;
+    clock += 15_000;
+    await desk.ensure();
+    expect(asked.filter((a) => a.path === "/terminals/resume")).toHaveLength(0);
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t3");
+
+    // Same profile ("dpsk") with existing session DOES resume cleanly; also `"default"` matches `null` and `null` ("follow current") resumes any recorded profile.
+    rooms.note(roomId, "dispatch", { id: "dpsk-sess-3", cwd: s1.folder });
+    existingSessions.add("claude-code:dpsk-sess-3");
+    sessionProfiles.set("claude-code:dpsk-sess-3", "dpsk");
+    terminals.get("t3")!.status = "exited";
+    terminals.get("t3")!.exitCode = 0;
+    terminals.get("t3")!.statusSince = clock + 10_000;
+    clock += 15_000;
+    await desk.ensure();
+    expect(asked.filter((a) => a.path === "/terminals/resume")).toHaveLength(1);
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t4");
+
+    // `profile: null` ("follow current") preserves a session that ran under "dpsk" instead of falsely wiping it.
+    terminals.get("t4")!.status = "exited";
+    terminals.get("t4")!.exitCode = 0;
+    terminals.get("t4")!.statusSince = clock + 10_000;
+    clock += 15_000;
+    await desk.apply({ ...desk.settings(), on: true, profile: null });
+    expect(asked.filter((a) => a.path === "/terminals/resume")).toHaveLength(2);
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t5");
+
+    // 3. Runtime rapid non-zero exit on `--resume` (`exitCode: 1`, e.g. "No conversation found with session ID"):
+    // `status()` auto-triggers recovery into a fresh session instead of looping `--resume` forever.
+    terminals.get("t5")!.status = "exited";
+    terminals.get("t5")!.exitCode = 1;
+    terminals.get("t5")!.statusSince = clock + 1500;
+    clock += 2000;
+    await desk.status();
+    // Wait for background ensure() triggered by status().
+    await new Promise((r) => setTimeout(r, 20));
+    expect(asked.filter((a) => a.path === "/terminals/resume")).toHaveLength(2);
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t6");
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.session).toBeUndefined();
+
+    // 4. Long-lived resumed session (> 60s) killed non-zero (e.g. OOM exit 137) STILL resumes its conversation instead of wiping it.
+    rooms.note(roomId, "dispatch", { id: "long-sess-6", cwd: s1.folder });
+    existingSessions.add("claude-code:long-sess-6");
+    sessionProfiles.set("claude-code:long-sess-6", "dpsk");
+    terminals.get("t6")!.status = "exited";
+    terminals.get("t6")!.exitCode = 0;
+    terminals.get("t6")!.statusSince = clock + 10_000;
+    clock += 15_000;
+    await desk.apply({ ...desk.settings(), on: true, profile: "dpsk" }); // resumes t7
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t7");
+    terminals.get("t7")!.status = "exited";
+    terminals.get("t7")!.exitCode = 137;
+    terminals.get("t7")!.statusSince = clock + 120_000; // lived 2 minutes
+    clock += 125_000;
+    await desk.ensure({ fromWatch: true });
+    expect(asked.filter((a) => a.path === "/terminals/resume")).toHaveLength(4);
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t8");
+
+    // 5. 409 contextTransferRequired from /terminals/resume falls back cleanly to a fresh session.
+    terminals.get("t8")!.status = "exited";
+    terminals.get("t8")!.exitCode = 0;
+    terminals.get("t8")!.statusSince = clock + 10_000;
+    clock += 15_000;
+    rejectNextResumeWith409 = true;
+    await desk.ensure();
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.terminal).toBe("t9");
+    expect(rooms.get(roomId).seats.find((x) => x.handle === "dispatch")?.session).toBeUndefined();
+
+    // 6. Rapid fresh-start crash (`exitCode: 1` within 60s): `status()` surfaces a clear `problem`,
+    // `watch` ticks stop blindly respawning (even >60s later!), and explicit `apply()` clears the latch and retries.
+    terminals.get("t9")!.status = "exited";
+    terminals.get("t9")!.exitCode = 1;
+    terminals.get("t9")!.statusSince = clock + 2000;
+    clock += 3000;
+    const crashedStatus = await desk.status();
+    expect(crashedStatus.problem).toContain("exit 1");
+    const postCountBeforeWatch = asked.filter((a) => a.method === "POST").length;
+    clock += 30_000;
+    await desk.ensure({ fromWatch: true });
+    clock += 120_000; // well past 60s wall clock: latch must still hold!
+    await desk.ensure({ fromWatch: true });
+    expect(asked.filter((a) => a.method === "POST").length).toBe(postCountBeforeWatch);
+    // Explicit apply() resets the crash latch and starts a fresh terminal.
+    const retried = await desk.apply({ ...desk.settings(), on: true, profile: "default" });
+    expect(retried.problem).toBeNull();
+    expect(retried.terminal).toMatchObject({ id: "t10", status: "idle" });
+  });
 });
