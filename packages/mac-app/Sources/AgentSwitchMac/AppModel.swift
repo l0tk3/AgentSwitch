@@ -45,6 +45,7 @@ final class AppModel {
     }
     /// A probe: a service this app does not supervise is up (the probe's `-localPort`).
     func probeServiceUp() { daemonReady = true }
+    func setHarnessesForTest(_ reports: [HarnessReport]) { harnesses = reports }
     #endif
     private(set) var remote: RemoteInfo?
     private(set) var remoteProblem: String?
@@ -741,7 +742,7 @@ final class AppModel {
     var setupItems: [SetupItem] {
         SetupChecklist.items(SetupFacts(harnesses: harnesses, devices: devicesKnown ? devices : nil, tailscale: tailscale,
                                         tailnet: tailnetAddresses, workDir: control.workDir, home: paths.userHome.path,
-                                        installing: harnessesInstalling, installFailed: harnessInstallsFailed,
+                                        installJobs: harnessInstallJobs,
                                         agentUpdates: agentUpdateCount))
     }
 
@@ -749,6 +750,13 @@ final class AppModel {
     private func stableInstallJob(_ harness: Harness) -> AgentJob? {
         guard let job = agentJobs[harness.agent.rawValue], job.source == .stable, job.row == AgentRow.missing(.stable, available: nil).id else { return nil }
         return job
+    }
+
+    /// Active or failed `.stable` install jobs for each harness, with live phase/fraction/cancellable/error (`#5855`).
+    var harnessInstallJobs: [Harness: AgentJob] {
+        Dictionary(uniqueKeysWithValues: Harness.allCases.compactMap { harness in
+            stableInstallJob(harness).map { (harness, $0) }
+        })
     }
 
     /// The harnesses being installed right now, and why the last install of one stopped.

@@ -9,23 +9,25 @@ struct SetupChecklistSection: View {
 
     var body: some View {
         let items = model.setupItems
+        let failed = items.filter { $0.state == .failed }
+        let working = items.filter { $0.state == .working }
         let todo = items.filter { $0.state == .todo }
         let checking = items.filter { $0.state == .checking }
         let done = items.filter { $0.state == .done }
-        let working = items.filter { $0.state == .working }
+        let unmet = failed.count + todo.count
         Section {
-            ForEach(working + todo) { SetupItemRow(item: $0) }
+            ForEach(failed + working + todo) { SetupItemRow(item: $0) }
             if !checking.isEmpty {
                 SetupSummaryRow(level: .busy, label: "Checking", names: checking.map(\.title))
             }
             if !done.isEmpty {
-                SetupSummaryRow(level: .ok, label: todo.isEmpty && checking.isEmpty ? "All Set" : "Done", names: done.map(\.title))
+                SetupSummaryRow(level: .ok, label: unmet == 0 && working.isEmpty && checking.isEmpty ? "All Set" : "Done", names: done.map(\.title))
             }
         } header: {
             HStack {
                 SectionLabel("Setup")
                 Spacer()
-                if !todo.isEmpty { Text("\(todo.count) Left").font(.callout).foregroundStyle(.secondary) }
+                if unmet > 0 { Text("\(unmet) Left").font(.callout).foregroundStyle(.secondary) }
             }
         }
     }
@@ -48,33 +50,94 @@ private struct SetupSummaryRow: View {
     }
 }
 
-/// `■ OpenCode                                    Signed Out  [Sign In]`
-///   `在“终端”里运行 opencode auth login`
+/// One checklist row: status dot + title on the left, live stage/status and action buttons on the right, with a
+/// full-width `AgentProgressBar` underneath while installing or a `Color.failed` `SaidText` error when failed (`#5855`).
 struct SetupItemRow: View {
     @Environment(AppModel.self) private var model
     @Environment(SettingsNavigation.self) private var navigation
     let item: SetupItem
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            StatusDot(level: level).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.title)
-                if let detail = item.detail {
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                StatusDot(level: level)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title).lineLimit(1)
+                    if let detail = item.detail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
+                Spacer(minLength: 12)
+                trailingControls
             }
-            Spacer(minLength: 12)
-            if item.state == .working { ProgressView().controlSize(.small) }
-            Text(item.status).mono(12).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            if let action = item.action {
-                Button(action.title) { perform(action) }
+            if item.state == .working, let progress = item.progress {
+                AgentProgressBar(fraction: progress.fraction, height: 5)
+                    .padding(.top, 2)
+            }
+            if item.state == .failed, let error = item.error {
+                SaidText(error)
+                    .font(.caption)
+                    .foregroundStyle(Color.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
         }
         .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var trailingControls: some View {
+        switch item.state {
+        case .working:
+            HStack(spacing: 8) {
+                Text(item.status)
+                    .mono(12)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let progress = item.progress {
+                    Button("Cancel") { model.cancelAgentJob(progress.harness.agent) }
+                        .controlSize(.small)
+                        .disabled(!progress.cancellable)
+                        .fixedSize()
+                }
+            }
+        case .failed:
+            HStack(spacing: 8) {
+                Text(item.status)
+                    .mono(12)
+                    .foregroundStyle(Color.failed)
+                    .lineLimit(1)
+                    .fixedSize()
+                if let harness = item.failedHarness {
+                    Button("Show Log") { NSWorkspace.shared.open(model.agentLogFile(harness.agent)) }
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+                if let action = item.action {
+                    Button("Retry") { perform(action) }
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+            }
+        case .done, .todo, .checking:
+            HStack(spacing: 8) {
+                Text(item.status)
+                    .mono(12)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let action = item.action {
+                    Button(action.title) { perform(action) }
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+            }
+        }
     }
 
     private var level: StatusLevel {
@@ -82,6 +145,7 @@ struct SetupItemRow: View {
         case .done: return .ok
         case .todo: return .warning
         case .checking, .working: return .busy
+        case .failed: return .error
         }
     }
 
@@ -90,9 +154,9 @@ struct SetupItemRow: View {
         case .login(let harness):
             model.login(harness)
         case .installAgent(let harness):
-            // Its own page, where it shows, and the vendor's own install started there.
-            navigation.openAgent(harness.agent.rawValue)
-            model.installAgent(harness.agent, .stable, version: model.agentReleases?.channels(harness.agent)?.stable, row: AgentRow.missing(.stable, available: nil).id)
+            // Install in place without hijacking the Settings tab behind the wizard or checklist (#5855).
+            model.installAgent(harness.agent, .stable, version: model.agentReleases?.channels(harness.agent)?.stable,
+                               row: AgentRow.missing(.stable, available: nil).id)
         case .showAgents:
             navigation.select(.agents)
         case .pair:
@@ -117,9 +181,9 @@ struct SetupItemRow: View {
 }
 
 extension AppModel {
-    /// 选择… / 选择文件夹: a folder from the open panel, checked and saved by the daemon.
+    /// Choose…: a folder from the open panel, checked and saved by the daemon.
     func chooseWorkDir() {
-        guard let url = FolderPanel.choose(message: "未指定文件夹的任务将在此处创建子文件夹。", startingAt: control.workDir.settings?.path) else { return }
+        guard let url = FolderPanel.choose(message: "Tasks without a folder will create subfolders here.", startingAt: control.workDir.settings?.path) else { return }
         Task { await control.setWorkDir(url.path, client) }
     }
 }

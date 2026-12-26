@@ -87,23 +87,77 @@ final class HarnessLoginTests: XCTestCase {
 final class SetupChecklistTests: XCTestCase {
     private let home = "/Users/me"
 
-    /// docs/agents-v0.md §4, §8: a missing executor is installed from its row; an update is said and not counted.
+    /// docs/agents-v0.md §4, §8 & #5855: a missing executor is installed from its row with live progress or failed state; updates are only said.
     func testAMissingExecutorIsInstalledFromItsRowAndUpdatesAreOnlySaid() {
         let reports = [report(.claude, binary: false), report(.codex, binary: false), report(.opencode)]
         let workDir = WorkDirFact.known(WorkDirSettings(path: "/Users/me/AgentSwitch", defaultPath: nil, problem: nil))
         let items = SetupChecklist.items(SetupFacts(harnesses: reports, devices: [phone], tailscale: running, workDir: workDir, home: home,
                                                     installing: [.claude], installFailed: [.codex: "安装未完成：error: no space left on device"], agentUpdates: 2))
         XCTAssertEqual(items.map(\.id), ["claude", "codex", "opencode", "agent-updates", "phone", "tailscale", "workdir"])
-        XCTAssertEqual(items[0], SetupItem(id: "claude", title: "Claude Code", state: .working, status: "Installing"))
-        XCTAssertEqual(items[1].state, .todo)
-        XCTAssertEqual(items[1].detail, "安装未完成：error: no space left on device")
+        XCTAssertEqual(items[0].state, .working)
+        XCTAssertEqual(items[0].status, "Installing")
+        XCTAssertEqual(items[0].progress, SetupInstallProgress(harness: .claude, status: "Installing", fraction: nil, cancellable: false))
+        XCTAssertEqual(items[1].state, .failed)
+        XCTAssertEqual(items[1].status, "Failed")
+        XCTAssertEqual(items[1].error, "安装未完成：error: no space left on device")
+        XCTAssertNil(items[1].detail)
+        XCTAssertEqual(items[1].failedHarness, .codex)
         XCTAssertEqual(items[1].action, .installAgent(.codex))
         XCTAssertEqual(items[3], SetupItem(id: "agent-updates", title: "Agents", state: .done, status: "2 Updates", action: .showAgents))
-        XCTAssertEqual(SetupChecklist.unmet(items), 1, "the one being installed and the updates are not unmet")
+        XCTAssertEqual(SetupChecklist.unmet(items), 1, "the failed one counts as unmet; the working one and updates do not")
         XCTAssertEqual(SetupChecklist.agentUpdates(1)?.status, "1 Update")
         XCTAssertNil(SetupChecklist.agentUpdates(0))
         XCTAssertEqual([SetupAction.installAgent(.claude), .showAgents].map(\.title), ["Install", "Show"])
         XCTAssertEqual(Harness.allCases.map(\.agent), [.claude, .codex, .opencode])
+    }
+
+    func testInstallJobsExposeLiveDeterminateIndeterminateAndFailedStates() {
+        let reports = [report(.claude, binary: false), report(.codex, binary: false), report(.opencode, binary: false)]
+        let claudeDownload = AgentJob(agent: .claude, row: AgentRow.missing(.stable, available: nil).id, source: .stable, version: "2.1.291",
+                                      phase: .downloading(received: 52_000_000, total: 120_000_000))
+        let codexInstalling = AgentJob(agent: .codex, row: AgentRow.missing(.stable, available: nil).id, source: .stable, version: nil,
+                                       phase: .installing, detail: "Installing…", fraction: nil)
+        let opencodeFailed = AgentJob(agent: .opencode, row: AgentRow.missing(.stable, available: nil).id, source: .stable, version: "2.1.0",
+                                      phase: .installing, error: "安装未完成：error: no space left on device")
+        let items = SetupChecklist.harnessItems(reports, installJobs: [
+            .claude: claudeDownload,
+            .codex: codexInstalling,
+            .opencode: opencodeFailed,
+        ])
+
+        XCTAssertEqual(items[0].state, .working)
+        XCTAssertEqual(items[0].status, "Downloading 52 / 120 MB")
+        XCTAssertEqual(items[0].progress?.cancellable, true)
+        XCTAssertEqual(items[0].progress?.fraction ?? -1, (52.0 / 120.0) * 0.9, accuracy: 0.001)
+        XCTAssertNil(items[0].error)
+
+        XCTAssertEqual(items[1].state, .working)
+        XCTAssertEqual(items[1].status, "Installing…")
+        XCTAssertEqual(items[1].progress?.cancellable, false)
+        XCTAssertNil(items[1].progress?.fraction)
+
+        XCTAssertEqual(items[2].state, .failed)
+        XCTAssertEqual(items[2].status, "Failed")
+        XCTAssertEqual(items[2].error, "安装未完成：error: no space left on device")
+        XCTAssertEqual(items[2].failedHarness, .opencode)
+        XCTAssertEqual(items[2].action, .installAgent(.opencode))
+        XCTAssertNil(items[2].progress)
+        XCTAssertEqual(SetupChecklist.unmet(items), 1)
+
+        // Streaming curl percentage during `.installing` overrides indeterminate fraction while staying non-cancellable.
+        let opencodeCurl = AgentJob(agent: .opencode, row: AgentRow.missing(.stable, available: nil).id, source: .stable, version: "2.1.0",
+                                    phase: .installing, detail: "Downloading 45%", fraction: 0.452)
+        let curlItems = SetupChecklist.harnessItems([report(.opencode, binary: false)], installJobs: [.opencode: opencodeCurl])
+        let opencodeItem = curlItems.first { $0.id == "opencode" }
+        XCTAssertEqual(opencodeItem?.state, .working)
+        XCTAssertEqual(opencodeItem?.status, "Downloading 45%")
+        XCTAssertEqual(opencodeItem?.progress?.fraction ?? -1, 0.452, accuracy: 0.001)
+        XCTAssertEqual(opencodeItem?.progress?.cancellable, false)
+
+        // Once detected as installed (even if not signed in), a stale failed job is ignored.
+        let recovered = SetupChecklist.harnessItems([report(.opencode, binary: true, loggedIn: false)], installJobs: [.opencode: opencodeFailed])
+        XCTAssertEqual(recovered.first { $0.id == "opencode" }?.state, .done)
+        XCTAssertNil(recovered.first { $0.id == "opencode" }?.error)
     }
 
     private func facts(harnesses: [HarnessReport], devices: [Device]?, tailscale: TailscaleStatus?, workDir: WorkDirFact) -> SetupFacts {
@@ -241,5 +295,34 @@ final class SetupWizardTests: XCTestCase {
         XCTAssertTrue(SetupWizardLaunch.truthy(NSNumber(value: 1)))
         XCTAssertFalse(SetupWizardLaunch.truthy("NO"))
         XCTAssertFalse(SetupWizardLaunch.truthy(nil))
+    }
+
+    func testStepMetAlignsWithInstalledNotLoggedIn() {
+        func report(_ h: Harness, binary: Bool, loggedIn: Bool) -> HarnessReport {
+            HarnessEvaluator.evaluate(HarnessFacts(harness: h, binary: binary ? "/bin/\(h.rawValue)" : nil,
+                                                   versionOutput: binary ? "1.0.0" : nil, loginEvidence: loggedIn ? "ok" : nil))
+        }
+        let allMissing = Harness.allCases.map { report($0, binary: false, loggedIn: false) }
+        XCTAssertFalse(SetupStep.executors.isMet(harnesses: allMissing, activeDeviceCount: 0))
+
+        // Installed but Default signed out counts as met (#5201, #5855).
+        let oneInstalledSignedOut = [
+            report(.claude, binary: true, loggedIn: false),
+            report(.codex, binary: false, loggedIn: false),
+            report(.opencode, binary: false, loggedIn: false),
+        ]
+        XCTAssertTrue(SetupStep.executors.isMet(harnesses: oneInstalledSignedOut, activeDeviceCount: 0))
+
+        let oneReady = [
+            report(.claude, binary: true, loggedIn: true),
+            report(.codex, binary: false, loggedIn: false),
+            report(.opencode, binary: false, loggedIn: false),
+        ]
+        XCTAssertTrue(SetupStep.executors.isMet(harnesses: oneReady, activeDeviceCount: 0))
+
+        XCTAssertFalse(SetupStep.pairing.isMet(harnesses: oneReady, activeDeviceCount: 0))
+        XCTAssertTrue(SetupStep.pairing.isMet(harnesses: oneReady, activeDeviceCount: 1))
+        XCTAssertTrue(SetupStep.launch.isMet(harnesses: allMissing, activeDeviceCount: 0))
+        XCTAssertTrue(SetupStep.done.isMet(harnesses: allMissing, activeDeviceCount: 0))
     }
 }

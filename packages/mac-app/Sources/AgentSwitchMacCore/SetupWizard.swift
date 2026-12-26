@@ -17,6 +17,15 @@ public enum SetupStep: Int, CaseIterable, Sendable, Identifiable {
 
     public var next: SetupStep? { SetupStep(rawValue: rawValue + 1) }
     public var previous: SetupStep? { SetupStep(rawValue: rawValue - 1) }
+
+    /// Whether this step's goal is met so the forward button promotes from `Skip Step` to `Continue` (`#5855`, `#5201`).
+    public func isMet(harnesses: [HarnessReport], activeDeviceCount: Int) -> Bool {
+        switch self {
+        case .executors: return harnesses.contains { $0.state == .ready || $0.state == .notLoggedIn }
+        case .pairing: return activeDeviceCount > 0
+        case .launch, .done: return true
+        }
+    }
 }
 
 /// `{flowVersion, lastCompletedStep, closedAt, outcome}` in UserDefaults, written after every step.
