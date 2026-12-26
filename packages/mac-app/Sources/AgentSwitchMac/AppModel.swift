@@ -87,6 +87,7 @@ final class AppModel {
     /// at work.
     var agentExtras: [AgentExtra] = []
     var agentExtraJobs: [String: AgentExtraJob] = [:]
+    var agentExtraChecking: Set<String> = []
     @ObservationIgnored var agentExtraTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var agentExtrasChecked: Date?
     @ObservationIgnored var agentWatch: Task<Void, Never>?

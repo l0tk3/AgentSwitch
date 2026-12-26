@@ -20,9 +20,11 @@ public struct AgentExtra: Sendable, Equatable, Identifiable, Codable {
     public var canCheck: Bool
     /// Why the newest was not read, when it was not (the last one it had stays beside it).
     public var problem: String?
+    /// When this extra was last successfully checked or updated (nil if never checked/updated).
+    public var checkedAt: Date?
 
     public init(id: String, title: String, command: String, binary: String? = nil, version: String? = nil,
-                latest: String? = nil, canCheck: Bool = false, problem: String? = nil) {
+                latest: String? = nil, canCheck: Bool = false, problem: String? = nil, checkedAt: Date? = nil) {
         self.id = id
         self.title = title
         self.command = command
@@ -31,6 +33,7 @@ public struct AgentExtra: Sendable, Equatable, Identifiable, Codable {
         self.latest = latest
         self.canCheck = canCheck
         self.problem = problem
+        self.checkedAt = checkedAt
     }
 
     public var installed: Bool { binary != nil }
@@ -48,14 +51,41 @@ public struct AgentExtraJob: Sendable, Equatable, Codable {
     public var phase: AgentStore.Phase
     /// Why it stopped; the row keeps it until it is read.
     public var error: String?
+    /// Live human-readable updater stage parsed from stdout/stderr (e.g. `"Downloading 1.7.0…"`).
+    public var detail: String?
+    /// Determinate progress fraction `0...1` when known; `nil` drives an active indeterminate linear bar.
+    public var fraction: Double?
 
-    public init(id: String, phase: AgentStore.Phase = .updating, error: String? = nil) {
+    public init(id: String, phase: AgentStore.Phase = .updating, error: String? = nil,
+                detail: String? = nil, fraction: Double? = nil) {
         self.id = id
         self.phase = phase
         self.error = error
+        self.detail = detail
+        self.fraction = fraction
     }
 
     public var failed: Bool { error != nil }
+}
+
+/// Persists per-extra `checkedAt` timestamps across app restarts (`UserDefaults` key `agents.extraCheckedAt`, `#5817`).
+public enum AgentExtraCheckedStore {
+    public static let key = "agents.extraCheckedAt"
+
+    public static func load(from defaults: UserDefaults = .standard) -> [String: Date] {
+        guard let raw = defaults.dictionary(forKey: key) as? [String: Double] else { return [:] }
+        var out: [String: Date] = [:]
+        for (id, ts) in raw where ts.isFinite && ts > 0 {
+            out[id] = Date(timeIntervalSince1970: ts)
+        }
+        return out
+    }
+
+    public static func record(_ id: String, at date: Date = Date(), defaults: UserDefaults = .standard) {
+        var raw = (defaults.dictionary(forKey: key) as? [String: Double]) ?? [:]
+        raw[id] = date.timeIntervalSince1970
+        defaults.set(raw, forKey: key)
+    }
 }
 
 public enum AgentExtras {
@@ -107,7 +137,7 @@ public enum AgentExtras {
                 version = result.flatMap { HarnessEvaluator.parseVersion($0.stdoutText + $0.stderrText) }
             }
             out.append(AgentExtra(id: spec.id, title: spec.title, command: spec.command, binary: found, version: version,
-                                  latest: had?.latest, canCheck: spec.checksNewest, problem: had?.problem))
+                                  latest: had?.latest, canCheck: spec.checksNewest, problem: had?.problem, checkedAt: had?.checkedAt))
         }
         return out
     }
@@ -115,7 +145,7 @@ public enum AgentExtras {
     /// What the newest is, where the program says it: Grok's `update --check --json`
     /// (`{"currentVersion":"1.0.92","latestVersion":"1.0.93","updateAvailable":true,…}`). What it had is kept when the
     /// program does not answer; `problem` says why.
-    public static func check(_ extra: AgentExtra, environment: [String: String], path: String) async -> AgentExtra {
+    public static func check(_ extra: AgentExtra, environment: [String: String], path: String, now: Date = Date()) async -> AgentExtra {
         guard extra.canCheck, let binary = extra.binary else { return extra }
         var extra = extra
         let env = environment.merging(["PATH": path]) { _, new in new }
@@ -124,6 +154,7 @@ public enum AgentExtras {
            let latest = object["latestVersion"] as? String, AgentVersion.isWellFormed(latest) {
             extra.latest = latest
             extra.problem = nil
+            extra.checkedAt = now
             if let current = object["currentVersion"] as? String, AgentVersion.isWellFormed(current) { extra.version = current }
             return extra
         }
@@ -134,22 +165,32 @@ public enum AgentExtras {
     /// Runs the program's own updater (`grok update` / `agy update`), with the PATH a terminal of the user's has.
     public static func update(_ extra: AgentExtra, environment: [String: String], path: String,
                               log: @escaping @Sendable (String) -> Void = { _ in },
-                              report: @escaping @Sendable (AgentStore.Phase) -> Void = { _ in }) async throws {
+                              report: @escaping @Sendable (AgentStore.Phase) -> Void = { _ in },
+                              onProgress: (@Sendable (AgentUpdateSnapshot) -> Void)? = nil) async throws {
         guard let binary = extra.binary else { throw AgentError("\(extra.title) 没有安装") }
         let env = environment.merging(["PATH": path]) { _, new in new }
         report(.updating)
         log("$ \(binary) update")
+        let stream = onProgress.map { AgentUpdateStream(emit: $0) }
+        let onOutput: (@Sendable (Data) -> Void)? = stream.map { s in { @Sendable data in s.feed(data) } }
         let result: CommandResult
         do {
-            result = try await ProcessRunner.run(URL(fileURLWithPath: binary), ["update"], environment: env, timeout: 600)
+            result = try await ProcessRunner.run(URL(fileURLWithPath: binary), ["update"], environment: env, timeout: 600,
+                                                 onOutput: onOutput)
         } catch {
             log("could not start: \(error.localizedDescription)")
             throw error
         }
+        stream?.finish()
         for line in AgentExtras.lastLines(result.stdoutText) { log("  \(line)") }
         for line in AgentExtras.lastLines(result.stderrText) { log("  \(line)") }
         log(result.timedOut ? "timed out" : "exit \(result.status)")
-        guard result.ok else { throw AgentError(result.timedOut ? "更新超时" : "更新失败（退出码 \(result.status)）") }
+        guard result.ok else {
+            if result.timedOut { throw AgentError("更新超时") }
+            let said = AgentNative.lastWords(result.stderrText + "\n" + result.stdoutText, lines: 1, limit: 160)
+            let reason = said.isEmpty ? "" : "：\(said)"
+            throw AgentError("更新失败（退出码 \(result.status)）\(reason)")
+        }
     }
 
     /// The last lines of what a program printed, for the log (the same bound the vendors' own updaters are kept to).

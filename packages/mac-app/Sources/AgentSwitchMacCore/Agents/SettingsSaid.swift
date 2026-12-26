@@ -173,6 +173,7 @@ public struct SettingsSaid: Equatable, Sendable {
         ("没有读到最新版本", "Couldn’t read the latest version"),
         ("更新超时|更新超时，已停止", "The update timed out"),
         ("安装超时，已停止", "The install timed out"),
+        ("(?:更新失败|更新未完成)（退出码 (-?\\d+)）：(.*)", "The update failed (exit code {1})<2>"),
         ("(?:更新失败|更新未完成)（退出码 (-?\\d+)）", "The update failed (exit code {1})"),
         ("安装未完成（退出码 (-?\\d+)）", "The install failed (exit code {1})"),
         ("更新未完成：(.*)", "The update failed<1>"),

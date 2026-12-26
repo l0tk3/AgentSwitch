@@ -215,8 +215,12 @@ private struct AgentOverviewRow: View {
 
     /// What is being done with it, and whether that stopped.
     private var job: (says: String, failed: Bool)? {
-        if let job = AgentCLI(rawValue: row.id).flatMap(board.job) { return (job.failed ? "Failed" : AgentText.phase(job.phase), job.failed) }
-        return board.extraJobs?[row.id].map { ($0.failed ? "Failed" : AgentText.phase($0.phase), $0.failed) }
+        if let job = AgentCLI(rawValue: row.id).flatMap(board.job) {
+            return (job.failed ? "Failed" : AgentText.status(phase: job.phase, detail: job.detail, fraction: job.fraction), job.failed)
+        }
+        return board.extraJobs?[row.id].map {
+            ($0.failed ? "Failed" : AgentText.status(phase: $0.phase, detail: $0.detail, fraction: $0.fraction), $0.failed)
+        }
     }
 
     var body: some View {
@@ -229,6 +233,7 @@ private struct AgentOverviewRow: View {
                     Spacer(minLength: 12)
                     if let job {
                         Text(job.says).mono(12).foregroundStyle(job.failed ? Color.failed : Color.secondary)
+                            .lineLimit(1).truncationMode(.tail)
                         if !job.failed {
                             if look.isClassic { ProgressView().controlSize(.small) }
                             else { BrailleSpinner().foregroundStyle(Look.ink2) }

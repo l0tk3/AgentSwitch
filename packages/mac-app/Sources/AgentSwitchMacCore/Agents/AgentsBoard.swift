@@ -27,10 +27,12 @@ public struct AgentsBoard: Codable, Equatable, Sendable {
     public var extras: [AgentExtra]?
     /// Their updaters at work, by their id.
     public var extraJobs: [String: AgentExtraJob]?
+    /// Extra agents currently checking for updates (`grok`), by id. Absent on boards from older versions.
+    public var extraChecking: [String]?
 
     public init(home: String, store: String, storeExists: Bool, agents: [AgentReport], releases: AgentReleaseInfo?, checking: Bool, use: [String: String],
                 applied: [String: String], running: Bool, jobs: [String: AgentJob], pathNotes: [String], uninstallPaths: [String: [String]],
-                extras: [AgentExtra]? = nil, extraJobs: [String: AgentExtraJob]? = nil) {
+                extras: [AgentExtra]? = nil, extraJobs: [String: AgentExtraJob]? = nil, extraChecking: [String]? = nil) {
         self.home = home
         self.store = store
         self.storeExists = storeExists
@@ -45,6 +47,7 @@ public struct AgentsBoard: Codable, Equatable, Sendable {
         self.uninstallPaths = uninstallPaths
         self.extras = extras
         self.extraJobs = extraJobs
+        self.extraChecking = extraChecking
     }
 
     public func inUse(_ report: AgentReport) -> AgentInstall? { AgentSelection.chosen(report, saved: use[report.agent.rawValue]) }
@@ -52,6 +55,7 @@ public struct AgentsBoard: Codable, Equatable, Sendable {
     public func newer(for install: AgentInstall) -> String? { AgentUpdates.newer(for: install, channels: releases?.channels(install.agent)) }
     public var updateCount: Int { AgentUpdates.count(agents, info: releases) + (extras ?? []).filter { $0.newer != nil }.count }
     public func applied(_ agent: AgentCLI) -> String? { applied[agent.rawValue] }
+    public func isCheckingExtra(_ id: String) -> Bool { extraChecking?.contains(id) == true }
 
     /// The agents the service runs another program for than the one now chosen.
     public var pending: Set<AgentCLI> {

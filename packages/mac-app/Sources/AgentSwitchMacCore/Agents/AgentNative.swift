@@ -19,7 +19,11 @@ public struct AgentNative: Sendable {
     public var signer: @Sendable (String) async -> String?
     public var runningPrograms: @Sendable () async -> [String]
     /// `(program, arguments, environment, timeout)`: run to its end, its output kept.
-    public var run: @Sendable (String, [String], [String: String], TimeInterval) async throws -> CommandResult
+    public var run: @Sendable (String, [String], [String: String], TimeInterval) async throws -> CommandResult {
+        didSet { runStreaming = nil }
+    }
+    /// Streaming variant used by default for live updater/installer progress (`#5816`); cleared if `run` is overridden.
+    public var runStreaming: (@Sendable (String, [String], [String: String], TimeInterval, (@Sendable (Data) -> Void)?) async throws -> CommandResult)?
     /// The operation's log (AgentLog): what was fetched, what was run, how it ended.
     public var log: @Sendable (String) -> Void = { _ in }
 
@@ -38,13 +42,17 @@ public struct AgentNative: Sendable {
         run = { program, arguments, environment, timeout in
             try await ProcessRunner.run(URL(fileURLWithPath: program), arguments, environment: environment, timeout: timeout)
         }
+        runStreaming = { program, arguments, environment, timeout, onOutput in
+            try await ProcessRunner.run(URL(fileURLWithPath: program), arguments, environment: environment, timeout: timeout, onOutput: onOutput)
+        }
     }
 
     // MARK: installing
 
     /// Installs the vendor's stable version where the vendor installs it. `version` is the stable channel's newest:
     /// Claude Code's download and OpenCode's line need it; Codex's and pi's installers pick their own latest.
-    public func install(_ agent: AgentCLI, version: String?, report: @escaping @Sendable (AgentStore.Phase) -> Void = { _ in }) async throws {
+    public func install(_ agent: AgentCLI, version: String?, report: @escaping @Sendable (AgentStore.Phase) -> Void = { _ in },
+                        onProgress: (@Sendable (AgentUpdateSnapshot) -> Void)? = nil) async throws {
         let fm = FileManager.default
         guard AgentInventory.stable(agent, layout: layout, fm: fm) == nil else { throw AgentError("\(agent.title) 已经安装") }
         let job = try AgentStore.jobFolder(layout)
@@ -71,21 +79,21 @@ public struct AgentNative: Sendable {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file)
             guard await signer(file) == AgentStore.teams[.claude] else { throw AgentError("下载的程序没有 Claude Code 发行方的签名，已丢弃") }
             report(.installing)
-            try await ran(file, ["install", "stable"], doing: "安装")
+            try await ran(file, ["install", "stable"], doing: "安装", onProgress: onProgress)
         case .codex:
             let script = try await script(AgentNative.codexScript, into: job)
             report(.installing)
-            try await ran("/bin/sh", [script], extra: ["CODEX_NON_INTERACTIVE": "1"], doing: "安装")
+            try await ran("/bin/sh", [script], extra: ["CODEX_NON_INTERACTIVE": "1"], doing: "安装", onProgress: onProgress)
         case .opencode:
             // The second line's own script (the first line's installs 1.x), the version named.
             let script = try await script(AgentNative.opencodeScript, into: job)
             report(.installing)
-            try await ran("/bin/bash", [script] + (version.map { ["--version", $0] } ?? []), doing: "安装")
+            try await ran("/bin/bash", [script] + (version.map { ["--version", $0] } ?? []), doing: "安装", onProgress: onProgress)
         case .pi:
             try await requireNode()
             let script = try await script(AgentNative.piScript, into: job)
             report(.installing)
-            try await ran("/bin/sh", [script], doing: "安装")
+            try await ran("/bin/sh", [script], doing: "安装", onProgress: onProgress)
         }
         report(.checking)
         guard AgentInventory.stable(agent, layout: layout, fm: fm) != nil else { throw AgentError("安装程序已运行，但没有找到 \(agent.title) 的安装") }
@@ -124,18 +132,19 @@ public struct AgentNative: Sendable {
 
     /// The installed program's own update: Claude Code's and Codex's `update`, OpenCode's `upgrade <version> --method
     /// curl`, pi's `update self`. `version` is what its channel now has.
-    public func update(_ install: AgentInstall, to version: String, report: @escaping @Sendable (AgentStore.Phase) -> Void = { _ in }) async throws {
+    public func update(_ install: AgentInstall, to version: String, report: @escaping @Sendable (AgentStore.Phase) -> Void = { _ in },
+                       onProgress: (@Sendable (AgentUpdateSnapshot) -> Void)? = nil) async throws {
         guard install.source == .stable, AgentVersion.isWellFormed(version) else { throw AgentError("这一项不是 \(install.agent.title) 自己的安装，不能在这里更新") }
         guard AgentInventory.stable(install.agent, layout: layout, fm: .default)?.binary == install.binary else { throw AgentError("\(install.agent.title) 的安装已有变化，请重新检查") }
         report(.updating)
         switch install.agent {
-        case .claude, .codex: try await ran(install.binary, ["update"], doing: "更新")
+        case .claude, .codex: try await ran(install.binary, ["update"], doing: "更新", onProgress: onProgress)
         // `--method curl`: the install its own script made, which is the only one this is (it cannot always tell —
         // with `~/.opencode/bin` not on the PATH it asks for the method).
-        case .opencode: try await ran(install.binary, ["upgrade", version, "--method", "curl"], doing: "更新")
+        case .opencode: try await ran(install.binary, ["upgrade", version, "--method", "curl"], doing: "更新", onProgress: onProgress)
         case .pi:
             try await requireNode()
-            try await ran(install.binary, ["update", "self"], doing: "更新")
+            try await ran(install.binary, ["update", "self"], doing: "更新", onProgress: onProgress)
         }
         report(.checking)
         let said = try? await run(install.binary, ["--version"], environment.merging(install.agent.noSelfUpdate) { _, new in new }, 30)
@@ -144,15 +153,24 @@ public struct AgentNative: Sendable {
     }
 
     /// Runs one of the vendor's programs to its end; a failure is said with the last thing it printed.
-    func ran(_ program: String, _ arguments: [String], extra: [String: String] = [:], doing: String) async throws {
+    func ran(_ program: String, _ arguments: [String], extra: [String: String] = [:], doing: String,
+             onProgress: (@Sendable (AgentUpdateSnapshot) -> Void)? = nil) async throws {
         let result: CommandResult
+        let env = environment.merging(extra) { _, new in new }
+        let stream = onProgress.map { AgentUpdateStream(emit: $0) }
+        let onOutput: (@Sendable (Data) -> Void)? = stream.map { s in { @Sendable data in s.feed(data) } }
         log("$ \(([program] + arguments).joined(separator: " "))\(extra.isEmpty ? "" : "  [\(extra.keys.sorted().joined(separator: " "))]")")
         do {
-            result = try await run(program, arguments, environment.merging(extra) { _, new in new }, AgentNative.installTimeout)
+            if let runStreaming {
+                result = try await runStreaming(program, arguments, env, AgentNative.installTimeout, onOutput)
+            } else {
+                result = try await run(program, arguments, env, AgentNative.installTimeout)
+            }
         } catch {
             log("could not start: \(error.localizedDescription)")
             throw AgentError("\(doing)未能开始：\(error.localizedDescription)")
         }
+        stream?.finish()
         for line in AgentNative.plainLines(result.stdoutText + "\n" + result.stderrText).suffix(80) { log("  \(line)") }
         log(result.timedOut ? "timed out" : "exit \(result.status)")
         if result.timedOut { throw AgentError("\(doing)超时，已停止") }

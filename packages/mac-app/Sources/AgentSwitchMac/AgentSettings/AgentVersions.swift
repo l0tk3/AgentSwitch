@@ -28,8 +28,11 @@ struct AgentVersionSection: View {
                     let newer = board.newer(for: install)
                     let managed = install.source == .stable || install.source == .beta || install.source == .pinned
                     InstallRow(install: install, used: used?.key == install.key, newer: newer, detail: AgentText.detail(install, home: board.home),
+                               checkedAt: install.source == .stable ? board.releases?.checkedAt : nil,
+                               checking: install.source == .stable ? board.checking : false,
                                job: job?.row == install.key ? job : nil, busy: busy,
                                use: { act.run(AgentsAction(.use, agent: agent, key: install.key)) },
+                               check: install.source == .stable ? { act.run(AgentsAction(.check)) } : nil,
                                update: install.source == .stable || install.source == .beta ? newer.map { version in { act.run(AgentsAction(.update, agent: agent, key: install.key, version: version)) } } : nil,
                                delete: managed ? { delete(install) } : nil)
                 case .missing(let source, let available):
@@ -57,7 +60,7 @@ struct AgentVersionSection: View {
                     Spacer(minLength: 12)
                     JobProgress(job: job)
                 }
-                .jobError(job.error)
+                .jobFooter(active: !job.failed, fraction: AgentText.effectiveFraction(phase: job.phase, fraction: job.fraction), error: job.error)
                 .padding(.vertical, 2)
             }
             if let note { Text(note).settingsDetail().fixedSize(horizontal: false, vertical: true) }
@@ -78,71 +81,205 @@ struct AgentVersionSection: View {
     }
 }
 
-/// Grok's or Antigravity's version (docs/agents-v0.md §13): `Stable 1.0.92` over `grok · ~/.grok/bin`, and on the right
-/// what its own updater can do — `Update → 1.0.93` when Grok says there is one, `Update` for Antigravity (it does not
-/// say), `Up to Date` when there is not; `Not Installed` with no button.
+/// Grok's or Antigravity's version (docs/agents-v0.md §13, `#5816`, `#5817`): `Stable 1.6.4` over `agy · ~/.local/bin`
+/// and `Up to Date · Checked …`, with `Check for Updates` when no newer version is known (removing the misleading
+/// permanent `Update` button on Antigravity) and `Update → <newer>` only when a newer release is confirmed. Active
+/// updates render live stages and a full-width linear progress bar underneath.
 struct AgentExtraSection: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.agentsAct) private var act
     let extra: AgentExtra
+    var home: String? = nil
     let job: AgentExtraJob?
+    var checking = false
+    var check: () -> Void = {}
     let update: () -> Void
 
     private var detail: String {
         guard let binary = extra.binary else { return extra.command }
-        let folder = DisplayPath.short((binary as NSString).deletingLastPathComponent, home: model.paths.userHome.path)
+        let resolvedHome = home ?? model.paths.userHome.path
+        let folder = DisplayPath.short((binary as NSString).deletingLastPathComponent, home: resolvedHome)
         return "\(extra.command) · \(folder)"
+    }
+
+    private var statusSubtitle: String? {
+        guard extra.installed, job == nil, extra.problem == nil else { return nil }
+        if let newer = extra.newer {
+            if let checkedAt = extra.checkedAt {
+                return "Version \(newer) available · Checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))"
+            }
+            return "Version \(newer) available"
+        }
+        if let checkedAt = extra.checkedAt {
+            return "Up to Date · Checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))"
+        }
+        if extra.canCheck, extra.latest != nil {
+            return "Up to Date"
+        }
+        return nil
     }
 
     var body: some View {
         Section {
-            HStack(alignment: .center, spacing: 10) {
-                LookChoice(on: false, multi: false, size: 12).foregroundStyle(Look.faint).opacity(0.45)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("Stable")
-                        Text(extra.version ?? (extra.installed ? "…" : "Not Installed")).foregroundStyle(.secondary).monospacedDigit()
-                    }
-                    Text(detail).font(.caption.monospaced()).foregroundStyle(extra.installed ? .secondary : .tertiary)
-                        .lineLimit(1).truncationMode(.middle).help(extra.binary ?? extra.command)
-                    if let problem = extra.problem { SaidText(problem).font(.caption).foregroundStyle(Color.waiting) }
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 10) {
+                    leadingInfo.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 12)
+                    trailingControls.layoutPriority(1)
                 }
-                Spacer(minLength: 12)
-                if let job {
-                    ExtraJobProgress(job: job)
-                } else if extra.installed {
-                    if let newer = extra.newer {
-                        Button("Update → \(newer)", action: update).controlSize(.small)
-                    } else if extra.canCheck {
-                        HStack(spacing: 5) {
-                            StatusDot(level: .ok)
-                            Text("Up to Date").mono(12).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Button("Update", action: update).controlSize(.small)
+                HStack(alignment: .center, spacing: 10) {
+                    leadingInfo.frame(minWidth: 160, alignment: .leading)
+                    Spacer(minLength: 8)
+                    trailingControls.layoutPriority(1)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    leadingInfo
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        trailingControls
                     }
                 }
             }
-            .jobError(job?.error)
+            .jobFooter(active: job != nil && job?.failed == false,
+                       fraction: job.flatMap { AgentText.effectiveFraction(phase: $0.phase, fraction: $0.fraction) },
+                       error: job?.error)
             .padding(.vertical, 2)
         } header: {
             SectionLabel("Version")
         }
     }
-}
 
-private extension View {
-    /// Why the row's job stopped, on a line of its own under it, as wide as the row: beside the buttons it had room for
-    /// a few words.
-    func jobError(_ error: String?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            self
-            if let error { SaidText(error).font(.caption).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+    private var leadingInfo: some View {
+        HStack(alignment: .center, spacing: 10) {
+            LookChoice(on: false, multi: false, size: 12).foregroundStyle(Look.faint).opacity(0.45)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("Stable").mono12().lineLimit(1).fixedSize()
+                    Text(extra.version ?? (extra.installed ? "…" : "Not Installed")).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                }
+                Text(detail).font(.caption.monospaced()).foregroundStyle(extra.installed ? .secondary : .tertiary)
+                    .lineLimit(1).truncationMode(.middle).help(extra.binary ?? extra.command)
+                if let problem = extra.problem {
+                    SaidText(problem).font(.caption).foregroundStyle(Color.waiting)
+                } else if let statusSubtitle {
+                    Text(statusSubtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trailingControls: some View {
+        if let job {
+            ExtraJobProgress(job: job)
+        } else if extra.installed {
+            if let newer = extra.newer {
+                Button("Update → \(newer)", action: update).controlSize(.small).fixedSize()
+            } else if extra.canCheck {
+                Button(checking ? "Checking…" : "Check for Updates", action: check)
+                    .controlSize(.small)
+                    .disabled(checking)
+                    .fixedSize()
+            } else {
+                Button("Check for Updates", action: update)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Check for and install \(extra.title) updates")
+            }
         }
     }
 }
 
-/// Their updater on its row: what it is doing, or why it stopped, with the log of what it did.
+/// Shared full-width linear progress bar for Settings › Agents (`#5816`), matching `ReleaseProgressBar` height/tokens:
+/// determinate fill when `fraction` is known, active linear indeterminate bar otherwise (never a circular spinner).
+struct AgentProgressBar: View {
+    let fraction: Double?
+    var height: CGFloat = 5
+    @Environment(\.interfaceLook) private var look
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.onScreen) private var onScreen
+
+    var body: some View {
+        let radius: CGFloat = look.isClassic ? height / 2 : 0
+        let trackOpacity: Double = look.isClassic ? 0.65 : 0.9
+        if let fraction {
+            let clamped = min(1, max(0, fraction))
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(Look.line.opacity(trackOpacity))
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(Color.signal)
+                        .frame(width: min(geo.size.width, max(clamped > 0 ? height : 0, geo.size.width * clamped)))
+                }
+            }
+            .frame(height: height)
+            .animation(.linear(duration: 0.25), value: clamped)
+            .accessibilityValue("\(Int((clamped * 100).rounded()))%")
+        } else {
+            IndeterminateProgressBar(height: height, cornerRadius: radius, trackOpacity: trackOpacity,
+                                     animate: onScreen && !reduceMotion)
+                .accessibilityValue("In progress")
+        }
+    }
+}
+
+/// Sliding linear indeterminate progress bar (rounded in Classic, square in Pixel; GPU-driven Core Animation, paused off-screen / Reduce Motion).
+private struct IndeterminateProgressBar: View {
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let trackOpacity: Double
+    let animate: Bool
+    @State private var atEnd = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            let runner = max(32, min(110, width * 0.28))
+            let travel = max(0, width - runner)
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Look.line.opacity(trackOpacity))
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.signal)
+                    .frame(width: runner, height: height)
+                    .offset(x: animate ? (atEnd ? travel : 0) : travel * 0.35)
+            }
+            .clipped()
+            .onAppear { startAnimationIfNeeded() }
+            .onChange(of: animate) { _, _ in startAnimationIfNeeded() }
+        }
+        .frame(height: height)
+    }
+
+    private func startAnimationIfNeeded() {
+        if animate {
+            atEnd = false
+            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                atEnd = true
+            }
+        } else {
+            withAnimation(.none) { atEnd = false }
+        }
+    }
+}
+
+private extension View {
+    /// Places a full-width linear progress bar underneath an active job row, or the failure message once stopped (`#5816`).
+    func jobFooter(active: Bool, fraction: Double?, error: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            self
+            if active {
+                AgentProgressBar(fraction: fraction, height: 5)
+                    .padding(.top, 2)
+            }
+            if let error {
+                SaidText(error).font(.caption).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+        }
+    }
+}
+
+/// Their updater on its row: live stage text while running (linear progress bar sits full-width beneath), or Show Log + OK on failure.
 private struct ExtraJobProgress: View {
     @Environment(AppModel.self) private var model
     @Environment(\.agentsAct) private var act
@@ -151,14 +288,16 @@ private struct ExtraJobProgress: View {
     var body: some View {
         if job.failed {
             HStack(spacing: 8) {
-                if act.local { Button("Show Log") { NSWorkspace.shared.open(model.agentExtraLogFile(job.id)) }.controlSize(.small) }
-                Button("OK") { act.run(AgentsAction(.dismiss, extra: job.id)) }.controlSize(.small)
+                if act.local { Button("Show Log") { NSWorkspace.shared.open(model.agentExtraLogFile(job.id)) }.controlSize(.small).fixedSize() }
+                Button("OK") { act.run(AgentsAction(.dismiss, extra: job.id)) }.controlSize(.small).fixedSize()
             }
         } else {
-            HStack(spacing: 8) {
-                Text(AgentText.phase(job.phase)).mono(12).foregroundStyle(.secondary)
-                ProgressView().controlSize(.small)
-            }
+            Text(AgentText.status(phase: job.phase, detail: job.detail, fraction: job.fraction))
+                .mono(12)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 }
@@ -170,14 +309,48 @@ private struct InstallRow: View {
     let used: Bool
     let newer: String?
     let detail: String
+    var checkedAt: Date? = nil
+    var checking = false
     let job: AgentJob?
     /// Another job runs for this agent: the buttons wait.
     let busy: Bool
     let use: () -> Void
+    var check: (() -> Void)? = nil
     let update: (() -> Void)?
     let delete: (() -> Void)?
 
+    private var upToDateLine: String? {
+        guard install.source == .stable, newer == nil, job == nil, let checkedAt else { return nil }
+        return "Up to Date · Checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))"
+    }
+
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) {
+                leadingInfo.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 12)
+                trailingControls(showSize: true).layoutPriority(1)
+            }
+            HStack(alignment: .center, spacing: 10) {
+                leadingInfo.frame(minWidth: 170, alignment: .leading)
+                Spacer(minLength: 8)
+                trailingControls(showSize: false).layoutPriority(1)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                leadingInfo
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    trailingControls(showSize: true)
+                }
+            }
+        }
+        .jobFooter(active: job != nil && job?.failed == false,
+                   fraction: job.flatMap { AgentText.effectiveFraction(phase: $0.phase, fraction: $0.fraction) },
+                   error: job?.error)
+        .padding(.vertical, 2)
+    }
+
+    private var leadingInfo: some View {
         HStack(alignment: .center, spacing: 10) {
             Button(action: use) {
                 LookChoice(on: used, multi: false, size: 12)
@@ -199,33 +372,45 @@ private struct InstallRow: View {
                 if let caution = AgentText.caution(install) {
                     Text(caution).font(.caption).foregroundStyle(Color.waiting)
                 }
+                if let upToDateLine {
+                    Text(upToDateLine).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
-            Spacer(minLength: 12)
-            if let job {
-                JobProgress(job: job)
-            } else {
+        }
+    }
+
+    @ViewBuilder
+    private func trailingControls(showSize: Bool) -> some View {
+        if let job {
+            JobProgress(job: job)
+        } else {
+            HStack(spacing: 8) {
                 // An update's button is as long as its version: the size gives way to it.
-                if let bytes = install.bytes, newer == nil {
-                    Text(AgentText.size(bytes)).mono(12).foregroundStyle(.secondary).frame(minWidth: 58, alignment: .trailing)
+                if showSize, let bytes = install.bytes, newer == nil {
+                    Text(AgentText.size(bytes)).mono(12).foregroundStyle(.secondary).frame(minWidth: 54, alignment: .trailing).fixedSize()
                 }
                 if let newer {
                     if let update {
-                        Button("Update → \(newer)", action: update).controlSize(.small).disabled(busy)
+                        Button("Update → \(newer)", action: update).controlSize(.small).disabled(busy).fixedSize()
                     } else {
                         HStack(spacing: 5) {
                             StatusDot(level: .warning)
                             Text("\(newer) Available").mono(12).foregroundStyle(.secondary)
                         }
+                        .fixedSize()
                         .help("\(newer) is available")
                     }
+                } else if install.source == .stable, let check {
+                    Button(checking ? "Checking…" : "Check for Updates", action: check)
+                        .controlSize(.small)
+                        .disabled(busy || checking)
+                        .fixedSize()
                 }
                 if let delete {
-                    SettingsDeleteButton("Delete…", action: delete).controlSize(.small).disabled(busy)
+                    SettingsDeleteButton("Delete…", action: delete).controlSize(.small).disabled(busy).fixedSize()
                 }
             }
         }
-        .jobError(job?.error)
-        .padding(.vertical, 2)
     }
 }
 
@@ -253,20 +438,20 @@ private struct MissingRow: View {
             if let job {
                 JobProgress(job: job)
             } else if let install {
-                Button(available.map { "Install \($0)" } ?? "Install", action: install).controlSize(.small).disabled(busy)
+                Button(available.map { "Install \($0)" } ?? "Install", action: install).controlSize(.small).disabled(busy).fixedSize()
             }
         }
-        .jobError(job?.error)
+        .jobFooter(active: job != nil && job?.failed == false,
+                   fraction: job.flatMap { AgentText.effectiveFraction(phase: $0.phase, fraction: $0.fraction) },
+                   error: job?.error)
         .padding(.vertical, 2)
     }
 }
 
-/// A job on its row: what it is doing and how far, `Cancel` while it can be called off; or why it stopped, with the
-/// log of what it did.
+/// A job on its row: live stage text + `Cancel` while active (full-width linear progress bar sits beneath the row);
+/// or `Show Log` + `OK` once stopped on failure.
 private struct JobProgress: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.profileNodeID) private var profileNodeID
-    private var profileClient: DaemonClient { model.client(on: profileNodeID) }
     @Environment(\.agentsAct) private var act
     let job: AgentJob
 
@@ -274,18 +459,20 @@ private struct JobProgress: View {
         if job.failed {
             HStack(spacing: 8) {
                 // The log is a file on the Mac the job ran on.
-                if act.local { Button("Show Log") { NSWorkspace.shared.open(model.agentLogFile(job.agent)) }.controlSize(.small) }
-                Button("OK") { act.run(AgentsAction(.dismiss, agent: job.agent)) }.controlSize(.small)
+                if act.local { Button("Show Log") { NSWorkspace.shared.open(model.agentLogFile(job.agent)) }.controlSize(.small).fixedSize() }
+                Button("OK") { act.run(AgentsAction(.dismiss, agent: job.agent)) }.controlSize(.small).fixedSize()
             }
         } else {
             HStack(spacing: 8) {
-                Text(AgentText.phase(job.phase)).mono(12).foregroundStyle(.secondary)
-                if let fraction = AgentText.fraction(job.phase) {
-                    ProgressView(value: fraction).progressViewStyle(.linear).frame(width: 90)
-                } else {
-                    ProgressView().controlSize(.small)
-                }
-                Button("Cancel") { act.run(AgentsAction(.cancel, agent: job.agent)) }.controlSize(.small).disabled(!job.cancellable)
+                Text(AgentText.status(phase: job.phase, detail: job.detail, fraction: job.fraction))
+                    .mono(12)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Button("Cancel") { act.run(AgentsAction(.cancel, agent: job.agent)) }
+                    .controlSize(.small)
+                    .disabled(!job.cancellable)
+                    .fixedSize()
             }
         }
     }
@@ -310,9 +497,13 @@ private struct LeftoversRow: View {
                 if let bytes = leftovers.bytes {
                     Text(AgentText.size(bytes)).mono(12).foregroundStyle(.secondary).frame(minWidth: 58, alignment: .trailing)
                 }
-                Button("Clean Up…", action: clean).controlSize(.small).disabled(busy)
+                Button("Clean Up…", action: clean).controlSize(.small).disabled(busy).fixedSize()
             }
         }
+        .jobFooter(active: job != nil && job?.failed == false,
+                   fraction: job.flatMap { AgentText.effectiveFraction(phase: $0.phase, fraction: $0.fraction) },
+                   error: job?.error)
+        .padding(.vertical, 2)
     }
 }
 

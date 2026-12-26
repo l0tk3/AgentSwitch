@@ -87,21 +87,46 @@ extension AppModel {
         guard !isDemo else { return }
         let home = paths.userHome.path, path = config.get().path, env = baseEnvironment, before = agentExtras
         Task {
-            agentExtras = await AgentExtras.scan(home: home, path: path, environment: env, before: before)
+            let scanned = await AgentExtras.scan(home: home, path: path, environment: env, before: before)
+            let persisted = AgentExtraCheckedStore.load()
+            let current = Dictionary(uniqueKeysWithValues: agentExtras.map { ($0.id, $0) })
+            agentExtras = scanned.map { item in
+                var item = item
+                if let live = current[item.id] {
+                    if item.latest == nil { item.latest = live.latest }
+                    if let liveChecked = live.checkedAt {
+                        item.checkedAt = item.checkedAt.map { max($0, liveChecked) } ?? liveChecked
+                    }
+                }
+                if let saved = persisted[item.id] {
+                    item.checkedAt = item.checkedAt.map { max($0, saved) } ?? saved
+                }
+                return item
+            }
             if force || agentExtrasChecked == nil || Date().timeIntervalSince(agentExtrasChecked!) >= 12 * 3600 { await checkAgentExtras() }
         }
     }
 
     /// What Grok says the newest version is, asked of Grok itself (Antigravity does not say).
-    func checkAgentExtras() async {
+    func checkAgentExtras(only id: String? = nil) async {
         guard !isDemo else { return }
         let path = config.get().path, env = baseEnvironment
-        var extras = agentExtras
-        for i in extras.indices where extras[i].canCheck && extras[i].binary != nil {
-            extras[i] = await AgentExtras.check(extras[i], environment: env, path: path)
+        let targets = agentExtras.filter { $0.canCheck && $0.binary != nil && (id == nil || $0.id == id) && !agentExtraChecking.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        for target in targets { agentExtraChecking.insert(target.id) }
+        defer {
+            for target in targets { agentExtraChecking.remove(target.id) }
         }
-        agentExtras = extras
-        agentExtrasChecked = Date()
+        for target in targets {
+            let checked = await AgentExtras.check(target, environment: env, path: path)
+            if checked.problem == nil, let checkedAt = checked.checkedAt {
+                AgentExtraCheckedStore.record(checked.id, at: checkedAt)
+            }
+            if let idx = agentExtras.firstIndex(where: { $0.id == checked.id }) {
+                agentExtras[idx] = checked
+            }
+        }
+        if id == nil { agentExtrasChecked = Date() }
     }
 
     /// The install AgentSwitch runs for this agent: the saved choice while it is there, else the vendor's own.
@@ -155,17 +180,21 @@ extension AppModel {
     /// a failure stays on the row until it is read. One at a time per agent.
     private func runAgentJob(_ agent: AgentCLI, row: String, source: AgentSource, version: String?, first: AgentStore.Phase, title: String,
                              pathMayChange: Bool = false,
-                             _ work: @escaping @Sendable (@escaping @Sendable (AgentStore.Phase) -> Void, @escaping @Sendable (String) -> Void) async throws -> Void) {
+                             _ work: @escaping @Sendable (@escaping @Sendable (AgentStore.Phase) -> Void, @escaping @Sendable (AgentUpdateSnapshot) -> Void, @escaping @Sendable (String) -> Void) async throws -> Void) {
         guard !isDemo, agentTasks[agent.rawValue] == nil else { return }
         agentJobs[agent.rawValue] = AgentJob(agent: agent, row: row, source: source, version: version, phase: first)
         let gate = AgentProgressGate()
         let log = AgentLog(file: agentLogFile(agent), title: title)
+        let onPhase: @Sendable (AgentStore.Phase) -> Void = { [weak self] phase in
+            guard gate.pass(phase) else { return }
+            Task { @MainActor in self?.agentProgress(agent, phase) }
+        }
+        let onProgress: @Sendable (AgentUpdateSnapshot) -> Void = { [weak self] snapshot in
+            Task { @MainActor in self?.agentDetailProgress(agent, snapshot) }
+        }
         agentTasks[agent.rawValue] = Task {
             do {
-                try await work({ phase in
-                    guard gate.pass(phase) else { return }
-                    Task { @MainActor [weak self] in self?.agentProgress(agent, phase) }
-                }, { log.add($0) })
+                try await work(onPhase, onProgress, { log.add($0) })
                 log.add("done")
                 agentJobs[agent.rawValue] = nil
             } catch is CancellationError {
@@ -185,7 +214,17 @@ extension AppModel {
     private func agentProgress(_ agent: AgentCLI, _ phase: AgentStore.Phase) {
         // Reports cross to the main actor one by one; one that arrives after the job ended or failed is dropped.
         guard agentTasks[agent.rawValue] != nil, agentJobs[agent.rawValue]?.failed == false else { return }
+        if agentJobs[agent.rawValue]?.phase != phase {
+            agentJobs[agent.rawValue]?.detail = nil
+            agentJobs[agent.rawValue]?.fraction = nil
+        }
         agentJobs[agent.rawValue]?.phase = phase
+    }
+
+    private func agentDetailProgress(_ agent: AgentCLI, _ snapshot: AgentUpdateSnapshot) {
+        guard agentTasks[agent.rawValue] != nil, agentJobs[agent.rawValue]?.failed == false else { return }
+        agentJobs[agent.rawValue]?.detail = snapshot.detail
+        agentJobs[agent.rawValue]?.fraction = snapshot.fraction
     }
 
     /// Installs a source that is not there: the vendor's own install by the vendor's installer, a beta or a pinned
@@ -194,14 +233,14 @@ extension AppModel {
         let title = "Install \(agent.title) \(source.title) \(version ?? "")"
         if source == .stable {
             let native = agentNative
-            runAgentJob(agent, row: row, source: source, version: version, first: .resolving, title: title, pathMayChange: true) { report, log in
+            runAgentJob(agent, row: row, source: source, version: version, first: .resolving, title: title, pathMayChange: true) { report, progress, log in
                 var native = native
                 native.log = log
-                try await native.install(agent, version: version, report: report)
+                try await native.install(agent, version: version, report: report, onProgress: progress)
             }
         } else if let version {
             let store = agentStore
-            runAgentJob(agent, row: row, source: source, version: version, first: .resolving, title: title) { report, log in
+            runAgentJob(agent, row: row, source: source, version: version, first: .resolving, title: title) { report, _, log in
                 var store = store
                 store.log = log
                 try await store.install(agent, source, version: version, report: report)
@@ -216,14 +255,14 @@ extension AppModel {
         switch install.source {
         case .stable:
             let native = agentNative
-            runAgentJob(agent, row: install.key, source: .stable, version: version, first: .updating, title: title, pathMayChange: true) { report, log in
+            runAgentJob(agent, row: install.key, source: .stable, version: version, first: .updating, title: title, pathMayChange: true) { report, progress, log in
                 var native = native
                 native.log = log
-                try await native.update(install, to: version, report: report)
+                try await native.update(install, to: version, report: report, onProgress: progress)
             }
         case .beta:
             let store = agentStore
-            runAgentJob(agent, row: install.key, source: .beta, version: version, first: .resolving, title: title) { report, log in
+            runAgentJob(agent, row: install.key, source: .beta, version: version, first: .resolving, title: title) { report, _, log in
                 var store = store
                 store.log = log
                 try await store.install(agent, .beta, version: version, report: report)
@@ -239,7 +278,7 @@ extension AppModel {
         switch install.source {
         case .stable:
             let native = agentNative
-            runAgentJob(agent, row: install.key, source: .stable, version: install.version, first: .removing, title: "Uninstall \(agent.title) Stable \(install.version ?? "")") { report, log in
+            runAgentJob(agent, row: install.key, source: .stable, version: install.version, first: .removing, title: "Uninstall \(agent.title) Stable \(install.version ?? "")") { report, _, log in
                 var native = native
                 native.log = log
                 try await native.uninstall(install, report: report)
@@ -247,7 +286,7 @@ extension AppModel {
         case .beta, .pinned:
             let store = agentStore
             runAgentJob(agent, row: install.key, source: install.source, version: install.version, first: .removing,
-                        title: "Delete \(agent.title) \(install.source.title) \(install.version ?? "")") { report, log in
+                        title: "Delete \(agent.title) \(install.source.title) \(install.version ?? "")") { report, _, log in
                 var store = store
                 store.log = log
                 report(.removing)
@@ -261,7 +300,7 @@ extension AppModel {
     /// After the question: the versions the vendor keeps beside the current one, cleared.
     func cleanAgent(_ agent: AgentCLI) {
         let native = agentNative
-        runAgentJob(agent, row: AgentRow.leftoversID, source: .stable, version: nil, first: .removing, title: "Clean Up \(agent.title) Old Versions") { report, log in
+        runAgentJob(agent, row: AgentRow.leftoversID, source: .stable, version: nil, first: .removing, title: "Clean Up \(agent.title) Old Versions") { report, _, log in
             var native = native
             native.log = log
             try await native.clean(agent, report: report)
@@ -282,34 +321,53 @@ extension AppModel {
     /// The agent's last operation, one file each.
     func agentExtraLogFile(_ id: String) -> URL { paths.logsDir.appendingPathComponent("agent-\(id).log") }
 
-    /// `Update`: the program's own updater at work on the row, its phases reaching the row, what it did to its log, a
-    /// failure staying until it is read. One at a time for each.
+    /// `Update` / `Check for Updates`: the program's own updater at work on the row, streaming stages/percentages
+    /// live, logging output, and keeping a failure until dismissed. One at a time for each.
     func updateAgentExtra(_ extra: AgentExtra) {
         guard !isDemo, agentExtraTasks[extra.id] == nil else { return }
         let path = config.get().path, env = baseEnvironment
-        agentExtraJobs[extra.id] = AgentExtraJob(id: extra.id)
+        agentExtraJobs[extra.id] = AgentExtraJob(id: extra.id, detail: extra.canCheck ? nil : "Checking for updates…")
         let gate = AgentProgressGate()
         let log = AgentLog(file: agentExtraLogFile(extra.id), title: "Update \(extra.title) \(extra.version ?? "")")
+        let onPhase: @Sendable (AgentStore.Phase) -> Void = { [weak self] phase in
+            guard gate.pass(phase) else { return }
+            Task { @MainActor in self?.agentExtraProgress(extra.id, phase) }
+        }
+        let onProgress: @Sendable (AgentUpdateSnapshot) -> Void = { [weak self] snapshot in
+            Task { @MainActor in self?.agentExtraDetailProgress(extra.id, snapshot) }
+        }
         agentExtraTasks[extra.id] = Task {
+            var succeeded = false
             do {
-                try await AgentExtras.update(extra, environment: env, path: path, log: { log.add($0) }, report: { phase in
-                    guard gate.pass(phase) else { return }
-                    Task { @MainActor [weak self] in self?.agentExtraProgress(extra.id, phase) }
-                })
+                try await AgentExtras.update(extra, environment: env, path: path, log: { log.add($0) },
+                                             report: onPhase, onProgress: onProgress)
                 log.add("done")
+                let now = Date()
+                AgentExtraCheckedStore.record(extra.id, at: now)
+                if let idx = agentExtras.firstIndex(where: { $0.id == extra.id }) {
+                    agentExtras[idx].checkedAt = now
+                    agentExtras[idx].problem = nil
+                }
                 agentExtraJobs[extra.id] = nil
+                succeeded = true
             } catch {
                 log.add("failed: \(error.localizedDescription)")
                 agentExtraJobs[extra.id]?.error = error.localizedDescription
             }
             agentExtraTasks[extra.id] = nil
-            refreshAgentExtras(force: true)
+            refreshAgentExtras(force: succeeded && extra.canCheck)
         }
     }
 
     private func agentExtraProgress(_ id: String, _ phase: AgentStore.Phase) {
         guard agentExtraTasks[id] != nil, agentExtraJobs[id]?.failed == false else { return }
         agentExtraJobs[id]?.phase = phase
+    }
+
+    private func agentExtraDetailProgress(_ id: String, _ snapshot: AgentUpdateSnapshot) {
+        guard agentExtraTasks[id] != nil, agentExtraJobs[id]?.failed == false else { return }
+        agentExtraJobs[id]?.detail = snapshot.detail
+        agentExtraJobs[id]?.fraction = snapshot.fraction
     }
 
     /// A failed updater's line, read and put away.
@@ -348,7 +406,8 @@ extension AppModel {
         return AgentsBoard(home: self.paths.userHome.path, store: layout.store, storeExists: FileManager.default.fileExists(atPath: layout.store),
                            agents: agents, releases: agentReleases, checking: agentsChecking, use: agentUse, applied: applied,
                            running: daemonState.isRunning, jobs: agentJobs, pathNotes: agentPathNotes, uninstallPaths: paths,
-                           extras: agentExtras, extraJobs: agentExtraJobs)
+                           extras: agentExtras, extraJobs: agentExtraJobs,
+                           extraChecking: agentExtraChecking.isEmpty ? nil : Array(agentExtraChecking).sorted())
     }
 
     /// One of the page's buttons, pressed here or on another node's screen. What names an install that is not there
@@ -357,7 +416,9 @@ extension AppModel {
         // Grok's and Antigravity's rows (agents-v0 §13): their own id names them.
         if let id = action.extra, let extra = agentExtras.first(where: { $0.id == id }) {
             switch action.kind {
-            case .check: refreshAgentExtras(force: true)
+            case .check:
+                if extra.canCheck { Task { await checkAgentExtras(only: id) } }
+                else { refreshAgentExtras(force: false) }
             case .update: updateAgentExtra(extra)
             case .dismiss: dismissAgentExtraJob(id)
             default: break
@@ -391,7 +452,7 @@ extension AppModel {
             var kept = Date.distantPast
             while !Task.isCancelled {
                 // A job's progress is worth a quicker look than a page nobody changes.
-                try? await Task.sleep(for: .seconds(agentJobs.isEmpty ? 3 : 1))
+                try? await Task.sleep(for: .seconds(agentJobs.isEmpty && agentExtraJobs.isEmpty && agentExtraChecking.isEmpty ? 3 : 1))
                 guard daemonState.isRunning else { agentsShared = nil; continue }
                 if agents.isEmpty { refreshAgents() }
                 let encoder = JSONEncoder()

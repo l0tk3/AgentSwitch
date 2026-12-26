@@ -97,7 +97,8 @@ final class AgentSettingsState {
                 guard self.node == node, !Task.isCancelled else { return }
                 boardProblem = Self.why(error)
             }
-            try? await Task.sleep(for: .seconds(remote?.jobs.isEmpty == false ? 1 : 3))
+            let active = remote?.jobs.isEmpty == false || remote?.extraJobs?.isEmpty == false || remote?.extraChecking?.isEmpty == false
+            try? await Task.sleep(for: .seconds(active ? 1 : 3))
         }
     }
 

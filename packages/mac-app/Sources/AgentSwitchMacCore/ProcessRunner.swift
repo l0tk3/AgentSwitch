@@ -21,18 +21,20 @@ public struct CommandError: LocalizedError, Sendable, Equatable {
 /// read-to-EOF, so a grandchild that keeps a pipe open (a login shell starting an agent) cannot hang us.
 public enum ProcessRunner {
     public static func run(_ executable: URL, _ arguments: [String], environment: [String: String]? = nil,
-                           stdin: Data? = nil, timeout: TimeInterval = 10) async throws -> CommandResult {
+                           stdin: Data? = nil, timeout: TimeInterval = 10,
+                           onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(with: Result {
-                    try runBlocking(executable, arguments, environment: environment, stdin: stdin, timeout: timeout)
+                    try runBlocking(executable, arguments, environment: environment, stdin: stdin, timeout: timeout, onOutput: onOutput)
                 })
             }
         }
     }
 
     public static func runBlocking(_ executable: URL, _ arguments: [String], environment: [String: String]? = nil,
-                                   stdin: Data? = nil, timeout: TimeInterval = 10) throws -> CommandResult {
+                                   stdin: Data? = nil, timeout: TimeInterval = 10,
+                                   onOutput: (@Sendable (Data) -> Void)? = nil) throws -> CommandResult {
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = arguments
@@ -41,8 +43,8 @@ public enum ProcessRunner {
         let outPipe = Pipe(), errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
-        outPipe.fileHandleForReading.readabilityHandler = { Collector.pump($0, into: out) }
-        errPipe.fileHandleForReading.readabilityHandler = { Collector.pump($0, into: err) }
+        outPipe.fileHandleForReading.readabilityHandler = { Collector.pump($0, into: out, onChunk: onOutput) }
+        errPipe.fileHandleForReading.readabilityHandler = { Collector.pump($0, into: err, onChunk: onOutput) }
         let inPipe = stdin.map { _ in Pipe() }
         proc.standardInput = inPipe ?? FileHandle.nullDevice
 
@@ -72,8 +74,12 @@ public enum ProcessRunner {
         Thread.sleep(forTimeInterval: 0.05)
         outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
-        out.append(drain(outPipe.fileHandleForReading))
-        err.append(drain(errPipe.fileHandleForReading))
+        let drainedOut = drain(outPipe.fileHandleForReading)
+        let drainedErr = drain(errPipe.fileHandleForReading)
+        out.append(drainedOut)
+        err.append(drainedErr)
+        if !drainedOut.isEmpty { onOutput?(drainedOut) }
+        if !drainedErr.isEmpty { onOutput?(drainedErr) }
         let status = proc.isRunning ? -1 : proc.terminationStatus
         return CommandResult(status: status, stdout: out.data, stderr: err.data, timedOut: timedOut)
     }
@@ -107,9 +113,14 @@ final class Collector: @unchecked Sendable {
     }
 
     /// Readability handler body: an empty read is EOF, after which the handler must stop or it spins.
-    static func pump(_ handle: FileHandle, into collector: Collector) {
+    static func pump(_ handle: FileHandle, into collector: Collector, onChunk: (@Sendable (Data) -> Void)? = nil) {
         let chunk = handle.availableData
-        if chunk.isEmpty { handle.readabilityHandler = nil } else { collector.append(chunk) }
+        if chunk.isEmpty {
+            handle.readabilityHandler = nil
+        } else {
+            collector.append(chunk)
+            onChunk?(chunk)
+        }
     }
 
     var data: Data {

@@ -27,7 +27,10 @@ struct AgentPage: View {
                 AgentVersionSection(board: board, report: report, delete: { question = .delete($0) }, clean: { question = .clean }, pin: { pinning = true },
                                     restart: { question = .restart })
             } else if let extra = board.extras?.first(where: { $0.id == agent.id }) {
-                AgentExtraSection(extra: extra, job: board.extraJobs?[extra.id]) { state.act(AgentsAction(.update, extra: extra.id), model) }
+                AgentExtraSection(extra: extra, home: board.home, job: board.extraJobs?[extra.id],
+                                  checking: board.isCheckingExtra(extra.id),
+                                  check: { state.act(AgentsAction(.check, extra: extra.id), model) },
+                                  update: { state.act(AgentsAction(.update, extra: extra.id), model) })
             }
             if AcpRow.agents.contains(agent.id) || agent.isClaude {
                 Section {

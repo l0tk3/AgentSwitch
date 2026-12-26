@@ -12,14 +12,21 @@ public struct AgentJob: Sendable, Equatable, Codable {
     public var phase: AgentStore.Phase
     /// Why it stopped; the row keeps it until dismissed.
     public var error: String?
+    /// Live human-readable updater/installer stage parsed from stdout/stderr (`#5816`).
+    public var detail: String?
+    /// Determinate progress fraction `0...1` when parsed from stdout/stderr; `nil` falls back to `AgentText.fraction(phase)`.
+    public var fraction: Double?
 
-    public init(agent: AgentCLI, row: String, source: AgentSource, version: String?, phase: AgentStore.Phase = .resolving, error: String? = nil) {
+    public init(agent: AgentCLI, row: String, source: AgentSource, version: String?, phase: AgentStore.Phase = .resolving,
+                error: String? = nil, detail: String? = nil, fraction: Double? = nil) {
         self.agent = agent
         self.row = row
         self.source = source
         self.version = version
         self.phase = phase
         self.error = error
+        self.detail = detail
+        self.fraction = fraction
     }
 
     public var failed: Bool { error != nil }
@@ -116,6 +123,22 @@ extension AgentText {
         // The vendor's installer says nothing of how far it is.
         case .installing, .updating, .removing: return nil
         }
+    }
+
+    /// Effective determinate progress fraction `0...1`, preferring streamed updater output over phase estimates (`#5816`).
+    public static func effectiveFraction(phase: AgentStore.Phase, fraction: Double?) -> Double? {
+        fraction ?? Self.fraction(phase)
+    }
+
+    /// Live trailing status label for an agent job row: prefers parsed `detail` over `phase`, appending percentage when
+    /// determinate progress is known and the label doesn't already carry `%`, `MB`, or `GB` (`#5816`).
+    public static func status(phase: AgentStore.Phase, detail: String?, fraction: Double?) -> String {
+        let base = (detail?.isEmpty == false) ? detail! : Self.phase(phase)
+        guard let effective = effectiveFraction(phase: phase, fraction: fraction) else { return base }
+        if base.contains("%") || base.contains("MB") || base.contains("GB") { return base }
+        let pct = Int((min(1, max(0, effective)) * 100).rounded())
+        let stem = base.hasSuffix("…") ? String(base.dropLast()) : base
+        return "\(stem) \(pct)%"
     }
 
     private static func megabytes(_ bytes: Int64) -> Int { Int((Double(bytes) / 1_000_000).rounded()) }
