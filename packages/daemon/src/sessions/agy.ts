@@ -63,12 +63,12 @@ function withDb<T>(path: string, fallback: T, read: (db: DatabaseSync) => T): T 
   }
 }
 
-/** `2026-11-26 03:58:34.533384+00:00` (as the index writes a time) in milliseconds; 0 when it is not one. */
+/** `2026-11-26 03:58:34.533384+00:00` (as the index writes a time) in milliseconds; 0 when it is not one or sentinel `0001-01-01`. */
 export function agyTime(text: unknown): number {
   const s = str(text).trim();
   if (!s) return 0;
   const at = Date.parse(s.includes("T") ? s : s.replace(" ", "T"));
-  return Number.isFinite(at) ? at : 0;
+  return Number.isFinite(at) && at > 0 ? at : 0;
 }
 
 /** The first folder of `["file:///Users/x/work", …]`; "" when there is none. */

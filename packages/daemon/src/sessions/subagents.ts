@@ -22,6 +22,8 @@ export type SubagentActivity = {
 export type SubagentSummary = {
   readonly id: string;
   readonly parentId: string;
+  /** Same-turn / same-wave grouping key under `parentId` so modal tabs scope to sibling dispatches rather than the entire session history (#5984). */
+  readonly batchId?: string;
   readonly name: string;
   readonly type: string;
   readonly status: SubagentStatus;
@@ -55,6 +57,37 @@ const SUMMARY_CHARS = 160;
 const NAME_CHARS = 96;
 const BUSY_MS = 1_500;
 const CODEX_SCAN_AGE_MS = 90 * 24 * 3600_000;
+/** Full-transcript scan limit for cached parent turn/hint indexing (64 MiB); larger files fall back to head+tail (#5984). */
+const FULL_SCAN_MAX_BYTES = 64 * 1024 * 1024;
+const HINT_CACHE_MAX = 128;
+/** Time gap used to cluster same-wave sibling subagents for harnesses without explicit parent turn ids (#5984). */
+const WAVE_GAP_MS = 90_000;
+
+/** Clusters subagents lacking an explicit `batchId` into per-parent time waves (`wave:<n>`) based on `startedAt` gaps (#5984). */
+function withWaveBatchIds(items: ResolvedSubagent[]): ResolvedSubagent[] {
+  const byParent = new Map<string, ResolvedSubagent[]>();
+  for (const item of items) {
+    if (item.info.batchId || item.info.startedAt <= 0) continue;
+    const list = byParent.get(item.info.parentId);
+    if (list) list.push(item); else byParent.set(item.info.parentId, [item]);
+  }
+  const assigned = new Map<string, string>();
+  for (const group of byParent.values()) {
+    const sorted = [...group].sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+    let wave = 0;
+    let prevStart = -Infinity;
+    for (const item of sorted) {
+      if (wave === 0 || item.info.startedAt - prevStart > WAVE_GAP_MS) wave++;
+      assigned.set(item.info.id, `wave:${wave}`);
+      prevStart = item.info.startedAt;
+    }
+  }
+  if (!assigned.size) return items;
+  return items.map((item) => {
+    const batchId = assigned.get(item.info.id);
+    return batchId ? { ...item, info: { ...item.info, batchId } } : item;
+  });
+}
 
 function safeEntries(dir: string): { name: string; isDir: boolean; isFile: boolean }[] {
   try {
@@ -118,8 +151,55 @@ function claudeToolHint(name: string, input: Json): SubagentActivity {
   return { tool: name, target: oneLine(target, 120), ...(note && note !== target ? { note: oneLine(note, 120) } : {}) };
 }
 
+const CLAUDE_BATCH_CACHE = new Map<string, { readonly mtime: number; readonly size: number; readonly batches: ReadonlyMap<string, string> }>();
+
+/** Maps Claude Code child `agentId` → parent turn key (`turn:<n>`) from the parent transcript (cached by mtime+size; #5984). */
+function claudeBatchIds(parentPath: string): ReadonlyMap<string, string> {
+  if (!existsSync(parentPath)) return new Map();
+  let st;
+  try { st = statSync(parentPath); } catch { return new Map(); }
+  const hit = CLAUDE_BATCH_CACHE.get(parentPath);
+  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit.batches;
+
+  const batches = new Map<string, string>();
+  const scanLines = (lines: Iterable<Json>) => {
+    let turn = 0;
+    for (const l of lines) {
+      if (l.type !== "user") continue;
+      if (!l.isMeta && claudePrompt(l) !== null) turn++;
+      const aid = str(obj(l.toolUseResult).agentId).trim();
+      if (aid && SUBAGENT_ID.test(aid)) batches.set(aid, `turn:${turn}`);
+    }
+  };
+  if (st.size <= FULL_SCAN_MAX_BYTES) {
+    try {
+      const text = readFileSync(parentPath, "utf8");
+      let turn = 0;
+      for (const raw of text.split("\n")) {
+        if (!raw || !raw.includes('"user"')) continue;
+        let l: Json;
+        try { l = obj(JSON.parse(raw)); } catch { continue; }
+        if (l.type !== "user") continue;
+        if (!l.isMeta && claudePrompt(l) !== null) turn++;
+        const aid = str(obj(l.toolUseResult).agentId).trim();
+        if (aid && SUBAGENT_ID.test(aid)) batches.set(aid, `turn:${turn}`);
+      }
+    } catch { /* unreadable */ }
+  } else {
+    scanLines([...headLines(parentPath).map(obj), ...tailLines(parentPath).map(obj)]);
+  }
+
+  if (CLAUDE_BATCH_CACHE.size >= HINT_CACHE_MAX) {
+    const oldest = CLAUDE_BATCH_CACHE.keys().next().value;
+    if (oldest !== undefined) CLAUDE_BATCH_CACHE.delete(oldest);
+  }
+  CLAUDE_BATCH_CACHE.set(parentPath, { mtime: st.mtimeMs, size: st.size, batches });
+  return batches;
+}
+
 export function claudeSubagents(parentPath: string, parentId: string, cwd: string): ResolvedSubagent[] {
   const dir = join(dirname(parentPath), parentId, "subagents");
+  const batches = claudeBatchIds(parentPath);
   const out: ResolvedSubagent[] = [];
   for (const entry of safeEntries(dir)) {
     if (!entry.isFile || !entry.name.startsWith("agent-") || !entry.name.endsWith(".jsonl")) continue;
@@ -163,11 +243,12 @@ export function claudeSubagents(parentPath: string, parentId: string, cwd: strin
     const updatedAt = Math.round(Math.max(last.map((l) => time(l.timestamp)).find((t) => t > 0) || 0, st.mtimeMs));
     const type = str(meta.agentType) || "subagent";
     const name = clipName(str(meta.description) || firstPrompt || type, id);
+    const batchId = batches.get(id);
     out.push({
       path,
       cwd: str(last.find((l) => str(l.cwd))?.cwd) || cwd,
       info: {
-        id, parentId, name, type, status,
+        id, parentId, ...(batchId ? { batchId } : {}), name, type, status,
         startedAt: Math.min(startedAt, updatedAt), updatedAt,
         ...(steps > 0 ? { steps } : {}),
         ...summaryProp(summary),
@@ -177,7 +258,7 @@ export function claudeSubagents(parentPath: string, parentId: string, cwd: strin
     });
     if (out.length >= MAX_SUBAGENTS) break;
   }
-  return out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+  return withWaveBatchIds(out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id)));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -392,30 +473,58 @@ export function codexSubagents(roots: readonly string[], rootId: string, cwd: st
     }
     frontier = next;
   }
-  return out;
+  return withWaveBatchIds(out);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // 3. Antigravity (`conversation_summaries.db` `parent_conversation_id` + `brain/<id>/.../transcript.jsonl`)
 // ---------------------------------------------------------------------------------------------------------------------
 
-type AgyInvokeHint = { readonly role: string; readonly typeName: string; readonly prompt: string };
+type AgyInvokeHint = { readonly role: string; readonly typeName: string; readonly prompt: string; readonly batchId: string };
+const AGY_HINTS_CACHE = new Map<string, { readonly mtime: number; readonly size: number; readonly hints: ReadonlyMap<string, AgyInvokeHint> }>();
 
-/** Maps child `conversationId` → `{ role, typeName, prompt }` from `invoke_subagent` calls in a parent transcript. */
-function agyInvokeHints(transcriptPath: string): Map<string, AgyInvokeHint> {
+/** Extracts a concise task line from an Agy child transcript's first `USER_INPUT` or `SYSTEM_MESSAGE` (`#5979`, `#5984`). */
+function agyFirstTask(head: readonly Json[]): string {
+  const user = head.map((l) => (l.type === "USER_INPUT" ? agyPrompt(str(l.content)) : "")).find(Boolean);
+  if (user) return user;
+  for (const l of head) {
+    if (l.type !== "SYSTEM_MESSAGE") continue;
+    const raw = str(l.content);
+    const contentMatch = /\bcontent=([\s\S]+)/.exec(raw);
+    const body = (contentMatch ? contentMatch[1]! : raw)
+      .replace(/<\/?SYSTEM_MESSAGE>/gi, "")
+      .replace(/^The following is a <SYSTEM_MESSAGE>[^\n]*\n*/i, "")
+      .trim();
+    const firstLine = body.split("\n").map((s) => s.trim()).find(Boolean) ?? "";
+    if (firstLine) return firstLine;
+  }
+  return "";
+}
+
+/** Maps child `conversationId` → `{ role, typeName, prompt, batchId }` across the full parent transcript (cached by mtime+size; #5984). */
+function agyInvokeHints(transcriptPath: string): ReadonlyMap<string, AgyInvokeHint> {
+  if (!existsSync(transcriptPath)) return new Map();
+  let st;
+  try { st = statSync(transcriptPath); } catch { return new Map(); }
+  const hit = AGY_HINTS_CACHE.get(transcriptPath);
+  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit.hints;
+
   const hints = new Map<string, AgyInvokeHint>();
-  if (!existsSync(transcriptPath)) return hints;
-  const lines = [...headLines(transcriptPath).map(obj), ...tailLines(transcriptPath).map(obj)];
-  // Deduplicate by step_index when head & tail overlap on short files.
   const seenStep = new Set<number>();
   let pending: (AgyInvokeHint | null)[] = [];
-  for (const line of lines) {
+  let turn = 0;
+
+  const processLine = (line: Json) => {
     const idx = typeof line.step_index === "number" ? line.step_index : null;
     if (idx !== null) {
-      if (seenStep.has(idx)) continue;
+      if (seenStep.has(idx)) return;
       seenStep.add(idx);
     }
     const type = str(line.type);
+    if (type === "USER_INPUT") {
+      turn++;
+      return;
+    }
     if (type === "PLANNER_RESPONSE") {
       pending = [];
       const calls = Array.isArray(line.tool_calls) ? line.tool_calls.map(obj) : [];
@@ -427,20 +536,42 @@ function agyInvokeHints(transcriptPath: string): Map<string, AgyInvokeHint> {
             role: argStr(args.Role).trim() || argStr(args.TaskName).trim(),
             typeName: argStr(args.TypeName).trim() || (name === "browser_subagent" ? "browser" : "subagent"),
             prompt: argStr(args.Prompt).trim() || argStr(args.Task).trim(),
+            batchId: `turn:${turn}`,
           });
         } else {
           pending.push(null);
         }
       }
-      continue;
+      return;
     }
     if (type === "GENERIC" && str(line.source) !== "SYSTEM") {
       const hint = pending.shift();
-      if (!hint) continue;
+      if (!hint) return;
       const m = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i.exec(str(line.content));
       if (m) hints.set(m[1]!, hint);
     }
+  };
+
+  if (st.size <= FULL_SCAN_MAX_BYTES) {
+    try {
+      const text = readFileSync(transcriptPath, "utf8");
+      for (const raw of text.split("\n")) {
+        if (!raw) continue;
+        if (!raw.includes("USER_INPUT") && !raw.includes("PLANNER_RESPONSE") && !(pending.length > 0 && raw.includes("GENERIC"))) continue;
+        let parsed: Json;
+        try { parsed = obj(JSON.parse(raw)); } catch { continue; }
+        processLine(parsed);
+      }
+    } catch { /* unreadable */ }
+  } else {
+    for (const line of [...headLines(transcriptPath).map(obj), ...tailLines(transcriptPath).map(obj)]) processLine(line);
   }
+
+  if (AGY_HINTS_CACHE.size >= HINT_CACHE_MAX) {
+    const oldest = AGY_HINTS_CACHE.keys().next().value;
+    if (oldest !== undefined) AGY_HINTS_CACHE.delete(oldest);
+  }
+  AGY_HINTS_CACHE.set(transcriptPath, { mtime: st.mtimeMs, size: st.size, hints });
   return hints;
 }
 
@@ -469,7 +600,7 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
   });
 
   if (!rows.length) return [];
-  const hintsByParent = new Map<string, Map<string, AgyInvokeHint>>();
+  const hintsByParent = new Map<string, ReadonlyMap<string, AgyInvokeHint>>();
   const hintFor = (parentId: string, childId: string): AgyInvokeHint | undefined => {
     let m = hintsByParent.get(parentId);
     if (!m) { m = agyInvokeHints(agyTranscript(home, parentId)); hintsByParent.set(parentId, m); }
@@ -482,18 +613,21 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
     const parentId = str(r.parent_conversation_id);
     const path = agyTranscript(home, id);
     const hasTranscript = existsSync(path);
-    const hasDb = existsSync(join(home, "conversations", `${id}.db`));
+    const dbPath = join(home, "conversations", `${id}.db`);
+    const hasDb = existsSync(dbPath);
     if (!hasTranscript && !hasDb) continue;
 
     let stMtime = 0, stBorn = 0;
     if (hasTranscript) {
       try { const st = statSync(path); stMtime = st.mtimeMs; stBorn = st.birthtimeMs || st.ctimeMs; } catch { /* gone */ }
+    } else if (hasDb) {
+      try { const st = statSync(dbPath); stMtime = st.mtimeMs; stBorn = st.birthtimeMs || st.ctimeMs; } catch { /* gone */ }
     }
     const head = hasTranscript ? headLines(path).map(obj) : [];
     const tail = hasTranscript ? tailLines(path).map(obj) : [];
     const last = [...tail].reverse();
 
-    const firstPrompt = head.map((l) => (l.type === "USER_INPUT" ? agyPrompt(str(l.content)) : "")).find(Boolean) ?? "";
+    const firstPrompt = agyFirstTask(head);
     const model = last.map((l) => str(l.model)).find(Boolean);
     let steps = 0;
     for (const l of tail) {
@@ -539,9 +673,10 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
     const dbTime = agyTime(r.last_modified_time);
     const tailTime = last.map((l) => time(l.created_at)).find((t) => t > 0) || 0;
     const updatedAt = Math.round(Math.max(dbTime, stMtime, tailTime));
-    const startedAt = Math.round(head.map((l) => time(l.created_at)).find((t) => t > 0) || stBorn || updatedAt);
+    const rawStarted = Math.round(head.map((l) => time(l.created_at)).find((t) => t > 0) || stBorn || updatedAt);
+    const startedAt = rawStarted > 0 && updatedAt > 0 ? Math.min(rawStarted, updatedAt) : rawStarted || updatedAt;
     const liveWindow = parentBusy ? BUSY_LIVE_MS : DISK_LIVE_MS;
-    const live = !finished && status !== "error" && now - updatedAt < liveWindow;
+    const live = !finished && status !== "error" && updatedAt > 0 && now - updatedAt < liveWindow;
     const hint = hintFor(parentId, id);
     const name = clipName(hint?.role || str(r.title).trim() || hint?.prompt || firstPrompt || str(r.preview).trim(), id);
     const type = hint?.typeName || "subagent";
@@ -550,9 +685,9 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
       ...(hasTranscript ? { path } : {}),
       cwd: agyFolder(r.workspace_uris) || cwd,
       info: {
-        id, parentId, name, type,
+        id, parentId, ...(hint?.batchId ? { batchId: hint.batchId } : {}), name, type,
         status: live ? "running" : status,
-        startedAt: Math.min(startedAt, updatedAt), updatedAt,
+        startedAt, updatedAt,
         ...(steps > 0 ? { steps } : {}),
         ...summaryProp(summary),
         ...(model ? { model } : {}),
@@ -560,7 +695,7 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
       },
     });
   }
-  return out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+  return withWaveBatchIds(out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id)));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -599,7 +734,7 @@ export function openCodeSubagents(dbPath: string, rootId: string, cwd: string, n
 
     const msgStmt = db.prepare("SELECT type, data FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant', 'idle') ORDER BY seq DESC LIMIT 5");
     const countStmt = db.prepare("SELECT COUNT(*) AS n FROM session_message WHERE session_id = ? AND type = 'assistant'");
-    return rows.map((r) => {
+    const mapped = rows.map((r) => {
       const id = String(r.id);
       const msgs = msgStmt.all(id) as { type: string; data: string }[];
       let status: SubagentStatus = "done";
@@ -648,7 +783,8 @@ export function openCodeSubagents(dbPath: string, rootId: string, cwd: string, n
           ...(model ? { model } : {}),
         },
       };
-    }).sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+    });
+    return withWaveBatchIds(mapped.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id)));
   });
 }
 
@@ -737,5 +873,5 @@ export function grokSubagents(parentPath: string, roots: readonly string[], root
     }
     frontier = next;
   }
-  return out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id));
+  return withWaveBatchIds(out.sort((a, b) => a.info.startedAt - b.info.startedAt || a.info.id.localeCompare(b.info.id)));
 }

@@ -436,4 +436,143 @@ describe("subagents across all 5 harnesses (#5887)", () => {
     expect(monitor.subagents("opencode", "ses_oc_p", false, true)![0]!.status).toBe("running");
     expect(monitor.subagents("opencode", "ses_oc_p", false, false)![0]!.status).toBe("done");
   });
+
+  it("extracts full-transcript Agy roles & turn batchIds past head/tail window, parses SYSTEM_MESSAGE fallback, guards 0001 timestamps, and assigns Claude/Codex batchIds (#5979, #5984)", () => {
+    const { project, claudeProjects, codexSessions, agyHome, monitor } = makeFixture();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const tenMinAgoMs = nowMs - 10 * 60_000;
+    const tenMinAgoIso = new Date(tenMinAgoMs).toISOString();
+    const threeDaysAgoMs = nowMs - 3 * 24 * 3600_000;
+
+    // 1. Long Antigravity parent transcript (> 300 KB so middle invoke_subagent sits outside head 64KB + tail 128KB).
+    const agyParent = "39503583-4ef8-40be-a1b7-bb8184275d2b";
+    const midChild1 = "6aef55f3-4cf2-4c50-9988-664c23f5c911";
+    const midChild2 = "6aef55f3-4cf2-4c50-9988-664c23f5c912";
+    const laterChild = "6aef55f3-4cf2-4c50-9988-664c23f5c913";
+    const orphanChild = "6aef55f3-4cf2-4c50-9988-664c23f5c914";
+    const freshSentinel = "6aef55f3-4cf2-4c50-9988-664c23f5c915";
+    const staleSentinel = "6aef55f3-4cf2-4c50-9988-664c23f5c916";
+
+    const db = new DatabaseSync(join(agyHome, "conversation_summaries.db"));
+    db.exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT, workspace_uris TEXT, killed INTEGER)`);
+    const ins = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, 0)");
+    ins.run(agyParent, "", "Long Agy Session", "", nowIso, JSON.stringify([`file://${project}`]));
+    ins.run(midChild1, agyParent, "", "", tenMinAgoIso, JSON.stringify([`file://${project}`]));
+    ins.run(midChild2, agyParent, "", "", tenMinAgoIso, JSON.stringify([`file://${project}`]));
+    ins.run(laterChild, agyParent, "", "", nowIso, JSON.stringify([`file://${project}`]));
+    ins.run(orphanChild, agyParent, "", "", tenMinAgoIso, JSON.stringify([`file://${project}`]));
+    // Sentinel 0001-01-01 timestamps before first DB flush: fresh .db stays running, 3-day-old .db stays done!
+    ins.run(freshSentinel, agyParent, "", "", "0001-01-01 00:00:00+00:00", JSON.stringify([`file://${project}`]));
+    ins.run(staleSentinel, agyParent, "", "", "0001-01-01 00:00:00+00:00", JSON.stringify([`file://${project}`]));
+    db.close();
+
+    writeFileSync(join(agyHome, "conversations", `${agyParent}.db`), "");
+    for (const id of [midChild1, midChild2, laterChild, orphanChild, freshSentinel, staleSentinel]) {
+      writeFileSync(join(agyHome, "conversations", `${id}.db`), "");
+    }
+    utimesSync(join(agyHome, "conversations", `${staleSentinel}.db`), new Date(threeDaysAgoMs), new Date(threeDaysAgoMs));
+
+    const pad = "x".repeat(4000);
+    const parentLines: unknown[] = [];
+    let step = 1;
+    // > 100 KB head padding
+    for (let i = 0; i < 30; i++) parentLines.push({ step_index: step++, type: "PLANNER_RESPONSE", created_at: tenMinAgoIso, content: pad });
+    // Middle turn 1: two parallel subagents (must share batchId `turn:1`)
+    parentLines.push({ step_index: step++, type: "USER_INPUT", created_at: tenMinAgoIso, content: "<USER_REQUEST>Audit security</USER_REQUEST>" });
+    parentLines.push({
+      step_index: step++, type: "PLANNER_RESPONSE", created_at: tenMinAgoIso, model: "gemini-4-neon",
+      tool_calls: [
+        { name: "invoke_subagent", args: { Role: "\"Daemon Auth Auditor\"", TypeName: "\"research\"", Prompt: "\"Audit auth\"" } },
+        { name: "invoke_subagent", args: { Role: "\"Node Mesh Auditor\"", TypeName: "\"research\"", Prompt: "\"Audit mesh\"" } },
+      ],
+    });
+    parentLines.push({ step_index: step++, type: "GENERIC", source: "USER", created_at: tenMinAgoIso, content: `{"conversationId": "${midChild1}"}` });
+    parentLines.push({ step_index: step++, type: "GENERIC", source: "USER", created_at: tenMinAgoIso, content: `{"conversationId": "${midChild2}"}` });
+    // Middle turn 2: one later subagent (must get distinct batchId `turn:2`)
+    parentLines.push({ step_index: step++, type: "USER_INPUT", created_at: nowIso, content: "<USER_REQUEST>Check backlog</USER_REQUEST>" });
+    parentLines.push({
+      step_index: step++, type: "PLANNER_RESPONSE", created_at: nowIso, model: "gemini-4-neon",
+      tool_calls: [{ name: "invoke_subagent", args: { Role: "\"Backlog Auditor\"", TypeName: "\"research\"", Prompt: "\"Audit backlog\"" } }],
+    });
+    parentLines.push({ step_index: step++, type: "GENERIC", source: "USER", created_at: nowIso, content: `{"conversationId": "${laterChild}"}` });
+    // > 160 KB tail padding so ALL invoke_subagent lines above sit outside head 64KB and tail 128KB!
+    for (let i = 0; i < 45; i++) parentLines.push({ step_index: step++, type: "PLANNER_RESPONSE", created_at: nowIso, content: pad });
+    writeJsonl(join(agyHome, "brain", agyParent, ".system_generated", "logs", "transcript.jsonl"), parentLines);
+
+    for (const [id, reply] of [[midChild1, "Auth clean."], [midChild2, "Mesh clean."], [laterChild, "Backlog ready."]] as const) {
+      writeJsonl(join(agyHome, "brain", id, ".system_generated", "logs", "transcript.jsonl"), [
+        { step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: tenMinAgoIso, content: "The following is a <SYSTEM_MESSAGE>...\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T00:00:00Z sender=p priority=HIGH content=Run audit\n</SYSTEM_MESSAGE>" },
+        { step_index: 1, type: "PLANNER_RESPONSE", created_at: nowIso, model: "gemini-4-neon", content: reply },
+      ]);
+    }
+    // Orphan child (not referenced in parent transcript): falls back to SYSTEM_MESSAGE content line instead of raw UUID!
+    writeJsonl(join(agyHome, "brain", orphanChild, ".system_generated", "logs", "transcript.jsonl"), [
+      { step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: tenMinAgoIso, content: "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T00:00:00Z sender=p priority=HIGH content=Inspect daemon TLS pinning\nMore details\n</SYSTEM_MESSAGE>" },
+      { step_index: 1, type: "PLANNER_RESPONSE", created_at: tenMinAgoIso, model: "gemini-4-neon", content: "TLS ok." },
+    ]);
+
+    const agySubs = monitor.subagents("agy", agyParent, false, true)!;
+    const byId = new Map(agySubs.map((s) => [s.id, s]));
+    expect(byId.get(midChild1)).toMatchObject({ name: "Daemon Auth Auditor", type: "research", batchId: "turn:1" });
+    expect(byId.get(midChild2)).toMatchObject({ name: "Node Mesh Auditor", type: "research", batchId: "turn:1" });
+    expect(byId.get(laterChild)).toMatchObject({ name: "Backlog Auditor", type: "research", batchId: "turn:2" });
+    expect(byId.get(orphanChild)?.name).toBe("Inspect daemon TLS pinning");
+    // Sentinel 0001-01-01: never negative timestamp; fresh .db is running while 3-day-old .db is done.
+    expect(byId.get(freshSentinel)!.startedAt).toBeGreaterThan(0);
+    expect(byId.get(freshSentinel)!.status).toBe("running");
+    expect(byId.get(staleSentinel)!.startedAt).toBeGreaterThan(0);
+    expect(byId.get(staleSentinel)!.status).toBe("done");
+
+    // 2. Multi-turn Claude Code assigns distinct parent turn batchIds (`turn:1` vs `turn:2`).
+    const projDir = join(claudeProjects, "-work-project");
+    const cParent = "parent-claude-batches";
+    const cSub1 = "abatch11111111111";
+    const cSub2 = "abatch22222222222";
+    const cSub3 = "abatch33333333333";
+    writeJsonl(join(projDir, `${cParent}.jsonl`), [
+      { type: "user", cwd: project, timestamp: tenMinAgoIso, message: { content: [{ type: "text", text: "Turn one" }] } },
+      { type: "assistant", cwd: project, timestamp: tenMinAgoIso, message: { content: [{ type: "tool_use", id: "t1", name: "Agent", input: { description: "First A" } }, { type: "tool_use", id: "t2", name: "Agent", input: { description: "First B" } }] } },
+      { type: "user", cwd: project, timestamp: tenMinAgoIso, toolUseResult: { agentId: cSub1 }, message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } },
+      { type: "user", cwd: project, timestamp: tenMinAgoIso, toolUseResult: { agentId: cSub2 }, message: { content: [{ type: "tool_result", tool_use_id: "t2", content: "ok" }] } },
+      { type: "user", cwd: project, timestamp: nowIso, message: { content: [{ type: "text", text: "Turn two" }] } },
+      { type: "assistant", cwd: project, timestamp: nowIso, message: { content: [{ type: "tool_use", id: "t3", name: "Agent", input: { description: "Second C" } }] } },
+      { type: "user", cwd: project, timestamp: nowIso, toolUseResult: { agentId: cSub3 }, message: { content: [{ type: "tool_result", tool_use_id: "t3", content: "ok" }] } },
+    ]);
+    const cSubDir = join(projDir, cParent, "subagents");
+    mkdirSync(cSubDir, { recursive: true });
+    for (const [id, desc, ts] of [[cSub1, "First A", tenMinAgoIso], [cSub2, "First B", tenMinAgoIso], [cSub3, "Second C", nowIso]] as const) {
+      writeFileSync(join(cSubDir, `agent-${id}.meta.json`), JSON.stringify({ agentType: "Explore", description: desc }));
+      writeJsonl(join(cSubDir, `agent-${id}.jsonl`), [
+        { type: "user", isSidechain: true, agentId: id, sessionId: cParent, cwd: project, timestamp: ts, message: { content: [{ type: "text", text: desc }] } },
+        { type: "assistant", isSidechain: true, agentId: id, sessionId: cParent, cwd: project, timestamp: ts, message: { content: [{ type: "text", text: "done" }] } },
+      ]);
+    }
+    const cSubs = new Map(monitor.subagents("claude-code", cParent)!.map((s) => [s.id, s]));
+    expect(cSubs.get(cSub1)?.batchId).toBe("turn:1");
+    expect(cSubs.get(cSub2)?.batchId).toBe("turn:1");
+    expect(cSubs.get(cSub3)?.batchId).toBe("turn:2");
+
+    // 3. Codex clusters same-wave children within 90s into wave:1 and a 10-minute-later child into wave:2.
+    const dayDir = join(codexSessions, "2026", "12", "27");
+    const cxP = "01c259ae-cb93-7193-aa29-735ff0eba37c";
+    const cx1 = "01c2874a-ce7c-75e2-a5b2-40d7e5e37781";
+    const cx2 = "01c2874a-ce7c-75e2-a5b2-40d7e5e37782";
+    const cx3 = "01c2874a-ce7c-75e2-a5b2-40d7e5e37783";
+    const tenMinPlus5Iso = new Date(tenMinAgoMs + 5_000).toISOString();
+    writeJsonl(join(dayDir, `rollout-2026-12-27T12-00-00-${cxP}.jsonl`), [
+      { timestamp: tenMinAgoIso, type: "session_meta", payload: { id: cxP, cwd: project } },
+      { timestamp: tenMinAgoIso, type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Waves" }] } },
+    ]);
+    for (const [id, ts, nick] of [[cx1, tenMinAgoIso, "Alpha"], [cx2, tenMinPlus5Iso, "Beta"], [cx3, nowIso, "Gamma"]] as const) {
+      writeJsonl(join(dayDir, `rollout-2026-12-27T12-00-01-${id}.jsonl`), [
+        { timestamp: ts, type: "session_meta", payload: { id, cwd: project, thread_source: "subagent", source: { subagent: { thread_spawn: { parent_thread_id: cxP, depth: 1, agent_nickname: nick } } } } },
+        { timestamp: ts, type: "event_msg", payload: { type: "task_complete" } },
+      ]);
+    }
+    const cxSubs = new Map(monitor.subagents("codex", cxP)!.map((s) => [s.id, s]));
+    expect(cxSubs.get(cx1)?.batchId).toBe("wave:1");
+    expect(cxSubs.get(cx2)?.batchId).toBe("wave:1");
+    expect(cxSubs.get(cx3)?.batchId).toBe("wave:2");
+  });
 });
