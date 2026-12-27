@@ -320,6 +320,9 @@ export type Room = {
    *  `lastSeq`, deleting or clearing messages always advances `contentRev` so remote mirrors and caches never serve
    *  or resurrect deleted content. */
   readonly contentRev?: number;
+  /** Monotonic deletion/clear revision bumped ONLY on `deleteMessage` and `clearMessages` (#6103), so in-flight
+   *  `room_read` responses can detect deletions without false-rejecting concurrent new posts. */
+  readonly deleteRev?: number;
   /** The last one the user has seen. */
   readonly readSeq: number;
   /** Messages from one session to another, in a row with no word from the user, at which the user is told (§7). */
@@ -2073,8 +2076,9 @@ export class RoomStore {
     const all = (of: "reached" | "withdrawn"): string[] => [...new Set(Object.values(each).flatMap((e) => e[of]))];
     if (deleted.length) {
       const nextRev = (room.contentRev ?? 0) + 1;
+      const nextDeleteRev = (room.deleteRev ?? 0) + 1;
       const deletedSet = new Set(deleted.map((m) => m.seq));
-      const next = this.merged({ ...room, receipts, contentRev: nextRev });
+      const next = this.merged({ ...room, receipts, contentRev: nextRev, deleteRev: nextDeleteRev });
       const now = this.now();
       this.db.tx(() => {
         for (const m of deleted) this.db.add(id, m, JSON.stringify(m));
@@ -2103,9 +2107,10 @@ export class RoomStore {
     if (!room.lastSeq || room.cleared?.seq === room.lastSeq) return room;
     const sent = [...(room.cleared?.sent ?? []), ...this.db.sentByYou(id, CLEARED_SENT)].slice(-CLEARED_SENT);
     const nextRev = (room.contentRev ?? 0) + 1;
+    const nextDeleteRev = (room.deleteRev ?? 0) + 1;
     const now = this.now();
     const next: Room = {
-      ...room, contentRev: nextRev, cleared: { at: now, seq: room.lastSeq, ...(sent.length ? { sent } : {}) },
+      ...room, contentRev: nextRev, deleteRev: nextDeleteRev, cleared: { at: now, seq: room.lastSeq, ...(sent.length ? { sent } : {}) },
       readSeq: room.lastSeq, roundsFrom: room.lastSeq, readsFrom: room.lastSeq, reads: {}, receipts: {}, topics: {},
       tasks: room.tasks.map(({ topic: _topic, ...t }) => t),
     };

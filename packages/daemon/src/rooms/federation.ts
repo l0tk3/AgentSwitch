@@ -193,6 +193,8 @@ export class FederationHost {
   private readonly inFlightSeat = new Set<string>();
   private readonly backoff = new Map<string, PeerBackoff>();
   private readonly liveCache = new Map<string, RemoteSeatLiveCacheEntry>();
+  /** Highest `hbSeq` applied per peer fingerprint so out-of-order stale heartbeats never overwrite newer states (#6107). */
+  private readonly lastHbSeq = new Map<string, number>();
   private closed = false;
 
   constructor(private readonly o: FederationHostOptions) {
@@ -628,7 +630,10 @@ export class FederationHost {
     const opId = typeof body.opId === "string" ? body.opId : "";
     const opSeq = typeof body.opSeq === "number" && Number.isSafeInteger(body.opSeq) ? body.opSeq : 0;
     const tool = typeof body.tool === "string" ? body.tool : "";
-    const args = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};
+    const rawArgs = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};
+    // Strip routing-only `room` selector before hashing/executing so `{}` and `{ room: "<host>/<id>" }` hash identically (#6104)!
+    const args: Record<string, unknown> = { ...rawArgs };
+    delete args.room;
     const uploadIds = Array.isArray(body.uploadIds) ? body.uploadIds.filter((v): v is string => typeof v === "string") : [];
     const mirrorRecordDir = typeof body.mirrorRecordDir === "string" ? body.mirrorRecordDir : undefined;
     const mirrorFilesDir = typeof body.mirrorFilesDir === "string" ? body.mirrorFilesDir : undefined;
@@ -683,7 +688,7 @@ export class FederationHost {
             const liveAnswer: KitAnswer = {
               text: survivingText ?? `Messages in "${latest.name}" were deleted or cleared after this read; call room_read again for current messages.`,
             };
-            return { status: 200, body: { ok: true, opId, answer: liveAnswer, redacted: true, contentRev: latest.contentRev ?? 0, clearedSeq } };
+            return { status: 200, body: { ok: true, opId, answer: liveAnswer, redacted: true, contentRev: latest.contentRev ?? 0, deleteRev: latest.deleteRev ?? 0, clearedSeq } };
           }
           return { status: existing.status, body: JSON.parse(existing.response_json) as Record<string, unknown> };
         }
@@ -721,6 +726,7 @@ export class FederationHost {
           opId,
           answer: ran.answer,
           contentRev: latestRoom.contentRev ?? 0,
+          deleteRev: latestRoom.deleteRev ?? 0,
           clearedSeq: latestRoom.cleared?.seq ?? 0,
         };
         db.putFederationOp({
@@ -771,7 +777,7 @@ export class FederationHost {
       }
       return {
         status: 200,
-        body: { ok: true, roomId, member, leaseEpoch, contentRev: room.contentRev ?? 0, clearedSeq: room.cleared?.seq ?? 0, cancelledDeliveryIds },
+        body: { ok: true, roomId, member, leaseEpoch, contentRev: room.contentRev ?? 0, deleteRev: room.deleteRev ?? 0, clearedSeq: room.cleared?.seq ?? 0, cancelledDeliveryIds },
       };
     } catch (err) {
       // Room deleted/dissolved (`RoomError(404)`) is an authoritative revocation (`410`) for remote bindings (#6086)!
@@ -793,6 +799,7 @@ export class FederationHost {
     const now = this.now();
     const reported = new Map<string, SeatLive["state"]>();
     let hasReported = false;
+    let applyHeartbeat = true;
     if (Array.isArray(reportedInput)) {
       hasReported = true;
       for (const raw of reportedInput) {
@@ -806,6 +813,12 @@ export class FederationHost {
       }
     } else if (reportedInput && typeof reportedInput === "object" && Array.isArray((reportedInput as Record<string, unknown>).states)) {
       hasReported = true;
+      const hbSeq = (reportedInput as Record<string, unknown>).hbSeq;
+      if (typeof hbSeq === "number" && Number.isSafeInteger(hbSeq) && hbSeq > 0) {
+        const prevHb = this.lastHbSeq.get(peer.fingerprint) ?? 0;
+        if (hbSeq < prevHb) applyHeartbeat = false;
+        else this.lastHbSeq.set(peer.fingerprint, hbSeq);
+      }
       for (const item of (reportedInput as Record<string, unknown>).states as Record<string, unknown>[]) {
         const rId = typeof item?.roomId === "string" ? item.roomId : "";
         const mem = typeof item?.member === "string" ? item.member : "";
@@ -818,19 +831,21 @@ export class FederationHost {
     const bindings = this.o.store.remoteSeats()
       .filter(({ seat }) => safeEqual(seat.remote.peerFingerprint, peer.fingerprint))
       .map(({ room, seat }) => {
-        const cacheKey = this.seatKey("", seat.member, seat.remote.leaseEpoch);
-        const prev = this.liveCache.get(cacheKey);
-        let nextState: SeatLive["state"];
-        if (hasReported) {
-          nextState = reported.get(`${room.id}:${seat.member}:${seat.remote.leaseEpoch}`) ?? "offline";
-        } else {
-          nextState = prev && prev.state !== "offline" ? prev.state : "idle";
+        if (applyHeartbeat) {
+          const cacheKey = this.seatKey("", seat.member, seat.remote.leaseEpoch);
+          const prev = this.liveCache.get(cacheKey);
+          let nextState: SeatLive["state"];
+          if (hasReported) {
+            nextState = reported.get(`${room.id}:${seat.member}:${seat.remote.leaseEpoch}`) ?? "offline";
+          } else {
+            nextState = prev && prev.state !== "offline" ? prev.state : "idle";
+          }
+          this.liveCache.set(cacheKey, {
+            state: nextState,
+            updatedAt: now,
+            ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
+          });
         }
-        this.liveCache.set(cacheKey, {
-          state: nextState,
-          updatedAt: now,
-          ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
-        });
         return {
           roomId: room.id,
           roomName: room.name,
@@ -839,6 +854,7 @@ export class FederationHost {
           leaseEpoch: seat.remote.leaseEpoch,
           terminal: seat.remote.terminal,
           contentRev: room.contentRev ?? 0,
+          deleteRev: room.deleteRev ?? 0,
           clearedSeq: room.cleared?.seq ?? 0,
         };
       });
@@ -1013,6 +1029,7 @@ export type RemoteBinding = {
   readonly boundAt: number;
   lastLeaseVerifiedAt: number;
   contentRev: number;
+  deleteRev?: number;
   clearedSeq: number;
 };
 
@@ -1110,10 +1127,10 @@ export class FederationPeer {
   /** Durable pending turn-end queue persisted in `turn-ends.json` so offline Stops survive restart & reconnect (#6089). */
   private pendingTurnEnds: PendingTurnEnd[] = [];
   private readonly inFlightTurnEnds = new Set<string>();
-  /** Durable unconfirmed default-unread `room_read` opIds persisted in `pending-reads.json` (#6093). */
-  private pendingReads = new Map<string, PendingUnreadRead>();
-  /** Per-binding mutex serializing concurrent default-unread `room_read` calls (#6101). */
-  private readonly unreadReadLocks = new Map<string, Promise<void>>();
+  /** Durable unconfirmed default-unread `room_read` opIds persisted in `pending-reads.json` (#6093, #6103). */
+  private pendingReads: PendingUnreadRead[] = [];
+  /** In-flight unread `opId`s so concurrent default reads never collide or deadlock across clears (#6103, #6107). */
+  private readonly inFlightUnreadOps = new Set<string>();
   /** Per-room mirror generation & revision guards to reject stale downloads / prevent resurrecting cleaned mirrors. */
   private readonly mirrorGen = new Map<string, number>();
   private readonly mirrorRev = new Map<string, number>();
@@ -1163,29 +1180,24 @@ export class FederationPeer {
     const rawTe = readJsonOr<PendingTurnEnd[]>(this.turnEndsFile(), []);
     this.pendingTurnEnds = Array.isArray(rawTe) ? rawTe.filter((x) => x && typeof x.opId === "string" && Array.isArray(x.deliveryIds)) : [];
     const rawPr = readJsonOr<PendingUnreadRead[]>(this.pendingReadsFile(), []);
-    this.pendingReads = new Map(
-      (Array.isArray(rawPr) ? rawPr : [])
-        .filter((x) => x && typeof x.key === "string" && typeof x.opId === "string")
-        .map((x) => [x.key, x]),
-    );
+    this.pendingReads = (Array.isArray(rawPr) ? rawPr : [])
+      .filter((x) => x && typeof x.key === "string" && typeof x.opId === "string");
   }
 
   private saveBindings(): void { atomicWriteJson(this.bindingsFile(), [...this.bindings.values()]); }
   private saveRevoked(): void { atomicWriteJson(this.revokedFile(), Object.fromEntries(this.revoked)); }
   private saveOpSeqs(): void { atomicWriteJson(this.opSeqFile(), Object.fromEntries(this.opSeqs)); }
   private saveTurnEnds(): void { atomicWriteJson(this.turnEndsFile(), this.pendingTurnEnds); }
-  private savePendingReads(): void { atomicWriteJson(this.pendingReadsFile(), [...this.pendingReads.values()]); }
+  private savePendingReads(): void { atomicWriteJson(this.pendingReadsFile(), this.pendingReads); }
 
   private pendingReadKey(bindingKey: string, leaseEpoch: number): string {
     return `${bindingKey}:${leaseEpoch}`;
   }
 
-  private clearPendingRead(slotKey: string, expectedOpId?: string): void {
-    const cur = this.pendingReads.get(slotKey);
-    if (!cur) return;
-    if (expectedOpId && cur.opId !== expectedOpId) return;
-    this.pendingReads.delete(slotKey);
-    this.savePendingReads();
+  private clearPendingRead(slotKey: string, expectedOpId: string): void {
+    const before = this.pendingReads.length;
+    this.pendingReads = this.pendingReads.filter((p) => !(p.key === slotKey && p.opId === expectedOpId));
+    if (this.pendingReads.length !== before) this.savePendingReads();
   }
 
   /** Advances a binding's known `clearedSeq`, scrubbing cleared inbox entries, pending unread ops, and stale attachment copies. */
@@ -1196,8 +1208,9 @@ export class FederationPeer {
     const kept = curInbox.filter((e) => !e.seqs.every((s) => s <= newClearedSeq));
     if (kept.length !== curInbox.length) this.saveInbox(binding.key, binding.leaseEpoch, kept);
     const slotKey = this.pendingReadKey(binding.key, binding.leaseEpoch);
-    const pr = this.pendingReads.get(slotKey);
-    if (pr && newClearedSeq > pr.clearedSeqAtStart) this.clearPendingRead(slotKey, pr.opId);
+    const beforePr = this.pendingReads.length;
+    this.pendingReads = this.pendingReads.filter((p) => !(p.key === slotKey && newClearedSeq > p.clearedSeqAtStart));
+    if (this.pendingReads.length !== beforePr) this.savePendingReads();
     if (SAFE_ID.test(binding.hostNodeId) && SAFE_ID.test(binding.roomId)) {
       try { rmSync(join(this.mirrorDir(binding.hostNodeId, binding.roomId), "attachments"), { recursive: true, force: true }); } catch { /* absent */ }
     }
@@ -1401,14 +1414,9 @@ export class FederationPeer {
     const beforeTe = this.pendingTurnEnds.length;
     this.pendingTurnEnds = this.pendingTurnEnds.filter((t) => !(t.bindingKey === key && t.leaseEpoch <= leaseEpoch));
     if (this.pendingTurnEnds.length !== beforeTe) this.saveTurnEnds();
-    let prChanged = false;
-    for (const [prKey, pr] of this.pendingReads) {
-      if (pr.bindingKey === key && pr.leaseEpoch <= leaseEpoch) {
-        this.pendingReads.delete(prKey);
-        prChanged = true;
-      }
-    }
-    if (prChanged) this.savePendingReads();
+    const beforePr = this.pendingReads.length;
+    this.pendingReads = this.pendingReads.filter((pr) => !(pr.bindingKey === key && pr.leaseEpoch <= leaseEpoch));
+    if (this.pendingReads.length !== beforePr) this.savePendingReads();
     if (existing && existing.leaseEpoch > leaseEpoch) return;
     if (existing) {
       this.bindings.delete(key);
@@ -1544,14 +1552,16 @@ export class FederationPeer {
         const curB = this.bindings.get(bindingKey);
         if (!curB || curB.leaseEpoch !== expectedEpoch) return { handed: [], uncertain: [] };
         curB.lastLeaseVerifiedAt = this.now();
-        if (typeof res.body.contentRev === "number" && res.body.contentRev > curB.contentRev) {
-          curB.contentRev = res.body.contentRev;
-        }
+        const verifiedRev = typeof res.body.contentRev === "number" ? res.body.contentRev : -1;
+        const verifiedDeleteRev = typeof res.body.deleteRev === "number" ? res.body.deleteRev : -1;
+        if (verifiedRev > curB.contentRev) curB.contentRev = verifiedRev;
+        if (verifiedDeleteRev > (curB.deleteRev ?? 0)) curB.deleteRev = verifiedDeleteRev;
         if (typeof res.body.clearedSeq === "number" && res.body.clearedSeq > curB.clearedSeq) {
           this.advanceClearedSeq(curB, res.body.clearedSeq);
         }
         this.saveBindings();
         // Scrub & drop any batches cancelled on A (single-message delete or room clear; #6085, #6086)!
+        // Only stamp verified `contentRev` up to what `/lease` ACTUALLY certified (`verifiedRev`), NEVER a newer `curB.contentRev` (#6103)!
         const cancelledSet = new Set(Array.isArray(res.body.cancelledDeliveryIds) ? (res.body.cancelledDeliveryIds as string[]) : []);
         const verifiedIds = new Set(acceptedEntries.map((e) => e.deliveryId));
         const freshInbox = this.loadInbox(bindingKey, expectedEpoch);
@@ -1559,8 +1569,8 @@ export class FederationPeer {
         const kept = freshInbox.filter((e) => {
           if (cancelledSet.has(e.deliveryId)) { inboxChanged = true; return false; }
           if (e.phase === "accepted" && curB.clearedSeq > 0 && e.seqs.every((s) => s <= curB.clearedSeq)) { inboxChanged = true; return false; }
-          if (verifiedIds.has(e.deliveryId) && curB.contentRev > e.contentRev) {
-            e.contentRev = curB.contentRev;
+          if (verifiedIds.has(e.deliveryId) && verifiedRev > e.contentRev) {
+            e.contentRev = verifiedRev;
             inboxChanged = true;
           }
           return true;
@@ -1728,9 +1738,10 @@ export class FederationPeer {
       const after = this.bindings.get(bindingKey);
       if (!after || after.leaseEpoch !== expectedEpoch) return "revoked";
       after.lastLeaseVerifiedAt = this.now();
-      if (typeof res.body.contentRev === "number" && res.body.contentRev > after.contentRev) {
-        after.contentRev = res.body.contentRev;
-      }
+      const verifiedRev = typeof res.body.contentRev === "number" ? res.body.contentRev : -1;
+      const verifiedDeleteRev = typeof res.body.deleteRev === "number" ? res.body.deleteRev : -1;
+      if (verifiedRev > after.contentRev) after.contentRev = verifiedRev;
+      if (verifiedDeleteRev > (after.deleteRev ?? 0)) after.deleteRev = verifiedDeleteRev;
       if (typeof res.body.clearedSeq === "number" && res.body.clearedSeq > after.clearedSeq) {
         this.advanceClearedSeq(after, res.body.clearedSeq);
       }
@@ -1742,7 +1753,20 @@ export class FederationPeer {
         this.saveInbox(bindingKey, expectedEpoch, pruned);
         return "dropped";
       }
-      this.mutateInboxEntry(bindingKey, expectedEpoch, deliveryId, (e) => { e.contentRev = after.contentRev; });
+      // Security (#6103): if `/lease` returned an OLDER revision/deleteRev than B already knows (e.g. delayed reply
+      // after a single-message delete arrived via reconcile), NEVER certify the batch at `after.contentRev` — defer!
+      if (verifiedRev >= 0 && verifiedRev < after.contentRev) {
+        this.mutateInboxEntry(bindingKey, expectedEpoch, deliveryId, (e) => {
+          if (verifiedRev > e.contentRev) e.contentRev = verifiedRev;
+        });
+        return "defer";
+      }
+      if (verifiedDeleteRev >= 0 && verifiedDeleteRev < (after.deleteRev ?? 0)) {
+        return "defer";
+      }
+      this.mutateInboxEntry(bindingKey, expectedEpoch, deliveryId, (e) => {
+        if (verifiedRev >= 0) e.contentRev = Math.max(e.contentRev, verifiedRev);
+      });
       return "valid";
     } catch {
       return "defer";
@@ -1793,16 +1817,18 @@ export class FederationPeer {
         states.push({ roomId: b.roomId, member: b.member, leaseEpoch: b.leaseEpoch, state: this.reportedSeatState(b) });
       }
     }
-    const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/reconcile", { states }, 8_000);
+    const hbSeq = this.nextOpSeq(`__hb:${hostPeer.fingerprint}`);
+    const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/reconcile", { hbSeq, states }, 8_000);
     if (res.status !== 200 || res.body.ok !== true || !Array.isArray(res.body.bindings)) {
       throw new Error(`reconcile failed (${res.status})`);
     }
-    const auth = new Map<string, { leaseEpoch: number; contentRev: number; clearedSeq: number }>();
+    const auth = new Map<string, { leaseEpoch: number; contentRev: number; deleteRev: number; clearedSeq: number }>();
     for (const raw of res.body.bindings as Record<string, unknown>[]) {
       if (typeof raw?.roomId === "string" && typeof raw?.member === "string" && typeof raw?.leaseEpoch === "number") {
         auth.set(this.bindingKey(hostPeer.fingerprint, raw.roomId, raw.member), {
           leaseEpoch: raw.leaseEpoch,
           contentRev: typeof raw.contentRev === "number" ? raw.contentRev : 0,
+          deleteRev: typeof raw.deleteRev === "number" ? raw.deleteRev : 0,
           clearedSeq: typeof raw.clearedSeq === "number" ? raw.clearedSeq : 0,
         });
       }
@@ -1820,6 +1846,7 @@ export class FederationPeer {
       } else {
         b.lastLeaseVerifiedAt = now;
         if (hit.contentRev > b.contentRev) b.contentRev = hit.contentRev;
+        if (hit.deleteRev > (b.deleteRev ?? 0)) b.deleteRev = hit.deleteRev;
         if (hit.clearedSeq > b.clearedSeq) {
           this.advanceClearedSeq(b, hit.clearedSeq);
         }
@@ -1936,34 +1963,6 @@ export class FederationPeer {
     args: Record<string, unknown>,
     opts: { readonly opId?: string; readonly opSeq?: number; readonly retries?: number } = {},
   ): Promise<{ readonly status: number; readonly ok: boolean; readonly opId: string; readonly answer?: KitAnswer; readonly error?: string }> {
-    const initial = this.bindings.get(bindingKey);
-    if (!initial) return { status: 410, ok: false, opId: opts.opId ?? "", error: "no_binding" };
-    // Serialize concurrent default-unread `room_read` calls per binding lease so concurrent reads neither collide on
-    // the same `pendingRead` slot nor skip/duplicate pages (#6093, #6101)!
-    if (!opts.opId && isDefaultUnreadRead(tool, args)) {
-      const lockKey = this.pendingReadKey(initial.key, initial.leaseEpoch);
-      const prev = this.unreadReadLocks.get(lockKey) ?? Promise.resolve();
-      let release!: () => void;
-      const gate = new Promise<void>((r) => { release = r; });
-      const tail = prev.then(() => gate);
-      this.unreadReadLocks.set(lockKey, tail);
-      await prev;
-      try {
-        return await this.doCallRpc(bindingKey, tool, args, opts);
-      } finally {
-        release();
-        if (this.unreadReadLocks.get(lockKey) === tail) this.unreadReadLocks.delete(lockKey);
-      }
-    }
-    return this.doCallRpc(bindingKey, tool, args, opts);
-  }
-
-  private async doCallRpc(
-    bindingKey: string,
-    tool: string,
-    args: Record<string, unknown>,
-    opts: { readonly opId?: string; readonly opSeq?: number; readonly retries?: number } = {},
-  ): Promise<{ readonly status: number; readonly ok: boolean; readonly opId: string; readonly answer?: KitAnswer; readonly error?: string }> {
     const binding = this.bindings.get(bindingKey);
     if (!binding) return { status: 410, ok: false, opId: opts.opId ?? "", error: "no_binding" };
     const expectedEpoch = binding.leaseEpoch;
@@ -2014,25 +2013,37 @@ export class FederationPeer {
       }
     }
 
-    // For default unread `room_read` without caller-supplied `opId`, persist the unconfirmed `opId` on disk (#6093) so
-    // even if ALL replies are lost and B restarts, the next default `room_read` replays that exact `opId` instead of
-    // skipping the unread page! Discarded immediately if room was cleared or seat unbound.
+    // Strip routing-only `room` selector once binding is selected so `{}` and `{ room: "<host>/<id>" }` hash
+    // identically on Host A and never trigger `409 op_id_payload_mismatch` on replay (#6104)!
+    const safeArgs: Record<string, unknown> = { ...args };
+    delete safeArgs.room;
+
+    // For default unread `room_read` without caller-supplied `opId`, persist unconfirmed `opId`s in a lock-free FIFO
+    // queue (`pending-reads.json`) with `inFlightUnreadOps` tracking (#6093, #6103, #6107):
+    // - Replies lost + restart: next default read replays the exact idle `opId` (no skipped pages).
+    // - Concurrent reads or reads across a room clear: never deadlock and a late pre-clear reply NEVER erases a
+    //   newer post-clear pending read (always filtered by exact `opId`)!
     let pendingReadSlot: string | null = null;
+    let trackedUnreadOpId: string | null = null;
     let opId = opts.opId;
     let opSeq = opts.opSeq;
     let startCleared = binding.clearedSeq;
-    if (!opId && isDefaultUnreadRead(tool, args)) {
+    const startDeleteRev = binding.deleteRev ?? 0;
+    if (!opId && isDefaultUnreadRead(tool, safeArgs)) {
       pendingReadSlot = this.pendingReadKey(binding.key, expectedEpoch);
-      const existing = this.pendingReads.get(pendingReadSlot);
-      if (existing && binding.clearedSeq <= existing.clearedSeqAtStart) {
-        opId = existing.opId;
-        opSeq = existing.opSeq;
-        startCleared = existing.clearedSeqAtStart;
+      // Drop any pending reads predating an already-observed room clear.
+      const beforePr = this.pendingReads.length;
+      this.pendingReads = this.pendingReads.filter((p) => !(p.key === pendingReadSlot && binding.clearedSeq > p.clearedSeqAtStart));
+      if (this.pendingReads.length !== beforePr) this.savePendingReads();
+      const idleExisting = this.pendingReads.find((p) => p.key === pendingReadSlot && !this.inFlightUnreadOps.has(p.opId));
+      if (idleExisting) {
+        opId = idleExisting.opId;
+        opSeq = idleExisting.opSeq;
+        startCleared = idleExisting.clearedSeqAtStart;
       } else {
-        if (existing) this.clearPendingRead(pendingReadSlot);
         opId = `op-${randomBytes(8).toString("hex")}`;
         opSeq = this.nextOpSeq(binding.key);
-        this.pendingReads.set(pendingReadSlot, {
+        this.pendingReads.push({
           key: pendingReadSlot,
           bindingKey: binding.key,
           leaseEpoch: expectedEpoch,
@@ -2042,114 +2053,128 @@ export class FederationPeer {
         });
         this.savePendingReads();
       }
+      trackedUnreadOpId = opId;
+      this.inFlightUnreadOps.add(opId);
     } else {
       opId = opId ?? `op-${randomBytes(8).toString("hex")}`;
       opSeq = opSeq ?? this.nextOpSeq(binding.key);
     }
     const maxAttempts = Math.max(1, (opts.retries ?? 2) + 1);
 
-    // If `room_post` attaches local files on B, validate & upload them first to get lease-bound `uploadIds`.
-    const uploadIds: string[] = [];
-    const safeArgs: Record<string, unknown> = { ...args };
-    if (tool === "room_post" && Array.isArray(args.files) && args.files.length > 0) {
-      const localFiles = args.files.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
-      delete safeArgs.files;
-      const roomMirror = this.mirrorDir(binding.hostNodeId, binding.roomId);
-      for (let i = 0; i < localFiles.length; i++) {
-        // Re-verify binding, session identity, and mutual pairing before EVERY file upload (#6098)!
-        if (i > 0) {
-          const liveUp = this.bindings.get(bindingKey);
-          if (!liveUp || liveUp.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
-          if (!this.verifyTerminalIdentity(liveUp)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
-          if (!this.activeHostPeer(liveUp)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
+    try {
+      // If `room_post` attaches local files on B, validate & upload them first to get lease-bound `uploadIds`.
+      const uploadIds: string[] = [];
+      if (tool === "room_post" && Array.isArray(args.files) && args.files.length > 0) {
+        const localFiles = args.files.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+        delete safeArgs.files;
+        const roomMirror = this.mirrorDir(binding.hostNodeId, binding.roomId);
+        for (let i = 0; i < localFiles.length; i++) {
+          // Re-verify binding, session identity, and mutual pairing before EVERY file upload (#6098)!
+          if (i > 0) {
+            const liveUp = this.bindings.get(bindingKey);
+            if (!liveUp || liveUp.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+            if (!this.verifyTerminalIdentity(liveUp)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
+            if (!this.activeHostPeer(liveUp)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
+          }
+          const localPath = localFiles[i]!;
+          if (this.o.protected && isRoomAttachmentDenied(localPath, roomMirror, this.o.protected)) {
+            return { status: 403, ok: false, opId, error: "protected_local_file" };
+          }
+          const st = lstatSync(localPath);
+          if (!st.isFile() || st.isSymbolicLink()) return { status: 400, ok: false, opId, error: "invalid_local_file" };
+          if (st.size > MAX_PUT) return { status: 413, ok: false, opId, error: "file_too_large" };
+          const bytes = readFileSync(localPath);
+          const uploadId = `u-${sha256Hex(`${opId}:${i}:${sha256Hex(bytes)}`).slice(0, 20)}`;
+          const upRes = await this.uploadWithRetry(hostPeer, binding, uploadId, basename(localPath), bytes, maxAttempts);
+          if (!upRes.ok) return { status: upRes.status, ok: false, opId, error: upRes.error ?? "upload_failed" };
+          uploadIds.push(uploadId);
         }
-        const localPath = localFiles[i]!;
-        if (this.o.protected && isRoomAttachmentDenied(localPath, roomMirror, this.o.protected)) {
-          return { status: 403, ok: false, opId, error: "protected_local_file" };
-        }
-        const st = lstatSync(localPath);
-        if (!st.isFile() || st.isSymbolicLink()) return { status: 400, ok: false, opId, error: "invalid_local_file" };
-        if (st.size > MAX_PUT) return { status: 413, ok: false, opId, error: "file_too_large" };
-        const bytes = readFileSync(localPath);
-        const uploadId = `u-${sha256Hex(`${opId}:${i}:${sha256Hex(bytes)}`).slice(0, 20)}`;
-        const upRes = await this.uploadWithRetry(hostPeer, binding, uploadId, basename(localPath), bytes, maxAttempts);
-        if (!upRes.ok) return { status: upRes.status, ok: false, opId, error: upRes.error ?? "upload_failed" };
-        uploadIds.push(uploadId);
+        // Re-verify binding, session identity, and mutual pairing after upload awaits (#6090, #6096)!
+        const liveAfterUp = this.bindings.get(bindingKey);
+        if (!liveAfterUp || liveAfterUp.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+        if (!this.verifyTerminalIdentity(liveAfterUp)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
+        if (!this.activeHostPeer(liveAfterUp)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
       }
-      // Re-verify binding, session identity, and mutual pairing after upload awaits (#6090, #6096)!
-      const liveAfterUp = this.bindings.get(bindingKey);
-      if (!liveAfterUp || liveAfterUp.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
-      if (!this.verifyTerminalIdentity(liveAfterUp)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
-      if (!this.activeHostPeer(liveAfterUp)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
-    }
 
-    const dir = this.mirrorDir(binding.hostNodeId, binding.roomId);
-    let lastError = "unreachable";
-    let lastStatus = 502;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (attempt > 0) {
-        const preRetry = this.bindings.get(bindingKey);
-        if (!preRetry || preRetry.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
-        if (!this.verifyTerminalIdentity(preRetry)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
-        if (!this.activeHostPeer(preRetry)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
-      }
-      try {
-        const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/rpc", {
-          roomId: binding.roomId,
-          member: binding.member,
-          leaseEpoch: expectedEpoch,
-          opId,
-          opSeq,
-          tool,
-          args: safeArgs,
-          uploadIds,
-          mirrorRecordDir: join(dir, RECORD_DIR),
-          mirrorFilesDir: join(dir, "files"),
-        }, 12_000);
-        lastStatus = res.status;
-        if (res.status === 410) {
-          this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, expectedEpoch);
-          return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+      const dir = this.mirrorDir(binding.hostNodeId, binding.roomId);
+      let lastError = "unreachable";
+      let lastStatus = 502;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) {
+          const preRetry = this.bindings.get(bindingKey);
+          if (!preRetry || preRetry.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+          if (!this.verifyTerminalIdentity(preRetry)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
+          if (!this.activeHostPeer(preRetry)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
         }
-        // Re-verify binding + lease + terminal session + pairing AFTER network await before handing back ANY reply (#6093, #6096)!
-        const live = this.bindings.get(bindingKey);
-        if (!live || live.leaseEpoch !== expectedEpoch) {
-          return { status: 410, ok: false, opId, error: "stale_seat_lease" };
-        }
-        if (!this.verifyTerminalIdentity(live)) {
-          return { status: 403, ok: false, opId, error: "terminal_session_changed" };
-        }
-        if (!this.activeHostPeer(live)) {
-          return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
-        }
-        if (res.status === 409 || res.status === 403 || res.status === 400) {
-          if (pendingReadSlot && (res.status === 409 || res.status === 400)) this.clearPendingRead(pendingReadSlot, opId);
-          return { status: res.status, ok: false, opId, error: typeof res.body.error === "string" ? res.body.error : `rpc_error_${res.status}` };
-        }
-        if (res.status === 200 && res.body.ok === true && res.body.opId === opId && res.body.answer && typeof (res.body.answer as KitAnswer).text === "string") {
-          const respCleared = typeof res.body.clearedSeq === "number" ? res.body.clearedSeq : startCleared;
-          const respRedacted = res.body.redacted === true;
-          if (!respRedacted && live.clearedSeq > respCleared) {
+        try {
+          const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/rpc", {
+            roomId: binding.roomId,
+            member: binding.member,
+            leaseEpoch: expectedEpoch,
+            opId,
+            opSeq,
+            tool,
+            args: safeArgs,
+            uploadIds,
+            mirrorRecordDir: join(dir, RECORD_DIR),
+            mirrorFilesDir: join(dir, "files"),
+          }, 12_000);
+          lastStatus = res.status;
+          if (res.status === 410) {
+            this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, expectedEpoch);
+            return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+          }
+          // Re-verify binding + lease + terminal session + pairing AFTER network await before handing back ANY reply (#6093, #6096)!
+          const live = this.bindings.get(bindingKey);
+          if (!live || live.leaseEpoch !== expectedEpoch) {
+            return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+          }
+          if (!this.verifyTerminalIdentity(live)) {
+            return { status: 403, ok: false, opId, error: "terminal_session_changed" };
+          }
+          if (!this.activeHostPeer(live)) {
+            return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
+          }
+          if (res.status === 409 || res.status === 403 || res.status === 400) {
+            if (pendingReadSlot && (res.status === 409 || res.status === 400)) this.clearPendingRead(pendingReadSlot, opId);
+            return { status: res.status, ok: false, opId, error: typeof res.body.error === "string" ? res.body.error : `rpc_error_${res.status}` };
+          }
+          if (res.status === 200 && res.body.ok === true && res.body.opId === opId && res.body.answer && typeof (res.body.answer as KitAnswer).text === "string") {
+            const respCleared = typeof res.body.clearedSeq === "number" ? res.body.clearedSeq : startCleared;
+            const respDeleteRev = typeof res.body.deleteRev === "number" ? res.body.deleteRev : startDeleteRev;
+            const respRedacted = res.body.redacted === true;
+            if (!respRedacted && live.clearedSeq > respCleared) {
+              if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
+              return { status: 409, ok: false, opId, error: "stale_room_cleared" };
+            }
+            // Reject stale `room_read` reply if B already learned of a single-message deletion after A computed it (#6103)!
+            if (tool === "room_read" && !respRedacted && (live.deleteRev ?? 0) > respDeleteRev) {
+              if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
+              return { status: 409, ok: false, opId, error: "stale_room_deleted" };
+            }
+            live.lastLeaseVerifiedAt = this.now();
+            if (typeof res.body.contentRev === "number" && res.body.contentRev > live.contentRev) {
+              live.contentRev = res.body.contentRev;
+            }
+            if (respDeleteRev > (live.deleteRev ?? 0)) {
+              live.deleteRev = respDeleteRev;
+            }
+            if (respCleared > live.clearedSeq) {
+              this.advanceClearedSeq(live, respCleared);
+            }
+            this.saveBindings();
             if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
-            return { status: 409, ok: false, opId, error: "stale_room_cleared" };
+            return { status: 200, ok: true, opId, answer: res.body.answer as KitAnswer };
           }
-          live.lastLeaseVerifiedAt = this.now();
-          if (typeof res.body.contentRev === "number" && res.body.contentRev > live.contentRev) {
-            live.contentRev = res.body.contentRev;
-          }
-          if (respCleared > live.clearedSeq) {
-            this.advanceClearedSeq(live, respCleared);
-          }
-          this.saveBindings();
-          if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
-          return { status: 200, ok: true, opId, answer: res.body.answer as KitAnswer };
+          lastError = "invalid_rpc_response";
+        } catch (err) {
+          lastError = (err as Error).message || "network_error";
         }
-        lastError = "invalid_rpc_response";
-      } catch (err) {
-        lastError = (err as Error).message || "network_error";
       }
+      return { status: lastStatus, ok: false, opId, error: lastError };
+    } finally {
+      if (trackedUnreadOpId) this.inFlightUnreadOps.delete(trackedUnreadOpId);
     }
-    return { status: lastStatus, ok: false, opId, error: lastError };
   }
 
   private async uploadWithRetry(peer: Peer, binding: RemoteBinding, uploadId: string, name: string, bytes: Buffer, maxAttempts: number): Promise<{ readonly ok: boolean; readonly status: number; readonly error?: string }> {

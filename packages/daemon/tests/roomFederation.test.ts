@@ -1553,5 +1553,124 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       expect(a2.answer?.text ?? "").toContain("pageTwo6101");
       m.hostA.close();
     }
+
+    // 9. Single delete known at B before outstanding `room_read { seq }` returns (#6103 ②)
+    {
+      const { m, id, enroll, say, key } = lab();
+      await enroll();
+      const item = say("removed6103");
+      const entered = barrier(), release = barrier(), orig = m.transportB.json;
+      m.transportB.json = async (...a) => {
+        const r = await orig(...a);
+        if (a[2].endsWith("/rpc")) { entered.go(); await release.wait; }
+        return r;
+      };
+      const read = m.peerB.callRpc(key(), "room_read", { seq: item.seq }); await entered.wait;
+      m.a.store.deleteMessage(id, item.seq); await m.peerB.reconcileAllHosts();
+      release.go();
+      expect((await read).answer?.text ?? "").not.toContain("removed6103");
+      m.hostA.close();
+    }
+
+    // 10. Late pre-clear answer must not erase newer post-clear pending read or deadlock (#6103 ③, #6107)
+    {
+      const { m, id, enroll, say, key } = lab();
+      await enroll(); say("old6103");
+      const entered = barrier(), release = barrier(), orig = m.transportB.json;
+      let rpc = 0;
+      m.transportB.json = async (...a) => {
+        const r = await orig(...a);
+        if (a[2].endsWith("/rpc")) {
+          if (++rpc === 1) { entered.go(); await release.wait; }
+          else throw new Error("drop newer response");
+        }
+        return r;
+      };
+      const older = m.peerB.callRpc(key(), "room_read", {}, { retries: 0 }); await entered.wait;
+      m.a.store.clearMessages(id); await m.peerB.reconcileAllHosts();
+      say("afterClear6103");
+      const lost = await m.peerB.callRpc(key(), "room_read", {}, { retries: 0 });
+      expect(lost.ok).toBe(false);
+      release.go();
+      expect((await older).answer?.text ?? "").not.toContain("old6103");
+      m.transportB.json = orig; m.restartPeer();
+      const next = await m.peerB.callRpc(key(), "room_read", {});
+      expect(next.answer?.text).toContain("afterClear6103");
+      m.hostA.close();
+    }
+
+    // 11. Unread replay with `{ room: "<host>/<id>" }` selector hashes identically and never returns 409 (#6104 ④)
+    {
+      const { m, id, enroll, say, key } = lab();
+      await enroll(); say("selector6104");
+      const orig = m.transportB.json;
+      m.transportB.json = async (...a) => {
+        const r = await orig(...a);
+        if (a[2].endsWith("/rpc") && r.status === 200) throw new Error("lost");
+        return r;
+      };
+      expect((await m.peerB.callRpc(key(), "room_read", {}, { retries: 0 })).ok).toBe(false);
+      m.transportB.json = orig; m.restartPeer();
+      const r1 = await m.peerB.callRpc(key(), "room_read", { room: `${m.pair.peerAOnB.id}/${id}` });
+      expect(r1.ok).toBe(true);
+      expect(r1.answer?.text).toContain("selector6104");
+      m.hostA.close();
+    }
+
+    // 12. Delayed stale `/lease` response older than B's known deletion does not authorize delivery (#6103 ①)
+    {
+      const { m, id, enroll, key, dispatch } = lab();
+      await enroll();
+      const file = m.a.store.putFile(id, "note.txt", Buffer.from("body6103"));
+      const item = m.a.store.post(id, { from: "you", text: "@worker canceled6103", files: [file.path] });
+      await dispatch();
+      const orig = m.transportB.json, bytes = m.transportB.bytes;
+      let delayed = false;
+      m.transportB.bytes = async (...a) => {
+        const r = await bytes(...a);
+        if (a[2].includes("scope=attachment")) {
+          m.a.store.post(id, { from: "you", text: "unrelated new rev" });
+          await m.peerB.reconcileAllHosts();
+        }
+        return r;
+      };
+      m.transportB.json = async (...a) => {
+        const r = await orig(...a);
+        if (!delayed && a[2].includes("/lease?")) {
+          delayed = true;
+          m.a.store.deleteMessage(id, item.seq);
+          await m.peerB.reconcileAllHosts();
+        }
+        return r;
+      };
+      await m.peerB.pumpInbox(key());
+      expect(delayed).toBe(true);
+      await m.peerB.pumpInbox(key());
+      expect(m.b.deliveredPrompts.some((p) => p.text.includes("canceled6103"))).toBe(false);
+      m.hostA.close();
+    }
+
+    // 13. Out-of-order delayed idle heartbeat must NEVER overwrite a newer exited heartbeat (#6107)
+    {
+      const { m, enroll } = lab();
+      const seat = await enroll();
+      const entered = barrier(), release = barrier(), orig = m.transportB.json;
+      let held = false;
+      m.transportB.json = async (...a) => {
+        if (!held && a[2].endsWith("/reconcile")) {
+          held = true;
+          entered.go();
+          await release.wait;
+        }
+        return orig(...a);
+      };
+      const staleIdle = m.peerB.reconcileAllHosts(); await entered.wait;
+      m.b.terminalAlive.set("one", { state: "exited", sessionId: "first" });
+      await m.peerB.reconcileAllHosts();
+      expect(m.hostA.remoteLiveState(seat)).toBe("exited");
+      release.go(); await staleIdle;
+      expect(m.hostA.remoteLiveState(seat)).toBe("exited");
+      m.hostA.close();
+    }
   });
 });
