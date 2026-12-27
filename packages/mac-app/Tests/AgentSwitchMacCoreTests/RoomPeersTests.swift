@@ -91,10 +91,14 @@ final class RoomPeersTests: XCTestCase {
         XCTAssertEqual(peers.map(\.id), ["p1"])
         XCTAssertEqual(peers.first?.terminals.map(\.id), ["t1"])
 
-        // Older daemon without /rooms/peers returns 404 -> silently treated as [].
+        // Older or restricted daemon without /rooms/peers returns 404 / 403 -> silently treated as [].
         let old = StubTransport { _ in (404, #"{"error":"Not Found"}"#) }
         let empty = try await DaemonClient(port: 1, transport: old).roomPeers()
         XCTAssertEqual(empty, [])
+
+        let denied = StubTransport { _ in (403, #"{"error":"Forbidden"}"#) }
+        let emptyForbidden = try await DaemonClient(port: 1, transport: denied).roomPeers()
+        XCTAssertEqual(emptyForbidden, [])
 
         // Server error still throws.
         let broken = StubTransport { _ in (500, #"{"error":"boom"}"#) }

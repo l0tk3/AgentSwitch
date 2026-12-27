@@ -1765,14 +1765,14 @@ public extension DaemonClient {
     func deleteRoom(_ id: String) async throws { _ = try await call("DELETE", "/rooms/\(DaemonClient.segment(id))", timeout: 10) }
 
     /// Mutually-paired peer nodes and their running terminals (`GET /rooms/peers`, `#6064`).
-    /// Silently returns `[]` on older daemons that do not expose this route (404 / notSupported).
+    /// Silently returns `[]` on older or restricted daemons that do not expose this route (403 / 404 / notSupported).
     func roomPeers() async throws -> [RoomPeer] {
         struct Reply: Decodable { let peers: [RoomPeer] }
         do {
             return try decode(Reply.self, try await call("GET", "/rooms/peers", timeout: 15)).peers
         } catch DaemonError.notSupported(_) {
             return []
-        } catch DaemonError.http(status: 404, _) {
+        } catch DaemonError.http(status: 403, _), DaemonError.http(status: 404, _) {
             return []
         }
     }

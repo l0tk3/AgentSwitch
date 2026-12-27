@@ -202,6 +202,25 @@ final class RoomsCrossNodeTests: XCTestCase {
             XCTAssertGreaterThan(remoteSize.height, 180)
             XCTAssertLessThan(remoteSize.height, localSize.height, "Remote seat card should hide the Admin toggle row in \(look)")
         }
+
+        // Remote seat with `card == nil` still renders a taller card (with fallback `Node` row) than a cardless local seat.
+        let cardlessRemoteJSON = #"""
+        {"handle":"mini-codex","kind":"session","terminal":"t-r2","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"offline","from":"Mac mini","kit":true,"card":null}
+        """#
+        let cardlessRemote = try JSONDecoder().decode(RoomSeat.self, from: Data(cardlessRemoteJSON.utf8))
+        XCTAssertNil(cardlessRemote.card)
+        XCTAssertEqual(cardlessRemote.remoteNodeName, "Mac mini")
+        let cardlessHost = NSHostingView(rootView: RoomMemberCard(
+            seat: cardlessRemote,
+            home: "/Users/you",
+            setCanAdd: { _ in },
+            setMuted: { _ in },
+            resume: {},
+            mention: {},
+            kick: {}
+        ).environment(\.interfaceLook, .classic))
+        XCTAssertGreaterThan(cardlessHost.fittingSize.width, 280)
+        XCTAssertGreaterThan(cardlessHost.fittingSize.height, 120)
     }
 
     // MARK: - Real Component UI Rendering & Visual Verification

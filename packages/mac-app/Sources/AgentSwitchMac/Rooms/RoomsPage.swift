@@ -2390,7 +2390,7 @@ struct RoomSheet: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 PartLabel("Running Sessions · \(peer.name)")
                 Spacer(minLength: 4)
-                Text("远端成员不可设为管理员")
+                Text("Remote members cannot be admins")
                     .font(.system(size: 11))
                     .foregroundStyle(Look.faint)
             }

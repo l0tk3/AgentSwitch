@@ -1154,9 +1154,11 @@ struct RoomMemberCard: View {
                         line("Effort", effortDisplay)
                     }
                     line("Profile", card.profile ?? "Default")
-                    line("Node", card.node ?? "This Node")
+                    line("Node", card.node ?? seat.remoteNodeName ?? "This Node")
                     line("Folder", DisplayPath.short(card.cwd, home: home), mono: true)
                     if let mode = card.mode { line("Mode", ClassicWords.word(mode, in: look)) }
+                } else if let node = seat.remoteNodeName {
+                    line("Node", node)
                 }
                 if let state = seat.state {
                     // At rest yet a message cannot be typed in (lead #2988): why, after the word, in amber while it is
