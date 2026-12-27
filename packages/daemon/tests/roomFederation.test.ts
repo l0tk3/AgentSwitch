@@ -1891,6 +1891,16 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
 
     const okFile = join(workDir, "ok-upload.txt");
     writeFileSync(okFile, "hello6135");
+    // Missing 2nd file MUST fail upfront with ZERO orphan uploads of the 1st valid file (#6137)
+    let uploadCalls = 0;
+    const origBytes = m.transportB.bytes;
+    m.transportB.bytes = async (...a) => { if (a[2].includes("/upload?")) uploadCalls++; return origBytes(...a); };
+    const missSecond = await m.peerB.callRpc(key, "room_post", { text: "miss2", files: [okFile, join(workDir, "missing2.txt")] });
+    expect(missSecond.ok).toBe(false);
+    expect(missSecond.status).toBe(404);
+    expect(uploadCalls).toBe(0);
+    m.transportB.bytes = origBytes;
+
     const trimmed = await m.peerB.callRpc(key, "room_post", { text: "trimmed", files: [`  ${okFile}  `] });
     expect(trimmed.ok).toBe(true);
     expect(m.a.store.messages(id).some((msg) => msg.text === "trimmed" && (msg.files?.length ?? 0) === 1)).toBe(true);
@@ -1924,10 +1934,10 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     const savedSeat = m.a.store.get(id).seats.find((s) => s.member === seat.member)!;
     expect(m.a.store.avatarOf(savedSeat)?.classic?.emoji).toBe("🦊");
 
-    // 3. DELETE /rooms/:id proactively sends `unbind` AND dissolved room returns 410 across all federation routes
+    // 3. DELETE /rooms/:id proactively sends `unbind` (non-blocking) AND dissolved room returns 410 across all federation routes
     const delRes = await app.request(`/rooms/${id}`, { method: "DELETE" });
     expect(delRes.status).toBe(200);
-    expect(m.peerB.listBindings()).toHaveLength(0);
+    await expect.poll(() => m.peerB.listBindings().length).toBe(0);
 
     // Verify all 6+ federation routes return 410 (never 404) for the dissolved room
     const ep = seat.remote.leaseEpoch;

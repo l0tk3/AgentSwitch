@@ -2157,7 +2157,8 @@ export class FederationPeer {
     const maxAttempts = Math.max(1, (opts.retries ?? 2) + 1);
 
     try {
-      // If `room_post` attaches local files on B, validate & upload them first to get lease-bound `uploadIds`.
+      // If `room_post` attaches local files on B, validate & read ALL files upfront (Pass 1) BEFORE uploading ANY
+      // file (Pass 2) so a missing/invalid 2nd file never leaves an orphan uploaded blob on Host A (#6135, #6137)!
       const uploadIds: string[] = [];
       if (tool === "room_post" && Array.isArray(args.files) && args.files.length > 0) {
         const localFiles = args.files
@@ -2169,15 +2170,8 @@ export class FederationPeer {
           return { status: 400, ok: false, opId, error: "too_many_files", answer: { text: `Too many files attached (max ${MAX_FILES}).`, isError: true } };
         }
         const roomMirror = this.mirrorDir(binding.hostNodeId, binding.roomId);
-        for (let i = 0; i < localFiles.length; i++) {
-          // Re-verify binding, session identity, and mutual pairing before EVERY file upload (#6098)!
-          if (i > 0) {
-            const liveUp = this.bindings.get(bindingKey);
-            if (!liveUp || liveUp.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
-            if (!this.verifyTerminalIdentity(liveUp)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
-            if (!this.activeHostPeer(liveUp)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
-          }
-          const localPath = localFiles[i]!;
+        const prepared: { readonly name: string; readonly bytes: Buffer }[] = [];
+        for (const localPath of localFiles) {
           // Security (#6135): require clean absolute paths (never read relative to daemon CWD or accept NUL/CR/LF).
           if (!localPath.startsWith("/") || /[\0\r\n]/.test(localPath)) {
             return { status: 400, ok: false, opId, error: "invalid_local_file", answer: { text: "Attached file path must be an absolute path.", isError: true } };
@@ -2203,8 +2197,19 @@ export class FederationPeer {
           } catch {
             return { status: 400, ok: false, opId, error: "local_file_unreadable", answer: { text: `Cannot read attached file: ${basename(localPath) || localPath}`, isError: true } };
           }
-          const uploadId = `u-${sha256Hex(`${opId}:${i}:${sha256Hex(bytes)}`).slice(0, 20)}`;
-          const upRes = await this.uploadWithRetry(hostPeer, binding, uploadId, basename(localPath), bytes, maxAttempts);
+          prepared.push({ name: basename(localPath), bytes });
+        }
+        for (let i = 0; i < prepared.length; i++) {
+          // Re-verify binding, session identity, and mutual pairing before EVERY file upload (#6098)!
+          if (i > 0) {
+            const liveUp = this.bindings.get(bindingKey);
+            if (!liveUp || liveUp.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+            if (!this.verifyTerminalIdentity(liveUp)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
+            if (!this.activeHostPeer(liveUp)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
+          }
+          const item = prepared[i]!;
+          const uploadId = `u-${sha256Hex(`${opId}:${i}:${sha256Hex(item.bytes)}`).slice(0, 20)}`;
+          const upRes = await this.uploadWithRetry(hostPeer, binding, uploadId, item.name, item.bytes, maxAttempts);
           if (!upRes.ok) return { status: upRes.status, ok: false, opId, error: upRes.error ?? "upload_failed" };
           uploadIds.push(uploadId);
         }

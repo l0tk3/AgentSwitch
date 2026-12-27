@@ -879,7 +879,8 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         { deleteSessions, ...(org?.deleteSession ? { deleteSession: (a, s) => org.deleteSession!(a, s) } : {}) },
       );
       if (remoteSeats.length > 0 && deps.roomFederation) {
-        await deps.roomFederation.host.notifyRoomDissolved(remoteSeats);
+        // Fire-and-forget so a slow/offline peer never blocks local room dissolution (#6137); peers also converge via 410/reconcile!
+        void deps.roomFederation.host.notifyRoomDissolved(remoteSeats);
       }
       // Its own password book goes with it (user #416).
       deps.passwords?.dropRoom(id);
