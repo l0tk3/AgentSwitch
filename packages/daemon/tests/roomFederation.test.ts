@@ -1809,5 +1809,23 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       expect(m.hostA.remoteLiveState(seat)).toBe("exited");
       m.hostA.close();
     }
+
+    // 21. Faster concurrent bind for another seat must NOT leave first seat offline (#6126)
+    {
+      const { m, id, enroll } = lab();
+      const entered = barrier(), release = barrier(), orig = m.transportA.json;
+      m.transportA.json = async (...a) => {
+        const r = await orig(...a);
+        if (a[2].endsWith("/bind") && (a[3] as { terminal: string }).terminal === "one") { entered.go(); await release.wait; }
+        return r;
+      };
+      const firstBind = enroll(); await entered.wait;
+      m.b.terminalAlive.set("two", { state: "idle", sessionId: "second" });
+      const second = await m.hostA.seatRemoteMember(id, { nodeId: m.pair.peerBOnA.id, terminal: "two", was: { agent: "codex", name: "other", cwd: m.b.home, model: null, profile: null } });
+      release.go();
+      const first = await firstBind;
+      expect([m.hostA.remoteLiveState(first), m.hostA.remoteLiveState(second)]).toEqual(["idle", "idle"]);
+      m.hostA.close();
+    }
   });
 });

@@ -164,6 +164,7 @@ export type RemoteSeatLiveCacheEntry = {
   readonly state: SeatLive["state"];
   readonly updatedAt: number;
   readonly uncertainDeliveryId?: string;
+  readonly hbSeq?: number;
 };
 
 // ============================================================================
@@ -230,10 +231,17 @@ export class FederationHost {
   }
 
   /** Records live state reported by peer B (e.g. via heartbeat or RPC piggyback) and wakes delivery if idle. */
-  noteRemoteState(peer: Peer, member: string, leaseEpoch: number, state: SeatLive["state"], uncertainDeliveryId?: string): void {
+  noteRemoteState(peer: Peer, member: string, leaseEpoch: number, state: SeatLive["state"], uncertainDeliveryId?: string, hbSeq?: number): void {
     this.resetBackoff(peer.fingerprint);
     const key = this.seatKey("", member, leaseEpoch);
-    this.liveCache.set(key, { state, updatedAt: this.now(), ...(uncertainDeliveryId ? { uncertainDeliveryId } : {}) });
+    const prev = this.liveCache.get(key);
+    const nextHb = hbSeq !== undefined && hbSeq > 0 ? Math.max(prev?.hbSeq ?? 0, hbSeq) : prev?.hbSeq;
+    this.liveCache.set(key, {
+      state,
+      updatedAt: this.now(),
+      ...(uncertainDeliveryId ? { uncertainDeliveryId } : {}),
+      ...(nextHb !== undefined ? { hbSeq: nextHb } : {}),
+    });
     if (state === "idle") this.scheduleAll();
   }
 
@@ -302,9 +310,11 @@ export class FederationHost {
       const prevHb = this.lastHbSeq.get(peer.fingerprint) ?? 0;
       const bindHbSeq = typeof res.body.hbSeq === "number" && Number.isSafeInteger(res.body.hbSeq) && res.body.hbSeq > 0 ? res.body.hbSeq : 0;
       if (bindHbSeq > prevHb) this.lastHbSeq.set(peer.fingerprint, bindHbSeq);
-      // Do NOT overwrite a fresher state (e.g. `"exited"`) already reported by a newer heartbeat (`prevHb > bindHbSeq`; #6119)!
-      if (bindHbSeq === 0 || bindHbSeq >= prevHb) {
-        this.noteRemoteState(peer, seat.member, seat.remote.leaseEpoch, "idle");
+      // Only skip initializing `"idle"` when THIS EXACT `(member, leaseEpoch)` already has a strictly newer heartbeat
+      // (`prevEntry.hbSeq > bindHbSeq`), so a faster concurrent bind for ANOTHER seat never leaves this seat `offline` (#6119, #6126)!
+      const prevEntry = this.liveCache.get(this.seatKey("", seat.member, seat.remote.leaseEpoch));
+      if (bindHbSeq === 0 || (prevEntry?.hbSeq ?? 0) <= bindHbSeq) {
+        this.noteRemoteState(peer, seat.member, seat.remote.leaseEpoch, "idle", undefined, bindHbSeq || undefined);
       }
       this.o.changed?.(roomId);
       return seat;
@@ -807,6 +817,7 @@ export class FederationHost {
     const reportedMaxEpoch = new Map<string, number>();
     let hasReported = false;
     let applyHeartbeat = true;
+    let incomingHbSeq = 0;
     if (Array.isArray(reportedInput)) {
       hasReported = true;
       for (const raw of reportedInput) {
@@ -823,6 +834,7 @@ export class FederationHost {
       hasReported = true;
       const hbSeq = (reportedInput as Record<string, unknown>).hbSeq;
       if (typeof hbSeq === "number" && Number.isSafeInteger(hbSeq) && hbSeq > 0) {
+        incomingHbSeq = hbSeq;
         const prevHb = this.lastHbSeq.get(peer.fingerprint) ?? 0;
         if (hbSeq < prevHb) applyHeartbeat = false;
         else this.lastHbSeq.set(peer.fingerprint, hbSeq);
@@ -855,10 +867,12 @@ export class FederationHost {
             } else {
               nextState = prev && prev.state !== "offline" ? prev.state : "idle";
             }
+            const nextHb = incomingHbSeq > 0 ? Math.max(prev?.hbSeq ?? 0, incomingHbSeq) : prev?.hbSeq;
             this.liveCache.set(cacheKey, {
               state: nextState,
               updatedAt: now,
               ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
+              ...(nextHb !== undefined ? { hbSeq: nextHb } : {}),
             });
           }
         }
