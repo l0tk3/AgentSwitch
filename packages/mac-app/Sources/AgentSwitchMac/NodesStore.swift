@@ -34,6 +34,12 @@ final class NodesStore {
         await refresh(model)
     }
 
+    /// Periodic poll while Settings › Nodes is on screen: refreshes both outbound nodes and inbound devices quietly (`#6209`).
+    func pollWatched(_ model: AppModel, now: Date = Date()) async {
+        await refreshIfDue(model, now: now)
+        await model.refreshDevices(quiet: true)
+    }
+
     func refresh(_ model: AppModel) async {
         guard model.daemonReady else { return }
         asked = Date()
@@ -95,24 +101,41 @@ final class NodesStore {
     }
 
     /// This Mac stops using a node (it is told); `both`: it stops using this Mac as well.
-    func stopUsing(_ node: NodeStatus, both: Bool, _ model: AppModel) async {
+    /// Treats HTTP 404 idempotently (stale/already-removed row) so local state cleans up and refreshes without error (`#6209`).
+    func stopUsing(_ node: NodeStatus, both: Bool, inbound: Device? = nil, _ model: AppModel) async {
         busy = true
         defer { busy = false }
         do {
             try await model.client.removeNode(id: node.id, both: both)
             // What the window remembered of its pages goes with it.
             NativeTerminalsPage.forget(node: node.id)
+        } catch DaemonError.http(status: 404, _) {
+            NativeTerminalsPage.forget(node: node.id)
+            if both, let inbound {
+                do {
+                    try await model.client.revokeDevice(id: inbound.id)
+                } catch DaemonError.http(status: 404, _) {
+                    // Inbound device already revoked.
+                } catch {
+                    model.errorMessage = error.localizedDescription
+                }
+            }
         } catch { model.errorMessage = error.localizedDescription }
         await refresh(model)
-        await model.refreshDevices()
+        await model.refreshDevices(quiet: true)
     }
 
     /// A node or a phone stops using this Mac: its device here is revoked.
+    /// Treats HTTP 404 idempotently so ghost rows refresh cleanly without surfacing a stale 404 (`#6209`).
     func revoke(_ device: Device, _ model: AppModel) async {
         busy = true
         defer { busy = false }
-        do { try await model.client.revokeDevice(id: device.id) } catch { model.errorMessage = error.localizedDescription }
-        await model.refreshDevices()
+        do {
+            try await model.client.revokeDevice(id: device.id)
+        } catch DaemonError.http(status: 404, _) {
+            // Already revoked on the daemon.
+        } catch { model.errorMessage = error.localizedDescription }
+        await model.refreshDevices(quiet: true)
         await refresh(model)
     }
 

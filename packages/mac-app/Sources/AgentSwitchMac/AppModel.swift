@@ -674,16 +674,17 @@ final class AppModel {
         }
     }
 
-    func refreshDevices() async {
+    func refreshDevices(quiet: Bool = false) async {
         guard daemonReady else { return }
         do {
-            devices = try await client.devices()
+            let fresh = try await client.devices()
+            if fresh != devices { devices = fresh }
             devicesKnown = true
         } catch DaemonError.notSupported {
-            devices = []
+            if !devices.isEmpty { devices = [] }
             devicesKnown = true
         } catch {
-            errorMessage = error.localizedDescription
+            if !quiet { errorMessage = error.localizedDescription }
         }
     }
 
@@ -787,6 +788,12 @@ final class AppModel {
     }
 
     #if DEBUG
+    /// Injects a fake HTTP transport for unit tests without touching the real daemon.
+    func stageTransportForTests(_ transport: HTTPTransport, ready: Bool = true) {
+        demoTransport = transport
+        daemonReady = ready
+    }
+
     /// `-designPreview`: this Mac with other nodes paired (docs/mesh-v0.md), after `loadDemo()`.
     func loadDemoNodes() {
         demoBackend?.set(nodes: true)

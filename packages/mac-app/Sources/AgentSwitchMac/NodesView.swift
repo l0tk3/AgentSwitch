@@ -65,8 +65,12 @@ struct NodesView: View {
             defer { store.watched -= 1 }
             await reload()
             await store.loadMesh(model)
-            // The rows follow the nodes while the page is up (the service's poll asks; this keeps it asking often).
-            while !Task.isCancelled { try? await Task.sleep(for: .seconds(3)); await store.refreshIfDue(model) }
+            // The rows follow both outbound nodes and inbound devices while the page is up (`#6209`).
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { break }
+                await store.pollWatched(model)
+            }
         }
         .sheet(isPresented: $linking) { PairWithLinkSheet().environment(model) }
         .confirmationDialog("移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { row in
@@ -100,7 +104,11 @@ struct NodesView: View {
     }
 
     private func remove(_ row: NodeRow) async {
-        if let node = row.node { await store.stopUsing(node, both: true, model) } else if let device = row.device { await store.revoke(device, model) }
+        if let node = row.node {
+            await store.stopUsing(node, both: true, inbound: row.device, model)
+        } else if let device = row.device {
+            await store.revoke(device, model)
+        }
     }
 }
 
