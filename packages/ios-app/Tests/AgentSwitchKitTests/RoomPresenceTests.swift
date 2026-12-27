@@ -370,4 +370,123 @@ final class RoomPresenceTests: XCTestCase {
         XCTAssertEqual(word(try room("idle", #""""#, "sent")), "Sent")
         XCTAssertEqual(word(try room("idle", #""输入框里有字""#, "delivered")), "Delivered")
     }
+
+    /// `#6229`: multi-room `elsewhere` guard suppresses active `waiting`/`busy`/`failed`/`compacting` while preserving `idle` `sayBlocked`.
+    func testElsewhereSuppressesWaitingBusyFailedAndPreservesIdleSayBlocked() throws {
+        let waitingElsewhere = try seat(#"{"handle":"a","kind":"session","terminal":"t1","state":"waiting","elsewhere":true,"sayBlocked":"屏幕上有选项列表","failed":{"at":1,"line":"502"}}"#)
+        XCTAssertTrue(waitingElsewhere.busyElsewhere)
+        XCTAssertEqual(waitingElsewhere.dot, .held, "must not show amber waiting dot when elsewhere")
+        XCTAssertEqual(waitingElsewhere.mark, .held, "must not show amber mark when elsewhere")
+        XCTAssertNil(waitingElsewhere.waitingSays)
+        XCTAssertNil(waitingElsewhere.blockedSays, "waiting sayBlocked suppressed when elsewhere")
+        XCTAssertNil(waitingElsewhere.roomFailedLine)
+        XCTAssertEqual(waitingElsewhere.statusWord(in: .classic), "在别的群忙")
+        XCTAssertEqual(waitingElsewhere.statusWord(in: .pixel), "在别的群忙")
+
+        let busyElsewhere = try seat(#"{"handle":"b","kind":"session","terminal":"t2","state":"busy","elsewhere":true,"compacting":true,"retrying":{"attempt":1}}"#)
+        XCTAssertTrue(busyElsewhere.busyElsewhere)
+        XCTAssertFalse(busyElsewhere.answering)
+        XCTAssertFalse(busyElsewhere.roomCompacting)
+        XCTAssertEqual(busyElsewhere.dot, .held, "must not show spinner when elsewhere")
+        XCTAssertEqual(busyElsewhere.mark, .held)
+        XCTAssertEqual(busyElsewhere.statusWord(in: .classic), "在别的群忙")
+
+        // Title bar counts must NOT count elsewhere waiting/busy seats in "N 个等你" / "N 个工作中".
+        let idle = try seat(#"{"handle":"c","kind":"session","terminal":"t3","state":"idle"}"#)
+        XCTAssertEqual(RoomTitleMembers.word([waitingElsewhere, busyElsewhere, idle]), "3 位成员")
+        XCTAssertEqual(RoomTitleMembers.words([waitingElsewhere, busyElsewhere, idle]), "3 位成员")
+
+        // Preserves `idle` `sayBlocked` even when `elsewhere == true` (Daemon #6229).
+        let idleBlockedElsewhere = try seat(#"{"handle":"d","kind":"session","terminal":"t4","state":"idle","elsewhere":true,"sayBlocked":"输入框里有字"}"#)
+        XCTAssertFalse(idleBlockedElsewhere.busyElsewhere)
+        XCTAssertTrue(idleBlockedElsewhere.sayHeld)
+        XCTAssertEqual(idleBlockedElsewhere.mark, .amber)
+        XCTAssertEqual(idleBlockedElsewhere.blockedSays, "打不进去：输入框里有字")
+        XCTAssertEqual(idleBlockedElsewhere.statusWord(in: .classic), "Ready")
+        XCTAssertEqual(idleBlockedElsewhere.statusWord(in: .pixel), "Idle")
+    }
+
+    /// `#6229`: `RetryLedger.settle` guards local keys with `!$0.isRemote` and isolates remote keys by peer node.
+    func testRetryLedgerSettleDoesNotCollideLocalAndRemoteTerminalIds() throws {
+        var ledger = RetryLedger()
+        let localKey = RetryLedger.Key(mac: "mac-a", failure: RoomTurn.Failure(terminal: "t1", session: "s1", at: 10))
+        let remoteKey = RetryLedger.Key(mac: "mac-a", failure: RoomTurn.Failure(terminal: "t1", session: "s1", at: 10), node: "peer-b")
+        XCTAssertTrue(ledger.begin(localKey))
+        XCTAssertTrue(ledger.begin(remoteKey))
+        let t0 = ContinuousClock.now
+        let ended = t0.advanced(by: .seconds(2))
+        let later = ended.advanced(by: .seconds(1))
+        ledger.end(localKey, .unsure, at: ended)
+        ledger.end(remoteKey, .unsure, at: ended)
+
+        // Room with only a remote seat sharing terminal id "t1" (no failure) must NOT settle localKey,
+        // and MUST settle remoteKey.
+        let remoteCleared = try seat(#"{"handle":"rem","kind":"session","terminal":"t1","from":"studio-mini","nodeId":"peer-b","state":"idle"}"#)
+        XCTAssertTrue(remoteCleared.isRemote)
+        ledger.settle(mac: "mac-a", seats: [remoteCleared], askedAt: later)
+        XCTAssertEqual(ledger.state(localKey), .unsure, "remote seat with same terminal ID must not settle local retry")
+        XCTAssertNil(ledger.state(remoteKey), "matching remote seat clearing failure settles remote retry")
+
+        // Re-add remoteKey and verify a local seat sharing terminal id "t1" settles localKey but NOT remoteKey.
+        XCTAssertTrue(ledger.begin(remoteKey))
+        ledger.end(remoteKey, .sent, at: ended)
+        let localCleared = try seat(#"{"handle":"loc","kind":"session","terminal":"t1","state":"idle"}"#)
+        XCTAssertFalse(localCleared.isRemote)
+        ledger.settle(mac: "mac-a", seats: [localCleared], askedAt: later)
+        XCTAssertNil(ledger.state(localKey), "local seat settles local retry")
+        XCTAssertEqual(ledger.state(remoteKey), .sent, "local seat must not settle remote retry")
+    }
+
+    /// `#6229`: remote seat Thinking (`terminal` + `record` with ETag/`304`) & Retry proxy routes.
+    func testRemoteSeatTurnAndRetryProxyRoutes() async throws {
+        let transport = FakeTransport { req, _ in
+            let method = req.httpMethod ?? ""
+            let path = req.url?.path ?? ""
+            if method == "GET", path == "/rooms/r1/seats/rem/terminal" {
+                return (json(["terminal": ["id": "rt-1", "harness": "codex", "cwd": "/srv/app", "mode": "auto", "name": "rem",
+                                           "customName": false, "status": "idle", "cols": 80, "rows": 24, "createdAt": 1,
+                                           "lastOutputAt": 2, "agentSessionId": "rs1", "forked": false, "permissions": []]]),
+                        httpResponse(req.url))
+            }
+            if method == "GET", path == "/rooms/r1/seats/rem/record" {
+                if req.value(forHTTPHeaderField: "If-None-Match") == "\"v1\"" {
+                    let res = HTTPURLResponse(url: req.url!, statusCode: 304, httpVersion: nil, headerFields: ["ETag": "\"v1\""])!
+                    return (Data(), res)
+                }
+                let res = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "\"v1\""])!
+                return (json(Self.page(req.url)), res)
+            }
+            if method == "POST", path == "/rooms/r1/seats/rem/retry" {
+                return (json(["ok": true]), httpResponse(req.url))
+            }
+            return (json(["error": "unexpected \(method) \(path)"]), httpResponse(req.url, status: 500))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4713, kind: .lan)), transport: transport, token: "tok")
+
+        // 1) Remote terminal
+        let term = try await api.remoteSeatTerminal("rem", in: "r1")
+        XCTAssertEqual(term.id, "rt-1")
+        XCTAssertEqual(term.agentSessionId, "rs1")
+
+        // 2) Remote turn with ETag -> 304 keeps previous turn without paginating again
+        let first = try await api.remoteLastTurn(handle: "rem", room: "r1", harness: "codex", session: "rs1", pageSize: 20)
+        XCTAssertEqual(first.turn.items.count, 46)
+        XCTAssertEqual(first.etag, "\"v1\"")
+        let callsAfterFirst = transport.requests.filter { $0.url?.path == "/rooms/r1/seats/rem/record" }.count
+
+        let second = try await api.remoteLastTurn(handle: "rem", room: "r1", harness: "codex", session: "rs1", previous: first.turn, etag: first.etag, pageSize: 20)
+        let recordReqs = transport.requests.filter { $0.url?.path == "/rooms/r1/seats/rem/record" }
+        XCTAssertEqual(recordReqs.last?.value(forHTTPHeaderField: "If-None-Match"), "\"v1\"")
+        XCTAssertEqual(second.turn, first.turn)
+        XCTAssertEqual(second.etag, "\"v1\"")
+        XCTAssertEqual(recordReqs.count, callsAfterFirst + 1, "304 reuses previous turn in a single request")
+
+        // 3) Remote retry posts to /rooms/:id/seats/:handle/retry
+        let retried = await api.retryRemoteFailedTurn("rem", in: "r1", failure: RoomTurn.Failure(terminal: "rt-1", session: "rs1", at: 42))
+        XCTAssertEqual(retried, .sent)
+        let retryReq = try XCTUnwrap(transport.requests.last)
+        XCTAssertEqual(retryReq.url?.path, "/rooms/r1/seats/rem/retry")
+        let retryBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(retryReq.httpBody)) as? NSDictionary)
+        XCTAssertEqual(retryBody, ["session": "rs1", "failedAt": 42])
+    }
 }

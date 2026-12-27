@@ -682,13 +682,9 @@ final class AppModel {
     }
 
     /// Where the Mac pushes (§2.8), what it told already: a question to the user, and a member waiting on them in a
-    /// terminal of its own (`GET /terminals` is its own; one on another node it does not push, lead #1542).
+    /// terminal of its own (`GET /terminals` is its own; one on another node it does not push, lead #1542, #6229).
     private func pushedByMac(_ item: RoomAttentionItem) -> Bool {
-        switch item.kind {
-        case .question: return true
-        case .permission, .trust, .asks: return item.terminal.map { id in terminals.terminals.contains { $0.id == id } } == true
-        default: return false
-        }
+        item.pushedByLocalMac(localTerminalIds: Set(terminals.terminals.map(\.id)))
     }
 
     /// The current Mac pushes this phone's notifications through its relay (its answer to `POST /push/register`).

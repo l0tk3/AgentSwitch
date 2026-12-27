@@ -105,6 +105,9 @@ public struct RoomRecallMiss: Sendable, Hashable {
 }
 private struct ResumedSeat: Decodable { let seat: RoomSeat }
 private struct TakeSeatBody: Encodable { let terminal: String }
+private struct RemoteSeatModelBody: Encodable { let model: String }
+private struct RemoteSeatEffortBody: Encodable { let effort: String }
+private struct RemoteSeatTerminalReply: Decodable { let terminal: TerminalInfo }
 private struct SayBody: Encodable { let text: String; let replyTo: Int?; let files: [String]?; let task: Int?; var topic: Int? = nil; var alsoRoom: Bool? = nil }
 /// A topic marked (the Mac's #568): only what changes is sent; opened again, `closed` goes as `null`.
 struct TopicMarkBody: Encodable {
@@ -336,6 +339,37 @@ extension AgentSwitchAPI {
     @discardableResult
     public func takeSeat(_ handle: String, terminal: String, in room: String) async throws -> RoomSeat {
         (try await post(["rooms", room, "seats", handle, "terminal"], body: TakeSeatBody(terminal: terminal)) as ResumedSeat).seat
+    }
+
+    /// Cross-node remote seat live terminal info via Host A proxy (`GET /rooms/:id/seats/:handle/terminal`, `#6229`).
+    public func remoteSeatTerminal(_ handle: String, in room: String) async throws -> TerminalInfo {
+        (try await get(["rooms", room, "seats", handle, "terminal"], alone: true) as RemoteSeatTerminalReply).terminal
+    }
+
+    /// Cross-node remote seat session record page via Host A proxy (`GET /rooms/:id/seats/:handle/record`, `#6229`).
+    /// Supports `If-None-Match` / `304` (`nil` when unchanged since `etag`).
+    public func remoteSeatRecord(_ handle: String, in room: String, limit: Int = RoomTurn.pageSize, before: Int64? = nil, etag: String? = nil) async throws -> (record: SessionRecord, etag: String?)? {
+        var query = [URLQueryItem(name: "limit", value: String(limit))]
+        if let before { query.append(URLQueryItem(name: "before", value: String(before))) }
+        guard let got: (folder: SessionRecord, etag: String?) = try await versioned(["rooms", room, "seats", handle, "record"], query: query, etag: etag, alone: true) else {
+            return nil
+        }
+        return (got.folder, got.etag)
+    }
+
+    /// Cross-node remote seat model & effort catalog via Host A proxy (`GET /rooms/:id/seats/:handle/models`, `#6229`).
+    public func remoteSeatModels(_ handle: String, in room: String) async throws -> RemoteSeatModels {
+        try await get(["rooms", room, "seats", handle, "models"], alone: true)
+    }
+
+    /// Switches a cross-node remote seat's active model via Host A proxy (`POST /rooms/:id/seats/:handle/model`, `#6229`).
+    public func setRemoteSeatModel(_ handle: String, in room: String, model: String) async throws {
+        let _: Done = try await send("POST", ["rooms", room, "seats", handle, "model"], body: RemoteSeatModelBody(model: model), timeout: 25)
+    }
+
+    /// Switches a cross-node remote seat's thinking/effort level via Host A proxy (`POST /rooms/:id/seats/:handle/effort`, `#6229`).
+    public func setRemoteSeatEffort(_ handle: String, in room: String, effort: String) async throws {
+        let _: Done = try await send("POST", ["rooms", room, "seats", handle, "effort"], body: RemoteSeatEffortBody(effort: effort), timeout: 25)
     }
 
     /// Everything in every room that waits on the user's hand (等你处理), newest first.

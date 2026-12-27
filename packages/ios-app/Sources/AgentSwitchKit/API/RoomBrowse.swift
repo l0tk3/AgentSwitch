@@ -61,6 +61,8 @@ public struct RoomAttentionItem: Decodable, Sendable, Hashable, Identifiable {
     public let kind: Kind
     public let handle: String?
     public let terminal: String?
+    /// Set when the waiting/asking/trust item belongs to a cross-node remote seat (`#6229`).
+    public let nodeId: String?
     public let task: Int?
     /// A stuck topic's number (user #837): it is opened on a tap.
     public private(set) var topic: Int?
@@ -75,14 +77,15 @@ public struct RoomAttentionItem: Decodable, Sendable, Hashable, Identifiable {
     public var id: String { "\(room)/\(kind.rawValue)/\(handle ?? "")/\(task ?? 0)/\(seq ?? 0)" }
     public var date: Date { Date(timeIntervalSince1970: TimeInterval(at) / 1000) }
 
-    private enum CodingKeys: String, CodingKey { case room, roomName, kind, handle, terminal, task, topic, seq, text, at }
+    private enum CodingKeys: String, CodingKey { case room, roomName, kind, handle, terminal, nodeId, task, topic, seq, text, at }
 
-    public init(room: String, roomName: String, kind: Kind, handle: String? = nil, terminal: String? = nil, task: Int? = nil, topic: Int? = nil, seq: Int? = nil, text: String = "", at: Int64 = 0) {
+    public init(room: String, roomName: String, kind: Kind, handle: String? = nil, terminal: String? = nil, nodeId: String? = nil, task: Int? = nil, topic: Int? = nil, seq: Int? = nil, text: String = "", at: Int64 = 0) {
         self.room = room
         self.roomName = roomName
         self.kind = kind
         self.handle = handle
         self.terminal = terminal
+        self.nodeId = nodeId
         self.task = task
         self.topic = topic
         self.seq = seq
@@ -97,11 +100,25 @@ public struct RoomAttentionItem: Decodable, Sendable, Hashable, Identifiable {
         kind = (try? c.decode(String.self, forKey: .kind)).flatMap(Kind.init(rawValue:)) ?? .other
         handle = (try? c.decodeIfPresent(String.self, forKey: .handle)).flatMap { $0 }
         terminal = (try? c.decodeIfPresent(String.self, forKey: .terminal)).flatMap { $0 }
+        nodeId = (try? c.decodeIfPresent(String.self, forKey: .nodeId)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
         task = (try? c.decodeIfPresent(Int.self, forKey: .task)).flatMap { $0 }
         topic = (try? c.decodeIfPresent(Int.self, forKey: .topic)).flatMap { $0 }
         seq = (try? c.decodeIfPresent(Int.self, forKey: .seq)).flatMap { $0 }
         text = (try? c.decode(String.self, forKey: .text)) ?? ""
         at = (try? c.decode(Int64.self, forKey: .at)) ?? 0
+    }
+
+    /// Whether Host A's push relay already sent an APNs push for this item (lead `#1542`, `#6229`):
+    /// questions are pushed by Host A; waiting/trust/asks are only pushed for local terminals (`nodeId == nil`),
+    /// never for cross-node remote seats (even if a remote terminal ID matches a local terminal ID).
+    public func pushedByLocalMac(localTerminalIds: Set<String>) -> Bool {
+        switch kind {
+        case .question: return true
+        case .permission, .trust, .asks:
+            guard nodeId == nil, let terminal else { return false }
+            return localTerminalIds.contains(terminal)
+        default: return false
+        }
     }
 
     /// It is a thing to do with the user's hands now (amber), not only to read.

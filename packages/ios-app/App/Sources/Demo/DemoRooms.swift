@@ -48,12 +48,13 @@ enum DemoRooms {
             """)
         }
         guard id == roomId else { return nil }
-        func seat(_ handle: String, _ rows: String, _ color: Int, _ state: String, agent: String, model: String, profile: String?, dot: String?, canAdd: Bool = false, byAgent: Bool = false, by: String = "you", from: String? = nil, remoteTerminal: String? = nil, extra: String = "") -> String {
+        func seat(_ handle: String, _ rows: String, _ color: Int, _ state: String, agent: String, model: String, profile: String?, dot: String?, canAdd: Bool = false, byAgent: Bool = false, by: String = "you", from: String? = nil, nodeId: String? = nil, remoteTerminal: String? = nil, cardExtra: String = "", extra: String = "") -> String {
             let face = rows.split(separator: " ").map { "\"\($0)\"" }.joined(separator: ",")
             let termJson: String = if let remoteTerminal { "\"\(remoteTerminal)\"" } else if from != nil { "null" } else { "\"\(handle == "daemon" ? "a1b2c3d4" : "t-\(handle)")\"" }
+            let nodeIdJson = nodeId.map { ",\"nodeId\":\"\($0)\"" } ?? ""
             return """
-            {"handle":"\(handle)","kind":"session","terminal":\(termJson),"from":\(from.map { "\"\($0)\"" } ?? "null"),"face":{"rows":[\(face)],"color":\(color)},"joinedAt":1,"addedBy":"\(by)","canAdd":\(canAdd),"byAgent":\(byAgent),"left":null,"state":"\(state)","kit":\(handle != "ios-app"),
-             "card":{"agent":"\(agent)","name":"\(handle)","cwd":"/Users/me/Projects/AgentSwitch/packages/\(handle)","model":"\(model)","profile":\(profile.map { "\"\($0)\"" } ?? "null"),\(dot.map { "\"color\":\"\($0)\"," } ?? "")"mode":"auto","node":\(from.map { "\"\($0)\"" } ?? "null")},"avatar":\(DemoAvatars.seat(handle))\(extra)}
+            {"handle":"\(handle)","kind":"session","terminal":\(termJson),"from":\(from.map { "\"\($0)\"" } ?? "null")\(nodeIdJson),"face":{"rows":[\(face)],"color":\(color)},"joinedAt":1,"addedBy":"\(by)","canAdd":\(canAdd),"byAgent":\(byAgent),"left":null,"state":"\(state)","kit":\(handle != "ios-app"),
+             "card":{"agent":"\(agent)","name":"\(handle)","cwd":"/Users/me/Projects/AgentSwitch/packages/\(handle)","model":"\(model)","profile":\(profile.map { "\"\($0)\"" } ?? "null"),\(dot.map { "\"color\":\"\($0)\"," } ?? "")"mode":"auto","node":\(from.map { "\"\($0)\"" } ?? "null")\(cardExtra)},"avatar":\(DemoAvatars.seat(handle))\(extra)}
             """
         }
         let paused = screen == "roompaused"
@@ -78,8 +79,9 @@ enum DemoRooms {
         "threads":{"33":{"kind":"thread","replies":2,"last":{"seq":45,"from":"mac-app","at":\(now - 45_000)},"people":["you","mac-app"],"following":true,"title":"收到，**订阅卡片**今天做完，见 `GET /clash` 与 [设计稿](https://example.com)"}},
         """
         let remoteSeats: String = (screen == "roommembersremote" || screen == "roomcardremote") ? """
-          ,\(seat("linux-worker", "#.#.# .###. ##.## .###. #.#.#", 3, "busy", agent: "codex", model: "gpt-6-luna", profile: nil, dot: nil, from: "studio-mini", remoteTerminal: "rt-1")),
-          \(seat("gpu-runner", "..#.. .###. #.#.# ##.## #...#", 5, "offline", agent: "claude-code", model: "claude-opus-5-5", profile: nil, dot: nil, from: "linux-box", remoteTerminal: "rt-9"))
+          ,\(seat("linux-worker", "#.#.# .###. ##.## .###. #.#.#", 3, "idle", agent: "codex", model: "gpt-6-luna", profile: nil, dot: nil, from: "studio-mini", nodeId: "peer-studio-mini", remoteTerminal: "rt-1", cardExtra: #","effort":"high","sets":true"#, extra: #","failed":{"at":1,"session":"s-remote","line":"502 Bad Gateway — upstream timed out"}"#)),
+          \(seat("other-room-agent", ".###. #.#.# ##### ..#.. ##.##", 7, "waiting", agent: "claude-code", model: "claude-opus-5-5", profile: nil, dot: nil, from: "studio-mini", nodeId: "peer-studio-mini", remoteTerminal: "rt-2", extra: #","elsewhere":true"#)),
+          \(seat("gpu-runner", "..#.. .###. #.#.# ##.## #...#", 5, "offline", agent: "claude-code", model: "claude-opus-5-5", profile: nil, dot: nil, from: "linux-box", nodeId: "peer-linux-box", remoteTerminal: "rt-9"))
         """ : ""
         return decode("""
         {"room":{"id":"\(roomId)","name":"接口联调","topic":"让手机上的 Stash 和 Clash 拉到适配的配置","paused":\(paused),"createdAt":1,"createdBy":"you","lastSeq":43,"readSeq":35,"rounds":\(rounds),"roundsLimit":6\(ends)},
@@ -235,12 +237,29 @@ enum DemoRooms {
         return Data("# \(RoomMessage.fileName(path))\n\nStash 和 Clash 各拉了一次配置，都用真的 mihomo 内核验过：规则 412 条，没有 PROCESS-NAME。\n".utf8)
     }
 
-    /// A member's turn on its card (`roomturn`: @daemon at work; `roomturnfailed`: its turn ended on an error): its
-    /// terminal now and its record, made up.
+    /// A member's turn on its card (`roomturn`: @daemon at work; `roomturnfailed`: its turn ended on an error;
+    /// `roomcardremote`: @linux-worker cross-node Thinking + Retry): its terminal now and its record, made up.
     static func turn(_ handle: String) -> (info: TerminalInfo, record: SessionRecord)? {
-        guard handle == "daemon" else { return nil }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         func ago(_ seconds: Int64) -> Int64 { now - seconds * 1000 }
+        if handle == "linux-worker" {
+            let info = TerminalInfo(id: "rt-1", harness: "codex", cwd: "/Users/me/Projects/AgentSwitch/packages/linux-worker",
+                                    model: "gpt-6-luna", name: "linux-worker", status: .idle, createdAt: ago(1800), lastOutputAt: ago(15),
+                                    agentSessionId: "s-remote", modelNow: "gpt-6-luna", effort: "high", sets: true)
+            let summary: SessionSummary = decode("""
+            {"harness":"codex","id":"s-remote","cwd":"/Users/me/Projects/AgentSwitch/packages/linux-worker","title":"远端构建检查","lastText":"","updatedAt":\(ago(15)),"active":true}
+            """)
+            let items = [
+                RecordItem(id: "r1", kind: .user, at: ago(95), text: "@linux-worker 检查一下 studio-mini 上跨节点代理路由和 ETag 304 响应。"),
+                RecordItem(id: "r2", kind: .work, at: ago(80), seconds: 18, steps: [
+                    RecordStep(kind: .think, text: "先跑 federation 集成测试，再核对 `/rooms/:id/seats/:handle/record` 的 304 缓存头。"),
+                    RecordStep(kind: .run, text: "npm test -- roomFederation"),
+                ]),
+                RecordItem(id: "r3", kind: .answer, at: ago(30), text: "代理路由测试全部通过，上一轮上报结果时上游返回 502，点 Retry 可继续。"),
+            ]
+            return (info, SessionRecord(session: summary, items: items, rev: "demo-remote"))
+        }
+        guard handle == "daemon" else { return nil }
         let failed = screen == "roomturnfailed"
         let info = TerminalInfo(id: "a1b2c3d4", harness: "claude-code", cwd: "/Users/me/Projects/AgentSwitch/packages/daemon", name: "daemon",
                                 status: failed ? .idle : asks ? .waiting : .working, createdAt: ago(3600), lastOutputAt: ago(2), agentSessionId: "s-daemon",
@@ -265,6 +284,23 @@ enum DemoRooms {
             items.append(RecordItem(id: "1200", kind: .answer, at: ago(20), text: "两种情况分开了：没开监听时 `problem` 写明原因，开了没人连时 `links` 是空数组。正在跑测试。"))
         }
         return (info, SessionRecord(session: summary, items: items, rev: "demo"))
+    }
+
+    /// Demo remote seat model & effort catalog (`roomcardremote`, `#6229`).
+    static func remoteModels(_ handle: String) -> RemoteSeatModels? {
+        guard handle == "linux-worker" else { return nil }
+        return RemoteSeatModels(
+            terminal: turn(handle)?.info,
+            models: [
+                "codex": [
+                    TerminalModelOption(id: "gpt-6-luna", name: "GPT-6 Luna", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high"),
+                    TerminalModelOption(id: "gpt-6-sol", name: "GPT-6 Sol", efforts: ["low", "medium", "high"], defaultEffort: "medium"),
+                ],
+            ],
+            defaults: ["codex": "gpt-6-luna"],
+            efforts: ["codex": ["low", "medium", "high", "xhigh"]],
+            effortDefaults: ["codex": "high"]
+        )
     }
 
     private static func decode<T: Decodable>(_ text: String) -> T {

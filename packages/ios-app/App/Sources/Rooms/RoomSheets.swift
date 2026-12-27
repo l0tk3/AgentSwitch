@@ -122,8 +122,9 @@ private struct RoomMemberRow: View {
     }
 
     private var statusLine: Text {
-        var text = Text(seat.waitingSays ?? seat.state?.word(in: look) ?? "—")
-            .foregroundColor(seat.state?.wordColor ?? Theme.secondaryInk)
+        let wordColor: Color = seat.busyElsewhere ? Theme.secondaryInk : (seat.state?.wordColor ?? Theme.secondaryInk)
+        var text = Text(seat.statusWord(in: look))
+            .foregroundColor(wordColor)
         if seat.waitingSays == nil, seat.blockedSays != nil, let why = seat.sayBlocked {
             text = text + Text(" · \(why)").foregroundColor(seat.sayHeld ? Theme.waiting : Theme.secondaryInk)
         }
@@ -162,6 +163,8 @@ private struct SeatCardPage: View {
     /// Why they could not be shown or put back: under the button, until asked again. The card's error line is at its top,
     /// out of sight here, and the next reading of the room clears it.
     @State private var filesRefused: String?
+    /// Model & effort catalog fetched via Host A proxy for a cross-node remote seat (`#6229`).
+    @State private var remoteModels: RemoteSeatModels?
 
     var body: some View {
         let seat = model.detail?.seat(handle)
@@ -183,9 +186,9 @@ private struct SeatCardPage: View {
                     .padding(.top, activeHoliday.decorationsActive ? 10 : 0)
                     if let error = model.error { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
                 }
-                // What it is at this turn (#1045): what it was asked, thought, did and said, read every two seconds;
-                // a failed turn with Retry. Then what is done with it at once: @ it, its terminal.
-                if seat.left == nil, !seat.carried, !seat.isRemote, !seat.isUser, seat.terminal != nil {
+                // What it is at this turn (#1045, #6229 remote proxy): what it was asked, thought, did and said, read every
+                // two seconds; a failed turn with Retry. Then what is done with it at once: @ it, its terminal.
+                if seat.left == nil, !seat.carried, !seat.isUser, seat.terminal != nil, seat.state != .offline {
                     SeatTurnSection(model: model, seat: seat)
                 }
                 // One that left is still on what it said.
@@ -230,7 +233,8 @@ private struct SeatCardPage: View {
                         if let mode = card.mode { line("Mode", ClassicWords.word(mode, in: look)) }
                     }
                     LabeledContent("State") {
-                        Text(seat.left != nil ? "Left" : seat.state?.word(in: look) ?? "—").foregroundStyle(seat.left != nil ? Theme.secondaryInk : seat.state?.wordColor ?? Theme.secondaryInk)
+                        let color: Color = seat.left != nil || seat.busyElsewhere ? Theme.secondaryInk : (seat.state?.wordColor ?? Theme.secondaryInk)
+                        Text(seat.statusWord(in: look)).foregroundStyle(color)
                     }
                     // A message for it waits: for what, in a line that shows it whole.
                     if seat.left == nil, let why = seat.blockedSays {
@@ -267,7 +271,7 @@ private struct SeatCardPage: View {
                 if let r = seat.rewound {
                     Section {
                         Text(r.says).font(.footnote).foregroundStyle(r.marked ? Theme.waiting : Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
-                        if seat.card?.agent == "claude-code" {
+                        if !seat.isRemote, seat.card?.agent == "claude-code" {
                             Button("Rewind Files…") { Task { await lookAtFilesBack() } }.disabled(busy)
                             if let filesRefused { Text(filesRefused).font(.footnote).foregroundStyle(Theme.failed).fixedSize(horizontal: false, vertical: true) }
                         }
@@ -331,9 +335,16 @@ private struct SeatCardPage: View {
         .navigationTitle("@\(handle)")
         .onAppear { if mark == nil { mark = model.membersMoved } }
         .navigationBarTitleDisplayMode(.inline)
-        // The node's running sessions, fresh, for one brought from another node or live model/effort menus (#5259).
-        .task {
-            if model.detail?.seat(handle)?.carried == true || app.terminals.list == nil {
+        // The node's running sessions, fresh, for one brought from another node or live model/effort menus (#5259, #6229).
+        .task(id: remoteModelsKey) {
+            let current = model.detail?.seat(handle)
+            if current?.isRemote == true {
+                if current?.here == true, current?.state != .offline {
+                    await loadRemoteModels()
+                } else {
+                    remoteModels = nil
+                }
+            } else if current?.carried == true || app.terminals.list == nil {
                 await app.refreshTerminals()
             }
         }
@@ -445,29 +456,51 @@ private struct SeatCardPage: View {
         await run(work)
     }
 
-    /// Model & Effort rows on a seat card (#5259/#5260): display prefers matching `TerminalModelOption.name` (e.g.
-    /// `Gemini 4 Neon`), and becomes an interactive menu calling `setTerminalModel`/`setTerminalEffort` when `card.sets == true`.
+    private var remoteModelsKey: String {
+        let s = model.detail?.seat(handle)
+        return "\(s?.isRemote == true ? "r" : "l")|\(s?.terminal ?? "")|\(s?.state == .offline ? "off" : "on")"
+    }
+
+    private func loadRemoteModels() async {
+        #if DEBUG
+        if DemoRooms.isDemo {
+            remoteModels = DemoRooms.remoteModels(handle)
+            return
+        }
+        #endif
+        guard stands, let api = model.here(app.api) else { return }
+        if let fetched = try? await api.remoteSeatModels(handle, in: model.id), stands, model.here(app.api) != nil {
+            remoteModels = fetched
+        }
+    }
+
+    /// Model & Effort rows on a seat card (#5259/#5260/#6229): display prefers matching `TerminalModelOption.name` (e.g.
+    /// `Gemini 4 Neon`), and becomes an interactive menu calling local `/terminals/:id/*` or Host A remote seat proxy
+    /// routes when `card.sets == true`.
     @ViewBuilder
     private func seatModelAndEffortRows(_ seat: RoomSeat, card: SeatCard) -> some View {
-        let liveInfo = seat.here && !seat.isRemote ? seat.terminal.flatMap { id in app.terminals.terminals.first { $0.id == id } } : nil
+        let liveInfo = seat.isRemote
+            ? remoteModels?.terminal
+            : (seat.here ? seat.terminal.flatMap { id in app.terminals.terminals.first { $0.id == id } } : nil)
+        let list = seat.isRemote ? remoteModels?.terminalList : app.terminals.list
         let profileId = card.profileId ?? liveInfo?.profile?.id
-        let options = TerminalDaybreak.offered(app.terminals.list?.offeredModels(for: card.agent, profile: profileId) ?? [], on: liveInfo?.daybreak)
+        let options = TerminalDaybreak.offered(list?.offeredModels(for: card.agent, profile: profileId) ?? [], on: liveInfo?.daybreak)
         let activeModel = card.model ?? liveInfo?.modelNow ?? liveInfo?.model
         let activeEffort = card.effort ?? liveInfo?.effort
         let modelDisplay = RecordDisplay.modelLabel(activeModel, in: options) ?? "Default"
-        let levels = EffortDisplay.levels(app.terminals.list, harness: card.agent, current: activeModel, profile: profileId)
+        let levels = EffortDisplay.levels(list, harness: card.agent, current: activeModel, profile: profileId)
         let effortWord = EffortDisplay.word(card.agent)
 
         if seat.canSwitchModelLive, let terminalId = seat.terminal, !options.isEmpty {
             LabeledContent("Model") {
                 Menu {
                     ForEach(options.filter { !$0.older }) { option in
-                        seatModelChoice(option, current: activeModel, terminalId: terminalId)
+                        seatModelChoice(option, current: activeModel, seat: seat, terminalId: terminalId)
                     }
                     let older = options.filter(\.older)
                     if !older.isEmpty {
                         Menu("Older", systemImage: "clock") {
-                            ForEach(older) { option in seatModelChoice(option, current: activeModel, terminalId: terminalId) }
+                            ForEach(older) { option in seatModelChoice(option, current: activeModel, seat: seat, terminalId: terminalId) }
                         }
                     }
                 } label: {
@@ -489,9 +522,14 @@ private struct SeatCardPage: View {
                     ForEach(levels, id: \.self) { level in
                         Button {
                             Task {
-                                await act {
-                                    _ = try await $0.setTerminalEffort(terminalId, effort: level)
-                                    await app.refreshTerminals()
+                                await act { api in
+                                    if seat.isRemote {
+                                        try await api.setRemoteSeatEffort(handle, in: model.id, effort: level)
+                                        await loadRemoteModels()
+                                    } else {
+                                        _ = try await api.setTerminalEffort(terminalId, effort: level)
+                                        await app.refreshTerminals()
+                                    }
                                 }
                             }
                         } label: {
@@ -513,12 +551,17 @@ private struct SeatCardPage: View {
         }
     }
 
-    private func seatModelChoice(_ option: TerminalModelOption, current: String?, terminalId: String) -> some View {
+    private func seatModelChoice(_ option: TerminalModelOption, current: String?, seat: RoomSeat, terminalId: String) -> some View {
         Button {
             Task {
-                await act {
-                    _ = try await $0.setTerminalModel(terminalId, model: option.id)
-                    await app.refreshTerminals()
+                await act { api in
+                    if seat.isRemote {
+                        try await api.setRemoteSeatModel(handle, in: model.id, model: option.id)
+                        await loadRemoteModels()
+                    } else {
+                        _ = try await api.setTerminalModel(terminalId, model: option.id)
+                        await app.refreshTerminals()
+                    }
                 }
             }
         } label: {

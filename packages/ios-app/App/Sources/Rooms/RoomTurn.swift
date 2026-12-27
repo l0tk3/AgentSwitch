@@ -21,9 +21,11 @@ struct SeatTurnSection: View {
     @State private var stale: String?
 
     /// The failure shown, as the room says it and Retry gives it back; nil: it does not say when.
+    /// Remote seats include their peer node identifier so RetryLedger keys never collide with local terminals (`#6229`).
     private var failureKey: RetryLedger.Key? {
         guard let terminal = seat.terminal, let at = seat.failedAt else { return nil }
-        return RetryLedger.Key(mac: model.mac, failure: RoomTurn.Failure(terminal: terminal, session: seat.failedSession?.id, at: at))
+        let node = seat.isRemote ? (seat.nodeId ?? seat.from) : nil
+        return RetryLedger.Key(mac: model.mac, failure: RoomTurn.Failure(terminal: terminal, session: seat.failedSession?.id, at: at), node: node)
     }
 
     /// What became of a Retry on this failure, from this card or an earlier one (review #1238).
@@ -31,7 +33,7 @@ struct SeatTurnSection: View {
 
     private var pressedSays: String? {
         switch pressed {
-        case .unsure: "可能已经重试，请先打开终端查看。"
+        case .unsure: seat.isRemote ? "可能已经重试，请稍候刷新查看。" : "可能已经重试，请先打开终端查看。"
         case .sent: "已重试。"
         case .refused(let why): why
         case .sending, nil: nil
@@ -44,7 +46,7 @@ struct SeatTurnSection: View {
         return read
     }
     private var turn: [RecordItem] { shown?.items ?? [] }
-    private var working: Bool { info?.status == .working }
+    private var working: Bool { !seat.elsewhere && info?.status == .working }
     /// The Mac's turn (`MacTurn`) when the card came up: once another Mac is chosen — or this one paired again —
     /// nothing more is read or sent from this card (review #1204).
     @State private var ticket: Int?
@@ -65,37 +67,40 @@ struct SeatTurnSection: View {
         return api != nil
     }
 
-    /// Its terminal as last read (or as the list has it), while the Mac is the one the card came up on: its own page
-    /// opens from here (user #1522, #1525).
+    /// Its local terminal as last read (or as the list has it), while the Mac is the one the card came up on: its own page
+    /// opens from here (user #1522, #1525). Always `nil` for remote seats (`#6229`).
     private var terminal: TerminalInfo? {
-        guard reachable, let id = seat.terminal else { return nil }
+        guard !seat.isRemote, reachable, let id = seat.terminal else { return nil }
         if let info, info.id == id { return info }
         return app.terminals.terminals.first { $0.id == id }
     }
 
-    /// What waits for the user in its terminal (a permission, a question), as last read.
+    /// What waits for the user in its terminal (a permission, a question), as last read; suppressed when `elsewhere` (`#6229`).
     private var asks: [TerminalPermission] {
-        guard let info, info.id == seat.terminal else { return [] }
+        guard !seat.elsewhere, let info, info.id == seat.terminal else { return [] }
         return info.permissions
+    }
+
+    private var followKey: String {
+        "\(seat.isRemote ? "r" : "l")|\(seat.handle)|\(seat.terminal ?? "")"
     }
 
     var body: some View {
         Section {
-            if let line = seat.failedLine, seat.state != .exited {
+            if let line = seat.roomFailedLine, seat.state != .exited {
                 FailedTurnRow(line: line, said: pressedSays, busy: failureKey == nil || pressed == .sending || !reachable) { retry() }
             }
             // Waiting for the user: said first, answered at the end of its terminal's page (user #1525: 群里不能批准权限).
             if let first = asks.first {
-                opening { AsksRow(permission: first, more: asks.count - 1) }
+                openingAsks { AsksRow(permission: first, more: asks.count - 1, remoteNode: seat.remoteNodeName) }
             }
-            // The turn in a few lines; the whole of it is its terminal's page, pushed here (user #1522: one row of a
-            // form holding every step could be neither tapped into nor scrolled to its end).
-            opening { preview }
+            // The turn in a few lines; local seats push TerminalPage, remote seats push a read-only turn detail (#6229).
+            openingTurn { preview }
         } header: {
             SectionLabel("This Turn")
         }
         // Bound to the Mac the room was opened on: another chosen ends the reading, it does not move to that one.
-        .task(id: seat.terminal) { await follow() }
+        .task(id: followKey) { await follow() }
     }
 
     /// Asked of the service, which looks right before it types that it is still this failure (`retryFailedTurn`), once
@@ -106,9 +111,15 @@ struct SeatTurnSection: View {
         guard app.rooms.retries.begin(key) else { return }
         // A service that does not name the failure's session has no such route either.
         guard seat.failedSession != nil else { app.rooms.retries.end(key, .refused(RoomTurn.tooOld)); return }
+        let isRemote = seat.isRemote
+        let handle = seat.handle
+        let roomId = model.id
         Task {
             guard live(ticket) else { app.rooms.retries.end(key, nil); return }
-            switch await api.retryFailedTurn(key.failure) {
+            let result = isRemote
+                ? await api.retryRemoteFailedTurn(handle, in: roomId, failure: key.failure)
+                : await api.retryFailedTurn(key.failure)
+            switch result {
             case .sent: app.rooms.retries.end(key, .sent)
             case .unsure: app.rooms.retries.end(key, .unsure)
             case .refused(let why): app.rooms.retries.end(key, .refused(why))
@@ -118,11 +129,26 @@ struct SeatTurnSection: View {
         }
     }
 
-    /// A row that opens its terminal's page — the simple view the Terminals tab opens, with its permissions, questions
-    /// and reply box — over the card; as it is when there is no terminal here to open.
-    @ViewBuilder private func opening<Label: View>(@ViewBuilder _ label: () -> Label) -> some View {
+    /// Local seat asks open its terminal's page; remote seat asks stay inline (no local terminal to jump to).
+    @ViewBuilder private func openingAsks<Label: View>(@ViewBuilder _ label: () -> Label) -> some View {
         if let terminal {
             NavigationLink { TerminalPage(terminal: terminal) } label: { label() }
+        } else {
+            label()
+        }
+    }
+
+    /// Local seat opens its terminal's page; remote seat opens a read-only view of this turn (`#6229`).
+    @ViewBuilder private func openingTurn<Label: View>(@ViewBuilder _ label: () -> Label) -> some View {
+        if let terminal {
+            NavigationLink { TerminalPage(terminal: terminal) } label: { label() }
+        } else if seat.isRemote, shown != nil, !turn.isEmpty {
+            NavigationLink {
+                RemoteTurnDetailView(handle: seat.handle, remoteNode: seat.remoteNodeName, items: turn, cut: shown?.cut == true,
+                                     working: working, compacting: seat.roomCompacting, info: info)
+            } label: {
+                label()
+            }
         } else {
             label()
         }
@@ -152,6 +178,8 @@ struct SeatTurnSection: View {
             now
             if terminal != nil, shown != nil {
                 Text(turn.count > 2 ? "这一轮共 \(turn.count) 项 · 点开看全部" : "点开看它的终端").mono(11).foregroundStyle(.tertiary)
+            } else if seat.isRemote, shown != nil, !turn.isEmpty {
+                Text(turn.count > 2 ? "这一轮共 \(turn.count) 项 · 点开看思考过程" : "点开看思考过程").mono(11).foregroundStyle(.tertiary)
             }
         }
         .padding(.vertical, Theme.Space.xs)
@@ -162,10 +190,10 @@ struct SeatTurnSection: View {
         text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
     }
 
-    /// What it is at now: trying its service again, compacting, or the tool in hand — nothing once it has stopped.
+    /// What it is at now: trying its service again, compacting, or the tool in hand — nothing once it has stopped or works elsewhere.
     @ViewBuilder private var now: some View {
         if let info, working {
-            if seat.compacting && info.retry == nil {
+            if seat.roomCompacting && info.retry == nil {
                 HStack(spacing: 7) {
                     BrailleSpinner()
                     Text("正在压缩上下文…").font(.footnote).foregroundStyle(Theme.secondaryInk)
@@ -178,7 +206,7 @@ struct SeatTurnSection: View {
     }
 
     /// Read again every two seconds while the card is up; what came back for another Mac, or another terminal, is
-    /// not kept.
+    /// not kept. Remote seats poll via Host A proxy routes with `If-None-Match` / `304` (`#6229`).
     private func follow() async {
         read = nil
         info = nil
@@ -198,15 +226,32 @@ struct SeatTurnSection: View {
         if ticket == nil, app.profile?.fingerprint == model.mac { ticket = app.rooms.turn.ticket }
         let ticket = self.ticket ?? (app.profile?.fingerprint == model.mac ? app.rooms.turn.ticket : nil)
         guard let ticket, live(ticket), let api = app.api else { return }
+        let isRemote = seat.isRemote
+        let handle = seat.handle
+        let roomId = model.id
+        var recordEtag: String?
         while !Task.isCancelled, live(ticket) {
             do {
-                let now = try await api.terminal(id)
+                let now = isRemote
+                    ? try await api.remoteSeatTerminal(handle, in: roomId)
+                    : try await api.terminal(id)
                 guard !Task.isCancelled, live(ticket) else { return }
                 info = now
                 // Another session in the terminal (a /resume): the other's turn goes at once, before this one is read.
-                if let read, !read.isOf(harness: now.harness, session: now.agentSessionId) { self.read = nil; stale = nil }
+                if let read, !read.isOf(harness: now.harness, session: now.agentSessionId) {
+                    self.read = nil
+                    recordEtag = nil
+                    stale = nil
+                }
                 if let session = now.agentSessionId {
-                    let fresh = try await api.lastTurn(harness: now.harness, session: session, previous: read)
+                    let fresh: TurnRead
+                    if isRemote {
+                        let got = try await api.remoteLastTurn(handle: handle, room: roomId, harness: now.harness, session: session, previous: read, etag: recordEtag)
+                        fresh = got.turn
+                        recordEtag = got.etag
+                    } else {
+                        fresh = try await api.lastTurn(harness: now.harness, session: session, previous: read)
+                    }
                     guard !Task.isCancelled, live(ticket) else { return }
                     // Kept only while its terminal is still in that session.
                     if info?.agentSessionId == session {
@@ -224,6 +269,58 @@ struct SeatTurnSection: View {
                 }
             }
             try? await Task.sleep(for: .seconds(2))
+        }
+    }
+}
+
+/// Read-only view of a cross-node remote seat's current turn (`#6229`): renders all fetched `RecordItem`s without
+/// attempting local-host `/sessions/*` fetches or terminal navigation.
+private struct RemoteTurnDetailView: View {
+    let handle: String
+    let remoteNode: String?
+    let items: [RecordItem]
+    let cut: Bool
+    let working: Bool
+    let compacting: Bool
+    let info: TerminalInfo?
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: Theme.Space.l) {
+                if cut {
+                    Text("这一轮较长，这里只显示最近读取到的部分。").font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(items) { item in
+                    RecordItemRow(item: item, verbose: true, running: working && item.id == items.last?.id)
+                }
+                if let info, working {
+                    if compacting && info.retry == nil {
+                        HStack(spacing: 7) {
+                            BrailleSpinner()
+                            Text("正在压缩上下文…").font(.footnote).foregroundStyle(Theme.secondaryInk)
+                        }
+                    } else {
+                        NowLine(activity: info.activity, subagents: info.subagents,
+                                since: info.statusSince.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) },
+                                progress: info.progress, retry: info.retry)
+                    }
+                }
+            }
+            .padding(Theme.Space.l)
+        }
+        .background { ZStack { Theme.base; if !look.isClassic { Scanlines() } }.ignoresSafeArea() }
+        .navigationTitle("@\(handle)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let remoteNode {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text("@\(handle)").font(.headline)
+                        Text(remoteNode).mono(11).foregroundStyle(Theme.inkDim)
+                    }
+                }
+            }
         }
     }
 }
@@ -259,6 +356,8 @@ private struct AsksRow: View {
     let permission: TerminalPermission
     /// How many more wait after it.
     let more: Int
+    /// Non-nil when this seat runs on a remote peer (answered on that peer rather than a local terminal page).
+    var remoteNode: String? = nil
     @Environment(\.interfaceLook) private var look
 
     var body: some View {
@@ -268,7 +367,11 @@ private struct AsksRow: View {
             if !permission.summary.isEmpty {
                 Text(permission.summary).font(.footnote).foregroundStyle(Theme.ink).lineLimit(3)
             }
-            Text(more > 0 ? "还有 \(more) 个 · 点开处理" : "点开处理").mono(11).foregroundStyle(.tertiary)
+            if let remoteNode {
+                Text(more > 0 ? "还有 \(more) 个 · 请在 \(remoteNode) 上处理" : "请在 \(remoteNode) 上处理").mono(11).foregroundStyle(.tertiary)
+            } else {
+                Text(more > 0 ? "还有 \(more) 个 · 点开处理" : "点开处理").mono(11).foregroundStyle(.tertiary)
+            }
         }
         .padding(.vertical, Theme.Space.xs)
         .accessibilityElement(children: .combine)

@@ -2305,9 +2305,9 @@ struct RoomMentionPicker: View {
         if all { return Text("全体，只有你能用") }
         let agent = seat?.card.map { RoomArt.agentName($0.agent) }
         guard let seat, seat.blockedSays != nil, let why = seat.sayBlocked else {
-            return Text([agent, seat?.state?.word(in: look)].compactMap { $0 }.joined(separator: " · "))
+            return Text([agent, seat?.statusWord(in: look)].compactMap { $0 }.joined(separator: " · "))
         }
-        let state = seat.waitingSays == nil ? seat.state.map { $0.word(in: look) + " · " } ?? "" : ""
+        let state = seat.waitingSays == nil ? seat.statusWord(in: look) + " · " : ""
         let reason = Text(why).foregroundStyle(seat.mark == .amber ? Theme.waiting : Theme.secondaryInk)
         return Text("\(state)\(reason)\(agent.map { " · " + $0 } ?? "")")
     }

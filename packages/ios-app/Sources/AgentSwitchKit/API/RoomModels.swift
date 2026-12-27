@@ -184,6 +184,8 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     /// The node it sat on before the room was moved here (chatroom-v0 §13.5, user #328); nil: it sits on this node.
     /// Until a session of this node takes its seat it has none here.
     public let from: String?
+    /// Paired peer node id for cross-node federated seats (`#6229`); nil on local or carried seats.
+    public let nodeId: String?
     /// The user's seat: the name the user goes by (user #591), the same in every room; nil: "You".
     public let name: String?
 
@@ -209,14 +211,14 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     public var needsResume: Bool { !isUser && here && kit == false && state != .exited }
     /// Brought with the room from another node and still without a session here: nothing to resume, one to give.
     public var carried: Bool { !isUser && here && from != nil && terminal == nil }
-    /// Live cross-node federated member hosted on a mutually paired peer (`#6064`): has both `from` and remote `terminal`.
-    public var isRemote: Bool { !isUser && from != nil && terminal != nil }
+    /// Live cross-node federated member hosted on a mutually paired peer (`#6064`, `#6229`): has `from`/`nodeId` and remote `terminal`.
+    public var isRemote: Bool { !isUser && (nodeId != nil || from != nil) && terminal != nil }
     /// Display name of the remote peer hosting this federated seat; nil for local or carried seats.
     public var remoteNodeName: String? { isRemote ? (card?.node ?? from) : nil }
     /// Whether this seat may be promoted/demoted as room Admin (remote seats are disallowed by Daemon `#6064`).
     public var canSetAdmin: Bool { here && !isUser && !isRemote }
-    /// Whether this seat's card exposes live Model / Effort switching menus (#5259).
-    public var canSwitchModelLive: Bool { !isRemote && here && terminal != nil && card?.sets == true && state != .exited }
+    /// Whether this seat's card exposes live Model / Effort switching menus (`#5259`, `#6229` remote proxy).
+    public var canSwitchModelLive: Bool { here && terminal != nil && card?.sets == true && state != .exited && state != .offline }
     /// Model switch is enabled only while idle; Effort switch is also enabled while `busy` for Claude Code (#5259).
     public var canPickModelNow: Bool { canSwitchModelLive && state == .idle }
     public var canPickEffortNow: Bool {
@@ -250,7 +252,7 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     /// never what is typed in its box. Nil: nothing in the way.
     public var sayBlocked: String?
 
-    private enum CodingKeys: String, CodingKey { case member, handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound, from, name, elsewhere, compacting, failed, retrying, sayBlocked }
+    private enum CodingKeys: String, CodingKey { case member, handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, state, card, kit, muted, mutedBy, avatar, rewound, from, nodeId, name, elsewhere, compacting, failed, retrying, sayBlocked }
     private struct Failed: Decodable {
         let at: Int64?, line: String?, session: FailedSession?
         private enum Keys: String, CodingKey { case at, line, session }
@@ -266,10 +268,11 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
 
     public init(handle: String, isUser: Bool = false, terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = RoomSeat.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, muted: Bool = false, mutedBy: String? = nil, avatar: RoomAvatar? = nil,
-                rewound: Rewound? = nil, from: String? = nil, name: String? = nil, member: String? = nil) {
+                rewound: Rewound? = nil, from: String? = nil, nodeId: String? = nil, name: String? = nil, member: String? = nil) {
         self.member = member
         self.name = name
         self.from = from
+        self.nodeId = nodeId
         self.rewound = rewound
         self.avatar = avatar
         self.muted = muted
@@ -308,6 +311,7 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
         avatar = (try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)).flatMap { $0 }
         rewound = (try? c.decodeIfPresent(Rewound.self, forKey: .rewound)).flatMap { $0 }
         from = (try? c.decodeIfPresent(String.self, forKey: .from)).flatMap { $0 }
+        nodeId = (try? c.decodeIfPresent(String.self, forKey: .nodeId)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
         name = (try? c.decodeIfPresent(String.self, forKey: .name)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
         elsewhere = (try? c.decodeIfPresent(Bool.self, forKey: .elsewhere)).flatMap { $0 } ?? false
         compacting = (try? c.decodeIfPresent(Bool.self, forKey: .compacting)).flatMap { $0 } ?? false
@@ -325,26 +329,89 @@ public extension RoomSeat {
     /// The service giving it a message right now: in the way a moment, nothing for the user.
     static let sayTrying = "正在尝试投递"
 
+    /// True when this seat's active turn (`busy` or `waiting`) belongs to another room or direct terminal input (`#6229`).
+    var busyElsewhere: Bool { elsewhere && (state == .busy || state == .waiting) }
+
+    /// Effective failure line for this room (suppressed when working elsewhere, `#6229`).
+    var roomFailedLine: String? { elsewhere ? nil : failedLine }
+
+    /// Effective compacting flag for this room (suppressed when working elsewhere, `#6229`).
+    var roomCompacting: Bool { !elsewhere && compacting }
+
     /// At rest and a message cannot be typed in: the user's to see to, drawn as what waits on the user; gone when its
-    /// reason is, and nothing is sent out for it.
+    /// reason is, and nothing is sent out for it. Preserved while `state == .idle` even when `elsewhere == true` (`#6229`).
     var sayHeld: Bool { state == .idle && sayBlocked != nil && sayBlocked != Self.sayTrying }
 
     /// `打不进去：输入框里有字` at rest, `正在尝试投递` while one is on its way, what it waits on the user for when the
-    /// service names it (agy asking to be rated). Nil in any other state.
+    /// service names it (agy asking to be rated). Suppressed in `.waiting` when `elsewhere == true` (`#6229`).
     var blockedSays: String? {
         guard let why = sayBlocked else { return nil }
         switch state {
         case .idle: return why == Self.sayTrying ? why : "打不进去：\(why)"
-        case .waiting: return why
+        case .waiting: return elsewhere ? nil : why
         default: return nil
         }
     }
 
-    /// Waiting on the user for what the service names: said in place of `Waiting`.
-    var waitingSays: String? { state == .waiting ? blockedSays : nil }
+    /// Waiting on the user for what the service names: said in place of `Waiting`. Suppressed when `elsewhere == true`.
+    var waitingSays: String? { !elsewhere && state == .waiting ? blockedSays : nil }
 
-    /// How its mark is drawn: as what waits on the user while it is held at rest, else as its state.
-    var mark: SeatState.Mark? { sayHeld ? .amber : state?.mark }
+    /// How its mark is drawn: as what waits on the user while it is held at rest; neutral `.held` when its active
+    /// `busy`/`waiting` turn belongs to another room (`#6229`); else as its state.
+    var mark: SeatState.Mark? {
+        if sayHeld { return .amber }
+        if busyElsewhere { return .held }
+        return state?.mark
+    }
+
+    /// Status text for member rows, cards, and `@`-mention lists: suppresses active `waiting`/`busy` when `elsewhere == true` (`#6229`).
+    func statusWord(in look: InterfaceLook) -> String {
+        if left != nil { return "Left" }
+        if busyElsewhere { return "在别的群忙" }
+        return waitingSays ?? state?.word(in: look) ?? "—"
+    }
+}
+
+/// Model & effort catalog for a cross-node remote seat (`GET /rooms/:id/seats/:handle/models`, `#6229`).
+public struct RemoteSeatModels: Decodable, Sendable, Hashable {
+    public let terminal: TerminalInfo?
+    public let models: [String: [TerminalModelOption]]
+    public let defaults: [String: String]
+    public let efforts: [String: [String]]
+    public let effortDefaults: [String: String]
+    public let daybreak: [String: Bool]
+    public let profileModels: [String: [String: TerminalList.ProfileModelList]]
+
+    private enum CodingKeys: String, CodingKey { case terminal, models, defaults, efforts, effortDefaults, daybreak, profileModels }
+
+    public init(terminal: TerminalInfo? = nil, models: [String: [TerminalModelOption]] = [:], defaults: [String: String] = [:],
+                efforts: [String: [String]] = [:], effortDefaults: [String: String] = [:], daybreak: [String: Bool] = [:],
+                profileModels: [String: [String: TerminalList.ProfileModelList]] = [:]) {
+        self.terminal = terminal
+        self.models = models
+        self.defaults = defaults
+        self.efforts = efforts
+        self.effortDefaults = effortDefaults
+        self.daybreak = daybreak
+        self.profileModels = profileModels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        terminal = (try? c.decodeIfPresent(TerminalInfo.self, forKey: .terminal)).flatMap { $0 }
+        models = (try? c.decodeIfPresent([String: [TerminalModelOption]].self, forKey: .models)) ?? [:]
+        defaults = (try? c.decodeIfPresent([String: String].self, forKey: .defaults)) ?? [:]
+        efforts = (try? c.decodeIfPresent([String: [String]].self, forKey: .efforts)) ?? [:]
+        effortDefaults = (try? c.decodeIfPresent([String: String].self, forKey: .effortDefaults)) ?? [:]
+        daybreak = (try? c.decodeIfPresent([String: Bool].self, forKey: .daybreak)) ?? [:]
+        profileModels = (try? c.decodeIfPresent([String: [String: TerminalList.ProfileModelList]].self, forKey: .profileModels)) ?? [:]
+    }
+
+    /// Adapts this remote catalog into a `TerminalList` so existing `offeredModels` and `EffortDisplay` helpers work uniformly.
+    public var terminalList: TerminalList {
+        TerminalList(terminals: terminal.map { [$0] } ?? [], agents: [], models: models, defaults: defaults,
+                     efforts: efforts, effortDefaults: effortDefaults, daybreak: daybreak, profileModels: profileModels)
+    }
 }
 
 /// A file a member changed after the moment it was taken back to (退代码, user #290): what putting it back would do.

@@ -10,10 +10,12 @@ public extension RoomSeat {
     }
 
     /// The dot on its face: what it is at, as `SeatState.mark` — red once its last turn failed.
+    /// Suppresses waiting/busy/failed/retrying dots when the active turn belongs to another room (`elsewhere == true`, `#6229`).
     var dot: SeatState.Mark {
         guard here else { return .ended }
-        if failedLine != nil, state != .exited { return .red }
-        if retrying, state == .busy { return .spinner }
+        if !elsewhere, failedLine != nil, state != .exited { return .red }
+        if !elsewhere, retrying, state == .busy { return .spinner }
+        if busyElsewhere { return .held }
         return state?.mark ?? .ended
     }
 }
@@ -165,6 +167,15 @@ extension AgentSwitchAPI {
     /// that it is still that failure in that session, at rest, its input box empty, and takes the same failure once.
     /// Sent once; never `/input` in its place, which types whatever is there by then (review #4301, lead #4311).
     public func retryFailedTurn(_ failure: RoomTurn.Failure) async -> RoomTurn.Retried {
+        await sendRetry(["terminals", failure.terminal, "retry"], failure: failure)
+    }
+
+    /// Retries a cross-node remote seat's failed turn via Host A proxy (`POST /rooms/:id/seats/:handle/retry`, `#6229`).
+    public func retryRemoteFailedTurn(_ handle: String, in room: String, failure: RoomTurn.Failure) async -> RoomTurn.Retried {
+        await sendRetry(["rooms", room, "seats", handle, "retry"], failure: failure)
+    }
+
+    private func sendRetry(_ path: [String], failure: RoomTurn.Failure) async -> RoomTurn.Retried {
         struct Body: Encodable {
             let session: String?, failedAt: Int64
             enum Keys: String, CodingKey { case session, failedAt }
@@ -174,14 +185,18 @@ extension AgentSwitchAPI {
                 try c.encode(failedAt, forKey: .failedAt)
             }
         }
-        struct Coded: Decodable { let code: String? }
+        struct Coded: Decodable { let code: String?; let error: String? }
         do {
             let body = try JSONEncoder().encode(Body(session: failure.session, failedAt: failure.at))
-            let (data, response) = try await exchange("POST", ["terminals", failure.terminal, "retry"], query: [], body: body, timeout: Self.retryTimeout)
+            let (data, response) = try await exchange("POST", path, query: [], body: body, timeout: Self.retryTimeout)
             // A route it does not know and a terminal that is no more are both 404; the second has a code (lead #4335).
             if response.statusCode == 404 {
-                let code = (try? JSONDecoder().decode(Coded.self, from: data))?.code
-                return .refused(code == "gone" ? RoomTurn.gone : RoomTurn.tooOld)
+                let decoded = try? JSONDecoder().decode(Coded.self, from: data)
+                if decoded?.code == "gone" { return .refused(RoomTurn.gone) }
+                if let msg = decoded?.error, !msg.isEmpty, msg.lowercased() != "not found" {
+                    return .refused("没有重试：\(msg)")
+                }
+                return .refused(RoomTurn.tooOld)
             }
             try Self.check(data, response)
             return .sent
@@ -247,6 +262,42 @@ extension AgentSwitchAPI {
         let asked = items.contains { $0.kind == .user }
         return TurnRead(harness: harness, session: session, items: RoomTurn.last(items), cut: !asked && page.more)
     }
+
+    /// A cross-node remote seat's last turn via Host A proxy (`GET /rooms/:id/seats/:handle/record`, `#6229`),
+    /// supporting `If-None-Match` / `304` + `ETag` on the newest page.
+    public func remoteLastTurn(handle: String, room: String, harness: String, session: String, previous: TurnRead? = nil, etag: String? = nil,
+                               pageSize: Int = RoomTurn.pageSize, pages: Int = RoomTurn.pages) async throws -> (turn: TurnRead, etag: String?) {
+        let sameSession = previous?.isOf(harness: harness, session: session) == true
+        let got: (record: SessionRecord, etag: String?)?
+        do {
+            got = try await remoteSeatRecord(handle, in: room, limit: pageSize, etag: sameSession ? etag : nil)
+        } catch APIError.http(status: 404, message: "no such session") where !sameSession || previous?.items.isEmpty == true {
+            return (TurnRead(harness: harness, session: session, items: [], cut: false), nil)
+        }
+        guard let got else {
+            // 304 Not Modified: keep what was already read for this session.
+            if let previous, sameSession { return (previous, etag) }
+            return (TurnRead(harness: harness, session: session, items: [], cut: false), etag)
+        }
+        var page = got.record
+        let freshEtag = got.etag
+        if !page.items.contains(where: { $0.kind == .user }), let previous, sameSession,
+           let first = page.items.first, let at = previous.items.firstIndex(where: { $0.id == first.id }) {
+            let joined = Array(previous.items[..<at]) + page.items
+            let most = pageSize * pages
+            return (TurnRead(harness: harness, session: session, items: Array(joined.suffix(most)), cut: previous.cut || joined.count > most), freshEtag)
+        }
+        var items = page.items
+        var read = 1
+        while !items.contains(where: { $0.kind == .user }), page.more, read < pages {
+            guard let older = try await remoteSeatRecord(handle, in: room, limit: pageSize, before: page.cursor) else { break }
+            page = older.record
+            items = page.items + items
+            read += 1
+        }
+        let asked = items.contains { $0.kind == .user }
+        return (TurnRead(harness: harness, session: session, items: RoomTurn.last(items), cut: !asked && page.more), freshEtag)
+    }
 }
 
 /// The Retries pressed, kept beyond one card (review #1238): for each failure — on its Mac, in its terminal and
@@ -266,7 +317,13 @@ public struct RetryLedger: Sendable, Equatable {
     public struct Key: Sendable, Hashable {
         public let mac: String?
         public let failure: RoomTurn.Failure
-        public init(mac: String?, failure: RoomTurn.Failure) { self.mac = mac; self.failure = failure }
+        /// Remote peer node identifier (`seat.nodeId ?? seat.from`) for cross-node seats; `nil` for local terminals (`#6229`).
+        public let node: String?
+        public init(mac: String?, failure: RoomTurn.Failure, node: String? = nil) {
+            self.mac = mac
+            self.failure = failure
+            self.node = node
+        }
     }
 
     private struct Entry: Sendable, Equatable {
@@ -301,7 +358,15 @@ public struct RetryLedger: Sendable, Equatable {
     public mutating func settle(mac: String?, seats: [RoomSeat], askedAt: ContinuousClock.Instant) {
         for (key, entry) in states where key.mac == mac && entry.state != .sending {
             guard let ended = entry.endedAt, askedAt > ended else { continue }
-            guard let seat = seats.first(where: { $0.terminal == key.failure.terminal }) else { continue }
+            // Match local keys strictly against local seats (`!isRemote`) and remote keys strictly against their peer
+            // so remote terminal IDs never collide with local terminals (`#6229`).
+            let seat: RoomSeat?
+            if let node = key.node {
+                seat = seats.first { $0.isRemote && ($0.nodeId ?? $0.from) == node && $0.terminal == key.failure.terminal }
+            } else {
+                seat = seats.first { !$0.isRemote && $0.terminal == key.failure.terminal }
+            }
+            guard let seat else { continue }
             if let at = seat.failedAt, at <= key.failure.at, seat.failedLine != nil {
                 // The same failure, or one from before it: not over.
                 continue

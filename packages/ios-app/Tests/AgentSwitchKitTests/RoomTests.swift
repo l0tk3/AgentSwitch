@@ -1755,4 +1755,78 @@ final class RoomTests: XCTestCase {
         XCTAssertEqual(cardless.state, .offline)
         XCTAssertFalse(cardless.canSetAdmin)
     }
+
+    /// `#6229`: decodes `RoomSeat.nodeId` & `RoomAttentionItem.nodeId`, allows remote attention items on ID collision,
+    /// lifts remote model/effort live switching gate while keeping Admin disabled, and verifies remote model/effort proxy routes.
+    func testRemoteSeatNodeIdAttentionAndModelEffortProxy() async throws {
+        // 1) RoomSeat.nodeId & lifted canSwitchModelLive (while offline/exited stay false and canSetAdmin stays false)
+        let idleRemoteJSON = """
+        {"handle":"rem","kind":"session","terminal":"rt-1","from":"studio-mini","nodeId":"peer-1","joinedAt":1,"addedBy":"you",
+         "canAdd":false,"byAgent":false,"left":null,"state":"idle",
+         "card":{"agent":"codex","name":"rem","cwd":"/srv/app","model":"gpt-6-luna","effort":"high","profileId":"default","sets":true,"node":"studio-mini"}}
+        """
+        let idleRemote = try JSONDecoder().decode(RoomSeat.self, from: Data(idleRemoteJSON.utf8))
+        XCTAssertTrue(idleRemote.isRemote)
+        XCTAssertEqual(idleRemote.nodeId, "peer-1")
+        XCTAssertEqual(idleRemote.remoteNodeName, "studio-mini")
+        XCTAssertFalse(idleRemote.canSetAdmin)
+        XCTAssertTrue(idleRemote.canSwitchModelLive)
+        XCTAssertTrue(idleRemote.canPickModelNow)
+        XCTAssertTrue(idleRemote.canPickEffortNow)
+
+        // 2) RoomAttentionItem.nodeId & pushedByLocalMac never drops remote items even when terminal ID collides
+        let attentionJSON = """
+        {"items":[
+          {"room":"r1","roomName":"Dev","kind":"permission","handle":"rem","terminal":"t-shared","nodeId":"peer-1","text":"","at":1000},
+          {"room":"r1","roomName":"Dev","kind":"asks","handle":"loc","terminal":"t-shared","text":"Choose","at":1000},
+          {"room":"r1","roomName":"Dev","kind":"question","handle":"rem","seq":5,"text":"Hi","at":1000}
+        ]}
+        """
+        let attention = try JSONDecoder().decode(RoomAttention.self, from: Data(attentionJSON.utf8))
+        XCTAssertEqual(attention.items.count, 3)
+        XCTAssertEqual(attention.items[0].nodeId, "peer-1")
+        XCTAssertNil(attention.items[1].nodeId)
+        XCTAssertFalse(attention.items[0].pushedByLocalMac(localTerminalIds: ["t-shared"]), "remote item must not be dropped as pushed by local Mac")
+        XCTAssertTrue(attention.items[1].pushedByLocalMac(localTerminalIds: ["t-shared"]), "local terminal item is pushed by local Mac")
+        XCTAssertTrue(attention.items[2].pushedByLocalMac(localTerminalIds: []))
+
+        // 3) GET /rooms/:id/seats/:handle/models, POST .../model, POST .../effort
+        let transport = FakeTransport { req, _ in
+            let method = req.httpMethod ?? ""
+            let path = req.url?.path ?? ""
+            if method == "GET", path == "/rooms/r1/seats/rem/models" {
+                return (json([
+                    "terminal": ["id": "rt-1", "harness": "codex", "cwd": "/srv/app", "mode": "auto", "name": "rem",
+                                 "customName": false, "status": "idle", "cols": 80, "rows": 24, "createdAt": 1,
+                                 "lastOutputAt": 2, "model": "gpt-6-luna", "effort": "high", "sets": true, "forked": false, "permissions": []],
+                    "models": ["codex": [["id": "gpt-6-luna", "name": "GPT-6 Luna", "efforts": ["low", "medium", "high", "xhigh"]]]],
+                    "defaults": ["codex": "gpt-6-luna"],
+                    "efforts": ["codex": ["low", "medium", "high", "xhigh"]],
+                    "effortDefaults": ["codex": "high"],
+                    "daybreak": [:],
+                    "profileModels": [:],
+                ]), httpResponse(req.url))
+            }
+            if method == "POST", path == "/rooms/r1/seats/rem/model" || path == "/rooms/r1/seats/rem/effort" {
+                return (json(["ok": true]), httpResponse(req.url))
+            }
+            return (json(["error": "unexpected \(method) \(path)"]), httpResponse(req.url, status: 500))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4400, kind: .lan)), transport: transport, token: "tok")
+
+        let catalog = try await api.remoteSeatModels("rem", in: "r1")
+        XCTAssertEqual(catalog.terminal?.id, "rt-1")
+        XCTAssertEqual(catalog.terminalList.offeredModels(for: "codex").map(\.id), ["gpt-6-luna"])
+        XCTAssertEqual(EffortDisplay.levels(catalog.terminalList, harness: "codex", current: "gpt-6-luna"), ["low", "medium", "high", "xhigh"])
+
+        try await api.setRemoteSeatModel("rem", in: "r1", model: "gpt-6-luna")
+        let modelBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests.last?.httpBody)) as? NSDictionary)
+        XCTAssertEqual(transport.requests.last?.url?.path, "/rooms/r1/seats/rem/model")
+        XCTAssertEqual(modelBody, ["model": "gpt-6-luna"])
+
+        try await api.setRemoteSeatEffort("rem", in: "r1", effort: "xhigh")
+        let effortBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests.last?.httpBody)) as? NSDictionary)
+        XCTAssertEqual(transport.requests.last?.url?.path, "/rooms/r1/seats/rem/effort")
+        XCTAssertEqual(effortBody, ["effort": "xhigh"])
+    }
 }
