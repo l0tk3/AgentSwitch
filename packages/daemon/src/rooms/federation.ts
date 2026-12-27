@@ -299,6 +299,9 @@ export class FederationHost {
         void this.sendUnbind(peer, roomId, seat.member, seat.remote.leaseEpoch);
         throw new RoomError(409, "远端席位已在绑定期间被移出");
       }
+      if (typeof res.body.hbSeq === "number" && Number.isSafeInteger(res.body.hbSeq) && res.body.hbSeq > 0) {
+        this.lastHbSeq.set(peer.fingerprint, Math.max(this.lastHbSeq.get(peer.fingerprint) ?? 0, res.body.hbSeq));
+      }
       this.noteRemoteState(peer, seat.member, seat.remote.leaseEpoch, "idle");
       this.o.changed?.(roomId);
       return seat;
@@ -798,6 +801,7 @@ export class FederationHost {
     this.resetBackoff(peer.fingerprint);
     const now = this.now();
     const reported = new Map<string, SeatLive["state"]>();
+    const reportedMaxEpoch = new Map<string, number>();
     let hasReported = false;
     let applyHeartbeat = true;
     if (Array.isArray(reportedInput)) {
@@ -810,6 +814,7 @@ export class FederationHost {
         const ep = Number(epStr);
         if (!rId || !mem || !Number.isSafeInteger(ep) || !VALID_SEAT_STATES.has(st as SeatLive["state"])) continue;
         reported.set(`${rId}:${mem}:${ep}`, st as SeatLive["state"]);
+        reportedMaxEpoch.set(`${rId}:${mem}`, Math.max(reportedMaxEpoch.get(`${rId}:${mem}`) ?? 0, ep));
       }
     } else if (reportedInput && typeof reportedInput === "object" && Array.isArray((reportedInput as Record<string, unknown>).states)) {
       hasReported = true;
@@ -826,6 +831,7 @@ export class FederationHost {
         const st = typeof item?.state === "string" ? item.state : "";
         if (!rId || !mem || !Number.isSafeInteger(ep) || !VALID_SEAT_STATES.has(st as SeatLive["state"])) continue;
         reported.set(`${rId}:${mem}:${ep}`, st as SeatLive["state"]);
+        reportedMaxEpoch.set(`${rId}:${mem}`, Math.max(reportedMaxEpoch.get(`${rId}:${mem}`) ?? 0, ep));
       }
     }
     const bindings = this.o.store.remoteSeats()
@@ -834,17 +840,24 @@ export class FederationHost {
         if (applyHeartbeat) {
           const cacheKey = this.seatKey("", seat.member, seat.remote.leaseEpoch);
           const prev = this.liveCache.get(cacheKey);
-          let nextState: SeatLive["state"];
-          if (hasReported) {
-            nextState = reported.get(`${room.id}:${seat.member}:${seat.remote.leaseEpoch}`) ?? "offline";
-          } else {
-            nextState = prev && prev.state !== "offline" ? prev.state : "idle";
+          const exactState = reported.get(`${room.id}:${seat.member}:${seat.remote.leaseEpoch}`);
+          const seenEpoch = reportedMaxEpoch.get(`${room.id}:${seat.member}`) ?? 0;
+          // If this heartbeat reported an OLDER leaseEpoch for the same seat, it was sent before the epoch bump:
+          // never clobber the newer leaseEpoch's fresh live state with `"offline"` (#6112)!
+          const staleForEpoch = hasReported && exactState === undefined && seenEpoch > 0 && seenEpoch < seat.remote.leaseEpoch;
+          if (!staleForEpoch) {
+            let nextState: SeatLive["state"];
+            if (hasReported) {
+              nextState = exactState ?? "offline";
+            } else {
+              nextState = prev && prev.state !== "offline" ? prev.state : "idle";
+            }
+            this.liveCache.set(cacheKey, {
+              state: nextState,
+              updatedAt: now,
+              ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
+            });
           }
-          this.liveCache.set(cacheKey, {
-            state: nextState,
-            updatedAt: now,
-            ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
-          });
         }
         return {
           roomId: room.id,
@@ -1129,8 +1142,10 @@ export class FederationPeer {
   private readonly inFlightTurnEnds = new Set<string>();
   /** Durable unconfirmed default-unread `room_read` opIds persisted in `pending-reads.json` (#6093, #6103). */
   private pendingReads: PendingUnreadRead[] = [];
-  /** In-flight unread `opId`s so concurrent default reads never collide or deadlock across clears (#6103, #6107). */
+  /** In-flight unread `opId`s so concurrent default reads never collide (#6103). */
   private readonly inFlightUnreadOps = new Set<string>();
+  /** Per-(binding, leaseEpoch, clearedSeq) mutex serializing concurrent default-unread reads without deadlocking across clears (#6109). */
+  private readonly unreadReadLocks = new Map<string, Promise<void>>();
   /** Per-room mirror generation & revision guards to reject stale downloads / prevent resurrecting cleaned mirrors. */
   private readonly mirrorGen = new Map<string, number>();
   private readonly mirrorRev = new Map<string, number>();
@@ -1229,12 +1244,18 @@ export class FederationPeer {
     return true;
   }
 
-  /** Computes the real local terminal state to report during reconcile heartbeats (#6099). */
+  /** Computes the real local terminal state to report during reconcile heartbeats (#6099), pinning first observed
+   *  non-empty `sessionId` even if no tool call has fired yet (#6109). */
   private reportedSeatState(binding: RemoteBinding): SeatLive["state"] {
     const info = this.o.terminalInfo(binding.terminal);
     if (!info) return "exited";
     if (info.state === "exited" || info.state === "signed_out") return info.state;
-    if (binding.sessionId && info.sessionId !== binding.sessionId) return "exited";
+    if (binding.sessionId) {
+      if (info.sessionId !== binding.sessionId) return "exited";
+    } else if (info.sessionId) {
+      binding.sessionId = info.sessionId;
+      this.saveBindings();
+    }
     return info.state;
   }
 
@@ -1359,7 +1380,8 @@ export class FederationPeer {
       existing.lastLeaseVerifiedAt = now;
       if (contentRev > existing.contentRev) existing.contentRev = contentRev;
       this.saveBindings();
-      return { status: 200, body: { ok: true, member, leaseEpoch, terminal } };
+      const hbSeq = this.nextOpSeq(`__hb:${hostPeer.fingerprint}`);
+      return { status: 200, body: { ok: true, member, leaseEpoch, terminal, hbSeq } };
     }
     // Higher leaseEpoch supersedes previous epoch: remove old epoch's inbox so new lease never inherits old deliveries!
     if (existing && existing.leaseEpoch < leaseEpoch) {
@@ -1386,7 +1408,8 @@ export class FederationPeer {
     };
     this.bindings.set(key, binding);
     this.saveBindings();
-    return { status: 200, body: { ok: true, member, leaseEpoch, terminal } };
+    const hbSeq = this.nextOpSeq(`__hb:${hostPeer.fingerprint}`);
+    return { status: 200, body: { ok: true, member, leaseEpoch, terminal, hbSeq } };
   }
 
   /** Inbound `POST /rooms/federation/unbind`: records revoked tombstone, clears ONLY this lease's inbox, and removes
@@ -1963,9 +1986,44 @@ export class FederationPeer {
     args: Record<string, unknown>,
     opts: { readonly opId?: string; readonly opSeq?: number; readonly retries?: number } = {},
   ): Promise<{ readonly status: number; readonly ok: boolean; readonly opId: string; readonly answer?: KitAnswer; readonly error?: string }> {
+    const initial = this.bindings.get(bindingKey);
+    if (!initial) return { status: 410, ok: false, opId: opts.opId ?? "", error: "no_binding" };
+    const initialEpoch = initial.leaseEpoch;
+    const normalizedForCheck: Record<string, unknown> = { ...args };
+    delete normalizedForCheck.room;
+    if (!opts.opId && isDefaultUnreadRead(tool, normalizedForCheck)) {
+      // Key lock by `(bindingKey, leaseEpoch, clearedSeq)` so same-epoch/same-generation reads serialize cleanly
+      // without deadlocking across a room clear, and re-verify `leaseEpoch` on dequeue (#6108, #6109)!
+      const lockKey = `${initial.key}:${initialEpoch}:${initial.clearedSeq}`;
+      const prev = this.unreadReadLocks.get(lockKey) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      const tail = prev.then(() => gate);
+      this.unreadReadLocks.set(lockKey, tail);
+      await prev;
+      try {
+        const cur = this.bindings.get(bindingKey);
+        if (!cur || cur.leaseEpoch !== initialEpoch) {
+          return { status: 410, ok: false, opId: opts.opId ?? "", error: "stale_seat_lease" };
+        }
+        return await this.doCallRpc(bindingKey, initialEpoch, tool, args, opts);
+      } finally {
+        release();
+        if (this.unreadReadLocks.get(lockKey) === tail) this.unreadReadLocks.delete(lockKey);
+      }
+    }
+    return this.doCallRpc(bindingKey, initialEpoch, tool, args, opts);
+  }
+
+  private async doCallRpc(
+    bindingKey: string,
+    expectedEpoch: number,
+    tool: string,
+    args: Record<string, unknown>,
+    opts: { readonly opId?: string; readonly opSeq?: number; readonly retries?: number } = {},
+  ): Promise<{ readonly status: number; readonly ok: boolean; readonly opId: string; readonly answer?: KitAnswer; readonly error?: string }> {
     const binding = this.bindings.get(bindingKey);
-    if (!binding) return { status: 410, ok: false, opId: opts.opId ?? "", error: "no_binding" };
-    const expectedEpoch = binding.leaseEpoch;
+    if (!binding || binding.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId: opts.opId ?? "", error: "no_binding" };
     // Security (#6090): reject RPC/upload/sync if terminal switched to a different sessionId OR pairing was revoked!
     if (!this.verifyTerminalIdentity(binding)) {
       return { status: 403, ok: false, opId: opts.opId ?? "", error: "terminal_session_changed" };
@@ -2142,13 +2200,12 @@ export class FederationPeer {
           if (res.status === 200 && res.body.ok === true && res.body.opId === opId && res.body.answer && typeof (res.body.answer as KitAnswer).text === "string") {
             const respCleared = typeof res.body.clearedSeq === "number" ? res.body.clearedSeq : startCleared;
             const respDeleteRev = typeof res.body.deleteRev === "number" ? res.body.deleteRev : startDeleteRev;
-            const respRedacted = res.body.redacted === true;
-            if (!respRedacted && live.clearedSeq > respCleared) {
+            // Even a `redacted: true` reply can carry surviving unread messages, so NEVER exempt it from a newer clear or delete (#6109)!
+            if (live.clearedSeq > respCleared) {
               if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
               return { status: 409, ok: false, opId, error: "stale_room_cleared" };
             }
-            // Reject stale `room_read` reply if B already learned of a single-message deletion after A computed it (#6103)!
-            if (tool === "room_read" && !respRedacted && (live.deleteRev ?? 0) > respDeleteRev) {
+            if (tool === "room_read" && (live.deleteRev ?? 0) > respDeleteRev) {
               if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
               return { status: 409, ok: false, opId, error: "stale_room_deleted" };
             }

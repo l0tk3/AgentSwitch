@@ -1672,5 +1672,87 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       expect(m.hostA.remoteLiveState(seat)).toBe("exited");
       m.hostA.close();
     }
+
+    // 14. Redacted replay containing surviving text is still invalidated by a newer clear (#6109 ①)
+    {
+      const { m, id, enroll, key, say } = lab();
+      await enroll(); say("surviveUntilClear6109");
+      const second = say("removed6109");
+      const orig = m.transportB.json; let step = 0;
+      m.transportB.json = async (...a) => {
+        const r = await orig(...a);
+        if (a[2].endsWith("/rpc") && r.status === 200) {
+          if (++step === 1) throw new Error("first response lost");
+          if (step === 2) { m.a.store.clearMessages(id); await m.peerB.reconcileAllHosts(); }
+        }
+        return r;
+      };
+      expect((await m.peerB.callRpc(key(), "room_read", {}, { retries: 0 })).ok).toBe(false);
+      m.a.store.deleteMessage(id, second.seq);
+      const replay = await m.peerB.callRpc(key(), "room_read", {});
+      expect(replay.answer?.text ?? "").not.toContain("surviveUntilClear6109");
+      m.hostA.close();
+    }
+
+    // 15. First sessionId seen by heartbeat before any tool call also pins identity across restart (#6109 ②)
+    {
+      const { m, id, enroll, key } = lab();
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: null });
+      await enroll();
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "first" });
+      await m.peerB.reconcileAllHosts();
+      m.restartPeer();
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "later" });
+      await m.peerB.callRpc(key(), "room_post", { text: "later6109" });
+      expect(m.a.store.messages(id).map((x) => x.text)).not.toContain("later6109");
+      m.hostA.close();
+    }
+
+    // 16. Queued unread read aborts cleanly on unbind or new leaseEpoch without issuing a second RPC (#6109 ③)
+    for (const transition of ["unbound", "new-epoch"] as const) {
+      const { m, id, enroll, key, say } = lab();
+      const seat = await enroll(); say("previous6109");
+      const k = key(), entered = barrier(), release = barrier(), orig = m.transportB.json;
+      const epochs: number[] = [];
+      m.transportB.json = async (...a) => {
+        const r = await orig(...a);
+        if (a[2].endsWith("/rpc")) {
+          epochs.push((a[3] as { leaseEpoch: number }).leaseEpoch);
+          if (epochs.length === 1) { entered.go(); await release.wait; }
+        }
+        return r;
+      };
+      const first = m.peerB.callRpc(k, "room_read", {}, { retries: 0 }); await entered.wait;
+      const queued = m.peerB.callRpc(k, "room_read", {}, { retries: 0 });
+      if (transition === "unbound") await m.hostA.unseatRemote(id, "worker");
+      else {
+        m.b.terminalAlive.set("two", { state: "idle", sessionId: "new" });
+        expect(m.peerB.handleBind(m.pair.callerAOnB, { roomId: id, member: seat.member, handle: seat.handle, leaseEpoch: 2, terminal: "two", hostFingerprint: m.a.fp }).status).toBe(200);
+      }
+      release.go();
+      const both = await Promise.all([first, queued]);
+      expect(both.some((x) => x.answer?.text.includes("previous6109"))).toBe(false);
+      expect(epochs).toEqual([1]);
+      m.hostA.close();
+    }
+
+    // 17. Stale epoch-1 heartbeat arriving after epoch-2 re-seat does not clobber epoch-2 live state to offline (#6112)
+    {
+      const { m, id, enroll } = lab();
+      const s1 = await enroll();
+      const entered = barrier(), release = barrier(), orig = m.transportB.json;
+      let held = false;
+      m.transportB.json = async (...a) => {
+        if (!held && a[2].endsWith("/reconcile")) { held = true; entered.go(); await release.wait; }
+        return orig(...a);
+      };
+      const staleHb = m.peerB.reconcileAllHosts(); await entered.wait;
+      await m.hostA.unseatRemote(id, s1.handle);
+      const s2 = await m.hostA.seatRemoteMember(id, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null } });
+      expect(m.hostA.remoteLiveState(s2)).toBe("idle");
+      release.go(); await staleHb;
+      expect(m.hostA.remoteLiveState(s2)).toBe("idle");
+      m.hostA.close();
+    }
   });
 });
