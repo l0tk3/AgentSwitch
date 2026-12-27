@@ -129,7 +129,9 @@ function createMesh(fault?: FaultHook, clock?: { now: () => number }, opts?: { l
         const deliveryIds = url.searchParams.getAll("deliveryId");
         res = hostA.handleLeaseCheck(pair.callerBOnA, url.searchParams.get("roomId") ?? "", url.searchParams.get("member") ?? "", Number(url.searchParams.get("leaseEpoch") ?? "0"), deliveryIds);
       }
-      else if (url.pathname === "/rooms/federation/reconcile") res = hostA.handleReconcile(pair.callerBOnA);
+      else if (url.pathname === "/rooms/federation/reconcile") {
+        res = hostA.handleReconcile(pair.callerBOnA, payload);
+      }
       else if (/^\/rooms\/federation\/[^/]+\/manifest$/.test(url.pathname)) {
         const roomId = url.pathname.split("/")[3]!;
         const sc = (url.searchParams.get("scope") ?? "all") as "record" | "files" | "all";
@@ -1375,6 +1377,180 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       await m.peerB.reconcileAllHosts();
       expect(m.a.store.get(id).receipts[String(item.seq)]?.worker).toBeUndefined();
       expect(m.peerB.inboxOf(key())[0]?.phase).toBe("settled");
+      m.hostA.close();
+    }
+  });
+
+  // All #6098/#6099/#6101 cases: null sessionId pinning, mid-retry session swap, multi-file unpair guard,
+  // queued sync revocation guard, cross-session Stop isolation, 40x concurrent Stop flush, virtual-clock
+  // 5s/30s production beat (healthy idle vs exited terminal), persisted unread replay + single-delete, and concurrent unread reads!
+  it("passes all #6098/#6099/#6101 cases: null sessionId pinning, upload/retry/sync revocation guards, production beat liveness, persisted unread + single-delete, and concurrent unread reads", async () => {
+    const barrier = () => {
+      let go!: () => void;
+      const wait = new Promise<void>((resolve) => { go = resolve; });
+      return { go, wait };
+    };
+    const lab = () => {
+      let now = 1800000000000;
+      const m = createMesh(undefined, { now: () => now });
+      const { id } = m.a.store.create({ name: "review6098" });
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "first" });
+      const enroll = () => m.hostA.seatRemoteMember(id, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null } });
+      const say = (text: string) => m.a.store.post(id, { from: "you", text: `@worker ${text}` });
+      const key = () => m.peerB.listBindings()[0]!.key;
+      const dispatch = () => { const b = m.peerB.listBindings()[0]!; return m.hostA.deliverSeatOnce(id, b.member, b.leaseEpoch); };
+      return { m, id, enroll, say, key, dispatch };
+    };
+
+    // 1. Null sessionId at bind is permanently pinned on first observed sessionId and survives restart (#6098 ①)
+    {
+      const { m, id, enroll, key } = lab();
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: null });
+      await enroll();
+      const k = key();
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "first" });
+      const first = await m.peerB.callRpc(k, "room_post", { text: "first6098" });
+      expect(first.ok).toBe(true);
+      m.restartPeer();
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "another" });
+      const second = await m.peerB.callRpc(k, "room_post", { text: "another6098" });
+      expect(second.ok).toBe(false);
+      expect(m.a.store.messages(id).map((x) => x.text)).not.toContain("another6098");
+      m.hostA.close();
+    }
+
+    // 2. Terminal switched session before RPC retry — retry must not fire (#6098 ②)
+    {
+      const { m, id, enroll, key } = lab();
+      await enroll();
+      const orig = m.transportB.json;
+      let calls = 0;
+      m.transportB.json = async (...a) => {
+        if (a[2].endsWith("/rpc") && ++calls === 1) {
+          m.b.terminalAlive.set("one", { state: "idle", sessionId: "other" });
+          throw new Error("connection unavailable");
+        }
+        return orig(...a);
+      };
+      await m.peerB.callRpc(key(), "room_post", { text: "retry6098" });
+      expect(m.a.store.messages(id)).toHaveLength(0);
+      expect(calls).toBe(1);
+      m.hostA.close();
+    }
+
+    // 3. Unpair after file 1 upload must not upload file 2 or post (#6098 ③)
+    {
+      const { m, id, enroll, key } = lab();
+      await enroll();
+      const dir = tempHome("qa6098-");
+      const files = ["a", "b"].map((x) => { const p = join(dir, `${x}.txt`); writeFileSync(p, x); return p; });
+      const orig = m.transportB.bytes;
+      let uploads = 0;
+      m.transportB.bytes = async (...a) => {
+        const out = await orig(...a);
+        if (a[2].includes("/upload?") && ++uploads === 1) m.b.book.inboundGone(m.pair.callerAOnB.deviceId);
+        return out;
+      };
+      await m.peerB.callRpc(key(), "room_post", { text: "upload6098", files });
+      expect([uploads, m.a.store.messages(id).length]).toEqual([1, 0]);
+      m.hostA.close();
+    }
+
+    // 4. Revoked during blob fetch blocks write AND queued second sync manifest (#6098 ④)
+    {
+      const { m, id, enroll, key } = lab();
+      await enroll();
+      writeFileSync(join(m.a.store.folder(id), "report.txt"), "private6098");
+      const entered = barrier(), release = barrier();
+      const orig = m.transportB.bytes, json = m.transportB.json;
+      let manifests = 0;
+      m.transportB.bytes = async (...a) => { const out = await orig(...a); entered.go(); await release.wait; return out; };
+      m.transportB.json = async (...a) => { if (a[2].includes("/manifest?")) manifests++; return json(...a); };
+      const one = m.peerB.syncMirror(key(), "files"); await entered.wait;
+      const two = m.peerB.syncMirror(key(), "files");
+      m.b.book.inboundGone(m.pair.callerAOnB.deviceId);
+      release.go(); await Promise.allSettled([one, two]);
+      const p = join(m.peerB.mirrorDir(m.pair.peerAOnB.id, id), "files", "report.txt");
+      expect([existsSync(p), manifests]).toEqual([false, 1]);
+      m.hostA.close();
+    }
+
+    // 5. Different session Stop must not settle earlier session's batch (#6098 ⑤)
+    {
+      const { m, id, enroll, key, say, dispatch } = lab();
+      await enroll();
+      const item = say("previous6098"); await dispatch(); await m.peerB.pumpInbox(key());
+      expect(m.a.store.get(id).receipts[String(item.seq)]?.worker).toBe("delivered");
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "other" });
+      await m.peerB.onTerminalTurnEnd("one");
+      expect(m.a.store.get(id).receipts[String(item.seq)]?.worker).toBe("delivered");
+      m.hostA.close();
+    }
+
+    // 6. Production beat virtual clock: healthy idle stays online between 30s reconciles, exited terminal reports exited (#6099)
+    for (const exited of [false, true]) {
+      let now = 1800000000000;
+      const m = createMesh(undefined, { now: () => now });
+      const { id } = m.a.store.create({ name: "live6099" });
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "first" });
+      const seat = await m.hostA.seatRemoteMember(id, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null } });
+      if (exited) m.b.terminalAlive.set("one", { state: "exited", sessionId: "first" });
+      const wrong: number[] = [];
+      for (let tick = 1; tick <= 13; tick++) {
+        now += 5000;
+        m.hostA.scheduleAll();
+        for (const b of m.peerB.listBindings()) await m.peerB.pumpInbox(b.key);
+        if (tick % 6 === 1) await m.peerB.reconcileAllHosts();
+        const state = m.hostA.remoteLiveState(seat);
+        if (exited ? (tick >= 7 && state === "idle") : state === "offline") wrong.push(tick * 5);
+      }
+      expect(wrong).toEqual([]);
+      m.hostA.close();
+    }
+
+    // 7. Persisted default-unread replay after single-message delete: never resurrects deleted #1, never skips surviving #2 (#6101)
+    {
+      const { m, id, enroll, say, key } = lab();
+      await enroll();
+      const m1 = say("deleted6101");
+      say("surviving6101");
+      const orig = m.transportB.json;
+      m.transportB.json = async (...a) => {
+        const res = await orig(...a);
+        if (a[2].endsWith("/rpc") && res.status === 200) throw new Error("lost reply");
+        return res;
+      };
+      expect((await m.peerB.callRpc(key(), "room_read", {})).ok).toBe(false);
+      m.transportB.json = orig;
+      m.a.store.deleteMessage(id, m1.seq);
+      m.restartPeer();
+      const replayed = await m.peerB.callRpc(key(), "room_read", {});
+      expect(replayed.ok).toBe(true);
+      expect(replayed.answer?.text ?? "").not.toContain("deleted6101");
+      expect(replayed.answer?.text ?? "").toContain("surviving6101");
+      m.hostA.close();
+    }
+
+    // 8. Concurrent default-unread reads serialize cleanly: first gets #1, second gets #2 (#6101)
+    {
+      const { m, enroll, say, key } = lab();
+      await enroll();
+      say("pageOne6101");
+      const entered = barrier(), release = barrier();
+      const orig = m.transportB.json;
+      let firstRpc = true;
+      m.transportB.json = async (...a) => {
+        const res = await orig(...a);
+        if (firstRpc && a[2].endsWith("/rpc")) { firstRpc = false; entered.go(); await release.wait; }
+        return res;
+      };
+      const r1 = m.peerB.callRpc(key(), "room_read", {}); await entered.wait;
+      say("pageTwo6101");
+      const r2 = m.peerB.callRpc(key(), "room_read", {});
+      release.go();
+      const [a1, a2] = await Promise.all([r1, r2]);
+      expect(a1.answer?.text ?? "").toContain("pageOne6101");
+      expect(a2.answer?.text ?? "").toContain("pageTwo6101");
       m.hostA.close();
     }
   });

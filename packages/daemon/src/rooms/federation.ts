@@ -47,7 +47,11 @@ const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 15_000;
 const LEASE_VERIFY_MS = 15_000;
 const AUTO_SYNC_MAX_BYTES = 5 * 1024 * 1024;
-const REMOTE_STATE_TTL_MS = 12_000;
+/** Live presence TTL (> 30s production reconcile cadence so healthy idle seats stay online between ticks; #6099). */
+const REMOTE_STATE_TTL_MS = 45_000;
+const VALID_SEAT_STATES: ReadonlySet<SeatLive["state"]> = new Set([
+  "busy", "waiting", "idle", "exited", "reconnecting", "limited", "signed_out", "blocked", "error", "offline",
+]);
 
 const PHASE_RANK: Readonly<Record<FederationDeliveryPhase, number>> = {
   sending: 0,
@@ -653,11 +657,33 @@ export class FederationHost {
           if (existing.req_hash !== reqHash) {
             return { status: 409, body: { ok: false, error: "op_id_payload_mismatch", opId } };
           }
-          // Delete/clear occurred after this `room_read` was cached (#6075): do NOT resurrect deleted text!
+          // Delete/clear occurred after this `room_read` was cached (#6075, #6101): NEVER resurrect deleted text,
+          // while preserving any still-live messages from a default-unread page so single-delete doesn't skip them!
           if (existing.redacted === 1 && existing.tool === "room_read") {
             const latest = this.o.store.get(roomId);
-            const liveAnswer: KitAnswer = { text: `Messages in "${latest.name}" were deleted or cleared after this read; call room_read again for current messages.` };
-            return { status: 200, body: { ok: true, opId, answer: liveAnswer, redacted: true, contentRev: latest.contentRev ?? 0, clearedSeq: latest.cleared?.seq ?? 0 } };
+            const clearedSeq = latest.cleared?.seq ?? 0;
+            let survivingText: string | null = null;
+            if (existing.read_seqs_json) {
+              try {
+                const readSeqs = (JSON.parse(existing.read_seqs_json) as unknown[])
+                  .filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n > clearedSeq);
+                if (readSeqs.length > 0) {
+                  const want = new Set(readSeqs);
+                  const minSeq = Math.min(...readSeqs);
+                  const liveMsgs = this.o.store.messages(roomId, { after: minSeq - 1 }).filter((m) => want.has(m.seq) && !m.deleted);
+                  if (liveMsgs.length > 0) {
+                    survivingText = [
+                      `Room "${latest.name}" — surviving unread messages (some earlier messages were deleted):`,
+                      ...liveMsgs.map((m) => `#${m.seq} @${m.from}${m.to.length ? ` → ${m.to.map((h) => `@${h}`).join(" ")}` : ""}\n${m.text}${m.files?.length ? `\nFiles: ${m.files.join(", ")}` : ""}`),
+                    ].join("\n\n");
+                  }
+                }
+              } catch { /* fall back to redacted notice */ }
+            }
+            const liveAnswer: KitAnswer = {
+              text: survivingText ?? `Messages in "${latest.name}" were deleted or cleared after this read; call room_read again for current messages.`,
+            };
+            return { status: 200, body: { ok: true, opId, answer: liveAnswer, redacted: true, contentRev: latest.contentRev ?? 0, clearedSeq } };
           }
           return { status: existing.status, body: JSON.parse(existing.response_json) as Record<string, unknown> };
         }
@@ -675,12 +701,20 @@ export class FederationHost {
           }
         }
 
+        const trackUnread = isDefaultUnreadRead(tool, args);
+        const beforeUnread = trackUnread ? this.o.store.unreadOf(roomId, seat.handle).map((m) => m.seq) : [];
         const ran = this.o.kit.callForRemoteSeat(room, seat, tool, args, {
           resolvedFiles,
           ...(mirrorRecordDir ? { mirrorRecordDir } : {}),
           ...(mirrorFilesDir ? { mirrorFilesDir } : {}),
         });
         notifyChanged = ran.notifyChanged;
+        let readSeqsJson = "";
+        if (trackUnread && beforeUnread.length > 0) {
+          const afterUnread = new Set(this.o.store.unreadOf(roomId, seat.handle).map((m) => m.seq));
+          const newlyRead = beforeUnread.filter((s) => !afterUnread.has(s));
+          if (newlyRead.length > 0) readSeqsJson = JSON.stringify(newlyRead);
+        }
         const latestRoom = this.o.store.get(roomId);
         const responseBody: Record<string, unknown> = {
           ok: true,
@@ -693,6 +727,7 @@ export class FederationHost {
           room_id: roomId, member, lease_epoch: leaseEpoch, op_id: opId, op_seq: opSeq,
           req_hash: reqHash, status: 200, response_json: JSON.stringify(responseBody),
           tool, content_rev: latestRoom.contentRev ?? 0, redacted: 0, created_at: this.now(),
+          read_seqs_json: readSeqsJson,
         });
         return { status: 200, body: responseBody };
       });
@@ -746,20 +781,53 @@ export class FederationHost {
     }
   }
 
-  /** Authoritative active-bindings snapshot `GET /rooms/federation/reconcile` for peer B to prune orphans & verify state. */
-  handleReconcile(caller: RemoteCaller | null): { readonly status: number; readonly body: Record<string, unknown> } {
+  /** Authoritative active-bindings snapshot `POST /rooms/federation/reconcile` (or legacy `GET`) for peer B to prune
+   *  orphans & report real per-seat terminal liveness (separating daemon reachability from terminal survival; #6090, #6099). */
+  handleReconcile(
+    caller: RemoteCaller | null,
+    reportedInput?: readonly string[] | Record<string, unknown>,
+  ): { readonly status: number; readonly body: Record<string, unknown> } {
     const peer = resolveCallerPeer(caller, this.o.book);
     if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
     this.resetBackoff(peer.fingerprint);
     const now = this.now();
+    const reported = new Map<string, SeatLive["state"]>();
+    let hasReported = false;
+    if (Array.isArray(reportedInput)) {
+      hasReported = true;
+      for (const raw of reportedInput) {
+        if (typeof raw !== "string") continue;
+        const parts = raw.split(":");
+        if (parts.length !== 4) continue;
+        const [rId, mem, epStr, st] = parts as [string, string, string, string];
+        const ep = Number(epStr);
+        if (!rId || !mem || !Number.isSafeInteger(ep) || !VALID_SEAT_STATES.has(st as SeatLive["state"])) continue;
+        reported.set(`${rId}:${mem}:${ep}`, st as SeatLive["state"]);
+      }
+    } else if (reportedInput && typeof reportedInput === "object" && Array.isArray((reportedInput as Record<string, unknown>).states)) {
+      hasReported = true;
+      for (const item of (reportedInput as Record<string, unknown>).states as Record<string, unknown>[]) {
+        const rId = typeof item?.roomId === "string" ? item.roomId : "";
+        const mem = typeof item?.member === "string" ? item.member : "";
+        const ep = typeof item?.leaseEpoch === "number" ? item.leaseEpoch : 0;
+        const st = typeof item?.state === "string" ? item.state : "";
+        if (!rId || !mem || !Number.isSafeInteger(ep) || !VALID_SEAT_STATES.has(st as SeatLive["state"])) continue;
+        reported.set(`${rId}:${mem}:${ep}`, st as SeatLive["state"]);
+      }
+    }
     const bindings = this.o.store.remoteSeats()
       .filter(({ seat }) => safeEqual(seat.remote.peerFingerprint, peer.fingerprint))
       .map(({ room, seat }) => {
-        // Refresh live presence cache for every active seat of this healthy peer (#6090).
         const cacheKey = this.seatKey("", seat.member, seat.remote.leaseEpoch);
         const prev = this.liveCache.get(cacheKey);
+        let nextState: SeatLive["state"];
+        if (hasReported) {
+          nextState = reported.get(`${room.id}:${seat.member}:${seat.remote.leaseEpoch}`) ?? "offline";
+        } else {
+          nextState = prev && prev.state !== "offline" ? prev.state : "idle";
+        }
         this.liveCache.set(cacheKey, {
-          state: prev && prev.state !== "offline" ? prev.state : "idle",
+          state: nextState,
           updatedAt: now,
           ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
         });
@@ -941,7 +1009,7 @@ export type RemoteBinding = {
   readonly handle: string;
   readonly leaseEpoch: number;
   readonly terminal: string;
-  readonly sessionId?: string;       // Captured terminal session ID so arbiter verifies target identity
+  sessionId?: string;                // Captured terminal session ID so arbiter verifies target identity (pinned on first observation if null at bind; #6098)
   readonly boundAt: number;
   lastLeaseVerifiedAt: number;
   contentRev: number;
@@ -1044,6 +1112,8 @@ export class FederationPeer {
   private readonly inFlightTurnEnds = new Set<string>();
   /** Durable unconfirmed default-unread `room_read` opIds persisted in `pending-reads.json` (#6093). */
   private pendingReads = new Map<string, PendingUnreadRead>();
+  /** Per-binding mutex serializing concurrent default-unread `room_read` calls (#6101). */
+  private readonly unreadReadLocks = new Map<string, Promise<void>>();
   /** Per-room mirror generation & revision guards to reject stale downloads / prevent resurrecting cleaned mirrors. */
   private readonly mirrorGen = new Map<string, number>();
   private readonly mirrorRev = new Map<string, number>();
@@ -1110,8 +1180,12 @@ export class FederationPeer {
     return `${bindingKey}:${leaseEpoch}`;
   }
 
-  private clearPendingRead(slotKey: string): void {
-    if (this.pendingReads.delete(slotKey)) this.savePendingReads();
+  private clearPendingRead(slotKey: string, expectedOpId?: string): void {
+    const cur = this.pendingReads.get(slotKey);
+    if (!cur) return;
+    if (expectedOpId && cur.opId !== expectedOpId) return;
+    this.pendingReads.delete(slotKey);
+    this.savePendingReads();
   }
 
   /** Advances a binding's known `clearedSeq`, scrubbing cleared inbox entries, pending unread ops, and stale attachment copies. */
@@ -1123,18 +1197,32 @@ export class FederationPeer {
     if (kept.length !== curInbox.length) this.saveInbox(binding.key, binding.leaseEpoch, kept);
     const slotKey = this.pendingReadKey(binding.key, binding.leaseEpoch);
     const pr = this.pendingReads.get(slotKey);
-    if (pr && newClearedSeq > pr.clearedSeqAtStart) this.clearPendingRead(slotKey);
+    if (pr && newClearedSeq > pr.clearedSeqAtStart) this.clearPendingRead(slotKey, pr.opId);
     if (SAFE_ID.test(binding.hostNodeId) && SAFE_ID.test(binding.roomId)) {
       try { rmSync(join(this.mirrorDir(binding.hostNodeId, binding.roomId), "attachments"), { recursive: true, force: true }); } catch { /* absent */ }
     }
   }
 
-  /** Verifies that the local terminal behind `binding` is alive AND still running the same captured sessionId (#6090). */
+  /** Verifies that the local terminal behind `binding` is alive AND still running the same captured sessionId (#6090).
+   *  If `sessionId` was null at bind time, permanently pins & persists the first observed non-empty `sessionId` (#6098). */
   private verifyTerminalIdentity(binding: RemoteBinding): boolean {
     const info = this.o.terminalInfo(binding.terminal);
     if (!info || info.state === "exited" || info.state === "signed_out") return false;
-    if (binding.sessionId && info.sessionId !== binding.sessionId) return false;
+    if (binding.sessionId) return info.sessionId === binding.sessionId;
+    if (info.sessionId) {
+      binding.sessionId = info.sessionId;
+      this.saveBindings();
+    }
     return true;
+  }
+
+  /** Computes the real local terminal state to report during reconcile heartbeats (#6099). */
+  private reportedSeatState(binding: RemoteBinding): SeatLive["state"] {
+    const info = this.o.terminalInfo(binding.terminal);
+    if (!info) return "exited";
+    if (info.state === "exited" || info.state === "signed_out") return info.state;
+    if (binding.sessionId && info.sessionId !== binding.sessionId) return "exited";
+    return info.state;
   }
 
   /** Returns the mutually-paired host peer for `binding`, or null if unpaired or inbound pairing was revoked (#6090). */
@@ -1698,10 +1786,14 @@ export class FederationPeer {
    *  in flight is NEVER erased by an older empty snapshot! */
   async reconcileWithHost(hostPeer: Peer): Promise<{ readonly pruned: number; readonly active: number }> {
     const snapshot = new Map<string, number>();
+    const states: { readonly roomId: string; readonly member: string; readonly leaseEpoch: number; readonly state: SeatLive["state"] }[] = [];
     for (const b of this.bindings.values()) {
-      if (safeEqual(b.hostFingerprint, hostPeer.fingerprint)) snapshot.set(b.key, b.leaseEpoch);
+      if (safeEqual(b.hostFingerprint, hostPeer.fingerprint)) {
+        snapshot.set(b.key, b.leaseEpoch);
+        states.push({ roomId: b.roomId, member: b.member, leaseEpoch: b.leaseEpoch, state: this.reportedSeatState(b) });
+      }
     }
-    const res = await this.o.transport.json(hostPeer, "GET", "/rooms/federation/reconcile", undefined, 8_000);
+    const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/reconcile", { states }, 8_000);
     if (res.status !== 200 || res.body.ok !== true || !Array.isArray(res.body.bindings)) {
       throw new Error(`reconcile failed (${res.status})`);
     }
@@ -1844,6 +1936,34 @@ export class FederationPeer {
     args: Record<string, unknown>,
     opts: { readonly opId?: string; readonly opSeq?: number; readonly retries?: number } = {},
   ): Promise<{ readonly status: number; readonly ok: boolean; readonly opId: string; readonly answer?: KitAnswer; readonly error?: string }> {
+    const initial = this.bindings.get(bindingKey);
+    if (!initial) return { status: 410, ok: false, opId: opts.opId ?? "", error: "no_binding" };
+    // Serialize concurrent default-unread `room_read` calls per binding lease so concurrent reads neither collide on
+    // the same `pendingRead` slot nor skip/duplicate pages (#6093, #6101)!
+    if (!opts.opId && isDefaultUnreadRead(tool, args)) {
+      const lockKey = this.pendingReadKey(initial.key, initial.leaseEpoch);
+      const prev = this.unreadReadLocks.get(lockKey) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      const tail = prev.then(() => gate);
+      this.unreadReadLocks.set(lockKey, tail);
+      await prev;
+      try {
+        return await this.doCallRpc(bindingKey, tool, args, opts);
+      } finally {
+        release();
+        if (this.unreadReadLocks.get(lockKey) === tail) this.unreadReadLocks.delete(lockKey);
+      }
+    }
+    return this.doCallRpc(bindingKey, tool, args, opts);
+  }
+
+  private async doCallRpc(
+    bindingKey: string,
+    tool: string,
+    args: Record<string, unknown>,
+    opts: { readonly opId?: string; readonly opSeq?: number; readonly retries?: number } = {},
+  ): Promise<{ readonly status: number; readonly ok: boolean; readonly opId: string; readonly answer?: KitAnswer; readonly error?: string }> {
     const binding = this.bindings.get(bindingKey);
     if (!binding) return { status: 410, ok: false, opId: opts.opId ?? "", error: "no_binding" };
     const expectedEpoch = binding.leaseEpoch;
@@ -1936,6 +2056,13 @@ export class FederationPeer {
       delete safeArgs.files;
       const roomMirror = this.mirrorDir(binding.hostNodeId, binding.roomId);
       for (let i = 0; i < localFiles.length; i++) {
+        // Re-verify binding, session identity, and mutual pairing before EVERY file upload (#6098)!
+        if (i > 0) {
+          const liveUp = this.bindings.get(bindingKey);
+          if (!liveUp || liveUp.leaseEpoch !== expectedEpoch) return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+          if (!this.verifyTerminalIdentity(liveUp)) return { status: 403, ok: false, opId, error: "terminal_session_changed" };
+          if (!this.activeHostPeer(liveUp)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
+        }
         const localPath = localFiles[i]!;
         if (this.o.protected && isRoomAttachmentDenied(localPath, roomMirror, this.o.protected)) {
           return { status: 403, ok: false, opId, error: "protected_local_file" };
@@ -1996,14 +2123,14 @@ export class FederationPeer {
           return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
         }
         if (res.status === 409 || res.status === 403 || res.status === 400) {
-          if (pendingReadSlot && (res.status === 409 || res.status === 400)) this.clearPendingRead(pendingReadSlot);
+          if (pendingReadSlot && (res.status === 409 || res.status === 400)) this.clearPendingRead(pendingReadSlot, opId);
           return { status: res.status, ok: false, opId, error: typeof res.body.error === "string" ? res.body.error : `rpc_error_${res.status}` };
         }
         if (res.status === 200 && res.body.ok === true && res.body.opId === opId && res.body.answer && typeof (res.body.answer as KitAnswer).text === "string") {
           const respCleared = typeof res.body.clearedSeq === "number" ? res.body.clearedSeq : startCleared;
           const respRedacted = res.body.redacted === true;
           if (!respRedacted && live.clearedSeq > respCleared) {
-            if (pendingReadSlot) this.clearPendingRead(pendingReadSlot);
+            if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
             return { status: 409, ok: false, opId, error: "stale_room_cleared" };
           }
           live.lastLeaseVerifiedAt = this.now();
@@ -2014,7 +2141,7 @@ export class FederationPeer {
             this.advanceClearedSeq(live, respCleared);
           }
           this.saveBindings();
-          if (pendingReadSlot) this.clearPendingRead(pendingReadSlot);
+          if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
           return { status: 200, ok: true, opId, answer: res.body.answer as KitAnswer };
         }
         lastError = "invalid_rpc_response";
@@ -2028,7 +2155,14 @@ export class FederationPeer {
   private async uploadWithRetry(peer: Peer, binding: RemoteBinding, uploadId: string, name: string, bytes: Buffer, maxAttempts: number): Promise<{ readonly ok: boolean; readonly status: number; readonly error?: string }> {
     const query = `member=${encodeURIComponent(binding.member)}&leaseEpoch=${binding.leaseEpoch}&uploadId=${encodeURIComponent(uploadId)}&name=${encodeURIComponent(name)}`;
     let lastStatus = 502;
+    const expectedEpoch = binding.leaseEpoch;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        const liveUp = this.bindings.get(binding.key);
+        if (!liveUp || liveUp.leaseEpoch !== expectedEpoch) return { ok: false, status: 410, error: "stale_seat_lease" };
+        if (!this.verifyTerminalIdentity(liveUp)) return { ok: false, status: 403, error: "terminal_session_changed" };
+        if (!this.activeHostPeer(liveUp)) return { ok: false, status: 403, error: "host_peer_unpaired" };
+      }
       try {
         const res = await this.o.transport.bytes(peer, "PUT", `/rooms/federation/${encodeURIComponent(binding.roomId)}/upload?${query}`, {
           body: bytes,
@@ -2065,6 +2199,11 @@ export class FederationPeer {
     const maxAttempts = Math.max(1, (opts.retries ?? 2) + 1);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        const liveTe = this.bindings.get(bindingKey);
+        if (!liveTe || liveTe.leaseEpoch !== expectedEpoch) return { ok: false, status: 410 };
+        if (!this.activeHostPeer(liveTe)) return { ok: false, status: 403 };
+      }
       try {
         const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/turn-end", {
           roomId: binding.roomId,

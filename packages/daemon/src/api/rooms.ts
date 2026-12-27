@@ -486,7 +486,16 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   app.get("/rooms/federation/reconcile", (c) => {
     const fed = deps.roomFederation;
     if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
-    const out = fed.host.handleReconcile(remoteCaller(c.env));
+    const states = c.req.query("reported") === "1" ? (c.req.queries("state") ?? []) : undefined;
+    const out = fed.host.handleReconcile(remoteCaller(c.env), states);
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.post("/rooms/federation/reconcile", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+    const out = fed.host.handleReconcile(remoteCaller(c.env), body);
     return c.json(out.body, out.status as 200);
   });
 

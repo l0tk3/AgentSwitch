@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS federation_ops (
   room_id TEXT NOT NULL, member TEXT NOT NULL, lease_epoch INTEGER NOT NULL, op_id TEXT NOT NULL,
   op_seq INTEGER NOT NULL, req_hash TEXT NOT NULL, status INTEGER NOT NULL, response_json TEXT NOT NULL,
   tool TEXT NOT NULL, content_rev INTEGER NOT NULL, redacted INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  read_seqs_json TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (room_id, member, lease_epoch, op_id)
 );
 CREATE TABLE IF NOT EXISTS federation_op_floors (
@@ -50,6 +51,7 @@ export type FederationOpRow = {
   readonly room_id: string; readonly member: string; readonly lease_epoch: number; readonly op_id: string;
   readonly op_seq: number; readonly req_hash: string; readonly status: number; readonly response_json: string;
   readonly tool: string; readonly content_rev: number; readonly redacted: number; readonly created_at: number;
+  readonly read_seqs_json?: string;
 };
 
 export type FederationDeliveryPhase = "sending" | "peer_accepted" | "handed" | "uncertain" | "settled" | "cancelled";
@@ -152,6 +154,10 @@ export class RoomDb {
         this.db.exec("PRAGMA user_version = 3");
       });
     }
+    const fedOpCols = new Set((this.db.prepare("PRAGMA table_info(federation_ops)").all() as { name: string }[]).map((c) => c.name));
+    if (!fedOpCols.has("read_seqs_json")) {
+      this.db.exec("ALTER TABLE federation_ops ADD COLUMN read_seqs_json TEXT NOT NULL DEFAULT ''");
+    }
     const p = (sql: string): StatementSync => this.db.prepare(sql);
     this.q = {
       rooms: p("SELECT state FROM rooms"),
@@ -186,7 +192,7 @@ export class RoomDb {
       topicRecent: p("SELECT topic, seq, body FROM (SELECT topic, seq, body, ROW_NUMBER() OVER (PARTITION BY topic ORDER BY seq DESC) AS r FROM messages WHERE room = ? AND topic IS NOT NULL) WHERE r <= 2 ORDER BY seq"),
       unreadTopics: p("SELECT DISTINCT topic FROM messages WHERE room = ? AND seq > ? AND topic IS NOT NULL AND sender != 'you'"),
       fedOpGet: p("SELECT * FROM federation_ops WHERE room_id = ? AND member = ? AND lease_epoch = ? AND op_id = ?"),
-      fedOpPut: p("INSERT INTO federation_ops (room_id, member, lease_epoch, op_id, op_seq, req_hash, status, response_json, tool, content_rev, redacted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+      fedOpPut: p("INSERT INTO federation_ops (room_id, member, lease_epoch, op_id, op_seq, req_hash, status, response_json, tool, content_rev, redacted, created_at, read_seqs_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
       fedOpRedactReads: p("UPDATE federation_ops SET redacted = 1, response_json = '{\"redacted\":true}' WHERE room_id = ? AND tool = 'room_read' AND content_rev < ?"),
       fedOpFloorGet: p("SELECT min_op_seq FROM federation_op_floors WHERE room_id = ? AND member = ? AND lease_epoch = ?"),
       fedOpFloorSet: p("INSERT INTO federation_op_floors (room_id, member, lease_epoch, min_op_seq) VALUES (?, ?, ?, ?) ON CONFLICT (room_id, member, lease_epoch) DO UPDATE SET min_op_seq = MAX(federation_op_floors.min_op_seq, excluded.min_op_seq)"),
@@ -238,7 +244,7 @@ export class RoomDb {
   }
 
   putFederationOp(row: FederationOpRow): void {
-    this.q.fedOpPut!.run(row.room_id, row.member, row.lease_epoch, row.op_id, row.op_seq, row.req_hash, row.status, row.response_json, row.tool, row.content_rev, row.redacted, row.created_at);
+    this.q.fedOpPut!.run(row.room_id, row.member, row.lease_epoch, row.op_id, row.op_seq, row.req_hash, row.status, row.response_json, row.tool, row.content_rev, row.redacted, row.created_at, row.read_seqs_json ?? "");
   }
 
   redactFederationReads(roomId: string, nextContentRev: number): void {

@@ -217,6 +217,7 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["POST", "/rooms/federation/rpc"],
   ["GET", "/rooms/federation/lease"],
   ["GET", "/rooms/federation/reconcile"],
+  ["POST", "/rooms/federation/reconcile"],
   ["GET", "/rooms/federation/:roomId/manifest"],
   ["GET", "/rooms/federation/:roomId/blob"],
   ["PUT", "/rooms/federation/:roomId/upload"],
