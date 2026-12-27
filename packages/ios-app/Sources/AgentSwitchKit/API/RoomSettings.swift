@@ -19,8 +19,8 @@ public struct RoomSettings: Codable, Equatable, Sendable {
     /// Wait for Unsent Text (user #4150, lead #4153): a message waits while the agent's input box has text not sent.
     /// Nil from a Mac before it, which has no such choice.
     public var holdForDraft: Bool?
-    /// Reduce Interruptions (user #5424): global default asking agents in channels to only `@you` for key decisions,
-    /// blockers, or direct replies; individual channels can override via `room.quiet`. Older Macs omit it -> `false`.
+    /// Reduce Interruptions (user #5424, #6044): global default asking agents in channels to only `@you` for key
+    /// decisions or blockers; individual channels can override via `room.quiet`. Older Macs omit it -> `false`.
     public var quietMentions: Bool
 
     public init(safeguardRewind: SafeguardRewind = .stop, holdForDraft: Bool? = nil, quietMentions: Bool = false) {
@@ -45,20 +45,20 @@ public struct RoomSettings: Codable, Equatable, Sendable {
            : "Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them."
     }
 
-    /// What Reduce Interruptions does globally (user #5424).
-    public static let quietSays = "Ask agents in channels to only @you for key decisions, blockers, or direct replies. Individual channels can override this."
+    /// What Reduce Interruptions does globally (user #5424, #6044).
+    public static let quietSays = "Ask agents in channels to only @you for key decisions or blockers. Individual channels can override this."
 
-    /// What a channel's 3-state Reduce Interruptions choice does (user #5424).
+    /// What a channel's 3-state Reduce Interruptions choice does (user #5424, #6044).
     public static func channelQuietSays(_ mode: RoomQuietMode, global: Bool?) -> String {
         switch mode {
         case .inherit:
             switch global {
-            case true?: "Follows global default (currently On): agents only @you for key decisions, blockers, or direct replies."
+            case true?: "Follows global default (currently On): agents only @you for key decisions or blockers."
             case false?: "Follows global default (currently Off): agents @you normally."
             case nil: "Follows the global default in Settings › Rooms on Mac."
             }
         case .on:
-            "Always on for this channel: agents only @you for key decisions, blockers, or direct replies."
+            "Always on for this channel: agents only @you for key decisions or blockers."
         case .off:
             "Always off for this channel: agents @you normally."
         }

@@ -168,6 +168,17 @@ final class RoomSettingsTests: XCTestCase {
         let older = try await api.roomSettings()
         XCTAssertEqual(older, RoomSettings(safeguardRewind: .stop, holdForDraft: true, quietMentions: false))
         XCTAssertEqual(older?.quietMentions, false)
+
+        // #6044: Reduce Interruptions copy only allows key decisions or blockers (no direct-replies exception).
+        let activeCopies = [
+            RoomSettings.quietSays,
+            RoomSettings.channelQuietSays(.inherit, global: true),
+            RoomSettings.channelQuietSays(.on, global: false),
+        ]
+        for copy in activeCopies {
+            XCTAssertTrue(copy.contains("key decisions or blockers"), copy)
+            XCTAssertFalse(copy.lowercased().contains("direct replies"), copy)
+        }
     }
 
     /// Reduce Interruptions shares the single in-flight slot on a Mac, rolls back on failure, and clears error on retry.
