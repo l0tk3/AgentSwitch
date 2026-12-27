@@ -2725,13 +2725,31 @@ final class RoomsModel {
     }
 
     /// `Continue As` on a cross-node remote seat via Host A proxy (`POST /rooms/:id/seats/:handle/continue-as`, omitting `mode`, `#6229`).
+    /// Waits for `remoteSeatContinueAs` and `load()` to finish before clearing stale cache and re-fetching remote models/profiles (`#6253`).
     func continueAsRemote(seat handle: String, profile: AgentProfile) {
         guard !demo, let roomId = selected, let seat = room?.seat(handle), seat.here, seat.isRemote else { return }
         card = nil
-        act { c in
-            try await c.remoteSeatContinueAs(room: roomId, handle: handle, profile: profile.id, allowContextTransfer: true)
+        let api = client(), node = nodeId, round = resets
+        Task {
+            var said: String?
+            var switched = false
+            do {
+                try await api.remoteSeatContinueAs(room: roomId, handle: handle, profile: profile.id, allowContextTransfer: true)
+                switched = true
+            } catch {
+                said = Self.say(error)
+            }
+            guard resets == round, nodeId == node else { return }
+            problem = said
+            if switched, selected == roomId {
+                remoteSeatModels.removeValue(forKey: handle)
+                remoteSeatProfiles.removeValue(forKey: handle)
+            }
+            await load()
+            if switched, resets == round, nodeId == node, selected == roomId {
+                loadRemoteSeat(handle)
+            }
         }
-        loadRemoteSeat(handle)
     }
 
     /// Base model options for a room seat's agent and profile (before Daybreak filtering).

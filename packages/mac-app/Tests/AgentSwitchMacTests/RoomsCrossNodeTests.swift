@@ -7,17 +7,43 @@ import XCTest
 private actor CrossNodeRoomsTransport: HTTPTransport {
     private(set) var calls: [(method: String, path: String, body: String)] = []
     private var responses: [String: (Int, String)] = [:]
+    private var gatedPaths: Set<String> = []
+    private var gateContinuations: [String: CheckedContinuation<Void, Never>] = [:]
+    private var gateArrived: [String: CheckedContinuation<Void, Never>] = [:]
 
     func respond(_ key: String, status: Int = 200, body: String) {
         responses[key] = (status, body)
+    }
+
+    func gate(_ key: String) {
+        gatedPaths.insert(key)
+    }
+
+    func waitUntilEntered(_ key: String) async {
+        if gateContinuations[key] != nil { return }
+        await withCheckedContinuation { cont in
+            if gateContinuations[key] != nil { cont.resume() } else { gateArrived[key] = cont }
+        }
+    }
+
+    func release(_ key: String) {
+        gatedPaths.remove(key)
+        gateContinuations.removeValue(forKey: key)?.resume()
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let method = request.httpMethod ?? "GET"
         let path = request.url?.path ?? ""
         let body = request.httpBody.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let key = "\(method) \(path)"
         calls.append((method, path, body))
-        let (status, res) = responses["\(method) \(path)"] ?? (200, #"{"ok":true}"#)
+        if gatedPaths.contains(key) {
+            await withCheckedContinuation { cont in
+                gateContinuations[key] = cont
+                gateArrived.removeValue(forKey: key)?.resume()
+            }
+        }
+        let (status, res) = responses[key] ?? (200, #"{"ok":true}"#)
         return (Data(res.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
 }
@@ -206,6 +232,91 @@ final class RoomsCrossNodeTests: XCTestCase {
         try await waitUntil("kick posted") {
             await transport.calls.contains { $0.method == "DELETE" && $0.path == "/rooms/r1/seats/studio-claude" }
         }
+    }
+
+    func testContinueAsRemoteRefreshesRemoteSeatOnlyAfterSwitchAndRoomLoadComplete() async throws {
+        let transport = CrossNodeRoomsTransport()
+        let beforeRoomJSON = #"""
+        {
+          "room":{"id":"r1","name":"Cross-Node Dev","topic":"","paused":false,"lastSeq":1,"readSeq":1},
+          "messages":[],
+          "seats":[
+            {"handle":"studio-claude","kind":"session","terminal":"t-r1","nodeId":"peer-studio","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","from":"Mac Studio","kit":true,"card":{"agent":"claude-code","name":"studio-claude","cwd":"/w","model":"claude-sonnet-4-6","profile":"Default","profileId":"default","node":"Mac Studio","sets":true}}
+          ],
+          "reads":{}
+        }
+        """#
+        let afterRoomJSON = #"""
+        {
+          "room":{"id":"r1","name":"Cross-Node Dev","topic":"","paused":false,"lastSeq":1,"readSeq":1},
+          "messages":[],
+          "seats":[
+            {"handle":"studio-claude","kind":"session","terminal":"t-r2","nodeId":"peer-studio","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","from":"Mac Studio","kit":true,"card":{"agent":"claude-code","name":"studio-claude","cwd":"/w","model":"claude-opus-4-6","profile":"Work","profileId":"work","node":"Mac Studio","sets":true}}
+          ],
+          "reads":{}
+        }
+        """#
+        await transport.respond("GET /rooms/r1/seats/studio-claude/models", body: #"""
+        {"terminal":{"id":"t-r1","harness":"claude-code","cwd":"/w","name":"studio-claude","status":"idle","createdAt":1,"agentSessionId":"sess-1","profileId":"default","sets":true},"models":{},"efforts":{},"profileModels":{}}
+        """#)
+        await transport.respond("GET /rooms/r1/seats/studio-claude/profiles", body: #"""
+        {"agents":{"claude-code":{"current":"default","creatable":true,"profiles":[{"id":"default","name":"Default","kind":"subscription"},{"id":"work","name":"Work","kind":"subscription"}]}}}
+        """#)
+        await transport.respond("GET /rooms/r1", body: afterRoomJSON)
+        await transport.respond("GET /rooms", body: #"{"rooms":[{"id":"r1","name":"Cross-Node Dev"}]}"#)
+
+        let model = RoomsModel()
+        model.demo = true
+        model.pinned = "r1"
+        model.show(demo: [], room: try JSONDecoder().decode(Room.self, from: Data(beforeRoomJSON.utf8)))
+        model.client = { DaemonClient(port: 4711, transport: transport) }
+        model.demo = false
+
+        // Seed initial cache with t-r1.
+        model.loadRemoteSeat("studio-claude")
+        try await waitUntil("initial cache populated") { model.remoteSeatModels["studio-claude"]?.terminal?.id == "t-r1" }
+        let callsBeforeSwitch = await transport.calls.count
+
+        // Gate POST /continue-as so we can verify no premature /models or /profiles refresh runs while switching.
+        await transport.gate("POST /rooms/r1/seats/studio-claude/continue-as")
+        await transport.respond("GET /rooms/r1/seats/studio-claude/models", body: #"""
+        {"terminal":{"id":"t-r2","harness":"claude-code","cwd":"/w","name":"studio-claude","status":"idle","createdAt":2,"agentSessionId":"sess-2","profileId":"work","sets":true},"models":{},"efforts":{},"profileModels":{}}
+        """#)
+
+        let target = AgentProfile(id: "work", name: "Work", color: "mint")
+        model.continueAsRemote(seat: "studio-claude", profile: target)
+        await transport.waitUntilEntered("POST /rooms/r1/seats/studio-claude/continue-as")
+        try await Task.sleep(for: .milliseconds(40))
+
+        let midCalls = Array((await transport.calls).dropFirst(callsBeforeSwitch))
+        XCTAssertEqual(midCalls.map { "\($0.method) \($0.path)" }, ["POST /rooms/r1/seats/studio-claude/continue-as"],
+                       "must NOT fetch /models or /profiles before continue-as completes (#6253)")
+
+        // Release continue-as and verify load() + fresh t-r2 cache follow strictly in order.
+        await transport.release("POST /rooms/r1/seats/studio-claude/continue-as")
+        try await waitUntil("fresh remote seat cache loaded with t-r2") {
+            model.remoteSeatModels["studio-claude"]?.terminal?.id == "t-r2"
+        }
+        let postCalls = Array((await transport.calls).dropFirst(callsBeforeSwitch)).map { "\($0.method) \($0.path)" }
+        let idxSwitch = try XCTUnwrap(postCalls.firstIndex(of: "POST /rooms/r1/seats/studio-claude/continue-as"))
+        let idxRoom = try XCTUnwrap(postCalls.firstIndex(of: "GET /rooms/r1"))
+        let idxModels = try XCTUnwrap(postCalls.firstIndex(of: "GET /rooms/r1/seats/studio-claude/models"))
+        XCTAssertLessThan(idxSwitch, idxRoom)
+        XCTAssertLessThan(idxRoom, idxModels)
+    }
+
+    func testSplitTrustAskingSeparatesLocalAndRemoteAndExcludesElsewhere() throws {
+        let json = #"""
+        [
+          {"handle":"local-ask","kind":"session","terminal":"t-1","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"waiting","asks":{"title":"Trust?","options":["Yes"],"trust":true}},
+          {"handle":"remote-ask","kind":"session","terminal":"t-r1","nodeId":"peer-studio","from":"Mac Studio","joinedAt":2,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"waiting","asks":{"title":"Trust?","options":["Yes"],"trust":true}},
+          {"handle":"elsewhere-ask","kind":"session","terminal":"t-r2","nodeId":"peer-studio","from":"Mac Studio","joinedAt":3,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"waiting","elsewhere":true,"asks":{"title":"Trust?","options":["Yes"],"trust":true}}
+        ]
+        """#
+        let seats = try JSONDecoder().decode([RoomSeat].self, from: Data(json.utf8))
+        let split = RoomView.splitTrustAsking(seats)
+        XCTAssertEqual(split.local.map(\.handle), ["local-ask"], "remote seats must never enter local trustAll banner (#6253)")
+        XCTAssertEqual(split.remote.map(\.handle), ["remote-ask"], "elsewhere seats must be excluded from both trust banners")
     }
 
     func testRemoteMemberCardOmitsAdminToggleInClassicAndPixel() throws {

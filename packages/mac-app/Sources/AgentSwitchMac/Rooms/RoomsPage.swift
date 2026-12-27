@@ -1216,20 +1216,44 @@ struct RoomView: View {
         .noticeBand()
     }
 
+    /// Splits active trust-prompt seats into local (handled by `POST /rooms/:id/trust`) vs remote (peer terminal only, `#6229`/`#6253`).
+    static func splitTrustAsking(_ sessions: [RoomSeat]) -> (local: [RoomSeat], remote: [RoomSeat]) {
+        let active = sessions.filter { !$0.elsewhere && $0.asks?.trust == true }
+        return (active.filter { !$0.isRemote }, active.filter(\.isRemote))
+    }
+
     /// Members that need one thing of the user, several at once (§6.2): their agents ask whether a folder is trusted,
     /// or their sessions have ended.
     @ViewBuilder
     private var needs: some View {
-        let asking = room.sessions.filter { !$0.elsewhere && $0.asks?.trust == true }
+        let trust = Self.splitTrustAsking(room.sessions)
         let ended = room.sessions.filter { $0.state == .exited && !$0.waitsForSession && !$0.isRemote }
         let brought = room.sessions.filter(\.waitsForSession)
         let failed = room.sessions.filter { !$0.elsewhere && $0.failed != nil && $0.here }
-        if !asking.isEmpty {
-            // `Always Trust`: local folders only so remote paths are not written to this Mac's trusted list.
-            let folders = Array(Set(asking.filter { !$0.isRemote }.compactMap { $0.card?.cwd })).sorted()
-            notice("\(asking.map { "@" + $0.handle }.joined(separator: " ")) 在等你确认是否信任它的文件夹，确认之前收不到消息。",
-                   help: asking.compactMap { $0.card?.cwd }.joined(separator: "\n"), word: asking.count > 1 ? "Trust All" : "Trust",
+        if !trust.local.isEmpty {
+            let folders = Array(Set(trust.local.compactMap { $0.card?.cwd })).sorted()
+            notice("\(trust.local.map { "@" + $0.handle }.joined(separator: " ")) 在等你确认是否信任它的文件夹，确认之前收不到消息。",
+                   help: folders.joined(separator: "\n"), word: trust.local.count > 1 ? "Trust All" : "Trust",
                    also: folders.isEmpty ? nil : ("Always Trust", { model.trustAll(always: folders) })) { model.trustAll() }
+        }
+        if !trust.remote.isEmpty {
+            let who = trust.remote.map { "@" + $0.handle }.joined(separator: " ")
+            let folders = trust.remote.compactMap { $0.card?.cwd }.joined(separator: "\n")
+            if model.nodeId == nil,
+               let first = trust.remote.first(where: { $0.terminal != nil && $0.nodeId != nil }),
+               let term = first.terminal, let peerNode = first.nodeId {
+                notice("\(who) 在对端节点等你确认是否信任它的文件夹，请到终端里确认。", help: folders, word: "Terminal") {
+                    showTerminal(term, peerNode)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    BlinkingSquare()
+                    Text("\(who) 在对端节点等你确认是否信任它的文件夹，请到对端终端里确认。")
+                        .font(.system(size: 12.5)).foregroundStyle(Look.ink).lineLimit(2).help(folders)
+                    Spacer()
+                }
+                .noticeBand()
+            }
         }
         if !failed.isEmpty {
             notice("\(failed.map { "@" + $0.handle }.joined(separator: " ")) 上一轮出错结束了（\(failed.first?.failed?.line ?? "")）。",
