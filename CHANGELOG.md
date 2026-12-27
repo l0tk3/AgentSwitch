@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.7.2
+
+- **Node Pairing & Removal Fixes**: Re-pairing a peer now locally revokes any replaced inbound device bound to the same certificate fingerprint (preventing duplicate one-way ghost rows); Settings › Nodes now polls inbound devices alongside outbound nodes, immediately refreshes outbound nodes when pairing completes, and treats HTTP 404 on node/device removal idempotently.
+- **Confirmation Dialog Reliability (Mac & iOS)**: Passes `presenting:` to optional confirmation dialogs and alerts across Mac (`NodesView`, `StorageView`) and iOS (Passwords, Profiles, Updates, Terminals, Rooms) so destructive confirmation buttons always receive the selected item, backed by static regression tests on both platforms.
+
 ## v1.7.1
 
 - **Legacy Paired Nodes Compatibility**: Fixes `403: unpaired_host` when inviting sessions from nodes paired before `devices.role` was introduced (`role === NULL`), aligning room federation peer authentication with `fromNode(caller)` while keeping strict rejection of phones and non-mutual pairings, and clarifies the error message when a peer is genuinely unpaired.
