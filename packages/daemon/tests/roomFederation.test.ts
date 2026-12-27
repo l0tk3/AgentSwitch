@@ -2327,6 +2327,32 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     const u2After = m.a.store.get(rFed2.id).seats.find((s) => s.handle === "worker")! as typeof sFed2;
     expect(m.hostA.remoteLiveState(u1After)).toBe("idle");
     expect(m.hostA.remoteLiveState(u2After)).toBe("idle");
+
+    // 8. RoomKit `room_post` & `room_info { show: "members" }` report real remote live state (never "its session has ended" while alive; #6234)!
+    m.a.store.seat(rFed1.id, { terminal: "local-ops", was: { agent: "codex", name: "localops", cwd: m.a.home, model: null, profile: null } });
+    const kitWithRemote = new RoomKit({
+      store: m.a.store,
+      seat: (t) => (t === "local-ops" ? { state: "idle", card: { agent: "codex", name: "localops", cwd: m.a.home, model: null, profile: null, mode: "default", node: null } } : null),
+      delivery: m.a.delivery,
+      remoteSeat: (s) => {
+        const live = m.hostA.remoteLive(s);
+        const card = live.card ?? { ...s.was!, mode: null, node: s.remote.nodeName };
+        return { state: live.state, card: { ...card, node: s.remote.nodeName }, ...(live.sayBlocked ? { sayBlocked: live.sayBlocked } : {}) };
+      },
+    });
+    const postIdle = await kitWithRemote.call("local-ops", "room_post", { room: rFed1.id, text: "@worker ping" });
+    expect(postIdle.text).toContain("@worker: idle: it gets the message now");
+    expect(postIdle.text).not.toContain("its session has ended");
+    const membersOut = await kitWithRemote.call("local-ops", "room_info", { room: rFed1.id, show: "members" });
+    expect(membersOut.text).toContain("remote on");
+    expect(membersOut.text).toContain("idle: it gets the message now");
+    expect(membersOut.text).not.toContain("its session has ended");
+    m.hostA.noteRemoteState(m.pair.peerBOnA, u1After.member, u1After.remote.leaseEpoch, "busy");
+    const postBusy = await kitWithRemote.call("local-ops", "room_post", { room: rFed1.id, text: "@worker ping2" });
+    expect(postBusy.text).toContain("@worker: busy: it gets the message when its current turn ends");
+    m.hostA.noteRemoteState(m.pair.peerBOnA, u1After.member, u1After.remote.leaseEpoch, "exited");
+    const postExited = await kitWithRemote.call("local-ops", "room_post", { room: rFed1.id, text: "@worker ping3" });
+    expect(postExited.text).toContain("@worker: its session has ended");
     m.hostA.close();
   });
 });

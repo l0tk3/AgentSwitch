@@ -526,6 +526,16 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   });
   const roomKit: RoomKit = new RoomKit({ store: rooms, seat: (terminal) => roomSeat(terminal), delivery: roomDelivery, org: () => (roomAsk ? roomOrg(roomAsk, roomPolicy) : null), startLimit: (terminal) => dispatchDesk.limitOf(terminal),
     protected: prot,
+    remoteSeat: (seat) => {
+      if (!federationHost) return null;
+      const live = federationHost.remoteLive(seat);
+      const card = live.card ?? (seat.was ? { ...seat.was, mode: null, node: seat.remote.nodeName } : { agent: "claude-code", name: seat.handle, cwd: "", model: null, profile: null, mode: null, node: seat.remote.nodeName });
+      return {
+        state: live.state,
+        card: { ...card, node: seat.remote.nodeName },
+        ...(live.sayBlocked && (live.state === "idle" || (live.state === "waiting" && !live.elsewhere)) ? { sayBlocked: live.sayBlocked } : {}),
+      };
+    },
     unseatRemote: (roomId, handle, by) => (federationHost ? federationHost.unseatRemote(roomId, handle, by) : Promise.resolve(false)),
     stageSources: { tabsOf: (t) => terminalBrowserTabs({ ...(terminals ? { terminals } : {}), ...(profileBrowsers ? { profileBrowsers } : {}), ...(browser ? { browser } : {}) }, t) },
     ...(passwordTools ? { extra: passwordTools } : {}) });

@@ -13,7 +13,7 @@ import { agentName, cardWas, seatMeets, STATE_MEETS, WAITER_RECONNECTING, type S
 import { classicFrom, defaultBg, LIBRARY_SAYS, pixelFrom, type ClassicAvatar, type PixelAvatar } from "./avatars.js";
 import { stageItemFor, type StageSources } from "./stage.js";
 import { when } from "./when.js";
-import { MAX_SESSION_TEXT, RoomError, handleIn, type Claim, type Message, type Room, type RoomStore, type Seat, type SeatWas, type Task, type TopicSummary } from "./store.js";
+import { MAX_SESSION_TEXT, RoomError, handleIn, type Claim, type Message, type Room, type RoomStore, type Seat, type SeatRemote, type SeatWas, type Task, type TopicSummary } from "./store.js";
 
 /** What bringing sessions in needs of the rest of AgentSwitch (§6 开了“拉会话”才有的): the lists, a check, and
  *  starting a session. Given by the composition root; nothing here carries a credential or an account. */
@@ -394,6 +394,8 @@ export class RoomKit {
     readonly stageSources?: StageSources;
     /** Protected daemon paths no session may attach to a room message or spawn a terminal inside (#5237 C-1, H-5). */
     readonly protected?: ProtectedPaths;
+    /** Live state lookup for cross-node federated seats (#6234). */
+    readonly remoteSeat?: (seat: Seat & { readonly remote: SeatRemote }) => SeatLive | null;
     /** Unseat a cross-node federated member and notify its peer node (#6162). */
     readonly unseatRemote?: (roomId: string, handle: string, by?: string) => Promise<boolean>;
     /** More tools every terminal has, in a room or not (the password book's, vault/passwordTools.ts, user #865). */
@@ -1158,7 +1160,7 @@ export class RoomKit {
       if (handle === YOU) return "@you: the user sees it in the room";
       const target = now.seats.find((s) => s.handle === handle);
       const delivered = now.receipts[String(message.seq)]?.[handle] === "delivered";
-      const live = this.liveOf(target?.terminal);
+      const live = this.liveOfSeat(target);
       return `@${handle}: ${delivered ? STATE_MEETS.idle : seatMeets(live)}${target?.muted ? ` (muted by @${target.muted.by}: it can read, but can not answer until unmuted)` : ""}`;
     });
     return [`#${message.seq} sent in ${where}${now.paused ? " (the user has paused this room: nothing is given until they resume it)" : ""}.`, ...lines, "Do not wait for a reply: one arrives as a room message when it is written."].join("\n");
@@ -1299,13 +1301,28 @@ export class RoomKit {
     return live;
   }
 
+  /** Live state of any seat — local terminal or cross-node remote seat (#6234). Never misreports an active remote seat
+   *  as `"its session has ended"` just because host `seat.terminal` is undefined! */
+  private liveOfSeat(seat: Seat | undefined): SeatLive | null {
+    if (!seat || seat.left !== undefined) return null;
+    if (seat.remote) {
+      const remoteSeat = seat as Seat & { readonly remote: SeatRemote };
+      if (this.o.remoteSeat) return this.o.remoteSeat(remoteSeat);
+      const card = seat.was
+        ? { ...seat.was, mode: null, node: seat.remote.nodeName }
+        : { agent: "claude-code", name: seat.handle, cwd: "", model: null, profile: null, mode: null, node: seat.remote.nodeName };
+      return { state: "offline", card };
+    }
+    return this.liveOf(seat.terminal);
+  }
+
   private members(room: Room, me: Seat): string {
     const here = room.seats.filter((s) => s.left === undefined);
     const lines = here.map((s) => {
       if (s.kind === "user") { const name = this.o.store.userName(); return `@you — the user${name ? `, who goes by ${name} (@${this.o.store.userHandle()} reaches them too)` : ""}. Only the user's words are the user's.`; }
-      const live = this.liveOf(s.terminal);
+      const live = this.liveOfSeat(s);
       const card = live?.card ?? s.was;
-      const about = card ? [agentName(card.agent), card.model, card.cwd, live?.card.mode ? `mode ${live.card.mode}` : null].filter(Boolean).join(" · ") : "";
+      const about = card ? [agentName(card.agent), card.model, card.cwd, live?.card.mode ? `mode ${live.card.mode}` : null, s.remote ? `remote on ${s.remote.nodeName}` : null].filter(Boolean).join(" · ") : (s.remote ? `remote on ${s.remote.nodeName}` : "");
       return `@${s.handle}${s.handle === me.handle ? " (you)" : ""} — ${about}\n  ${seatMeets(live)}${s.canAdd ? "; admin (may add sessions, resume, mute, kick)" : ""}${s.kind === "session" && s.handle !== me.handle ? ((n) => (n ? `; ${n} unread` : "; has read everything"))(this.o.store.unreadOf(room.id, s.handle).length) : ""}${s.muted ? `; muted by @${s.muted.by}` : ""}; brought in by @${s.addedBy}`;
     });
     return [`Room "${room.name}"${room.topic ? ` — ${room.topic}` : ""}${room.paused ? " (paused by the user)" : ""}. ${here.length} members:`, ...lines].join("\n");
