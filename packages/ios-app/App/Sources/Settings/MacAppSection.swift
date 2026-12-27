@@ -148,12 +148,11 @@ struct MacAppSection: View {
         .confirmationDialog(
             "安装新版本？",
             isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
-            titleVisibility: .visible
-        ) {
-            if let target = confirming {
-                Button("Install and Restart") { Task { await install(target) } }
-            }
-        } message: {
+            titleVisibility: .visible,
+            presenting: confirming
+        ) { target in
+            Button("Install and Restart") { Task { await install(target) } }
+        } message: { _ in
             Text("正在进行的任务将中断")
         }
         #if DEBUG

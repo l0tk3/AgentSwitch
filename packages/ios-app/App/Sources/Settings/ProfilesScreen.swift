@@ -600,8 +600,8 @@ struct ProfileAddonsView: View {
         .toolbar { if busy { ToolbarItem(placement: .topBarTrailing) { PixelSpinner() } } }
         .task { call = call ?? model.macCall; await load() }
         .refreshable { await load() }
-        .confirmationDialog("移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { if let item = removing { remove(item) } }
+        .confirmationDialog("移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { item in
+            Button("Remove", role: .destructive) { remove(item) }
         }
     }
 

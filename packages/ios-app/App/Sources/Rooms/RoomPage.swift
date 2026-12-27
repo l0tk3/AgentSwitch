@@ -202,9 +202,9 @@ struct RoomPage: View {
         } message: { mac in
             Text("在 \(mac.name) 上新建一个同样的群：消息、话题和状态、笔记和共享文件夹都带过去，成员保留名字和头像。这里的群保持原样。")
         }
-        .alert("Moved", isPresented: Binding(get: { carried != nil }, set: { if !$0 { carried = nil } })) {
+        .alert("Moved", isPresented: Binding(get: { carried != nil }, set: { if !$0 { carried = nil } }), presenting: carried) { _ in
             Button("OK", role: .cancel) {}
-        } message: { Text(carried ?? "") }
+        } message: { text in Text(text) }
         .sheet(isPresented: Binding(get: { exported != nil }, set: { if !$0 { endExport() } })) {
             if let exported { ActivitySheet(items: [exported]) { endExport() } }
         }

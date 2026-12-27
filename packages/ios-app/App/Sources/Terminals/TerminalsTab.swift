@@ -223,18 +223,14 @@ struct TerminalsTab: View {
     /// What going on with a session or a terminal asks on the way.
     private func resumeQuestions(_ content: some View) -> some View {
         content
-            .confirmationDialog("Continue As \(continueTarget?.profile ?? "")?", isPresented: Binding(get: { continueTarget != nil }, set: { if !$0 { continueTarget = nil } }), titleVisibility: .visible) {
-                if let target = continueTarget {
-                    Button("Continue") { Task { await continueAs(target) } }
-                }
-            } message: {
+            .confirmationDialog("Continue As \(continueTarget?.profile ?? "")?", isPresented: Binding(get: { continueTarget != nil }, set: { if !$0 { continueTarget = nil } }), titleVisibility: .visible, presenting: continueTarget) { target in
+                Button("Continue") { Task { await continueAs(target) } }
+            } message: { _ in
                 Text(Self.contextGoesAlong + " This terminal ends, and what it is doing now is cut off. A Bypass session goes on in Auto.")
             }
-            .confirmationDialog("Resume As \(contextTransfer?.profile ?? "")?", isPresented: Binding(get: { contextTransfer != nil }, set: { if !$0 { contextTransfer = nil } }), titleVisibility: .visible) {
-                if let target = contextTransfer {
-                    Button("Continue") { askMode(target.resuming) }
-                }
-            } message: {
+            .confirmationDialog("Resume As \(contextTransfer?.profile ?? "")?", isPresented: Binding(get: { contextTransfer != nil }, set: { if !$0 { contextTransfer = nil } }), titleVisibility: .visible, presenting: contextTransfer) { target in
+                Button("Continue") { askMode(target.resuming) }
+            } message: { _ in
                 Text(Self.contextGoesAlong)
             }
             .onChange(of: model.rooms.turn.ticket) { settle() }

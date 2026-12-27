@@ -76,9 +76,9 @@ struct RoomsTab: View {
                 guard case .success(let url) = result else { return }
                 importRoom(url)
             }
-            .alert("Imported", isPresented: Binding(get: { (importedSays ?? "").isEmpty == false }, set: { if !$0 { importedSays = nil } })) {
+            .alert("Imported", isPresented: Binding(get: { (importedSays ?? "").isEmpty == false }, set: { if !$0 { importedSays = nil } }), presenting: importedSays) { _ in
                 Button("OK", role: .cancel) {}
-            } message: { Text(importedSays ?? "") }
+            } message: { text in Text(text) }
             .navigationDestination(for: RoomRoute.self) { route in
                 switch route {
                 case .room(let id, let open): RoomPage(id: id, detail: Self.sample(id), open: open)

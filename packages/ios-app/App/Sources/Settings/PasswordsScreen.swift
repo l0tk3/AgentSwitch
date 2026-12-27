@@ -137,10 +137,10 @@ struct PasswordsView: View {
             }
         }
         .confirmationDialog("导入「\(pendingCSV?.name ?? "")」？", isPresented: Binding(get: { pendingCSV != nil }, set: { if !$0 { pendingCSV = nil } }),
-                            titleVisibility: .visible) {
-            Button("Import") { if let csv = pendingCSV { pendingCSV = nil; Task { await send(csv.text) } } }
-            Button("Cancel", role: .cancel) { pendingCSV = nil }
-        } message: {
+                            titleVisibility: .visible, presenting: pendingCSV) { csv in
+            Button("Import") { Task { await send(csv.text) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
             Text("会把文件里的密码发到这台 Mac 的密码本；同名同账号的会被替换")
         }
         .confirmationDialog("导出为明文 CSV？", isPresented: $confirmExportCSV, titleVisibility: .visible) {
