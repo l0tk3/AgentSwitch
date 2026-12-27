@@ -509,6 +509,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // it — not only once its Kit has spoken since this service started (user #878: across an update the Kit's server of
   // a resting session had stopped asking, and it was never woken again).
   let federationHost: FederationHost | null = null;
+  let federationPeer: FederationPeer | null = null;
+  const fedArbiter = new TerminalDeliveryArbiter();
   const roomDelivery: RoomDelivery = new RoomDelivery({ store: rooms, seat: (terminal) => roomSeat(terminal), home: homedir(), push: (terminal, text) => roomSay(terminal, text), poke: (terminal, text) => roomPoke(terminal, text), aside: (terminal, question) => roomAside(terminal, question),
     settle: (terminal) => roomSettle(terminal), quietMentions: () => roomSettings.get().quietMentions, onLook: () => federationHost?.scheduleAll() });
   let roomAsk: Ask | null = null;
@@ -589,8 +591,14 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       // Whatever the permission mode.
       // A reply refused by Claude's safeguard takes the member back to before the room's message it answered
       // (api/roomRewind.ts, user #288): nothing is handed it meanwhile.
-      mail: (id, takes, ok = takes) => (!roomKit.has(id) ? null : seatRewind?.refused(id, ok) ? null : roomDelivery.atTurnEnd(id, takes)),
-      turnOver: (id) => roomDelivery.dealtWith(id),
+      mail: (id, takes, ok = takes) => {
+        void federationPeer?.onTerminalTurnEnd(id);
+        return !roomKit.has(id) ? null : seatRewind?.refused(id, ok) ? null : roomDelivery.atTurnEnd(id, takes);
+      },
+      turnOver: (id) => {
+        roomDelivery.dealtWith(id);
+        void federationPeer?.onTerminalTurnEnd(id);
+      },
       failed: (id) => { if (roomKit.has(id)) setTimeout(() => seatRewind?.refused(id), 800).unref(); },
       // Or, when the user chose so, as soon as Claude Code falls back to another model on its safeguard's flag (user #2286).
       fellBack: (id) => { if (roomKit.has(id) && roomSettings.get().safeguardRewind === "fallback") seatRewind?.fellBack(id); },
@@ -652,7 +660,13 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   if (terminalHost && cfg.leftovers) {
     leftovers = new Leftovers({ url: () => `http://127.0.0.1:${localPort}`, live: () => new Set(terminalHost.list().filter((t) => t.status !== "exited").map((t) => t.id)), log: (line) => console.error(line) });
   }
-  if (terminalHost) { roomSettle = (terminal) => terminalHost.restingOnScreen(terminal); roomSeat = (terminal) => seatLive(terminalHost.get(terminal), roomDelivery.waiterState(terminal)); roomSay = (terminal, text) => terminalHost.say(terminal, text); roomPoke = (terminal, text) => terminalHost.poke(terminal, text); roomAside = (terminal, question) => terminalHost.aside(terminal, question); }
+  if (terminalHost) {
+    roomSettle = (terminal) => terminalHost.restingOnScreen(terminal);
+    roomSeat = (terminal) => seatLive(terminalHost.get(terminal), roomDelivery.waiterState(terminal));
+    roomSay = (terminal, text) => fedArbiter.run(terminal, () => terminalHost.say(terminal, text));
+    roomPoke = (terminal, text) => fedArbiter.run(terminal, () => terminalHost.poke(terminal, text));
+    roomAside = (terminal, question) => terminalHost.aside(terminal, question);
+  }
   // A session's state changes without the rooms being told (it comes to rest, it ends): what has not arrived is
   // looked at again every little while.
   // Each time, seats first follow their sessions (rooms/follow.ts): a session that runs in another terminal now — the
@@ -793,7 +807,6 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   });
   nodesMade = nodes;
   const fedTransport = dialerTransport(nodes.dialer);
-  const fedArbiter = new TerminalDeliveryArbiter();
   const fedHost = new FederationHost({
     store: rooms,
     delivery: roomDelivery,
@@ -827,9 +840,13 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       return terminalHost.say(id, text);
     },
   });
+  federationPeer = fedPeer;
+  let fedTicks = 0;
   const roomFedTick = setInterval(() => {
+    fedTicks++;
     fedHost.scheduleAll();
     for (const b of fedPeer.listBindings()) void fedPeer.pumpInbox(b.key);
+    if (fedTicks % 6 === 1) void fedPeer.reconcileAllHosts();
   }, 5_000);
   roomFedTick.unref();
   const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };

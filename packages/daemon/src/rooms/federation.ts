@@ -961,7 +961,9 @@ export class FederationPeer {
   /** Per-room mirror generation & revision guards to reject stale downloads / prevent resurrecting cleaned mirrors. */
   private readonly mirrorGen = new Map<string, number>();
   private readonly mirrorRev = new Map<string, number>();
-  private readonly activeSync = new Map<string, Promise<SyncResult>>();
+  /** Per-room sync mutex (#6082): serializes all mirror sync scopes (`all`, `record`, `files`) on the same
+   *  `(hostFingerprint, roomId)` so overlapping syncs at the same `contentRev` never overwrite a newer file! */
+  private readonly mirrorLocks = new Map<string, Promise<void>>();
 
   constructor(private readonly o: FederationPeerOptions) {
     this.now = o.now ?? Date.now;
@@ -1312,6 +1314,32 @@ export class FederationPeer {
           continue;
         }
 
+        // Opportunistically pull small attachments referenced in `Files:` lines into B's isolated mirror (#6081)
+        // before handing to the local session, rewriting paths to B's mirror files when downloaded.
+        let deliverText = nextItem.text;
+        const filesMatch = /^Files:\s*(.+)$/m.exec(deliverText);
+        if (filesMatch?.[1]) {
+          const rawPaths = filesMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+          const rewritten: string[] = [];
+          for (const hp of rawPaths) {
+            const local = await this.fetchAttachment(bindingKey, hp).catch(() => null);
+            rewritten.push(local ?? hp);
+          }
+          deliverText = deliverText.replace(filesMatch[0], `Files: ${rewritten.join(", ")}`);
+        }
+        // Re-verify binding + lease + sessionId after any attachment fetch await!
+        const rechecked = this.bindings.get(bindingKey);
+        if (!rechecked || rechecked.leaseEpoch !== expectedEpoch) return;
+        const reInfo = this.o.terminalInfo(rechecked.terminal);
+        if (!reInfo || reInfo.state === "exited" || reInfo.state === "signed_out") return;
+        if (rechecked.sessionId && reInfo.sessionId !== rechecked.sessionId) return;
+
+        // Include unambiguous node-qualified room identifier on room envelopes (#6081).
+        const qualifiedHint = `\n[Remote channel id: ${rechecked.hostNodeId}/${rechecked.roomId} · host "${rechecked.hostName}"]`;
+        const finalText = deliverText.startsWith("[Room ") && !deliverText.includes(`${rechecked.hostNodeId}/${rechecked.roomId}`)
+          ? `${deliverText}${qualifiedHint}`
+          : deliverText;
+
         // Persist `handing` BEFORE writing to terminal so a crash mid-write turns into `uncertain` on restart!
         if (!this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => { e.phase = "handing"; })) {
           return;
@@ -1319,7 +1347,7 @@ export class FederationPeer {
 
         let ok = false;
         try {
-          ok = await this.o.handoffToTerminal(liveBinding.terminal, nextItem.text, nextItem.mode);
+          ok = await this.o.handoffToTerminal(rechecked.terminal, finalText, nextItem.mode);
         } catch {
           this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => {
             e.phase = "uncertain";
@@ -1429,6 +1457,29 @@ export class FederationPeer {
     return { pruned, active: auth.size };
   }
 
+  /** Reconciles all hosts that currently have remote bindings on this peer (#6081). */
+  async reconcileAllHosts(): Promise<void> {
+    const fps = new Set([...this.bindings.values()].map((b) => b.hostFingerprint));
+    for (const fp of fps) {
+      const peer = this.o.book.byFingerprint(fp);
+      if (!peer) continue;
+      await this.reconcileWithHost(peer).catch(() => undefined);
+    }
+  }
+
+  /** Called from real daemon turn-end / Stop hooks (#6081): settles all `"handed"` remote deliveries on `terminal`. */
+  async onTerminalTurnEnd(terminal: string): Promise<void> {
+    const bindings = this.listBindings(terminal);
+    for (const b of bindings) {
+      const handedIds = this.loadInbox(b.key, b.leaseEpoch)
+        .filter((e) => e.phase === "handed")
+        .map((e) => e.deliveryId);
+      if (handedIds.length > 0) {
+        await this.sendTurnEnd(b.key, handedIds).catch(() => undefined);
+      }
+    }
+  }
+
   private nextOpSeq(bindingKey: string): number {
     const next = (this.opSeqs.get(bindingKey) ?? 0) + 1;
     this.opSeqs.set(bindingKey, next);
@@ -1452,6 +1503,21 @@ export class FederationPeer {
     // Handle `room_info { show: "sync" }` locally by pulling incremental manifest/blobs into B's isolated mirror!
     if (tool === "room_info" && args.show === "sync") {
       const synced = await this.syncMirror(bindingKey, "all");
+      if (synced.failed > 0 || synced.staleIgnored) {
+        const why = synced.failed > 0
+          ? `${synced.failed} file(s) failed (${synced.failedPaths.join(", ")})`
+          : "superseded by newer room state";
+        return {
+          status: 502,
+          ok: false,
+          opId: opts.opId ?? `sync-${randomBytes(6).toString("hex")}`,
+          answer: {
+            text: `Sync incomplete/failed for remote room "${binding.roomName}": ${why}. Local mirror may be stale; retry room_info { show: "sync" }.`,
+            isError: true,
+          },
+          error: "sync_incomplete",
+        };
+      }
       return {
         status: 200,
         ok: true,
@@ -1597,21 +1663,41 @@ export class FederationPeer {
   }
 
   /** On-demand incremental sync into `<home>/remote-rooms/<hostNodeId>/<roomId>/{_room,files}/`:
+   *  - Serialized per `(hostFingerprint, roomId)` across ALL scopes (`all`, `record`, `files`) so overlapping syncs
+   *    at the same `contentRev` can never overwrite a newer file with an older blob (#6082).
    *  - Compares real SHA-256 (never trusts equal size+mtime).
-   *  - Writes to temp file + verifies SHA-256 + re-checks active binding, mirror generation, and `revision` BEFORE
-   *    atomic `renameSync` (prevents late stale downloads from overwriting newer versions or resurrecting deleted dirs!).
-   *  - When `manifest.complete === false`, NEVER deletes local cached files based on absence from the truncated list! */
+   *  - Reports failed/corrupt blob downloads explicitly and does NOT advance `mirrorRev` on partial failure (#6082).
+   *  - Re-checks active binding, mirror generation, `mirrorRev`, AND latest binding `contentRev`/`clearedSeq` right
+   *    before every atomic `renameSync` and prune (#6075, #6082). */
   async syncMirror(bindingKey: string, scope: "record" | "files" | "all", opts: { readonly maxBytes?: number } = {}): Promise<SyncResult> {
     const binding = this.bindings.get(bindingKey);
     if (!binding) throw new FederationError(410, "stale_seat_lease");
     const mKey = this.roomMirrorKey(binding.hostFingerprint, binding.roomId);
-    const existing = this.activeSync.get(`${mKey}:${scope}`);
-    if (existing) return existing;
-    const run = this.doSyncMirror(binding, scope, opts.maxBytes ?? MAX_PUT).finally(() => {
-      this.activeSync.delete(`${mKey}:${scope}`);
-    });
-    this.activeSync.set(`${mKey}:${scope}`, run);
-    return run;
+    const prev = this.mirrorLocks.get(mKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const tail = prev.then(() => gate);
+    this.mirrorLocks.set(mKey, tail);
+    await prev;
+    try {
+      const live = this.bindings.get(bindingKey);
+      if (!live) throw new FederationError(410, "stale_seat_lease");
+      return await this.doSyncMirror(live, scope, opts.maxBytes ?? MAX_PUT);
+    } finally {
+      release();
+      if (this.mirrorLocks.get(mKey) === tail) this.mirrorLocks.delete(mKey);
+    }
+  }
+
+  private roomKnownBounds(hostFingerprint: string, roomId: string): { readonly contentRev: number; readonly clearedSeq: number } {
+    let contentRev = -1;
+    let clearedSeq = 0;
+    for (const b of this.bindings.values()) {
+      if (!safeEqual(b.hostFingerprint, hostFingerprint) || b.roomId !== roomId) continue;
+      if (b.contentRev > contentRev) contentRev = b.contentRev;
+      if (b.clearedSeq > clearedSeq) clearedSeq = b.clearedSeq;
+    }
+    return { contentRev, clearedSeq };
   }
 
   private async doSyncMirror(binding: RemoteBinding, scope: "record" | "files" | "all", maxBytes: number): Promise<SyncResult> {
@@ -1635,10 +1721,12 @@ export class FederationPeer {
       throw new FederationError(502, "invalid_manifest");
     }
     const manifest = mRes.body as unknown as ManifestResponse;
-    // Reject out-of-order stale manifest with lower revision than what we already synced!
+    const manifestCleared = typeof manifest.clearedSeq === "number" ? manifest.clearedSeq : 0;
+    // Reject out-of-order stale manifest with lower revision or lower clearedSeq than already known!
     const prevRev = this.mirrorRev.get(mKey) ?? -1;
-    if (manifest.revision < prevRev) {
-      return { revision: prevRev, complete: manifest.complete, downloaded: 0, skipped: 0, deleted: 0, staleIgnored: true };
+    const knownBefore = this.roomKnownBounds(binding.hostFingerprint, binding.roomId);
+    if (manifest.revision < prevRev || manifest.revision < knownBefore.contentRev || manifestCleared < knownBefore.clearedSeq) {
+      return { revision: Math.max(prevRev, knownBefore.contentRev), complete: manifest.complete, downloaded: 0, skipped: 0, deleted: 0, failed: 0, failedPaths: [], staleIgnored: true };
     }
 
     const baseDir = this.mirrorDir(binding.hostNodeId, binding.roomId);
@@ -1646,6 +1734,7 @@ export class FederationPeer {
     const filesDir = join(baseDir, "files");
 
     let downloaded = 0, skipped = 0, deleted = 0;
+    const failedPaths: string[] = [];
     const expectedRecord = new Set<string>();
     const expectedFiles = new Set<string>();
 
@@ -1668,33 +1757,45 @@ export class FederationPeer {
         } catch { /* re-download */ }
       }
 
-      const bRes = await this.o.transport.bytes(
-        hostPeer,
-        "GET",
-        `/rooms/federation/${encodeURIComponent(binding.roomId)}/blob?scope=${entry.kind === "record" ? "record" : "file"}&path=${encodeURIComponent(entry.relPath)}&member=${encodeURIComponent(binding.member)}&leaseEpoch=${binding.leaseEpoch}`,
-        { timeoutMs: 20_000 },
-      );
+      let bRes: { readonly status: number; readonly body: Buffer; readonly headers: Record<string, string> };
+      try {
+        bRes = await this.o.transport.bytes(
+          hostPeer,
+          "GET",
+          `/rooms/federation/${encodeURIComponent(binding.roomId)}/blob?scope=${entry.kind === "record" ? "record" : "file"}&path=${encodeURIComponent(entry.relPath)}&member=${encodeURIComponent(binding.member)}&leaseEpoch=${binding.leaseEpoch}`,
+          { timeoutMs: 20_000 },
+        );
+      } catch {
+        failedPaths.push(entry.relPath);
+        continue;
+      }
       if (bRes.status === 410) {
         this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, binding.leaseEpoch);
         throw new FederationError(410, "stale_seat_lease");
       }
-      if (bRes.status !== 200) continue;
+      if (bRes.status !== 200) {
+        failedPaths.push(entry.relPath);
+        continue;
+      }
       const actualSha = sha256Hex(bRes.body);
       const headerSha = bRes.headers["x-content-sha256"];
       if (actualSha !== entry.sha256 || (headerSha && headerSha !== actualSha)) {
-        // Corrupted or mid-update mismatch — drop without writing partial file!
+        // Corrupted or mid-update mismatch — record failure, do NOT write partial/corrupt file!
+        failedPaths.push(entry.relPath);
         continue;
       }
 
-      // Re-check active binding, mirror generation, and monotonic revision RIGHT BEFORE atomic write (#6075)!
-      if ((this.mirrorGen.get(mKey) ?? 0) !== startGen) {
-        return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted, staleIgnored: true };
-      }
-      if (!this.isRoomStillActive(binding.hostFingerprint, binding.roomId)) {
-        return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted, staleIgnored: true };
-      }
-      if (manifest.revision < (this.mirrorRev.get(mKey) ?? -1)) {
-        return { revision: this.mirrorRev.get(mKey)!, complete: manifest.complete, downloaded, skipped, deleted, staleIgnored: true };
+      // Re-check active binding, mirror generation, mirrorRev, AND latest binding contentRev/clearedSeq
+      // RIGHT BEFORE atomic write (#6075, #6082)!
+      const knownNow = this.roomKnownBounds(binding.hostFingerprint, binding.roomId);
+      if (
+        (this.mirrorGen.get(mKey) ?? 0) !== startGen
+        || !this.isRoomStillActive(binding.hostFingerprint, binding.roomId)
+        || manifest.revision < (this.mirrorRev.get(mKey) ?? -1)
+        || manifest.revision < knownNow.contentRev
+        || manifestCleared < knownNow.clearedSeq
+      ) {
+        return { revision: Math.max(manifest.revision, knownNow.contentRev), complete: manifest.complete, downloaded, skipped, deleted, failed: failedPaths.length, failedPaths, staleIgnored: true };
       }
 
       mkdirSync(join(targetPath, ".."), { recursive: true, mode: 0o700 });
@@ -1708,14 +1809,22 @@ export class FederationPeer {
         downloaded++;
       } catch {
         try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+        failedPaths.push(entry.relPath);
       }
     }
 
     // Re-check before pruning removed entries & advancing mirror revision!
-    if ((this.mirrorGen.get(mKey) ?? 0) !== startGen || !this.isRoomStillActive(binding.hostFingerprint, binding.roomId)) {
-      return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted, staleIgnored: true };
+    // Never advance `mirrorRev` or prune if any blob download failed (#6082)!
+    const knownEnd = this.roomKnownBounds(binding.hostFingerprint, binding.roomId);
+    if (
+      (this.mirrorGen.get(mKey) ?? 0) !== startGen
+      || !this.isRoomStillActive(binding.hostFingerprint, binding.roomId)
+      || manifest.revision < knownEnd.contentRev
+      || manifestCleared < knownEnd.clearedSeq
+    ) {
+      return { revision: Math.max(manifest.revision, knownEnd.contentRev), complete: manifest.complete, downloaded, skipped, deleted, failed: failedPaths.length, failedPaths, staleIgnored: true };
     }
-    if (manifest.revision >= (this.mirrorRev.get(mKey) ?? -1)) {
+    if (failedPaths.length === 0 && manifest.revision >= (this.mirrorRev.get(mKey) ?? -1)) {
       this.mirrorRev.set(mKey, manifest.revision);
       if ((scope === "record" || scope === "all") && existsSync(recDir)) {
         deleted += this.pruneExtraFiles(recDir, expectedRecord);
@@ -1726,7 +1835,7 @@ export class FederationPeer {
       }
     }
 
-    return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted };
+    return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted, failed: failedPaths.length, failedPaths };
   }
 
   private isRoomStillActive(hostFingerprint: string, roomId: string): boolean {
@@ -1795,5 +1904,7 @@ export type SyncResult = {
   readonly downloaded: number;
   readonly skipped: number;
   readonly deleted: number;
+  readonly failed: number;
+  readonly failedPaths: readonly string[];
   readonly staleIgnored?: boolean;
 };

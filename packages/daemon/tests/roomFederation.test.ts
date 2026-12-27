@@ -1,11 +1,14 @@
 /** Cross-node Chat Room federation unit + weak-network chaos tests (#6064, covering `check-6064.md`). */
 
+import { Hono } from "hono";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { mountRooms } from "../src/api/rooms.js";
+import type { ApiDeps } from "../src/api/shared.js";
 import type { RemoteCaller } from "../src/core/caller.js";
 import { defaultProtected, FEDERATION_STATE_DIR, isRoomAttachmentDenied } from "../src/core/protected.js";
 import { NodeBook, type Peer } from "../src/nodes/book.js";
@@ -732,6 +735,175 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       resume.open();
       await r;
       expect(peer.listBindings()).toHaveLength(1);
+    }
+  });
+
+  it("enforces unambiguous local+remote routing, unified tools/watch version, sync failure reporting, clear-vs-blob race, serialized sync scopes, and production hooks (#6081, #6082)", async () => {
+    const gate = () => {
+      let open!: () => void;
+      const wait = new Promise<void>((r) => { open = r; });
+      return { open, wait };
+    };
+
+    // Part 1: mountRooms /terminals/room ambiguity + unified watch/tools version (#6081)
+    {
+      const home = tempHome("as-fed-routes-");
+      const book = new NodeBook(join(home, "nodes"));
+      const rooms = new RoomStore(home);
+      const seatFn = () => ({ state: "idle" as const, card: { agent: "claude-code" as const, name: "bob", cwd: home, model: null, profile: null, mode: "default", node: null } });
+      const roomDelivery = new RoomDelivery({ store: rooms, seat: seatFn });
+      const roomKit = new RoomKit({ store: rooms, seat: seatFn, delivery: roomDelivery });
+      const sent: string[] = [];
+      const peer = new FederationPeer({
+        home, book, arbiter: new TerminalDeliveryArbiter(),
+        terminalInfo: () => ({ state: "idle", sessionId: "s1" }),
+        handoffToTerminal: async () => true,
+        transport: {
+          async json(p, _m, _path, body) {
+            sent.push(p.name);
+            return { status: 200, body: { ok: true, opId: (body as { opId: string }).opId, answer: { text: "sent" } } };
+          },
+          async bytes() { throw new Error("unused"); },
+        },
+      });
+      const bindHost = (name: string, roomId = "abc123", roomName = "same") => {
+        const p = book.put({ name, kind: "mac", port: 4712, fingerprint: sha256Hex(name), lan: [], tailnet: [], last: null, gate: null, deviceId: "B", token: "test", pairedAt: 1, inbound: name });
+        expect(peer.handleBind({ role: "node", deviceId: name }, { roomId, roomName, member: `${name}-bob`, leaseEpoch: 1, terminal: "t1", handle: "bob" }).status).toBe(200);
+        return p.id;
+      };
+      const app = new Hono();
+      mountRooms(app, { rooms, roomDelivery, roomKit, roomWatchMs: 0, roomFederation: { peer }, terminals: { host: { profileOf: () => null, get: () => ({ harness: "claude-code" }) } } } as unknown as ApiDeps);
+      const ask = async (data: unknown) => {
+        const r = await app.request("/terminals/room", { method: "POST", headers: { authorization: "Bearer fake", "content-type": "application/json", "x-agentswitch-terminal": "t1" }, body: JSON.stringify(data) });
+        expect(r.status).toBe(200);
+        return await r.json() as { version: string; text: string; isError?: boolean };
+      };
+
+      // watch sees first remote bind even with 0 local rooms, and unchanged remote-only sees identical version!
+      const t0 = await ask({ op: "tools" });
+      const idA = bindHost("A");
+      const w1 = await ask({ op: "watch", version: t0.version });
+      expect(w1.version).not.toBe(t0.version);
+      const t1 = await ask({ op: "tools" });
+      const w2 = await ask({ op: "watch", version: t1.version });
+      expect(w2.version).toBe(t1.version);
+
+      // Two hosts with identical roomId & roomName -> ambiguous post fails cleanly; qualified `<hostNodeId>/<roomId>` succeeds!
+      const idC = bindHost("C");
+      for (const which of ["abc123", "same"]) {
+        const amb = await ask({ op: "call", name: "room_post", args: { text: "hello", room: which } });
+        expect(amb.isError).toBe(true);
+        expect(sent).toEqual([]);
+      }
+      const qualifiedOk = await ask({ op: "call", name: "room_post", args: { text: "hello", room: `${idC}/abc123` } });
+      expect(qualifiedOk.isError).toBeFalsy();
+      expect(sent).toEqual(["C"]);
+
+      // Mixed local + remote -> missing `room` MUST NOT silently write to local!
+      const localRoom = rooms.create({ name: "same" });
+      rooms.seat(localRoom.id, { terminal: "t1", was: seatFn().card });
+      const noRoom = await ask({ op: "call", name: "room_post", args: { text: "nope" } });
+      expect(noRoom.isError).toBe(true);
+      expect(rooms.messages(localRoom.id)).toHaveLength(0);
+      expect(idA).not.toBe(idC);
+    }
+
+    // Part 2: Sync 503/corrupt failure reporting, reconcile-clear vs in-flight blob, and serialized all/record scopes (#6082)
+    {
+      const setupSync = () => {
+        const home = tempHome("as-fed-sync6082-");
+        const book = new NodeBook(join(home, "nodes"));
+        const host = book.put({ name: "host", kind: "mac", port: 4712, fingerprint: sha256Hex("a"), lan: ["127.0.0.1"], tailnet: [], last: null, gate: null, deviceId: "B", token: "test", pairedAt: 1, inbound: "A" });
+        const caller: RemoteCaller = { deviceId: "A", role: "node" };
+        const seat = { roomId: "abc123", member: "member1", leaseEpoch: 1 };
+        const ctrl = { revision: 1, clear: 0, contents: "old", status: 200, corrupt: false, beforeBlob: async () => {} };
+        const transport: PeerTransport = {
+          async json(_peer, _method, path) {
+            if (path.endsWith("/reconcile")) return { status: 200, body: { ok: true, bindings: [{ ...seat, contentRev: ctrl.revision, clearedSeq: ctrl.clear }] } };
+            return { status: 200, body: { ok: true, revision: ctrl.revision, clearedSeq: ctrl.clear, complete: true, entries: [{ kind: "record", relPath: "log.md", size: ctrl.contents.length, sha256: sha256Hex(ctrl.contents) }] } };
+          },
+          async bytes() {
+            const before = Buffer.from(ctrl.corrupt ? "bad" : ctrl.contents);
+            await ctrl.beforeBlob();
+            return { status: ctrl.status, body: before, headers: { "x-content-sha256": sha256Hex(before) } };
+          },
+        };
+        const peer = new FederationPeer({ home, book, transport, arbiter: new TerminalDeliveryArbiter(), now: () => 1000, terminalInfo: () => ({ state: "idle", sessionId: "first" }), handoffToTerminal: async () => true });
+        expect(peer.handleBind(caller, { ...seat, terminal: "terminal1", handle: "bob" }).status).toBe(200);
+        const key = peer.listBindings()[0]!.key;
+        const log = join(peer.mirrorDir(host.id, seat.roomId), "_room", "log.md");
+        return { peer, host, key, ctrl, log };
+      };
+
+      for (const failure of ["503", "corrupt"] as const) {
+        const { peer, key, ctrl, log } = setupSync();
+        await peer.syncMirror(key, "all");
+        expect(readFileSync(log, "utf8")).toBe("old");
+        ctrl.revision++; ctrl.contents = "new";
+        if (failure === "503") ctrl.status = 503; else ctrl.corrupt = true;
+        const got = await peer.callRpc(key, "room_info", { show: "sync" });
+        expect(got.ok).toBe(false);
+        expect(got.answer?.isError).toBe(true);
+        expect(got.answer?.text).toMatch(/incomplete|failed/i);
+      }
+
+      {
+        const { peer, key, ctrl, host, log } = setupSync();
+        const entered = gate(), resume = gate();
+        ctrl.beforeBlob = async () => { entered.open(); await resume.wait; };
+        const r = peer.syncMirror(key, "all");
+        await entered.wait;
+        ctrl.revision++; ctrl.clear = 1;
+        await peer.reconcileWithHost(host);
+        expect(peer.listBindings()[0]!.clearedSeq).toBe(1);
+        resume.open();
+        await r;
+        expect(existsSync(log) && readFileSync(log, "utf8") === "old").toBe(false);
+      }
+
+      {
+        const { peer, key, ctrl, log } = setupSync();
+        const entered = gate(), resume = gate();
+        ctrl.beforeBlob = async () => { entered.open(); await resume.wait; };
+        const r1 = peer.syncMirror(key, "all");
+        await entered.wait;
+        ctrl.contents = "new"; ctrl.beforeBlob = async () => {};
+        const r2 = peer.syncMirror(key, "record");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        resume.open();
+        await Promise.all([r1, r2]);
+        expect(readFileSync(log, "utf8")).toBe("new");
+      }
+    }
+
+    // Part 3: Production wiring helpers — onTerminalTurnEnd, reconcileAllHosts, and auto-fetchAttachment during pumpInbox
+    {
+      const mesh = createMesh();
+      const room = mesh.a.store.create({ name: "prod-wire" });
+      mesh.b.terminalAlive.set("tb1", { state: "idle", sessionId: "s1" });
+      const seat = await mesh.hostA.seatRemoteMember(room.id, {
+        nodeId: mesh.pair.peerBOnA.id, terminal: "tb1",
+        was: { agent: "claude-code", name: "bob", cwd: "/w", model: null, profile: null },
+      });
+      const bind = mesh.peerB.listBindings("tb1")[0]!;
+      const shot = join(mesh.a.store.folder(room.id), "pic.txt");
+      writeFileSync(shot, "hello-pic");
+      mesh.a.store.post(room.id, { from: "you", text: "@bob check pic", files: [shot] });
+      const del = await mesh.hostA.deliverSeatOnce(room.id, seat.member, seat.remote.leaseEpoch);
+      expect(del.ok).toBe(true);
+      await mesh.peerB.pumpInbox(bind.key);
+      expect(mesh.b.deliveredPrompts).toHaveLength(1);
+      // Attachment path rewritten to B's isolated mirror + qualified remote channel hint included!
+      expect(mesh.b.deliveredPrompts[0]!.text).toContain(mesh.peerB.mirrorDir(bind.hostNodeId, room.id));
+      expect(mesh.b.deliveredPrompts[0]!.text).toContain(`${bind.hostNodeId}/${room.id}`);
+      // onTerminalTurnEnd settles the delivered receipt on Host A!
+      expect(mesh.a.store.get(room.id).receipts["1"]?.bob).toBe("delivered");
+      await mesh.peerB.onTerminalTurnEnd("tb1");
+      expect(mesh.a.store.get(room.id).receipts["1"]).toBeUndefined();
+      // reconcileAllHosts verifies active bindings cleanly!
+      await mesh.peerB.reconcileAllHosts();
+      expect(mesh.peerB.listBindings("tb1")).toHaveLength(1);
+      mesh.hostA.close();
     }
   });
 });

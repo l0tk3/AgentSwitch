@@ -1263,30 +1263,68 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     // Codex and OpenCode list an MCP server's tools when they start and do not list them again when told they
     // changed (2026-11-23: a Codex session seated after it started had no room tools at all): theirs are always there.
     const always = LISTS_ONCE.has(terminals.get(id)?.harness ?? "");
-    const remoteBindings = deps.roomFederation?.peer.listBindings(id) ?? [];
-    const hasRemote = remoteBindings.length > 0;
+    const roomToolVersion = (): string => {
+      const rbs = deps.roomFederation?.peer.listBindings(id) ?? [];
+      const hasRem = rbs.length > 0;
+      return `${kit.version(id, always || hasRem)}${hasRem ? `:r${rbs.map((b) => `${b.key}@${b.leaseEpoch}`).sort().join(",")}` : ""}`;
+    };
     if (asked.op === "tools") {
-      const tools = kit.tools(id, always || hasRemote);
-      const version = `${kit.version(id, always || hasRemote)}${hasRemote ? `:r${remoteBindings.map((b) => b.key).sort().join(",")}` : ""}`;
-      return c.json({ tools, version });
+      const hasRemote = (deps.roomFederation?.peer.listBindings(id).length ?? 0) > 0;
+      return c.json({ tools: kit.tools(id, always || hasRemote), version: roomToolVersion() });
     }
     if (asked.op === "call") {
       const callArgs = asked.args ?? {};
       const localSits = rooms.roomsOf(id);
+      const remoteBindings = deps.roomFederation?.peer.listBindings(id) ?? [];
+      const hasRemote = remoteBindings.length > 0;
       const askedRoom = typeof callArgs.room === "string" ? callArgs.room.trim() : "";
+
       if (hasRemote) {
-        const matchedRemote = askedRoom
-          ? remoteBindings.find((b) => b.roomId === askedRoom || b.roomName.toLowerCase() === askedRoom.toLowerCase())
-          : (!localSits.length && remoteBindings.length === 1 ? remoteBindings[0] : undefined);
         if (asked.name === "room_info" && callArgs.show === "rooms") {
-          const localLines = localSits.map((x) => `"${x.room.name}" (${x.room.id}) — you are @${x.seat.handle}${x.seat.canAdd ? ", admin" : ""}`);
-          const remoteLines = remoteBindings.map((b) => `"${b.roomName}" (${b.roomId}) — you are @${b.handle} [remote on ${b.hostName}]`);
+          const localLines = localSits.map((x) => `"${x.room.name}" (local:${x.room.id}) — you are @${x.seat.handle}${x.seat.canAdd ? ", admin" : ""}`);
+          const remoteLines = remoteBindings.map((b) => `"${b.roomName}" (${b.hostNodeId}/${b.roomId}) — you are @${b.handle} [remote on ${b.hostName}]`);
           return c.json({ text: [...localLines, ...remoteLines].join("\n") });
         }
-        if (matchedRemote) {
-          const out = await deps.roomFederation!.peer.callRpc(matchedRemote.key, asked.name, callArgs);
-          if (out.ok && out.answer) return c.json(out.answer);
-          return c.json({ text: `Remote room call failed (${out.error ?? out.status}).`, isError: true });
+        if (asked.name !== "room_admin") {
+          type Candidate =
+            | { readonly kind: "local"; readonly id: string; readonly qualifiedId: string; readonly name: string }
+            | { readonly kind: "remote"; readonly id: string; readonly qualifiedId: string; readonly name: string; readonly binding: (typeof remoteBindings)[number] };
+          const allCandidates: Candidate[] = [
+            ...localSits.map((x) => ({ kind: "local" as const, id: x.room.id, qualifiedId: `local:${x.room.id}`, name: x.room.name })),
+            ...remoteBindings.map((b) => ({ kind: "remote" as const, id: b.roomId, qualifiedId: `${b.hostNodeId}/${b.roomId}`, name: b.roomName, binding: b })),
+          ];
+          const choices = allCandidates.map((x) => `"${x.name}" (${x.qualifiedId})`).join(", ");
+          if (!askedRoom) {
+            if (allCandidates.length > 1) {
+              return c.json({ text: `You sit in multiple rooms; specify \`room\` with one of: ${choices}`, isError: true });
+            }
+            const sole = allCandidates[0];
+            if (sole?.kind === "remote") {
+              const out = await deps.roomFederation!.peer.callRpc(sole.binding.key, asked.name, callArgs);
+              if (out.ok && out.answer) return c.json(out.answer);
+              return c.json(out.answer ?? { text: `Remote room call failed (${out.error ?? out.status}).`, isError: true });
+            }
+          } else {
+            const lower = askedRoom.toLowerCase();
+            const exactQualified = allCandidates.filter((x) => x.qualifiedId.toLowerCase() === lower);
+            const matches = exactQualified.length > 0
+              ? exactQualified
+              : allCandidates.filter((x) => x.id === askedRoom || x.name.toLowerCase() === lower);
+            if (matches.length > 1) {
+              return c.json({ text: `Ambiguous room "${askedRoom}"; specify an exact room id: ${matches.map((x) => x.qualifiedId).join(", ")}`, isError: true });
+            }
+            if (matches.length === 1) {
+              const hit = matches[0]!;
+              if (hit.kind === "remote") {
+                const out = await deps.roomFederation!.peer.callRpc(hit.binding.key, asked.name, callArgs);
+                if (out.ok && out.answer) return c.json(out.answer);
+                return c.json(out.answer ?? { text: `Remote room call failed (${out.error ?? out.status}).`, isError: true });
+              }
+              const answer = await kit.call(id, asked.name, { ...callArgs, room: hit.id });
+              return c.json(answer);
+            }
+            return c.json({ text: `You are not in room "${askedRoom}". Active rooms: ${choices}`, isError: true });
+          }
         }
       }
       const answer = await kit.call(id, asked.name, callArgs);
@@ -1294,8 +1332,8 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     }
     // Held until the tools this terminal has are others than the ones it knows of, or a while has passed.
     const until = Date.now() + (deps.roomWatchMs ?? WATCH_MS);
-    while (kit.version(id, always) === asked.version && Date.now() < until && !c.req.raw.signal.aborted) await new Promise((r) => setTimeout(r, Math.min(WATCH_STEP_MS, deps.roomWatchMs ?? WATCH_STEP_MS)));
-    return c.json({ version: kit.version(id, always) });
+    while (roomToolVersion() === asked.version && Date.now() < until && !c.req.raw.signal.aborted) await new Promise((r) => setTimeout(r, Math.min(WATCH_STEP_MS, deps.roomWatchMs ?? WATCH_STEP_MS)));
+    return c.json({ version: roomToolVersion() });
   });
 
   // The topics' statuses (user #837; the task list of §9 before): the user gives, changes and takes them away, as a
