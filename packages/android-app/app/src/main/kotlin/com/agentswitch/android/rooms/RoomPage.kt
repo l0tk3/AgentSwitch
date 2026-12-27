@@ -247,7 +247,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
     }
 
     fun members(card: String? = null) = model.round.let { drawn -> nav.present("roommembers:$id") {
-        RoomMembersSheet(model, card, drawn, add = { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add(id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { act { } }) } }, mention = ::mention)
+        RoomMembersSheet(model, card, drawn, add = { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add.of(id, model.detail?.sessions), onDone = { act { } }) } }, mention = ::mention)
     } }
 
     /** The board (user #837): the topics with a status, by status. */
@@ -302,7 +302,9 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         when (demoScreen) {
             "roomtasks", "roomtask", "roomtasknew" -> board(opening = if (demoScreen == "roomtask") 2 else null, adding = demoScreen == "roomtasknew")
             "roomfiles" -> nav.present("roomfiles:$id") { RoomFilesSheet(model) }
-            "roommembers" -> members()
+            "roommembers", "roommembersremote" -> members()
+            "roomaddpeers" -> nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add.of(id, model.detail?.sessions), onDone = { act { } }) }
+            "roomcardremote" -> members("gpu-worker")
             "roomcard", "roomturnfailed", "roomturnasks" -> members(model.detail?.sessions?.firstOrNull()?.handle)
             "roomsearch" -> search()
             "roomtopiclist" -> topicList()
@@ -383,7 +385,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
         ))
         // Group 2: members, naming, pinning.
         addGroup(listOf(
-            PixelBox.Action("Add Sessions…") { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add(id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { act { } }) } },
+            PixelBox.Action("Add Sessions…") { nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add.of(id, model.detail?.sessions), onDone = { act { } }) } },
             PixelBox.Action("Channel Settings…") { nav.present("roomedit:$id") { RoomEditSheet(model) } },
             if (d.room.desk) null
             else if ((d.room.pinnedAt ?: app.rooms.rooms.firstOrNull { it.id == id }?.pinnedAt) != null) PixelBox.Action("Unpin Channel") { act { it.updateRoom(id, pinned = false); app.rooms.refresh(it) } }

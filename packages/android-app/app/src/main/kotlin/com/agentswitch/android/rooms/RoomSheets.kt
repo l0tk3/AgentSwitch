@@ -42,8 +42,12 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agentswitch.android.BuildConfig
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.LocalNav
+import com.agentswitch.android.demo.DemoRooms
+import com.agentswitch.android.demo.LocalDemo
+import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.FormPage
@@ -67,6 +71,9 @@ import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.android.terminals.TerminalStatusMark
 import com.agentswitch.kit.api.RoomClaim
+import com.agentswitch.kit.api.RoomPeer
+import com.agentswitch.kit.api.RoomPeerSearch
+import com.agentswitch.kit.api.RoomPeerTerminal
 import com.agentswitch.kit.api.RoomQuiet
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomSessionSearch
@@ -80,6 +87,7 @@ import com.agentswitch.kit.api.endSeat
 import com.agentswitch.kit.api.renameSeat
 import com.agentswitch.kit.api.resumeSeat
 import com.agentswitch.kit.api.RoomCarry
+import com.agentswitch.kit.api.roomPeers
 import com.agentswitch.kit.api.takeSeat
 import com.agentswitch.kit.api.setSeatMuted
 import com.agentswitch.kit.api.seat
@@ -123,7 +131,7 @@ fun RoomMembersSheet(model: RoomPageModel, opening: String?, drawn: Int, add: ()
     }
     val seats = model.detail?.sessions ?: emptyList()
     // The Mac shown first, then the other nodes by name.
-    val nodes = seats.groupBy { it.card?.node ?: "" }.toSortedMap()
+    val nodes = seats.groupBy { it.remoteNode ?: "" }.toSortedMap()
     FormPage(
         "Members",
         leading = { BarWord("Done", { nav.pop() }, color = agentInk) },
@@ -185,7 +193,11 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
                     append(" · No Kit")
                     pop()
                 }
-                if (seat.waitsForSession) {
+                if (seat.isRemote) {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.secondaryInk))
+                    append(" · ${seat.remoteNode}")
+                    pop()
+                } else if (seat.waitsForSession) {
                     pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting))
                     append(" · 来自 ${seat.from}")
                     pop()
@@ -202,10 +214,13 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
     seat.card?.color?.let { ProfileDot(it) }
 }
 
-/** Pure rules for live Model & Effort menus on a room member's card (#5259, #5260). */
+/** Pure rules for live Model & Effort menus and Admin toggle on a room member's card (#5259, #5260, #6064). */
 internal object SeatCardModelControls {
     fun canLiveSet(seat: RoomSeat, card: SeatCard): Boolean =
-        seat.here && seat.terminal != null && card.sets == true && seat.state != SeatState.Exited && !seat.waitsForSession
+        seat.here && seat.terminal != null && card.sets == true && seat.state != SeatState.Exited && !seat.waitsForSession && !seat.isRemote
+
+    fun canToggleAdmin(seat: RoomSeat): Boolean =
+        !seat.isUser && seat.here && !seat.isRemote
 
     fun canEditModel(seat: RoomSeat, card: SeatCard, options: List<TerminalModelOption>): Boolean =
         canLiveSet(seat, card) && options.isNotEmpty() && seat.state == SeatState.Idle && seat.asks == null
@@ -299,8 +314,8 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
         val gone = seat.left != null
         // Brought with the room from another node (user #328): no session here, nothing to resume; one is given below.
         val brought = seat.waitsForSession
-        // What it is at this turn (#1045, gap 3.2), before what it is.
-        if (!gone && !brought && !seat.isUser) seat.terminal?.let { SeatTurnSection(model, seat, it) }
+        // What it is at this turn (#1045, gap 3.2), before what it is (local sessions only).
+        if (!gone && !brought && !seat.isUser && !seat.isRemote) seat.terminal?.let { SeatTurnSection(model, seat, it) }
         FormSection(footer = (if (brought) RoomCarry.cardSays(seat.from) else if (!gone) seat.state?.says else null) ?: if (seat.noKit) "这个会话启动时还没有 Chatroom Kit：恢复一次之后，它才能在房间里说话、被消息叫醒。" else null) {
             var first = true
             @Composable fun line(label: String, value: String, mono: Boolean = false, color: Color = Theme.secondaryInk) {
@@ -493,8 +508,8 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
             }
         }
         if (!gone) {
-            FormSection {
-                val can = !busy
+            FormSection(footer = if (seat.isRemote) "Remote node members cannot be set as Admin." else null) {
+                val can = !busy && SeatCardModelControls.canToggleAdmin(seat)
                 fun set(on: Boolean) { scope.launch { busy = true; run { it.setSeat(handle, model.id, on) }; busy = false } }
                 FormRow(Modifier.alpha(if (can) 1f else 0.4f), first = true, onClick = if (can) ({ set(!seat.canAdd) }) else null) {
                     Text("Admin", Modifier.weight(1f), color = Theme.ink, style = plain(16))
@@ -516,10 +531,10 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                     Text("Reset Avatar", color = Theme.failed, style = plain(16))
                 }
                 val terminal = seat.terminal
-                if (terminal != null && seat.state != SeatState.Exited && app.terminals.terminals.any { it.id == terminal }) {
+                if (!seat.isRemote && terminal != null && seat.state != SeatState.Exited && app.terminals.terminals.any { it.id == terminal }) {
                     FormRow(onClick = { model.pressed(drawn) { close(); nav.popToRoot(); app.openTerminal(terminal) } }) { Text("Open Terminal", color = Theme.ink, style = plain(16)) }
                 }
-                if (!brought && (seat.state == SeatState.Exited || seat.noKit)) {
+                if (!brought && !seat.isRemote && (seat.state == SeatState.Exited || seat.noKit)) {
                     FormRow(dim, onClick = if (busy) null else ({ act { it.resumeSeat(handle, model.id) } })) {
                         Text("恢复", Modifier.weight(1f), color = agentInk, style = plain(16))
                         Text("同一个会话、同一个目录", color = Theme.secondaryInk, style = plain(13), maxLines = 1)
@@ -583,23 +598,54 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
 /** What the sessions sheet is for: a new room (a name and a topic first), or more sessions for a room there is. */
 sealed class RoomSessionsPurpose {
     data object Create : RoomSessionsPurpose()
-    data class Add(val room: String, val seated: Set<String>) : RoomSessionsPurpose()
+    data class Add(
+        val room: String,
+        val seated: Set<String>,
+        /** Already-seated remote sessions keyed by `(nodeName, terminalId)` (#6064). */
+        val seatedRemote: Set<Pair<String, String>> = emptySet(),
+    ) : RoomSessionsPurpose() {
+        companion object {
+            fun of(room: String, sessions: List<RoomSeat>?): Add {
+                val active = sessions?.filter { it.here } ?: emptyList()
+                val local = active.filter { !it.isRemote }.mapNotNull { it.terminal }.toSet()
+                val remote = active.filter { it.isRemote }.mapNotNull { s ->
+                    val node = s.remoteNode ?: return@mapNotNull null
+                    val tid = s.terminal ?: return@mapNotNull null
+                    node to tid
+                }.toSet()
+                return Add(room = room, seated = local, seatedRemote = remote)
+            }
+        }
+    }
 }
 
 /**
- * The sessions running on the Mac shown, to seat: with a name and a topic first for a new room (`New`), or the ones
- * not seated yet for a room there is (`Add Sessions`). One that has ended can not be seated and is not listed.
- * `onDone`: the room's id, once made or added to.
+ * The sessions running on the Mac shown (and any mutually-paired remote peers; #6064), to seat: with a name and a
+ * topic first for a new room (`New`), or the ones not seated yet for a room there is (`Add Sessions`). When no
+ * paired remote peers exist, the sheet stays identical to local-only mode.
  */
 @Composable
 fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {}) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
+    val demo = LocalDemo.current
+    val demoScreen = if (demo) LocalDemoScreen.current else null
     val scope = rememberCoroutineScope()
+    val classic = LocalLook.current.isClassic
     val creating = purpose is RoomSessionsPurpose.Create
     var name by remember { mutableStateOf("") }
     var topic by remember { mutableStateOf("") }
     var picked by remember { mutableStateOf(setOf<String>()) }
+    var pickedRemote by remember { mutableStateOf(setOf<Pair<String, String>>()) }
+    var canAdd by remember { mutableStateOf(false) }
+    // Paired remote nodes from `GET /rooms/peers` (empty on older Macs or when none are mutually paired).
+    var peers by remember { mutableStateOf<List<RoomPeer>>(if (demo && BuildConfig.DEBUG) DemoRooms.peers(demoScreen) else emptyList()) }
+    // Null: local Mac; non-null: `RoomPeer.id`.
+    var selectedNodeId by remember {
+        mutableStateOf(
+            if (demo && BuildConfig.DEBUG && demoScreen == "roomaddpeers") DemoRooms.peers(demoScreen).firstOrNull { it.online }?.id else null,
+        )
+    }
     // Sessions to start and seat with it (the Mac's, user #504): each an agent in a folder, under a profile.
     var fresh by remember { mutableStateOf(listOf<com.agentswitch.kit.api.NewTerminalRequest>()) }
     // The search over the sessions to pick: by name, agent, model, profile and folder (RoomSessionSearch).
@@ -607,10 +653,19 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
     var working by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val seated = (purpose as? RoomSessionsPurpose.Add)?.seated ?: emptySet()
+    val seatedRemote = (purpose as? RoomSessionsPurpose.Add)?.seatedRemote ?: emptySet()
     val terminals = app.terminals.terminals.filter { it.isRunning && it.id !in seated }.sortedByDescending { maxOf(it.lastOutputAt, it.createdAt) }
     // The ones the search leaves; picked ones the search hides stay picked.
     val shown = RoomSessionSearch.filter(terminals, query)
-    val ready = !working && (if (creating) name.isNotBlank() else picked.isNotEmpty() || fresh.isNotEmpty())
+    val selectedPeer = selectedNodeId?.let { id -> peers.firstOrNull { it.id == id } }
+    val remoteTerminals = remember(selectedPeer, seatedRemote) {
+        val peer = selectedPeer ?: return@remember emptyList()
+        if (!peer.online) emptyList()
+        else peer.terminals.filter { (peer.name to it.id) !in seatedRemote }
+    }
+    val shownRemote = remember(remoteTerminals, query) { RoomPeerSearch.filter(remoteTerminals, query) }
+    val totalPicked = picked.size + pickedRemote.size + fresh.size
+    val ready = !working && (if (creating) name.isNotBlank() else totalPicked > 0)
 
     /** The sessions asked for, started and seated in `room`; what went wrong with any of them, in words. */
     suspend fun start(api: com.agentswitch.kit.api.AgentSwitchAPI, room: String): List<String> {
@@ -619,7 +674,7 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
         for (one in fresh) {
             try {
                 val made = api.createTerminal(one)
-                api.seat(made.id, room)
+                api.seat(made.id, room, canAdd = if (!creating && canAdd) true else null)
                 fresh = fresh - one
             } catch (e: CancellationException) { throw e } catch (e: Exception) { problems += "${one.cwd}：${e.message ?: e.javaClass.simpleName}" }
         }
@@ -627,7 +682,40 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
         return problems
     }
 
-    LaunchedEffect(Unit) { app.refreshTerminals() }
+    /** Seats every picked remote session via `POST /rooms/:id/seats { nodeId, terminal }` (no `canAdd`). */
+    suspend fun seatRemote(api: com.agentswitch.kit.api.AgentSwitchAPI, room: String): List<String> {
+        val problems = ArrayList<String>()
+        for (pair in pickedRemote.toList()) {
+            val (nodeId, termId) = pair
+            try {
+                api.seat(terminal = termId, room = room, nodeId = nodeId)
+                pickedRemote = pickedRemote - pair
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                problems += e.message ?: e.javaClass.simpleName
+            }
+        }
+        return problems
+    }
+
+    LaunchedEffect(Unit) {
+        app.refreshTerminals()
+        if (demo && BuildConfig.DEBUG) {
+            peers = DemoRooms.peers(demoScreen)
+        } else {
+            val api = app.api
+            if (api != null) {
+                peers = try {
+                    api.roomPeers()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        }
+    }
 
     fun go() {
         val api = app.api ?: run { error = "未连接 Mac。"; return }
@@ -638,7 +726,7 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
                 when (purpose) {
                     is RoomSessionsPurpose.Create -> {
                         val made = api.createRoom(name.trim(), topic.trim(), terminals.map { it.id }.filter { it in picked })
-                        val problems = made.problems + start(api, made.room.id)
+                        val problems = made.problems + seatRemote(api, made.room.id) + start(api, made.room.id)
                         app.rooms.refresh(api)
                         // Made on the Mac it was asked of: another one shown meanwhile opens no room of it.
                         if (!app.isCurrent(api)) return@launch
@@ -651,8 +739,12 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
                     is RoomSessionsPurpose.Add -> {
                         val problems = ArrayList<String>()
                         for (id in terminals.map { it.id }.filter { it in picked }) {
-                            try { api.seat(id, purpose.room); picked = picked - id } catch (e: CancellationException) { throw e } catch (e: Exception) { problems += e.message ?: e.javaClass.simpleName }
+                            try {
+                                api.seat(id, purpose.room, canAdd = if (canAdd) true else null)
+                                picked = picked - id
+                            } catch (e: CancellationException) { throw e } catch (e: Exception) { problems += e.message ?: e.javaClass.simpleName }
                         }
+                        problems += seatRemote(api, purpose.room)
                         problems += start(api, purpose.room)
                         if (!app.isCurrent(api)) return@launch
                         onDone(purpose.room)
@@ -672,42 +764,136 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
     FormPage(
         if (creating) "New Room" else "Add Sessions",
         leading = { BarWord("Cancel", { nav.pop() }, color = agentInk) },
-        trailing = { BarWord(if (creating) "Create" else if (picked.size + fresh.size > 1) "Add ${picked.size + fresh.size}" else "Add", { go() }, enabled = ready, color = agentInk) },
+        trailing = { BarWord(if (creating) "Create" else if (totalPicked > 1) "Add $totalPicked" else "Add", { go() }, enabled = ready, color = agentInk) },
     ) {
         if (creating) RoomNameFields(name, { name = it }, topic, { topic = it })
-        // New sessions, started with it: an agent in a folder each; `New Session` adds one more.
-        FormSection("New Sessions") {
-            fresh.forEachIndexed { i, one ->
-                FormRow(first = i == 0) {
-                    RoomAgentMark(one.harness)
-                    Text(one.cwd, Modifier.weight(1f), color = Theme.ink, style = mono(14), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                    Text("×", Modifier.clickable(role = Role.Button, onClickLabel = "Remove") { fresh = fresh - one }.padding(horizontal = 6.dp), color = Theme.secondaryInk, style = mono(17))
+        if (peers.isNotEmpty()) {
+            FormSection("Node") {
+                val localSelected = selectedPeer == null
+                val localCount = picked.size + fresh.size
+                FormRow(first = true, onClick = {
+                    if (selectedNodeId != null) {
+                        selectedNodeId = null
+                        picked = emptySet()
+                        pickedRemote = emptySet()
+                        query = ""
+                    }
+                }) {
+                    if (!classic) Text(if (localSelected) "<x>" else "< >", color = if (localSelected) Theme.signal else Theme.inkDim, style = mono(13, if (localSelected) FontWeight.SemiBold else FontWeight.Normal))
+                    Text(app.profile?.name ?: "This Mac", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(if (localCount > 0) "Local · $localCount" else "Local", color = Theme.secondaryInk, style = mono(12))
+                    if (classic && localSelected) Text("✓", color = Theme.signal, style = plain(16, FontWeight.SemiBold))
                 }
-            }
-            FormRow(first = fresh.isEmpty(), onClick = { nav.present("roomnewsession") { com.agentswitch.android.terminals.NewTerminalSheet(started = {}, forRoom = { fresh = fresh + it }) } }) {
-                Text("New Session", Modifier.weight(1f), color = agentInk, style = plain(16))
-                Text("›", color = Theme.inkDim, style = plain(18))
+                for (peer in peers) {
+                    val on = selectedPeer?.id == peer.id
+                    val peerPicked = pickedRemote.count { it.first == peer.id }
+                    val rowMod = if (peer.online) Modifier else Modifier.alpha(0.45f)
+                    FormRow(rowMod, onClick = if (peer.online) ({
+                        if (selectedNodeId != peer.id) {
+                            selectedNodeId = peer.id
+                            picked = emptySet()
+                            pickedRemote = emptySet()
+                            query = ""
+                        }
+                    }) else null) {
+                        if (!classic) Text(if (on) "<x>" else "< >", color = if (on) Theme.signal else Theme.inkDim, style = mono(13, if (on) FontWeight.SemiBold else FontWeight.Normal))
+                        Text(peer.name, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!peer.online) {
+                            Text("Offline", color = Theme.inkDim, style = mono(12))
+                        } else {
+                            val label = if (peerPicked > 0) "$peerPicked selected" else "${peer.terminals.size} running"
+                            Text(label, color = Theme.secondaryInk, style = mono(12))
+                            if (classic && on) Text("✓", color = Theme.signal, style = plain(16, FontWeight.SemiBold))
+                        }
+                    }
+                }
             }
         }
-        FormSection("Running Sessions") {
-            if (terminals.isNotEmpty()) {
-                FormRow(first = true) {
-                    if (LocalLook.current.isClassic) LookSymbolIcon(LookSymbol.Magnifier, side = 16.dp, color = Theme.inkDim)
-                    else Text("/", color = Theme.signal, style = mono(15, FontWeight.Bold))
-                    PlainField(query, { query = it }, Modifier.weight(1f), placeholder = "Search", keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
+        if (selectedPeer == null) {
+            // New sessions, started with it: an agent in a folder each; `New Session` adds one more.
+            FormSection("New Sessions") {
+                fresh.forEachIndexed { i, one ->
+                    FormRow(first = i == 0) {
+                        RoomAgentMark(one.harness)
+                        Text(one.cwd, Modifier.weight(1f), color = Theme.ink, style = mono(14), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                        Text("×", Modifier.clickable(role = Role.Button, onClickLabel = "Remove") { fresh = fresh - one }.padding(horizontal = 6.dp), color = Theme.secondaryInk, style = mono(17))
+                    }
+                }
+                FormRow(first = fresh.isEmpty(), onClick = { nav.present("roomnewsession") { com.agentswitch.android.terminals.NewTerminalSheet(started = {}, forRoom = { fresh = fresh + it }) } }) {
+                    Text("New Session", Modifier.weight(1f), color = agentInk, style = plain(16))
+                    Text("›", color = Theme.inkDim, style = plain(18))
                 }
             }
-            if (shown.isEmpty()) {
-                FormRow(first = terminals.isEmpty()) {
-                    Text(if (terminals.isNotEmpty()) "没有找到匹配的会话。" else if (creating) "没有开着的终端。可以先建房间，之后再拉会话。" else "没有可以拉进来的会话：开着的终端都已在房间里。", Modifier.weight(1f), color = Theme.secondaryInk, style = plain(15))
+            if (!creating) {
+                FormSection {
+                    FormRow(first = true, onClick = { canAdd = !canAdd }) {
+                        Text("Admin", Modifier.weight(1f), color = Theme.ink, style = plain(16))
+                        com.agentswitch.android.design.LookSwitch(checked = canAdd, onCheckedChange = { canAdd = it })
+                    }
                 }
             }
-            shown.forEach { t ->
-                FormRow(first = false, onClick = { picked = if (t.id in picked) picked - t.id else picked + t.id }) { SessionRow(t, t.id in picked) }
+            FormSection("Running Sessions") {
+                if (terminals.isNotEmpty()) {
+                    FormRow(first = true) {
+                        if (classic) LookSymbolIcon(LookSymbol.Magnifier, side = 16.dp, color = Theme.inkDim)
+                        else Text("/", color = Theme.signal, style = mono(15, FontWeight.Bold))
+                        PlainField(query, { query = it }, Modifier.weight(1f), placeholder = "Search", keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
+                    }
+                }
+                if (shown.isEmpty()) {
+                    FormRow(first = terminals.isEmpty()) {
+                        Text(if (terminals.isNotEmpty()) "没有找到匹配的会话。" else if (creating) "没有开着的终端。可以先建房间，之后再拉会话。" else "没有可以拉进来的会话：开着的终端都已在房间里。", Modifier.weight(1f), color = Theme.secondaryInk, style = plain(15))
+                    }
+                }
+                shown.forEach { t ->
+                    FormRow(first = false, onClick = { picked = if (t.id in picked) picked - t.id else picked + t.id }) { SessionRow(t, t.id in picked) }
+                }
+            }
+        } else {
+            FormSection("Running Sessions · ${selectedPeer.name}") {
+                if (remoteTerminals.isNotEmpty()) {
+                    FormRow(first = true) {
+                        if (classic) LookSymbolIcon(LookSymbol.Magnifier, side = 16.dp, color = Theme.inkDim)
+                        else Text("/", color = Theme.signal, style = mono(15, FontWeight.Bold))
+                        PlainField(query, { query = it }, Modifier.weight(1f), placeholder = "Search", keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
+                    }
+                }
+                if (shownRemote.isEmpty()) {
+                    FormRow(first = remoteTerminals.isEmpty()) {
+                        Text(
+                            if (remoteTerminals.isNotEmpty()) "没有找到匹配的会话。" else "该节点目前没有可拉入的运行中会话。",
+                            Modifier.weight(1f),
+                            color = Theme.secondaryInk,
+                            style = plain(15),
+                        )
+                    }
+                }
+                shownRemote.forEach { t ->
+                    val key = selectedPeer.id to t.id
+                    FormRow(first = false, onClick = { pickedRemote = if (key in pickedRemote) pickedRemote - key else pickedRemote + key }) {
+                        PeerSessionRow(t, key in pickedRemote)
+                    }
+                }
             }
         }
         error?.let { Text(it, Modifier.padding(horizontal = Theme.Space.l, vertical = Theme.Space.m), color = Theme.failed, style = plain(13)) }
     }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.PeerSessionRow(t: RoomPeerTerminal, on: Boolean) {
+    if (LocalLook.current.isClassic) LookSymbolIcon(if (on) LookSymbol.CheckCircleFill else LookSymbol.Circle, side = 20.dp, color = if (on) Theme.signal else Theme.inkDim)
+    else Text(if (on) "[x]" else "[ ]", color = if (on) Theme.ink else Theme.inkDim, style = mono(14))
+    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(t.name, color = Theme.ink, style = plain(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val sub = listOfNotNull(
+            t.workdir.takeIf { it.isNotBlank() }?.let(PathDisplay::short),
+            t.model?.takeIf { it.isNotBlank() }?.let { com.agentswitch.kit.feed.ModelName.display(it) },
+        ).joinToString(" · ")
+        if (sub.isNotEmpty()) Text(sub, color = Theme.secondaryInk, style = code(11), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+    }
+    RoomAgentMark(t.harness)
+    TerminalStatusMark(t.terminalStatus)
 }
 
 @Composable

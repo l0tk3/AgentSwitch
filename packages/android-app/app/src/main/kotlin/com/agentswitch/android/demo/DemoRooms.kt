@@ -16,6 +16,8 @@ import com.agentswitch.kit.api.RoomInfo
 import com.agentswitch.kit.api.RoomList
 import com.agentswitch.kit.api.RoomMessage
 import com.agentswitch.kit.api.RoomNotes
+import com.agentswitch.kit.api.RoomPeer
+import com.agentswitch.kit.api.RoomPeerTerminal
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomStats
 import com.agentswitch.kit.api.RoomAttentionItem
@@ -119,6 +121,38 @@ object DemoRooms {
         get() = detail.copy(seats = detail.seats.map {
             if (it.handle == "daemon") it.copy(stateName = "idle", failed = RoomSeat.Failed(at = ago(1), line = "API Error: 529 overloaded_error", session = RoomSeat.Failed.Session("demo"))) else it
         })
+
+    /** [detail] with live & offline cross-node remote seats (`roommembersremote`, `roomcardremote`; #6064). */
+    val remoteDetail: RoomDetail
+        get() = detail.copy(
+            seats = detail.seats + listOf(
+                RoomSeat(
+                    handle = "gpu-worker", terminal = "term-9a", face = webFace, joinedAt = ago(45),
+                    from = "Mac Studio", stateName = "busy", kit = true,
+                    card = SeatCard(agent = "claude-code", name = "gpu-worker", cwd = "/Users/dev/ml-train", model = "claude-opus-5-5", node = "Mac Studio"),
+                ),
+                RoomSeat(
+                    handle = "linux-eval", terminal = "term-8b", face = docsFace, joinedAt = ago(90),
+                    from = "Linux GPU", stateName = "offline", kit = true,
+                    card = SeatCard(agent = "codex", name = "linux-eval", cwd = "/srv/eval", model = "gpt-6-luna", node = "Linux GPU"),
+                ),
+            ),
+        )
+
+    /** Sample mutually-paired peers (`GET /rooms/peers`; #6064) for `roomaddpeers`. */
+    fun peers(screen: String?): List<RoomPeer> {
+        if (screen != "roomaddpeers") return emptyList()
+        return listOf(
+            RoomPeer(
+                id = "node-studio", name = "Mac Studio", kind = "mac", online = true,
+                terminals = listOf(
+                    RoomPeerTerminal(id = "term-9a", name = "gpu-trainer", harness = "claude-code", workdir = "/Users/dev/ml-train", status = "working", model = "claude-opus-5-5"),
+                    RoomPeerTerminal(id = "term-9b", name = "eval-codex", harness = "codex", workdir = "/Users/dev/eval", status = "idle", model = "gpt-6-luna"),
+                ),
+            ),
+            RoomPeer(id = "node-linux", name = "Linux GPU", kind = "linux", online = false, terminals = emptyList()),
+        )
+    }
 
     private val tasks = listOf(
         RoomTask(n = 1, title = "定登录接口", stateName = "done", owner = "daemon", topic = 40, by = RoomSeat.you, createdAt = ago(280), updatedAt = ago(200), note = "接口写在 api.md：POST /login，返回 token 和过期时间"),

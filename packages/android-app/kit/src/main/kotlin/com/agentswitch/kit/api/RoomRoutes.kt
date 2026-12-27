@@ -16,7 +16,6 @@ import kotlinx.serialization.json.put
 class RoomsUnsupported : Exception("这台 Mac 上的 AgentSwitch 还没有 Chat Room")
 
 @Serializable private class CreateRoomBody(val name: String, val topic: String? = null, val terminals: List<String>? = null)
-@Serializable private class AddSeatBody(val terminal: String, val canAdd: Boolean? = null)
 @Serializable private class SetSeatBody(val canAdd: Boolean)
 @Serializable private class SayBody(val text: String, val replyTo: Int? = null, val files: List<String>? = null, val expects: String? = null, val task: Int? = null, val topic: Int? = null, val alsoRoom: Boolean? = null)
 @Serializable private class MuteBody(val muted: Boolean)
@@ -118,9 +117,30 @@ suspend fun AgentSwitchAPI.deleteRoom(id: String) {
     perform("DELETE", listOf("rooms", id), emptyList(), null, Done.serializer())
 }
 
-/** A session running on the Mac asked takes a seat. */
-suspend fun AgentSwitchAPI.seat(terminal: String, room: String, canAdd: Boolean? = null): RoomSeat =
-    post(listOf("rooms", room, "seats"), AddSeatBody(terminal, canAdd), AddSeatBody.serializer(), SeatReply.serializer()).seat
+/**
+ * Mutually-paired remote nodes and their running sessions (`GET /rooms/peers`; #6064).
+ * Returns an empty list silently on older Macs (404 / 403).
+ */
+suspend fun AgentSwitchAPI.roomPeers(): List<RoomPeer> =
+    try {
+        get(listOf("rooms", "peers"), RoomPeersReply.serializer(), alone = true).peers
+    } catch (e: APIError.Http) {
+        if (e.status == 404 || e.status == 403) emptyList() else throw e
+    }
+
+internal fun addSeatBody(terminal: String, nodeId: String? = null, canAdd: Boolean? = null): JsonObject = buildJsonObject {
+    put("terminal", terminal)
+    val remote = nodeId?.takeIf { it.isNotBlank() }
+    if (remote != null) {
+        put("nodeId", remote)
+    } else if (canAdd != null) {
+        put("canAdd", canAdd)
+    }
+}
+
+/** A session running on the Mac asked (or a mutually-paired remote peer via [nodeId]) takes a seat. */
+suspend fun AgentSwitchAPI.seat(terminal: String, room: String, canAdd: Boolean? = null, nodeId: String? = null): RoomSeat =
+    post(listOf("rooms", room, "seats"), addSeatBody(terminal, nodeId = nodeId, canAdd = canAdd), JsonObject.serializer(), SeatReply.serializer()).seat
 
 /** `Can Add Sessions` for one seat. */
 suspend fun AgentSwitchAPI.setSeat(handle: String, room: String, canAdd: Boolean): RoomSeat =

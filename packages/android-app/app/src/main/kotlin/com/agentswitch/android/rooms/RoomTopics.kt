@@ -469,7 +469,7 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
         else model.round.let { drawn -> nav.present("roommembers:${model.id}") {
             RoomMembersSheet(model, handle, drawn, add = {
                 nav.present("roomadd:${model.id}") {
-                    RoomSessionsSheet(RoomSessionsPurpose.Add(model.id, model.detail?.sessions?.mapNotNull { it.terminal }?.toSet() ?: emptySet()), onDone = { scope.launch { model.refresh(app.api) } })
+                    RoomSessionsSheet(RoomSessionsPurpose.Add.of(model.id, model.detail?.sessions), onDone = { scope.launch { model.refresh(app.api) } })
                 }
             }, mention = ::mention)
         } }

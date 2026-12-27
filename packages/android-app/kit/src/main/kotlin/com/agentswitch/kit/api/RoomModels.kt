@@ -245,8 +245,14 @@ data class RoomSeat(
     val isUser: Boolean get() = kind == "user"
     val here: Boolean get() = left == null
 
+    /** Name of the remote node this seat belongs to (federated cross-node seat or carried-over seat), if any. */
+    val remoteNode: String? get() = (from ?: card?.node)?.takeIf { it.isNotBlank() }
+
+    /** Live cross-node federated seat running on a mutually-paired peer (#6064): has both a remote node and a terminal id. */
+    val isRemote: Boolean get() = !isUser && terminal != null && remoteNode != null
+
     /** Brought with the room from another node and still in it: no session here yet, nothing to resume (the Mac's `waitsForSession`). */
-    val waitsForSession: Boolean get() = from != null && here && !isUser
+    val waitsForSession: Boolean get() = from != null && terminal == null && here && !isUser
 
     /** Null for the user, and for a state this app does not know (shown as it is, no mark). */
     val state: SeatState? get() = SeatState.of(stateName)
