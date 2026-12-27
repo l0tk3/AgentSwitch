@@ -781,6 +781,7 @@ export class FederationHost {
         state: prev && prev.state !== "offline" ? prev.state : "idle",
         updatedAt: this.now(),
         ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
+        ...(prev?.hbSeq !== undefined ? { hbSeq: prev.hbSeq } : {}),
       });
       const db = this.o.store.federationDb;
       const cancelledDeliveryIds: string[] = [];

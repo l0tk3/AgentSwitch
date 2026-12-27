@@ -1827,5 +1827,28 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       expect([m.hostA.remoteLiveState(first), m.hostA.remoteLiveState(second)]).toEqual(["idle", "idle"]);
       m.hostA.close();
     }
+
+    // 22. Lease recheck preserves `prev.hbSeq` so delayed bind reply still cannot overwrite `exited` (#6130)
+    {
+      const { m, id, enroll, key, say, dispatch } = lab();
+      const entered = barrier(), release = barrier(), orig = m.transportA.json;
+      m.transportA.json = async (...a) => {
+        const r = await orig(...a);
+        if (a[2].endsWith("/bind")) { entered.go(); await release.wait; }
+        return r;
+      };
+      const pending = enroll(); await entered.wait;
+      say("queued6130"); expect((await dispatch()).ok).toBe(true);
+      m.a.store.post(id, { from: "you", text: "unrelated rev" });
+      m.b.terminalAlive.set("one", { state: "exited", sessionId: "first" });
+      await m.peerB.reconcileAllHosts();
+      const seat = m.a.store.remoteSeats(id)[0]!.seat;
+      expect(m.hostA.remoteLiveState(seat)).toBe("exited");
+      await m.peerB.pumpInbox(key());
+      expect(m.b.deliveredPrompts).toHaveLength(0);
+      release.go(); await pending;
+      expect(m.hostA.remoteLiveState(seat)).toBe("exited");
+      m.hostA.close();
+    }
   });
 });
