@@ -682,9 +682,9 @@ struct RoomAttachMenu<Model: RoomAttaching & Observable>: View {
         }
     }
 
-    /// Where Files on Mac opens: the folder the first member seated works in, else where the Mac starts this phone.
+    /// Where Files on Mac opens: the folder the first local member seated works in, else where the Mac starts this phone.
     private var macStart: String? {
-        let ids = seats.filter { !$0.isUser && $0.left == nil }.compactMap(\.terminal)
+        let ids = seats.filter { !$0.isUser && !$0.isRemote && $0.left == nil }.compactMap(\.terminal)
         return ids.lazy.compactMap { id in app.terminals.terminals.first { $0.id == id }?.workdir }.first
     }
 

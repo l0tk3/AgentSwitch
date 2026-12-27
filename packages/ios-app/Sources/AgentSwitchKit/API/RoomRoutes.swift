@@ -39,7 +39,7 @@ private struct NoEndBody: Encodable {
     private enum CodingKeys: String, CodingKey { case endsAt }
     func encode(to encoder: Encoder) throws { var c = encoder.container(keyedBy: CodingKeys.self); try c.encodeNil(forKey: .endsAt) }
 }
-private struct AddSeatBody: Encodable { let terminal: String; let canAdd: Bool? }
+private struct AddSeatBody: Encodable { let terminal: String; let nodeId: String?; let canAdd: Bool? }
 private struct SetSeatBody: Encodable { let canAdd: Bool }
 private struct MuteSeatBody: Encodable { let muted: Bool }
 private struct NameSeatBody: Encodable { let name: String }
@@ -254,10 +254,21 @@ extension AgentSwitchAPI {
         let _: Done = try await perform("DELETE", ["rooms", id], query: [], body: nil)
     }
 
-    /// A session running on the Mac asked takes a seat.
+    /// Mutually paired peer nodes and their running terminals for cross-node group chat (`GET /rooms/peers`, `#6064`).
+    /// Returns `[]` silently on older daemons that predate the route (403/404).
+    public func roomPeers() async throws -> [RoomPeer] {
+        do {
+            return (try await get(["rooms", "peers"], alone: true) as RoomPeerList).peers
+        } catch APIError.http(let status, _) where status == 403 || status == 404 {
+            return []
+        }
+    }
+
+    /// A session running on this Mac (or on a mutually paired peer when `nodeId` is given, `#6064`) takes a seat.
+    /// Remote seats never carry `canAdd`.
     @discardableResult
-    public func seat(_ terminal: String, in room: String, canAdd: Bool? = nil) async throws -> RoomSeat {
-        (try await post(["rooms", room, "seats"], body: AddSeatBody(terminal: terminal, canAdd: canAdd)) as SeatReply).seat
+    public func seat(_ terminal: String, in room: String, nodeId: String? = nil, canAdd: Bool? = nil) async throws -> RoomSeat {
+        (try await post(["rooms", room, "seats"], body: AddSeatBody(terminal: terminal, nodeId: nodeId, canAdd: nodeId == nil ? canAdd : nil)) as SeatReply).seat
     }
 
     /// The name the user goes by in every room (user #591); blank: "You" again (sent as one space, which the service

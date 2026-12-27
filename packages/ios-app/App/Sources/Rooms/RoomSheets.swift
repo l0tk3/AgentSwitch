@@ -36,8 +36,8 @@ struct RoomMembersSheet: View {
 
     var body: some View {
         let seats = model.detail?.sessions ?? []
-        // The Mac shown first, then the other nodes by name.
-        let nodes = Dictionary(grouping: seats) { $0.card?.node ?? "" }.sorted { $0.key < $1.key }
+        // The Mac shown first, then the other nodes by name (falling back to `from` when `card` is nil, #6152).
+        let nodes = Dictionary(grouping: seats) { $0.card?.node ?? $0.from ?? "" }.sorted { $0.key < $1.key }
         NavigationStack(path: $path) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -93,7 +93,18 @@ private struct RoomMemberRow: View {
                         .offset(x: 5, y: 5)
                 }
             VStack(alignment: .leading, spacing: 2) {
-                Text(seat.isUser ? RoomSeat.youWord : "@\(seat.handle)").font(.system(size: 15, weight: .semibold, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Theme.ink).lineLimit(1)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(seat.isUser ? RoomSeat.youWord : "@\(seat.handle)")
+                        .font(.system(size: 15, weight: .semibold, design: look.isClassic ? .default : .monospaced))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    if let node = seat.remoteNodeName {
+                        Text("· \(node)")
+                            .mono(11)
+                            .foregroundStyle(Theme.inkDim)
+                            .lineLimit(1)
+                    }
+                }
                 statusLine
                     .mono(11.5).lineLimit(1).truncationMode(.tail)
                 if let claim { RoomClaimLine(claim: claim) }
@@ -159,7 +170,12 @@ private struct SeatCardPage: View {
                 Section {
                     HStack(spacing: 12) {
                         RoomFaceView(seat: seat, handle: seat.handle, side: 36)
-                        Text(seat.isUser ? RoomSeat.youWord : "@\(seat.handle)").font(.system(size: 17, weight: .semibold, design: look.isClassic ? .default : .monospaced))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(seat.isUser ? RoomSeat.youWord : "@\(seat.handle)").font(.system(size: 17, weight: .semibold, design: look.isClassic ? .default : .monospaced))
+                            if let node = seat.remoteNodeName {
+                                Text(node).mono(11).foregroundStyle(Theme.inkDim).lineLimit(1)
+                            }
+                        }
                         Spacer(minLength: 6)
                         SeatStateMark(state: seat.state, mark: seat.mark)
                         if let color = seat.card?.color { ProfileDot(color: color) }
@@ -169,7 +185,7 @@ private struct SeatCardPage: View {
                 }
                 // What it is at this turn (#1045): what it was asked, thought, did and said, read every two seconds;
                 // a failed turn with Retry. Then what is done with it at once: @ it, its terminal.
-                if seat.left == nil, !seat.carried, !seat.isUser, seat.terminal != nil {
+                if seat.left == nil, !seat.carried, !seat.isRemote, !seat.isUser, seat.terminal != nil {
                     SeatTurnSection(model: model, seat: seat)
                 }
                 // One that left is still on what it said.
@@ -180,7 +196,7 @@ private struct SeatCardPage: View {
                 if seat.left == nil {
                     Section {
                         if let mention { Button("Mention") { if stands { mention(handle) } } }
-                        if let terminal = seat.terminal, seat.state != .exited, app.terminals.terminals.contains(where: { $0.id == terminal }) {
+                        if !seat.isRemote, let terminal = seat.terminal, seat.state != .exited, app.terminals.terminals.contains(where: { $0.id == terminal }) {
                             Button("Open Terminal") { close(); app.openTerminal(terminal) }
                         }
                     }
@@ -190,7 +206,7 @@ private struct SeatCardPage: View {
                 if seat.carried {
                     Section {
                         Text(RoomCarry.carriedSays(seat)).font(.footnote).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
-                        let seated = Set(model.detail?.seats.compactMap(\.terminal) ?? [])
+                        let seated = Set(model.detail?.seats.filter { !$0.isRemote }.compactMap(\.terminal) ?? [])
                         let free = app.terminals.terminals.filter { $0.status != .exited && !seated.contains($0.id) }
                         Menu {
                             ForEach(free) { t in
@@ -265,9 +281,14 @@ private struct SeatCardPage: View {
                 if seat.left == nil {
                     Section {
                         Toggle("Admin", isOn: Binding(get: { seat.canAdd }, set: { on in
+                            guard seat.canSetAdmin else { return }
                             Task { busy = true; await run { try await $0.setSeat(handle, in: model.id, canAdd: on) }; busy = false }
                         }))
-                        .disabled(busy)
+                        .disabled(busy || !seat.canSetAdmin)
+                    } footer: {
+                        if seat.isRemote {
+                            Text("远端节点会话暂不支持设为管理员。")
+                        }
                     }
                     // Its avatars (2026-11-24): one for each look, its session's in every room.
                     Section {
@@ -279,8 +300,8 @@ private struct SeatCardPage: View {
                     // it out of the room (its session goes on), or end it.
                     Section {
                         HStack(spacing: 8) {
-                            // Not for one brought from another node: it has no session to bring back.
-                            if !seat.carried {
+                            // Not for one brought from another node or hosted on a remote peer.
+                            if !seat.carried && !seat.isRemote {
                                 Button { Task { await act { try await $0.resumeSeat(handle, in: model.id) } } } label: { Text("恢复") }
                                     .buttonStyle(SquareButtonStyle(prominent: seat.state == .exited))
                                     .disabled(busy || seat.state != .exited)
@@ -291,14 +312,16 @@ private struct SeatCardPage: View {
                             Button { confirmRemove = true } label: { Text("踢出") }
                                 .buttonStyle(SquareButtonStyle(destructive: true))
                                 .disabled(busy)
-                            Button { confirmEnd = true } label: { Text("结束") }
-                                .buttonStyle(SquareButtonStyle(destructive: true))
-                                .disabled(busy || seat.state == .exited)
+                            if !seat.isRemote {
+                                Button { confirmEnd = true } label: { Text("结束") }
+                                    .buttonStyle(SquareButtonStyle(destructive: true))
+                                    .disabled(busy || seat.state == .exited)
+                            }
                         }
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     } footer: {
-                        if let said { Text(said).foregroundStyle(Theme.waiting) } else if seat.state == .exited, !seat.carried { Text("会话已经结束。") }
+                        if let said { Text(said).foregroundStyle(Theme.waiting) } else if seat.state == .exited, !seat.carried, !seat.isRemote { Text("会话已经结束。") }
                     }
                 }
             } else {
@@ -426,7 +449,7 @@ private struct SeatCardPage: View {
     /// `Gemini 4 Neon`), and becomes an interactive menu calling `setTerminalModel`/`setTerminalEffort` when `card.sets == true`.
     @ViewBuilder
     private func seatModelAndEffortRows(_ seat: RoomSeat, card: SeatCard) -> some View {
-        let liveInfo = seat.here ? seat.terminal.flatMap { id in app.terminals.terminals.first { $0.id == id } } : nil
+        let liveInfo = seat.here && !seat.isRemote ? seat.terminal.flatMap { id in app.terminals.terminals.first { $0.id == id } } : nil
         let profileId = card.profileId ?? liveInfo?.profile?.id
         let options = TerminalDaybreak.offered(app.terminals.list?.offeredModels(for: card.agent, profile: profileId) ?? [], on: liveInfo?.daybreak)
         let activeModel = card.model ?? liveInfo?.modelNow ?? liveInfo?.model
@@ -522,12 +545,18 @@ private struct SeatCardPage: View {
     }
 }
 
-/// The sessions running on the Mac shown, to seat: with a name and a topic first for a new room (`New`), or the ones
-/// not seated yet for a room there is (`Add Sessions`). One that has ended can not be seated and is not listed.
+/// The sessions running on the Mac shown (or mutually paired remote peers, `#6064`), to seat: with a name and a topic
+/// first for a new room (`New`), or the ones not seated yet for a room there is (`Add Sessions`).
 struct RoomSessionsSheet: View {
     enum Purpose {
         case create
-        case add(room: String, seated: Set<String>)
+        case add(room: String, seated: Set<String>, seatedRemote: Set<String> = [])
+    }
+
+    /// Identifies one picked session on either the local Mac (`nodeId == nil`) or a remote peer (`nodeId != nil`).
+    struct PickedSession: Hashable {
+        let nodeId: String?
+        let terminal: String
     }
 
     let purpose: Purpose
@@ -535,10 +564,15 @@ struct RoomSessionsSheet: View {
     let done: (String) -> Void
     @Environment(AppModel.self) private var app
     @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var topic = ""
-    @State private var picked: Set<String> = []
+    @State private var picked: Set<PickedSession> = []
+    /// Mutually paired remote peers returned by `GET /rooms/peers`; empty on older daemons or unpaired setups.
+    @State private var peers: [RoomPeer] = []
+    /// `nil` = local Mac; non-nil = selected online remote peer ID.
+    @State private var selectedNodeId: String? = nil
     /// The search over the sessions to pick: by name, agent, model, profile and folder (RoomSessionSearch).
     @State private var query = ""
     @State private var working = false
@@ -566,14 +600,29 @@ struct RoomSessionsSheet: View {
 
     private var creating: Bool { if case .create = purpose { return true } else { return false } }
 
+    private var selectedPeer: RoomPeer? {
+        guard let selectedNodeId else { return nil }
+        return peers.first { $0.id == selectedNodeId }
+    }
+
     private var terminals: [TerminalInfo] {
         var seated: Set<String> = []
-        if case .add(_, let already) = purpose { seated = already }
+        if case .add(_, let already, _) = purpose { seated = already }
         return app.terminals.terminals.filter { $0.isRunning && !seated.contains($0.id) }
             .sorted { max($0.lastOutputAt, $0.createdAt) > max($1.lastOutputAt, $1.createdAt) }
     }
 
-    /// The ones the search leaves; picked ones the search hides stay picked.
+    private var seatedRemoteKeys: Set<String> {
+        if case .add(_, _, let remote) = purpose { return remote }
+        return []
+    }
+
+    private func availableRemoteTerminals(for peer: RoomPeer) -> [RoomPeerTerminal] {
+        let seated = seatedRemoteKeys
+        return peer.terminals.filter { !seated.contains("\(peer.name)|\($0.id)") }
+    }
+
+    /// The local sessions the search leaves; picked ones the search hides stay picked.
     private var shown: [TerminalInfo] { RoomSessionSearch.filter(terminals, query: query) }
 
     private var ready: Bool {
@@ -582,7 +631,8 @@ struct RoomSessionsSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let _ = paletteSignature
+        return NavigationStack {
             LookForm {
                 if creating {
                     Section(label: "Room") {
@@ -590,19 +640,13 @@ struct RoomSessionsSheet: View {
                         TextField("Topic", text: $topic, prompt: Text("一句话，进来的成员先读到"), axis: .vertical).lineLimit(1...3)
                     }
                 }
-                Section {
-                    if !terminals.isEmpty { searchLine }
-                    if shown.isEmpty {
-                        Text(!terminals.isEmpty ? "没有找到匹配的会话。" : creating ? "没有开着的终端。可以先建房间，之后再拉会话。" : "没有可以拉进来的会话：开着的终端都已在房间里。")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    ForEach(shown) { t in
-                        Button { if !picked.insert(t.id).inserted { picked.remove(t.id) } } label: { row(t) }.buttonStyle(.plain)
-                    }
-                } header: {
-                    SectionLabel("Running Sessions")
+                if !peers.isEmpty {
+                    nodePickerSection
                 }
-                newSessions
+                runningSessionsSection
+                if selectedPeer == nil {
+                    newSessions
+                }
                 if let error { Section { Text(error).font(.footnote).foregroundStyle(Theme.failed) } }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -625,17 +669,173 @@ struct RoomSessionsSheet: View {
         }
         .presentationDetents(creating ? [.large] : [.medium, .large])
         .onAppear { call = call ?? app.macCall }
-        .task { await app.refreshTerminals() }
+        .task {
+            await app.refreshTerminals()
+            await loadPeers()
+        }
         // Its sessions, folders and room are of the Mac it was opened on.
         .onChange(of: app.rooms.turn.ticket) { dismiss() }
         #if DEBUG
-        // `roomnew`: one new session asked for, as the sample shows it.
-        .onAppear { if DemoRooms.isDemo, DemoRooms.screen == "roomnew", fresh.isEmpty { addFresh() } }
+        // `roomnew`: one new session asked for; `roomaddpeers`: select first online peer for screenshot verification.
+        .onAppear {
+            if DemoRooms.isDemo, DemoRooms.screen == "roomnew", fresh.isEmpty { addFresh() }
+            if DemoRooms.isDemo, DemoRooms.screen == "roomaddpeers" {
+                peers = DemoRooms.peers
+                selectedNodeId = peers.first(where: \.online)?.id
+            }
+        }
         #endif
     }
 
-    /// The new sessions asked for that say where to start.
-    private var starting: [NewSession] { fresh.filter { !$0.folder.trimmingCharacters(in: .whitespaces).isEmpty } }
+    private func loadPeers() async {
+        #if DEBUG
+        if DemoRooms.isDemo {
+            if DemoRooms.screen == "roomaddpeers" {
+                peers = DemoRooms.peers
+                if selectedNodeId == nil { selectedNodeId = peers.first(where: \.online)?.id }
+            }
+            return
+        }
+        #endif
+        guard let call else { return }
+        if case .success(let list)? = await call.ask({ try await $0.roomPeers() }), call.isNow {
+            peers = list
+            if let selectedNodeId, !(peers.first(where: { $0.id == selectedNodeId })?.online ?? false) {
+                self.selectedNodeId = nil
+                picked.removeAll()
+            }
+        }
+    }
+
+    /// Clean borderless node switcher shown only when mutually paired peers exist (`#6064`).
+    private var nodePickerSection: some View {
+        Section {
+            nodeChoiceRow(
+                title: app.profile?.name ?? "This Mac",
+                subtitle: "本机",
+                selected: selectedNodeId == nil,
+                online: true
+            ) {
+                guard selectedNodeId != nil else { return }
+                selectedNodeId = nil
+                picked.removeAll()
+                fresh.removeAll()
+                query = ""
+            }
+            ForEach(peers) { peer in
+                nodeChoiceRow(
+                    title: peer.name,
+                    subtitle: peer.online ? nil : "Offline",
+                    selected: selectedNodeId == peer.id,
+                    online: peer.online
+                ) {
+                    guard peer.online, selectedNodeId != peer.id else { return }
+                    selectedNodeId = peer.id
+                    picked.removeAll()
+                    fresh.removeAll()
+                    query = ""
+                }
+            }
+        } header: {
+            SectionLabel("Node")
+        }
+    }
+
+    private func nodeChoiceRow(title: String, subtitle: String?, selected: Bool, online: Bool, tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            HStack(spacing: 10) {
+                if look.isClassic {
+                    Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 16))
+                        .foregroundStyle(selected ? Theme.signal : Theme.inkDim)
+                } else {
+                    Text(selected ? "[*]" : "[ ]")
+                        .mono(13)
+                        .foregroundStyle(selected ? Theme.ink : Theme.inkDim)
+                }
+                Text(title)
+                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(online ? Theme.ink : Theme.inkDim)
+                    .lineLimit(1)
+                if let subtitle {
+                    Text("· \(subtitle)")
+                        .mono(11.5)
+                        .foregroundStyle(Theme.inkDim)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+            }
+            .opacity(online ? 1 : 0.55)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!online)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var runningSessionsSection: some View {
+        Section {
+            if let peer = selectedPeer {
+                let peerTerminals = availableRemoteTerminals(for: peer)
+                let filtered = RoomSessionSearch.filter(peerTerminals, query: query)
+                if !peerTerminals.isEmpty { searchLine }
+                if !peer.online {
+                    Text("节点「\(peer.name)」当前离线，无法拉取运行中的会话。")
+                        .font(.subheadline).foregroundStyle(Theme.inkDim)
+                } else if filtered.isEmpty {
+                    Text(!peerTerminals.isEmpty ? "没有找到匹配的会话。" : "节点「\(peer.name)」上没有可以拉进来的运行中会话。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                ForEach(filtered) { t in
+                    let key = PickedSession(nodeId: peer.id, terminal: t.id)
+                    Button { if !picked.insert(key).inserted { picked.remove(key) } } label: { peerTerminalRow(t, picked: picked.contains(key)) }
+                        .buttonStyle(.plain)
+                }
+            } else {
+                if !terminals.isEmpty { searchLine }
+                if shown.isEmpty {
+                    Text(!terminals.isEmpty ? "没有找到匹配的会话。" : creating ? "没有开着的终端。可以先建房间，之后再拉会话。" : "没有可以拉进来的会话：开着的终端都已在房间里。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                ForEach(shown) { t in
+                    let key = PickedSession(nodeId: nil, terminal: t.id)
+                    Button { if !picked.insert(key).inserted { picked.remove(key) } } label: { row(t, on: picked.contains(key)) }
+                        .buttonStyle(.plain)
+                }
+            }
+        } header: {
+            SectionLabel(selectedPeer.map { "Running Sessions · \($0.name)" } ?? "Running Sessions")
+        }
+    }
+
+    private func peerTerminalRow(_ t: RoomPeerTerminal, picked on: Bool) -> some View {
+        HStack(spacing: 12) {
+            if look.isClassic {
+                Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 20)).foregroundStyle(on ? Theme.signal : Theme.inkDim)
+            } else {
+                Text(on ? "[x]" : "[ ]").font(.system(size: 14, design: .monospaced)).foregroundStyle(on ? Theme.ink : Theme.inkDim)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t.name).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                let sub = [MacPath.tilde(t.workdir), t.model.map(ModelName.display)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                if !sub.isEmpty {
+                    Text(sub).code(11.5).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 6)
+            RoomAgentMark(agent: t.harness)
+            TerminalStatusMark(status: t.status)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    /// The new sessions asked for that say where to start (local Mac only, never while a remote peer is selected, #6162).
+    private var starting: [NewSession] {
+        guard selectedPeer == nil else { return [] }
+        return fresh.filter { !$0.folder.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
 
     /// Agents on the Mac, by the new terminal sheet's names and order.
     private var agents: [(id: String, name: String)] {
@@ -734,9 +934,8 @@ struct RoomSessionsSheet: View {
         }
     }
 
-    private func row(_ t: TerminalInfo) -> some View {
-        let on = picked.contains(t.id)
-        return HStack(spacing: 12) {
+    private func row(_ t: TerminalInfo, on: Bool) -> some View {
+        HStack(spacing: 12) {
             if look.isClassic {
                 Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 20)).foregroundStyle(on ? Theme.signal : Theme.inkDim)
             } else {
@@ -762,22 +961,36 @@ struct RoomSessionsSheet: View {
         guard let call else { error = "未连接 Mac。"; return }
         let profiles = app.terminals.profiles
         let asked = starting.map { (id: $0.id, request: $0.request(profiles: profiles)) }
-        let seats = terminals.map(\.id).filter(picked.contains)
+        let localSeats = terminals.map(\.id).filter { picked.contains(PickedSession(nodeId: nil, terminal: $0)) }
+        var remoteSeats: [PickedSession] = []
+        for peer in peers {
+            for t in peer.terminals {
+                let key = PickedSession(nodeId: peer.id, terminal: t.id)
+                if picked.contains(key) { remoteSeats.append(key) }
+            }
+        }
         let name = name.trimmingCharacters(in: .whitespaces), topic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
         working = true
         Task {
             defer { working = false }
             switch purpose {
-            case .create: await create(name, topic: topic, seats: seats, asked, on: call)
-            case .add(let room, _): await add(seats, asked, to: room, on: call)
+            case .create: await create(name, topic: topic, localSeats: localSeats, remoteSeats: remoteSeats, asked, on: call)
+            case .add(let room, _, _): await add(localSeats: localSeats, remoteSeats: remoteSeats, asked, to: room, on: call)
             }
         }
     }
 
-    private func create(_ name: String, topic: String, seats: [String], _ asked: [(id: UUID, request: NewTerminalRequest)], on call: MacCall) async {
-        switch await call.ask({ try await $0.createRoom(name: name, topic: topic, terminals: seats) }) {
+    private func create(_ name: String, topic: String, localSeats: [String], remoteSeats: [PickedSession],
+                        _ asked: [(id: UUID, request: NewTerminalRequest)], on call: MacCall) async {
+        switch await call.ask({ try await $0.createRoom(name: name, topic: topic, terminals: localSeats) }) {
         case .success(let made)?:
-            let problems = made.problems + (await start(asked, in: made.room.id, on: call))
+            var problems = made.problems
+            for remote in remoteSeats {
+                guard call.isNow else { break }
+                do { try await call.api.seat(remote.terminal, in: made.room.id, nodeId: remote.nodeId); picked.remove(remote) }
+                catch { problems.append(error.localizedDescription) }
+            }
+            problems += await start(asked, in: made.room.id, on: call)
             guard call.isNow else { dismiss(); return }
             await app.rooms.refresh(call.api, ticket: call.ticket)
             // Another Mac chosen while the list was read: nothing of this one is opened (review #1136).
@@ -792,11 +1005,17 @@ struct RoomSessionsSheet: View {
         }
     }
 
-    private func add(_ seats: [String], _ asked: [(id: UUID, request: NewTerminalRequest)], to room: String, on call: MacCall) async {
+    private func add(localSeats: [String], remoteSeats: [PickedSession], _ asked: [(id: UUID, request: NewTerminalRequest)], to room: String, on call: MacCall) async {
         var problems: [String] = []
-        for id in seats {
+        for id in localSeats {
             guard call.isNow else { break }
-            do { try await call.api.seat(id, in: room); picked.remove(id) } catch { problems.append(error.localizedDescription) }
+            do { try await call.api.seat(id, in: room); picked.remove(PickedSession(nodeId: nil, terminal: id)) }
+            catch { problems.append(error.localizedDescription) }
+        }
+        for remote in remoteSeats {
+            guard call.isNow else { break }
+            do { try await call.api.seat(remote.terminal, in: room, nodeId: remote.nodeId); picked.remove(remote) }
+            catch { problems.append(error.localizedDescription) }
         }
         problems += await start(asked, in: room, on: call)
         guard call.isNow else { dismiss(); return }

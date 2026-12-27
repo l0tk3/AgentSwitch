@@ -1593,4 +1593,166 @@ final class RoomTests: XCTestCase {
         XCTAssertEqual(combined["name"] as? String, "合改")
         XCTAssertTrue(combined["quiet"] is NSNull)
     }
+
+    /// Cross-node group chat (#6064): `GET /rooms/peers` (with 404 fallback), `POST /rooms/:id/seats` optional `nodeId`
+    /// (omitting `canAdd` for remote seats), remote `RoomSeat` classification, and `RoomSessionSearch` on peer terminals.
+    func testCrossNodePeersRemoteSeatAndSearch() async throws {
+        let peersJSON = """
+        {
+          "peers": [
+            {
+              "id": "peer-1",
+              "name": "studio-mini",
+              "kind": "mac",
+              "online": true,
+              "terminals": [
+                {"id": "rt-1", "name": "build-bot", "harness": "codex", "workdir": "/srv/app", "status": "working", "model": "gpt-6-luna"},
+                {"id": "rt-2", "name": "", "harness": "", "workdir": "", "status": "idle", "model": null}
+              ]
+            },
+            {
+              "id": "peer-2",
+              "name": "linux-box",
+              "kind": "linux",
+              "online": false,
+              "terminals": []
+            }
+          ]
+        }
+        """
+        let remoteSeatReply = """
+        {
+          "seat": {
+            "handle": "build-bot",
+            "kind": "session",
+            "terminal": "rt-1",
+            "from": "studio-mini",
+            "face": {"rows": ["#.#.#"], "color": 1},
+            "joinedAt": 1000,
+            "addedBy": "you",
+            "canAdd": false,
+            "byAgent": false,
+            "left": null,
+            "state": "offline",
+            "kit": true,
+            "card": {"agent": "codex", "name": "build-bot", "cwd": "/srv/app", "model": "gpt-6-luna", "node": "studio-mini", "sets": true}
+          }
+        }
+        """
+        let localSeatReply = """
+        {
+          "seat": {
+            "handle": "local-bot",
+            "kind": "session",
+            "terminal": "lt-1",
+            "from": null,
+            "joinedAt": 1000,
+            "addedBy": "you",
+            "canAdd": true,
+            "byAgent": false,
+            "left": null,
+            "state": "idle",
+            "kit": true,
+            "card": {"agent": "claude-code", "name": "local-bot", "cwd": "/tmp", "node": null, "sets": true}
+          }
+        }
+        """
+
+        let transport = FakeTransport { req, _ in
+            switch (req.httpMethod, req.url?.path) {
+            case ("GET", "/rooms/peers"):
+                return (Data(peersJSON.utf8), httpResponse(req.url))
+            case ("POST", "/rooms/r1/seats"):
+                let obj = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data())) as? [String: Any] ?? [:]
+                let reply = obj["nodeId"] != nil ? remoteSeatReply : localSeatReply
+                return (Data(reply.utf8), httpResponse(req.url, status: 201))
+            default:
+                return (json(["error": "not found"]), httpResponse(req.url, status: 404))
+            }
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4400, kind: .lan)), transport: transport, token: "tok")
+
+        func lastBody() throws -> [String: Any] {
+            let data = try XCTUnwrap(transport.requests.last?.httpBody)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        // 1) Decode peers & lenient defaults
+        let peers = try await api.roomPeers()
+        XCTAssertEqual(peers.count, 2)
+        XCTAssertEqual(peers[0].id, "peer-1")
+        XCTAssertTrue(peers[0].online)
+        XCTAssertEqual(peers[0].terminals.count, 2)
+        XCTAssertEqual(peers[0].terminals[0].status, .working)
+        XCTAssertEqual(peers[0].terminals[0].model, "gpt-6-luna")
+        XCTAssertEqual(peers[0].terminals[1].name, "rt-2")
+        XCTAssertEqual(peers[0].terminals[1].harness, "claude-code")
+        XCTAssertFalse(peers[1].online)
+        XCTAssertTrue(peers[1].terminals.isEmpty)
+
+        // 2) Search over peer terminals
+        XCTAssertEqual(RoomSessionSearch.filter(peers[0].terminals, query: "luna").map(\.id), ["rt-1"])
+        XCTAssertEqual(RoomSessionSearch.filter(peers[0].terminals, query: "srv/app").map(\.id), ["rt-1"])
+        XCTAssertEqual(RoomSessionSearch.filter(peers[0].terminals, query: "").count, 2)
+
+        // 3) Remote seat POST omits `canAdd` even if passed, and decodes remote properties cleanly
+        let remoteSeat = try await api.seat("rt-1", in: "r1", nodeId: "peer-1", canAdd: true)
+        let remoteReq = try lastBody()
+        XCTAssertEqual(remoteReq["terminal"] as? String, "rt-1")
+        XCTAssertEqual(remoteReq["nodeId"] as? String, "peer-1")
+        XCTAssertNil(remoteReq["canAdd"])
+        XCTAssertTrue(remoteSeat.isRemote)
+        XCTAssertFalse(remoteSeat.carried)
+        XCTAssertEqual(remoteSeat.remoteNodeName, "studio-mini")
+        XCTAssertEqual(remoteSeat.state, .offline)
+        XCTAssertFalse(remoteSeat.canSetAdmin)
+        XCTAssertFalse(remoteSeat.canSwitchModelLive)
+
+        // 4) Local seat POST keeps `canAdd` and omits `nodeId`
+        let localSeat = try await api.seat("lt-1", in: "r1", canAdd: true)
+        let localReq = try lastBody()
+        XCTAssertEqual(localReq["terminal"] as? String, "lt-1")
+        XCTAssertNil(localReq["nodeId"])
+        XCTAssertEqual(localReq["canAdd"] as? Bool, true)
+        XCTAssertFalse(localSeat.isRemote)
+        XCTAssertNil(localSeat.remoteNodeName)
+        XCTAssertTrue(localSeat.canSetAdmin)
+        XCTAssertTrue(localSeat.canSwitchModelLive)
+
+        // 5) Carried seat (`from != nil`, `terminal == nil`) stays distinct from live remote seat
+        let carried = RoomSeat(handle: "moved", terminal: nil, from: "old-mac")
+        XCTAssertTrue(carried.carried)
+        XCTAssertFalse(carried.isRemote)
+        XCTAssertNil(carried.remoteNodeName)
+
+        // 6) Older daemon 404 returns [] silently for GET /rooms/peers, while POST /rooms/:id/seats 404 surfaces error without retrying (#6152)
+        let oldTransport = FakeTransport { req, _ in (json(["error": "not found"]), httpResponse(req.url, status: 404)) }
+        let oldApi = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4400, kind: .lan)), transport: oldTransport, token: "tok")
+        let emptyPeers = try await oldApi.roomPeers()
+        XCTAssertTrue(emptyPeers.isEmpty)
+
+        let beforeCount = oldTransport.requests.count
+        do {
+            _ = try await oldApi.seat("rt-gone", in: "r1", nodeId: "peer-1")
+            XCTFail("POST /rooms/:id/seats 404 must surface error, never silently retry without nodeId")
+        } catch APIError.http(let status, _) {
+            XCTAssertEqual(status, 404)
+        }
+        XCTAssertEqual(oldTransport.requests.count, beforeCount + 1)
+
+        // 7) Nullable peer.kind, online peer with 0 terminals, and remote seat with card: null (#6152)
+        let nullKindJSON = #"{"peers":[{"id":"p-null","name":"empty-node","kind":null,"online":true,"terminals":[]}]}"#
+        let nullKindList = try JSONDecoder().decode(RoomPeerList.self, from: Data(nullKindJSON.utf8))
+        XCTAssertEqual(nullKindList.peers.count, 1)
+        XCTAssertTrue(nullKindList.peers[0].online)
+        XCTAssertTrue(nullKindList.peers[0].terminals.isEmpty)
+
+        let cardlessJSON = #"{"handle":"headless","kind":"session","terminal":"rt-9","from":"empty-node","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"state":"offline","card":null}"#
+        let cardless = try JSONDecoder().decode(RoomSeat.self, from: Data(cardlessJSON.utf8))
+        XCTAssertTrue(cardless.isRemote)
+        XCTAssertNil(cardless.card)
+        XCTAssertEqual(cardless.remoteNodeName, "empty-node")
+        XCTAssertEqual(cardless.state, .offline)
+        XCTAssertFalse(cardless.canSetAdmin)
+    }
 }

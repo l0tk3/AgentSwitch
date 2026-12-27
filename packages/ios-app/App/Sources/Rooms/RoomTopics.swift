@@ -532,7 +532,9 @@ struct RoomTopicPage: View {
                              only: room.only == nil ? { member in DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { if let said = room.notStill(member) { app.banner = said } else { onlyOf = member } } } : nil).followsLook()
         }
         .sheet(isPresented: $adding) {
-            RoomSessionsSheet(purpose: .add(room: room.id, seated: Set(detail?.sessions.compactMap(\.terminal) ?? []))) { _ in
+            let localSeated = Set(detail?.sessions.filter { !$0.isRemote }.compactMap(\.terminal) ?? [])
+            let remoteSeated = Set(detail?.sessions.compactMap { s in s.remoteNodeName.flatMap { n in s.terminal.map { "\(n)|\($0)" } } } ?? [])
+            RoomSessionsSheet(purpose: .add(room: room.id, seated: localSeated, seatedRemote: remoteSeated)) { _ in
                 Task { await room.run(app.api) { _ in } }
             }
             .followsLook()

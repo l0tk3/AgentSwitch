@@ -279,7 +279,9 @@ struct RoomPage: View {
                              only: only == nil ? { showOnly($0, after: 0.45) } : nil).followsLook()
         }
         .sheet(isPresented: $adding) {
-            RoomSessionsSheet(purpose: .add(room: model.id, seated: Set(detail?.sessions.compactMap(\.terminal) ?? []))) { _ in
+            let localSeated = Set(detail?.sessions.filter { !$0.isRemote }.compactMap(\.terminal) ?? [])
+            let remoteSeated = Set(detail?.sessions.compactMap { s in s.remoteNodeName.flatMap { n in s.terminal.map { "\(n)|\($0)" } } } ?? [])
+            RoomSessionsSheet(purpose: .add(room: model.id, seated: localSeated, seatedRemote: remoteSeated)) { _ in
                 Task { await model.run(app.api) { _ in } }
             }
             .followsLook()
@@ -499,8 +501,9 @@ struct RoomPage: View {
     /// GitHub's Xcode could not type-check in time with it there (CI run 49232703108).
     private func openSampleSheets() {
         switch DemoRooms.screen {
-        case "roommembers": members = MembersRequest()
+        case "roommembers", "roommembersremote": members = MembersRequest()
         case "roomcard": members = MembersRequest(card: "android")
+        case "roomcardremote": members = MembersRequest(card: "linux-worker")
         case "roomturn", "roomturnfailed": members = MembersRequest(card: "daemon")
         case "roomcarriedcard": members = MembersRequest(card: "mac-app")
         case "roomavatar", "roomavatarclassic": members = MembersRequest(card: "daemon")
@@ -557,7 +560,7 @@ struct RoomPage: View {
                 RoomOutgoing(room: model.id, text: "好，我先把 PROCESS-NAME 的规则去掉，再拉一次配置。", at: Date().addingTimeInterval(-30), state: .notSent, why: "文件超过 25 MB，没有发出"),
                 RoomOutgoing(room: model.id, text: "拉好了告诉我。", at: Date()),
             ])
-        case "roomadd": adding = true
+        case "roomadd", "roomaddpeers": adding = true
         case "roomnotes": notes = true
         case "roomboard": board = true
         case "roomfiles": files = true

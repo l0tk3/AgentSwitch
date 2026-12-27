@@ -209,8 +209,14 @@ public struct RoomSeat: Decodable, Sendable, Hashable, Identifiable {
     public var needsResume: Bool { !isUser && here && kit == false && state != .exited }
     /// Brought with the room from another node and still without a session here: nothing to resume, one to give.
     public var carried: Bool { !isUser && here && from != nil && terminal == nil }
+    /// Live cross-node federated member hosted on a mutually paired peer (`#6064`): has both `from` and remote `terminal`.
+    public var isRemote: Bool { !isUser && from != nil && terminal != nil }
+    /// Display name of the remote peer hosting this federated seat; nil for local or carried seats.
+    public var remoteNodeName: String? { isRemote ? (card?.node ?? from) : nil }
+    /// Whether this seat may be promoted/demoted as room Admin (remote seats are disallowed by Daemon `#6064`).
+    public var canSetAdmin: Bool { here && !isUser && !isRemote }
     /// Whether this seat's card exposes live Model / Effort switching menus (#5259).
-    public var canSwitchModelLive: Bool { here && terminal != nil && card?.sets == true && state != .exited }
+    public var canSwitchModelLive: Bool { !isRemote && here && terminal != nil && card?.sets == true && state != .exited }
     /// Model switch is enabled only while idle; Effort switch is also enabled while `busy` for Claude Code (#5259).
     public var canPickModelNow: Bool { canSwitchModelLive && state == .idle }
     public var canPickEffortNow: Bool {
@@ -1916,5 +1922,104 @@ public enum RoomCarry {
         let froms = Set(seats.compactMap(\.from))
         let whence = froms.count == 1 ? "从 \(first.from ?? "") " : "从别的节点"
         return "\(seats.map { "@\($0.handle)" }.joined(separator: " ")) 是跟着群\(whence)搬来的，这里还没有会话：点头像，给它一个这个节点上的会话。"
+    }
+}
+
+// MARK: - Cross-Node Peers (#6064)
+
+/// A running terminal on a mutually paired peer node, returned by `GET /rooms/peers`.
+public struct RoomPeerTerminal: Decodable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let harness: String
+    public let workdir: String
+    public let status: TerminalStatus
+    public let model: String?
+
+    public init(id: String, name: String, harness: String = "claude-code", workdir: String = "",
+                status: TerminalStatus = .idle, model: String? = nil) {
+        self.id = id
+        self.name = name
+        self.harness = harness
+        self.workdir = workdir
+        self.status = status
+        self.model = model.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, harness, workdir, status, model }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        let decodedName = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        name = decodedName.isEmpty ? id : decodedName
+        let decodedHarness = (try? c.decodeIfPresent(String.self, forKey: .harness)) ?? "claude-code"
+        harness = decodedHarness.isEmpty ? "claude-code" : decodedHarness
+        workdir = (try? c.decodeIfPresent(String.self, forKey: .workdir)) ?? ""
+        status = (try? c.decodeIfPresent(TerminalStatus.self, forKey: .status)) ?? .idle
+        model = (try? c.decodeIfPresent(String.self, forKey: .model)).flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
+/// A mutually paired peer node and its currently running terminals (`GET /rooms/peers`, `#6064`).
+public struct RoomPeer: Decodable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let kind: String
+    public let online: Bool
+    public let terminals: [RoomPeerTerminal]
+
+    public init(id: String, name: String, kind: String = "mac", online: Bool = false, terminals: [RoomPeerTerminal] = []) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.online = online
+        self.terminals = terminals
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, kind, online, terminals }
+
+    private struct Lossy<T: Decodable>: Decodable {
+        let value: T?
+        init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        let decodedName = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        name = decodedName.isEmpty ? id : decodedName
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "mac"
+        online = (try? c.decodeIfPresent(Bool.self, forKey: .online)) ?? false
+        terminals = (try? c.decode([Lossy<RoomPeerTerminal>].self, forKey: .terminals).compactMap(\.value)) ?? []
+    }
+}
+
+struct RoomPeerList: Decodable {
+    private struct Lossy<T: Decodable>: Decodable {
+        let value: T?
+        init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+    }
+    let peers: [RoomPeer]
+
+    private enum CodingKeys: String, CodingKey { case peers }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        peers = (try? c.decode([Lossy<RoomPeer>].self, forKey: .peers).compactMap(\.value)) ?? []
+    }
+}
+
+public extension RoomSessionSearch {
+    /// Search words for a remote peer terminal (`#6064`).
+    static func words(_ t: RoomPeerTerminal) -> String {
+        [t.name, t.harness, ModelName.harness(t.harness), t.model, t.model.map(ModelName.display), t.workdir]
+            .compactMap { $0 }.joined(separator: "  ")
+    }
+
+    static func filter(_ terminals: [RoomPeerTerminal], query: String) -> [RoomPeerTerminal] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return terminals }
+        return terminals.filter { words($0).range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
     }
 }
