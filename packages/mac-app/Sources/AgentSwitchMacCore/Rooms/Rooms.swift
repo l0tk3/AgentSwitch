@@ -303,8 +303,16 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
         if failed != nil && state != .exited { return "Failed" }
         return compacting && state == .busy ? "Compacting" : state?.word
     }
-    /// Brought from another node and not given a session of this one yet.
-    public var waitsForSession: Bool { from != nil && here && !isUser }
+    /// Live federated member seated from a mutually-paired peer node (`#6064`).
+    public var isRemote: Bool { !isUser && from != nil && terminal != nil }
+    /// Peer node label when seated from a remote node (`#6064`).
+    public var remoteNodeName: String? {
+        guard isRemote else { return nil }
+        let label = (card?.node ?? from)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return label?.isEmpty == false ? label : nil
+    }
+    /// Brought from another node via room import and not given a session of this one yet.
+    public var waitsForSession: Bool { from != nil && terminal == nil && here && !isUser }
 
     public var id: String { handle }
     /// Seated, running, and without the Kit: it reads nothing and says nothing until it is resumed once.
@@ -838,6 +846,80 @@ public enum RoomQuietOverride: String, CaseIterable, Hashable, Sendable {
         case .off:
             return "Allow normal @you mentions in this channel."
         }
+    }
+}
+
+/// One running terminal on a mutually-paired peer node (`GET /rooms/peers`, `#6064`).
+public struct RoomPeerTerminal: Decodable, Equatable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let harness: String
+    public let workdir: String
+    public let status: String
+    public let model: String?
+
+    public init(id: String, name: String, harness: String, workdir: String = "", status: String = "idle", model: String? = nil) {
+        self.id = id
+        self.name = name
+        self.harness = harness
+        self.workdir = workdir
+        self.status = status
+        self.model = model.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, harness, workdir, status, model }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        let rawName = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        name = rawName.isEmpty ? id : rawName
+        harness = (try? c.decodeIfPresent(String.self, forKey: .harness)) ?? "claude-code"
+        workdir = (try? c.decodeIfPresent(String.self, forKey: .workdir)) ?? ""
+        status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "idle"
+        model = (try? c.decodeIfPresent(String.self, forKey: .model)).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Maps the peer terminal's raw status string to `SeatState` for row indicators (`#6064`).
+    public var seatState: SeatState {
+        switch status {
+        case "working", "busy", "starting": .busy
+        case "waiting": .waiting
+        case "reconnecting": .reconnecting
+        case "signed_out": .signedOut
+        case "exited": .exited
+        case "error": .error
+        default: .idle
+        }
+    }
+}
+
+/// One mutually-paired peer node returned by `GET /rooms/peers` (`#6064`).
+public struct RoomPeer: Decodable, Equatable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let kind: String
+    public let online: Bool
+    public let terminals: [RoomPeerTerminal]
+
+    public init(id: String, name: String, kind: String = "mac", online: Bool, terminals: [RoomPeerTerminal] = []) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.online = online
+        self.terminals = terminals
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, kind, online, terminals }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        let rawName = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        name = rawName.isEmpty ? id : rawName
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "mac"
+        online = (try? c.decodeIfPresent(Bool.self, forKey: .online)) ?? false
+        terminals = (try? c.decodeIfPresent([RoomPeerTerminal].self, forKey: .terminals)) ?? []
     }
 }
 
@@ -1682,8 +1764,28 @@ public extension DaemonClient {
 
     func deleteRoom(_ id: String) async throws { _ = try await call("DELETE", "/rooms/\(DaemonClient.segment(id))", timeout: 10) }
 
-    func seat(terminal: String, in room: String) async throws {
-        _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats", body: try JSONSerialization.data(withJSONObject: ["terminal": terminal]), timeout: 10)
+    /// Mutually-paired peer nodes and their running terminals (`GET /rooms/peers`, `#6064`).
+    /// Silently returns `[]` on older daemons that do not expose this route (404 / notSupported).
+    func roomPeers() async throws -> [RoomPeer] {
+        struct Reply: Decodable { let peers: [RoomPeer] }
+        do {
+            return try decode(Reply.self, try await call("GET", "/rooms/peers", timeout: 15)).peers
+        } catch DaemonError.notSupported(_) {
+            return []
+        } catch DaemonError.http(status: 404, _) {
+            return []
+        }
+    }
+
+    func seat(terminal: String, nodeId: String? = nil, canAdd: Bool? = nil, in room: String) async throws {
+        var payload: [String: Any] = ["terminal": terminal]
+        let trimmedNode = nodeId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedNode, !trimmedNode.isEmpty {
+            payload["nodeId"] = trimmedNode
+        } else if let canAdd {
+            payload["canAdd"] = canAdd
+        }
+        _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats", body: try JSONSerialization.data(withJSONObject: payload), timeout: trimmedNode == nil ? 10 : 20)
     }
 
     func setCanAdd(_ on: Bool, seat handle: String, in room: String) async throws {

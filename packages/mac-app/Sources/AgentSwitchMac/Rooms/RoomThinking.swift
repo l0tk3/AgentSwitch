@@ -31,7 +31,7 @@ struct RoomThinkingSheet: View {
                 Text("@\(handle)").mono(look.isClassic ? 14 : 12.5, weight: .semibold).foregroundStyle(Look.ink)
                 Text("Thinking").mono(11.5).foregroundStyle(Look.faint)
                 Spacer()
-                if let id = seat?.terminal {
+                if let seat, !seat.isRemote, let id = seat.terminal {
                     Button { model.sheet = nil; model.openTerminal?(id) } label: { BracketLabel(word: "Terminal") }.buttonStyle(BracketButtonStyle(size: 12))
                 }
             }
@@ -125,7 +125,7 @@ struct RoomThinkingSheet: View {
     /// Read again every two seconds while the sheet is up.
     private func follow() async {
         if Self.demoItems != nil { return }
-        guard let id = seat?.terminal else { read.say("它在这个节点上没有终端。"); return }
+        guard let seat, !seat.isRemote, let id = seat.terminal else { read.say("它在这个节点上没有终端。"); return }
         while !Task.isCancelled {
             var reading = false
             do {

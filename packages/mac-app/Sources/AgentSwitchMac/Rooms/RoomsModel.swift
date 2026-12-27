@@ -794,6 +794,9 @@ final class RoomsModel {
         you.forget()
         asks.forget()
         resets += 1
+        peersFetchGen += 1
+        peers = []
+        loadingPeers = false
         admin.clear()
         // A message or reply on its way belongs to the node left: what is sent here is not held up by it, nor drawn.
         sends += 1
@@ -2435,7 +2438,7 @@ final class RoomsModel {
     }
 
     func setCanAdd(_ on: Bool, seat: String) {
-        guard let id = selected else { return }
+        guard let id = selected, room?.seat(seat)?.isRemote != true else { return }
         act { try await $0.setCanAdd(on, seat: seat, in: id) }
     }
 
@@ -2447,7 +2450,7 @@ final class RoomsModel {
 
     /// The same conversation behind an ended seat goes on in a new terminal; the card stays open to show it back.
     func resume(seat: String) {
-        guard let id = selected else { return }
+        guard let id = selected, room?.seat(seat)?.isRemote != true else { return }
         act { try await $0.resumeSeat(seat, in: id) }
     }
 
@@ -2460,7 +2463,7 @@ final class RoomsModel {
 
     /// Out of the room and its terminal closed; `delete`: its conversation's record deleted too.
     func end(seat: String, delete: Bool) {
-        guard let id = selected else { return }
+        guard let id = selected, room?.seat(seat)?.isRemote != true else { return }
         card = nil
         act { try await $0.unseat(seat, close: delete ? "delete" : "end", in: id) }
     }
@@ -2704,7 +2707,7 @@ final class RoomsModel {
 
     /// Live-switches a seated member's model directly from its member card (#5259).
     func setSeatModel(_ modelId: String, seat handle: String) {
-        guard !demo, let seat = room?.seat(handle), seat.here, let terminalId = seat.terminal, seat.card?.sets == true else { return }
+        guard !demo, let seat = room?.seat(handle), seat.here, !seat.isRemote, let terminalId = seat.terminal, seat.card?.sets == true else { return }
         guard seatChanging.insert(handle).inserted else { return }
         let ask = client(), node = nodeId, roomId = selected
         Task {
@@ -2727,7 +2730,7 @@ final class RoomsModel {
 
     /// Live-switches a seated member's thinking/effort level directly from its member card (#5259).
     func setSeatEffort(_ level: String, seat handle: String) {
-        guard !demo, let seat = room?.seat(handle), seat.here, let terminalId = seat.terminal, seat.card?.sets == true else { return }
+        guard !demo, let seat = room?.seat(handle), seat.here, !seat.isRemote, let terminalId = seat.terminal, seat.card?.sets == true else { return }
         guard seatChanging.insert(handle).inserted else { return }
         let ask = client(), node = nodeId, roomId = selected
         Task {
@@ -2839,6 +2842,7 @@ final class RoomsModel {
         }
         if sheet == .words { wordsSaid = nil; roomWords = nil; loadRoomWords() }
         guard sheet == .new || sheet == .add, !demo else { return }
+        loadPeers()
         Task {
             if let list = try? await client().terminals() {
                 terminals = list.terminals.filter { $0.status != "exited" }
@@ -2848,6 +2852,43 @@ final class RoomsModel {
             }
             if let all = try? await client().profiles() { profiles = all }
         }
+    }
+
+    /// Mutually-paired peer nodes and their running terminals (`GET /rooms/peers`, `#6064`).
+    private(set) var peers: [RoomPeer] = []
+    private(set) var loadingPeers = false
+    @ObservationIgnored private var peersFetchGen = 0
+
+    /// Loads paired peer nodes for the Add/New Channel sheet; older daemons (404) return `[]` quietly.
+    func loadPeers() {
+        guard !demo else { return }
+        peersFetchGen += 1
+        let gen = peersFetchGen
+        let node = nodeId
+        let ask = client()
+        loadingPeers = true
+        Task { [weak self] in
+            defer {
+                if let self, gen == self.peersFetchGen { self.loadingPeers = false }
+            }
+            let list = (try? await ask.roomPeers()) ?? []
+            guard let self, gen == self.peersFetchGen, self.nodeId == node else { return }
+            if self.peers != list { self.peers = list }
+        }
+    }
+
+    #if DEBUG
+    /// Stages peer nodes for previews and UI tests (`#6064`).
+    func stagePeers(_ next: [RoomPeer]) {
+        peers = next
+        loadingPeers = false
+    }
+    #endif
+
+    /// One selected remote session to seat into a room (`#6064`).
+    struct RemotePick: Equatable, Hashable, Sendable {
+        let nodeId: String
+        let terminal: String
     }
 
     /// The sheet's primary button: a room made with the sessions picked, sessions added to the one on screen, or its
@@ -2886,7 +2927,7 @@ final class RoomsModel {
         return problems
     }
 
-    func finish(name: String, topic: String, picked: [String], fresh: [NewSession] = [], quiet: RoomQuietOverride? = nil) {
+    func finish(name: String, topic: String, picked: [String], pickedRemote: [RemotePick] = [], fresh: [NewSession] = [], quiet: RoomQuietOverride? = nil) {
         guard let kind = sheet else { return }
         sheet = nil
         guard !demo else { return }
@@ -2897,16 +2938,23 @@ final class RoomsModel {
                 switch kind {
                 case .new:
                     let made = try await api.makeRoom(name: name, topic: topic, terminals: picked)
+                    var remoteProblems: [String] = []
+                    for remote in pickedRemote {
+                        do { try await api.seat(terminal: remote.terminal, nodeId: remote.nodeId, in: made.room.id) } catch { remoteProblems.append(Self.say(error)) }
+                    }
                     let started = await start(fresh, in: made.room.id)
                     guard resets == round, nodeId == node else { return }
                     selected = made.room.id
-                    let all = made.problems + started
+                    let all = made.problems + remoteProblems + started
                     problem = all.isEmpty ? nil : all.joined(separator: " ")
                 case .add:
                     guard let id else { break }
                     var problems: [String] = []
                     for terminal in picked {
                         do { try await api.seat(terminal: terminal, in: id) } catch { problems.append(Self.say(error)) }
+                    }
+                    for remote in pickedRemote {
+                        do { try await api.seat(terminal: remote.terminal, nodeId: remote.nodeId, in: id) } catch { problems.append(Self.say(error)) }
                     }
                     problems += await start(fresh, in: id)
                     guard resets == round, nodeId == node else { return }

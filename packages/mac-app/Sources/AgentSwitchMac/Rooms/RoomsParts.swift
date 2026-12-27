@@ -1020,7 +1020,7 @@ struct RoomMemberRow: View {
                     }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(seat.isUser ? youWord : "@\(seat.handle)").mono(12.5).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail)
-                    Text(line).mono(11).lineLimit(1).help(seat.blockedSays ?? "")
+                    Text(line).mono(11).lineLimit(1).truncationMode(.tail).help(seat.blockedSays ?? "")
                 }
                 Spacer(minLength: 4)
                 if let agent = seat.card?.agent { AgentSprite(harness: agent) }
@@ -1050,6 +1050,7 @@ struct RoomMemberRow: View {
         // the state word too (review #3658); its amber mark says it waits.
         let parts: [(String, Bool)] = [
             (seat.waitingSays == nil ? seat.stateSays.map { ClassicWords.word($0, in: look) } : nil, false),
+            (seat.remoteNodeName, false),
             (seat.blockedSays == nil ? nil : seat.sayBlocked, seat.sayHeld || seat.waitingSays != nil),
             (seat.canAdd ? "Admin" : nil, false),
             (seat.muted ? "Muted" : nil, false),
@@ -1136,7 +1137,7 @@ struct RoomMemberCard: View {
             .padding(.top, holidayTheme.isChristmas ? 6 : 0)
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
                 if let card = seat.card {
-                    let canSwitch = seat.here && seat.terminal != nil && card.sets == true
+                    let canSwitch = seat.here && !seat.isRemote && seat.terminal != nil && card.sets == true
                     let modelDisplay = RecordDisplay.modelLabel(card.model, in: modelOptions + baseModels)
                     let modelLock = canSwitch ? (Self.settingLock(harness: card.agent, state: seat.state, whileWorking: false) ?? (modelOptions.isEmpty ? "还没有读到它的模型列表。" : nil)) : nil
                     let effortDisplay = card.effort.map(TerminalEffort.name)
@@ -1176,7 +1177,7 @@ struct RoomMemberCard: View {
             .padding(.bottom, 12)
             if seat.here {
                 HairRule(color: Look.line)
-                if !isDesk {
+                if !isDesk && !seat.isRemote {
                     Button { setCanAdd(!seat.canAdd) } label: {
                         HStack(spacing: 10) {
                             Text("Admin").mono(12.5)
@@ -1238,7 +1239,7 @@ struct RoomMemberCard: View {
                         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(BracketButtonStyle()).fixedSize()
                         .padding(.top, 10)
                         .onAppear(perform: loadSessions)
-                } else if seat.state == .exited {
+                } else if seat.state == .exited && !seat.isRemote {
                     Button(action: resume) { BracketLabel(word: "Resume", key: "↩") }
                         .buttonStyle(BracketButtonStyle(role: .primary))
                         .help("用同一个会话、同一个配置恢复这个成员；席位名字和颜色不变。")
@@ -1302,8 +1303,10 @@ struct RoomMemberCard: View {
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
                     wide("Kick", role: .destructive, help: "移出房间；会话本身继续运行，之后还能再拉进来。", action: kick)
-                    wide("End", role: .destructive, help: "移出房间并关掉它的终端；对话记录留着，之后还能恢复。") { end(false) }
-                    wide("Delete", role: .destructive, help: "移出房间、关掉终端，并删除它的对话记录。删了就恢复不了。") { end(true) }
+                    if !seat.isRemote {
+                        wide("End", role: .destructive, help: "移出房间并关掉它的终端；对话记录留着，之后还能恢复。") { end(false) }
+                        wide("Delete", role: .destructive, help: "移出房间、关掉终端，并删除它的对话记录。删了就恢复不了。") { end(true) }
+                    }
                 }
                 .padding(.top, 10)
             } else {
