@@ -1754,5 +1754,42 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       expect(m.hostA.remoteLiveState(s2)).toBe("idle");
       m.hostA.close();
     }
+
+    // 18. Host reload preserves `deleteRev` so B does not get spurious 409 after restart (#6114 ①, #6115)
+    {
+      const { m, id, enroll, say } = lab();
+      await enroll();
+      m.a.store.deleteMessage(id, say("drop6114").seq);
+      m.a.store.clearMessages(id);
+      say("now6114");
+      const rev = m.a.store.get(id).deleteRev;
+      expect(rev).toBe(2);
+      m.hostA.close(); m.a.store.federationDb.close();
+      const restored = new RoomStore(m.a.home);
+      try { expect(restored.get(id).deleteRev).toBe(2); }
+      finally { restored.federationDb.close(); }
+    }
+
+    // 19. Default unread rejected by `stale_room_deleted` preserves opId so retry delivers surviving #1 (#6114 ②)
+    {
+      const { m, id, enroll, key, say } = lab();
+      await enroll(); say("stay6114");
+      const removed = say("gone6114");
+      const orig = m.transportB.json; let first = true;
+      m.transportB.json = async (...a) => {
+        const r = await orig(...a);
+        if (first && a[2].endsWith("/rpc")) {
+          first = false; m.a.store.deleteMessage(id, removed.seq); await m.peerB.reconcileAllHosts();
+        }
+        return r;
+      };
+      const early = await m.peerB.callRpc(key(), "room_read", {});
+      m.restartPeer();
+      const retry = await m.peerB.callRpc(key(), "room_read", {});
+      const both = [early.answer?.text, retry.answer?.text].join("\n");
+      expect(both).not.toContain("gone6114");
+      expect(both).toContain("stay6114");
+      m.hostA.close();
+    }
   });
 });

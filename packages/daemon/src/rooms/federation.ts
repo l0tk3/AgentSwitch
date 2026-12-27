@@ -2205,8 +2205,9 @@ export class FederationPeer {
               if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
               return { status: 409, ok: false, opId, error: "stale_room_cleared" };
             }
+            // Keep `pendingReadSlot` intact on `stale_room_deleted` so a subsequent retry replays the exact `opId` and
+            // receives surviving unread messages rebuilt by Host A without skipping them (#6114 ②)!
             if (tool === "room_read" && (live.deleteRev ?? 0) > respDeleteRev) {
-              if (pendingReadSlot) this.clearPendingRead(pendingReadSlot, opId);
               return { status: 409, ok: false, opId, error: "stale_room_deleted" };
             }
             live.lastLeaseVerifiedAt = this.now();
