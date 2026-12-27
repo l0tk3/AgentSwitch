@@ -30,7 +30,7 @@ import type { FederationDeliveryPhase, FederationDeliveryRow } from "./db.js";
 import type { RoomDelivery } from "./delivery.js";
 import type { KitAnswer, RoomKit } from "./kit.js";
 import type { SeatLive } from "./state.js";
-import { MAX_PUT, RECORD_DIR, RoomError, type Room, type RoomStore, type Seat, type SeatRemote, type SeatWas } from "./store.js";
+import { MAX_FILES, MAX_PUT, RECORD_DIR, RoomError, type Room, type RoomStore, type Seat, type SeatRemote, type SeatWas } from "./store.js";
 
 export class FederationError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -214,7 +214,14 @@ export class FederationHost {
   }
 
   private activeRemoteSeat(roomId: string, member: string, leaseEpoch: number, peer: Peer): { room: Room; seat: Seat & { readonly remote: SeatRemote } } {
-    const room = this.o.store.get(roomId);
+    let room: Room;
+    try {
+      room = this.o.store.get(roomId);
+    } catch (err) {
+      // Dissolved/deleted room is an authoritative lease revocation (`410 Gone`) across ALL federation routes (#6135)!
+      if (err instanceof RoomError && err.status === 404) throw new FederationError(410, "room_deleted");
+      throw err;
+    }
     const seat = room.seats.find((s) => s.member === member);
     if (!seat || seat.kind !== "session" || !seat.remote) throw new FederationError(410, "stale_seat_lease");
     if (!safeEqual(seat.remote.peerFingerprint, peer.fingerprint)) throw new FederationError(403, "wrong_peer");
@@ -341,6 +348,15 @@ export class FederationHost {
     } catch {
       return false;
     }
+  }
+
+  /** Proactively notifies peer nodes to unbind all remote seats belonging to a just-dissolved room (#6135). */
+  async notifyRoomDissolved(seats: readonly { readonly room: Room; readonly seat: Seat & { readonly remote: SeatRemote } }[]): Promise<void> {
+    await Promise.allSettled(seats.map(({ room, seat }) => {
+      const peer = this.o.book.byFingerprint(seat.remote.peerFingerprint);
+      if (!peer) return Promise.resolve(false);
+      return this.sendUnbind(peer, room.id, seat.member, seat.remote.leaseEpoch);
+    }));
   }
 
   /** Unseats a remote member on A and notifies Peer B. */
@@ -660,9 +676,12 @@ export class FederationHost {
     if (tool === "room_admin") {
       return { status: 403, body: { ok: false, error: "remote_admin_disabled" } };
     }
-    // Security (#6075): reject raw host absolute paths passed in `args.files` from a remote peer.
+    // Security (#6075, #6135): reject raw host absolute paths passed in `args.files` and cap `uploadIds` at MAX_FILES.
     if (tool === "room_post" && Array.isArray(args.files) && args.files.length > 0) {
       return { status: 400, body: { ok: false, error: "remote_post_requires_upload_ids" } };
+    }
+    if (tool === "room_post" && uploadIds.length > MAX_FILES) {
+      return { status: 400, body: { ok: false, error: "too_many_files" } };
     }
 
     const reqHash = sha256Hex(canonicalJson({ tool, args, uploadIds }));
@@ -2141,8 +2160,14 @@ export class FederationPeer {
       // If `room_post` attaches local files on B, validate & upload them first to get lease-bound `uploadIds`.
       const uploadIds: string[] = [];
       if (tool === "room_post" && Array.isArray(args.files) && args.files.length > 0) {
-        const localFiles = args.files.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+        const localFiles = args.files
+          .filter((v): v is string => typeof v === "string")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
         delete safeArgs.files;
+        if (localFiles.length > MAX_FILES) {
+          return { status: 400, ok: false, opId, error: "too_many_files", answer: { text: `Too many files attached (max ${MAX_FILES}).`, isError: true } };
+        }
         const roomMirror = this.mirrorDir(binding.hostNodeId, binding.roomId);
         for (let i = 0; i < localFiles.length; i++) {
           // Re-verify binding, session identity, and mutual pairing before EVERY file upload (#6098)!
@@ -2153,13 +2178,31 @@ export class FederationPeer {
             if (!this.activeHostPeer(liveUp)) return { status: 403, ok: false, opId, error: "host_peer_unpaired" };
           }
           const localPath = localFiles[i]!;
-          if (this.o.protected && isRoomAttachmentDenied(localPath, roomMirror, this.o.protected)) {
-            return { status: 403, ok: false, opId, error: "protected_local_file" };
+          // Security (#6135): require clean absolute paths (never read relative to daemon CWD or accept NUL/CR/LF).
+          if (!localPath.startsWith("/") || /[\0\r\n]/.test(localPath)) {
+            return { status: 400, ok: false, opId, error: "invalid_local_file", answer: { text: "Attached file path must be an absolute path.", isError: true } };
           }
-          const st = lstatSync(localPath);
-          if (!st.isFile() || st.isSymbolicLink()) return { status: 400, ok: false, opId, error: "invalid_local_file" };
-          if (st.size > MAX_PUT) return { status: 413, ok: false, opId, error: "file_too_large" };
-          const bytes = readFileSync(localPath);
+          if (this.o.protected && isRoomAttachmentDenied(localPath, roomMirror, this.o.protected)) {
+            return { status: 403, ok: false, opId, error: "protected_local_file", answer: { text: "That path holds protected application data or credentials and cannot be attached.", isError: true } };
+          }
+          let st;
+          try {
+            st = lstatSync(localPath);
+          } catch {
+            return { status: 404, ok: false, opId, error: "local_file_not_found", answer: { text: `Attached file not found: ${basename(localPath) || localPath}`, isError: true } };
+          }
+          if (!st.isFile() || st.isSymbolicLink()) {
+            return { status: 400, ok: false, opId, error: "invalid_local_file", answer: { text: "Only regular non-symlink files can be attached.", isError: true } };
+          }
+          if (st.size > MAX_PUT) {
+            return { status: 413, ok: false, opId, error: "file_too_large", answer: { text: `Attached file exceeds the ${Math.round(MAX_PUT / (1024 * 1024))} MB limit.`, isError: true } };
+          }
+          let bytes: Buffer;
+          try {
+            bytes = readFileSync(localPath);
+          } catch {
+            return { status: 400, ok: false, opId, error: "local_file_unreadable", answer: { text: `Cannot read attached file: ${basename(localPath) || localPath}`, isError: true } };
+          }
           const uploadId = `u-${sha256Hex(`${opId}:${i}:${sha256Hex(bytes)}`).slice(0, 20)}`;
           const upRes = await this.uploadWithRetry(hostPeer, binding, uploadId, basename(localPath), bytes, maxAttempts);
           if (!upRes.ok) return { status: upRes.status, ok: false, opId, error: upRes.error ?? "upload_failed" };

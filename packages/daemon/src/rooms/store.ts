@@ -631,6 +631,11 @@ export class RoomStore {
       return null;
     }
     if (seat.kind !== "session") return null;
+    if (seat.remote) {
+      const raw = this.db.avatar(`r:${seat.remote.peerFingerprint}:${seat.remote.terminal}`);
+      if (raw) { try { return JSON.parse(raw) as Avatar; } catch { /* torn: as none */ } }
+      return null;
+    }
     if (this.isDeskSeat(seat)) {
       const raw = this.db.avatar(DESK_AVATAR);
       if (raw) {
@@ -1787,6 +1792,7 @@ export class RoomStore {
     const room = this.get(id);
     const seat = this.seatOf(room, handle);
     if (seat.kind === "user") throw new RoomError(400, "你自己一直可以");
+    if (seat.remote && on) throw new RoomError(403, "远端节点成员暂不支持设为群管理员");
     if (room.desk) {
       if (seat.canAdd && !on) throw new RoomError(403, "调度台的调度管理员身份不能取消");
       if (!seat.canAdd && on) throw new RoomError(403, "调度台只有调度可以是管理员");

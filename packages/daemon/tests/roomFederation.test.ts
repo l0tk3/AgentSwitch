@@ -1851,4 +1851,109 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       m.hostA.close();
     }
   });
+
+  // All #6135 audit fixes: attachment validation (trim/abs/NUL/missing/MAX_FILES), dissolved room 410 + DELETE unbind,
+  // remote seat avatar read/write, remote setCanAdd refusal, and PATCH seatView fedHost forwarding.
+  it("enforces #6135 attachment validation, dissolved-room 410 + proactive unbind, remote avatar read/write, setCanAdd guard, and PATCH seatView", async () => {
+    const m = createMesh();
+    const { id } = m.a.store.create({ name: "audit6135" });
+    m.b.terminalAlive.set("one", { state: "idle", sessionId: "s1" });
+    const seat = await m.hostA.seatRemoteMember(id, {
+      nodeId: m.pair.peerBOnA.id,
+      terminal: "one",
+      was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null },
+    });
+    const key = m.peerB.listBindings()[0]!.key;
+
+    // 1. Attachment validation on peer B: missing file (no throw), relative path, NUL/newline, > MAX_FILES, trimmed abs path
+    const workDir = tempHome("as-upload-6135-");
+    const missing = await m.peerB.callRpc(key, "room_post", { text: "missing", files: [join(workDir, "does-not-exist.txt")] });
+    expect(missing.ok).toBe(false);
+    expect(missing.status).toBe(404);
+    expect(missing.error).toBe("local_file_not_found");
+
+    const rel = await m.peerB.callRpc(key, "room_post", { text: "rel", files: ["relative.txt"] });
+    expect(rel.ok).toBe(false);
+    expect(rel.status).toBe(400);
+    expect(rel.error).toBe("invalid_local_file");
+
+    const newline = await m.peerB.callRpc(key, "room_post", { text: "nl", files: ["/tmp/bad\nname.txt"] });
+    expect(newline.ok).toBe(false);
+    expect(newline.status).toBe(400);
+
+    const tooMany = await m.peerB.callRpc(key, "room_post", {
+      text: "many",
+      files: Array.from({ length: 11 }, (_, i) => `/tmp/f${i}.txt`),
+    });
+    expect(tooMany.ok).toBe(false);
+    expect(tooMany.status).toBe(400);
+    expect(tooMany.error).toBe("too_many_files");
+
+    const okFile = join(workDir, "ok-upload.txt");
+    writeFileSync(okFile, "hello6135");
+    const trimmed = await m.peerB.callRpc(key, "room_post", { text: "trimmed", files: [`  ${okFile}  `] });
+    expect(trimmed.ok).toBe(true);
+    expect(m.a.store.messages(id).some((msg) => msg.text === "trimmed" && (msg.files?.length ?? 0) === 1)).toBe(true);
+
+    // 2. Remote seat setCanAdd refusal + HTTP API: PATCH seatView preserves remote state & PUT avatar reads back via avatarOf
+    expect(() => m.a.store.setCanAdd(id, seat.handle, true)).toThrow();
+    const app = new Hono();
+    mountRooms(app, {
+      rooms: m.a.store,
+      roomDelivery: m.a.delivery,
+      roomKit: m.a.kit,
+      roomFederation: { host: m.hostA, peer: m.peerB, nodes: { book: m.a.book, dialer: {} as never } },
+    } as unknown as ApiDeps);
+
+    const patchRes = await app.request(`/rooms/${id}/seats/${seat.handle}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ muted: true }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchBody = await patchRes.json() as { seat: { state: string; card: { node: string | null } } };
+    expect(patchBody.seat.state).toBe("idle");
+    expect(patchBody.seat.card.node).toBe("peerB");
+
+    const putAv = await app.request(`/rooms/${id}/seats/${seat.handle}/avatar`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ classic: { emoji: "🦊", bg: 2 } }),
+    });
+    expect(putAv.status).toBe(200);
+    const savedSeat = m.a.store.get(id).seats.find((s) => s.member === seat.member)!;
+    expect(m.a.store.avatarOf(savedSeat)?.classic?.emoji).toBe("🦊");
+
+    // 3. DELETE /rooms/:id proactively sends `unbind` AND dissolved room returns 410 across all federation routes
+    const delRes = await app.request(`/rooms/${id}`, { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+    expect(m.peerB.listBindings()).toHaveLength(0);
+
+    // Verify all 6+ federation routes return 410 (never 404) for the dissolved room
+    const ep = seat.remote.leaseEpoch;
+    expect(m.hostA.handleRpc(m.pair.callerBOnA, { roomId: id, member: seat.member, leaseEpoch: ep, opId: "d1", opSeq: 99, tool: "room_read", args: {} }).status).toBe(410);
+    expect(m.hostA.handleDeliveryState(m.pair.callerBOnA, { roomId: id, member: seat.member, leaseEpoch: ep, deliveryId: "d:x", phase: "handed" }).status).toBe(410);
+    expect(m.hostA.handleTurnEnd(m.pair.callerBOnA, { roomId: id, member: seat.member, leaseEpoch: ep, opId: "te1", opSeq: 100, deliveryIds: [] }).status).toBe(410);
+    expect(m.hostA.handleManifest(m.pair.callerBOnA, id, seat.member, ep, "all").status).toBe(410);
+    expect(m.hostA.handleBlob(m.pair.callerBOnA, id, seat.member, ep, "file", "a.txt").status).toBe(410);
+    expect(m.hostA.handleUpload(m.pair.callerBOnA, id, seat.member, ep, "u1", "a.txt", Buffer.from("x")).status).toBe(410);
+    expect(m.hostA.handleLeaseCheck(m.pair.callerBOnA, id, seat.member, ep, []).status).toBe(410);
+
+    // Even if proactive unbind was dropped while peer B was offline, subsequent RPC/turn-end hits 410 and cleans B up!
+    const { id: id2 } = m.a.store.create({ name: "dissolve-offline" });
+    const s2 = await m.hostA.seatRemoteMember(id2, {
+      nodeId: m.pair.peerBOnA.id,
+      terminal: "one",
+      was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null },
+    });
+    const k2 = m.peerB.listBindings().find((b) => b.roomId === id2)!.key;
+    m.a.store.post(id2, { from: "you", text: "@worker hi" });
+    await m.hostA.deliverSeatOnce(id2, s2.member, s2.remote.leaseEpoch);
+    await m.peerB.pumpInbox(k2);
+    // Dissolve directly in store without notifying B (simulating offline unbind drop)
+    m.a.store.remove(id2);
+    await m.peerB.onTerminalTurnEnd("one");
+    expect(m.peerB.listBindings().some((b) => b.roomId === id2)).toBe(false);
+    m.hostA.close();
+  });
 });

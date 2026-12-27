@@ -869,12 +869,18 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const id = c.req.param("id");
       const org = deps.callLocal ? roomOrg(deps.callLocal) : null;
       const deleteSessions = !remoteCaller(c.env) && c.req.query("deleteSessions") === "1";
+      // Snapshot active remote seats before dissolving so peers receive immediate `unbind` notifications (#6135).
+      let remoteSeats: readonly { readonly room: Room; readonly seat: Seat & { readonly remote: SeatRemote } }[] = [];
+      try { remoteSeats = rooms.remoteSeats(id); } catch { /* room missing — dissolveRoom will return 404 */ }
       const ended = await dissolveRoom(
         rooms,
         (t, transcript, wait) => (org ? org.stop(t, transcript, wait) : Promise.resolve(false)),
         id,
         { deleteSessions, ...(org?.deleteSession ? { deleteSession: (a, s) => org.deleteSession!(a, s) } : {}) },
       );
+      if (remoteSeats.length > 0 && deps.roomFederation) {
+        await deps.roomFederation.host.notifyRoomDissolved(remoteSeats);
+      }
       // Its own password book goes with it (user #416).
       deps.passwords?.dropRoom(id);
       deps.roomsChanged?.(id);
@@ -950,7 +956,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         }
         deps.roomsChanged?.(id);
       }
-      return c.json({ seat: seatView(seat, host(), hasKit, undefined, 0, waiterOf(seat.terminal)) });
+      return c.json({ seat: seatView(seat, host(), hasKit, undefined, 0, waiterOf(seat.terminal), deps.roomFederation?.host) });
     } catch (err) { return refused(c, err); }
   });
 
@@ -968,7 +974,8 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const seat = room.seats.find((s) => s.handle === handle && s.left === undefined);
       const own = seat?.kind === "user";
       const deskAdmin = Boolean(seat && room.desk && seat.kind === "session" && seat.canAdd);
-      if (!own && !deskAdmin && (!seat?.terminal || seat.kind !== "session")) throw new RoomError(404, `房间里没有 @${handle} 这个会话`);
+      const remoteSeat = seat?.kind === "session" && seat.remote ? (seat as Seat & { readonly remote: SeatRemote }) : null;
+      if (!own && !deskAdmin && !remoteSeat && (!seat?.terminal || seat.kind !== "session")) throw new RoomError(404, `房间里没有 @${handle} 这个会话`);
       const change: { pixel?: PixelAvatar | null; classic?: ClassicAvatar | null } = {};
       if (body.data.pixel !== undefined) {
         const p = body.data.pixel === null ? null : pixelFrom(body.data.pixel);
@@ -980,7 +987,13 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         if (typeof k === "string") throw new RoomError(400, k);
         change.classic = k;
       }
-      const avatar = own ? rooms.setUserAvatar(change) : deskAdmin ? rooms.setDeskAvatar(change) : rooms.setAvatar(seat!.terminal!, change);
+      const avatar = own
+        ? rooms.setUserAvatar(change)
+        : deskAdmin
+          ? rooms.setDeskAvatar(change)
+          : remoteSeat
+            ? rooms.setRemoteAvatar(remoteSeat, change)
+            : rooms.setAvatar(seat!.terminal!, change);
       if (deskAdmin || (seat?.terminal && rooms.isDeskSeat(seat, room))) {
         for (const r of rooms.list()) {
           if (r.id === id || (seat?.terminal && r.seats.some((s) => s.left === undefined && s.terminal === seat.terminal))) deps.roomsChanged?.(r.id);
