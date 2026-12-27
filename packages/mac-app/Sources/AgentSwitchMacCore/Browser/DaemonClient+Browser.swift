@@ -73,6 +73,15 @@ extension DaemonClient: BrowserService {
 
     /// The stream with its own reconnect timing (tests use a fast one).
     public func tabStream(id: String, options: BrowserStreamOptions, policy: DispatchReconnectPolicy) -> AsyncThrowingStream<BrowserStreamEvent, Error> {
+        streamBrowserEvents(route: "/browser/tabs/\(Self.segment(id))/stream", options: options, policy: policy)
+    }
+
+    /// Live SSE stream for a cross-node remote browser tab staged in a room (`GET /rooms/:id/stage/:sid/stream`, `#6229`).
+    public func stageTabStream(room: String, itemId: String, options: BrowserStreamOptions, policy: DispatchReconnectPolicy = .standard) -> AsyncThrowingStream<BrowserStreamEvent, Error> {
+        streamBrowserEvents(route: "/rooms/\(Self.segment(room))/stage/\(Self.segment(itemId))/stream", options: options, policy: policy)
+    }
+
+    private func streamBrowserEvents(route: String, options: BrowserStreamOptions, policy: DispatchReconnectPolicy) -> AsyncThrowingStream<BrowserStreamEvent, Error> {
         let streamer = (transport as? DispatchStreamingTransport) ?? URLSessionChunkTransport.shared
         let client = self
         let (stream, sink) = AsyncThrowingStream<BrowserStreamEvent, Error>.makeStream()
@@ -80,7 +89,7 @@ extension DaemonClient: BrowserService {
             var failures = 0
             while !Task.isCancelled {
                 do {
-                    switch try await client.followTab(id: id, options: options, policy: policy, streamer: streamer, deliver: { sink.yield($0) }) {
+                    switch try await client.followStream(route: route, options: options, policy: policy, streamer: streamer, deliver: { sink.yield($0) }) {
                     case .closed:
                         sink.finish()
                         return
@@ -113,7 +122,11 @@ extension DaemonClient: BrowserService {
     /// One connection's worth of the stream.
     func followTab(id: String, options: BrowserStreamOptions, policy: DispatchReconnectPolicy, streamer: DispatchStreamingTransport,
                    deliver: (BrowserStreamEvent) -> Void) async throws -> BrowserFollowResult {
-        let route = "/browser/tabs/\(Self.segment(id))/stream"
+        try await followStream(route: "/browser/tabs/\(Self.segment(id))/stream", options: options, policy: policy, streamer: streamer, deliver: deliver)
+    }
+
+    func followStream(route: String, options: BrowserStreamOptions, policy: DispatchReconnectPolicy, streamer: DispatchStreamingTransport,
+                      deliver: (BrowserStreamEvent) -> Void) async throws -> BrowserFollowResult {
         let request = try dispatchRequest("GET", route + "?" + options.query, accept: "text/event-stream", timeout: policy.idleTimeout)
         var delivered = false
         do {

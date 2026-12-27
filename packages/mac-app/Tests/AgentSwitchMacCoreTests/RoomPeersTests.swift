@@ -193,4 +193,155 @@ final class RoomPeersTests: XCTestCase {
         XCTAssertNil(local.remoteNodeName)
         XCTAssertFalse(local.waitsForSession)
     }
+
+    func testDecodesNodeIdOnSeatAttentionAndStageItem() throws {
+        let seatJSON = #"""
+        {"handle":"studio-claude","kind":"session","terminal":"t-r1","nodeId":"peer-studio","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"muted":false,"state":"idle","from":"Mac Studio","kit":true}
+        """#
+        let seat = try JSONDecoder().decode(RoomSeat.self, from: Data(seatJSON.utf8))
+        XCTAssertEqual(seat.nodeId, "peer-studio")
+        XCTAssertTrue(seat.isRemote)
+
+        let attnJSON = #"""
+        {"room":"r1","roomName":"Dev","kind":"permission","handle":"studio-claude","terminal":"t-r1","nodeId":"peer-studio","text":"","at":1000}
+        """#
+        let attn = try JSONDecoder().decode(RoomAttention.self, from: Data(attnJSON.utf8))
+        XCTAssertEqual(attn.nodeId, "peer-studio")
+        XCTAssertEqual(attn.terminal, "t-r1")
+
+        let stageJSON = #"""
+        {"id":"s1","kind":"tab","by":"you","at":1000,"title":"@studio · tab","handle":"studio-claude","terminal":"t-r1","nodeId":"peer-studio","tab":"tab-9","url":"https://example.com"}
+        """#
+        let stage = try JSONDecoder().decode(StageItem.self, from: Data(stageJSON.utf8))
+        XCTAssertEqual(stage.nodeId, "peer-studio")
+        XCTAssertEqual(stage.tab, "tab-9")
+    }
+
+    func testElsewhereSuppressesWaitingBusyAsksFailedCompactingWhilePreservingIdleSayBlocked() throws {
+        let waitingElsewhereJSON = #"""
+        {
+          "handle":"elsewhere-wait","kind":"session","terminal":"t-r1","nodeId":"peer-studio","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"muted":false,
+          "state":"waiting","elsewhere":true,"from":"Mac Studio","kit":true,
+          "sayBlocked":"等你确认权限",
+          "asks":{"title":"Trust folder?","options":["Yes","No"],"trust":true},
+          "failed":{"at":500,"line":"502 Bad Gateway","session":"s1"}
+        }
+        """#
+        let waiting = try JSONDecoder().decode(RoomSeat.self, from: Data(waitingElsewhereJSON.utf8))
+        XCTAssertTrue(waiting.elsewhere)
+        XCTAssertEqual(waiting.tone, .held, "waiting elsewhere must NOT show amber needsYou dot")
+        XCTAssertEqual(waiting.stateSays, "Elsewhere")
+        XCTAssertNil(waiting.waitingSays)
+        XCTAssertNil(waiting.blockedSays)
+        XCTAssertNil(waiting.visibleAsks)
+        XCTAssertNil(waiting.visibleFailed)
+
+        let busyElsewhereJSON = #"""
+        {
+          "handle":"elsewhere-busy","kind":"session","terminal":"t-r2","joinedAt":2,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"muted":false,
+          "state":"busy","elsewhere":true,"compacting":true,"retrying":{"text":"rate limit","retryAt":null,"attempt":"1/3"}
+        }
+        """#
+        let busy = try JSONDecoder().decode(RoomSeat.self, from: Data(busyElsewhereJSON.utf8))
+        XCTAssertEqual(busy.tone, .held, "busy elsewhere must NOT show working spinner")
+        XCTAssertEqual(busy.stateSays, "Elsewhere")
+        XCTAssertFalse(busy.visibleCompacting)
+        XCTAssertNil(busy.visibleRetrying)
+
+        // Idle `sayBlocked` (unsent draft in terminal box) blocks EVERY room and must stay visible even when `elsewhere == true`.
+        let idleDraftJSON = #"""
+        {
+          "handle":"idle-draft","kind":"session","terminal":"t-3","joinedAt":3,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"muted":false,
+          "state":"idle","elsewhere":true,"sayBlocked":"输入框里有字"
+        }
+        """#
+        let idleDraft = try JSONDecoder().decode(RoomSeat.self, from: Data(idleDraftJSON.utf8))
+        XCTAssertTrue(idleDraft.sayHeld)
+        XCTAssertEqual(idleDraft.tone, .needsYou)
+        XCTAssertEqual(idleDraft.sayBlockedSays, "打不进去：输入框里有字")
+        XCTAssertEqual(idleDraft.blockedSays, "打不进去：输入框里有字")
+    }
+
+    func testRemoteSeatProxyRoutesPayloadsAndETag304() async throws {
+        let transport = StubTransport { req in
+            let method = req.httpMethod ?? "GET"
+            let path = req.url?.path ?? ""
+            switch "\(method) \(path)" {
+            case "GET /rooms/r1/seats/studio/terminal":
+                return (200, #"{"terminal":{"id":"t-r1","harness":"claude-code","cwd":"/w","name":"studio","status":"idle","createdAt":1,"agentSessionId":"sess-9","profileId":"default","sets":true}}"#)
+            case "GET /rooms/r1/seats/studio/record":
+                if req.value(forHTTPHeaderField: "If-None-Match") == "\"v1\"" {
+                    return (304, "")
+                }
+                return (200, #"{"session":{"id":"sess-9","harness":"claude-code","cwd":"/w","title":"studio","updatedAt":1},"rev":"1","items":[],"more":false,"cursor":0}"#)
+            case "GET /rooms/r1/seats/studio/models":
+                return (200, #"{"terminal":{"id":"t-r1","harness":"claude-code","cwd":"/w","name":"studio","status":"idle","createdAt":1,"agentSessionId":"sess-9","profileId":"default","sets":true},"models":{"claude-code":[{"id":"claude-sonnet-4-6","name":"Sonnet 4.6","efforts":["low","medium","high"]}]},"defaults":{},"efforts":{"claude-code":["low","medium","high"]},"effortDefaults":{},"daybreak":{},"profileModels":{}}"#)
+            case "GET /rooms/r1/seats/studio/profiles":
+                return (200, #"{"agents":{"claude-code":{"current":"default","creatable":true,"profiles":[{"id":"default","name":"Default","kind":"subscription","color":"blue"},{"id":"work","name":"Work","kind":"subscription","color":"mint"}]}}}"#)
+            default:
+                return (200, #"{"ok":true}"#)
+            }
+        }
+        let client = DaemonClient(port: 1, transport: transport)
+
+        let term = try await client.remoteSeatTerminal(room: "r1", handle: "studio")
+        XCTAssertEqual(term.id, "t-r1")
+        XCTAssertEqual(term.agentSessionId, "sess-9")
+
+        let firstRec = try await client.remoteSeatRecord(room: "r1", handle: "studio", limit: 40, version: nil)
+        XCTAssertNotNil(firstRec)
+        let unchanged = try await client.remoteSeatRecord(room: "r1", handle: "studio", limit: 40, version: "\"v1\"")
+        XCTAssertNil(unchanged, "304 Not Modified must return nil")
+        XCTAssertEqual(transport.requests.filter { $0.url?.path == "/rooms/r1/seats/studio/record" }.count, 2)
+
+        let models = try await client.remoteSeatModels(room: "r1", handle: "studio")
+        XCTAssertEqual(models.models["claude-code"]?.map(\.id), ["claude-sonnet-4-6"])
+
+        let profiles = try await client.remoteSeatProfiles(room: "r1", handle: "studio")
+        XCTAssertEqual(profiles["claude-code"]?.profiles.map(\.id), ["default", "work"])
+
+        try await client.setRemoteSeatModel(room: "r1", handle: "studio", model: "claude-opus-4-6")
+        try await client.setRemoteSeatEffort(room: "r1", handle: "studio", effort: "high")
+        try await client.remoteSeatContinueAs(room: "r1", handle: "studio", profile: "work", allowContextTransfer: true)
+
+        let continueReq = try XCTUnwrap(transport.requests.first { $0.url?.path == "/rooms/r1/seats/studio/continue-as" })
+        let continueBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(continueReq.httpBody)) as? [String: Any])
+        XCTAssertEqual(continueBody["profile"] as? String, "work")
+        XCTAssertEqual(continueBody["allowContextTransfer"] as? Bool, true)
+        XCTAssertNil(continueBody["mode"], "remote continue-as must omit `mode` so Daemon inherits cleanly (#6229)")
+
+        // SeatRetry routes remote seats through POST /rooms/:id/seats/:handle/retry and skips elsewhere seats.
+        let remoteFailed = try JSONDecoder().decode(RoomSeat.self, from: Data(#"""
+        {"handle":"studio","kind":"session","terminal":"t-r1","nodeId":"peer-studio","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"muted":false,"state":"idle","from":"Mac Studio","failed":{"at":777,"line":"502","session":"sess-9"}}
+        """#.utf8))
+        let elsewhereFailed = try JSONDecoder().decode(RoomSeat.self, from: Data(#"""
+        {"handle":"other","kind":"session","terminal":"t-r2","nodeId":"peer-studio","joinedAt":2,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"muted":false,"state":"idle","elsewhere":true,"from":"Mac Studio","failed":{"at":888,"line":"502","session":"sess-2"}}
+        """#.utf8))
+        let msg = await SeatRetry.run([remoteFailed, elsewhereFailed], room: "r1", client: client)
+        XCTAssertNil(msg)
+        let retryPaths = transport.requests.filter { $0.httpMethod == "POST" && ($0.url?.path.hasSuffix("/retry") == true) }.map { $0.url!.path }
+        XCTAssertEqual(retryPaths, ["/rooms/r1/seats/studio/retry"], "remote retry must hit room proxy and skip elsewhere seat")
+    }
+
+    func testStageTabStreamConnectsToRoomStageStreamRoute() async throws {
+        let chunks = [
+            Data("event: title\ndata: {\"title\":\"Remote Tab\"}\n\n".utf8),
+            Data("event: closed\ndata: {\"reason\":\"closed\"}\n\n".utf8),
+        ]
+        let transport = DispatchFakeTransport.streaming({ _, _ in (200, chunks, nil) })
+        let client = DaemonClient(port: 4811, transport: transport)
+        let fast = DispatchReconnectPolicy(initial: .milliseconds(1), maximum: .milliseconds(1), idleTimeout: 5)
+        var events: [String] = []
+        for try await ev in client.stageTabStream(room: "r1", itemId: "s-remote", options: BrowserStreamOptions(fps: 6, maxWidth: 1400), policy: fast) {
+            switch ev {
+            case .title(let t): events.append("title:\(t)")
+            case .closed: events.append("closed")
+            default: break
+            }
+        }
+        XCTAssertEqual(events, ["title:Remote Tab", "closed"])
+        let req = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(req.url?.path, "/rooms/r1/stage/s-remote/stream")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+    }
 }

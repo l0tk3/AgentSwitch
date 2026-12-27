@@ -42,7 +42,7 @@ struct RoomsPage: View {
             .task(id: "\(shown)|\(state.nodeId ?? "")") {
                 let node = state.nodeId
                 model.client = { [app] in app.client(on: node) }
-                model.openTerminal = { [state] id in state.onShowTerminal(id) }
+                model.openTerminal = { [state] id, node in state.onShowTerminal(id, node) }
                 model.onThisMac = node == nil
                 model.nodeId = node
                 // A room asked for before this page was made (the island): taken once the client is set.
@@ -944,7 +944,7 @@ struct RoomView: View {
     @Bindable var model: RoomsModel
     let room: Room
     let home: String
-    var showTerminal: (String) -> Void = { _ in }
+    var showTerminal: (String, String?) -> Void = { _, _ in }
     @Environment(\.interfaceLook) private var look
     @Environment(\.holidayTheme) private var holidayTheme
     @Environment(\.paletteStamp) private var paletteStamp
@@ -1150,19 +1150,30 @@ struct RoomView: View {
             // Every button does what it says to the one shown, not to who has the name by the time it is pressed.
             let mark = model.naming
             let running = seat.isRemote ? nil : seat.terminal.flatMap { id in model.terminals.first { $0.id == id } }
+            let openTerm: (() -> Void)? = if seat.isRemote {
+                (model.nodeId == nil && seat.nodeId != nil) ? seat.terminal.map { id in { model.card = nil; showTerminal(id, seat.nodeId) } } : nil
+            } else {
+                seat.terminal.map { id in { model.card = nil; showTerminal(id, nil) } }
+            }
             ZStack(alignment: .topTrailing) {
                 Color.clear.contentShape(Rectangle()).onTapGesture { model.card = nil }
                 RoomMemberCard(seat: seat, home: home, isDesk: room.room.desk == true, claim: room.claim(of: handle), setCanAdd: { on in model.named(mark) { model.setCanAdd(on, seat: handle) } },
                                setMuted: { on in model.named(mark) { model.setMuted(on, seat: handle) } }, resume: { model.named(mark) { model.resume(seat: handle) } },
                                sessions: model.terminals.filter { t in !room.seats.contains { $0.here && !$0.isRemote && $0.terminal == t.id } },
                                takeSeat: seat.waitsForSession ? { id in model.named(mark) { model.takeSeat(handle, terminal: id) } } : nil, loadSessions: { model.loadTerminals() },
-                               thinking: (seat.terminal == nil || seat.isRemote) ? nil : { model.named(mark) { model.card = nil; model.showThinking(handle) } }, retry: { model.named(mark) { model.retry([seat]) } },
-                               stage: (seat.terminal == nil || seat.isRemote) ? nil : { what in model.named(mark) { model.stagePut(what, handle: handle) } },
+                               thinking: seat.terminal == nil ? nil : { model.named(mark) { model.card = nil; model.showThinking(handle) } }, retry: { model.named(mark) { model.retry([seat]) } },
+                               stage: seat.terminal == nil ? nil : { what in model.named(mark) { model.stagePut(what, handle: handle) } },
                                mention: { model.named(mark) { model.mention(handle) } }, kick: { model.named(mark) { model.kick(seat: handle) } }, end: { delete in model.named(mark) { model.end(seat: handle, delete: delete) } }, rename: { name in model.named(mark) { model.rename(seat: handle, to: name) } },
-                               openTerminal: seat.isRemote ? nil : seat.terminal.map { id in { model.card = nil; showTerminal(id) } }, avatar: { model.named(mark) { model.chooseAvatar(handle) } },
+                               openTerminal: openTerm, avatar: { model.named(mark) { model.chooseAvatar(handle) } },
                                messages: { model.named(mark) { model.showOnly(handle) } }, rewindSeen: { model.named(mark) { model.rewindSeen(handle) } }, filesBack: { model.named(mark) { model.card = nil; model.lookAtFilesBack(handle) } },
-                               continueChoices: running.map { model.continueChoices($0) } ?? [],
-                               continueAs: { profile in if let running { model.named(mark) { model.continueAs(seat: handle, terminal: running, profile: profile) } } },
+                               continueChoices: seat.isRemote ? model.remoteContinueChoices(for: seat) : (running.map { model.continueChoices($0) } ?? []),
+                               continueAs: { profile in
+                                   if seat.isRemote {
+                                       model.named(mark) { model.continueAsRemote(seat: handle, profile: profile) }
+                                   } else if let running {
+                                       model.named(mark) { model.continueAs(seat: handle, terminal: running, profile: profile) }
+                                   }
+                               },
                                modelOptions: model.seatModelOptions(for: seat, running: running),
                                baseModels: model.seatBaseModels(for: seat, running: running),
                                effortLevels: model.seatEffortLevels(for: seat, running: running),
@@ -1170,7 +1181,14 @@ struct RoomView: View {
                                setModel: { id in model.named(mark) { model.setSeatModel(id, seat: handle) } },
                                setEffort: { level in model.named(mark) { model.setSeatEffort(level, seat: handle) } })
                     .padding(.top, 10).padding(.trailing, 18)
-                    .onAppear { model.loadTerminals(); model.loadProfiles() }
+                    .task(id: handle) {
+                        if seat.isRemote {
+                            model.loadRemoteSeat(handle)
+                        } else {
+                            model.loadTerminals()
+                            model.loadProfiles()
+                        }
+                    }
             }
         }
     }
@@ -1202,16 +1220,15 @@ struct RoomView: View {
     /// or their sessions have ended.
     @ViewBuilder
     private var needs: some View {
-        let asking = room.sessions.filter { $0.asks?.trust == true }
-        let ended = room.sessions.filter { $0.state == .exited && !$0.waitsForSession }
+        let asking = room.sessions.filter { !$0.elsewhere && $0.asks?.trust == true }
+        let ended = room.sessions.filter { $0.state == .exited && !$0.waitsForSession && !$0.isRemote }
         let brought = room.sessions.filter(\.waitsForSession)
-        let failed = room.sessions.filter { $0.failed != nil && $0.here }
+        let failed = room.sessions.filter { !$0.elsewhere && $0.failed != nil && $0.here }
         if !asking.isEmpty {
-            // `Always Trust`: the folders on this Mac's list of trusted folders as well, so the next session started
-            // in one (or below one) does not ask.
-            let folders = Array(Set(asking.compactMap { $0.card?.cwd })).sorted()
+            // `Always Trust`: local folders only so remote paths are not written to this Mac's trusted list.
+            let folders = Array(Set(asking.filter { !$0.isRemote }.compactMap { $0.card?.cwd })).sorted()
             notice("\(asking.map { "@" + $0.handle }.joined(separator: " ")) 在等你确认是否信任它的文件夹，确认之前收不到消息。",
-                   help: folders.joined(separator: "\n"), word: asking.count > 1 ? "Trust All" : "Trust",
+                   help: asking.compactMap { $0.card?.cwd }.joined(separator: "\n"), word: asking.count > 1 ? "Trust All" : "Trust",
                    also: folders.isEmpty ? nil : ("Always Trust", { model.trustAll(always: folders) })) { model.trustAll() }
         }
         if !failed.isEmpty {

@@ -125,18 +125,32 @@ final class RoomsCrossNodeTests: XCTestCase {
         XCTAssertFalse(model.loadingPeers)
     }
 
-    func testRemoteSeatModelGuardsBlockAdminEndResumeAndLocalSettings() async throws {
+    func testRemoteSeatModelGuardsBlockAdminEndResumeAndProxySettings() async throws {
         let transport = CrossNodeRoomsTransport()
         let roomJSON = #"""
         {
           "room":{"id":"r1","name":"Cross-Node Dev","topic":"","paused":false,"lastSeq":1,"readSeq":1},
           "messages":[],
           "seats":[
-            {"handle":"studio-claude","kind":"session","terminal":"t-r1","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","from":"Mac Studio","kit":true,"card":{"agent":"claude-code","name":"studio-claude","cwd":"/w","model":"claude-sonnet-4-6","node":"Mac Studio","sets":true}}
+            {"handle":"studio-claude","kind":"session","terminal":"t-r1","nodeId":"peer-studio","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","from":"Mac Studio","kit":true,"failed":{"at":555,"line":"502","session":"sess-1"},"card":{"agent":"claude-code","name":"studio-claude","cwd":"/w","model":"claude-sonnet-4-6","effort":"medium","profile":"Default","profileId":"default","node":"Mac Studio","sets":true}}
           ],
           "reads":{}
         }
         """#
+        await transport.respond("GET /rooms/r1/seats/studio-claude/models", body: #"""
+        {
+          "terminal":{"id":"t-r1","harness":"claude-code","cwd":"/w","name":"studio-claude","status":"idle","createdAt":1,"agentSessionId":"sess-1","profileId":"default","sets":true},
+          "models":{"claude-code":[{"id":"claude-sonnet-4-6","name":"Sonnet 4.6","efforts":["low","medium","high"]},{"id":"claude-opus-4-6","name":"Opus 4.6","efforts":["medium","high"]}]},
+          "efforts":{"claude-code":["low","medium","high"]},
+          "profileModels":{}
+        }
+        """#)
+        await transport.respond("GET /rooms/r1/seats/studio-claude/profiles", body: #"""
+        {"agents":{"claude-code":{"current":"default","creatable":true,"profiles":[{"id":"default","name":"Default","kind":"subscription","color":"blue"},{"id":"work","name":"Work","kind":"subscription","color":"mint"}]}}}
+        """#)
+        await transport.respond("GET /rooms/r1", body: roomJSON)
+        await transport.respond("GET /rooms", body: #"{"rooms":[{"id":"r1","name":"Cross-Node Dev"}]}"#)
+
         let model = RoomsModel()
         model.demo = true
         model.pinned = "r1"
@@ -144,16 +158,48 @@ final class RoomsCrossNodeTests: XCTestCase {
         model.client = { DaemonClient(port: 4711, transport: transport) }
         model.demo = false
 
-        // All local-only / forbidden actions on a remote seat must be ignored without firing HTTP calls.
+        // Forbidden actions (Admin / End / Delete / Resume) MUST still be blocked with zero HTTP calls.
         model.setCanAdd(true, seat: "studio-claude")
         model.end(seat: "studio-claude", delete: false)
         model.end(seat: "studio-claude", delete: true)
         model.resume(seat: "studio-claude")
-        model.setSeatModel("other", seat: "studio-claude")
-        model.setSeatEffort("low", seat: "studio-claude")
         try await Task.sleep(for: .milliseconds(50))
         let blockedCalls = await transport.calls
         XCTAssertTrue(blockedCalls.isEmpty, "Forbidden actions on remote seat must not fire requests: \(blockedCalls)")
+
+        // Stage 2 (#6229): loadRemoteSeat populates model/effort options and Continue As choices via Host A proxy.
+        model.loadRemoteSeat("studio-claude")
+        try await waitUntil("remote seat models and profiles loaded") {
+            model.remoteSeatModels["studio-claude"] != nil && model.remoteSeatProfiles["studio-claude"] != nil
+        }
+        let seat = try XCTUnwrap(model.room?.seat("studio-claude"))
+        XCTAssertEqual(model.seatModelOptions(for: seat).map(\.id), ["claude-sonnet-4-6", "claude-opus-4-6"])
+        XCTAssertEqual(model.seatEffortLevels(for: seat), ["low", "medium", "high"])
+        let choices = model.remoteContinueChoices(for: seat)
+        XCTAssertEqual(choices.map(\.id), ["work"])
+        let targetProfile = try XCTUnwrap(choices.first)
+
+        // Model, Effort, Continue As (omitting mode), Retry, and Kick all route through room-scoped endpoints.
+        model.setSeatModel("claude-opus-4-6", seat: "studio-claude")
+        try await waitUntil("remote model posted") {
+            await transport.calls.contains { $0.method == "POST" && $0.path == "/rooms/r1/seats/studio-claude/model" } && !model.seatChanging.contains("studio-claude")
+        }
+        model.setSeatEffort("high", seat: "studio-claude")
+        try await waitUntil("remote effort posted") {
+            await transport.calls.contains { $0.method == "POST" && $0.path == "/rooms/r1/seats/studio-claude/effort" } && !model.seatChanging.contains("studio-claude")
+        }
+        model.continueAsRemote(seat: "studio-claude", profile: targetProfile)
+        try await waitUntil("remote continue-as posted") {
+            await transport.calls.contains { $0.method == "POST" && $0.path == "/rooms/r1/seats/studio-claude/continue-as" }
+        }
+        let continueCall = await transport.calls.first { $0.path == "/rooms/r1/seats/studio-claude/continue-as" }
+        XCTAssertTrue(continueCall?.body.contains("\"work\"") == true)
+        XCTAssertFalse(continueCall?.body.contains("\"mode\"") == true, "remote continue-as must omit mode")
+
+        model.retry([seat])
+        try await waitUntil("remote retry posted") {
+            await transport.calls.contains { $0.method == "POST" && $0.path == "/rooms/r1/seats/studio-claude/retry" }
+        }
 
         // Kick (DELETE without close=) IS allowed on a remote seat.
         model.kick(seat: "studio-claude")
@@ -419,6 +465,115 @@ final class RoomsCrossNodeTests: XCTestCase {
             defer { win.close() }
             XCTAssertGreaterThan(hosting.bounds.width, 800)
             if let renderDir { try snapshot(hosting, to: renderDir.appendingPathComponent("mac-6064-pixel-dark-add-remote.png")) }
+        }
+    }
+
+    func testStage2RemoteControlsAndElsewherePreviewsRenderCleanly() throws {
+        let renderDir = ProcessInfo.processInfo.environment["AGENTSWITCH_RENDER_6229_DIR"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+        let savedLook = UserDefaults.standard.string(forKey: InterfaceLook.key)
+        let savedLight = PaletteStore.loadLightID()
+        let savedDark = PaletteStore.loadDarkID()
+        let savedHoliday = UserDefaults.standard.string(forKey: HolidayTheme.activeKey)
+        defer {
+            if let savedLook { UserDefaults.standard.set(savedLook, forKey: InterfaceLook.key) }
+            else { UserDefaults.standard.removeObject(forKey: InterfaceLook.key) }
+            PaletteStore.setLightID(savedLight)
+            PaletteStore.setDarkID(savedDark)
+            if let savedHoliday { UserDefaults.standard.set(savedHoliday, forKey: HolidayTheme.activeKey) }
+            else { UserDefaults.standard.removeObject(forKey: HolidayTheme.activeKey) }
+            InterfaceLook.forgetCache()
+            PaletteCache.shared.forget()
+            PaletteColorTokens.shared.syncIfNeeded()
+        }
+
+        func configureLook(_ look: InterfaceLook) {
+            UserDefaults.standard.set(look.rawValue, forKey: InterfaceLook.key)
+            PaletteStore.setLightID(.default)
+            PaletteStore.setDarkID(.default)
+            UserDefaults.standard.set(HolidayTheme.none.rawValue, forKey: HolidayTheme.activeKey)
+            InterfaceLook.forgetCache()
+            PaletteCache.shared.forget()
+            PaletteColorTokens.shared.syncIfNeeded()
+        }
+
+        let roomJSON = #"""
+        {
+          "room":{"id":"r1","name":"Cross-Node Dev","topic":"#6229","paused":false,"lastSeq":8,"readSeq":8},
+          "messages":[],
+          "seats":[
+            {"handle":"you","kind":"user","terminal":null,"joinedAt":1,"addedBy":"you","canAdd":true,"byAgent":false,"muted":false,"state":null,"card":null},
+            {"handle":"studio-claude","kind":"session","terminal":"t-r1","nodeId":"peer-studio","joinedAt":2,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","from":"Mac Studio","kit":true,"card":{"agent":"claude-code","name":"studio-claude","cwd":"/Users/you/Projects/API","model":"claude-sonnet-4-6","effort":"high","profile":"Work","profileId":"work","color":"mint","mode":"auto","node":"Mac Studio","sets":true}},
+            {"handle":"elsewhere-wait","kind":"session","terminal":"t-r2","nodeId":"peer-studio","joinedAt":3,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"waiting","elsewhere":true,"from":"Mac Studio","kit":true,"sayBlocked":"等你确认权限","asks":{"title":"Trust?","options":["Yes"],"trust":true},"card":{"agent":"codex","name":"elsewhere-wait","cwd":"/Users/you/Projects/Daemon","model":"gpt-5.4","node":"Mac Studio"}},
+            {"handle":"idle-draft","kind":"session","terminal":"t-3","joinedAt":4,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","elsewhere":true,"sayBlocked":"输入框里有字","kit":true,"card":{"agent":"agy","name":"idle-draft","cwd":"/Users/you/Projects/App","model":"gemini-4-neon-high"}}
+          ],
+          "reads":{}
+        }
+        """#
+        let room = try JSONDecoder().decode(Room.self, from: Data(roomJSON.utf8))
+        let remoteSeat = try XCTUnwrap(room.seat("studio-claude"))
+        let modelOpts = [
+            TerminalModelOption(id: "claude-sonnet-4-6", name: "Sonnet 4.6", efforts: ["low", "medium", "high"]),
+            TerminalModelOption(id: "claude-opus-4-6", name: "Opus 4.6", efforts: ["medium", "high"]),
+        ]
+        let continueProfiles = [
+            AgentProfile(id: "default", name: "Default", color: "blue")
+        ]
+
+        func composite(look: InterfaceLook) -> some View {
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 2) {
+                    PartLabel("Members").padding(.horizontal, 8).padding(.bottom, 6)
+                    ForEach(room.seats.filter(\.here)) { seat in
+                        RoomMemberRow(seat: seat, action: {})
+                    }
+                }
+                .padding(12)
+                .frame(width: 270, alignment: .topLeading)
+                .background(Look.panel)
+                .clipShape(RoundedRectangle(cornerRadius: look.isClassic ? Look.panelRadius : 0))
+                .overlay(RoundedRectangle(cornerRadius: look.isClassic ? Look.panelRadius : 0).stroke(Look.line, lineWidth: 1))
+
+                RoomMemberCard(
+                    seat: remoteSeat,
+                    home: "/Users/you",
+                    setCanAdd: { _ in },
+                    setMuted: { _ in },
+                    resume: {},
+                    thinking: {},
+                    stage: { _ in },
+                    mention: {},
+                    kick: {},
+                    openTerminal: {},
+                    avatar: {},
+                    messages: {},
+                    continueChoices: continueProfiles,
+                    continueAs: { _ in },
+                    modelOptions: modelOpts,
+                    baseModels: modelOpts,
+                    effortLevels: ["low", "medium", "high"],
+                    setModel: { _ in },
+                    setEffort: { _ in }
+                )
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Look.ground)
+            .environment(\.interfaceLook, look)
+        }
+
+        let cases: [(InterfaceLook, ColorScheme, NSAppearance.Name, String)] = [
+            (.classic, .light, .aqua, "mac-6229-classic-light-remote-controls.png"),
+            (.classic, .dark, .darkAqua, "mac-6229-classic-dark-remote-controls.png"),
+            (.pixel, .dark, .darkAqua, "mac-6229-pixel-dark-remote-controls.png"),
+        ]
+        for (look, scheme, appearance, filename) in cases {
+            configureLook(look)
+            let (win, hosting) = host(composite(look: look).environment(\.colorScheme, scheme), appearance: appearance, size: NSSize(width: 630, height: 500))
+            defer { win.close() }
+            XCTAssertGreaterThan(hosting.bounds.width, 550)
+            if let renderDir { try snapshot(hosting, to: renderDir.appendingPathComponent(filename)) }
         }
     }
 }

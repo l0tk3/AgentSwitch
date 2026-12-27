@@ -8,17 +8,24 @@ public enum SeatRetry {
     public static let gone = "它的终端已经不在了"
 
     /// One after another, all by the client given; nil when every one was taken, else who was not and why, those it is
-    /// not known of first.
-    public static func run(_ seats: [RoomSeat], client: DaemonClient) async -> String? {
+    /// not known of first. Remote seats route through `POST /rooms/:id/seats/:handle/retry` (`#6229`).
+    public static func run(_ seats: [RoomSeat], room: String? = nil, client: DaemonClient) async -> String? {
         var refused: [(why: String, who: [String])] = [], unsure: [String] = []
         func refuse(_ handle: String, _ why: String) {
             if let i = refused.firstIndex(where: { $0.why == why }) { refused[i].who.append("@" + handle) } else { refused.append((why, ["@" + handle])) }
         }
         for seat in seats {
-            guard let terminal = seat.terminal, let failed = seat.failed else { continue }
+            guard !seat.elsewhere, let terminal = seat.terminal, let failed = seat.visibleFailed else { continue }
             // A service that does not name the failure's session has no such route either.
             guard let session = failed.session else { refuse(seat.handle, tooOld); continue }
-            do { try await client.retryFailedTurn(terminal: terminal, session: session.id, failedAt: failed.at) }
+            do {
+                if seat.isRemote {
+                    guard let room else { refuse(seat.handle, tooOld); continue }
+                    try await client.remoteSeatRetry(room: room, handle: seat.handle, session: session.id, failedAt: failed.at)
+                } else {
+                    try await client.retryFailedTurn(terminal: terminal, session: session.id, failedAt: failed.at)
+                }
+            }
             catch { if let why = why(error) { refuse(seat.handle, why) } else { unsure.append("@" + seat.handle) } }
         }
         let said = (unsure.isEmpty ? [] : ["没有收到确认，\(unsure.joined(separator: " ")) 可能已经重试，请先到终端里看一眼"])
@@ -48,11 +55,11 @@ public final class SeatRetries {
     private var going: Set<String> = []
     public init() {}
 
-    public func run(_ seats: [RoomSeat], node: String?, client: DaemonClient) async -> String? {
-        func key(_ seat: RoomSeat) -> String { [node ?? "", seat.terminal ?? "", String(seat.failed?.at ?? 0)].joined(separator: "\u{0}") }
+    public func run(_ seats: [RoomSeat], room: String? = nil, node: String?, client: DaemonClient) async -> String? {
+        func key(_ seat: RoomSeat) -> String { [node ?? "", room ?? "", seat.nodeId ?? "", seat.terminal ?? "", String(seat.failed?.at ?? 0)].joined(separator: "\u{0}") }
         let mine = seats.filter { going.insert(key($0)).inserted }
         defer { for seat in mine { going.remove(key(seat)) } }
-        return await SeatRetry.run(mine, client: client)
+        return await SeatRetry.run(mine, room: room, client: client)
     }
 }
 

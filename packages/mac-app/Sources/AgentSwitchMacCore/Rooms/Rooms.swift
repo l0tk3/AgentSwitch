@@ -247,6 +247,8 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public let name: String?
     /// Its work now is for another room, or for the user in its terminal (user #636): not answering here.
     public let elsewhere: Bool
+    /// Paired peer node id for live cross-node remote seats (`#6229`); absent on local seats.
+    public let nodeId: String?
     /// Brought with its room from another node (user #328): that node's name. No session runs for it here until one
     /// of this node's takes the seat (`takeSeat`); nil: it sat down here.
     public let from: String?
@@ -288,23 +290,34 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
         return why == Self.sayTrying ? why : "打不进去：\(why)"
     }
     /// Waiting on the user for something the service names in `sayBlocked` (agy asking to be rated, 0921a77b): that,
-    /// as it is, in the list and the @ suggestions (review #3638); the card says it in its `Asks` line.
+    /// as it is, in the list and the @ suggestions (review #3638); suppressed while working elsewhere (`#6229`).
     public var waitingSays: String? {
-        guard state == .waiting, let why = sayBlocked, !why.isEmpty else { return nil }
+        guard !elsewhere, state == .waiting, let why = sayBlocked, !why.isEmpty else { return nil }
         return why
     }
     /// Why it cannot take a message now, at rest or waiting: what the list, the @ suggestions and the marks' help say.
+    /// `idle` `sayBlocked` is preserved even when `elsewhere == true` (`#6229`).
     public var blockedSays: String? { sayBlockedSays ?? waitingSays }
-    /// How its mark is drawn: as what waits on the user while it is held at rest, else as its state.
-    public var tone: SeatState.Tone? { sayHeld ? .needsYou : state?.tone }
-    /// Its state in a word for the list, `Compacting` while it compacts.
-    public var stateSays: String? {
-        if retrying != nil && state == .busy { return "Retrying" }
-        if failed != nil && state != .exited { return "Failed" }
-        return compacting && state == .busy ? "Compacting" : state?.word
+    /// Prompts/failures/retries/compacting suppressed in rooms where the session is working elsewhere (`#6229`).
+    public var visibleAsks: Asks? { elsewhere ? nil : asks }
+    public var visibleFailed: Failed? { elsewhere ? nil : failed }
+    public var visibleRetrying: TerminalRetry? { elsewhere ? nil : retrying }
+    public var visibleCompacting: Bool { !elsewhere && compacting }
+    /// How its mark is drawn: idle `sayBlocked` stays amber; busy/waiting elsewhere becomes neutral `.held` (`#6229`).
+    public var tone: SeatState.Tone? {
+        if sayHeld { return .needsYou }
+        if elsewhere, state == .busy || state == .waiting { return .held }
+        return state?.tone
     }
-    /// Live federated member seated from a mutually-paired peer node (`#6064`).
-    public var isRemote: Bool { !isUser && from != nil && terminal != nil }
+    /// Its state in a word for the list, suppressing active/waiting/failed/compacting wording while elsewhere (`#6229`).
+    public var stateSays: String? {
+        if elsewhere, state == .busy || state == .waiting { return "Elsewhere" }
+        if visibleRetrying != nil && state == .busy { return "Retrying" }
+        if visibleFailed != nil && state != .exited { return "Failed" }
+        return visibleCompacting && state == .busy ? "Compacting" : state?.word
+    }
+    /// Live federated member seated from a mutually-paired peer node (`#6064`, `#6229`).
+    public var isRemote: Bool { !isUser && (nodeId != nil || (from != nil && terminal != nil)) }
     /// Peer node label when seated from a remote node (`#6064`).
     public var remoteNodeName: String? {
         guard isRemote else { return nil }
@@ -329,14 +342,15 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
     public var here: Bool { left == nil }
     public var state: SeatState? { stateWord.map { SeatState(rawValue: $0) ?? .error } }
 
-    private enum CodingKeys: String, CodingKey { case member, handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, card, kit, muted, mutedBy, rewound, stats, asks, unread, avatar, name, elsewhere, from, compacting, failed, retrying, sayBlocked, stateWord = "state" }
+    private enum CodingKeys: String, CodingKey { case member, handle, kind, terminal, face, joinedAt, addedBy, canAdd, byAgent, left, card, kit, muted, mutedBy, rewound, stats, asks, unread, avatar, name, elsewhere, nodeId, from, compacting, failed, retrying, sayBlocked, stateWord = "state" }
 
     public init(handle: String, member: String? = nil, kind: String = "session", terminal: String? = nil, face: RoomFace? = nil, joinedAt: Int64 = 0, addedBy: String = Room.you,
                 canAdd: Bool = false, byAgent: Bool = false, left: Int64? = nil, muted: Bool = false, mutedBy: String? = nil,
-                state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, rewound: Rewound? = nil, from: String? = nil, avatar: RoomAvatar? = nil, name: String? = nil, elsewhere: Bool = false) {
+                state: SeatState? = nil, card: SeatCard? = nil, kit: Bool? = nil, rewound: Rewound? = nil, nodeId: String? = nil, from: String? = nil, avatar: RoomAvatar? = nil, name: String? = nil, elsewhere: Bool = false) {
         self.name = name
         self.elsewhere = elsewhere
         self.kit = kit
+        self.nodeId = nodeId.flatMap { $0.isEmpty ? nil : $0 }
         self.from = from
         self.compacting = false
         self.failed = nil
@@ -387,6 +401,7 @@ public struct RoomSeat: Decodable, Equatable, Sendable, Identifiable {
         card = try? c.decodeIfPresent(SeatCard.self, forKey: .card)
         kit = try? c.decodeIfPresent(Bool.self, forKey: .kit)
         avatar = try? c.decodeIfPresent(RoomAvatar.self, forKey: .avatar)
+        nodeId = (try? c.decodeIfPresent(String.self, forKey: .nodeId)).flatMap { $0.isEmpty ? nil : $0 }
         from = try? c.decodeIfPresent(String.self, forKey: .from)
         compacting = (try? c.decodeIfPresent(Bool.self, forKey: .compacting)) ?? false
         failed = try? c.decodeIfPresent(Failed.self, forKey: .failed)
@@ -562,6 +577,7 @@ public struct RoomAttention: Decodable, Equatable, Sendable, Identifiable {
     public let kind: Kind
     public let handle: String?
     public let terminal: String?
+    public let nodeId: String?
     public let task: Int?
     public let seq: Int?
     public let text: String
@@ -569,7 +585,7 @@ public struct RoomAttention: Decodable, Equatable, Sendable, Identifiable {
 
     public var id: String { "\(room)|\(kind.rawValue)|\(handle ?? "")|\(task ?? 0)|\(seq ?? 0)" }
 
-    private enum CodingKeys: String, CodingKey { case room, roomName, kind, handle, terminal, task, seq, text, at }
+    private enum CodingKeys: String, CodingKey { case room, roomName, kind, handle, terminal, nodeId, task, seq, text, at }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -578,6 +594,7 @@ public struct RoomAttention: Decodable, Equatable, Sendable, Identifiable {
         kind = Kind(rawValue: (try? c.decode(String.self, forKey: .kind)) ?? "") ?? .other
         handle = try? c.decodeIfPresent(String.self, forKey: .handle)
         terminal = try? c.decodeIfPresent(String.self, forKey: .terminal)
+        nodeId = (try? c.decodeIfPresent(String.self, forKey: .nodeId)).flatMap { $0.isEmpty ? nil : $0 }
         task = try? c.decodeIfPresent(Int.self, forKey: .task)
         seq = try? c.decodeIfPresent(Int.self, forKey: .seq)
         text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
@@ -1788,6 +1805,99 @@ public extension DaemonClient {
         _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats", body: try JSONSerialization.data(withJSONObject: payload), timeout: trimmedNode == nil ? 10 : 20)
     }
 
+    /// Model catalog + terminal snapshot proxied from a remote seat's peer node (`GET /rooms/:id/seats/:handle/models`, `#6229`).
+    struct RemoteSeatModels: Decodable, Sendable {
+        public let terminal: TerminalInfo?
+        public let models: [String: [TerminalModelOption]]
+        public let defaults: [String: String]
+        public let efforts: [String: [String]]
+        public let effortDefaults: [String: String]
+        public let daybreak: [String: Bool]
+        public let profileModels: [String: [String: TerminalList.ProfileModelList]]
+
+        private enum CodingKeys: String, CodingKey { case terminal, models, defaults, efforts, effortDefaults, daybreak, profileModels }
+
+        public init(terminal: TerminalInfo? = nil, models: [String: [TerminalModelOption]] = [:], defaults: [String: String] = [:],
+                    efforts: [String: [String]] = [:], effortDefaults: [String: String] = [:], daybreak: [String: Bool] = [:],
+                    profileModels: [String: [String: TerminalList.ProfileModelList]] = [:]) {
+            self.terminal = terminal; self.models = models; self.defaults = defaults; self.efforts = efforts
+            self.effortDefaults = effortDefaults; self.daybreak = daybreak; self.profileModels = profileModels
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            terminal = try? c.decodeIfPresent(TerminalInfo.self, forKey: .terminal)
+            models = (try? c.decodeIfPresent([String: [TerminalModelOption]].self, forKey: .models)) ?? [:]
+            defaults = (try? c.decodeIfPresent([String: String].self, forKey: .defaults)) ?? [:]
+            efforts = (try? c.decodeIfPresent([String: [String]].self, forKey: .efforts)) ?? [:]
+            effortDefaults = (try? c.decodeIfPresent([String: String].self, forKey: .effortDefaults)) ?? [:]
+            daybreak = (try? c.decodeIfPresent([String: Bool].self, forKey: .daybreak)) ?? [:]
+            profileModels = (try? c.decodeIfPresent([String: [String: TerminalList.ProfileModelList]].self, forKey: .profileModels)) ?? [:]
+        }
+    }
+
+    func remoteSeatTerminal(room: String, handle: String) async throws -> TerminalInfo {
+        struct Reply: Decodable { let terminal: TerminalInfo }
+        return try decode(Reply.self, try await call("GET", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/terminal", timeout: 15)).terminal
+    }
+
+    func remoteSeatRecord(room: String, handle: String, limit: Int = 40, before: Int64? = nil, version: String? = nil) async throws -> Versioned<SessionRecord>? {
+        let query = "?limit=\(limit)" + (before.map { "&before=\($0)" } ?? "")
+        let path = "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/record\(query)"
+        guard let got = try await callUnlessUnchanged(path, version: version) else { return nil }
+        do {
+            return Versioned(value: try JSONDecoder().decode(SessionRecord.self, from: got.value), version: got.version)
+        } catch {
+            throw DaemonError.unreachable("会话记录的格式不符：\(error)")
+        }
+    }
+
+    func remoteSeatRetry(room: String, handle: String, session: String?, failedAt: Int64) async throws {
+        struct Body: Encodable {
+            let session: String?, failedAt: Int64
+            enum Keys: String, CodingKey { case session, failedAt }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: Keys.self)
+                try c.encode(session, forKey: .session)
+                try c.encode(failedAt, forKey: .failedAt)
+            }
+        }
+        _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/retry",
+                           body: try JSONEncoder().encode(Body(session: session, failedAt: failedAt)), timeout: 20)
+    }
+
+    func remoteSeatModels(room: String, handle: String) async throws -> RemoteSeatModels {
+        try decode(RemoteSeatModels.self, try await call("GET", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/models", timeout: 15))
+    }
+
+    func setRemoteSeatModel(room: String, handle: String, model: String) async throws {
+        _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/model",
+                           body: try JSONSerialization.data(withJSONObject: ["model": model]), timeout: 25)
+    }
+
+    func setRemoteSeatEffort(room: String, handle: String, effort: String) async throws {
+        _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/effort",
+                           body: try JSONSerialization.data(withJSONObject: ["effort": effort]), timeout: 25)
+    }
+
+    func remoteSeatProfiles(room: String, handle: String) async throws -> [String: AgentProfiles] {
+        struct Reply: Decodable {
+            let agents: [String: AgentProfiles]?
+            let profiles: [String: AgentProfiles]?
+        }
+        let reply = try decode(Reply.self, try await call("GET", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/profiles", timeout: 15))
+        return reply.agents ?? reply.profiles ?? [:]
+    }
+
+    /// Switches a remote seat's profile via Host A proxy (`#6229`). Always omits `mode` so Daemon inherits cleanly.
+    func remoteSeatContinueAs(room: String, handle: String, profile: String, model: String? = nil, effort: String? = nil, allowContextTransfer: Bool = true) async throws {
+        var payload: [String: Any] = ["profile": profile, "allowContextTransfer": allowContextTransfer]
+        if let model, !model.isEmpty { payload["model"] = model }
+        if let effort, !effort.isEmpty { payload["effort"] = effort }
+        _ = try await call("POST", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))/continue-as",
+                           body: try JSONSerialization.data(withJSONObject: payload), timeout: 35)
+    }
+
     func setCanAdd(_ on: Bool, seat handle: String, in room: String) async throws {
         _ = try await call("PATCH", "/rooms/\(DaemonClient.segment(room))/seats/\(DaemonClient.segment(handle))", body: try JSONSerialization.data(withJSONObject: ["canAdd": on]), timeout: 10)
     }
@@ -2071,6 +2181,8 @@ public struct StageItem: Decodable, Equatable, Sendable, Identifiable {
     public let title: String
     public let handle: String?
     public let terminal: String?
+    /// Paired peer node id when the staged terminal or tab belongs to a cross-node remote seat (`#6229`).
+    public let nodeId: String?
     /// A tab's browser: a profile's own by its key; nil the shared one.
     public let browser: String?
     public let tab: String?
@@ -2078,8 +2190,8 @@ public struct StageItem: Decodable, Equatable, Sendable, Identifiable {
     /// A file's path under the shared folder.
     public let path: String?
 
-    public init(id: String, kind: Kind, by: String, at: Int64 = 0, title: String, handle: String? = nil, terminal: String? = nil, browser: String? = nil, tab: String? = nil, url: String? = nil, path: String? = nil) {
-        self.id = id; self.kind = kind; self.by = by; self.at = at; self.title = title; self.handle = handle; self.terminal = terminal
+    public init(id: String, kind: Kind, by: String, at: Int64 = 0, title: String, handle: String? = nil, terminal: String? = nil, nodeId: String? = nil, browser: String? = nil, tab: String? = nil, url: String? = nil, path: String? = nil) {
+        self.id = id; self.kind = kind; self.by = by; self.at = at; self.title = title; self.handle = handle; self.terminal = terminal; self.nodeId = nodeId
         self.browser = browser; self.tab = tab; self.url = url; self.path = path
     }
 

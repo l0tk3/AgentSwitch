@@ -39,8 +39,8 @@ struct RoomStagePanel: View {
                     if let url = item.url, item.kind == .tab { Text(url).font(.system(size: 11.5)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.middle) }
                     if let path = item.path, item.kind == .file { Text(path).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.middle) }
                     Spacer(minLength: 4)
-                    if item.kind != .file, let terminal = item.terminal {
-                        Button { model.openTerminal?(terminal) } label: { BracketLabel(word: item.kind == .tab ? "Its Terminal" : "Take Over") }
+                    if item.kind != .file, let terminal = item.terminal, (item.nodeId == nil || model.nodeId == nil) {
+                        Button { model.openTerminal?(terminal, item.nodeId) } label: { BracketLabel(word: item.kind == .tab ? "Its Terminal" : "Take Over") }
                             .buttonStyle(BracketButtonStyle(size: 11.5))
                             .help(item.kind == .tab ? "跳到放这个标签页的成员的终端。" : "跳到这个终端，直接在里面打字。")
                     }
@@ -48,7 +48,7 @@ struct RoomStagePanel: View {
                 .padding(.horizontal, 12).padding(.vertical, 7)
                 Group {
                     switch item.kind {
-                    case .tab: StageTabView(item: item, client: model.client)
+                    case .tab: StageTabView(item: item, room: room.room.id, client: model.client)
                     case .terminal: StageTerminalView(item: item, room: room.room.id, client: model.client)
                     case .file: StageFileView(item: item, room: room.room.id, client: model.client)
                     }
@@ -168,6 +168,7 @@ struct RoomStagePanel: View {
 /// A member's tab, live: its frames as they come, the member's pointer where it acted last and a ripple as it acts.
 private struct StageTabView: View {
     let item: StageItem
+    let room: String
     let client: () -> DaemonClient
     @State private var picture: NSImage?
     @State private var frame: BrowserFrame?
@@ -214,9 +215,13 @@ private struct StageTabView: View {
         if let demo = RoomStagePanel.demoPicture { picture = demo.image; frame = demo.frame; action = demo.action; return }
         #endif
         guard let tab = item.tab else { closed = true; return }
-        let service = client().forBrowser(item.browser)
+        let stream: AsyncThrowingStream<BrowserStreamEvent, Error> = if item.nodeId != nil {
+            client().stageTabStream(room: room, itemId: item.id, options: BrowserStreamOptions(fps: 6, maxWidth: 1400))
+        } else {
+            client().forBrowser(item.browser).tabStream(id: tab, options: BrowserStreamOptions(fps: 6, maxWidth: 1400))
+        }
         do {
-            for try await event in service.tabStream(id: tab, options: BrowserStreamOptions(fps: 6, maxWidth: 1400)) {
+            for try await event in stream {
                 if Task.isCancelled { return }
                 switch event {
                 case .frame(let f):

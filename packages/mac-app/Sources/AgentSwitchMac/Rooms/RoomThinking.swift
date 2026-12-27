@@ -31,8 +31,8 @@ struct RoomThinkingSheet: View {
                 Text("@\(handle)").mono(look.isClassic ? 14 : 12.5, weight: .semibold).foregroundStyle(Look.ink)
                 Text("Thinking").mono(11.5).foregroundStyle(Look.faint)
                 Spacer()
-                if let seat, !seat.isRemote, let id = seat.terminal {
-                    Button { model.sheet = nil; model.openTerminal?(id) } label: { BracketLabel(word: "Terminal") }.buttonStyle(BracketButtonStyle(size: 12))
+                if let seat, let id = seat.terminal, (!seat.isRemote || (model.nodeId == nil && seat.nodeId != nil)) {
+                    Button { model.sheet = nil; model.openTerminal?(id, seat.isRemote ? seat.nodeId : nil) } label: { BracketLabel(word: "Terminal") }.buttonStyle(BracketButtonStyle(size: 12))
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
@@ -68,18 +68,18 @@ struct RoomThinkingSheet: View {
 
     /// What it is doing now, or what went wrong.
     @ViewBuilder private var now: some View {
-        if let seat, let failed = seat.failed {
+        if let seat, let failed = seat.visibleFailed {
             RoomFailedBox(failed: failed) { model.retry([seat]) }
             // The page says it too, behind this sheet.
             if let said = model.problem { Text(said).font(.system(size: 12)).foregroundStyle(Color.failed).fixedSize(horizontal: false, vertical: true) }
-        } else if let retry = seat?.retrying {
+        } else if let retry = seat?.visibleRetrying {
             TimelineView(.periodic(from: .now, by: 1)) { t in
                 Label(retry.line(at: t.date), systemImage: "arrow.clockwise").font(.system(size: 12.5)).foregroundStyle(Color.waiting)
             }
-        } else if info?.status == "working" {
+        } else if info?.status == "working", seat?.elsewhere != true {
             HStack(spacing: 8) {
                 BrailleSpinner()
-                Text(seat?.compacting == true ? "正在压缩上下文…" : "工作中…").font(.system(size: 12.5)).foregroundStyle(Look.ink2)
+                Text(seat?.visibleCompacting == true ? "正在压缩上下文…" : "工作中…").font(.system(size: 12.5)).foregroundStyle(Look.ink2)
             }
         }
     }
@@ -122,20 +122,38 @@ struct RoomThinkingSheet: View {
         }
     }
 
-    /// Read again every two seconds while the sheet is up.
+    /// Read again every two seconds while the sheet is up. Remote seats proxy through Host A with ETag/304 (`#6229`).
     private func follow() async {
         if Self.demoItems != nil { return }
-        guard let seat, !seat.isRemote, let id = seat.terminal else { read.say("它在这个节点上没有终端。"); return }
+        guard let seat, let id = seat.terminal else { read.say("它在这个节点上没有终端。"); return }
+        let isRemote = seat.isRemote
+        let roomId = model.selected
+        var recordVersion: String?
         while !Task.isCancelled {
             var reading = false
             do {
-                let now = try await model.client().terminal(id: id)
-                info = now
-                read.turn(to: now.agentSessionId)
-                if let session = now.agentSessionId {
-                    reading = true
-                    read.took(try await model.client().sessionRecord(harness: now.harness, id: session, limit: 40))
-                } else { read.say("它的会话还没开始。") }
+                if isRemote {
+                    guard let roomId else { return }
+                    let now = try await model.client().remoteSeatTerminal(room: roomId, handle: handle)
+                    if info?.agentSessionId != now.agentSessionId { recordVersion = nil }
+                    info = now
+                    read.turn(to: now.agentSessionId)
+                    if now.agentSessionId != nil {
+                        reading = true
+                        if let got = try await model.client().remoteSeatRecord(room: roomId, handle: handle, limit: 40, version: recordVersion) {
+                            recordVersion = got.version
+                            read.took(got.value)
+                        }
+                    } else { read.say("它的会话还没开始。") }
+                } else {
+                    let now = try await model.client().terminal(id: id)
+                    info = now
+                    read.turn(to: now.agentSessionId)
+                    if let session = now.agentSessionId {
+                        reading = true
+                        read.took(try await model.client().sessionRecord(harness: now.harness, id: session, limit: 40))
+                    } else { read.say("它的会话还没开始。") }
+                }
             } catch { read.failed(error, reading: reading) }
             try? await Task.sleep(for: .seconds(2))
         }

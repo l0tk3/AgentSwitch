@@ -55,6 +55,9 @@ final class RoomsModel {
             roomSure = false
             deletedHeard = []
             naming += 1
+            remoteSeatGen += 1
+            remoteSeatModels = [:]
+            remoteSeatProfiles = [:]
             // A preview still on its way belongs to the room left, even if it is come back to (review #1181).
             previewRound += 1
             // What was being written stays with its channel (user #345: 聊天框的缓存是全channel共享的？).
@@ -819,6 +822,9 @@ final class RoomsModel {
         models = [:]
         efforts = [:]
         profileModels = [:]
+        remoteSeatGen += 1
+        remoteSeatModels = [:]
+        remoteSeatProfiles = [:]
         seatChanging = []
         draft = ""
         drafts = [:]
@@ -2685,39 +2691,96 @@ final class RoomsModel {
     /// Handles whose model or effort change request is currently in flight (#5259).
     private(set) var seatChanging: Set<String> = []
 
+    /// Cached model catalogs and profile lists fetched per remote seat handle via Host A proxy (`#6229`).
+    private(set) var remoteSeatModels: [String: DaemonClient.RemoteSeatModels] = [:]
+    private(set) var remoteSeatProfiles: [String: [String: AgentProfiles]] = [:]
+    @ObservationIgnored private var remoteSeatGen = 0
+
+    /// Loads model/effort catalog and profiles for a cross-node remote seat when its member card opens (`#6229`).
+    func loadRemoteSeat(_ handle: String) {
+        guard !demo, let roomId = selected, let seat = room?.seat(handle), seat.here, seat.isRemote else { return }
+        remoteSeatGen += 1
+        let gen = remoteSeatGen
+        let node = nodeId
+        let ask = client()
+        Task { [weak self] in
+            async let gotModels = try? ask.remoteSeatModels(room: roomId, handle: handle)
+            async let gotProfiles = try? ask.remoteSeatProfiles(room: roomId, handle: handle)
+            let (m, p) = await (gotModels, gotProfiles)
+            guard let self, self.nodeId == node, self.selected == roomId, gen == self.remoteSeatGen else { return }
+            if let m { self.remoteSeatModels[handle] = m }
+            if let p { self.remoteSeatProfiles[handle] = p }
+        }
+    }
+
+    /// Profiles a remote seat can switch to via `Continue As` (`#6229`).
+    func remoteContinueChoices(for seat: RoomSeat) -> [AgentProfile] {
+        guard seat.isRemote,
+              let term = remoteSeatModels[seat.handle]?.terminal,
+              ["claude-code", "codex", "agy"].contains(term.harness),
+              term.agentSessionId != nil,
+              let choices = remoteSeatProfiles[seat.handle]?[term.harness],
+              choices.several else { return [] }
+        return choices.profiles.filter { $0.id != (term.profileId ?? seat.card?.profileId ?? "default") }
+    }
+
+    /// `Continue As` on a cross-node remote seat via Host A proxy (`POST /rooms/:id/seats/:handle/continue-as`, omitting `mode`, `#6229`).
+    func continueAsRemote(seat handle: String, profile: AgentProfile) {
+        guard !demo, let roomId = selected, let seat = room?.seat(handle), seat.here, seat.isRemote else { return }
+        card = nil
+        act { c in
+            try await c.remoteSeatContinueAs(room: roomId, handle: handle, profile: profile.id, allowContextTransfer: true)
+        }
+        loadRemoteSeat(handle)
+    }
+
     /// Base model options for a room seat's agent and profile (before Daybreak filtering).
     func seatBaseModels(for seat: RoomSeat, running: TerminalInfo? = nil) -> [TerminalModelOption] {
         guard let agent = seat.card?.agent else { return [] }
+        if seat.isRemote, let remote = remoteSeatModels[seat.handle] {
+            let profileId = seat.card?.profileId ?? remote.terminal?.profileId ?? "default"
+            return remote.profileModels[agent]?[profileId]?.models ?? remote.models[agent] ?? []
+        }
         let profileId = seat.card?.profileId ?? running?.profileId ?? "default"
         return profileModels[agent]?[profileId]?.models ?? models[agent] ?? []
     }
 
     /// Offered model options for a room seat, respecting Codex Daybreak when running info is loaded.
     func seatModelOptions(for seat: RoomSeat, running: TerminalInfo? = nil) -> [TerminalModelOption] {
-        TerminalDaybreak.offered(seatBaseModels(for: seat, running: running), on: running?.daybreak)
+        let daybreak = seat.isRemote ? remoteSeatModels[seat.handle]?.terminal?.daybreak : running?.daybreak
+        return TerminalDaybreak.offered(seatBaseModels(for: seat, running: running), on: daybreak)
     }
 
     /// Thinking/effort levels for a room seat's current model.
     func seatEffortLevels(for seat: RoomSeat, running: TerminalInfo? = nil) -> [String] {
         guard let agent = seat.card?.agent else { return [] }
         let base = seatBaseModels(for: seat, running: running)
+        if seat.isRemote, let remote = remoteSeatModels[seat.handle] {
+            let current = seat.card?.model ?? remote.terminal?.modelNow ?? remote.terminal?.model
+            return TerminalEffort.levels(models: [agent: base], any: remote.efforts, harness: agent, current: current)
+        }
         let current = seat.card?.model ?? running?.modelNow ?? running?.model
         return TerminalEffort.levels(models: [agent: base], any: efforts, harness: agent, current: current)
     }
 
-    /// Live-switches a seated member's model directly from its member card (#5259).
+    /// Live-switches a seated member's model directly from its member card (#5259, remote proxy #6229).
     func setSeatModel(_ modelId: String, seat handle: String) {
-        guard !demo, let seat = room?.seat(handle), seat.here, !seat.isRemote, let terminalId = seat.terminal, seat.card?.sets == true else { return }
+        guard !demo, let seat = room?.seat(handle), seat.here, let terminalId = seat.terminal, seat.card?.sets == true else { return }
         guard seatChanging.insert(handle).inserted else { return }
-        let ask = client(), node = nodeId, roomId = selected
+        let ask = client(), node = nodeId, roomId = selected, isRemote = seat.isRemote
         Task {
             defer { seatChanging.remove(handle) }
             do {
-                try await ask.setTerminalModel(id: terminalId, model: modelId)
+                if isRemote {
+                    guard let roomId else { return }
+                    try await ask.setRemoteSeatModel(room: roomId, handle: handle, model: modelId)
+                } else {
+                    try await ask.setTerminalModel(id: terminalId, model: modelId)
+                }
                 if nodeId == node, selected == roomId {
                     problem = nil
                     await load()
-                    loadTerminals()
+                    if isRemote { loadRemoteSeat(handle) } else { loadTerminals() }
                 }
             } catch {
                 if nodeId == node, selected == roomId {
@@ -2728,19 +2791,24 @@ final class RoomsModel {
         }
     }
 
-    /// Live-switches a seated member's thinking/effort level directly from its member card (#5259).
+    /// Live-switches a seated member's thinking/effort level directly from its member card (#5259, remote proxy #6229).
     func setSeatEffort(_ level: String, seat handle: String) {
-        guard !demo, let seat = room?.seat(handle), seat.here, !seat.isRemote, let terminalId = seat.terminal, seat.card?.sets == true else { return }
+        guard !demo, let seat = room?.seat(handle), seat.here, let terminalId = seat.terminal, seat.card?.sets == true else { return }
         guard seatChanging.insert(handle).inserted else { return }
-        let ask = client(), node = nodeId, roomId = selected
+        let ask = client(), node = nodeId, roomId = selected, isRemote = seat.isRemote
         Task {
             defer { seatChanging.remove(handle) }
             do {
-                try await ask.setTerminalEffort(id: terminalId, effort: level)
+                if isRemote {
+                    guard let roomId else { return }
+                    try await ask.setRemoteSeatEffort(room: roomId, handle: handle, effort: level)
+                } else {
+                    try await ask.setTerminalEffort(id: terminalId, effort: level)
+                }
                 if nodeId == node, selected == roomId {
                     problem = nil
                     await load()
-                    loadTerminals()
+                    if isRemote { loadRemoteSeat(handle) } else { loadTerminals() }
                 }
             } catch {
                 if nodeId == node, selected == roomId {
@@ -2780,8 +2848,8 @@ final class RoomsModel {
 
     /// The member whose thinking is shown (user #350).
     private(set) var thinkingOf: String?
-    /// The page's way to its Terminals page.
-    @ObservationIgnored var openTerminal: ((String) -> Void)?
+    /// The page's way to its Terminals page (terminal id, optional peer node id for cross-node jump `#6229`).
+    @ObservationIgnored var openTerminal: ((String, String?) -> Void)?
 
     func showThinking(_ handle: String) {
         thinkingOf = handle
@@ -2796,7 +2864,7 @@ final class RoomsModel {
         problem = nil
         let asked = client(), at = selected, node = nodeId
         Task {
-            let said = await retries.run(seats, node: node, client: asked)
+            let said = await retries.run(seats, room: at, node: node, client: asked)
             guard selected == at, nodeId == node else { return }
             // One that went well says nothing over what another was refused for.
             if let said { problem = said }

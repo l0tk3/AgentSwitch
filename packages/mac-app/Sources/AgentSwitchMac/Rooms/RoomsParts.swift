@@ -1137,7 +1137,7 @@ struct RoomMemberCard: View {
             .padding(.top, holidayTheme.isChristmas ? 6 : 0)
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
                 if let card = seat.card {
-                    let canSwitch = seat.here && !seat.isRemote && seat.terminal != nil && card.sets == true
+                    let canSwitch = seat.here && seat.terminal != nil && card.sets == true
                     let modelDisplay = RecordDisplay.modelLabel(card.model, in: modelOptions + baseModels)
                     let modelLock = canSwitch ? (Self.settingLock(harness: card.agent, state: seat.state, whileWorking: false) ?? (modelOptions.isEmpty ? "还没有读到它的模型列表。" : nil)) : nil
                     let effortDisplay = card.effort.map(TerminalEffort.name)
@@ -1171,7 +1171,7 @@ struct RoomMemberCard: View {
                 if seat.muted { line("Muted", "by @" + (seat.mutedBy ?? "?"), color: .waiting) }
                 line("Seated By", seat.addedBy == Room.you ? youWord : "@\(seat.addedBy)")
                 if seat.here { line("Unread", seat.unread == 0 ? "Read everything" : "\(seat.unread) messages", help: "房间里它还没读过的消息数（它入座之后别人说的）。") }
-                if let asks = seat.asks { line("Asks", asks.title, color: .waiting, help: asks.options.joined(separator: "\n")) }
+                if let asks = seat.visibleAsks { line("Asks", asks.title, color: .waiting, help: asks.options.joined(separator: "\n")) }
                 if let stats = seat.stats { line("Channel Cost", stats.says, help: "这个成员在房间里的开销：被唤醒几次、送进去多少字、发了几条消息、调了几次房间工具。花了多少 token 要看它自己的用量。") }
                 if let claim { line("Changing", "\(claim.names) → \(claim.untilDate.formatted(date: .omitted, time: .shortened))", mono: true, help: claim.paths.joined(separator: "\n") + (claim.why.map { "\n\($0)" } ?? "")) }
             }
@@ -1219,12 +1219,12 @@ struct RoomMemberCard: View {
                 if seat.muted {
                     Text("已禁言（@\(seat.mutedBy ?? "?")）。还能读、还能工作，但不能发消息、不能写置顶笔记。").font(.system(size: 12)).foregroundStyle(Look.faint).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                 }
-                if let says = seat.state?.says {
+                if let says = seat.state?.says, !(seat.elsewhere && (seat.state == .busy || seat.state == .waiting)) {
                     Text(says).font(.system(size: 12)).foregroundStyle(Look.faint).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                 }
-                if let failed = seat.failed, seat.here {
+                if let failed = seat.visibleFailed, seat.here {
                     RoomFailedBox(failed: failed, retry: retry).padding(.top, 10)
-                } else if let retrying = seat.retrying {
+                } else if let retrying = seat.visibleRetrying {
                     TimelineView(.periodic(from: .now, by: 1)) { t in
                         Text(retrying.line(at: t.date)).font(.system(size: 12)).foregroundStyle(Color.waiting).padding(.top, 8)
                     }
