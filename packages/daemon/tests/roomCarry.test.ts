@@ -183,6 +183,48 @@ describe("a room carried to another node", () => {
     expect(to.store.remoteSeats(made.room.id)).toHaveLength(0);
   });
 
+  it("preserves real remote seat node provenance across chained exports and strips remote from user seats (#6156)", async () => {
+    const { from, room, handle } = aRoom();
+    const desc = { nodeId: "b".repeat(12), nodeName: "Hill", terminal: "remote-session", peerFingerprint: "b".repeat(64), leaseEpoch: 1 };
+    const remoteSeat = from.store.seatRemote(room.id, { ...desc, was: { agent: "codex", name: "Beta", cwd: "/work", model: null, profile: null } });
+
+    // Chain export Studio -> Laptop -> Desktop: Hill provenance must survive both hops with zero remote leases
+    let src = from, id = room.id;
+    for (const label of ["Laptop", "Desktop"]) {
+      const bytes = new Uint8Array(await (await src.app.request(`/rooms/${id}/export`)).arrayBuffer());
+      const dst = node(label);
+      const res = await dst.app.request("/rooms/import", { method: "POST", body: bytes });
+      expect(res.status).toBe(201);
+      id = ((await res.json()) as { room: { id: string } }).room.id;
+      const reopened = new RoomStore(dst.home);
+      try {
+        expect(reopened.remoteSeats(id)).toHaveLength(0);
+        const seats = reopened.get(id).seats;
+        expect(seats.find((s) => s.handle === handle)?.imported?.node).toBe("Studio");
+        const arrived = seats.find((s) => s.handle === remoteSeat.handle)!;
+        expect(arrived.remote).toBeUndefined();
+        expect(arrived.terminal).toBeUndefined();
+        expect(arrived.imported?.node).toBe("Hill");
+      } finally { reopened.federationDb.close(); }
+      src = dst;
+    }
+
+    // Crafted archive injecting `remote` onto EVERY seat (including user seat) must strip all `remote` fields
+    const entries = unzip(new Uint8Array(await (await from.app.request(`/rooms/${room.id}/export`)).arrayBuffer()));
+    const doc = JSON.parse(entries.get("room.json")!.toString("utf8")) as { room: { seats: Record<string, unknown>[] } };
+    for (const s of doc.room.seats) s.remote = desc;
+    entries.set("room.json", Buffer.from(JSON.stringify(doc)));
+    const dst2 = node("Laptop2");
+    const res2 = await dst2.app.request("/rooms/import", { method: "POST", body: new Uint8Array(zip([...entries].map(([name, data]) => ({ name, data })))) });
+    expect(res2.status).toBe(201);
+    const id2 = ((await res2.json()) as { room: { id: string } }).room.id;
+    const reopened2 = new RoomStore(dst2.home);
+    try {
+      expect(reopened2.remoteSeats(id2)).toHaveLength(0);
+      expect(reopened2.get(id2).seats.filter((s) => s.remote)).toHaveLength(0);
+    } finally { reopened2.federationDb.close(); }
+  });
+
   it("is on the routes a paired node may use", () => {
     expect(isRemoteAllowed("GET", "/rooms/abcdef1234/export")).toBe(true);
     expect(isRemoteAllowed("POST", "/rooms/import")).toBe(true);

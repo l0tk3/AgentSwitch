@@ -56,8 +56,8 @@ function portable(room: Room, avatarOf: (seat: Seat) => ReturnType<RoomStore["av
     return {
       member: s.member, handle: s.handle, kind: s.kind, face: s.face, joinedAt: s.joinedAt, addedBy: s.addedBy, canAdd: s.canAdd, byAgent: s.byAgent,
       ...(s.left === undefined ? {} : { left: s.left }), ...(s.was ? { was: s.was } : {}), ...(s.muted ? { muted: s.muted } : {}),
-      // Carried again: the node it first sat on is still the one it came from.
-      ...(s.kind === "session" ? { imported: { node: s.imported?.node ?? "", at: s.imported?.at ?? 0, ...(avatar ? { avatar } : {}) } } : {}),
+      // Carried again: the node it first sat on (including a remote seat's origin node; #6156) is still the one it came from.
+      ...(s.kind === "session" ? { imported: { node: s.imported?.node || s.remote?.nodeName || "", at: s.imported?.at ?? 0, ...(avatar ? { avatar } : {}) } } : {}),
     };
   });
   const { desk: _desk, byDesk: _byDesk, endsAt: _endsAt, endsTold: _endsTold, pinnedAt: _pinnedAt, stage: _stage, ...rest } = room;
@@ -185,7 +185,10 @@ export function importRoom(store: RoomStore, archive: Uint8Array, now: number = 
   const lastSeq = Math.max(0, ...moved.map((m) => m.seq));
   const handles = new Set(was.seats.map((s) => s.handle));
   const seats = was.seats.map((s): Seat => {
-    if (s.kind === "user") return { ...s, member: newMember() };
+    if (s.kind === "user") {
+      const { remote: _uRem, ...uRest } = s;
+      return { ...uRest, member: newMember() };
+    }
     const { terminal: _t, starter: _s, session: _e, rewound: _r, remote, imported, ...rest } = s;
     // Strip any live federation `remote` binding on import (#6152) so imported archives keep only historical provenance
     // and can never smuggle an active remote lease into the destination node.
