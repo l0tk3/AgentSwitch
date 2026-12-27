@@ -26,11 +26,17 @@ final class BrowserIdentityModel {
     private(set) var versions: BrowserEngineVersions?
     private(set) var loadingVersions = false
     private(set) var versionsProblem: String?
+    /// Whether prerelease / Beta Camoufox builds are shown & checked (`#6027`; default off).
+    private(set) var includePrerelease = false
+    private(set) var savingSettings = false
+    private(set) var pruningCache = false
     var versionsOpen = false
 
     @ObservationIgnored private let service: () -> (any BrowserIdentityService)?
     @ObservationIgnored private let sealer: BrowserSealer?
     @ObservationIgnored private var followTask: Task<Void, Never>?
+    @ObservationIgnored private var settingsGen = 0
+    @ObservationIgnored private var versionsGen = 0
     /// How often an update under way is read.
     private static let followInterval: Duration = .seconds(1)
 
@@ -68,6 +74,9 @@ final class BrowserIdentityModel {
 
     private func take(_ fresh: BrowserEngine) {
         if engine != fresh { engine = fresh }
+        if let settings = fresh.settings, includePrerelease != settings.includePrerelease {
+            includePrerelease = settings.includePrerelease
+        }
         if fresh.update.running { follow() }
     }
 
@@ -136,21 +145,105 @@ final class BrowserIdentityModel {
         do { take(try await service.browserEngine(check: true)) } catch { problem = BrowserPageModel.describe(error) }
     }
 
-    /// `Download` / `Update`: the newest build for the Firefox in use.
+    /// `Download` / `Update`: installs `available` (including paired `availablePlaywright` when present, `#6027`),
+    /// falling back to `"latest"` when no offer has been fetched yet.
     func updateEngine() {
+        let offer = engine?.available
+        let playwright = engine?.availablePlaywright?.version
         run(.engine) { [self] service in
-            try await service.updateEngine(camoufox: "latest")
+            if let offer, let playwright {
+                try await service.installEngine(camoufox: offer.version, playwright: playwright)
+            } else if let offer {
+                try await service.installEngine(camoufox: offer.version, playwright: nil)
+            } else {
+                try await service.updateEngine(camoufox: "latest")
+            }
             take(try await service.browserEngine(check: false))
         }
     }
 
     /// Reads the version table (GitHub and npm are asked: a moment).
     func loadVersions() async {
-        guard let service = service(), !loadingVersions else { return }
+        guard let service = service() else { return }
+        versionsGen += 1
+        let gen = versionsGen
         loadingVersions = true
         versionsProblem = nil
-        defer { loadingVersions = false }
-        do { versions = try await service.engineVersions() } catch { versionsProblem = BrowserPageModel.describe(error) }
+        defer { if gen == versionsGen { loadingVersions = false } }
+        do {
+            let fresh = try await service.engineVersions()
+            guard gen == versionsGen else { return }
+            versions = fresh
+            if let flag = fresh.includePrerelease, includePrerelease != flag {
+                includePrerelease = flag
+            }
+        } catch {
+            guard gen == versionsGen else { return }
+            versionsProblem = BrowserPageModel.describe(error)
+        }
+    }
+
+    /// Toggles `includePrerelease`, persists via `PUT /browser/engine/settings` (gracefully tolerating older daemons),
+    /// then refreshes available update + version table (`#6027`).
+    func setIncludePrerelease(_ on: Bool) {
+        guard includePrerelease != on else { return }
+        let previous = includePrerelease
+        includePrerelease = on
+        guard let service = service() else { return }
+        settingsGen += 1
+        let gen = settingsGen
+        savingSettings = true
+        problem = nil
+        versionsProblem = nil
+        Task { [weak self] in
+            defer {
+                if let self, gen == self.settingsGen { self.savingSettings = false }
+            }
+            do {
+                try await service.setEngineSettings(includePrerelease: on)
+            } catch DaemonError.notSupported(_) {
+                // Older daemon without `/browser/engine/settings`: keep client-side filter toggle working.
+                return
+            } catch {
+                guard let self, gen == self.settingsGen else { return }
+                self.includePrerelease = previous
+                let reason = BrowserPageModel.describe(error)
+                self.problem = reason
+                self.versionsProblem = reason
+                return
+            }
+            guard let self, gen == self.settingsGen else { return }
+            if let freshEngine = try? await service.browserEngine(check: true), gen == self.settingsGen {
+                self.take(freshEngine)
+            }
+            if gen == self.settingsGen, self.versions != nil || self.versionsOpen {
+                await self.loadVersions()
+            }
+        }
+    }
+
+    /// Removes unused cached engine versions via `POST /browser/engine/prune` without touching Cookie/Fingerprint/Profile (`#6027`).
+    func pruneCache() {
+        guard !pruningCache, working == nil, let service = service() else { return }
+        pruningCache = true
+        problem = nil
+        versionsProblem = nil
+        Task { [weak self] in
+            defer { self?.pruningCache = false }
+            do {
+                try await service.pruneEngineCache()
+                if let freshEngine = try? await service.browserEngine(check: false) {
+                    self?.take(freshEngine)
+                }
+                if self?.versions != nil {
+                    await self?.loadVersions()
+                }
+            } catch {
+                let reason = BrowserPageModel.describe(error)
+                self?.problem = reason
+                self?.versionsProblem = reason
+            }
+        }
     }
 
     /// `Install…` confirmed: the pair of that row, through the update the box shows; the sheet closes for it.
@@ -206,10 +299,11 @@ final class BrowserIdentityModel {
     }
 
     /// The design preview: what the box shows, without a service.
-    func preview(identity: BrowserIdentity?, engine: BrowserEngine?, inUse: String, open: Bool, versions: BrowserEngineVersions? = nil) {
+    func preview(identity: BrowserIdentity?, engine: BrowserEngine?, inUse: String, open: Bool, versions: BrowserEngineVersions? = nil, includePrerelease: Bool? = nil) {
         self.versions = versions
         self.identity = identity
         self.engine = engine
+        self.includePrerelease = includePrerelease ?? versions?.includePrerelease ?? engine?.includePrerelease ?? false
         engineInUse = inUse
         draft = BrowserProxyDraft(identity?.proxy)
         self.open = open

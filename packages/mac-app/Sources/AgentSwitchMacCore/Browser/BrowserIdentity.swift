@@ -247,6 +247,63 @@ public struct BrowserEngine: Sendable, Equatable, Decodable {
         public let version: String
         public let bytes: Int64
         public let prerelease: Bool
+
+        public init(version: String, bytes: Int64, prerelease: Bool = false) {
+            self.version = version
+            self.bytes = bytes
+            self.prerelease = prerelease
+        }
+    }
+
+    public struct PlaywrightOffer: Sendable, Equatable, Decodable {
+        public let version: String
+        public let bytes: Int64
+
+        public init(version: String, bytes: Int64 = 0) {
+            self.version = version
+            self.bytes = bytes
+        }
+
+        private enum CodingKeys: String, CodingKey { case version, bytes }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decode(String.self, forKey: .version)
+            bytes = max(0, (try? c.decodeIfPresent(Int64.self, forKey: .bytes)) ?? 0)
+        }
+    }
+
+    public struct Settings: Sendable, Equatable, Decodable {
+        public let includePrerelease: Bool
+
+        public init(includePrerelease: Bool = false) {
+            self.includePrerelease = includePrerelease
+        }
+
+        private enum CodingKeys: String, CodingKey { case includePrerelease }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            includePrerelease = (try? c.decodeIfPresent(Bool.self, forKey: .includePrerelease)) ?? false
+        }
+    }
+
+    public struct Cached: Sendable, Equatable, Decodable {
+        public let unusedCount: Int
+        public let unusedBytes: Int64
+
+        public init(unusedCount: Int = 0, unusedBytes: Int64 = 0) {
+            self.unusedCount = max(0, unusedCount)
+            self.unusedBytes = max(0, unusedBytes)
+        }
+
+        private enum CodingKeys: String, CodingKey { case unusedCount, unusedBytes }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            unusedCount = max(0, (try? c.decodeIfPresent(Int.self, forKey: .unusedCount)) ?? 0)
+            unusedBytes = max(0, (try? c.decodeIfPresent(Int64.self, forKey: .unusedBytes)) ?? 0)
+        }
     }
 
     /// The installed Camoufox's version; nil: none.
@@ -258,14 +315,48 @@ public struct BrowserEngine: Sendable, Equatable, Decodable {
     public let update: BrowserEngineUpdate
     /// A newer build for the Firefox in use, since the last check.
     public let available: Offer?
+    /// Paired Playwright upgrade required for `available`, when present (`#6027`).
+    public let availablePlaywright: PlaywrightOffer?
     public let problem: String?
+    /// Engine channel settings persisted on the daemon (`#6027`; nil on older daemons).
+    public let settings: Settings?
+    /// Unused cached engine copies on disk (`#6027`; nil on older daemons).
+    public let cached: Cached?
 
-    private enum Key: String, CodingKey { case camoufox, playwright, update, available }
+    public var includePrerelease: Bool { settings?.includePrerelease ?? false }
+    public var unusedCachedCount: Int { cached?.unusedCount ?? 0 }
+    public var unusedCachedBytes: Int64 { cached?.unusedBytes ?? 0 }
+
+    private enum Key: String, CodingKey { case camoufox, playwright, update, available, settings, cached }
     private enum Fox: String, CodingKey { case installed, ready }
     private enum Installed: String, CodingKey { case version }
     private enum Play: String, CodingKey { case version, active }
-    private enum Available: String, CodingKey { case camoufox, problem }
+    private enum Available: String, CodingKey { case camoufox, playwright, problem }
     private enum OfferKey: String, CodingKey { case version, bytes, prerelease }
+
+    public init(
+        camoufox: String?,
+        ready: Bool,
+        playwright: String,
+        bundled: Bool = true,
+        update: BrowserEngineUpdate = BrowserEngineUpdate(running: false),
+        available: Offer? = nil,
+        availablePlaywright: PlaywrightOffer? = nil,
+        problem: String? = nil,
+        settings: Settings? = nil,
+        cached: Cached? = nil
+    ) {
+        self.camoufox = camoufox
+        self.ready = ready
+        self.playwright = playwright
+        self.bundled = bundled
+        self.update = update
+        self.available = available
+        self.availablePlaywright = availablePlaywright
+        self.problem = problem
+        self.settings = settings
+        self.cached = cached
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
@@ -282,7 +373,14 @@ public struct BrowserEngine: Sendable, Equatable, Decodable {
         } else {
             available = nil
         }
+        if let pw = try? a?.decodeIfPresent(PlaywrightOffer.self, forKey: .playwright), !pw.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            availablePlaywright = pw
+        } else {
+            availablePlaywright = nil
+        }
         problem = try? a?.decodeIfPresent(String.self, forKey: .problem)
+        settings = try? c.decodeIfPresent(Settings.self, forKey: .settings)
+        cached = try? c.decodeIfPresent(Cached.self, forKey: .cached)
     }
 }
 
@@ -307,18 +405,20 @@ public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
         public let publishedAt: Double
         public let bytes: Int64
         public let installed: Bool
+        /// Locally cached on disk and ready for instant switching without re-downloading (`#6027`).
+        public let cached: Bool
         public let playwright: Pair
         public let playwrightBytes: Int64?
         /// Why this build cannot be installed yet (e.g. `等 Camoufox 支持`, #1368 step 4); nil when installable or no special reason.
         public let reason: String?
         public var id: String { version }
 
-        private enum Key: String, CodingKey { case version, firefox, prerelease, publishedAt, bytes, installed, playwright, playwrightBytes, reason }
+        private enum Key: String, CodingKey { case version, firefox, prerelease, publishedAt, bytes, installed, cached, playwright, playwrightBytes, reason }
 
         public init(version: String, firefox: Int, prerelease: Bool = false, publishedAt: Double = 0, bytes: Int64 = 0, installed: Bool = false,
-                    playwright: Pair = .current, playwrightBytes: Int64? = nil, reason: String? = nil) {
+                    cached: Bool = false, playwright: Pair = .current, playwrightBytes: Int64? = nil, reason: String? = nil) {
             self.version = version; self.firefox = firefox; self.prerelease = prerelease; self.publishedAt = publishedAt
-            self.bytes = bytes; self.installed = installed; self.playwright = playwright; self.playwrightBytes = playwrightBytes; self.reason = reason
+            self.bytes = bytes; self.installed = installed; self.cached = cached; self.playwright = playwright; self.playwrightBytes = playwrightBytes; self.reason = reason
         }
 
         public init(from decoder: Decoder) throws {
@@ -329,6 +429,7 @@ public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
             publishedAt = (try? c.decode(Double.self, forKey: .publishedAt)) ?? 0
             bytes = (try? c.decode(Int64.self, forKey: .bytes)) ?? 0
             installed = (try? c.decode(Bool.self, forKey: .installed)) ?? false
+            cached = (try? c.decodeIfPresent(Bool.self, forKey: .cached)) ?? false
             switch (try? c.decodeIfPresent(String.self, forKey: .playwright)).flatMap({ $0 }) {
             case "current": playwright = .current
             case let v? where !v.isEmpty: playwright = .version(v)
@@ -339,7 +440,7 @@ public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
             reason = rawReason?.isEmpty == false ? rawReason : nil
         }
 
-        /// It can be installed from the table: a Playwright goes with it, and it is not the one there.
+        /// It can be installed or switched from the table: a Playwright goes with it, and it is not the one active.
         public var installable: Bool { !installed && playwright != .none }
     }
 
@@ -348,12 +449,14 @@ public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
     public let playwright: String
     public let bundled: Bool
     public let problem: String?
+    /// Whether prerelease/beta builds are enabled on the daemon (`#6027`; nil on older daemons).
+    public let includePrerelease: Bool?
 
-    private enum Key: String, CodingKey { case rows, playwright, problem }
+    private enum Key: String, CodingKey { case rows, playwright, problem, includePrerelease }
     private enum Play: String, CodingKey { case version, active }
 
-    public init(rows: [Row], playwright: String = "", bundled: Bool = true, problem: String? = nil) {
-        self.rows = rows; self.playwright = playwright; self.bundled = bundled; self.problem = problem
+    public init(rows: [Row], playwright: String = "", bundled: Bool = true, problem: String? = nil, includePrerelease: Bool? = nil) {
+        self.rows = rows; self.playwright = playwright; self.bundled = bundled; self.problem = problem; self.includePrerelease = includePrerelease
     }
 
     public init(from decoder: Decoder) throws {
@@ -363,6 +466,13 @@ public struct BrowserEngineVersions: Sendable, Equatable, Decodable {
         playwright = (try? play?.decode(String.self, forKey: .version)) ?? ""
         bundled = ((try? play?.decode(String.self, forKey: .active)) ?? "bundled") == "bundled"
         problem = (try? c.decodeIfPresent(String.self, forKey: .problem)).flatMap { $0 }
+        includePrerelease = try? c.decodeIfPresent(Bool.self, forKey: .includePrerelease)
+    }
+
+    /// Visible rows for the version table: when `includePrerelease` is false, shows only stable builds plus any installed/cached row (`#6027`).
+    public func visibleRows(includePrerelease showPrerelease: Bool) -> [Row] {
+        if showPrerelease { return rows }
+        return rows.filter { !$0.prerelease || $0.installed || $0.cached }
     }
 }
 
@@ -396,13 +506,38 @@ public enum BrowserEngineVersionsText {
         return nil
     }
 
-    /// The confirmation's title.
-    public static func confirmTitle(_ row: BrowserEngineVersions.Row) -> String { "安装 Camoufox \(row.version)？" }
+    /// Action button label for the selected version row (`Switch…` when locally cached, `Install…` otherwise, `#6027`).
+    public static func actionLabel(_ row: BrowserEngineVersions.Row?) -> String {
+        row?.cached == true ? "Switch…" : "Install…"
+    }
 
-    /// The confirmation's words: how much is downloaded, whether Playwright changes with it, that the browser restarts,
-    /// and that a pair failing its own check changes nothing.
+    /// Confirmation action button label (`Switch` vs `Install`).
+    public static func confirmAction(_ row: BrowserEngineVersions.Row) -> String {
+        row.cached ? "Switch" : "Install"
+    }
+
+    /// The confirmation's title.
+    public static func confirmTitle(_ row: BrowserEngineVersions.Row) -> String {
+        row.cached ? "切换到 Camoufox \(row.version)？" : "安装 Camoufox \(row.version)？"
+    }
+
+    /// The confirmation's words: how much is downloaded (or cached), whether Playwright changes with it,
+    /// that the browser restarts, and that a pair failing its own check changes nothing.
     public static func confirm(_ row: BrowserEngineVersions.Row, bundled: Bool) -> String {
         var lines: [String] = []
+        if row.cached {
+            lines.append("本地已有缓存，直接切换无需重新下载")
+            switch row.playwright {
+            case .version(let v):
+                lines.append("Playwright 会一起换成 \(v)（Firefox \(row.firefox)）")
+            default:
+                lines.append("Playwright 不变，继续使用\(bundled ? "应用自带的" : "当前的")版本")
+            }
+            if row.prerelease { lines.append("这是预发布版本") }
+            lines.append("切换后浏览器会重启，标签页随后恢复")
+            lines.append("自检未通过时不切换，继续使用原来的版本")
+            return lines.joined(separator: "\n")
+        }
         switch row.playwright {
         case .version(let v):
             let total = row.bytes + (row.playwrightBytes ?? 0)
@@ -481,9 +616,25 @@ public enum BrowserEngineText {
     /// Under the steps while a build waits for the tabs.
     public static let heldHint = "新版本已下载并通过自检，所有标签页关闭后自动切换，立即切换会重启浏览器，标签页随后恢复"
 
-    /// What a check found: `156.0.1-beta.36 · 1.29 GB`; nil: nothing newer.
+    /// What a check found: `156.0.1-beta.36 · 1.29 GB` (or includes paired Playwright when upgrading both, `#6027`); nil: nothing newer.
     public static func offer(_ engine: BrowserEngine) -> String? {
-        engine.available.map { "\($0.version) · \(size($0.bytes))" }
+        guard let avail = engine.available else { return nil }
+        if let pw = engine.availablePlaywright {
+            let total = avail.bytes + pw.bytes
+            return "\(avail.version) + PW \(short(pw.version)) · \(size(total))"
+        }
+        return "\(avail.version) · \(size(avail.bytes))"
+    }
+
+    /// Quiet summary line for unused cached engine copies (`#6027`).
+    public static func cacheSummary(count: Int, bytes: Int64) -> String {
+        "\(count) 个旧版本缓存 · \(size(bytes))"
+    }
+
+    public static let pruneConfirmTitle = "清理旧版本引擎缓存？"
+
+    public static func pruneConfirmMessage(count: Int, bytes: Int64) -> String {
+        "将删除 \(count) 个未使用的旧版 Camoufox / Playwright 缓存，释放约 \(size(bytes)) 磁盘空间\n不会删除任何浏览器 Cookie、登录态、指纹或 Profile 数据"
     }
 
     /// The box's `camoufox` row: the version installed, or `Not Installed`.
@@ -594,6 +745,16 @@ extension DaemonClient {
         _ = try await dispatchCall("POST", "/browser/engine/switch", json: [String: String](), timeout: BrowserTimeouts.open)
     }
 
+    /// `PUT /browser/engine/settings { includePrerelease }`: updates prerelease channel preference (`#6027`).
+    public func setEngineSettings(includePrerelease: Bool) async throws {
+        _ = try await dispatchCall("PUT", "/browser/engine/settings", json: ["includePrerelease": includePrerelease], timeout: BrowserTimeouts.request)
+    }
+
+    /// `POST /browser/engine/prune`: removes unused cached engine copies without touching Cookie/Fingerprint/Profile (`#6027`).
+    public func pruneEngineCache() async throws {
+        _ = try await dispatchCall("POST", "/browser/engine/prune", json: [String: String](), timeout: BrowserTimeouts.open)
+    }
+
     public func cancelEngineUpdate() async throws {
         _ = try await dispatchCall("POST", "/browser/engine/cancel", json: [String: String](), timeout: BrowserTimeouts.request)
     }
@@ -614,6 +775,8 @@ public protocol BrowserIdentityService: Sendable {
     func updateEngine(camoufox: String) async throws
     func engineVersions() async throws -> BrowserEngineVersions
     func installEngine(camoufox: String, playwright: String?) async throws
+    func setEngineSettings(includePrerelease: Bool) async throws
+    func pruneEngineCache() async throws
     func cancelEngineUpdate() async throws
     func switchEngineNow() async throws
     func restartBrowser() async throws -> BrowserIdentity

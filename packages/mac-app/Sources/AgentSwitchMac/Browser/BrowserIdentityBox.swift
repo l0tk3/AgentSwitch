@@ -33,6 +33,8 @@ struct BrowserIdentityItems: View {
 struct BrowserIdentityBox: View {
     @Bindable var model: BrowserIdentityModel
     @Environment(\.interfaceLook) private var look
+    @State private var showPrerelease = false
+    @State private var confirmPrune = false
     static let width: CGFloat = 372
 
     var body: some View {
@@ -46,6 +48,22 @@ struct BrowserIdentityBox: View {
         .overlay(shape.strokeBorder(look.isClassic ? Look.line : Look.ink, lineWidth: look.isClassic ? 0.5 : 1))
         .shadow(color: .black.opacity(look.isClassic ? 0.35 : 0), radius: 18, y: 8)
         .onExitCommand { model.open = false }
+        .onAppear { showPrerelease = model.includePrerelease }
+        .onChange(of: model.includePrerelease) { _, next in
+            if showPrerelease != next { showPrerelease = next }
+        }
+        .onChange(of: showPrerelease) { _, next in
+            if next != model.includePrerelease { model.setIncludePrerelease(next) }
+        }
+        .alert(BrowserEngineText.pruneConfirmTitle, isPresented: $confirmPrune) {
+            Button("Clean", role: .destructive) { model.pruneCache() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(BrowserEngineText.pruneConfirmMessage(
+                count: model.engine?.unusedCachedCount ?? 0,
+                bytes: model.engine?.unusedCachedBytes ?? 0
+            ))
+        }
     }
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: look.isClassic ? Look.cardRadius : 0, style: .continuous) }
@@ -176,9 +194,25 @@ struct BrowserIdentityBox: View {
                         // Every build, not only the newest for the Firefox in use (camoufox-versions/brief.md).
                         Button { model.versionsOpen = true } label: { BracketLabel(word: "Versions…") }
                             .buttonStyle(BracketButtonStyle())
-                        if model.checking || model.working == .engine { BrailleSpinner() }
+                        if model.checking || model.working == .engine || model.savingSettings { BrailleSpinner() }
                     }
-                    .disabled(model.working != nil || model.checking)
+                    .disabled(model.working != nil || model.checking || model.pruningCache)
+                    Toggle("显示预发布 / Beta", isOn: $showPrerelease)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.system(size: Look.size(11.5, look)))
+                        .foregroundStyle(Look.ink2)
+                        .disabled(model.savingSettings || model.updating || model.working != nil)
+                    if engine.unusedCachedCount > 0 {
+                        EngineCacheStrip(
+                            count: engine.unusedCachedCount,
+                            bytes: engine.unusedCachedBytes,
+                            pruning: model.pruningCache,
+                            disabled: model.working != nil || model.pruningCache
+                        ) {
+                            confirmPrune = true
+                        }
+                    }
                 }
                 if engine.update.running || engine.camoufox == nil {
                     hint(engine.camoufox == nil && !engine.update.running ? BrowserEngineText.missingHint : BrowserEngineText.hint)

@@ -89,4 +89,38 @@ final class EngineVersionsTests: XCTestCase {
         let alone = try XCTUnwrap(JSONSerialization.jsonObject(with: transport.requests[2].httpBody!) as? [String: String])
         XCTAssertEqual(alone, ["camoufox": "156.0.1-beta.40"], "the Playwright in use stays: none sent")
     }
+
+    func testPrereleaseFilteringAndCachedSwitchCopy() throws {
+        let json = """
+        {
+          "includePrerelease": false,
+          "playwright": { "version": "1.64.0", "active": "bundled" },
+          "rows": [
+            { "version": "159.0-beta.45", "firefox": 159, "prerelease": true, "publishedAt": 1796601600000, "bytes": 1400000000, "installed": false, "cached": false, "playwright": "1.65.2", "playwrightBytes": 13500000 },
+            { "version": "159.0", "firefox": 159, "prerelease": false, "publishedAt": 1796515200000, "bytes": 1390000000, "installed": false, "cached": false, "playwright": "1.65.2", "playwrightBytes": 13500000 },
+            { "version": "156.0.1-beta.40", "firefox": 156, "prerelease": true, "publishedAt": 1795000000000, "bytes": 1290000000, "installed": false, "cached": true, "playwright": "current" },
+            { "version": "156.0.1-beta.39", "firefox": 156, "prerelease": true, "publishedAt": 1794268800000, "bytes": 1289764252, "installed": true, "cached": false, "playwright": "current" }
+          ]
+        }
+        """
+        let v = try JSONDecoder().decode(BrowserEngineVersions.self, from: Data(json.utf8))
+        XCTAssertEqual(v.includePrerelease, false)
+        XCTAssertEqual(v.rows.map(\.cached), [false, false, true, false])
+
+        // When prerelease is off, hide non-installed/non-cached betas, keep stable + cached + installed rows.
+        XCTAssertEqual(
+            v.visibleRows(includePrerelease: false).map(\.version),
+            ["159.0", "156.0.1-beta.40", "156.0.1-beta.39"]
+        )
+        XCTAssertEqual(v.visibleRows(includePrerelease: true).count, 4)
+
+        // Cached row shows Switch… and avoids download wording.
+        let cachedRow = v.rows[2]
+        let downloadRow = v.rows[1]
+        XCTAssertEqual(BrowserEngineVersionsText.actionLabel(cachedRow), "Switch…")
+        XCTAssertEqual(BrowserEngineVersionsText.actionLabel(downloadRow), "Install…")
+        XCTAssertEqual(BrowserEngineVersionsText.confirmAction(cachedRow), "Switch")
+        XCTAssertEqual(BrowserEngineVersionsText.confirmTitle(cachedRow), "切换到 Camoufox 156.0.1-beta.40？")
+        XCTAssertTrue(BrowserEngineVersionsText.confirm(cachedRow, bundled: true).contains("无需重新下载"))
+    }
 }

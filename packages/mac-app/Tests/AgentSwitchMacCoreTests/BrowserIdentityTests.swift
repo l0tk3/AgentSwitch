@@ -155,4 +155,49 @@ final class BrowserIdentityTests: XCTestCase {
         XCTAssertEqual(sent[8], #"PUT /browser/identity {"fingerprint":{"config":{"navigator.hardwareConcurrency":16}}}"#)
         XCTAssertEqual(sent.count, 9)
     }
+
+    func testEngineSettingsCachedAndPairedPlaywrightOfferDecodingAndCalls() async throws {
+        let json = """
+        {
+          "camoufox": { "installed": { "version": "156.0.1-beta.39" }, "ready": true },
+          "playwright": { "bundled": "1.64.0", "installed": null, "active": "bundled", "version": "1.64.0" },
+          "update": { "running": false },
+          "available": {
+            "camoufox": { "version": "159.0-beta.45", "bytes": 1400000000, "prerelease": true },
+            "playwright": { "version": "1.65.2", "bytes": 13500000 }
+          },
+          "settings": { "includePrerelease": true },
+          "cached": { "unusedCount": 2, "unusedBytes": 2650000000 }
+        }
+        """
+        let engine = try decode(BrowserEngine.self, json)
+        XCTAssertEqual(engine.available?.version, "159.0-beta.45")
+        XCTAssertEqual(engine.availablePlaywright, BrowserEngine.PlaywrightOffer(version: "1.65.2", bytes: 13_500_000))
+        XCTAssertTrue(engine.includePrerelease)
+        XCTAssertEqual(engine.unusedCachedCount, 2)
+        XCTAssertEqual(engine.unusedCachedBytes, 2_650_000_000)
+        XCTAssertEqual(BrowserEngineText.offer(engine), "159.0-beta.45 + PW 1.65.2 · 1.41 GB")
+        XCTAssertEqual(BrowserEngineText.cacheSummary(count: 2, bytes: 2_650_000_000), "2 个旧版本缓存 · 2.65 GB")
+        let pruneMsg = BrowserEngineText.pruneConfirmMessage(count: 2, bytes: 2_650_000_000)
+        XCTAssertTrue(pruneMsg.contains("Cookie"))
+        XCTAssertTrue(pruneMsg.contains("指纹"))
+        XCTAssertTrue(pruneMsg.contains("Profile"))
+
+        // Legacy daemon omits settings, cached, and available.playwright.
+        let legacy = try decode(BrowserEngine.self, #"{"camoufox":{"installed":{"version":"156.0.1-beta.34"},"ready":true},"playwright":{"version":"1.64.0","active":"bundled"},"update":{"running":false}}"#)
+        XCTAssertNil(legacy.settings)
+        XCTAssertFalse(legacy.includePrerelease)
+        XCTAssertNil(legacy.cached)
+        XCTAssertEqual(legacy.unusedCachedCount, 0)
+        XCTAssertNil(legacy.availablePlaywright)
+
+        // New settings & prune routes.
+        let transport = StubTransport { _ in (200, #"{"ok":true}"#) }
+        let client = DaemonClient(port: 1, transport: transport)
+        try await client.setEngineSettings(includePrerelease: true)
+        try await client.pruneEngineCache()
+        let sent = transport.requests.map { "\($0.httpMethod!) \($0.url!.path) \(String(decoding: $0.httpBody ?? Data(), as: UTF8.self))" }
+        XCTAssertEqual(sent[0], #"PUT /browser/engine/settings {"includePrerelease":true}"#)
+        XCTAssertEqual(sent[1], #"POST /browser/engine/prune {}"#)
+    }
 }
