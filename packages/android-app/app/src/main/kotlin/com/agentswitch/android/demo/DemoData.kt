@@ -171,7 +171,8 @@ object DemoData {
         // Codex lists without a Daybreak program.
         val clash = screen == "simpledaybreakclash"
         val daybreak = screen == "simpledaybreak" || clash
-        val busy = screen == "simplebusy" || compact || screen == "simplesubagents" || screen == "simplesubagentsheet"
+        val subagentDemo = screen == "simplesubagents" || screen == "simplesubagentsheet" || screen == "simplesubagentsheetturn" || screen == "simplesubagent404"
+        val busy = screen == "simplebusy" || compact || subagentDemo
         val prompt = screen == "simpleprompt"
         val idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest" ||
             screen == "simpleerrors" || screen == "simpleerrorsdark"
@@ -186,7 +187,7 @@ object DemoData {
             status = if (busy) TerminalStatus.Working else if (idle) TerminalStatus.Idle else TerminalStatus.Waiting, cols = 52, rows = 30,
             createdAt = ago(1800), lastOutputAt = ago(20), agentSessionId = "c9",
             // The line under the reply box (docs/simple-view-v0.md §5.25): `Context 28% · 5h 12% · 7d 84%`.
-            meter = if (daybreak) null else if (screen == "simplesubagents" || screen == "simplesubagentsheet") com.agentswitch.kit.api.TerminalMeter(
+            meter = if (daybreak) null else if (subagentDemo) com.agentswitch.kit.api.TerminalMeter(
                 com.agentswitch.kit.api.TerminalMeter.Context(28.0, used = 280_000, window = 1_000_000),
                 emptyList(),
             ) else com.agentswitch.kit.api.TerminalMeter(
@@ -199,11 +200,11 @@ object DemoData {
                 else TerminalPermission(id = "p1", tool = "Bash", summary = "Bash: swift test --filter TerminalTests"),
             ),
             activity = if (compact) TerminalActivity(tool = "Compact", target = "")
-            else if (screen == "simplesubagents" || screen == "simplesubagentsheet") null
+            else if (subagentDemo) null
             else if (busy) TerminalActivity(tool = "Bash", target = "swift build -c release", note = "Build the release app") else null,
             statusSince = if (busy) ago(if (compact) 65 else 41) else null,
             subagents = if (prompt || idle || compact) emptyList()
-            else if (screen == "simplesubagents" || screen == "simplesubagentsheet") listOf(
+            else if (subagentDemo) listOf(
                 TerminalSubagent(id = "sub-2", type = "审事件钩子", name = "API Auditor", doing = "Checking SubagentStop & parent_thread_id in host.ts"),
                 TerminalSubagent(id = "sub-3", type = "查移动端交互", name = "UI Reviewer", doing = "核对 iOS / Android 底部弹窗与输入栏对齐"),
             )
@@ -421,8 +422,8 @@ object DemoData {
         } else {
             items.add(RecordItem(id = "550", kind = RecordItem.Kind.Answer, at = ago(250), text = "改好了：换成应用里已有的红字删除按钮，禁用时变淡。接下来跑一遍测试确认。"))
         }
-        // Demo screens for #5884/#5887 Sub-Agent Simple View Entry + Option A Bottom Sheet.
-        if (screen == "simplesubagents" || screen == "simplesubagentsheet") {
+        // Demo screens for #5884/#5887/#5984 Sub-Agent Simple View Entry + Scoped Option A Bottom Sheet.
+        if (screen == "simplesubagents" || screen == "simplesubagentsheet" || screen == "simplesubagentsheetturn" || screen == "simplesubagent404") {
             val subItems = listOf(
                 RecordItem(id = "sa-u1", kind = RecordItem.Kind.User, at = ago(70), text = "核查 Claude / Codex / Agy / OpenCode / Grok 子代理机制，给出简略模式查看方案"),
                 RecordItem(id = "sa-a1", kind = RecordItem.Kind.Answer, at = ago(55), text = "正在并行派发 3 个子 Agent 分别排查日志结构、事件钩子与移动端交互："),
@@ -506,25 +507,34 @@ object DemoData {
         )
     }
 
-    /** Demo sub-agents list for `simplesubagents` / `simplesubagentsheet` (daemon-5887). */
+    /** Demo sub-agents list for `simplesubagents*` (daemon-5887 / #5984 batchId & scope narrowing). */
     fun subagents(screen: String?): List<SubagentSummary> {
-        if (screen != "simplesubagents" && screen != "simplesubagentsheet") return emptyList()
+        if (screen != "simplesubagents" && screen != "simplesubagentsheet" && screen != "simplesubagentsheetturn" && screen != "simplesubagent404") return emptyList()
         return listOf(
             SubagentSummary(
-                id = "sub-1", parentId = null, name = "Codebase Researcher", type = "找日志结构",
-                status = SubagentSummary.Status.Done, startedAt = ago(48), updatedAt = ago(30),
-                steps = 4, summary = "已完成 Codex / Agy / Claude 磁盘父子关联核对", model = "claude-opus-5-5",
+                id = "sub-0", parentId = "c9", name = "Earlier History", type = "旧轮次排查",
+                status = SubagentSummary.Status.Done, startedAt = ago(7200), updatedAt = ago(7140),
+                steps = 5, summary = "Two hours ago: checked old session format", model = "claude-opus-5-5",
+                batchId = "batch-old",
             ),
             SubagentSummary(
-                id = "sub-2", parentId = null, name = "API Auditor", type = "审事件钩子",
+                id = "sub-1", parentId = "c9", name = "Codebase Researcher", type = "找日志结构",
+                status = SubagentSummary.Status.Done, startedAt = ago(48), updatedAt = ago(30),
+                steps = 4, summary = "已完成 Codex / Agy / Claude 磁盘父子关联核对", model = "claude-opus-5-5",
+                batchId = "batch-current",
+            ),
+            SubagentSummary(
+                id = "sub-2", parentId = "c9", name = "API Auditor", type = "审事件钩子",
                 status = SubagentSummary.Status.Running, startedAt = ago(24), updatedAt = ago(1),
                 steps = 6, summary = "Checking SubagentStop & parent_thread_id in host.ts", model = "claude-opus-5-5",
                 activity = TerminalActivity(tool = "Grep", target = "SubagentStop in packages/daemon/src/", note = "Grep SubagentStop in packages/daemon/src/"),
+                batchId = "batch-current",
             ),
             SubagentSummary(
-                id = "sub-3", parentId = null, name = "UI Reviewer", type = "查移动端交互",
+                id = "sub-3", parentId = "c9", name = "UI Reviewer", type = "查移动端交互",
                 status = SubagentSummary.Status.Running, startedAt = ago(11), updatedAt = ago(1),
                 steps = 2, summary = "核对 iOS / Android 底部弹窗与输入栏对齐", model = "claude-opus-5-5",
+                batchId = "batch-current",
             ),
             SubagentSummary(
                 id = "sub-2a", parentId = "sub-2", name = "Hook Schema Check", type = "嵌套校验",

@@ -6,6 +6,7 @@ import com.agentswitch.kit.api.EndpointKind
 import com.agentswitch.kit.api.RecordStep
 import com.agentswitch.kit.api.SubagentDisplay
 import com.agentswitch.kit.api.SubagentRecord
+import com.agentswitch.kit.api.SubagentSheetScope
 import com.agentswitch.kit.api.SubagentSummary
 import com.agentswitch.kit.api.TerminalActivity
 import com.agentswitch.kit.api.TerminalSubagent
@@ -253,6 +254,60 @@ class SubagentModelsTests {
         assertEquals(listOf("sub-2a"), SubagentDisplay.siblingsOf("sub-2a", merged).map { it.id })
         assertEquals(listOf("sub-1"), SubagentDisplay.breadcrumbFor("sub-1", merged).map { it.id })
         assertEquals(listOf("sub-2", "sub-2a"), SubagentDisplay.breadcrumbFor("sub-2a", merged).map { it.id })
+    }
+
+    @Test
+    fun decodesBatchIdAndScopesRunningTurnAndNestedTabs() {
+        val decoded = KitJson.decodeFromString(
+            SubagentSummary.serializer(),
+            """{"id":"s1","parentId":"root","name":"Researcher","type":"Explore","status":"done","batchId":"b-42"}""",
+        )
+        assertEquals("b-42", decoded.batchId)
+        val legacy = KitJson.decodeFromString(
+            SubagentSummary.serializer(),
+            """{"id":"s0","name":"Old","type":"Explore","status":"done"}""",
+        )
+        assertNull(legacy.batchId)
+
+        val oldTurn = SubagentSummary(id = "old-1", parentId = "root", name = "Old Turn", status = SubagentSummary.Status.Done, batchId = "b-old")
+        val oldNoBatch = SubagentSummary(id = "old-2", parentId = "root", name = "Old Solo", status = SubagentSummary.Status.Done, batchId = null)
+        val curDone = SubagentSummary(id = "cur-1", parentId = "root", name = "Researcher", status = SubagentSummary.Status.Done, batchId = "b-cur")
+        val curRunA = SubagentSummary(id = "cur-2", parentId = "root", name = "Auditor", status = SubagentSummary.Status.Running, batchId = "b-cur")
+        val curRunB = SubagentSummary(id = "cur-3", parentId = "root", name = "Reviewer", status = SubagentSummary.Status.Running, batchId = "b-cur")
+        val nestedA = SubagentSummary(id = "nest-1", parentId = "cur-2", name = "Nested A", status = SubagentSummary.Status.Done)
+        val nestedB = SubagentSummary(id = "nest-2", parentId = "cur-2", name = "Nested B", status = SubagentSummary.Status.Running)
+        val all = listOf(oldTurn, oldNoBatch, curDone, curRunA, curRunB, nestedA, nestedB)
+
+        // Running scope: pins cur-2 + cur-3 (excludes old historical & already-done cur-1 & nested children).
+        val runScope = SubagentSheetScope.Running(listOf("cur-2", "cur-3"))
+        assertEquals(listOf("cur-2", "cur-3"), SubagentDisplay.scopedTabs("cur-2", all, runScope).map { it.id })
+
+        // While reading, cur-2 finishes and a new top-level cur-4 starts running: cur-2 stays pinned, cur-4 merges in.
+        val curNewRun = SubagentSummary(id = "cur-4", parentId = "root", name = "New Runner", status = SubagentSummary.Status.Running)
+        val updatedAll = all.map { if (it.id == "cur-2") it.copy(status = SubagentSummary.Status.Done) else it } + curNewRun
+        assertEquals(listOf("cur-2", "cur-3", "cur-4"), SubagentDisplay.scopedTabs("cur-2", updatedAll, runScope).map { it.id })
+
+        // Turn scope: same RecordItem peers or same non-blank batchId only (never old-1 / old-2).
+        val turnByBatch = SubagentDisplay.turnScope("cur-2", listOf("cur-2"), all)
+        assertEquals(listOf("cur-1", "cur-2", "cur-3"), SubagentDisplay.scopedTabs("cur-2", all, turnByBatch).map { it.id })
+
+        // Solo sub-agent without batchId shows ONLY itself, never pulling in earlier turns.
+        val soloScope = SubagentDisplay.turnScope("old-2", listOf("old-2"), all)
+        assertEquals(listOf("old-2"), SubagentDisplay.scopedTabs("old-2", all, soloScope).map { it.id })
+
+        // Same RecordItem peers stay grouped even when daemon is older and batchId is null.
+        val legacyPeers = listOf(
+            SubagentSummary(id = "l1", name = "A", status = SubagentSummary.Status.Done),
+            SubagentSummary(id = "l2", name = "B", status = SubagentSummary.Status.Done),
+            SubagentSummary(id = "l3", name = "Earlier", status = SubagentSummary.Status.Done),
+        )
+        val legacyTurn = SubagentDisplay.turnScope("l1", listOf("l1", "l2"), legacyPeers)
+        assertEquals(listOf("l1", "l2"), SubagentDisplay.scopedTabs("l1", legacyPeers, legacyTurn).map { it.id })
+
+        // Drilling into a nested child shows that parent's direct children + breadcrumb, regardless of top-level scope.
+        assertEquals(listOf("nest-1", "nest-2"), SubagentDisplay.scopedTabs("nest-1", all, runScope).map { it.id })
+        assertEquals(listOf("nest-1", "nest-2"), SubagentDisplay.scopedTabs("nest-1", all, turnByBatch).map { it.id })
+        assertEquals(listOf("cur-2", "nest-1"), SubagentDisplay.breadcrumbFor("nest-1", all).map { it.id })
     }
 
     @Test

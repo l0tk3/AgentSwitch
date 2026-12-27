@@ -152,6 +152,7 @@ import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.platform.ImagePrep
 import com.agentswitch.android.platform.PhoneScreen
 import com.agentswitch.kit.api.SubagentDisplay
+import com.agentswitch.kit.api.SubagentSheetScope
 import com.agentswitch.kit.api.SubagentSummary
 import com.agentswitch.kit.api.TerminalDaybreak
 import com.agentswitch.kit.api.TerminalInfo
@@ -297,7 +298,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
     val focus = remember { FocusRequester() }
     val demo = LocalDemo.current
     var fetchedSubagents by remember(opened.harness, id) { mutableStateOf<List<SubagentSummary>>(emptyList()) }
-    var openSubagentId by remember(id) { mutableStateOf<String?>(null) }
+    var openSubagent by remember(id) { mutableStateOf<SubagentOpenRequest?>(null) }
 
     val listed = model.terminals.terminals.firstOrNull { it.id == page.id } ?: opened
     val workdir = listed.workdir
@@ -846,8 +847,21 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
                 DemoData.pasteBoardImage?.let { addFiles(listOf(UploadFile("pasted.png", "image/png", it))) }
             }
             "simplesubagentsheet" -> {
-                fetchedSubagents = DemoData.subagents(demoScreen)
-                openSubagentId = "sub-2"
+                val demoSubs = DemoData.subagents(demoScreen)
+                fetchedSubagents = demoSubs
+                val runningIds = demoSubs.filter { it.isRunning }.map { it.id }
+                openSubagent = SubagentOpenRequest(
+                    id = runningIds.firstOrNull() ?: "sub-2",
+                    scope = SubagentSheetScope.Running(runningIds),
+                )
+            }
+            "simplesubagentsheetturn", "simplesubagent404" -> {
+                val demoSubs = DemoData.subagents(demoScreen)
+                fetchedSubagents = demoSubs
+                openSubagent = SubagentOpenRequest(
+                    id = "sub-2",
+                    scope = SubagentDisplay.turnScope("sub-2", listOf("sub-1", "sub-2", "sub-3"), demoSubs),
+                )
             }
         }
     }
@@ -872,7 +886,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
                                 page, record, listed, model.terminals.git[workdir]?.said, verbose, openTerminal = { show(TerminalViewMode.Terminal) },
                                 modelName = currentModelDisplay,
                                 subagents = mergedSubagents,
-                                onOpenSubagent = { subId -> hideKeyboard(); openSubagentId = subId },
+                                onOpenSubagent = { req -> hideKeyboard(); openSubagent = req },
                                 showInlineLiveSubagents = false,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -913,22 +927,26 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
                 runningSubagents = runningSubagents,
                 onOpenSubagents = if (runningSubagents.isNotEmpty()) ({
                     hideKeyboard()
-                    openSubagentId = runningSubagents.first().id
+                    openSubagent = SubagentOpenRequest(
+                        id = runningSubagents.first().id,
+                        scope = SubagentSheetScope.Running(runningSubagents.map { it.id }),
+                    )
                 }) else null,
             )
         }
-        val activeSheetId = openSubagentId
-        if (simple && activeSheetId != null && recordSession != null) {
+        val activeSheet = openSubagent
+        if (simple && activeSheet != null && recordSession != null) {
             RecordTextSized(textStep) {
                 androidx.compose.runtime.CompositionLocalProvider(LocalOpenMacFile provides { file -> hideKeyboard(); presentMacFiles(start = file.folder, file = file.path) }) {
                     SubagentSheetOverlay(
                         harness = listed.harness,
                         sessionId = recordSession,
-                        initialId = activeSheetId,
+                        initialId = activeSheet.id,
+                        scope = activeSheet.scope,
                         subagents = mergedSubagents,
                         onRefreshSubagents = { refreshSubagents() },
-                        onDismiss = { openSubagentId = null },
-                        demoRecord = if (demo) ({ subId -> DemoData.subagentRecord(subId) }) else null,
+                        onDismiss = { openSubagent = null },
+                        demoRecord = if (demo) ({ subId -> if (demoScreen == "simplesubagent404") null else DemoData.subagentRecord(subId) }) else null,
                     )
                 }
             }

@@ -96,7 +96,7 @@ fun TerminalRecordView(
     openTerminal: () -> Unit,
     modelName: String? = null,
     subagents: List<SubagentSummary> = emptyList(),
-    onOpenSubagent: ((String) -> Unit)? = null,
+    onOpenSubagent: ((SubagentOpenRequest) -> Unit)? = null,
     showInlineLiveSubagents: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
@@ -207,12 +207,17 @@ fun TerminalRecordView(
                     retryBusy = page.sending,
                     demoExpand = isLatestError && (demoScreen == "simpleerrors" || demoScreen == "simpleerrorsdark"),
                     subagents = subagents,
-                    onOpenSubagent = onOpenSubagent,
+                    onOpenSubagent = onOpenSubagent?.let { open ->
+                        { id, peerIds -> open(SubagentOpenRequest(id, SubagentDisplay.turnScope(id, peerIds, subagents))) }
+                    },
                 )
             }
             if (unmatchedTopSubagents.isNotEmpty() && onOpenSubagent != null) {
                 item(key = "subagents-unmatched") {
-                    SubagentInlineList(unmatchedTopSubagents, onOpen = onOpenSubagent)
+                    SubagentInlineList(
+                        unmatchedTopSubagents,
+                        onOpen = { id -> onOpenSubagent(SubagentOpenRequest(id, SubagentDisplay.turnScope(id, listOf(id), subagents))) },
+                    )
                 }
             }
             // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14).

@@ -78,6 +78,7 @@ import com.agentswitch.kit.api.RecordItem
 import com.agentswitch.kit.api.RecordStep
 import com.agentswitch.kit.api.SubagentDisplay
 import com.agentswitch.kit.api.SubagentRecord
+import com.agentswitch.kit.api.SubagentSheetScope
 import com.agentswitch.kit.api.SubagentSummary
 import com.agentswitch.kit.api.subagentRecord
 import com.agentswitch.kit.api.subagentStep
@@ -182,11 +183,18 @@ private fun SubagentInlineRow(subagent: SubagentSummary, now: Long, onClick: () 
     }
 }
 
+/** Request to open Option A sheet on [id] with either [SubagentSheetScope.Running] or [SubagentSheetScope.Turn]. */
+data class SubagentOpenRequest(
+    val id: String,
+    val scope: SubagentSheetScope,
+)
+
 /**
  * Option A Bottom Sheet for inspecting sub-agent transcripts:
- * - Borderless horizontal sibling tab bar with `1.5dp` ink underline on the active sibling
+ * - Scoped borderless horizontal sibling tab bar (`Running` pinned + live, or `Turn` same-item + same `batchId`)
  * - Nested `parentId` breadcrumb for 1-tap return to parent level
  * - Quiet `1.5dp` left-rail `Task` prompt block + reused Simple View `RecordItemRow` transcript
+ * - Quiet borderless dim hint on 404 (`Update Mac to v1.6.0+ to inspect subagent details`, #5968)
  * - Live 3s polling while running + bottom live activity line
  * - Instant dismiss via `×`, tap scrim, swipe-down drag handle, or system Back
  */
@@ -195,14 +203,15 @@ fun SubagentSheetOverlay(
     harness: String,
     sessionId: String,
     initialId: String,
+    scope: SubagentSheetScope,
     subagents: List<SubagentSummary>,
     onRefreshSubagents: suspend () -> Unit,
     onDismiss: () -> Unit,
-    demoRecord: ((String) -> SubagentRecord)? = null,
+    demoRecord: ((String) -> SubagentRecord?)? = null,
 ) {
     val model = LocalAppModel.current
     val nav = LocalNav.current
-    val scope = rememberCoroutineScope()
+    val coroutineScope = rememberCoroutineScope()
     val classic = LocalLook.current.isClassic
     val density = LocalDensity.current
 
@@ -211,18 +220,34 @@ fun SubagentSheetOverlay(
     var loading by remember(activeId) { mutableStateOf(records[activeId] == null) }
     var loadingEarlier by remember(activeId) { mutableStateOf(false) }
     var error by remember(activeId) { mutableStateOf<String?>(null) }
+    var unavailable404 by remember(activeId) { mutableStateOf(false) }
     var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+
+    var seenRunningIds by remember(scope) {
+        mutableStateOf(if (scope is SubagentSheetScope.Running) scope.pinnedIds.toSet() else emptySet())
+    }
+    LaunchedEffect(subagents, scope) {
+        if (scope is SubagentSheetScope.Running) {
+            val newlyRunning = subagents.filter { it.isRunning }.map { it.id }
+            if (newlyRunning.any { it !in seenRunningIds }) {
+                seenRunningIds = seenRunningIds + newlyRunning
+            }
+        }
+    }
+    val effectiveScope = remember(scope, seenRunningIds) {
+        if (scope is SubagentSheetScope.Running) SubagentSheetScope.Running(seenRunningIds.toList()) else scope
+    }
 
     val listedCurrent = subagents.firstOrNull { it.id == activeId } ?: subagents.firstOrNull()
     val loaded = records[activeId]
     val effectiveSub = loaded?.subagent ?: listedCurrent
-    val siblings = remember(activeId, subagents) {
-        SubagentDisplay.siblingsOf(activeId, subagents).ifEmpty { listOfNotNull(listedCurrent) }
+    val siblings = remember(activeId, subagents, effectiveScope) {
+        SubagentDisplay.scopedTabs(activeId, subagents, effectiveScope).ifEmpty { listOfNotNull(listedCurrent) }
     }
     val breadcrumb = remember(activeId, subagents) { SubagentDisplay.breadcrumbFor(activeId, subagents) }
     val nestedChildren = remember(activeId, subagents) { SubagentDisplay.childrenOf(activeId, subagents) }
 
-    val anyRunning = effectiveSub?.isRunning == true || subagents.any { it.isRunning }
+    val anyRunning = effectiveSub?.isRunning == true || siblings.any { it.isRunning }
     val tick = if (anyRunning) rememberBeat(1000) else 0L
     val now = remember(tick) { System.currentTimeMillis() }
 
@@ -231,34 +256,46 @@ fun SubagentSheetOverlay(
     LaunchedEffect(activeId, harness, sessionId) {
         val targetId = activeId
         error = null
+        unavailable404 = false
         if (records[targetId] == null) loading = true
-        suspend fun fetchOnce() {
+        suspend fun fetchOnce(): Boolean {
             val api = model.api
             if (api == null) {
-                val demo = demoRecord?.invoke(targetId)
-                if (demo != null) records[targetId] = demo
+                if (demoRecord != null) {
+                    val demo = demoRecord.invoke(targetId)
+                    if (demo != null) {
+                        records[targetId] = demo
+                        unavailable404 = false
+                    } else if (records[targetId] == null) {
+                        unavailable404 = true
+                    }
+                }
                 loading = false
-                return
+                return false
             }
-            try {
+            return try {
                 val res = api.subagentRecord(harness, sessionId, targetId)
                 if (res != null) {
                     val existing = records[targetId]
                     records[targetId] = mergeSubagentRecord(existing, res)
                     error = null
-                } else if (records[targetId] == null) {
-                    error = null
+                    unavailable404 = false
+                    true
+                } else {
+                    if (records[targetId] == null) unavailable404 = true
+                    false
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (records[targetId] == null) error = e.message ?: e.toString()
+                true
             } finally {
                 loading = false
             }
         }
-        fetchOnce()
-        while (model.api != null && (records[targetId]?.subagent?.isRunning == true || subagents.any { it.isRunning })) {
+        val canPoll = fetchOnce()
+        while (canPoll && model.api != null && !unavailable404 && (records[targetId]?.subagent?.isRunning == true || subagents.any { it.isRunning })) {
             delay(3_000)
             try {
                 onRefreshSubagents()
@@ -266,7 +303,7 @@ fun SubagentSheetOverlay(
                 throw e
             } catch (_: Exception) {
             }
-            fetchOnce()
+            if (!fetchOnce()) break
         }
     }
 
@@ -276,7 +313,7 @@ fun SubagentSheetOverlay(
         if (!current.record.more || loadingEarlier) return
         val targetId = activeId
         loadingEarlier = true
-        scope.launch {
+        coroutineScope.launch {
             try {
                 val earlier = api.subagentRecord(harness, sessionId, targetId, limit = 80, before = current.record.cursor)
                 if (earlier != null) {
@@ -499,6 +536,14 @@ fun SubagentSheetOverlay(
                                 BrailleSpinner(color = Theme.secondaryInk)
                             }
                         }
+                    } else if (unavailable404 && items.isEmpty() && error == null) {
+                        item(key = "unavailable-404") {
+                            Text(
+                                "Update Mac to v1.6.0+ to inspect subagent details",
+                                color = Theme.inkDim,
+                                style = if (classic) plain(13) else mono(12),
+                            )
+                        }
                     } else if (!loading && items.isEmpty() && error == null && effectiveSub?.isRunning != true) {
                         item(key = "empty") {
                             Text("No transcript recorded yet.", color = Theme.inkDim, style = plain(13))
@@ -514,7 +559,7 @@ fun SubagentSheetOverlay(
                             pictures = null,
                             isHistorical = true,
                             subagents = nestedChildren,
-                            onOpenSubagent = { childId -> activeId = childId },
+                            onOpenSubagent = { childId, _ -> activeId = childId },
                             defaultExpandWork = true,
                         )
                     }

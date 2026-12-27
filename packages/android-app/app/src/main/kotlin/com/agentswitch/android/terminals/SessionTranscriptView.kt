@@ -101,7 +101,7 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
     var menu by remember { mutableStateOf(false) }
     var anchor by remember { mutableStateOf<Rect?>(null) }
     var subagents by remember(session.id) { mutableStateOf<List<SubagentSummary>>(emptyList()) }
-    var openSubagentId by remember(session.id) { mutableStateOf<String?>(null) }
+    var openSubagent by remember(session.id) { mutableStateOf<SubagentOpenRequest?>(null) }
 
     suspend fun loadSubagents() {
         val api = model.api
@@ -207,12 +207,19 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
                             changes = if (hasChanges) ({ nav.present("changes") { ChangesSheet(session.harness, session.sessionId, item.id) } }) else null,
                             pictures = RecordPictureSource(session.harness, session.sessionId),
                             subagents = subagents,
-                            onOpenSubagent = { subId -> openSubagentId = subId },
+                            onOpenSubagent = { id, peerIds ->
+                                openSubagent = SubagentOpenRequest(id, SubagentDisplay.turnScope(id, peerIds, subagents))
+                            },
                         )
                     }
                     if (unmatchedTopSubagents.isNotEmpty()) {
                         item(key = "subagents-unmatched") {
-                            SubagentInlineList(unmatchedTopSubagents, onOpen = { subId -> openSubagentId = subId })
+                            SubagentInlineList(
+                                unmatchedTopSubagents,
+                                onOpen = { id ->
+                                    openSubagent = SubagentOpenRequest(id, SubagentDisplay.turnScope(id, listOf(id), subagents))
+                                },
+                            )
                         }
                     }
                 } else if (record.error == null) {
@@ -235,15 +242,16 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
                 }
             }
         }
-        val activeSheetId = openSubagentId
-        if (activeSheetId != null) {
+        val activeSheet = openSubagent
+        if (activeSheet != null) {
             SubagentSheetOverlay(
                 harness = session.harness,
                 sessionId = session.sessionId,
-                initialId = activeSheetId,
+                initialId = activeSheet.id,
+                scope = activeSheet.scope,
                 subagents = subagents,
                 onRefreshSubagents = { loadSubagents() },
-                onDismiss = { openSubagentId = null },
+                onDismiss = { openSubagent = null },
                 demoRecord = if (BuildConfig.DEBUG) ({ subId -> DemoData.subagentRecord(subId) }) else null,
             )
         }

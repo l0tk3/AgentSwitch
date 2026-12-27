@@ -154,7 +154,7 @@ fun RecordItemRow(
     retryBusy: Boolean = false,
     demoExpand: Boolean = false,
     subagents: List<SubagentSummary> = emptyList(),
-    onOpenSubagent: ((String) -> Unit)? = null,
+    onOpenSubagent: ((id: String, peerIds: List<String>) -> Unit)? = null,
     defaultExpandWork: Boolean = false,
 ) {
     Box(modifier) {
@@ -266,7 +266,7 @@ private fun WorkRow(
     changes: (() -> Unit)?,
     source: RecordPictureSource?,
     subagents: List<SubagentSummary>,
-    onOpenSubagent: ((String) -> Unit)?,
+    onOpenSubagent: ((id: String, peerIds: List<String>) -> Unit)?,
     defaultExpandWork: Boolean,
 ) {
     // The sample screen `simplestep` shows a step opened (the iPhone's `-uiDemoOpenTools`).
@@ -284,10 +284,11 @@ private fun WorkRow(
             }
         }
     }
+    val peerIds = remember(matchedSubagents) { matchedSubagents.map { it.id } }
     val onlyMatchedAgents = onOpenSubagent != null && steps.isNotEmpty() && matchedSubagents.isNotEmpty() &&
         steps.all { (_, step) -> step.kind == RecordStep.Kind.Agent && SubagentDisplay.matchStep(step, subagents) != null }
     if (onlyMatchedAgents) {
-        SubagentInlineList(matchedSubagents, onOpen = onOpenSubagent)
+        SubagentInlineList(matchedSubagents, onOpen = { id -> onOpenSubagent(id, peerIds) })
         return
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -316,12 +317,12 @@ private fun WorkRow(
             if (open || verbose) {
                 for ((index, step) in steps) {
                     val linked = if (onOpenSubagent != null && step.kind == RecordStep.Kind.Agent) SubagentDisplay.matchStep(step, subagents) else null
-                    StepRow(step, verbose, source, item.id, index, demoOpen, onOpenLinkedSubagent = linked?.let { sub -> { onOpenSubagent?.invoke(sub.id) } })
+                    StepRow(step, verbose, source, item.id, index, demoOpen, onOpenLinkedSubagent = linked?.let { sub -> { onOpenSubagent?.invoke(sub.id, peerIds) } })
                 }
             }
         }
         if (onOpenSubagent != null && matchedSubagents.isNotEmpty() && !(open || verbose)) {
-            SubagentInlineList(matchedSubagents, onOpen = onOpenSubagent)
+            SubagentInlineList(matchedSubagents, onOpen = { id -> onOpenSubagent(id, peerIds) })
         }
     }
 }

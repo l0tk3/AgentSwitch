@@ -26,6 +26,8 @@ data class SubagentSummary(
     val summary: String? = null,
     val model: String? = null,
     val activity: TerminalActivity? = null,
+    /** Same-turn parallel dispatch group id from daemon-5984 (null on older daemons). */
+    val batchId: String? = null,
 ) {
     sealed class Status {
         data object Running : Status()
@@ -96,6 +98,7 @@ internal object SubagentSummarySerializer : ObjectReader<SubagentSummary>("Subag
             summary = o.lenientString("summary")?.takeIf { it.isNotBlank() },
             model = o.lenientString("model")?.takeIf { it.isNotBlank() },
             activity = o.lenient("activity", TerminalActivity.serializer()),
+            batchId = o.lenientString("batchId")?.takeIf { it.isNotBlank() },
         )
     }
 }
@@ -170,6 +173,19 @@ internal object SubagentRecordSerializer : ObjectReader<SubagentRecord>("Subagen
         }
         return SubagentRecord(subagent = sub, record = record)
     }
+}
+
+/**
+ * How the Option A sub-agent viewer scopes its top-level tab bar (#5984):
+ * - [Running]: opened from the bottom "N subagents running" strip; pins the running ids active at open (so one
+ *   finishing while reading stays visible and never jumps away) and folds in newly started running sub-agents,
+ *   excluding older historical turns.
+ * - [Turn]: opened from a timeline sub-agent entry; shows only same-`RecordItem` `.agent` peers and same non-blank
+ *   `batchId` siblings (a solo sub-agent shows only itself, never earlier turns).
+ */
+sealed class SubagentSheetScope {
+    data class Running(val pinnedIds: List<String>) : SubagentSheetScope()
+    data class Turn(val peerIds: List<String>, val batchId: String? = null) : SubagentSheetScope()
 }
 
 /**
@@ -256,6 +272,51 @@ object SubagentDisplay {
         fun effectiveParent(s: SubagentSummary): String? = s.parentId?.takeIf { it in ids }
         val want = effectiveParent(target)
         return all.filter { effectiveParent(it) == want }
+    }
+
+    /** Builds a [SubagentSheetScope.Turn] when opening [targetId] from a `RecordItem`'s matched `.agent` peers. */
+    fun turnScope(targetId: String, itemPeerIds: List<String>, all: List<SubagentSummary>): SubagentSheetScope.Turn {
+        val peers = LinkedHashSet<String>(itemPeerIds.size + 1)
+        for (id in itemPeerIds) if (id.isNotBlank()) peers.add(id)
+        peers.add(targetId)
+        val batchId = all.firstOrNull { it.id == targetId }?.batchId?.takeIf { it.isNotBlank() }
+        return SubagentSheetScope.Turn(peerIds = peers.toList(), batchId = batchId)
+    }
+
+    /**
+     * Scoped tabs for the Option A sheet header (#5984):
+     * - When viewing a nested child (`parentId` points to another sub-agent in [all]), always shows that parent's
+     *   direct children alongside the breadcrumb.
+     * - At top level, narrows strictly to [scope] (`Running` pinned + live running, or `Turn` same-item + same
+     *   non-blank `batchId`), never leaking historical sub-agents from earlier turns.
+     */
+    fun scopedTabs(targetId: String, all: List<SubagentSummary>, scope: SubagentSheetScope): List<SubagentSummary> {
+        val target = all.firstOrNull { it.id == targetId } ?: return emptyList()
+        val ids = all.mapTo(HashSet()) { it.id }
+        fun effectiveParent(s: SubagentSummary): String? = s.parentId?.takeIf { it in ids }
+        val parent = effectiveParent(target)
+        if (parent != null) {
+            return all.filter { effectiveParent(it) == parent }
+        }
+        return when (scope) {
+            is SubagentSheetScope.Running -> {
+                val pinned = scope.pinnedIds.toHashSet()
+                all.filter { s -> effectiveParent(s) == null && (s.id == targetId || s.id in pinned || s.isRunning) }
+            }
+            is SubagentSheetScope.Turn -> {
+                val peers = scope.peerIds.toHashSet()
+                val batches = HashSet<String>()
+                scope.batchId?.takeIf { it.isNotBlank() }?.let { batches.add(it) }
+                for (s in all) {
+                    if (s.id == targetId || s.id in peers) {
+                        s.batchId?.takeIf { it.isNotBlank() }?.let { batches.add(it) }
+                    }
+                }
+                all.filter { s ->
+                    effectiveParent(s) == null && (s.id == targetId || s.id in peers || (s.batchId != null && s.batchId in batches))
+                }
+            }
+        }
     }
 
     /** Direct nested children of [parentId]. */
