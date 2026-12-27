@@ -1239,4 +1239,143 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       m.hostA.close();
     }
   });
+
+  // All #6093/#6094/#6096 regression cases: single-delete during slow attachment, default-unread opId persistence,
+  // delayed RPC after clear/unbind/session-swap, isolated attachment dir vs sync(all), failed attachment no host path leak,
+  // and Stop retry after dropped 200 reply.
+  it("passes all #6093/#6094/#6096 regression cases: single-delete rev recheck, durable unread opId, post-await RPC clear/unbind/session guards, isolated attachment dir, no raw host path on download failure, and Stop retry", async () => {
+    const barrier = () => {
+      let go!: () => void;
+      const wait = new Promise<void>((resolve) => { go = resolve; });
+      return { go, wait };
+    };
+    const lab = () => {
+      let now = 1800000000000;
+      const m = createMesh(undefined, { now: () => now });
+      const { id } = m.a.store.create({ name: "review6093" });
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "first" });
+      const enroll = () => m.hostA.seatRemoteMember(id, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null } });
+      const say = (text: string) => m.a.store.post(id, { from: "you", text: `@worker ${text}` });
+      const key = () => m.peerB.listBindings()[0]!.key;
+      const dispatch = () => { const b = m.peerB.listBindings()[0]!; return m.hostA.deliverSeatOnce(id, b.member, b.leaseEpoch); };
+      return { m, id, enroll, say, key, dispatch };
+    };
+
+    // 1. Slow attachment download + single-message delete + reconcile cannot deliver deleted batch
+    {
+      const { m, id, enroll, dispatch, key } = lab();
+      await enroll();
+      const file = m.a.store.putFile(id, "pending.txt", Buffer.from("pending"));
+      const item = m.a.store.post(id, { from: "you", text: "@worker deleted6093", files: [file.path] });
+      await dispatch();
+      const entered = barrier(), release = barrier();
+      const orig = m.transportB.bytes;
+      m.transportB.bytes = async (...a) => {
+        const result = await orig(...a);
+        if (a[2].includes("scope=attachment")) { entered.go(); await release.wait; }
+        return result;
+      };
+      const run = m.peerB.pumpInbox(key()); await entered.wait;
+      m.a.store.deleteMessage(id, item.seq); await m.peerB.reconcileAllHosts();
+      release.go(); await run; await m.peerB.pumpInbox(key());
+      expect(m.b.deliveredPrompts).toHaveLength(0);
+      m.hostA.close();
+    }
+
+    // 2. Default unread room_read reply loss + retry exhaustion + B restart replays opId instead of skipping page
+    {
+      const { m, enroll, say, key } = lab();
+      await enroll(); say("lostPage6093");
+      const orig = m.transportB.json;
+      m.transportB.json = async (...a) => {
+        const res = await orig(...a);
+        if (a[2].endsWith("/rpc") && res.status === 200) throw new Error("all replies lost");
+        return res;
+      };
+      expect((await m.peerB.callRpc(key(), "room_read", {})).ok).toBe(false);
+      m.transportB.json = orig; m.restartPeer(); say("newPage6093");
+      const first = await m.peerB.callRpc(key(), "room_read", {});
+      const second = await m.peerB.callRpc(key(), "room_read", {});
+      const both = [first.answer?.text, second.answer?.text].join("\n");
+      expect(both).toContain("lostPage6093");
+      expect(both).toContain("newPage6093");
+      m.hostA.close();
+    }
+
+    // 3. Delayed RPC reply after clear, unbind, or mid-flight session swap must NOT render stale content
+    for (const mode of ["clear", "unbind", "swap"] as const) {
+      const { m, id, enroll, say, key } = lab();
+      await enroll(); say("staleRead6093");
+      const entered = barrier(), release = barrier();
+      const orig = m.transportB.json;
+      m.transportB.json = async (...a) => {
+        const res = await orig(...a);
+        if (a[2].endsWith("/rpc")) { entered.go(); await release.wait; }
+        return res;
+      };
+      const run = m.peerB.callRpc(key(), "room_read", {}); await entered.wait;
+      if (mode === "clear") { m.a.store.clearMessages(id); await m.peerB.reconcileAllHosts(); }
+      else if (mode === "unbind") { await m.hostA.unseatRemote(id, "worker"); }
+      else { m.b.terminalAlive.set("one", { state: "idle", sessionId: "switched-mid-flight" }); }
+      release.go();
+      const resp = await run;
+      expect(resp.ok).toBe(false);
+      expect(resp.answer?.text ?? "").not.toContain("staleRead6093");
+      m.hostA.close();
+    }
+
+    // 4. Auto-pulled attachment lives outside `files/` so sync(all) never deletes it; unbind removes entire room mirror
+    {
+      const { m, id, enroll, dispatch, key } = lab();
+      await enroll();
+      const file = m.a.store.putFile(id, "picture.png", Buffer.from("attachment6093"));
+      m.a.store.post(id, { from: "you", text: "@worker review6093", files: [file.path] });
+      await dispatch(); await m.peerB.pumpInbox(key());
+      const path = /^Files:\s*(.+)$/m.exec(m.b.deliveredPrompts[0]!.text)![1]!.trim();
+      expect(path).not.toBe(file.path);
+      expect(readFileSync(path, "utf8")).toBe("attachment6093");
+      expect((await m.peerB.syncMirror(key(), "all")).failed).toBe(0);
+      expect(existsSync(path)).toBe(true);
+      await m.hostA.unseatRemote(id, "worker");
+      expect(existsSync(path)).toBe(false);
+      m.hostA.close();
+    }
+
+    // 5. Failed attachment auto-download never leaks Host A's raw absolute path as a local B Files path
+    {
+      const { m, id, enroll, dispatch, key } = lab();
+      await enroll();
+      const file = m.a.store.putFile(id, "picture.png", Buffer.from("attachment6093"));
+      m.a.store.post(id, { from: "you", text: "@worker review6093", files: [file.path] });
+      await dispatch();
+      m.transportB.bytes = async () => { throw new Error("offline"); };
+      await m.peerB.pumpInbox(key());
+      expect(m.b.deliveredPrompts).toHaveLength(1);
+      expect(m.b.deliveredPrompts[0]!.text).not.toContain(file.path);
+      expect(m.b.deliveredPrompts[0]!.text).toContain("picture.png");
+      m.hostA.close();
+    }
+
+    // 6. Stop retry after dropped 200 reply settles idempotently and clears durable pending queue
+    {
+      const { m, id, enroll, say, dispatch, key } = lab();
+      await enroll();
+      const item = say("stopRetry6096"); await dispatch(); await m.peerB.pumpInbox(key());
+      const orig = m.transportB.json;
+      let dropped = 0;
+      m.transportB.json = async (...a) => {
+        const res = await orig(...a);
+        if (a[2].endsWith("/turn-end") && dropped < 2) { dropped++; throw new Error("reply dropped"); }
+        return res;
+      };
+      await m.peerB.onTerminalTurnEnd("one");
+      expect(dropped).toBe(2);
+      // After restart, pending turn-end replays the exact same opId and cleanly clears queue!
+      m.restartPeer();
+      await m.peerB.reconcileAllHosts();
+      expect(m.a.store.get(id).receipts[String(item.seq)]?.worker).toBeUndefined();
+      expect(m.peerB.inboxOf(key())[0]?.phase).toBe("settled");
+      m.hostA.close();
+    }
+  });
 });
