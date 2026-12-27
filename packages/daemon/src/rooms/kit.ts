@@ -1030,12 +1030,17 @@ export class RoomKit {
     }
     const expects = args.expects === "none" || args.expects === "answer" ? args.expects : undefined;
     const task = int(args.task), topic = int(args.topic);
-    const message = this.o.store.post(room.id, { from: seat.handle, text, to, files, ...(replyTo === undefined ? {} : { replyTo }), ...(expects ? { expects } : {}), ...(task === undefined ? {} : { task }), ...(topic === undefined ? {} : { topic, alsoRoom: args.also_room === true }) });
+    const quiet = this.o.delivery.isQuiet(room);
+    const message = this.o.store.post(room.id, { from: seat.handle, text, to, files, ...(quiet ? { noAutoYou: true as const } : {}), ...(replyTo === undefined ? {} : { replyTo }), ...(expects ? { expects } : {}), ...(task === undefined ? {} : { task }), ...(topic === undefined ? {} : { topic, alsoRoom: args.also_room === true }) });
     this.o.changed?.(room.id);
     this.o.delivery.look();
     const now = this.o.store.get(room.id);
     const where = message.topic === undefined ? `"${room.name}"` : `topic #${message.topic} of "${room.name}"${message.alsoRoom ? " (and the room)" : ""}`;
-    if (!message.to.length) return `#${message.seq} written into ${where}. It is addressed to nobody, so nobody is woken; @name a member to send it to them.`;
+    if (!message.to.length) {
+      return quiet
+        ? `#${message.seq} posted in ${where} (quiet mode: user sees it in the room without @you; @name an agent if you need to wake one).`
+        : `#${message.seq} written into ${where}. It is addressed to nobody, so nobody is woken; @name a member to send it to them.`;
+    }
     const lines = message.to.map((handle) => {
       if (handle === YOU) return "@you: the user sees it in the room";
       const target = now.seats.find((s) => s.handle === handle);

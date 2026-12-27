@@ -480,11 +480,16 @@ describe("quiet mentions & multi-channel isolation (#5424)", () => {
       store.update(alpha.id, { quiet: true });
       store.post(alpha.id, { from: "you", text: "@dev alpha quiet" });
       const a1 = delivery.atTurnEnd("t1")!;
-      expect(a1).toContain('Channel "Alpha" quiet mode ON: still post normal updates via room_post');
+      expect(a1).toContain("Reply in the channel: use room_post (no @you needed)");
+      expect(a1).not.toContain("Reply to @you");
+      expect(a1).toContain('Channel "Alpha" quiet mode ON: still post normal replies and updates via room_post');
+      expect(a1).toContain("omit @you (even in direct replies) except for key decisions or blockers.");
+      expect(a1).not.toContain("except for direct replies");
       expect(store.get(alpha.id).seats.find((s) => s.handle === "dev")?.quietSeen).toBe(true);
 
       store.post(beta.id, { from: "you", text: "@dev beta normal" });
       const b1 = delivery.atTurnEnd("t1")!;
+      expect(b1).toContain("Reply to @you: use room_post (@ recipients)");
       expect(b1).toContain('Channel "Beta" quiet mode OFF:');
       expect(store.get(beta.id).seats.find((s) => s.handle === "dev")?.quietSeen).toBeUndefined();
 
@@ -512,6 +517,94 @@ describe("quiet mentions & multi-channel isolation (#5424)", () => {
       expect(reloadedDelivery.atTurnEnd("t1")!).toContain('Channel "Alpha" quiet mode ON:');
       reloadedStore.post(beta.id, { from: "you", text: "@dev beta explicit off" });
       expect(reloadedDelivery.atTurnEnd("t1")!).toContain('Channel "Beta" quiet mode OFF:');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("omits @you on direct replies, auto-relays, and /btw in quiet mode while preserving explicit @you and colleague replies (#6044)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "as-quiet-6044-"));
+    try {
+      const store = new RoomStore(home);
+      const room = store.create({ name: "cwork-ops" });
+      store.update(room.id, { quiet: true });
+      const states = new Map<string, SeatState>([["t1", "idle"], ["t2", "idle"]]);
+      const cardOf = (t: string) => ({ agent: "claude-code" as const, name: t === "t1" ? "ops" : "peer", cwd: "/w", model: null, profile: null, mode: "default", node: null });
+      const seat = (t: string): SeatLive | null => {
+        const state = states.get(t);
+        return state ? { state, card: cardOf(t) } : null;
+      };
+      const delivery = new RoomDelivery({ store, seat, aside: async () => ({ ok: true, answer: "流量日志配置检查中" }) });
+      const kit = new RoomKit({ store, seat, delivery });
+      store.seat(room.id, { terminal: "t1", was: cardOf("t1") });
+      store.seat(room.id, { terminal: "t2", was: cardOf("t2") });
+
+      // 1. User message in quiet mode -> direct reply with reply_to does NOT auto-add @you, and tool text reassures the model.
+      const u1 = store.post(room.id, { from: "you", text: "@ops 流量日志打开" });
+      const wakeUser = delivery.atTurnEnd("t1")!;
+      expect(wakeUser).toContain("Reply in the channel: use room_post (no @you needed)");
+      expect(wakeUser).toContain("omit @you (even in direct replies) except for key decisions or blockers.");
+      const r1 = await kit.call("t1", "room_post", { reply_to: u1.seq, text: "已打开，保留 30 天" });
+      expect(r1.text).toContain("quiet mode: user sees it in the room without @you");
+      const m1 = store.messages(room.id, { after: u1.seq })[0]!;
+      expect(m1.replyTo).toBe(u1.seq);
+      expect(m1.to).toEqual([]);
+      expect(store.unread(room.id).forYou).toBe(false);
+
+      // 2. Explicit @you in quiet mode (key decision / blocker) STILL reaches @you.
+      const r2 = await kit.call("t1", "room_post", { reply_to: u1.seq, text: "@you 需要确认是否允许重启线上" });
+      expect(r2.text).toContain("@you: the user sees it in the room");
+      const m2 = store.messages(room.id, { after: m1.seq })[0]!;
+      expect(m2.to).toEqual(["you"]);
+      expect(store.unread(room.id).forYou).toBe(true);
+
+      // 3. Follow-up ownAnswer replying to a post that had [you, peer] keeps peer and drops you in quiet mode.
+      const ownBase = store.post(room.id, { from: "ops", text: "@you @peer 需要决定方案" });
+      await kit.call("t1", "room_post", { reply_to: ownBase.seq, text: "补充一个日志细节" });
+      const ownFollow = store.messages(room.id, { after: ownBase.seq })[0]!;
+      expect(ownFollow.to).toEqual(["peer"]);
+
+      // 4. Colleague message in quiet mode still keeps (@ recipients) and reply_to auto-targets the colleague.
+      const c1 = store.post(room.id, { from: "peer", text: "@ops 帮我看一下配置" });
+      const wakePeer = delivery.atTurnEnd("t1")!;
+      expect(wakePeer).toContain("use room_post (@ recipients)");
+      await kit.call("t1", "room_post", { reply_to: c1.seq, text: "看完了，没问题" });
+      const cReply = store.messages(room.id, { after: c1.seq })[0]!;
+      expect(cReply.to).toEqual(["peer"]);
+
+      // 5. Auto-relayed turnSaid reply to @you omits @you in quiet mode; colleague expects:answer still targets colleague.
+      const u2 = store.post(room.id, { from: "you", text: "@ops 再确认一下端口" });
+      delivery.atTurnEnd("t1");
+      const relayedUser = delivery.turnSaid("t1", "端口是 8443");
+      expect(relayedUser?.replyTo).toBe(u2.seq);
+      expect(relayedUser?.to).toEqual([]);
+      const c2 = store.post(room.id, { from: "peer", text: "@ops 端口对吗", expects: "answer" });
+      delivery.atTurnEnd("t1");
+      const relayedPeer = delivery.turnSaid("t1", "对的");
+      expect(relayedPeer?.replyTo).toBe(c2.seq);
+      expect(relayedPeer?.to).toEqual(["peer"]);
+
+      // 5b. User message inside a topic in quiet mode also uses (no @you needed) and omits "Reply to @you".
+      const tTopic = store.post(room.id, { from: "you", text: "@ops 话题里跟一下", topic: u1.seq });
+      const wakeTopic = delivery.atTurnEnd("t1")!;
+      expect(wakeTopic).toContain(`Reply in the channel in topic #${u1.seq} (room_post { topic: ${u1.seq} }, no @you needed)`);
+      expect(wakeTopic).not.toContain("Reply to @you");
+      expect(tTopic.topic).toBe(u1.seq);
+
+      // 6. /btw quickAnswer in quiet mode posts aside without pinging @you.
+      states.set("t1", "busy");
+      const u3 = store.post(room.id, { from: "you", text: "@ops 进度如何", expects: "answer" });
+      await delivery.quickAnswer(room.id, u3.seq);
+      const asideMsg = store.messages(room.id, { after: u3.seq }).find((m) => m.aside);
+      expect(asideMsg?.replyTo).toBe(u3.seq);
+      expect(asideMsg?.to).toEqual([]);
+
+      // 7. Quiet mode OFF restores reply_to auto-targeting @you as before.
+      store.update(room.id, { quiet: false });
+      const u4 = store.post(room.id, { from: "you", text: "@ops 关闭勿扰测试" });
+      await kit.call("t1", "room_post", { reply_to: u4.seq, text: "收到" });
+      const m4 = store.messages(room.id, { after: u4.seq })[0]!;
+      expect(m4.to).toEqual(["you"]);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

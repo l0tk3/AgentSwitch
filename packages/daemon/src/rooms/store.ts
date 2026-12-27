@@ -1692,11 +1692,11 @@ export class RoomStore {
     return this.save({ ...room, notes: clean ? { text: clean, at: this.now(), by: seat.handle } : null });
   }
 
-  post(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly nobody?: true; readonly cid?: string }): Message {
+  post(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly nobody?: true; readonly noAutoYou?: true; readonly cid?: string }): Message {
     return this.postMessage(id, o);
   }
 
-  private postMessage(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly nobody?: true; readonly cid?: string }, internal?: { readonly allowInactive?: boolean }): Message {
+  private postMessage(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly nobody?: true; readonly noAutoYou?: true; readonly cid?: string }, internal?: { readonly allowInactive?: boolean }): Message {
     const room = this.get(id);
     const from = this.seatOf(room, o.from);
     if (!internal?.allowInactive && from.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
@@ -1741,8 +1741,9 @@ export class RoomStore {
     // Answering one's own message (user #554: 我回复我自己的消息，管理员应该也能看到才对) goes on to those the first
     // one was for; the user's, to the room's admins as well.
     const ownAnswer = answered !== undefined && answered.seq === o.replyTo && answered.from === from.handle && named.length === 0;
-    if (ownAnswer) named.push(...answered.to.filter((h) => h !== from.handle));
-    else if (answered && answered.seq === o.replyTo && named.length === 0) named.push(answered.from);
+    const skipAutoYou = o.noAutoYou === true && from.kind === "session";
+    if (ownAnswer) named.push(...answered.to.filter((h) => h !== from.handle && (!skipAutoYou || h !== YOU)));
+    else if (answered && answered.seq === o.replyTo && named.length === 0 && (!skipAutoYou || answered.from !== YOU)) named.push(answered.from);
     const here = room.seats.filter((s) => s.left === undefined && s.handle !== from.handle);
     const mine = this.userHandle();
     for (let i = 0; i < named.length; i++) named[i] = mine && named[i] === mine && !room.seats.some((s) => s.handle === mine) && room.renames[mine] === undefined ? YOU : handleIn(room, named[i]!);

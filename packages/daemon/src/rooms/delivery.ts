@@ -234,8 +234,9 @@ export class RoomDelivery {
     const space = MAX_SESSION_TEXT - [...tail].length - [...head].length - 1;
     const body = [...answer];
     const text = head + body.slice(0, space).join("") + (body.length > space ? "…" : "") + tail;
+    const quietRoom = this.isQuiet(room);
     this.o.store.post(room.id, {
-      from: seat.handle, to: [YOU], ...(gone ? {} : { replyTo: message.seq }), expects: "none", aside: true, text,
+      from: seat.handle, to: quietRoom ? [] : [YOU], ...(quietRoom ? { noAutoYou: true as const } : {}), ...(gone ? {} : { replyTo: message.seq }), expects: "none", aside: true, text,
       ...(message.task === undefined ? {} : { task: message.task }),
     });
   }
@@ -390,13 +391,15 @@ export class RoomDelivery {
         files.push(file);
         body = `${chars.slice(0, RELAY_HEAD).join("").trimEnd()}…`;
       }
-      return this.o.store.post(room.id, { from: given.seat, text: body, to: [m.from], ...(gone ? {} : { replyTo: m.seq, ...(m.topic === undefined ? {} : { topic: m.topic }) }), ...(files.length ? { files } : {}), relayed: true });
+      const quietRoom = this.isQuiet(room);
+      return this.o.store.post(room.id, { from: given.seat, text: body, to: quietRoom && m.from === YOU ? [] : [m.from], ...(quietRoom ? { noAutoYou: true as const } : {}), ...(gone ? {} : { replyTo: m.seq, ...(m.topic === undefined ? {} : { topic: m.topic }) }), ...(files.length ? { files } : {}), relayed: true });
     } catch {
       return null;
     }
   }
 
-  private isQuiet(room: Room): boolean {
+  /** Whether quiet mode (Reduce Interruptions) is currently active for `room`. */
+  isQuiet(room: Room): boolean {
     return room.quiet ?? this.o.quietMentions?.() ?? false;
   }
 
@@ -479,29 +482,32 @@ export class RoomDelivery {
       ? "No other unread."
       : [forMe ? `${forMe} more unread for you${earlier.length ? " (listed above)" : ""}: room_read${where}.` : "",
          others ? `${others} other unread (room_read to catch up if needed).` : ""].filter(Boolean).join(" ");
-    // Reply & topic routing merged cleanly without repeating the topic rule (#5424, #5711, #5719, #5820, #5834).
+    // Reply & topic routing merged cleanly without repeating the topic rule (#5424, #5711, #5719, #5820, #5834, #6044).
     const topic = last.message.topic;
+    const quietNow = this.isQuiet(last.room);
+    const otherQuiet = !quietNow && this.o.store.roomsOf(terminal).some((x) => x.room.id !== last.room.id && (this.isQuiet(x.room) || x.seat.quietSeen === true));
     const progress = "For longer multi-step tasks, post a 1-line plan/ack via room_post before diving in, then report concisely when done; for quick lookups, reply directly once.";
     const routing = last.message.expects === "none"
       ? (topic === undefined
         ? "FYI update; reply via room_post if you have an addition, blocker, or next step (otherwise stay quiet; channel cannot see your terminal)."
         : `FYI update in topic #${topic}; reply via room_post { topic: ${topic} } if you have an addition, blocker, or next step (otherwise stay quiet). Earlier: room_read { topic: ${topic} }.`)
       : (() => {
+        const omitYou = quietNow && last.message.from === YOU;
         const prefix = last.message.expects === "answer"
           ? "Reply expected"
           : last.message.from === YOU
-            ? "Reply to @you"
+            ? (quietNow ? "Reply in the channel" : "Reply to @you")
             : "Respond if you can help, align, or chime in";
+        const addr = omitYou ? "no @you needed" : "@ recipients";
         return topic === undefined
-          ? `${prefix}: use room_post (@ recipients), not the terminal (the channel cannot see your terminal). ${progress}`
-          : `${prefix} in topic #${topic} (room_post { topic: ${topic} }, @ recipients), not main channel or terminal; keep follow-ups there. ${progress} Earlier: room_read { topic: ${topic} }.`;
+          ? `${prefix}: use room_post (${addr}), not the terminal (the channel cannot see your terminal). ${progress}`
+          : `${prefix} in topic #${topic} (room_post { topic: ${topic} }, ${addr}), not main channel or terminal; keep follow-ups there. ${progress} Earlier: room_read { topic: ${topic} }.`;
       })();
-    // Channel-scoped quiet mode (#5424, #5820): always names the channel, and emits an explicit OFF reset if this seat
-    // saw quiet ON here previously or sits in another quiet channel so models never confuse rules across channels.
-    const quietNow = this.isQuiet(last.room);
-    const otherQuiet = !quietNow && this.o.store.roomsOf(terminal).some((x) => x.room.id !== last.room.id && (this.isQuiet(x.room) || x.seat.quietSeen === true));
+    // Channel-scoped quiet mode (#5424, #5820, #6044): always names the channel, and emits an explicit OFF reset if
+    // this seat saw quiet ON here previously or sits in another quiet channel so models never confuse rules across
+    // channels. Omit @you even in direct replies to @you; reserve @you for key decisions or blockers.
     const quiet = quietNow
-      ? ` Channel "${last.room.name}" quiet mode ON: still post normal updates via room_post (the user can read them anytime), just omit @you except for direct replies to @you, key decisions, or blockers.`
+      ? ` Channel "${last.room.name}" quiet mode ON: still post normal replies and updates via room_post (the user can read them anytime), just omit @you (even in direct replies) except for key decisions or blockers.`
       : (last.seat.quietSeen === true || otherQuiet)
         ? ` Channel "${last.room.name}" quiet mode OFF: @you normally when replying or reporting to the user.`
         : "";
