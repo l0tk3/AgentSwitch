@@ -27,7 +27,7 @@ import { filesRoot, RoomStore } from "./rooms/store.js";
 import { RoomDelivery } from "./rooms/delivery.js";
 import { closeSeat, RoomKit } from "./rooms/kit.js";
 import type { SeatLookup } from "./rooms/state.js";
-import { runningOf, seatLive, sessionOf as seatSessionOf, wasOf as seatWasOf } from "./api/rooms.js";
+import { runningOf, seatLive, sessionOf as seatSessionOf, trustYes, wasOf as seatWasOf } from "./api/rooms.js";
 import { recordSiblings, SeatRewind } from "./api/roomRewind.js";
 import { follow } from "./rooms/follow.js";
 import { RoomPolicy } from "./rooms/policy.js";
@@ -824,6 +824,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     changed: () => { roomDelivery.look(); modelGate?.changed(); },
   });
   federationHost = fedHost;
+  let apiDepsRef: ApiDeps | null = null;
   const fedPeer = new FederationPeer({
     home: cfg.home,
     book: nodes.book,
@@ -833,8 +834,33 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     terminalInfo: (id) => {
       const t = terminalHost?.get(id);
       if (!t) return null;
-      return { state: seatLive(t, roomDelivery.waiterState(id))?.state ?? "exited", sessionId: t.agentSessionId ?? null };
+      const live = seatLive(t, roomDelivery.waiterState(id));
+      const turn = terminalHost?.lastTurn?.(id) ?? null;
+      const failed = t.status !== "working" && t.status !== "exited" && turn && !turn.ok && !turn.retrying && turn.at >= t.statusSince - 5_000
+        ? { at: turn.at, line: turn.line.slice(0, 300), session: turn.session ?? null }
+        : null;
+      const asks = t.choices && !t.choices.own && t.status !== "exited"
+        ? { title: t.choices.title, options: t.choices.options.map((o) => o.label), selected: t.choices.selected, trust: trustYes(t) !== null }
+        : null;
+      return {
+        state: live?.state ?? "exited",
+        sessionId: t.agentSessionId ?? null,
+        compacting: t.status === "working" && t.activity?.tool === "Compact",
+        failed,
+        retrying: t.retry ?? null,
+        asks,
+        sayBlocked: live?.sayBlocked ?? null,
+        card: live?.card ?? null,
+      };
     },
+    activeOwnerOf: (id) => roomDelivery.turnOwnerOf(id),
+    onHandoff: (id, bindingKey) => roomDelivery.markRemoteTurn(id, bindingKey),
+    terminalScreen: (id) => {
+      const t = terminalHost?.get(id);
+      if (!t || !terminalHost) return null;
+      return { ...terminalHost.screen(id), status: t.status };
+    },
+    terminalBrowser: (id) => (apiDepsRef ? terminalBrowserTabs(apiDepsRef, id) : null),
     handoffToTerminal: async (id, text, mode) => {
       if (!terminalHost) return false;
       if (mode === "poke") return (await terminalHost.poke(id, text)).given;
@@ -847,15 +873,28 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     fedTicks++;
     fedHost.scheduleAll();
     for (const b of fedPeer.listBindings()) void fedPeer.pumpInbox(b.key);
-    if (fedTicks % 6 === 1) void fedPeer.reconcileAllHosts();
+    if (fedPeer.hasActiveBindings() || fedTicks % 6 === 1) void fedPeer.reconcileAllHosts();
   }, 5_000);
   roomFedTick.unref();
   const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
+  apiDepsRef = apiDeps;
   const api = createApp(apiDeps);
   // What is pushed: this node's own card and notifications, as a paired phone's GET /live has them.
   const pusher = new Pusher({
     settings: pushSettings, targets: pushTargets, rooms, mac: () => nodesMade?.self().fingerprint ?? null,
-    snapshot: () => liveSnapshot(terminalHost ?? undefined, Date.now(), rooms, (t) => roomDelivery.turnByRoom(t), (t, room) => roomDelivery.workingFor(t, room), (t) => roomDelivery.turnRoomOf(t)),
+    snapshot: () => liveSnapshot(
+      terminalHost ?? undefined,
+      Date.now(),
+      rooms,
+      (t) => roomDelivery.turnByRoom(t),
+      (t, room) => roomDelivery.workingFor(t, room),
+      (t) => roomDelivery.turnRoomOf(t),
+      (_roomId, s) => {
+        if (!s.remote) return false;
+        const live = fedHost.remoteLive(s as import("./rooms/store.js").Seat & { readonly remote: NonNullable<import("./rooms/store.js").Seat["remote"]> });
+        return live.state === "busy" && !live.elsewhere;
+      },
+    ),
   });
   pusher.start();
   // The Kit's organizing tools ask this API itself, as this Mac's own screens would.

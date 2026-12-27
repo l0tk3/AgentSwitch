@@ -232,6 +232,8 @@ export type StageItem = {
   readonly title: string;
   readonly handle?: string;
   readonly terminal?: string;
+  /** Paired peer node id when staging a cross-node remote seat's terminal or browser tab (#6229). */
+  readonly nodeId?: string;
   /** A tab's browser: a profile's own by its key; null the shared one. */
   readonly browser?: string | null;
   readonly tab?: string;
@@ -1380,12 +1382,65 @@ export class RoomStore {
     return next;
   }
 
+  /** Atomically rebinds an active remote seat to a new terminal on the SAME paired peer (e.g. after `Continue As`
+   *  switches profiles on the peer; #6229): bumps `leaseEpoch`, cancels prior-lease pending deliveries, carries custom
+   *  avatar & terminal stage entries, and resets in-flight `delivered`/`ended` receipts to `sent`. */
+  rebindRemote(id: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas }): { readonly seat: Seat & { readonly remote: SeatRemote }; readonly prevTerminal: string; readonly prevLeaseEpoch: number } {
+    const room = this.get(id);
+    const seat = this.seatOf(room, handle);
+    if (seat.kind === "user" || !seat.remote) throw new RoomError(400, "不是远端节点成员");
+    if (seat.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
+    if (room.seats.some((s) => s !== seat && s.left === undefined && s.remote?.peerFingerprint === seat.remote!.peerFingerprint && s.remote?.terminal === o.terminal)) {
+      throw new RoomError(409, "这个远端会话已经在房间里了");
+    }
+    const prevTerminal = seat.remote.terminal;
+    const prevLeaseEpoch = seat.remote.leaseEpoch;
+    const nextRemote: SeatRemote = { ...seat.remote, terminal: o.terminal, leaseEpoch: prevLeaseEpoch + 1 };
+    if (prevTerminal !== o.terminal) {
+      const oldAvatar = this.db.avatar(`r:${seat.remote.peerFingerprint}:${prevTerminal}`);
+      if (oldAvatar && !this.db.avatar(`r:${seat.remote.peerFingerprint}:${o.terminal}`)) {
+        this.db.putAvatar(`r:${seat.remote.peerFingerprint}:${o.terminal}`, oldAvatar);
+      }
+    }
+    const now = this.now();
+    const nextSeat: Seat & { readonly remote: SeatRemote } = { ...seat, remote: nextRemote, was: o.was, lastActiveAt: now };
+    const receipts: Record<string, Record<string, Receipt>> = {};
+    for (const [seq, of] of Object.entries(room.receipts)) {
+      receipts[seq] = of[seat.handle] === "delivered" || of[seat.handle] === "ended" ? { ...of, [seat.handle]: "sent" } : of;
+    }
+    const nextStage = room.stage?.map((st) => (st.kind === "terminal" && st.handle === seat.handle && st.terminal === prevTerminal ? { ...st, terminal: o.terminal } : st));
+    this.txRoom(id, () => {
+      this.db.cancelFederationDeliveriesForSeat(id, seat.member, prevLeaseEpoch, now);
+      this.save({
+        ...room,
+        seats: room.seats.map((s) => (s === seat ? nextSeat : s)),
+        receipts,
+        ...(nextStage ? { stage: nextStage } : {}),
+      });
+    });
+    return { seat: nextSeat, prevTerminal, prevLeaseEpoch };
+  }
+
+  /** Updates persisted `was` metadata on an active remote seat (e.g. after model/profile sync; #6229). */
+  rememberRemote(id: string, handle: string, patch: Partial<SeatWas>): void {
+    const room = this.all().get(id);
+    const seat = room?.seats.find((s) => s.handle === handle && s.left === undefined && s.remote);
+    if (!room || !seat || !seat.was) return;
+    const nextWas: SeatWas = { ...seat.was, ...patch };
+    if (JSON.stringify(seat.was) === JSON.stringify(nextWas)) return;
+    this.save({ ...room, seats: room.seats.map((s) => (s === seat ? { ...s, was: nextWas } : s)) });
+  }
+
   /** Something put up on the stage (user #368): one already there (the same tab, terminal or file) is replaced and
    *  comes last; the oldest goes when there are more than `MAX_STAGE`. `by`: the user, or a member of the room. */
   stagePut(id: string, by: string, item: Omit<StageItem, "id" | "by" | "at">): StageItem {
     const room = this.get(id);
     if (by !== YOU) this.member(room, by);
-    const same = (s: StageItem): boolean => s.kind === item.kind && (item.kind === "tab" ? s.tab === item.tab && s.browser === item.browser : item.kind === "terminal" ? s.terminal === item.terminal : s.path === item.path);
+    const same = (s: StageItem): boolean => s.kind === item.kind && (
+      item.kind === "tab" ? s.tab === item.tab && s.browser === item.browser && (s.nodeId ?? null) === (item.nodeId ?? null)
+        : item.kind === "terminal" ? s.terminal === item.terminal && (s.nodeId ?? null) === (item.nodeId ?? null)
+        : s.path === item.path
+    );
     const put: StageItem = { ...item, id: randomBytes(4).toString("hex"), by, at: this.now(), title: clean(item.title, MAX_TITLE) || item.kind };
     const kept = (room.stage ?? []).filter((s) => !same(s));
     this.save({ ...room, stage: [...kept, put].slice(-MAX_STAGE) });
@@ -2553,7 +2608,7 @@ export function roomFrom(v: unknown): Room | null {
   const stage = (Array.isArray(o.stage) ? o.stage : []).flatMap((v): StageItem[] => {
     const s = v as Record<string, unknown> | null;
     if (!s || typeof s !== "object" || !str(s.id) || (s.kind !== "tab" && s.kind !== "terminal" && s.kind !== "file") || !str(s.by) || !num(s.at)) return [];
-    return [{ id: s.id, kind: s.kind, by: s.by, at: s.at, title: str(s.title) ? s.title : "", ...(str(s.handle) ? { handle: s.handle } : {}), ...(str(s.terminal) ? { terminal: s.terminal } : {}),
+    return [{ id: s.id, kind: s.kind, by: s.by, at: s.at, title: str(s.title) ? s.title : "", ...(str(s.handle) ? { handle: s.handle } : {}), ...(str(s.terminal) ? { terminal: s.terminal } : {}), ...(str(s.nodeId) ? { nodeId: s.nodeId } : {}),
       ...(s.browser === null || str(s.browser) ? { browser: s.browser as string | null } : {}), ...(str(s.tab) ? { tab: s.tab } : {}), ...(str(s.url) ? { url: s.url } : {}), ...(str(s.path) ? { path: s.path } : {}) }];
   });
   return {

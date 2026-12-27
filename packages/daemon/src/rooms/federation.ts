@@ -28,7 +28,7 @@ import { FEDERATION_STATE_DIR, isRoomAttachmentDenied, type ProtectedPaths } fro
 import type { FederationDeliveryPhase, FederationDeliveryRow } from "./db.js";
 import type { RoomDelivery } from "./delivery.js";
 import type { KitAnswer, RoomKit } from "./kit.js";
-import type { SeatLive } from "./state.js";
+import type { SeatCard, SeatLive } from "./state.js";
 import { MAX_FILES, MAX_PUT, RECORD_DIR, RoomError, type Room, type RoomStore, type Seat, type SeatRemote, type SeatWas } from "./store.js";
 
 /** Narrow structural view of a paired peer (`nodes/book.ts` `Peer`), keeping `rooms/` a clean leaf layer (`tests/layers.test.ts`). */
@@ -192,12 +192,87 @@ export type ManifestResponse = {
   readonly entries: readonly ManifestEntry[];
 };
 
-export type RemoteSeatLiveCacheEntry = {
+export type RemoteSeatAsk = {
+  readonly title: string;
+  readonly options: readonly string[];
+  readonly selected: number;
+  readonly trust: boolean;
+};
+
+export type RemoteSeatFailed = {
+  readonly at: number;
+  readonly line: string;
+  readonly session: string | null;
+};
+
+export type RemoteSeatRetrying = {
+  readonly text: string;
+  readonly retryAt: number | null;
+  readonly attempt: string | null;
+};
+
+export type RemoteSeatLiveDetail = {
   readonly state: SeatLive["state"];
+  readonly elsewhere?: boolean;
+  readonly compacting?: boolean;
+  readonly failed?: RemoteSeatFailed | null;
+  readonly retrying?: RemoteSeatRetrying | null;
+  readonly asks?: RemoteSeatAsk | null;
+  readonly sayBlocked?: string | null;
+  readonly card?: SeatCard | null;
+};
+
+export type RemoteSeatLiveCacheEntry = RemoteSeatLiveDetail & {
   readonly updatedAt: number;
   readonly uncertainDeliveryId?: string;
   readonly hbSeq?: number;
 };
+
+function parseRemoteAsk(v: unknown): RemoteSeatAsk | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.title !== "string" || !Array.isArray(o.options)) return null;
+  const options = o.options.filter((x): x is string => typeof x === "string").slice(0, 60).map((x) => x.slice(0, 300));
+  const selected = typeof o.selected === "number" && Number.isInteger(o.selected) && o.selected >= 0 ? o.selected : 0;
+  return { title: o.title.slice(0, 300), options, selected, trust: o.trust === true };
+}
+
+function parseRemoteFailed(v: unknown): RemoteSeatFailed | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.at !== "number" || !Number.isFinite(o.at) || typeof o.line !== "string") return null;
+  return { at: o.at, line: o.line.slice(0, 300), session: typeof o.session === "string" ? o.session.slice(0, 200) : null };
+}
+
+function parseRemoteRetrying(v: unknown): RemoteSeatRetrying | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.text !== "string") return null;
+  return {
+    text: o.text.slice(0, 300),
+    retryAt: typeof o.retryAt === "number" && Number.isFinite(o.retryAt) ? o.retryAt : null,
+    attempt: typeof o.attempt === "string" ? o.attempt.slice(0, 60) : null,
+  };
+}
+
+function parseRemoteCard(v: unknown, nodeName: string): SeatCard | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.agent !== "string" || typeof o.name !== "string" || typeof o.cwd !== "string") return null;
+  return {
+    agent: o.agent.slice(0, 40),
+    name: o.name.slice(0, 200),
+    cwd: o.cwd.slice(0, 4096),
+    model: typeof o.model === "string" ? o.model.slice(0, 200) : null,
+    profile: typeof o.profile === "string" ? o.profile.slice(0, 120) : null,
+    ...(typeof o.color === "string" ? { color: o.color.slice(0, 40) } : {}),
+    mode: typeof o.mode === "string" ? o.mode.slice(0, 60) : null,
+    node: nodeName,
+    ...(typeof o.effort === "string" ? { effort: o.effort.slice(0, 40) } : o.effort === null ? { effort: null } : {}),
+    ...(typeof o.profileId === "string" ? { profileId: o.profileId.slice(0, 64) } : o.profileId === null ? { profileId: null } : {}),
+    ...(o.sets === true ? { sets: true } : {}),
+  };
+}
 
 // ============================================================================
 // HOST NODE (A): owns room truth, frozen batches, atomic RPCs, manifest/blobs
@@ -261,21 +336,118 @@ export class FederationHost {
     return { room, seat: seat as Seat & { readonly remote: SeatRemote } };
   }
 
-  /** Returns cached live state for a remote seat (100% synchronous for RoomView / UI). */
-  remoteLiveState(seat: Seat & { readonly remote: SeatRemote }): SeatLive["state"] {
+  /** Returns full cached live detail for a remote seat (100% synchronous for RoomView / UI; #6229). */
+  remoteLive(seat: Seat & { readonly remote: SeatRemote }): RemoteSeatLiveCacheEntry {
     const key = this.seatKey("", seat.member, seat.remote.leaseEpoch);
     const entry = this.liveCache.get(key);
-    if (!entry || this.now() - entry.updatedAt > REMOTE_STATE_TTL_MS) return "offline";
-    return entry.state;
+    if (!entry || this.now() - entry.updatedAt > REMOTE_STATE_TTL_MS) return { state: "offline", updatedAt: 0 };
+    return entry;
+  }
+
+  /** Returns cached live state for a remote seat (100% synchronous for RoomView / UI). */
+  remoteLiveState(seat: Seat & { readonly remote: SeatRemote }): SeatLive["state"] {
+    return this.remoteLive(seat).state;
+  }
+
+  /** Immediately updates cached card metadata (e.g. after remote model/effort switch) and persists `was` changes (#6229). */
+  patchRemoteCard(roomId: string, seat: Seat & { readonly remote: SeatRemote }, patch: Partial<SeatCard>): void {
+    const key = this.seatKey("", seat.member, seat.remote.leaseEpoch);
+    const prev = this.liveCache.get(key);
+    const baseCard: SeatCard | null = prev?.card ?? (seat.was ? { ...seat.was, mode: null, node: seat.remote.nodeName } : null);
+    const nextCard: SeatCard | null = baseCard ? { ...baseCard, ...patch, node: seat.remote.nodeName } : null;
+    if (prev && nextCard) {
+      this.liveCache.set(key, { ...prev, card: nextCard, updatedAt: this.now() });
+    }
+    const wasPatch: Partial<SeatWas> = {};
+    if (patch.model !== undefined) (wasPatch as { model?: string | null }).model = patch.model;
+    if (patch.name !== undefined) (wasPatch as { name?: string }).name = patch.name;
+    if (patch.profile !== undefined) (wasPatch as { profile?: string | null }).profile = patch.profile;
+    if (patch.color !== undefined) (wasPatch as { color?: string }).color = patch.color;
+    if (Object.keys(wasPatch).length > 0) this.o.store.rememberRemote(roomId, seat.handle, wasPatch);
+  }
+
+  /** Resolves an active remote seat and its mutually-paired peer for Host A room-scoped proxy routes (#6229). */
+  peerForRemoteSeat(roomId: string, handle: string): { readonly room: Room; readonly seat: Seat & { readonly remote: SeatRemote }; readonly peer: Peer } {
+    const room = this.o.store.get(roomId);
+    const cleanHandle = handle.replace(/^@/, "").toLowerCase();
+    const seat = room.seats.find((s) => s.handle === cleanHandle && s.left === undefined);
+    if (!seat || seat.kind !== "session") throw new RoomError(404, `房间里没有 @${cleanHandle}`);
+    if (!seat.remote) throw new RoomError(400, `@${cleanHandle} 不是远端节点成员`);
+    const peer = this.o.book.byFingerprint(seat.remote.peerFingerprint);
+    if (!peer || !peer.inbound) throw new RoomError(503, `节点「${seat.remote.nodeName}」当前未双向配对`);
+    return { room, seat: seat as Seat & { readonly remote: SeatRemote }, peer };
+  }
+
+  /** Rebinds an active remote seat (and any sibling remote seats on Host A sharing the same peer+terminal) to a new
+   *  terminal after `Continue As` switches profiles on the peer, bumping `leaseEpoch` and re-binding on Peer B (#6229). */
+  async rebindRemoteSeat(roomId: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas }): Promise<Seat & { readonly remote: SeatRemote }> {
+    const { seat: orig, peer } = this.peerForRemoteSeat(roomId, handle);
+    const prevTerminal = orig.remote.terminal;
+    const targets: { readonly roomId: string; readonly handle: string }[] = [{ roomId, handle: orig.handle }];
+    for (const { room: other, seat: s } of this.o.store.remoteSeats()) {
+      if (other.id === roomId && s.handle === orig.handle) continue;
+      if (safeEqual(s.remote.peerFingerprint, orig.remote.peerFingerprint) && s.remote.terminal === prevTerminal) {
+        targets.push({ roomId: other.id, handle: s.handle });
+      }
+    }
+    const self = this.o.selfInfo();
+    let primary: (Seat & { readonly remote: SeatRemote }) | null = null;
+    for (const target of targets) {
+      const isPrimary = target.roomId === roomId && target.handle === orig.handle;
+      let bound: ReturnType<RoomStore["rebindRemote"]>;
+      try {
+        bound = this.o.store.rebindRemote(target.roomId, target.handle, o);
+      } catch (err) {
+        if (isPrimary) throw err;
+        continue;
+      }
+      this.liveCache.delete(this.seatKey("", bound.seat.member, bound.prevLeaseEpoch));
+      if (isPrimary) primary = bound.seat;
+      const room = this.o.store.get(target.roomId);
+      const bindPayload = {
+        roomId: room.id,
+        roomName: room.name,
+        member: bound.seat.member,
+        handle: bound.seat.handle,
+        leaseEpoch: bound.seat.remote.leaseEpoch,
+        terminal: bound.seat.remote.terminal,
+        hostName: self.name,
+        hostFingerprint: self.fingerprint,
+        contentRev: room.contentRev ?? 0,
+      };
+      try {
+        const res = await this.o.transport.json(peer, "POST", "/rooms/federation/bind", bindPayload, 10_000);
+        if (res.status === 200 && res.body.ok === true && res.body.leaseEpoch === bound.seat.remote.leaseEpoch) {
+          const bindHbSeq = typeof res.body.hbSeq === "number" && Number.isSafeInteger(res.body.hbSeq) && res.body.hbSeq > 0 ? res.body.hbSeq : 0;
+          const prevHb = this.lastHbSeq.get(peer.fingerprint) ?? 0;
+          if (bindHbSeq > prevHb) this.lastHbSeq.set(peer.fingerprint, bindHbSeq);
+          this.noteRemoteState(peer, bound.seat.member, bound.seat.remote.leaseEpoch, "idle", undefined, bindHbSeq || undefined);
+        }
+      } catch {
+        // Peer B reconcile will converge if transient network hiccup occurs; new terminal is already live on Peer B.
+      }
+      this.o.changed?.(target.roomId);
+    }
+    return primary!;
   }
 
   /** Records live state reported by peer B (e.g. via heartbeat or RPC piggyback) and wakes delivery if idle. */
-  noteRemoteState(peer: Peer, member: string, leaseEpoch: number, state: SeatLive["state"], uncertainDeliveryId?: string, hbSeq?: number): void {
+  noteRemoteState(peer: Peer, member: string, leaseEpoch: number, state: SeatLive["state"], uncertainDeliveryId?: string, hbSeq?: number, extra?: Partial<RemoteSeatLiveDetail>): void {
     this.resetBackoff(peer.fingerprint);
     const key = this.seatKey("", member, leaseEpoch);
     const prev = this.liveCache.get(key);
     const nextHb = hbSeq !== undefined && hbSeq > 0 ? Math.max(prev?.hbSeq ?? 0, hbSeq) : prev?.hbSeq;
     this.liveCache.set(key, {
+      ...(prev ? {
+        ...(prev.elsewhere !== undefined ? { elsewhere: prev.elsewhere } : {}),
+        ...(prev.compacting !== undefined ? { compacting: prev.compacting } : {}),
+        ...(prev.failed !== undefined ? { failed: prev.failed } : {}),
+        ...(prev.retrying !== undefined ? { retrying: prev.retrying } : {}),
+        ...(prev.asks !== undefined ? { asks: prev.asks } : {}),
+        ...(prev.sayBlocked !== undefined ? { sayBlocked: prev.sayBlocked } : {}),
+        ...(prev.card !== undefined ? { card: prev.card } : {}),
+      } : {}),
+      ...(extra ?? {}),
       state,
       updatedAt: this.now(),
       ...(uncertainDeliveryId ? { uncertainDeliveryId } : {}),
@@ -618,15 +790,40 @@ export class FederationHost {
     const deliveryId = typeof body.deliveryId === "string" ? body.deliveryId : "";
     const phase = body.phase === "handed" || body.phase === "uncertain" ? body.phase : null;
     if (!roomId || !member || leaseEpoch < 1 || !deliveryId || !phase) return { status: 400, body: { ok: false, error: "invalid_delivery_state" } };
+    let activeSeat: Seat & { readonly remote: SeatRemote };
     try {
-      this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+      ({ seat: activeSeat } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer));
     } catch (err) {
       const code = errorStatus(err);
       return { status: code, body: { ok: false, error: (err as Error).message } };
     }
     const effective = this.applyMonotonicDeliveryPhase(roomId, member, leaseEpoch, deliveryId, phase);
-    if (phase === "uncertain") this.noteRemoteState(peer, member, leaseEpoch, "idle", deliveryId);
-    else this.resetBackoff(peer.fingerprint);
+    if (phase === "uncertain") {
+      this.noteRemoteState(peer, member, leaseEpoch, "idle", deliveryId);
+    } else {
+      // Immediately reflect busy in THIS room (`elsewhere: false`) and mark sibling rooms sharing the same remote
+      // terminal as `elsewhere: true` so multi-room UI never lags 30s waiting for reconcile (#6229)!
+      this.noteRemoteState(peer, member, leaseEpoch, "busy", undefined, undefined, { elsewhere: false, failed: null });
+      const siblingRooms = new Set<string>();
+      for (const { room: other, seat: sibling } of this.o.store.remoteSeats()) {
+        if (other.id === roomId && sibling.member === member) continue;
+        if (safeEqual(sibling.remote.peerFingerprint, activeSeat.remote.peerFingerprint) && sibling.remote.terminal === activeSeat.remote.terminal) {
+          const sibKey = this.seatKey("", sibling.member, sibling.remote.leaseEpoch);
+          const sibPrev = this.liveCache.get(sibKey);
+          this.liveCache.set(sibKey, {
+            ...(sibPrev ?? { state: "busy" }),
+            state: sibPrev?.state && sibPrev.state !== "offline" ? sibPrev.state : "busy",
+            elsewhere: true,
+            asks: null,
+            sayBlocked: null,
+            compacting: false,
+            updatedAt: this.now(),
+          });
+          siblingRooms.add(other.id);
+        }
+      }
+      for (const otherId of siblingRooms) this.o.changed?.(otherId);
+    }
     this.o.changed?.(roomId);
     return { status: 200, body: { ok: true, deliveryId, phase: effective } };
   }
@@ -645,10 +842,12 @@ export class FederationHost {
     if (!roomId || !member || leaseEpoch < 1 || !opId || opSeq < 1) return { status: 400, body: { ok: false, error: "invalid_turn_end" } };
 
     const reqHash = sha256Hex(canonicalJson({ kind: "turn_end", deliveryIds }));
+    let endedTerminal: { readonly fp: string; readonly terminal: string } | null = null;
     let result: { readonly status: number; readonly body: Record<string, unknown> };
     try {
       result = this.o.store.txRoom(roomId, () => {
-        const { room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+        const { room, seat } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+        endedTerminal = { fp: seat.remote.peerFingerprint, terminal: seat.remote.terminal };
         const db = this.o.store.federationDb;
         const floor = db.federationOpFloor(roomId, member, leaseEpoch);
         const existing = db.federationOp(roomId, member, leaseEpoch, opId);
@@ -677,7 +876,21 @@ export class FederationHost {
       const code = errorStatus(err);
       return { status: code, body: { ok: false, error: (err as Error).message } };
     }
-    this.noteRemoteState(peer, member, leaseEpoch, "idle");
+    this.noteRemoteState(peer, member, leaseEpoch, "idle", undefined, undefined, { elsewhere: false, compacting: false, asks: null });
+    if (endedTerminal) {
+      const et = endedTerminal as { readonly fp: string; readonly terminal: string };
+      for (const { room: other, seat: sibling } of this.o.store.remoteSeats()) {
+        if (other.id === roomId && sibling.member === member) continue;
+        if (safeEqual(sibling.remote.peerFingerprint, et.fp) && sibling.remote.terminal === et.terminal) {
+          const sibKey = this.seatKey("", sibling.member, sibling.remote.leaseEpoch);
+          const sibPrev = this.liveCache.get(sibKey);
+          if (sibPrev && sibPrev.state === "busy") {
+            this.liveCache.set(sibKey, { ...sibPrev, state: "idle", updatedAt: this.now() });
+            this.o.changed?.(other.id);
+          }
+        }
+      }
+    }
     if (result.status === 200) {
       this.o.changed?.(roomId);
       this.o.delivery.look();
@@ -829,13 +1042,12 @@ export class FederationHost {
     try {
       const { room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
       this.resetBackoff(peer.fingerprint);
-      // Refresh live presence cache on successful lease verification (#6090).
+      // Refresh live presence cache on successful lease verification (#6090), preserving rich state & hbSeq (#6130, #6229).
       const prev = this.liveCache.get(this.seatKey("", member, leaseEpoch));
       this.liveCache.set(this.seatKey("", member, leaseEpoch), {
+        ...(prev ?? {}),
         state: prev && prev.state !== "offline" ? prev.state : "idle",
         updatedAt: this.now(),
-        ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
-        ...(prev?.hbSeq !== undefined ? { hbSeq: prev.hbSeq } : {}),
       });
       const db = this.o.store.federationDb;
       const cancelledDeliveryIds: string[] = [];
@@ -868,7 +1080,7 @@ export class FederationHost {
     if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
     this.resetBackoff(peer.fingerprint);
     const now = this.now();
-    const reported = new Map<string, SeatLive["state"]>();
+    const reported = new Map<string, RemoteSeatLiveDetail>();
     const reportedMaxEpoch = new Map<string, number>();
     let hasReported = false;
     let applyHeartbeat = true;
@@ -882,7 +1094,7 @@ export class FederationHost {
         const [rId, mem, epStr, st] = parts as [string, string, string, string];
         const ep = Number(epStr);
         if (!rId || !mem || !Number.isSafeInteger(ep) || !VALID_SEAT_STATES.has(st as SeatLive["state"])) continue;
-        reported.set(`${rId}:${mem}:${ep}`, st as SeatLive["state"]);
+        reported.set(`${rId}:${mem}:${ep}`, { state: st as SeatLive["state"] });
         reportedMaxEpoch.set(`${rId}:${mem}`, Math.max(reportedMaxEpoch.get(`${rId}:${mem}`) ?? 0, ep));
       }
     } else if (reportedInput && typeof reportedInput === "object" && Array.isArray((reportedInput as Record<string, unknown>).states)) {
@@ -900,35 +1112,61 @@ export class FederationHost {
         const ep = typeof item?.leaseEpoch === "number" ? item.leaseEpoch : 0;
         const st = typeof item?.state === "string" ? item.state : "";
         if (!rId || !mem || !Number.isSafeInteger(ep) || !VALID_SEAT_STATES.has(st as SeatLive["state"])) continue;
-        reported.set(`${rId}:${mem}:${ep}`, st as SeatLive["state"]);
+        const detail: RemoteSeatLiveDetail = {
+          state: st as SeatLive["state"],
+          ...(typeof item.elsewhere === "boolean" ? { elsewhere: item.elsewhere } : {}),
+          ...(typeof item.compacting === "boolean" ? { compacting: item.compacting } : {}),
+          ...(item.failed !== undefined ? { failed: parseRemoteFailed(item.failed) } : {}),
+          ...(item.retrying !== undefined ? { retrying: parseRemoteRetrying(item.retrying) } : {}),
+          ...(item.asks !== undefined ? { asks: parseRemoteAsk(item.asks) } : {}),
+          ...(typeof item.sayBlocked === "string" ? { sayBlocked: item.sayBlocked.slice(0, 200) } : item.sayBlocked === null ? { sayBlocked: null } : {}),
+          ...(item.card !== undefined ? { card: parseRemoteCard(item.card, peer.name) } : {}),
+        };
+        reported.set(`${rId}:${mem}:${ep}`, detail);
         reportedMaxEpoch.set(`${rId}:${mem}`, Math.max(reportedMaxEpoch.get(`${rId}:${mem}`) ?? 0, ep));
       }
     }
+    const changedRooms = new Set<string>();
     const bindings = this.o.store.remoteSeats()
       .filter(({ seat }) => safeEqual(seat.remote.peerFingerprint, peer.fingerprint))
       .map(({ room, seat }) => {
         if (applyHeartbeat) {
           const cacheKey = this.seatKey("", seat.member, seat.remote.leaseEpoch);
           const prev = this.liveCache.get(cacheKey);
-          const exactState = reported.get(`${room.id}:${seat.member}:${seat.remote.leaseEpoch}`);
+          const exact = reported.get(`${room.id}:${seat.member}:${seat.remote.leaseEpoch}`);
           const seenEpoch = reportedMaxEpoch.get(`${room.id}:${seat.member}`) ?? 0;
           // If this heartbeat reported an OLDER leaseEpoch for the same seat, it was sent before the epoch bump:
           // never clobber the newer leaseEpoch's fresh live state with `"offline"` (#6112)!
-          const staleForEpoch = hasReported && exactState === undefined && seenEpoch > 0 && seenEpoch < seat.remote.leaseEpoch;
+          const staleForEpoch = hasReported && exact === undefined && seenEpoch > 0 && seenEpoch < seat.remote.leaseEpoch;
           if (!staleForEpoch) {
             let nextState: SeatLive["state"];
             if (hasReported) {
-              nextState = exactState ?? "offline";
+              nextState = exact?.state ?? "offline";
             } else {
               nextState = prev && prev.state !== "offline" ? prev.state : "idle";
             }
             const nextHb = incomingHbSeq > 0 ? Math.max(prev?.hbSeq ?? 0, incomingHbSeq) : prev?.hbSeq;
-            this.liveCache.set(cacheKey, {
+            const nextEntry: RemoteSeatLiveCacheEntry = {
               state: nextState,
               updatedAt: now,
+              ...(exact?.elsewhere !== undefined ? { elsewhere: exact.elsewhere } : !hasReported && prev?.elsewhere !== undefined ? { elsewhere: prev.elsewhere } : {}),
+              ...(exact?.compacting !== undefined ? { compacting: exact.compacting } : !hasReported && prev?.compacting !== undefined ? { compacting: prev.compacting } : {}),
+              ...(exact?.failed !== undefined ? { failed: exact.failed } : !hasReported && prev?.failed !== undefined ? { failed: prev.failed } : {}),
+              ...(exact?.retrying !== undefined ? { retrying: exact.retrying } : !hasReported && prev?.retrying !== undefined ? { retrying: prev.retrying } : {}),
+              ...(exact?.asks !== undefined ? { asks: exact.asks } : !hasReported && prev?.asks !== undefined ? { asks: prev.asks } : {}),
+              ...(exact?.sayBlocked !== undefined ? { sayBlocked: exact.sayBlocked } : !hasReported && prev?.sayBlocked !== undefined ? { sayBlocked: prev.sayBlocked } : {}),
+              ...(exact?.card !== undefined ? { card: exact.card } : prev?.card !== undefined ? { card: prev.card } : {}),
               ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
               ...(nextHb !== undefined ? { hbSeq: nextHb } : {}),
-            });
+            };
+            const prevSig = prev ? JSON.stringify({ s: prev.state, e: prev.elsewhere, c: prev.compacting, f: prev.failed, r: prev.retrying, a: prev.asks, b: prev.sayBlocked, k: prev.card }) : "";
+            const nextSig = JSON.stringify({ s: nextEntry.state, e: nextEntry.elsewhere, c: nextEntry.compacting, f: nextEntry.failed, r: nextEntry.retrying, a: nextEntry.asks, b: nextEntry.sayBlocked, k: nextEntry.card });
+            this.liveCache.set(cacheKey, nextEntry);
+            if (exact?.card) {
+              const { mode: _m, node: _n, effort: _ef, profileId: _pid, sets: _sets, ...was } = exact.card;
+              this.o.store.rememberRemote(room.id, seat.handle, was);
+            }
+            if (prevSig !== nextSig) changedRooms.add(room.id);
           }
         }
         return {
@@ -943,6 +1181,7 @@ export class FederationHost {
           clearedSeq: room.cleared?.seq ?? 0,
         };
       });
+    for (const rId of changedRooms) this.o.changed?.(rId);
     return { status: 200, body: { ok: true, bindings } };
   }
 
@@ -1184,16 +1423,35 @@ export type PendingTurnEnd = {
   readonly deliveryIds: readonly string[];
 };
 
+export type PeerTerminalInfo = {
+  readonly state: SeatLive["state"];
+  readonly sessionId?: string | null;
+  readonly compacting?: boolean;
+  readonly failed?: RemoteSeatFailed | null;
+  readonly retrying?: RemoteSeatRetrying | null;
+  readonly asks?: RemoteSeatAsk | null;
+  readonly sayBlocked?: string | null;
+  readonly card?: SeatCard | null;
+};
+
 export type FederationPeerOptions = {
   readonly home: string;
   readonly book: NodeBook;
   readonly transport: PeerTransport;
   readonly arbiter: TerminalDeliveryArbiter;
   readonly protected?: ProtectedPaths;
-  /** Checks whether local terminal `terminal` is alive and returns its live state + optional sessionId. */
-  readonly terminalInfo: (terminal: string) => { readonly state: SeatLive["state"]; readonly sessionId?: string | null } | null;
+  /** Checks whether local terminal `terminal` is alive and returns its live state + optional sessionId & rich card/status. */
+  readonly terminalInfo: (terminal: string) => PeerTerminalInfo | null;
   /** Hands a delivery prompt to the local terminal (`true` = handed to waiter/hook/PTY, `false` = busy/refused). */
   readonly handoffToTerminal: (terminal: string, text: string, mode: string) => Promise<boolean>;
+  /** Raw turn owner of a local terminal (`"remote:<bindingKey>"`, local `roomId`, `null` for user, or `undefined`; #6229). */
+  readonly activeOwnerOf?: (terminal: string) => string | null | undefined;
+  /** Invoked when a remote delivery is handed off to `terminal`, attributing the turn to `bindingKey` (#6229). */
+  readonly onHandoff?: (terminal: string, bindingKey: string) => void;
+  /** Reads a local terminal's screen for remote room stage (`GET /rooms/federation/terminal-screen`; #6229). */
+  readonly terminalScreen?: (terminal: string) => { readonly rows: readonly string[]; readonly cols: number; readonly status: string } | null;
+  /** Lists a local terminal's browser tabs for remote room stage (`GET /rooms/federation/terminal-browser`; #6229). */
+  readonly terminalBrowser?: (terminal: string) => { readonly browser: string | null; readonly tabs: readonly { readonly id: string; readonly title: string; readonly url: string }[] } | null;
   readonly now?: () => number;
   readonly leaseVerifyMs?: number;
 };
@@ -1316,19 +1574,69 @@ export class FederationPeer {
     return true;
   }
 
-  /** Computes the real local terminal state to report during reconcile heartbeats (#6099), pinning first observed
-   *  non-empty `sessionId` even if no tool call has fired yet (#6109). */
-  private reportedSeatState(binding: RemoteBinding): SeatLive["state"] {
+  /** Computes the real local terminal state + rich live metadata + `elsewhere` to report during reconcile heartbeats (#6099, #6229),
+   *  pinning first observed non-empty `sessionId` even if no tool call has fired yet (#6109). */
+  private reportedSeatDetail(binding: RemoteBinding): RemoteSeatLiveDetail {
     const info = this.o.terminalInfo(binding.terminal);
-    if (!info) return "exited";
-    if (info.state === "exited" || info.state === "signed_out") return info.state;
+    if (!info) return { state: "exited", elsewhere: false };
+    if (info.state === "exited" || info.state === "signed_out") return { state: info.state, elsewhere: false };
     if (binding.sessionId) {
-      if (info.sessionId !== binding.sessionId) return "exited";
+      if (info.sessionId !== binding.sessionId) return { state: "exited", elsewhere: false };
     } else if (info.sessionId) {
       binding.sessionId = info.sessionId;
       this.saveBindings();
     }
-    return info.state;
+    const owner = this.o.activeOwnerOf?.(binding.terminal);
+    const elsewhere = owner !== undefined && owner !== `remote:${binding.key}`;
+    return {
+      state: info.state,
+      elsewhere,
+      ...(info.compacting !== undefined ? { compacting: elsewhere ? false : info.compacting } : {}),
+      ...(info.failed !== undefined ? { failed: elsewhere ? null : info.failed } : {}),
+      ...(info.retrying !== undefined ? { retrying: elsewhere ? null : info.retrying } : {}),
+      ...(info.asks !== undefined ? { asks: elsewhere ? null : info.asks } : {}),
+      ...(info.sayBlocked !== undefined ? { sayBlocked: elsewhere ? null : info.sayBlocked } : {}),
+      ...(info.card !== undefined ? { card: info.card } : {}),
+    };
+  }
+
+  /** True when any active remote binding has a working/waiting/reconnecting terminal or pending inbox/turn-end work,
+   *  allowing `daemon.ts` to reconcile every 5s instead of 30s while active (#6229). */
+  hasActiveBindings(): boolean {
+    if (this.pendingTurnEnds.length > 0) return true;
+    for (const b of this.bindings.values()) {
+      const info = this.o.terminalInfo(b.terminal);
+      if (info && (info.state === "busy" || info.state === "waiting" || info.state === "reconnecting" || Boolean(info.asks) || Boolean(info.retrying))) {
+        return true;
+      }
+      if (this.loadInbox(b.key, b.leaseEpoch).some((e) => e.phase !== "settled")) return true;
+    }
+    return false;
+  }
+
+  /** Inbound `GET /rooms/federation/terminal-screen`: returns local terminal screen text for an active remote stage item (#6229). */
+  handleTerminalScreen(caller: RemoteCaller | null, roomId: string, member: string, leaseEpoch: number): { readonly status: number; readonly body: Record<string, unknown> } {
+    const hostPeer = resolveCallerPeer(caller, this.o.book);
+    if (!hostPeer) return { status: 403, body: { ok: false, error: "unpaired_host" } };
+    if (!roomId || !member || !Number.isSafeInteger(leaseEpoch) || leaseEpoch < 1) return { status: 400, body: { ok: false, error: "invalid_params" } };
+    const binding = this.bindings.get(this.bindingKey(hostPeer.fingerprint, roomId, member));
+    if (!binding || binding.leaseEpoch !== leaseEpoch) return { status: 410, body: { ok: false, error: "stale_seat_lease" } };
+    if (!this.verifyTerminalIdentity(binding)) return { status: 200, body: { ok: true, rows: [], cols: 80, status: "exited" } };
+    const screen = this.o.terminalScreen?.(binding.terminal);
+    if (!screen) return { status: 200, body: { ok: true, rows: [], cols: 80, status: "exited" } };
+    return { status: 200, body: { ok: true, rows: screen.rows, cols: screen.cols, status: screen.status } };
+  }
+
+  /** Inbound `GET /rooms/federation/terminal-browser`: returns local terminal's browser tabs for remote stage (#6229). */
+  handleTerminalBrowser(caller: RemoteCaller | null, roomId: string, member: string, leaseEpoch: number): { readonly status: number; readonly body: Record<string, unknown> } {
+    const hostPeer = resolveCallerPeer(caller, this.o.book);
+    if (!hostPeer) return { status: 403, body: { ok: false, error: "unpaired_host" } };
+    if (!roomId || !member || !Number.isSafeInteger(leaseEpoch) || leaseEpoch < 1) return { status: 400, body: { ok: false, error: "invalid_params" } };
+    const binding = this.bindings.get(this.bindingKey(hostPeer.fingerprint, roomId, member));
+    if (!binding || binding.leaseEpoch !== leaseEpoch) return { status: 410, body: { ok: false, error: "stale_seat_lease" } };
+    if (!this.verifyTerminalIdentity(binding)) return { status: 200, body: { ok: true, browser: null, tabs: [] } };
+    const found = this.o.terminalBrowser?.(binding.terminal) ?? null;
+    return { status: 200, body: { ok: true, browser: found?.browser ?? null, tabs: found?.tabs ?? [] } };
   }
 
   /** Returns the mutually-paired host peer for `binding`, or null if unpaired or inbound pairing was revoked (#6090). */
@@ -1779,6 +2087,9 @@ export class FederationPeer {
         }
 
         if (ok) {
+          // Attribute this terminal's turn to this exact remote binding so local rooms on B & sibling remote rooms on A
+          // accurately show `elsewhere: true` while this turn runs (#6229)!
+          this.o.onHandoff?.(rechecked.terminal, bindingKey);
           // Re-read fresh inbox & update ONLY this deliveryId (and abort without recreating if unbound during await!).
           if (this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => {
             e.phase = "handed";
@@ -1905,11 +2216,11 @@ export class FederationPeer {
    *  in flight is NEVER erased by an older empty snapshot! */
   async reconcileWithHost(hostPeer: Peer): Promise<{ readonly pruned: number; readonly active: number }> {
     const snapshot = new Map<string, number>();
-    const states: { readonly roomId: string; readonly member: string; readonly leaseEpoch: number; readonly state: SeatLive["state"] }[] = [];
+    const states: (RemoteSeatLiveDetail & { readonly roomId: string; readonly member: string; readonly leaseEpoch: number })[] = [];
     for (const b of this.bindings.values()) {
       if (safeEqual(b.hostFingerprint, hostPeer.fingerprint)) {
         snapshot.set(b.key, b.leaseEpoch);
-        states.push({ roomId: b.roomId, member: b.member, leaseEpoch: b.leaseEpoch, state: this.reportedSeatState(b) });
+        states.push({ roomId: b.roomId, member: b.member, leaseEpoch: b.leaseEpoch, ...this.reportedSeatDetail(b) });
       }
     }
     const hbSeq = this.nextOpSeq(`__hb:${hostPeer.fingerprint}`);

@@ -2026,4 +2026,242 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     })).rejects.toThrow("未识别本机为双向配对节点");
     m.hostA.close();
   });
+
+  it("scopes multi-room waiting/asks/attention to active room only (local + cross-node) and proxies remote terminal/record/retry/models/continue-as/stage (#6229)", async () => {
+    const m = createMesh();
+    const { Readable } = await import("node:stream");
+
+    // Part A: Local multi-room attention & seatView suppression when elsewhere=true
+    const localTerm = {
+      id: "local-t1", harness: "claude-code", name: "localw", cwd: m.a.home, workdir: m.a.home,
+      status: "waiting", statusSince: 100, lastOutputAt: 500, model: "claude-sonnet-4-6", modelNow: "claude-sonnet-4-6",
+      mode: "default", modeNow: "default", effort: "high", sets: true, profile: { id: "default", name: "Default" },
+      notices: [], permissions: [], subagents: [], retry: null, activity: null,
+      choices: { title: "Allow tool?", options: [{ label: "Yes" }, { label: "No" }], selected: 0, own: false },
+      sayBlocked: "waiting for approval",
+    };
+    const rLocal1 = m.a.store.create({ name: "Local-1" });
+    const rLocal2 = m.a.store.create({ name: "Local-2" });
+    const lWas = { agent: "claude-code", name: "localw", cwd: m.a.home, model: "claude-sonnet-4-6", profile: "Default" };
+    m.a.store.seat(rLocal1.id, { terminal: "local-t1", was: lWas });
+    m.a.store.seat(rLocal2.id, { terminal: "local-t1", was: lWas });
+    // Wake local-t1 in Local-2 so turnRoom = Local-2
+    m.a.store.post(rLocal2.id, { from: "you", text: "@localw check" });
+    const taken = m.a.delivery.atTurnEnd("local-t1");
+    expect(taken).toContain("Local-2");
+
+    // Part B: Cross-node federated multi-room (A1, A2 on Host A + B1 local on Peer B)
+    const rFed1 = m.a.store.create({ name: "Fed-1" });
+    const rFed2 = m.a.store.create({ name: "Fed-2" });
+    const rBLocal = m.b.store.create({ name: "B-Local" });
+    m.b.store.seat(rBLocal.id, { terminal: "one", was: { agent: "claude-code", name: "worker", cwd: m.b.home, model: "claude-sonnet-4-6", profile: "Default" } });
+
+    // Rebuild Peer B with full #6229 callbacks wired to B's RoomDelivery + rich terminal state
+    let bTermState: {
+      state: "idle" | "busy" | "waiting" | "exited";
+      sessionId: string;
+      asks?: { title: string; options: string[]; selected: number; trust: boolean } | null;
+      compacting?: boolean;
+      failed?: { at: number; line: string; session: string | null } | null;
+      card?: { agent: string; name: string; cwd: string; model: string | null; profile: string | null; mode: string | null; node: null; effort?: string; profileId?: string; sets?: boolean };
+    } = {
+      state: "idle",
+      sessionId: "sess-b1",
+      card: { agent: "claude-code", name: "worker", cwd: m.b.home, model: "claude-sonnet-4-6", profile: "Default", mode: "default", node: null, effort: "medium", profileId: "default", sets: true },
+    };
+    const peerB2 = new FederationPeer({
+      home: m.b.home,
+      book: m.b.book,
+      transport: m.transportB,
+      arbiter: new TerminalDeliveryArbiter(),
+      terminalInfo: (tid) => (tid === "one" || tid === "two" ? bTermState : null),
+      activeOwnerOf: (tid) => m.b.delivery.turnOwnerOf(tid),
+      onHandoff: (tid, bindingKey) => m.b.delivery.markRemoteTurn(tid, bindingKey),
+      terminalScreen: (tid) => (tid === "one" || tid === "two" ? { rows: [`screen:${tid}`, "ready >"], cols: 80, status: bTermState.state === "busy" ? "working" : bTermState.state } : null),
+      terminalBrowser: (tid) => (tid === "one" || tid === "two" ? { browser: "claude-code.p2", tabs: [{ id: "tab-9", title: "Preview App", url: "http://localhost:3000" }] } : null),
+      handoffToTerminal: async () => true,
+    });
+    // Point transportA to peerB2 for federation endpoints
+    const origAJson = m.transportA.json;
+    m.transportA.json = async (peer, method, path, body, timeoutMs) => {
+      if (path === "/rooms/federation/bind") return peerB2.handleBind(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
+      if (path === "/rooms/federation/unbind") return peerB2.handleUnbind(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
+      if (path === "/rooms/federation/deliver") return peerB2.handleDeliver(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
+      return origAJson(peer, method, path, body, timeoutMs);
+    };
+
+    const rWas = { agent: "claude-code", name: "worker", cwd: m.b.home, model: "claude-sonnet-4-6", profile: "Default" };
+    const sFed1 = await m.hostA.seatRemoteMember(rFed1.id, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: rWas });
+    const sFed2 = await m.hostA.seatRemoteMember(rFed2.id, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: rWas });
+    const bind1 = peerB2.listBindings().find((b) => b.roomId === rFed1.id)!;
+
+    // Mock Host A's dialer for proxy routes (terminal, record, retry, models, model, effort, profiles, continue-as, stage)
+    const callsOnB: { method: string; path: string; json?: unknown }[] = [];
+    let currentRemoteModel = "claude-sonnet-4-6";
+    let currentRemoteEffort = "medium";
+    const fakeDialer = {
+      reach: async () => "127.0.0.1",
+      json: async (_target: unknown, method: string, path: string, opts?: { json?: unknown }) => {
+        callsOnB.push({ method, path, json: opts?.json });
+        if (method === "GET" && path === "/terminals/one") {
+          return { status: 200, body: { terminal: { id: "one", harness: "claude-code", cwd: m.b.home, workdir: m.b.home, name: "worker", agentSessionId: "sess-b1", mode: "default", modeNow: "default", model: currentRemoteModel, modelNow: currentRemoteModel, effort: currentRemoteEffort, sets: true, profile: { id: "default", name: "Default" }, status: "idle" } } };
+        }
+        if (method === "GET" && path === "/terminals") {
+          return { status: 200, body: { terminals: [{ id: "one", harness: "claude-code", model: currentRemoteModel, effort: currentRemoteEffort, sets: true }], models: { "claude-code": [{ id: "claude-opus-4-7", name: "Opus 4.7" }] }, defaults: {}, efforts: { "claude-code": ["low", "medium", "high"] }, effortDefaults: {}, daybreak: {}, profileModels: {} } };
+        }
+        if (method === "POST" && path === "/terminals/one/retry") return { status: 200, body: { ok: true } };
+        if (method === "POST" && path === "/terminals/one/model") { currentRemoteModel = String((opts?.json as { model?: string })?.model ?? currentRemoteModel); return { status: 200, body: { ok: true } }; }
+        if (method === "POST" && path === "/terminals/one/effort") { currentRemoteEffort = String((opts?.json as { effort?: string })?.effort ?? currentRemoteEffort); return { status: 200, body: { ok: true } }; }
+        if (method === "GET" && path === "/profiles") return { status: 200, body: { profiles: { "claude-code": { current: "default", profiles: [{ id: "default", name: "Default" }, { id: "p2prof", name: "Work" }] } } } };
+        if (method === "POST" && path === "/terminals/resume") {
+          return { status: 201, body: { terminal: { id: "two", harness: "claude-code", cwd: m.b.home, workdir: m.b.home, name: "worker", agentSessionId: "sess-b2", mode: "default", modeNow: "default", model: "claude-opus-4-7", modelNow: "claude-opus-4-7", effort: "high", sets: true, profile: { id: "p2prof", name: "Work", color: "blue" }, status: "idle" } } };
+        }
+        if (method === "GET" && path.startsWith("/rooms/federation/terminal-screen?")) {
+          const u = new URL(`http://x${path}`);
+          return peerB2.handleTerminalScreen(m.pair.callerAOnB, u.searchParams.get("roomId") ?? "", u.searchParams.get("member") ?? "", Number(u.searchParams.get("leaseEpoch") ?? "0"));
+        }
+        if (method === "GET" && path.startsWith("/rooms/federation/terminal-browser?")) {
+          const u = new URL(`http://x${path}`);
+          return peerB2.handleTerminalBrowser(m.pair.callerAOnB, u.searchParams.get("roomId") ?? "", u.searchParams.get("member") ?? "", Number(u.searchParams.get("leaseEpoch") ?? "0"));
+        }
+        return { status: 404, body: { error: "not found" } };
+      },
+      send: async (_target: unknown, sent: { path: string; headers?: Record<string, string> }) => {
+        callsOnB.push({ method: "GET", path: sent.path });
+        if (sent.path.startsWith("/sessions/claude-code/sess-b1/record")) {
+          if (sent.headers?.["if-none-match"] === "\"rev-1\"") {
+            const s = Readable.from([]) as unknown as import("node:http").IncomingMessage;
+            s.statusCode = 304;
+            s.headers = { etag: "\"rev-1\"" };
+            return s;
+          }
+          const payload = JSON.stringify({ items: [{ id: "1", type: "work", steps: [] }], rev: "rev-1", more: false });
+          const s = Readable.from([Buffer.from(payload)]) as unknown as import("node:http").IncomingMessage;
+          s.statusCode = 200;
+          s.headers = { "content-type": "application/json", etag: "\"rev-1\"" };
+          return s;
+        }
+        if (sent.path.startsWith("/profile-browser/claude-code.p2/browser/tabs/tab-9/stream")) {
+          const s = Readable.from([Buffer.from("event: frame\ndata: {\"ok\":true}\n\n")]) as unknown as import("node:http").IncomingMessage;
+          s.statusCode = 200;
+          s.headers = { "content-type": "text/event-stream" };
+          return s;
+        }
+        const s = Readable.from([Buffer.from("{\"error\":\"not found\"}")]) as unknown as import("node:http").IncomingMessage;
+        s.statusCode = 404;
+        s.headers = { "content-type": "application/json" };
+        return s;
+      },
+    };
+
+    const appA = new Hono();
+    mountRooms(appA, {
+      rooms: m.a.store,
+      roomDelivery: m.a.delivery,
+      roomKit: m.a.kit,
+      roomFederation: { host: m.hostA, peer: peerB2, nodes: { book: m.a.book, dialer: fakeDialer } as never },
+      terminals: { host: { get: (id: string) => (id === "local-t1" ? localTerm : undefined), list: () => [localTerm] } } as never,
+    } as unknown as ApiDeps);
+
+    // 1. Verify local multi-room attention & seatView: ONLY Local-2 shows attention/asks; Local-1 has elsewhere=true & asks=null!
+    const attLocal = (await (await appA.request("/rooms/attention")).json()) as { items: { room: string; kind: string }[] };
+    expect(attLocal.items.filter((i) => i.room === rLocal1.id)).toHaveLength(0);
+    expect(attLocal.items.filter((i) => i.room === rLocal2.id)).toHaveLength(1);
+    const viewL1 = (await (await appA.request(`/rooms/${rLocal1.id}`)).json()) as { seats: Record<string, unknown>[] };
+    const seatL1 = viewL1.seats.find((s) => s.handle === "localw")!;
+    expect(seatL1.elsewhere).toBe(true);
+    expect(seatL1.asks).toBeNull();
+    expect(seatL1.sayBlocked).toBeUndefined();
+    const viewL2 = (await (await appA.request(`/rooms/${rLocal2.id}`)).json()) as { seats: Record<string, unknown>[] };
+    const seatL2 = viewL2.seats.find((s) => s.handle === "localw")!;
+    expect(seatL2.elsewhere).toBeUndefined();
+    expect(seatL2.asks).toMatchObject({ title: "Allow tool?" });
+
+    // 2. Deliver message in Fed-1 -> Peer B hands off -> markRemoteTurn sets B-Local workingFor=false, immediate handed marks Fed-1 busy & Fed-2 elsewhere=true!
+    m.a.store.post(rFed1.id, { from: "you", text: "@worker run check" });
+    await m.hostA.deliverSeatOnce(rFed1.id, sFed1.member, sFed1.remote.leaseEpoch);
+    await peerB2.pumpInbox(bind1.key);
+
+    // Node B's local room B-Local sees workingFor=false and turnRoomOf=null (turnByRoom=true)
+    expect(m.b.delivery.workingFor("one", rBLocal.id)).toBe(false);
+    expect(m.b.delivery.turnRoomOf("one")).toBeNull();
+    expect(m.b.delivery.turnByRoom("one")).toBe(true);
+    // Host A immediately shows Fed-1 working=1 (elsewhere=undefined) and Fed-2 working=0 (elsewhere=true) BEFORE reconcile!
+    const roomsNow = (await (await appA.request("/rooms")).json()) as { rooms: { id: string; working: number }[] };
+    expect(roomsNow.rooms.find((r) => r.id === rFed1.id)?.working).toBe(1);
+    expect(roomsNow.rooms.find((r) => r.id === rFed2.id)?.working).toBe(0);
+    expect(m.hostA.remoteLive(sFed1).elsewhere).toBe(false);
+    expect(m.hostA.remoteLive(sFed2).elsewhere).toBe(true);
+
+    // 3. Peer B enters `waiting` with `asks` during Fed-1's turn and reconciles -> ONLY Fed-1 shows waiting/asks/attention (with nodeId), Fed-2 stays elsewhere=true & asks=null!
+    bTermState = {
+      ...bTermState,
+      state: "waiting",
+      asks: { title: "Trust remote folder?", options: ["Yes, proceed", "No"], selected: 0, trust: true },
+    };
+    expect(peerB2.hasActiveBindings()).toBe(true);
+    await peerB2.reconcileWithHost(m.pair.peerAOnB);
+    const attFed = (await (await appA.request("/rooms/attention")).json()) as { items: { room: string; kind: string; nodeId?: string }[] };
+    expect(attFed.items.filter((i) => i.room === rFed1.id)).toMatchObject([{ room: rFed1.id, kind: "trust", nodeId: m.pair.peerBOnA.id }]);
+    expect(attFed.items.filter((i) => i.room === rFed2.id)).toHaveLength(0);
+    const viewF1 = (await (await appA.request(`/rooms/${rFed1.id}`)).json()) as { seats: Record<string, unknown>[] };
+    const seatF1 = viewF1.seats.find((s) => s.handle === "worker")!;
+    expect(seatF1.nodeId).toBe(m.pair.peerBOnA.id);
+    expect(seatF1.elsewhere).toBeUndefined();
+    expect(seatF1.asks).toMatchObject({ title: "Trust remote folder?", trust: true });
+    expect(seatF1.card).toMatchObject({ sets: true, effort: "medium", profileId: "default", node: m.pair.peerBOnA.name });
+    const viewF2 = (await (await appA.request(`/rooms/${rFed2.id}`)).json()) as { seats: Record<string, unknown>[] };
+    const seatF2 = viewF2.seats.find((s) => s.handle === "worker")!;
+    expect(seatF2.elsewhere).toBe(true);
+    expect(seatF2.asks).toBeNull();
+
+    // 4. Proxy routes: terminal, record (200 + 304 ETag), retry, models, model, effort, profiles
+    expect((await appA.request(`/rooms/${rFed1.id}/seats/worker/terminal`)).status).toBe(200);
+    const rec200 = await appA.request(`/rooms/${rFed1.id}/seats/worker/record?limit=20`);
+    expect(rec200.status).toBe(200);
+    expect(rec200.headers.get("etag")).toBe("\"rev-1\"");
+    const rec304 = await appA.request(`/rooms/${rFed1.id}/seats/worker/record?limit=20`, { headers: { "if-none-match": "\"rev-1\"" } });
+    expect(rec304.status).toBe(304);
+    expect((await appA.request(`/rooms/${rFed1.id}/seats/worker/retry`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session: "sess-b1", failedAt: 123 }) })).status).toBe(200);
+    const mods = (await (await appA.request(`/rooms/${rFed1.id}/seats/worker/models`)).json()) as { terminal: { id: string }; models: Record<string, unknown[]> };
+    expect(mods.terminal.id).toBe("one");
+    expect(mods.models["claude-code"]).toHaveLength(1);
+    expect((await appA.request(`/rooms/${rFed1.id}/seats/worker/model`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "claude-opus-4-7" }) })).status).toBe(200);
+    expect((await appA.request(`/rooms/${rFed1.id}/seats/worker/effort`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ effort: "high" }) })).status).toBe(200);
+    expect(m.hostA.remoteLive(sFed1).card).toMatchObject({ model: "claude-opus-4-7", effort: "high" });
+    expect((await appA.request(`/rooms/${rFed1.id}/seats/worker/profiles`)).status).toBe(200);
+
+    // 5. Remote Stage: terminal screen + browser tab + SSE stream
+    const stTermRes = await appA.request(`/rooms/${rFed1.id}/stage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "terminal", handle: "worker" }) });
+    expect(stTermRes.status).toBe(201);
+    const stTerm = ((await stTermRes.json()) as { item: { id: string; nodeId?: string; terminal?: string } }).item;
+    expect(stTerm.nodeId).toBe(m.pair.peerBOnA.id);
+    const screen = (await (await appA.request(`/rooms/${rFed1.id}/stage/${stTerm.id}/screen`)).json()) as { rows: string[]; status: string };
+    expect(screen.rows).toEqual(["screen:one", "ready >"]);
+
+    const stTabRes = await appA.request(`/rooms/${rFed1.id}/stage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "tab", handle: "worker" }) });
+    expect(stTabRes.status).toBe(201);
+    const stTab = ((await stTabRes.json()) as { item: { id: string; nodeId?: string; browser?: string; tab?: string } }).item;
+    expect(stTab).toMatchObject({ nodeId: m.pair.peerBOnA.id, browser: "claude-code.p2", tab: "tab-9" });
+    const streamRes = await appA.request(`/rooms/${rFed1.id}/stage/${stTab.id}/stream?fps=2`);
+    expect(streamRes.status).toBe(200);
+    expect(await streamRes.text()).toContain("event: frame");
+
+    // 6. Continue As atomically rebinds BOTH Fed-1 AND sibling Fed-2 from terminal "one" -> "two" with bumped leaseEpoch, updates terminal stage item, and rejects old leaseEpoch on screen!
+    const contRes = await appA.request(`/rooms/${rFed1.id}/seats/worker/continue-as`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ profile: "p2prof" }),
+    });
+    expect(contRes.status).toBe(201);
+    const updated1 = m.a.store.get(rFed1.id).seats.find((s) => s.handle === "worker")!;
+    const updated2 = m.a.store.get(rFed2.id).seats.find((s) => s.handle === "worker")!;
+    expect(updated1.remote).toMatchObject({ terminal: "two", leaseEpoch: 2 });
+    expect(updated2.remote).toMatchObject({ terminal: "two", leaseEpoch: 2 });
+    // Stage terminal item updated to "two" and reads new terminal screen cleanly
+    const screenAfter = (await (await appA.request(`/rooms/${rFed1.id}/stage/${stTerm.id}/screen`)).json()) as { rows: string[] };
+    expect(screenAfter.rows).toEqual(["screen:two", "ready >"]);
+    // Old leaseEpoch=1 rejected with 410 on Peer B
+    expect(peerB2.handleTerminalScreen(m.pair.callerAOnB, rFed1.id, updated1.member, 1).status).toBe(410);
+    expect(callsOnB.some((c) => c.path === "/terminals/resume")).toBe(true);
+    m.hostA.close();
+  });
 });

@@ -115,8 +115,13 @@ export type LiveSnapshot = {
 
 export function mountLive(app: Hono, deps: ApiDeps): void {
   app.get("/live", (c) => {
+    const remoteBusy = (_roomId: string, s: Seat): boolean => {
+      if (!s.remote || !deps.roomFederation) return false;
+      const live = deps.roomFederation.host.remoteLive(s as Seat & { readonly remote: NonNullable<Seat["remote"]> });
+      return live.state === "busy" && !live.elsewhere;
+    };
     const own = liveSnapshot(deps.terminals?.host, Date.now(), deps.rooms, (t) => deps.roomDelivery?.turnByRoom(t) ?? false,
-      (t, room) => deps.roomDelivery?.workingFor(t, room) ?? true, (t) => deps.roomDelivery?.turnRoomOf(t) ?? null);
+      (t, room) => deps.roomDelivery?.workingFor(t, room) ?? true, (t) => deps.roomDelivery?.turnRoomOf(t) ?? null, remoteBusy);
     // For this node's own screens: what waits on the nodes it uses, and what ended there, beside its own (user,
     // 2026-10-11: 我用其他mac的时候没有实时通知). A paired device gets this node's own alone: no node passes another's on.
     const snapshot = remoteCaller(c.env) ? own : withNodes(own, deps.liveElsewhere?.() ?? []);
@@ -153,9 +158,11 @@ export function withNodes(own: LiveSnapshot, others: readonly { readonly id: str
     for (const raw of (Array.isArray(other.body.rows) ? other.body.rows : []) as Record<string, unknown>[]) {
       if (!raw || typeof raw !== "object" || raw.node !== undefined || raw.needsYou !== true || typeof raw.id !== "string" || !raw.id) continue;
       if (rows.filter((r) => r.node?.id === node.id).length >= NODE_ROWS) break;
+      const seat = seatFrom(raw.seat);
+      const forRoom = typeof raw.forRoom === "string" && raw.forRoom ? text(raw.forRoom, 40) : undefined;
       rows.push({ node, id: raw.id, kind: kind(raw.kind), title: text(raw.title, TITLE_CHARS * 4), step: text(raw.step, STEP_CHARS * 4), doing: text(raw.doing, 24),
         model: typeof raw.model === "string" ? text(raw.model, 80) : null, agent: typeof raw.agent === "string" ? text(raw.agent, 40) : null,
-        startedAt: time(raw.startedAt), needsYou: true, ask: askFrom(raw.ask) });
+        startedAt: time(raw.startedAt), needsYou: true, ask: askFrom(raw.ask), ...(seat ? { seat } : {}), ...(forRoom ? { forRoom } : {}) });
     }
     for (const raw of (Array.isArray(other.body.ended) ? other.body.ended : []) as Record<string, unknown>[]) {
       if (!raw || typeof raw !== "object" || raw.node !== undefined || typeof raw.ok !== "boolean") continue;
@@ -178,6 +185,18 @@ export function withNodes(own: LiveSnapshot, others: readonly { readonly id: str
   if (!rows.length && !ends.length) return withRooms(own);
   const all = [...own.rows, ...rows].sort((a, b) => Number(b.needsYou) - Number(a.needsYou) || b.startedAt - a.startedAt);
   return withRooms({ ...own, rows: all, waiting: own.waiting + rows.length, ended: [...own.ended, ...ends].sort((a, b) => b.at - a.at).slice(0, 10) });
+}
+
+/** A seat as another node sent it on a waiting `LiveRow`, read field by field (#6229). */
+function seatFrom(v: unknown): LiveSeat | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.room !== "string" || !o.room || typeof o.handle !== "string" || !o.handle) return null;
+  const n = (x: unknown): number => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? Math.floor(x) : 0);
+  const f = o.face as { rows?: unknown; color?: unknown } | null | undefined;
+  const face: Face | null = f && Array.isArray(f.rows) && f.rows.length === 5 && f.rows.every((r) => typeof r === "string" && /^[#.]{5}$/.test(r)) && typeof f.color === "number"
+    ? { rows: f.rows as string[], color: n(f.color) % 10 } : null;
+  return { room: text(o.room, 40), roomName: text(o.roomName, TITLE_CHARS * 4), handle: text(o.handle, 60), face, avatar: avatarFrom(o.avatar) };
 }
 
 /** A room as another node sent it, read field by field; null when it is not one, or was passed on from a third. */
@@ -225,36 +244,47 @@ const HARNESS: Readonly<Record<string, string>> = { "claude-code": "Claude Code"
  *  failure is told all the same. By what the turn's end kept (`TurnEnd.byRoom`, review #2074); `byRoom` — the
  *  terminal's last turn now — only for a host that keeps none. */
 export function liveSnapshot(terminals: TerminalHost | undefined, now: number, rooms?: RoomStore, byRoom: (terminal: string) => boolean = () => false,
-  workingFor: (terminal: string, room: string) => boolean = () => true, roomOf: (terminal: string) => string | null = () => null): LiveSnapshot {
+  workingFor: (terminal: string, room: string) => boolean = () => true, roomOf: (terminal: string) => string | null = () => null,
+  remoteBusy: (roomId: string, seat: Seat) => boolean = () => false): LiveSnapshot {
   // A terminal at work is a row; an idle or ended one is not. Each says the room its turn is for (`forRoom`).
   const all = terminals?.list() ?? [];
-  const rows = all.filter((t) => waitsForYou(t) || t.status === "working").map(terminalRow).map((r) => seated(r, rooms)).map((r) => {
+  const rows = all.filter((t) => waitsForYou(t) || t.status === "working").map(terminalRow).map((r) => {
     const room = roomOf(r.id);
-    return room ? { ...r, forRoom: room } : r;
+    const withSeat = seated(r, rooms, room, byRoom(r.id));
+    return room ? { ...withSeat, forRoom: room } : withSeat;
   }).sort((a, b) => Number(b.needsYou) - Number(a.needsYou) || b.startedAt - a.startedAt);
   const waiting = rows.filter((r) => r.needsYou).length;
   const ends = terminalEnds(terminals, now, byRoom).sort((a, b) => b.at - a.at).slice(0, 10);
   const open = all.filter((t) => t.status !== "exited").length;
-  return { rows, running: rows.length - waiting, waiting, ended: ends, open, now, ...(rooms ? { rooms: liveRooms(rooms, terminals, workingFor) } : {}) };
+  return { rows, running: rows.length - waiting, waiting, ended: ends, open, now, ...(rooms ? { rooms: liveRooms(rooms, terminals, workingFor, remoteBusy) } : {}) };
 }
 
 /** The most rooms the island lists. */
 export const LIVE_ROOMS = 6;
 
-/** A row with the room its terminal sits in, when it sits in one. */
-function seated(row: LiveRow, rooms: RoomStore | undefined): LiveRow {
-  const at = rooms?.roomsOf(row.id)[0];
-  if (!at || !rooms) return row;
+/** A row with the room its terminal sits in, when it sits in one: prefers the room whose turn it is (`turnRoom`),
+ *  and avoids misattributing a federated remote-room turn (`byRoom && !turnRoom`) to an unrelated local room (#6229). */
+function seated(row: LiveRow, rooms: RoomStore | undefined, turnRoom: string | null, byRoom = false): LiveRow {
+  if (!rooms) return row;
+  const sits = rooms.roomsOf(row.id);
+  if (!sits.length) return row;
+  if (byRoom && !turnRoom) return row;
+  const at = (turnRoom ? sits.find((x) => x.room.id === turnRoom) : undefined) ?? sits[0];
+  if (!at) return row;
   return { ...row, seat: { room: at.room.id, roomName: clip(at.room.name, TITLE_CHARS), handle: at.seat.handle, face: at.seat.face, avatar: rooms.avatarOf(at.seat) } };
 }
 
 /** The rooms with something going on: a question for the user, a message for the user, members at work, or unread. */
 /** `workingFor`: a member at work is the room's whose message started its turn (user #636). */
-export function liveRooms(rooms: RoomStore, terminals: TerminalHost | undefined, workingFor: (terminal: string, room: string) => boolean = () => true): LiveRoom[] {
+export function liveRooms(rooms: RoomStore, terminals: TerminalHost | undefined, workingFor: (terminal: string, room: string) => boolean = () => true,
+  remoteBusy: (roomId: string, seat: Seat) => boolean = () => false): LiveRoom[] {
   const out: LiveRoom[] = [];
   for (const room of rooms.list()) {
     const here = room.seats.filter((s) => s.left === undefined);
-    const busy = (s: Seat): boolean => s.kind === "session" && !!s.terminal && terminals?.get(s.terminal)?.status === "working" && workingFor(s.terminal, room.id);
+    const busy = (s: Seat): boolean => s.kind === "session" && (
+      (!!s.terminal && terminals?.get(s.terminal)?.status === "working" && workingFor(s.terminal, room.id))
+      || (!!s.remote && remoteBusy(room.id, s))
+    );
     const working = here.filter(busy).length;
     const unread = rooms.unread(room.id);
     const questions = rooms.questionsForYou(room.id).length;

@@ -99,8 +99,9 @@ export class RoomDelivery {
   /** What each terminal was last given, while its turn runs: the message it answers, and how far each of its rooms
    *  had gone then — what it posts after that is its answer (user #586: 默认全在群里回复). */
   private readonly lastGiven = new Map<string, { readonly room: string; readonly seat: string; readonly message: Message; readonly upTo: ReadonlyMap<string, number> }>();
-  /** The room whose message started each terminal's turn; null: the user's word in its terminal. A room shows a member
-   *  at work only for the work it gave it (user #636: 不同成员在好几个群里…把对应的群标记成工作中). */
+  /** The room whose message started each terminal's turn; null: the user's word in its terminal; `remote:<bindingKey>`:
+   *  a cross-node federated room turn (#6229). A room shows a member at work only for the work it gave it (user #636:
+   *  不同成员在好几个群里…把对应的群标记成工作中). */
   private readonly turnRoom = new Map<string, string | null>();
   /** Terminals whose own `aside` is being asked now: one at a time (§13). */
   private readonly asides = new Set<string>();
@@ -355,10 +356,27 @@ export class RoomDelivery {
     return this.turnRoom.has(terminal) ? this.turnRoom.get(terminal) === room : true;
   }
 
-  /** The room whose message started the terminal's turn (the last one, once it is idle); null — the user's word in its
-   *  terminal, or not known (none given since the service started). The island lists a terminal by itself only for
-   *  the user's own work: a room's is the room's line (user #2235). */
-  turnRoomOf(terminal: string): string | null { return this.turnRoom.get(terminal) ?? null; }
+  /** Attributes terminal's current turn to a cross-node federated room binding (`remote:<bindingKey>`) so local rooms
+   *  on this node show `elsewhere: true` and Live Activity knows a room started the turn (#6229). */
+  markRemoteTurn(terminal: string, bindingKey: string): void {
+    this.startedBy.set(terminal, "room");
+    this.lastGiven.delete(terminal);
+    this.turnRoom.set(terminal, `remote:${bindingKey}`);
+  }
+
+  /** Raw turn owner for cross-node attribution (`"remote:<bindingKey>"`, local `roomId`, `null` for user, or
+   *  `undefined` when unknown since startup; #6229). */
+  turnOwnerOf(terminal: string): string | null | undefined {
+    return this.turnRoom.get(terminal);
+  }
+
+  /** The local room whose message started the terminal's turn (the last one, once it is idle); null — the user's word
+   *  in its terminal, a remote federated room, or not known (none given since the service started). The island lists a
+   *  terminal by itself only for the user's own work: a room's is the room's line (user #2235). */
+  turnRoomOf(terminal: string): string | null {
+    const owner = this.turnRoom.get(terminal);
+    return !owner || owner.startsWith("remote:") ? null : owner;
+  }
 
   /** The text a session is given, counted for its seat (§9 花费: how often a seat was woken and with how much), and
    *  with what stays out of the room said the first time it is given anything. */

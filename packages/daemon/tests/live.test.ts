@@ -1,10 +1,12 @@
 /** The Mac's Live Activity: the rows it shows — terminals at work and waiting, the waiting first — what each waits for
  *  in a form the card can answer, and the turns that ended in the last minute. */
 
-import { homedir } from "node:os";
+import { mkdtempSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { liveSnapshot, toolPhrase, toolWord } from "../src/api/live.js";
+import { liveSnapshot, toolPhrase, toolWord, withNodes } from "../src/api/live.js";
+import { RoomStore } from "../src/rooms/store.js";
 import type { TerminalHost, TerminalInfo, TurnEnd } from "../src/terminals/host.js";
 
 function terminal(over: Partial<TerminalInfo>): TerminalInfo {
@@ -115,5 +117,39 @@ describe("live lines", () => {
     ]), 100);
     const doing = new Map(snap.rows.map((r) => [r.id, r.doing]));
     expect(["k1", "k2", "k3", "k4"].map((id) => doing.get(id))).toEqual(["Edit", "Think", "Allow?", "Answer"]);
+  });
+
+  it("attributes multi-room waiting terminals to the active turnRoom, skips local seat on remote turns, preserves seat/forRoom in withNodes, and counts active remote working seats (#6229)", () => {
+    const home = mkdtempSync(join(tmpdir(), "as-live-6229-"));
+    const rooms = new RoomStore(home);
+    const r1 = rooms.create({ name: "Room One" });
+    const r2 = rooms.create({ name: "Room Two" });
+    const was = { agent: "claude-code", name: "worker", cwd: home, model: null, profile: null };
+    rooms.seat(r1.id, { terminal: "t1", was });
+    rooms.seat(r2.id, { terminal: "t1", was });
+    const r3 = rooms.create({ name: "Remote Host Room" });
+    const rSeat = rooms.seatRemote(r3.id, { nodeId: "peerb", nodeName: "Peer B", peerFingerprint: "f".repeat(64), terminal: "tb1", was });
+
+    const waiting = terminal({ id: "t1", status: "waiting", lastOutputAt: 100 });
+    const h = { list: () => [waiting], get: (id: string) => (id === "t1" ? waiting : undefined), lastTurn: () => null } as unknown as TerminalHost;
+
+    // 1. Multi-room attribution picks r2 (the active turnRoom) instead of roomsOf[0] (r1)
+    const snapLocal = liveSnapshot(h, 200, rooms, () => true, (t, rid) => t === "t1" && rid === r2.id, () => r2.id, (rid, s) => rid === r3.id && s.member === rSeat.member);
+    expect(snapLocal.rows[0]?.seat?.room).toBe(r2.id);
+    expect(snapLocal.rows[0]?.forRoom).toBe(r2.id);
+    // Remote working seat counted in liveRooms
+    expect(snapLocal.rooms?.find((r) => r.id === r3.id)?.working).toBe(1);
+
+    // 2. Federated remote turn on t1 (byRoom=true, turnRoom=null) does NOT falsely attribute `seat` to local r1!
+    const snapRemoteTurn = liveSnapshot(h, 200, rooms, () => true, () => false, () => null);
+    expect(snapRemoteTurn.rows[0]?.seat).toBeUndefined();
+    expect(snapRemoteTurn.rows[0]?.forRoom).toBeUndefined();
+
+    // 3. withNodes preserves `seat` and `forRoom` from remote nodes' waiting LiveRows
+    const emptyOwn = liveSnapshot(undefined, 200);
+    const merged = withNodes(emptyOwn, [{ id: "node-b", name: "Node B", body: snapLocal as unknown as Record<string, unknown>, ahead: 0 }]);
+    expect(merged.rows).toHaveLength(1);
+    expect(merged.rows[0]?.seat).toMatchObject({ room: r2.id, roomName: "Room Two", handle: "worker" });
+    expect(merged.rows[0]?.forRoom).toBe(r2.id);
   });
 });

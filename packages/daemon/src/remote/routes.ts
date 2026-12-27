@@ -221,16 +221,28 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/rooms/federation/:roomId/manifest"],
   ["GET", "/rooms/federation/:roomId/blob"],
   ["PUT", "/rooms/federation/:roomId/upload"],
+  ["GET", "/rooms/federation/terminal-screen"],
+  ["GET", "/rooms/federation/terminal-browser"],
   ["GET", "/rooms/:id"],
   // A room carried from one node to another (rooms/carry.ts, user #328): exported whole, imported as a new room, and a
   // seat with no session running given one of this node's.
   ["GET", "/rooms/:id/export"],
   ["POST", "/rooms/import"],
   ["POST", "/rooms/:id/seats/:handle/terminal"],
+  // Cross-node remote seat inspection & controls proxied through Host A (#6229).
+  ["GET", "/rooms/:id/seats/:handle/terminal"],
+  ["GET", "/rooms/:id/seats/:handle/record"],
+  ["POST", "/rooms/:id/seats/:handle/retry"],
+  ["GET", "/rooms/:id/seats/:handle/models"],
+  ["POST", "/rooms/:id/seats/:handle/model"],
+  ["POST", "/rooms/:id/seats/:handle/effort"],
+  ["GET", "/rooms/:id/seats/:handle/profiles"],
+  ["POST", "/rooms/:id/seats/:handle/continue-as"],
   // The room's stage (rooms/stage.ts, user #368).
   ["POST", "/rooms/:id/stage"],
   ["DELETE", "/rooms/:id/stage/:sid"],
   ["GET", "/rooms/:id/stage/:sid/screen"],
+  ["GET", "/rooms/:id/stage/:sid/stream"],
   ["GET", "/rooms/:id/messages"],
   ["GET", "/rooms/:id/messages/numbers"],
   ["GET", "/rooms/:id/files"],

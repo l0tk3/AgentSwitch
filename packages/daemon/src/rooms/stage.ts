@@ -19,23 +19,33 @@ export type StageSources = {
 
 export type StageAsk = { readonly kind: StageKind; readonly handle?: string | undefined; readonly tab?: string | undefined; readonly path?: string | undefined };
 
-/** What `ask` puts up in room `id`. `self`: the member asking (its own tab or terminal when it names no one). */
-export function stageItemFor(store: RoomStore, id: string, ask: StageAsk, sources: StageSources, self?: string): Omit<StageItem, "id" | "by" | "at"> {
+/** What `ask` puts up in room `id`. `self`: the member asking (its own tab or terminal when it names no one).
+ *  `remoteTabs`: optional pre-fetched browser tabs when staging a cross-node remote seat's tab (#6229). */
+export function stageItemFor(
+  store: RoomStore,
+  id: string,
+  ask: StageAsk,
+  sources: StageSources,
+  self?: string,
+  remoteTabs?: { readonly browser: string | null; readonly tabs: readonly StageTab[] } | null,
+): Omit<StageItem, "id" | "by" | "at"> {
   const room = store.get(id);
   if (ask.kind === "file") return fileItem(store, room, ask.path ?? "");
   const handle = (ask.handle ?? self ?? "").replace(/^@/, "").toLowerCase();
   if (!handle) throw new RoomError(400, "Say whose: `handle`, a member of the room.");
   const seat = room.seats.find((s) => s.handle === handle && s.left === undefined);
   if (!seat || seat.kind !== "session") throw new RoomError(404, `There is no member @${handle} with a session in this room.`);
-  if (!seat.terminal) throw new RoomError(409, `@${handle} has no terminal on this node.`);
-  if (ask.kind === "terminal") return { kind: "terminal", handle, terminal: seat.terminal, title: `@${handle} · terminal` };
-  const found = sources.tabsOf(seat.terminal);
+  const terminal = seat.terminal ?? seat.remote?.terminal;
+  const nodeId = seat.remote?.nodeId;
+  if (!terminal) throw new RoomError(409, `@${handle} has no terminal on this node.`);
+  if (ask.kind === "terminal") return { kind: "terminal", handle, terminal, ...(nodeId ? { nodeId } : {}), title: `@${handle} · terminal` };
+  const found = nodeId ? (remoteTabs ?? null) : sources.tabsOf(terminal);
   if (!found || !found.tabs.length) throw new RoomError(404, `@${handle} has no browser tab open.`);
   const want = (ask.tab ?? "").trim().toLowerCase();
   const tab = !want ? found.tabs[0]!
     : found.tabs.find((t) => t.id === ask.tab) ?? found.tabs.find((t) => t.title.toLowerCase().includes(want) || t.url.toLowerCase().includes(want));
   if (!tab) throw new RoomError(404, `None of @${handle}'s tabs is "${ask.tab}". Its tabs: ${found.tabs.map((t) => `"${t.title || t.url}"`).join(", ")}.`);
-  return { kind: "tab", handle, terminal: seat.terminal, browser: found.browser, tab: tab.id, url: tab.url, title: tab.title || tab.url || `@${handle} · tab` };
+  return { kind: "tab", handle, terminal, ...(nodeId ? { nodeId } : {}), browser: found.browser, tab: tab.id, url: tab.url, title: tab.title || tab.url || `@${handle} · tab` };
 }
 
 /** A file of the shared folder: by its path under the folder, or its whole path inside it. */
