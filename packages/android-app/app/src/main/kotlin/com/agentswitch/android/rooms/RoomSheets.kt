@@ -222,6 +222,9 @@ internal object SeatCardModelControls {
     fun canToggleAdmin(seat: RoomSeat): Boolean =
         !seat.isUser && seat.here && !seat.isRemote
 
+    fun canEndSeat(seat: RoomSeat): Boolean =
+        !seat.isUser && seat.here && !seat.isRemote
+
     fun canEditModel(seat: RoomSeat, card: SeatCard, options: List<TerminalModelOption>): Boolean =
         canLiveSet(seat, card) && options.isNotEmpty() && seat.state == SeatState.Idle && seat.asks == null
 
@@ -493,7 +496,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
         }
         if (brought) {
             LaunchedEffect(Unit) { app.refreshTerminals() }
-            val seated = model.detail?.seats?.filter { it.here }?.mapNotNull { it.terminal }?.toSet() ?: emptySet()
+            val seated = model.detail?.seats?.filter { it.here && !it.isRemote }?.mapNotNull { it.terminal }?.toSet() ?: emptySet()
             val free = app.terminals.terminals.filter { it.isRunning && it.id !in seated }.sortedByDescending { maxOf(it.lastOutputAt, it.createdAt) }
             FormSection("Give It a Session", footer = if (free.isEmpty()) "这个节点上没有空闲的会话，先开一个终端。" else null) {
                 free.forEachIndexed { i, t ->
@@ -562,10 +565,12 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                     }
                 }
             }
-            // What takes it out, in the order of how much they undo.
+            // What takes it out, in the order of how much they undo (remote seats can only be kicked, never ended locally).
             FormSection {
                 FormRow(dim, first = true, onClick = if (busy) null else ({ confirmRemove = true })) { Text("踢出", color = Theme.failed, style = plain(16)) }
-                FormRow(dim, onClick = if (busy) null else ({ confirmEnd = true })) { Text("结束", color = Theme.failed, style = plain(16)) }
+                if (SeatCardModelControls.canEndSeat(seat)) {
+                    FormRow(dim, onClick = if (busy) null else ({ confirmEnd = true })) { Text("结束", color = Theme.failed, style = plain(16)) }
+                }
             }
         }
     }
@@ -768,17 +773,19 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
     ) {
         if (creating) RoomNameFields(name, { name = it }, topic, { topic = it })
         if (peers.isNotEmpty()) {
+            fun selectNode(next: String?) {
+                if (selectedNodeId == next) return
+                selectedNodeId = next
+                picked = emptySet()
+                pickedRemote = emptySet()
+                fresh = emptyList()
+                canAdd = false
+                query = ""
+            }
             FormSection("Node") {
                 val localSelected = selectedPeer == null
                 val localCount = picked.size + fresh.size
-                FormRow(first = true, onClick = {
-                    if (selectedNodeId != null) {
-                        selectedNodeId = null
-                        picked = emptySet()
-                        pickedRemote = emptySet()
-                        query = ""
-                    }
-                }) {
+                FormRow(first = true, onClick = { selectNode(null) }) {
                     if (!classic) Text(if (localSelected) "<x>" else "< >", color = if (localSelected) Theme.signal else Theme.inkDim, style = mono(13, if (localSelected) FontWeight.SemiBold else FontWeight.Normal))
                     Text(app.profile?.name ?: "This Mac", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(if (localCount > 0) "Local · $localCount" else "Local", color = Theme.secondaryInk, style = mono(12))
@@ -788,14 +795,7 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
                     val on = selectedPeer?.id == peer.id
                     val peerPicked = pickedRemote.count { it.first == peer.id }
                     val rowMod = if (peer.online) Modifier else Modifier.alpha(0.45f)
-                    FormRow(rowMod, onClick = if (peer.online) ({
-                        if (selectedNodeId != peer.id) {
-                            selectedNodeId = peer.id
-                            picked = emptySet()
-                            pickedRemote = emptySet()
-                            query = ""
-                        }
-                    }) else null) {
+                    FormRow(rowMod, onClick = if (peer.online) ({ selectNode(peer.id) }) else null) {
                         if (!classic) Text(if (on) "<x>" else "< >", color = if (on) Theme.signal else Theme.inkDim, style = mono(13, if (on) FontWeight.SemiBold else FontWeight.Normal))
                         Text(peer.name, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (!peer.online) {

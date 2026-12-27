@@ -1278,11 +1278,11 @@ private fun RoomWriter(model: RoomPageModel, detail: RoomDetail, focus: FocusReq
     }
 }
 
-/** Where Files on Mac opens for a room's box (the room's, a topic's): the folder the first member seated works in. */
+/** Where Files on Mac opens for a room's box (the room's, a topic's): the folder the first local member seated works in. */
 @Composable
 internal fun roomFilesStart(seats: List<RoomSeat>): String? {
     val app = LocalAppModel.current
-    return seats.filter { !it.isUser && it.left == null }.mapNotNull { it.terminal }
+    return seats.filter { !it.isUser && it.left == null && !it.isRemote }.mapNotNull { it.terminal }
         .firstNotNullOfOrNull { t -> app.terminals.terminals.firstOrNull { it.id == t }?.workdir }
 }
 

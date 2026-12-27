@@ -95,12 +95,14 @@ class SeatCardControlsTest {
         assertFalse(SeatCardModelControls.canEditModel(agyIdle.copy(card = noSets), noSets, agyOptions))
         assertFalse(SeatCardModelControls.canEditEffort(agyIdle.copy(card = noSets), noSets, levels))
 
-        // Federated remote seat (#6064): cannot live-edit model/effort and cannot toggle Admin.
+        // Federated remote seat (#6064): cannot live-edit model/effort, cannot toggle Admin, and cannot End locally.
         val remoteCard = agyCard.copy(node = "Mac Studio")
         val remoteSeat = RoomSeat(handle = "gpu", terminal = "term-9a", from = "Mac Studio", stateName = "idle", card = remoteCard)
         assertTrue(remoteSeat.isRemote)
         assertFalse(SeatCardModelControls.canLiveSet(remoteSeat, remoteCard))
         assertFalse(SeatCardModelControls.canToggleAdmin(remoteSeat))
+        assertFalse(SeatCardModelControls.canEndSeat(remoteSeat))
         assertTrue(SeatCardModelControls.canToggleAdmin(agyIdle))
+        assertTrue(SeatCardModelControls.canEndSeat(agyIdle))
     }
 }
