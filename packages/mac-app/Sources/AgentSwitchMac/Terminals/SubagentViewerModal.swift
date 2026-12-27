@@ -353,6 +353,7 @@ final class SubagentViewerState {
 /// Centered floating Option A modal overlay for inspecting subagent transcripts without losing main-session scroll state.
 struct SubagentViewerModal: View {
     let initialSubId: String
+    let scope: SubagentModalScope
     let harness: String
     let sessionId: String
     let subagents: [SubagentSummary]
@@ -376,7 +377,21 @@ struct SubagentViewerModal: View {
         guard let live = viewer.summary else { return subagents }
         if let idx = subagents.firstIndex(where: { $0.id == live.id }) {
             var copy = subagents
-            copy[idx] = live
+            let existing = subagents[idx]
+            copy[idx] = SubagentSummary(
+                id: live.id,
+                parentId: live.parentId.isEmpty ? existing.parentId : live.parentId,
+                name: live.name.isEmpty ? existing.name : live.name,
+                type: live.type.isEmpty ? existing.type : live.type,
+                status: live.status,
+                startedAt: live.startedAt > 0 ? live.startedAt : existing.startedAt,
+                updatedAt: max(live.updatedAt, existing.updatedAt),
+                steps: live.steps ?? existing.steps,
+                summary: live.summary ?? existing.summary,
+                model: live.model ?? existing.model,
+                activity: live.activity ?? existing.activity,
+                batchId: live.batchId ?? existing.batchId
+            )
             return copy
         }
         return subagents + [live]
@@ -387,7 +402,7 @@ struct SubagentViewerModal: View {
     }
 
     private var siblings: [SubagentSummary] {
-        let list = SubagentTree.siblings(of: activeId, in: mergedSubagents, rootSessionId: sessionId)
+        let list = SubagentTree.scopedSiblings(of: activeId, in: mergedSubagents, scope: scope, rootSessionId: sessionId)
         if !list.isEmpty { return list }
         return activeSummary.map { [$0] } ?? []
     }
@@ -652,7 +667,7 @@ struct SubagentViewerModal: View {
                                 onRetry: nil,
                                 source: source,
                                 subagents: mergedSubagents,
-                                onOpenSubagent: { switchTo($0) },
+                                onOpenSubagent: { subId, _ in switchTo(subId) },
                                 own: {},
                                 showFile: onShowFile
                             ) {

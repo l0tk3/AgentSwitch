@@ -124,7 +124,16 @@ final class SubagentViewerTests: XCTestCase {
 
         XCTAssertTrue(model.simpleMode)
         XCTAssertEqual(model.focused?.record.openSubagentId, "sub-auth")
+        XCTAssertEqual(model.focused?.record.openSubagentScope, .running(pinnedIds: ["sub-auth"]))
         XCTAssertEqual(model.focused?.record.runningSubagents.map(\.id), ["sub-auth"])
+
+        // Turn scope from a timeline row preserves only that turn's item subagent IDs across modal switches.
+        model.focused?.record.openTurnSubagent("sub-old", itemSubagentIds: ["sub-old"])
+        XCTAssertEqual(model.focused?.record.openSubagentId, "sub-old")
+        XCTAssertEqual(model.focused?.record.openSubagentScope, .turn(itemSubagentIds: ["sub-old"]))
+        model.focused?.record.selectOpenSubagent("sub-nested")
+        XCTAssertEqual(model.focused?.record.openSubagentId, "sub-nested")
+        XCTAssertEqual(model.focused?.record.openSubagentScope, .turn(itemSubagentIds: ["sub-old"]))
 
         model.focused?.record.closeSubagent()
         XCTAssertNil(model.focused?.record.openSubagentId)
@@ -505,5 +514,158 @@ final class SubagentViewerTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(60))
         v4.layoutSubtreeIfNeeded()
         if let renderDir { try snapshot(v4, to: renderDir.appendingPathComponent("mac-5887-pixel-dark-modal.png")) }
+    }
+
+    func testScopedModalTopBarRendersAcrossThemes() async throws {
+        let renderDir = ProcessInfo.processInfo.environment["AGENTSWITCH_RENDER_5984_DIR"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+        let savedLook = UserDefaults.standard.string(forKey: InterfaceLook.key)
+        let savedLight = PaletteStore.loadLightID()
+        let savedDark = PaletteStore.loadDarkID()
+        let savedHoliday = UserDefaults.standard.string(forKey: HolidayTheme.activeKey)
+        defer {
+            if let savedLook { UserDefaults.standard.set(savedLook, forKey: InterfaceLook.key) }
+            else { UserDefaults.standard.removeObject(forKey: InterfaceLook.key) }
+            PaletteStore.setLightID(savedLight)
+            PaletteStore.setDarkID(savedDark)
+            if let savedHoliday { UserDefaults.standard.set(savedHoliday, forKey: HolidayTheme.activeKey) }
+            else { UserDefaults.standard.removeObject(forKey: HolidayTheme.activeKey) }
+            InterfaceLook.forgetCache()
+            PaletteCache.shared.forget()
+            PaletteColorTokens.shared.syncIfNeeded()
+        }
+
+        func configureLook(_ look: InterfaceLook) {
+            UserDefaults.standard.set(look.rawValue, forKey: InterfaceLook.key)
+            PaletteStore.setLightID(.default)
+            PaletteStore.setDarkID(.default)
+            UserDefaults.standard.set(HolidayTheme.none.rawValue, forKey: HolidayTheme.activeKey)
+            InterfaceLook.forgetCache()
+            PaletteCache.shared.forget()
+            PaletteColorTokens.shared.syncIfNeeded()
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // Session has 3 historical subagents from earlier turns + 2 currently running subagents in a parallel batch.
+        let subagents: [SubagentSummary] = [
+            SubagentSummary(id: "old-1", parentId: "sess-login", name: "Old Route Audit", type: "Explore", status: .done, startedAt: nowMs - 86_400_000, updatedAt: nowMs - 86_380_000, steps: 5, summary: "Audited legacy routes", model: "Opus 5.5", batchId: "batch-old"),
+            SubagentSummary(id: "old-2", parentId: "sess-login", name: "Codebase Researcher", type: "Explore", status: .done, startedAt: nowMs - 3_600_000, updatedAt: nowMs - 3_582_000, steps: 4, summary: "Located next-param drop in packages/daemon/ui/login.js:42", model: "Opus 5.5", batchId: nil),
+            SubagentSummary(id: "old-3", parentId: "sess-login", name: "Legacy Migration", type: "Explore", status: .done, startedAt: nowMs - 1_800_000, updatedAt: nowMs - 1_770_000, steps: 3, summary: "Checked schema", model: "Sonnet 4.6", batchId: "batch-prev"),
+            SubagentSummary(id: "run-auth", parentId: "sess-login", name: "Auth Auditor", type: "审计鉴权中间件", status: .running, startedAt: nowMs - 24_000, updatedAt: nowMs, steps: 6, summary: "Checking open-redirect validation", model: "Opus 5.5", activity: TerminalActivity(tool: "grep", target: "verifyToken in packages/daemon/src/"), batchId: "batch-cur"),
+            SubagentSummary(id: "run-tests", parentId: "sess-login", name: "Test Runner", type: "跑登录回归测试", status: .running, startedAt: nowMs - 11_000, updatedAt: nowMs, steps: 2, summary: "Running daemon auth regression suite", model: "Sonnet 4.6", activity: TerminalActivity(tool: "Bash", target: "npm test -- auth.test.ts"), batchId: "batch-cur"),
+        ]
+
+        let records: [String: SubagentRecordResponse] = [
+            "run-auth": SubagentRecordResponse(
+                subagent: subagents[3],
+                items: [
+                    RecordItem(id: "u1", kind: .user, at: nowMs - 24_000, text: "Audit packages/daemon/src/auth.ts and session middleware for open-redirect issues."),
+                    RecordItem(id: "a1", kind: .answer, at: nowMs - 5_000, text: "Validated same-origin relative path guard for `next` and verified `SameSite=Lax` on session cookies."),
+                ]
+            ),
+            "old-2": SubagentRecordResponse(
+                subagent: subagents[1],
+                items: [
+                    RecordItem(id: "ou1", kind: .user, at: nowMs - 3_600_000, text: "Locate where the login page drops the next query parameter."),
+                    RecordItem(id: "oa1", kind: .answer, at: nowMs - 3_582_000, text: "Found in `packages/daemon/ui/login.js:42`: form submit redirects to `/` without preserving `next`."),
+                ]
+            ),
+        ]
+
+        func makeScopedPane(openId: String, scope: SubagentModalScope) -> (TerminalsModel, TerminalPaneState) {
+            let model = TerminalsModel(client: { DaemonClient(port: 4711) }, defaults: nil)
+            let info = TerminalInfo(
+                id: "term-login",
+                harness: "claude-code",
+                cwd: "/Users/demo/Projects/AgentSwitch",
+                workdir: "/Users/demo/Projects/AgentSwitch",
+                model: "claude-opus-4-5",
+                mode: "auto",
+                name: "修登录页的跳转",
+                status: "working",
+                cols: 100,
+                rows: 30,
+                createdAt: nowMs - 60_000,
+                agentSessionId: "sess-login",
+                effort: "medium"
+            )
+            model.stage(terminals: [info], sessions: [], gits: [info.workdir: FolderGit(branch: "main", changed: 0)], agents: ["claude-code"])
+            model.setSimple(true)
+            model.select(info.id)
+            let pane = model.focused!
+            pane.record.stage(
+                terminal: info,
+                items: [
+                    RecordItem(id: "m1", kind: .user, at: nowMs - 55_000, text: "排查登录跳转问题并核查鉴权中间件"),
+                    RecordItem(
+                        id: "m2",
+                        kind: .work,
+                        at: nowMs - 24_000,
+                        seconds: 24,
+                        steps: [
+                            RecordStep(kind: .agent, text: "审计鉴权中间件", note: "Auth Auditor", subagentId: "run-auth"),
+                            RecordStep(kind: .agent, text: "跑登录回归测试", note: "Test Runner", subagentId: "run-tests"),
+                        ]
+                    ),
+                ],
+                plan: [],
+                usage: RecordUsage(model: "Opus 5.5", used: 56_000, window: 200_000, effort: "medium"),
+                mode: "auto",
+                activity: nil,
+                since: Date().addingTimeInterval(-24)
+            )
+            pane.record.stageSubagents(subagents, records: records, open: openId, scope: scope)
+            return (model, pane)
+        }
+
+        let size = NSSize(width: 980, height: 680)
+
+        // 1. Classic Light: running scope shows ONLY the 2 running tabs (excludes all 3 historical subagents).
+        configureLook(.classic)
+        let (m1, p1) = makeScopedPane(openId: "run-auth", scope: .running(pinnedIds: ["run-auth", "run-tests"]))
+        let (w1, v1) = host(
+            TerminalRecordPane(state: p1, model: m1, focused: true)
+                .environment(\.interfaceLook, .classic)
+                .environment(\.holidayTheme, .none)
+                .environment(\.onScreen, true),
+            appearance: .aqua,
+            size: size
+        )
+        defer { w1.close() }
+        try await Task.sleep(for: .milliseconds(60))
+        v1.layoutSubtreeIfNeeded()
+        if let renderDir { try snapshot(v1, to: renderDir.appendingPathComponent("mac-5984-classic-light-running.png")) }
+
+        // 2. Classic Dark: single-item historical turn scope shows ONLY Codebase Researcher.
+        let (m2, p2) = makeScopedPane(openId: "old-2", scope: .turn(itemSubagentIds: ["old-2"]))
+        let (w2, v2) = host(
+            TerminalRecordPane(state: p2, model: m2, focused: true)
+                .environment(\.interfaceLook, .classic)
+                .environment(\.holidayTheme, .none)
+                .environment(\.onScreen, true),
+            appearance: .darkAqua,
+            size: size
+        )
+        defer { w2.close() }
+        try await Task.sleep(for: .milliseconds(60))
+        v2.layoutSubtreeIfNeeded()
+        if let renderDir { try snapshot(v2, to: renderDir.appendingPathComponent("mac-5984-classic-dark-turn-single.png")) }
+
+        // 3. Pixel Dark: parallel turn scope (via shared batchId) shows ONLY Auth Auditor & Test Runner.
+        configureLook(.pixel)
+        let (m3, p3) = makeScopedPane(openId: "run-auth", scope: .turn(itemSubagentIds: ["run-auth"]))
+        let (w3, v3) = host(
+            TerminalRecordPane(state: p3, model: m3, focused: true)
+                .environment(\.interfaceLook, .pixel)
+                .environment(\.holidayTheme, .none)
+                .environment(\.onScreen, true),
+            appearance: .darkAqua,
+            size: size
+        )
+        defer { w3.close() }
+        try await Task.sleep(for: .milliseconds(60))
+        v3.layoutSubtreeIfNeeded()
+        if let renderDir { try snapshot(v3, to: renderDir.appendingPathComponent("mac-5984-pixel-dark-turn-batch.png")) }
     }
 }

@@ -28,14 +28,14 @@ extension TerminalsModel {
     }
 
     /// Clicking a sidebar subagent row selects its parent terminal, ensures Simple View is active,
-    /// and opens the Option A subagent viewer directly on `subagentId` (`#5887`).
+    /// and opens the Option A subagent viewer in `running` scope directly on `subagentId` (`#5887`, `#5984`).
     func openSubagent(_ subagentId: String, in terminalId: String) {
         select(terminalId)
         guard here(terminalId) else { return }
         if !simpleMode {
             setSimple(true, pane: focusPane)
         }
-        focused?.record.openSubagent(subagentId)
+        focused?.record.openRunningSubagent(subagentId)
     }
 
     /// The focus to pane `id`: its terminal has the keyboard, the bar and the status bar; an empty pane says what to do.

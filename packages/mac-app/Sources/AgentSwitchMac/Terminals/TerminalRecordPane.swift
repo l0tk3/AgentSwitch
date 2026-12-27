@@ -126,7 +126,7 @@ struct TerminalRecordPane: View {
                                         onRetry: canRetryTurn ? { record.answer("continue") } : nil,
                                         source: source,
                                         subagents: allSubagents,
-                                        onOpenSubagent: { record.openSubagent($0) },
+                                        onOpenSubagent: { subId, itemIds in record.openTurnSubagent(subId, itemSubagentIds: itemIds) },
                                         own: { place.own = Date() },
                                         showFile: { model.files?.show(file: $0.path) }
                                     ) {
@@ -268,13 +268,14 @@ struct TerminalRecordPane: View {
             if let subId = record.openSubagentId, let sessionId = record.sessionId {
                 SubagentViewerModal(
                     initialSubId: subId,
+                    scope: record.openSubagentScope,
                     harness: record.agent,
                     sessionId: sessionId,
                     subagents: record.allSubagents,
                     parentRequests: requests,
                     client: model.client,
                     stagedRecords: stagedSubagentRecords(of: record),
-                    onSelectSubagent: { record.openSubagent($0) },
+                    onSelectSubagent: { record.selectOpenSubagent($0) },
                     onShowFile: { model.files?.show(file: $0.path) },
                     onClose: { record.closeSubagent() }
                 )
@@ -356,8 +357,8 @@ struct RecordRow: View {
     let source: RecordSource?
     /// Known subagent summaries for matching `.agent` steps into clickable drill-down rows (`#5887`).
     var subagents: [SubagentSummary] = []
-    /// Opens a matched subagent id in the Option A modal viewer.
-    var onOpenSubagent: ((String) -> Void)? = nil
+    /// Opens a matched subagent id in the Option A modal viewer along with all subagent IDs from this `RecordItem` (`#5984`).
+    var onOpenSubagent: ((String, Set<String>) -> Void)? = nil
     /// The reader is opening or closing a part of it: the record's length changes by their doing.
     let own: () -> Void
     /// An answer's file (docs/simple-view-v0.md §5.16): the Files column at it.
@@ -434,8 +435,11 @@ struct RecordRow: View {
         // Each with its place among the run's steps: that is how one is asked for whole.
         let steps = Array(item.steps.enumerated()).filter { verbose || $0.element.kind != .think }
         let agentSteps = steps.filter { $0.element.kind == .agent }
+        let itemAgentIds: Set<String> = Set(agentSteps.compactMap { entry in
+            SubagentTree.match(step: entry.element, in: subagents)?.id ?? entry.element.subagentId
+        }.filter { !$0.isEmpty })
         let clickableAgents = agentSteps.compactMap { entry -> (offset: Int, row: SubagentInlineRow)? in
-            guard let row = clickableSubagentStep(entry.element) else { return nil }
+            guard let row = clickableSubagentStep(entry.element, itemAgentIds: itemAgentIds) else { return nil }
             return (entry.offset, row)
         }
         let onlyAgents = !steps.isEmpty && agentSteps.count == steps.count && clickableAgents.count == agentSteps.count && onOpenSubagent != nil
@@ -474,7 +478,7 @@ struct RecordRow: View {
                 }
             } else if shown {
                 ForEach(steps, id: \.offset) { index, step in
-                    if step.kind == .agent, let row = clickableSubagentStep(step) {
+                    if step.kind == .agent, let row = clickableSubagentStep(step, itemAgentIds: itemAgentIds) {
                         row.padding(.leading, 17)
                     } else {
                         RecordStepLine(
@@ -485,7 +489,7 @@ struct RecordRow: View {
                             index: index,
                             opened: PaneRecord.previewOpenStep == "\(item.id)/\(index)",
                             own: own,
-                            onOpenSubagent: step.kind == .agent ? subagentTapAction(for: step) : nil
+                            onOpenSubagent: step.kind == .agent ? subagentTapAction(for: step, itemAgentIds: itemAgentIds) : nil
                         )
                     }
                 }
@@ -499,20 +503,20 @@ struct RecordRow: View {
         }
     }
 
-    private func subagentTapAction(for step: RecordStep) -> ((RecordStep) -> Void)? {
+    private func subagentTapAction(for step: RecordStep, itemAgentIds: Set<String>) -> ((RecordStep) -> Void)? {
         guard let onOpenSubagent else { return nil }
         let targetId = SubagentTree.match(step: step, in: subagents)?.id ?? step.subagentId
         guard let targetId, !targetId.isEmpty else { return nil }
-        return { _ in onOpenSubagent(targetId) }
+        return { _ in onOpenSubagent(targetId, itemAgentIds.union([targetId])) }
     }
 
-    private func clickableSubagentStep(_ step: RecordStep) -> SubagentInlineRow? {
+    private func clickableSubagentStep(_ step: RecordStep, itemAgentIds: Set<String>) -> SubagentInlineRow? {
         guard let onOpenSubagent else { return nil }
         if let matched = SubagentTree.match(step: step, in: subagents) {
-            return SubagentInlineRow(summary: matched, fallbackNote: step.note) { onOpenSubagent(matched.id) }
+            return SubagentInlineRow(summary: matched, fallbackNote: step.note) { onOpenSubagent(matched.id, itemAgentIds.union([matched.id])) }
         }
         if let sid = step.subagentId, !sid.isEmpty {
-            return SubagentInlineRow(step: step) { onOpenSubagent(sid) }
+            return SubagentInlineRow(step: step) { onOpenSubagent(sid, itemAgentIds.union([sid])) }
         }
         return nil
     }
@@ -801,10 +805,10 @@ private struct RecordDock: View {
             }
             // Files that may hold a password, asked about before they go in (docs/files-v0.md §4).
             if let ask = state.asking { FilesAskCard(ask: ask, answer: state.answer).frame(maxWidth: 460, alignment: .leading) }
-            // Pinned running subagents bar right above the floating composer (`#5887`).
+            // Pinned running subagents bar right above the floating composer (`#5887`, `#5984`).
             if !record.runningSubagents.isEmpty {
                 SubagentRunningBar(subagents: record.runningSubagents) { id in
-                    record.openSubagent(id)
+                    record.openRunningSubagent(id)
                 }
             }
             VStack(alignment: .leading, spacing: 0) {

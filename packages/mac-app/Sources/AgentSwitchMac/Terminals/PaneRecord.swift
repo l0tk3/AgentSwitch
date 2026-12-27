@@ -28,6 +28,8 @@ final class PaneRecord {
     private(set) var fetchedSubagents: [SubagentSummary] = []
     /// Currently open subagent id in the Option A modal overlay (`nil` when closed).
     private(set) var openSubagentId: String?
+    /// Top-bar tab scope for the open Option A subagent modal (`#5984`).
+    private(set) var openSubagentScope: SubagentModalScope = .running(pinnedIds: [])
     /// When what it is doing now began.
     private(set) var activitySince: Date?
     /// How far the turn has come, as the agent's own screen counts it (nil: it says nothing).
@@ -159,16 +161,53 @@ final class PaneRecord {
         allSubagents.filter { $0.status == .running }
     }
 
-    /// Opens the Option A modal viewer on `id` and refreshes the subagent list.
-    func openSubagent(_ id: String) {
+    /// Opens the Option A modal viewer in `running` scope (pinned running bar or sidebar row, `#5984`).
+    func openRunningSubagent(_ id: String) {
         guard !id.isEmpty else { return }
+        let pinned = Set(runningSubagents.map(\.id)).union([id])
+        openSubagentScope = .running(pinnedIds: pinned)
         openSubagentId = id
         refreshSubagents()
+    }
+
+    /// Opens the Option A modal viewer in `turn` scope from a timeline `.agent` step (`#5984`).
+    func openTurnSubagent(_ id: String, itemSubagentIds: Set<String>) {
+        guard !id.isEmpty else { return }
+        openSubagentScope = .turn(itemSubagentIds: itemSubagentIds.union([id]))
+        openSubagentId = id
+        refreshSubagents()
+    }
+
+    /// Navigates to `id` within an already-open modal while preserving its active scope (`#5984`).
+    func selectOpenSubagent(_ id: String) {
+        guard !id.isEmpty else { return }
+        if case .running(var pinned) = openSubagentScope {
+            pinned.formUnion(runningSubagents.map(\.id))
+            pinned.insert(id)
+            openSubagentScope = .running(pinnedIds: pinned)
+        }
+        openSubagentId = id
+        refreshSubagents()
+    }
+
+    /// Compatibility entry point defaulting to `running` scope.
+    func openSubagent(_ id: String) {
+        openRunningSubagent(id)
     }
 
     /// Closes the Option A modal viewer without disturbing scroll position or parent state.
     func closeSubagent() {
         if openSubagentId != nil { openSubagentId = nil }
+        openSubagentScope = .running(pinnedIds: [])
+    }
+
+    private func absorbRunningSubagentsIntoScope() {
+        guard openSubagentId != nil, case .running(var pinned) = openSubagentScope else { return }
+        let before = pinned.count
+        pinned.formUnion(runningSubagents.map(\.id))
+        if pinned.count != before {
+            openSubagentScope = .running(pinnedIds: pinned)
+        }
     }
 
     /// Conditionally fetches `GET /sessions/:harness/:id/subagents` (304 ETag) and merges into `fetchedSubagents`.
@@ -186,6 +225,7 @@ final class PaneRecord {
                 guard let self, !Task.isCancelled, gen == self.subagentsFetchGen, id == self.session else { return }
                 self.subagentsVersion = answer.version
                 if self.fetchedSubagents != answer.value { self.fetchedSubagents = answer.value }
+                self.absorbRunningSubagentsIntoScope()
             } catch {
                 // Older daemons or brand-new sessions may return 404/notSupported; fail quietly.
             }
@@ -228,7 +268,7 @@ final class PaneRecord {
         session = id
         items = []; plan = []; usage = nil; mode = nil; more = false; cursor = 0; error = nil; effortAsked = nil; start = nil
         openFiles = []; diffs = [:]
-        fetchedSubagents = []; openSubagentId = nil; subagentsVersion = nil; subagentsFetchGen += 1
+        fetchedSubagents = []; openSubagentId = nil; openSubagentScope = .running(pinnedIds: []); subagentsVersion = nil; subagentsFetchGen += 1
         subagentsTask?.cancel(); subagentsTask = nil
         loaded = session == nil
         // What was being read was of the record before: let go, and this one read at once (review #2552).
@@ -250,7 +290,7 @@ final class PaneRecord {
         session = nil
         toldSession = nil
         items = []; plan = []; usage = nil; mode = nil; more = false; cursor = 0; loaded = false; error = nil; start = nil
-        activity = nil; subagents = []; fetchedSubagents = []; openSubagentId = nil; activitySince = nil; modelNow = nil; effortAsked = nil; modeNow = nil; suggestion = nil; meter = nil; daybreakNow = nil
+        activity = nil; subagents = []; fetchedSubagents = []; openSubagentId = nil; openSubagentScope = .running(pinnedIds: []); activitySince = nil; modelNow = nil; effortAsked = nil; modeNow = nil; suggestion = nil; meter = nil; daybreakNow = nil
         progress = nil; retry = nil; sent = []; choices = nil; notices = []
         writingTimer?.cancel(); writingTimer = nil; writing = nil; writingDone = false
         draft = ""
@@ -273,6 +313,7 @@ final class PaneRecord {
             if now != activity { activity = now; activitySince = Date() }
             if subagents != agents {
                 subagents = agents
+                absorbRunningSubagentsIntoScope()
                 refreshSubagents()
             }
         case .progress(let now):
@@ -944,17 +985,25 @@ final class PaneRecord {
         draft = text
     }
 
-    /// The design preview's: staged subagent summaries, live list, transcripts, and optional open modal id (`#5887`).
+    /// The design preview's: staged subagent summaries, live list, transcripts, and optional open modal id/scope (`#5887`, `#5984`).
     func stageSubagents(
         _ fetched: [SubagentSummary],
         live: [TerminalSubagent] = [],
         records: [String: SubagentRecordResponse] = [:],
-        open: String? = nil
+        open: String? = nil,
+        scope: SubagentModalScope? = nil
     ) {
         fetchedSubagents = fetched
         subagents = live
         stagedSubagentRecords = records
         openSubagentId = open
+        if let scope {
+            openSubagentScope = scope
+        } else if let open {
+            openSubagentScope = .running(pinnedIds: Set(runningSubagents.map(\.id)).union([open]))
+        } else {
+            openSubagentScope = .running(pinnedIds: [])
+        }
     }
     #endif
 }

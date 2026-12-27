@@ -24,6 +24,8 @@ public struct SubagentSummary: Decodable, Sendable, Hashable, Identifiable {
     public let summary: String?
     public let model: String?
     public let activity: TerminalActivity?
+    /// Parallel invocation batch id assigned by the daemon (`#5984`); `nil` on older daemons or standalone runs.
+    public let batchId: String?
 
     public init(
         id: String,
@@ -36,7 +38,8 @@ public struct SubagentSummary: Decodable, Sendable, Hashable, Identifiable {
         steps: Int? = nil,
         summary: String? = nil,
         model: String? = nil,
-        activity: TerminalActivity? = nil
+        activity: TerminalActivity? = nil,
+        batchId: String? = nil
     ) {
         self.id = id
         self.parentId = parentId
@@ -49,10 +52,11 @@ public struct SubagentSummary: Decodable, Sendable, Hashable, Identifiable {
         self.summary = summary.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         self.model = model.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         self.activity = activity
+        self.batchId = batchId.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, parentId, name, type, status, startedAt, updatedAt, steps, summary, model, activity
+        case id, parentId, name, type, status, startedAt, updatedAt, steps, summary, model, activity, batchId
     }
 
     public init(from decoder: Decoder) throws {
@@ -72,6 +76,8 @@ public struct SubagentSummary: Decodable, Sendable, Hashable, Identifiable {
         model = (try? c.decodeIfPresent(String.self, forKey: .model))
             .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         activity = try? c.decodeIfPresent(TerminalActivity.self, forKey: .activity)
+        batchId = (try? c.decodeIfPresent(String.self, forKey: .batchId))
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
     }
 
     private static func decodeTimestamp(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Int64 {
@@ -203,7 +209,8 @@ public enum SubagentTree {
                     steps: existing.steps,
                     summary: existing.summary ?? (liveDoing.isEmpty ? nil : liveDoing),
                     model: existing.model,
-                    activity: activity
+                    activity: activity,
+                    batchId: existing.batchId
                 )
             } else {
                 let activity = liveDoing.isEmpty ? nil : TerminalActivity(tool: "", target: liveDoing, note: liveDoing)
@@ -297,6 +304,48 @@ public enum SubagentTree {
     public static func children(of id: String, in subagents: [SubagentSummary]) -> [SubagentSummary] {
         subagents.filter { $0.parentId == id }
     }
+
+    /// Scoped sibling tabs for the Option A modal top bar (`#5984`):
+    /// - Nested child (`parentId` points to another known subagent): always returns that parent's direct children.
+    /// - Top-level under `.running(pinnedIds:)`: returns pinned IDs (retained even after finishing mid-read) plus any
+    ///   currently running top-level subagents and the active ID — never historical subagents from earlier turns.
+    /// - Top-level under `.turn(itemSubagentIds:)`: returns top-level subagents belonging to the same `RecordItem`'s
+    ///   `.agent` steps or sharing the active subagent's non-empty `batchId` (falling back to only `id` when single).
+    public static func scopedSiblings(
+        of id: String,
+        in subagents: [SubagentSummary],
+        scope: SubagentModalScope,
+        rootSessionId: String? = nil
+    ) -> [SubagentSummary] {
+        let known = Set(subagents.map(\.id))
+        let current = subagents.first(where: { $0.id == id })
+
+        if let current, !current.parentId.isEmpty, current.parentId != rootSessionId, known.contains(current.parentId) {
+            return subagents.filter { $0.parentId == current.parentId }
+        }
+
+        let topLevel = subagents.filter { $0.parentId.isEmpty || $0.parentId == rootSessionId || !known.contains($0.parentId) }
+        switch scope {
+        case .running(let pinnedIds):
+            return topLevel.filter { pinnedIds.contains($0.id) || $0.status == .running || $0.id == id }
+        case .turn(let itemSubagentIds):
+            let currentBatch = current?.batchId.flatMap { $0.isEmpty ? nil : $0 }
+            return topLevel.filter { sub in
+                if sub.id == id { return true }
+                if itemSubagentIds.contains(sub.id) { return true }
+                if let currentBatch, sub.batchId == currentBatch { return true }
+                return false
+            }
+        }
+    }
+}
+
+/// Top-bar tab scope for the Option A subagent viewer (`#5984`).
+public enum SubagentModalScope: Equatable, Hashable, Sendable {
+    /// Opened from the pinned running bar or sidebar subagent row.
+    case running(pinnedIds: Set<String>)
+    /// Opened from a timeline `.agent` row inside a specific `RecordItem`.
+    case turn(itemSubagentIds: Set<String>)
 }
 
 extension DaemonClient {

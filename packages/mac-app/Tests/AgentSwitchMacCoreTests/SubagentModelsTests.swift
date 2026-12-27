@@ -214,4 +214,84 @@ final class SubagentModelsTests: XCTestCase {
         XCTAssertTrue(recordedQueries.contains("limit=40&before=99"))
         XCTAssertTrue(recordedQueries.contains("work=work-1"))
     }
+
+    func testSubagentSummaryDecodesOptionalBatchIdAndPreservesOnMerge() throws {
+        let withBatch = Data(#"{"id":"s1","parentId":"root","name":"Auditor","type":"Explore","status":"done","startedAt":100,"updatedAt":200,"batchId":"turn-7"}"#.utf8)
+        let decoded = try JSONDecoder().decode(SubagentSummary.self, from: withBatch)
+        XCTAssertEqual(decoded.batchId, "turn-7")
+
+        let withoutBatch = Data(#"{"id":"s2","parentId":"root","name":"Legacy","type":"Explore","status":"done","startedAt":100,"updatedAt":200}"#.utf8)
+        let legacy = try JSONDecoder().decode(SubagentSummary.self, from: withoutBatch)
+        XCTAssertNil(legacy.batchId)
+
+        let blankBatch = Data(#"{"id":"s3","parentId":"root","name":"Blank","type":"Explore","status":"done","startedAt":100,"updatedAt":200,"batchId":"  "}"#.utf8)
+        let blank = try JSONDecoder().decode(SubagentSummary.self, from: blankBatch)
+        XCTAssertNil(blank.batchId)
+
+        // Merging live SSE overlay preserves batchId from fetched summary.
+        let merged = SubagentTree.merge(
+            live: [TerminalSubagent(id: "s1", type: "Explore", name: "Auditor", doing: "Grep")],
+            fetched: [decoded],
+            rootSessionId: "root",
+            nowMs: 300
+        )
+        XCTAssertEqual(merged.first?.batchId, "turn-7")
+        XCTAssertEqual(merged.first?.status, .running)
+    }
+
+    func testScopedSiblingsRunningAndTurnScopesExcludeHistoricalAndKeepNested() {
+        let old1 = SubagentSummary(id: "old-1", parentId: "root", name: "Yesterday Search", type: "Explore", status: .done, startedAt: 100, updatedAt: 200, batchId: "b-old")
+        let old2 = SubagentSummary(id: "old-2", parentId: "root", name: "Standalone Old", type: "Explore", status: .done, startedAt: 300, updatedAt: 400, batchId: nil)
+        let runA = SubagentSummary(id: "run-a", parentId: "root", name: "Auth Auditor", type: "code-reviewer", status: .running, startedAt: 1000, updatedAt: 1200, batchId: "b-now")
+        let runB = SubagentSummary(id: "run-b", parentId: "root", name: "Test Runner", type: "general-purpose", status: .running, startedAt: 1100, updatedAt: 1200, batchId: "b-now")
+        let nested1 = SubagentSummary(id: "nest-1", parentId: "run-a", name: "Cookie Checker", type: "Explore", status: .done, startedAt: 1150, updatedAt: 1180)
+        let nested2 = SubagentSummary(id: "nest-2", parentId: "run-a", name: "CSRF Checker", type: "Explore", status: .running, startedAt: 1160, updatedAt: 1200)
+        let all = [old1, old2, runA, runB, nested1, nested2]
+
+        // 1. Running scope pins the running set at open time and excludes old historical subagents.
+        let runningScope: SubagentModalScope = .running(pinnedIds: ["run-a", "run-b"])
+        XCTAssertEqual(
+            SubagentTree.scopedSiblings(of: "run-a", in: all, scope: runningScope, rootSessionId: "root").map(\.id),
+            ["run-a", "run-b"]
+        )
+
+        // 2. When run-a finishes mid-read and a new run-c spawns, run-a stays pinned and run-c joins dynamically.
+        let runADone = SubagentSummary(id: "run-a", parentId: "root", name: "Auth Auditor", type: "code-reviewer", status: .done, startedAt: 1000, updatedAt: 1500, batchId: "b-now")
+        let runC = SubagentSummary(id: "run-c", parentId: "root", name: "Lint Checker", type: "Explore", status: .running, startedAt: 1400, updatedAt: 1500, batchId: "b-next")
+        let updatedAll = [old1, old2, runADone, runB, runC, nested1, nested2]
+        XCTAssertEqual(
+            SubagentTree.scopedSiblings(of: "run-a", in: updatedAll, scope: runningScope, rootSessionId: "root").map(\.id),
+            ["run-a", "run-b", "run-c"]
+        )
+
+        // 3. Turn scope for a single standalone subagent shows only itself.
+        XCTAssertEqual(
+            SubagentTree.scopedSiblings(of: "old-2", in: all, scope: .turn(itemSubagentIds: ["old-2"]), rootSessionId: "root").map(\.id),
+            ["old-2"]
+        )
+
+        // 4. Turn scope includes same RecordItem `.agent` steps AND same non-empty batchId siblings, excluding other turns.
+        XCTAssertEqual(
+            SubagentTree.scopedSiblings(of: "run-a", in: all, scope: .turn(itemSubagentIds: ["run-a"]), rootSessionId: "root").map(\.id),
+            ["run-a", "run-b"]
+        )
+        XCTAssertEqual(
+            SubagentTree.scopedSiblings(of: "old-1", in: all, scope: .turn(itemSubagentIds: ["old-1"]), rootSessionId: "root").map(\.id),
+            ["old-1"]
+        )
+
+        // 5. Drilling into a nested subagent always shows its parent's direct children + breadcrumbs regardless of root scope.
+        XCTAssertEqual(
+            SubagentTree.scopedSiblings(of: "nest-1", in: all, scope: runningScope, rootSessionId: "root").map(\.id),
+            ["nest-1", "nest-2"]
+        )
+        XCTAssertEqual(
+            SubagentTree.scopedSiblings(of: "nest-1", in: all, scope: .turn(itemSubagentIds: ["run-a"]), rootSessionId: "root").map(\.id),
+            ["nest-1", "nest-2"]
+        )
+        XCTAssertEqual(
+            SubagentTree.breadcrumbs(to: "nest-1", in: all, rootSessionId: "root").map(\.id),
+            ["run-a", "nest-1"]
+        )
+    }
 }
