@@ -218,6 +218,35 @@ describe.runIf(existsSync(SYSTEM_OPENSSL))("two nodes", () => {
     expect((await nodesOf(b))[0]!.state).toBe("revoked");
   });
 
+  it("re-pairing after a peer lost its outbound record revokes the replaced inbound device locally (#6218)", async () => {
+    const [a, b] = [await node("Studio"), await node("Laptop")];
+    await pair(b, a);
+    const oldInboundOnA = (await nodesOf(a))[0]!.inbound!;
+    const oldInboundOnB = (await nodesOf(b))[0]!.inbound!;
+    // Simulate B losing its outbound record for A without A receiving DELETE /me (e.g. offline remove or reset).
+    const bPeerId = (await nodesOf(b))[0]!.id;
+    b.d.nodes.book.remove(bPeerId);
+    expect(b.d.nodes.book.list()).toEqual([]);
+    // Re-pair B -> A: A's pairBack replaces A's inbound for B and MUST revoke oldInboundOnA locally (no ghost row!).
+    expect((await pair(b, a)).body).toMatchObject({ ok: true, back: "paired" });
+    const activeOnA = (await devicesOf(a)).filter((d) => d.revokedAt === null);
+    expect(activeOnA).toHaveLength(1);
+    expect(activeOnA[0]!.id).not.toBe(oldInboundOnA);
+    expect((await nodesOf(a))[0]!.inbound).toBe(activeOnA[0]!.id);
+    const activeOnB = (await devicesOf(b)).filter((d) => d.revokedAt === null);
+    expect(activeOnB).toHaveLength(1);
+    expect(activeOnB[0]!.id).not.toBe(oldInboundOnB);
+    expect((await nodesOf(b))[0]!.inbound).toBe(activeOnB[0]!.id);
+    // Reverse: simulate A losing its outbound record for B without B receiving DELETE /me, then re-pair B -> A so B's add() revokes its previous inbound locally too.
+    const prevInboundOnB2 = activeOnB[0]!.id;
+    a.d.nodes.book.remove((await nodesOf(a))[0]!.id);
+    expect((await pair(b, a)).body).toMatchObject({ ok: true, back: "paired" });
+    const activeOnB2 = (await devicesOf(b)).filter((d) => d.revokedAt === null);
+    expect(activeOnB2).toHaveLength(1);
+    expect(activeOnB2[0]!.id).not.toBe(prevInboundOnB2);
+    expect((await nodesOf(b))[0]!.inbound).toBe(activeOnB2[0]!.id);
+  });
+
   it("refuses what is not a link, its own link, a node it cannot reach and a certificate that is not the link's", async () => {
     const [a, b] = [await node("Studio"), await node("Laptop")];
     expect((await b.local("POST", "/nodes", { link: "https://example.com" })).status).toBe(400);

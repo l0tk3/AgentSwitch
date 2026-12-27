@@ -144,8 +144,10 @@ export class Nodes {
       // A node that does not know the way back says nothing about it: not taken.
       const back: BackOutcome = !own ? "none" : r.body.back === "paired" ? "paired" : r.body.back === "failed" ? "failed" : "declined";
       const inbound = back === "paired" && ticket ? this.ticketDevices.get(normalizeCode(ticket.code) ?? "") ?? null : null;
+      const prevInbound = this.book.list().find((p) => p.fingerprint === payload.fp)?.inbound ?? null;
       await this.retire(payload.fp, host);
       const peer = this.book.put({ name: payload.name, kind: null, port: payload.port, fingerprint: payload.fp, lan: payload.lan, tailnet: payload.tailnet, last: host, gate: payload.gate, deviceId, token, pairedAt: this.now(), inbound });
+      this.retireInbound(prevInbound, inbound);
       this.statusCache = null;
       this.log(`nodes: paired with "${peer.name}" (${peer.id}) at ${host}; the way back: ${back}`);
       void this.learn(peer, host);
@@ -184,8 +186,10 @@ export class Nodes {
       const token = r.body.token;
       const deviceId = r.body.deviceId;
       if (r.status !== 200 || typeof token !== "string" || typeof deviceId !== "string") { this.log(`nodes: the way back to "${payload.name}" was answered ${r.status}`); return "failed"; }
+      const prevInbound = this.book.list().find((p) => p.fingerprint === payload.fp)?.inbound ?? null;
       await this.retire(payload.fp, host);
       const peer = this.book.put({ name: payload.name, kind: null, port: payload.port, fingerprint: payload.fp, lan: payload.lan, tailnet: payload.tailnet, last: host, gate: payload.gate, deviceId, token, pairedAt: this.now(), inbound });
+      this.retireInbound(prevInbound, inbound);
       this.statusCache = null;
       this.log(`nodes: paired back with "${peer.name}" (${peer.id}) at ${host}`);
       void this.learn(peer, host);
@@ -202,6 +206,14 @@ export class Nodes {
     const before = this.book.list().find((p) => p.fingerprint === fingerprint);
     if (!before) return;
     await this.dialer.json({ host, port: before.port, fingerprint }, "DELETE", "/me", { token: before.token, timeoutMs: TELL_TIMEOUT_MS }).catch(() => undefined);
+  }
+
+  /** A node paired again with a fresh inbound device: revoke any previous inbound device for the same peer
+   *  fingerprint so it is never left behind as an orphaned one-way row when the peer could not retire it (#6218). */
+  private retireInbound(prevInbound: string | null | undefined, nextInbound: string | null): void {
+    if (!prevInbound || !nextInbound || prevInbound === nextInbound) return;
+    this.o.store.revokeDevice(prevInbound);
+    this.o.remote?.presence.disconnect(prevInbound);
   }
 
   /** Stop using a node: it is asked to revoke this node's device there (which it does when it can be reached), and
