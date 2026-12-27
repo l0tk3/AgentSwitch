@@ -1048,6 +1048,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const seat = room.seats.find((s) => s.handle === handle);
       if (!seat) throw new RoomError(404, `房间里没有 @${handle}`);
       if (seat.kind === "user") throw new RoomError(400, "用户没有会话");
+      if (seat.remote) throw new RoomError(400, "远端节点成员不支持直接替换本机终端，请先移出群聊");
       const now = seat.terminal ? host()?.get(seat.terminal) ?? null : null;
       if (now && now.status !== "exited") throw new RoomError(409, "这个席位的会话还在运行。");
       const info = host()?.get(body.data.terminal);
@@ -1069,6 +1070,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const seat = room.seats.find((s) => s.handle === handle);
       if (!seat) throw new RoomError(404, `房间里没有 @${handle}`);
       if (seat.kind === "user") throw new RoomError(400, "用户没有会话");
+      if (seat.remote) throw new RoomError(400, "远端节点成员不支持从本机恢复会话");
       if (seat.left !== undefined) throw new RoomError(403, "这个席位已经离开房间");
       const info = seat.terminal ? host()?.get(seat.terminal) ?? null : null;
       if (info && info.status !== "exited") throw new RoomError(409, "这个会话还在运行。");
@@ -1139,6 +1141,17 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const id = c.req.param("id"), handle = c.req.param("handle").replace(/^@/, "").toLowerCase(), close = c.req.query("close");
       if (close !== undefined && close !== "end" && close !== "delete") return c.json({ error: "close is end or delete" }, 400);
       const room = rooms.get(id), seat = room.seats.find((s) => s.handle === handle);
+      // Remote seats cannot be ended/deleted from host A; check `seat.remote` BEFORE `closeSeat` so `?close=end|delete`
+      // never falls into local `closeSeat` or claims to have terminated the remote terminal (#6162)!
+      if (seat?.remote) {
+        if (close) throw new RoomError(400, "远端节点成员不支持直接结束或删除会话，请仅移出群聊");
+        if (seat.left === undefined) {
+          if (deps.roomFederation) await deps.roomFederation.host.unseatRemote(id, handle);
+          else rooms.unseat(id, handle);
+          deps.roomsChanged?.(id);
+        }
+        return c.json({ ok: true, closed: false });
+      }
       // Ended with work unfinished: it writes its handover note first, unless the user says now (`now=1`).
       if (close && seat?.terminal && deps.callLocal) {
         const live = host()?.get(seat.terminal);
@@ -1146,10 +1159,6 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         const org = roomOrg(deps.callLocal);
         const how = await closeSeat({ store: rooms, stop: (t, transcript, wait) => org.stop(t, transcript, wait), changed: (r) => deps.roomsChanged?.(r) }, id, handle, YOU, close === "delete", handoff);
         return c.json({ ok: true, closed: how === "closed", handingOver: how === "handing over" });
-      }
-      if (seat?.remote && seat.left === undefined && deps.roomFederation) {
-        await deps.roomFederation.host.unseatRemote(id, handle);
-        return c.json({ ok: true, closed: false });
       }
       if (seat?.left === undefined) rooms.unseat(id, handle);
       deps.roomsChanged?.(id);
@@ -1165,6 +1174,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       if (!deps.callLocal) throw new RoomError(503, "这个服务不能恢复会话。");
       // What a terminal's record says of its session while it is still here is kept first: the seat resumes from that.
       for (const seat of rooms.get(id).seats) {
+        if (seat.remote) continue;
         const info = seat.terminal && seat.left === undefined ? host()?.get(seat.terminal) ?? null : null;
         const session = info ? sessionOf(info) : null;
         if (session) rooms.note(id, seat.handle, session);
@@ -1184,7 +1194,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const terminals = host();
       const trusted: string[] = [];
       for (const seat of rooms.get(id).seats) {
-        if (seat.kind !== "session" || seat.left !== undefined || !seat.terminal || !terminals) continue;
+        if (seat.kind !== "session" || seat.left !== undefined || seat.remote || !seat.terminal || !terminals) continue;
         const info = terminals.get(seat.terminal);
         const yes = info ? trustYes(info) : null;
         if (!yes) continue;

@@ -526,6 +526,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   });
   const roomKit: RoomKit = new RoomKit({ store: rooms, seat: (terminal) => roomSeat(terminal), delivery: roomDelivery, org: () => (roomAsk ? roomOrg(roomAsk, roomPolicy) : null), startLimit: (terminal) => dispatchDesk.limitOf(terminal),
     protected: prot,
+    unseatRemote: (roomId, handle, by) => (federationHost ? federationHost.unseatRemote(roomId, handle, by) : Promise.resolve(false)),
     stageSources: { tabsOf: (t) => terminalBrowserTabs({ ...(terminals ? { terminals } : {}), ...(profileBrowsers ? { profileBrowsers } : {}), ...(browser ? { browser } : {}) }, t) },
     ...(passwordTools ? { extra: passwordTools } : {}) });
   let seatRewind: SeatRewind | null = null;

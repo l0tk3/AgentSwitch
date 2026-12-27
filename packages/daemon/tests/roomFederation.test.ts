@@ -1907,12 +1907,14 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
 
     // 2. Remote seat setCanAdd refusal + HTTP API: PATCH seatView preserves remote state & PUT avatar reads back via avatarOf
     expect(() => m.a.store.setCanAdd(id, seat.handle, true)).toThrow();
+    let localCalls = 0;
     const app = new Hono();
     mountRooms(app, {
       rooms: m.a.store,
       roomDelivery: m.a.delivery,
       roomKit: m.a.kit,
       roomFederation: { host: m.hostA, peer: m.peerB, nodes: { book: m.a.book, dialer: {} as never } },
+      callLocal: async () => { localCalls++; return { status: 200, body: {} }; },
     } as unknown as ApiDeps);
 
     const patchRes = await app.request(`/rooms/${id}/seats/${seat.handle}`, {
@@ -1933,6 +1935,18 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     expect(putAv.status).toBe(200);
     const savedSeat = m.a.store.get(id).seats.find((s) => s.member === seat.member)!;
     expect(m.a.store.avatarOf(savedSeat)?.classic?.emoji).toBe("🦊");
+
+    // 2b. Remote seat rejects `DELETE ?close=end|delete`, `POST /resume`, `POST /terminal` with 400 and batch `POST /rooms/:id/resume` skips it while preserving active binding (#6162)
+    expect((await app.request(`/rooms/${id}/seats/${seat.handle}?close=end`, { method: "DELETE" })).status).toBe(400);
+    expect((await app.request(`/rooms/${id}/seats/${seat.handle}?close=delete`, { method: "DELETE" })).status).toBe(400);
+    expect((await app.request(`/rooms/${id}/seats/${seat.handle}/resume`, { method: "POST" })).status).toBe(400);
+    expect((await app.request(`/rooms/${id}/seats/${seat.handle}/terminal`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ terminal: "local-t" }) })).status).toBe(400);
+    const batchResume = await app.request(`/rooms/${id}/resume`, { method: "POST" });
+    expect(batchResume.status).toBe(200);
+    expect(await batchResume.json()).toEqual({ resumed: [], failed: [] });
+    expect(localCalls).toBe(0);
+    expect(m.peerB.listBindings()).toHaveLength(1);
+    expect(m.a.store.remoteSeats(id)).toHaveLength(1);
 
     // 3. DELETE /rooms/:id proactively sends `unbind` (non-blocking) AND dissolved room returns 410 across all federation routes
     const delRes = await app.request(`/rooms/${id}`, { method: "DELETE" });

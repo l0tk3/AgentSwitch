@@ -294,7 +294,7 @@ export async function resumeSeat(store: RoomStore, org: Pick<KitOrg, "resume" | 
 export async function resumeEnded(store: RoomStore, org: Pick<KitOrg, "resume" | "stop">, roomId: string, stateOf: (terminal: string) => string | null, wasOf: (terminal: string) => SeatWas | null, except?: string): Promise<{ readonly handle: string; readonly error?: string }[]> {
   const done: { handle: string; error?: string }[] = [];
   for (const seat of store.get(roomId).seats) {
-    if (seat.kind !== "session" || seat.left !== undefined || seat.handle === except || !seat.terminal) continue;
+    if (seat.kind !== "session" || seat.left !== undefined || seat.remote || seat.handle === except || !seat.terminal) continue;
     const state = stateOf(seat.terminal);
     if (state !== null && state !== "exited") continue;
     try { await resumeSeat(store, org, roomId, seat, wasOf); done.push({ handle: seat.handle }); }
@@ -331,6 +331,7 @@ export async function closeSeat(
   const room = o.store.get(roomId);
   const seat = room.seats.find((x) => x.handle === handle);
   if (!seat) throw new RoomError(404, `There is no @${handle} in this room.`);
+  if (seat.remote) throw new RoomError(400, `@${handle} runs on another node and can not be ended or deleted here; kick it from the room instead.`);
   const sessionInOtherRoom = (agent: string, sessionId: string): boolean =>
     o.store.list().some((other) => other.id !== roomId && other.seats.some((s) => s.left === undefined && s.was?.agent === agent && s.session?.id === sessionId));
   const finish = async (): Promise<boolean> => {
@@ -393,6 +394,8 @@ export class RoomKit {
     readonly stageSources?: StageSources;
     /** Protected daemon paths no session may attach to a room message or spawn a terminal inside (#5237 C-1, H-5). */
     readonly protected?: ProtectedPaths;
+    /** Unseat a cross-node federated member and notify its peer node (#6162). */
+    readonly unseatRemote?: (roomId: string, handle: string, by?: string) => Promise<boolean>;
     /** More tools every terminal has, in a room or not (the password book's, vault/passwordTools.ts, user #865). */
     readonly extra?: { tools(): readonly KitTool[]; has(name: string): boolean; call(terminal: string, name: string, args: Record<string, unknown>): KitAnswer | Promise<KitAnswer> }; }) {}
 
@@ -899,6 +902,7 @@ export class RoomKit {
       }
       case "end":
       case "delete": {
+        if (target.remote) throw new RoomError(400, `@${target.handle} runs on another node and can not be ended or deleted here; kick it from the room instead.`);
         // Only what a session brought up: the user's own sessions are the user's to close.
         if (!target.byAgent) throw new RoomError(403, `@${target.handle} was started by the user, not by a session: only the user closes it. You can kick it out of the room.`);
         if (target.canAdd) throw new RoomError(403, "Only the user may end or delete an admin.");
@@ -928,12 +932,14 @@ export class RoomKit {
           : `@${target.handle} is out of "${room.name}"; its terminal was not there to close any more (already closed, or the service started again since).`;
       }
       case "kick": {
-        this.o.store.unseat(room.id, target.handle, me.handle);
+        if (target.remote && this.o.unseatRemote) await this.o.unseatRemote(room.id, target.handle, me.handle);
+        else this.o.store.unseat(room.id, target.handle, me.handle);
         this.o.changed?.(room.id);
         this.o.delivery.look();
         return `@${target.handle} is out of "${room.name}". Its session keeps running outside the room; the user or an admin can bring it back with room_admin add.`;
       }
       case "resume": {
+        if (target.remote) throw new RoomError(400, `@${target.handle} runs on another node and can not be resumed from here.`);
         if (target.left !== undefined) throw new RoomError(403, `@${target.handle} has left the room.`);
         const live = target.terminal ? this.o.seat(target.terminal) : null;
         if (live && live.state !== "exited") throw new RoomError(409, `@${target.handle} has not ended (${live.state}).`);
