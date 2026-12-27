@@ -21,16 +21,46 @@
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
 import { basename, join, relative, sep } from "node:path";
 import type { RemoteCaller } from "../core/caller.js";
 import { FEDERATION_STATE_DIR, isRoomAttachmentDenied, type ProtectedPaths } from "../core/protected.js";
-import type { NodeBook, Peer } from "../nodes/book.js";
-import type { Dialer } from "../nodes/dial.js";
 import type { FederationDeliveryPhase, FederationDeliveryRow } from "./db.js";
 import type { RoomDelivery } from "./delivery.js";
 import type { KitAnswer, RoomKit } from "./kit.js";
 import type { SeatLive } from "./state.js";
 import { MAX_FILES, MAX_PUT, RECORD_DIR, RoomError, type Room, type RoomStore, type Seat, type SeatRemote, type SeatWas } from "./store.js";
+
+/** Narrow structural view of a paired peer (`nodes/book.ts` `Peer`), keeping `rooms/` a clean leaf layer (`tests/layers.test.ts`). */
+export type FederationPeerInfo = {
+  readonly id: string;
+  readonly name: string;
+  readonly port: number;
+  readonly fingerprint: string;
+  readonly lan: readonly string[];
+  readonly tailnet: readonly string[];
+  readonly last: string | null;
+  readonly token: string;
+  readonly inbound: string | null;
+};
+
+/** Narrow structural view of `nodes/book.ts` `NodeBook`. */
+export type FederationPeerBook = {
+  getById(id: string): FederationPeerInfo | undefined;
+  byFingerprint(fingerprint: string): FederationPeerInfo | undefined;
+  byInbound(deviceId: string): FederationPeerInfo | undefined;
+};
+
+/** Narrow structural view of `nodes/dial.ts` `Dialer`. */
+export type FederationDialer = {
+  reach(node: { readonly fingerprint: string; readonly port: number; readonly last: string | null; readonly lan: readonly string[]; readonly tailnet: readonly string[] }, fresh?: boolean): Promise<string | null>;
+  json(target: { readonly host: string; readonly port: number; readonly fingerprint: string }, method: string, path: string, opts?: { readonly token?: string; readonly json?: unknown; readonly timeoutMs?: number }): Promise<{ readonly status: number; readonly body: Record<string, unknown> }>;
+  send(target: { readonly host: string; readonly port: number; readonly fingerprint: string }, sent: { readonly method: string; readonly path: string; readonly headers?: Record<string, string>; readonly body?: Buffer; readonly headTimeoutMs?: number }): Promise<IncomingMessage>;
+};
+
+type Peer = FederationPeerInfo;
+type NodeBook = FederationPeerBook;
+type Dialer = FederationDialer;
 
 export class FederationError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
