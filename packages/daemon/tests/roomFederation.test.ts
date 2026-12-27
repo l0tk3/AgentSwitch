@@ -1791,5 +1791,23 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       expect(both).toContain("stay6114");
       m.hostA.close();
     }
+
+    // 20. Delayed `bind` response arriving AFTER a newer `exited` heartbeat must NOT overwrite `exited` back to `idle` (#6119)
+    {
+      const { m, enroll } = lab();
+      const entered = barrier(), release = barrier(), origA = m.transportA.json;
+      m.transportA.json = async (...a) => {
+        const r = await origA(...a);
+        if (a[2].endsWith("/bind")) { entered.go(); await release.wait; }
+        return r;
+      };
+      const binding = enroll(); await entered.wait;
+      m.b.terminalAlive.set("one", { state: "exited", sessionId: "first" });
+      await m.peerB.reconcileAllHosts();
+      release.go();
+      const seat = await binding;
+      expect(m.hostA.remoteLiveState(seat)).toBe("exited");
+      m.hostA.close();
+    }
   });
 });

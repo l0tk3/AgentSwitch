@@ -299,10 +299,13 @@ export class FederationHost {
         void this.sendUnbind(peer, roomId, seat.member, seat.remote.leaseEpoch);
         throw new RoomError(409, "远端席位已在绑定期间被移出");
       }
-      if (typeof res.body.hbSeq === "number" && Number.isSafeInteger(res.body.hbSeq) && res.body.hbSeq > 0) {
-        this.lastHbSeq.set(peer.fingerprint, Math.max(this.lastHbSeq.get(peer.fingerprint) ?? 0, res.body.hbSeq));
+      const prevHb = this.lastHbSeq.get(peer.fingerprint) ?? 0;
+      const bindHbSeq = typeof res.body.hbSeq === "number" && Number.isSafeInteger(res.body.hbSeq) && res.body.hbSeq > 0 ? res.body.hbSeq : 0;
+      if (bindHbSeq > prevHb) this.lastHbSeq.set(peer.fingerprint, bindHbSeq);
+      // Do NOT overwrite a fresher state (e.g. `"exited"`) already reported by a newer heartbeat (`prevHb > bindHbSeq`; #6119)!
+      if (bindHbSeq === 0 || bindHbSeq >= prevHb) {
+        this.noteRemoteState(peer, seat.member, seat.remote.leaseEpoch, "idle");
       }
-      this.noteRemoteState(peer, seat.member, seat.remote.leaseEpoch, "idle");
       this.o.changed?.(roomId);
       return seat;
     } catch (err) {
