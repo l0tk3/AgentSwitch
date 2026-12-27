@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.0
+
+- **Cross-Node Room Sessions**: Invite active agent sessions from mutually paired peer nodes into a Chat Room on the host node over TLS-pinned mutual authentication, with isolated per-host/per-room mirror storage (`remote-rooms/<hostNodeId>/<roomId>/`), on-demand SHA-256 incremental sync, and automatic reference-counted cleanup on leave or room dissolve.
+- **Weak-Network & Crash-Safe Delivery**: Two-phase frozen-batch message delivery, atomic synchronous RPC idempotency, Lamport heartbeat sequence ordering, durable unread/turn-end recovery, and two-pass attachment validation harden cross-node rooms against disconnects, replays, restarts, and message deletions.
+- **Mac, iOS & Android Cross-Node Room UI**: Adds paired-node switching in Add Sessions (with offline indicators), origin node badges in member lists and cards, and full client + daemon guards preventing remote members from being promoted to admin or locally ended, deleted, rebound, or resumed.
+
 ## v1.6.2
 
 - **Browser Engine & Playwright 1.65+**: Supports the upstream Camoucat repository and unlocks Playwright `1.65.2` for `beta.45+` builds, adds a pre-release toggle, cached instant version switching, and safe cleanup of unused engine binaries (preserving cookies, fingerprints, and profiles), plus fixes remote Mac engine status and table contrast.
