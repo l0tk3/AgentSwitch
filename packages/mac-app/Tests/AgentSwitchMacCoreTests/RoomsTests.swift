@@ -698,6 +698,8 @@ final class RoomsTests: XCTestCase {
             XCTAssertEqual(RoomQuietOverride(quiet: room.room.quiet).value, expected)
         }
         XCTAssertEqual(RoomQuietOverride.allCases.map(\.title), ["Default", "On", "Off"])
+        XCTAssertEqual(RoomQuietOverride.on.says(), "Only @you for major decisions or blockers.")
+        XCTAssertFalse(RoomQuietOverride.on.says().localizedCaseInsensitiveContains("direct replies"))
 
         let transport = HeaderTransport { _ in (200, #"{"ok":true}"#, [:]) }
         let client = DaemonClient(port: 4811, transport: transport, tokenFile: TestSupport.tempDir().appendingPathComponent("none"))

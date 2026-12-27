@@ -32,7 +32,7 @@ public enum HoldForDraft {
 /// Reduce Interruptions (#5424): global default for reducing @you mentions in channels.
 public enum QuietMentions {
     public static let title = "Reduce Interruptions"
-    public static let says = "Only @you for major decisions, blockers, or direct replies. Individual channels can override this."
+    public static let says = "Only @you for major decisions or blockers. Individual channels can override this."
 }
 
 /// A change to one of a node's rooms' settings.

@@ -96,8 +96,10 @@ final class RoomSettingsHolderTests: XCTestCase {
         XCTAssertFalse(old.saving)
     }
 
-    /// Reduce Interruptions (#5424): shown optimistically, serialized with other settings, reverted on failure, and works in demo mode.
+    /// Reduce Interruptions (#5424, #6044): shown optimistically, serialized with other settings, reverted on failure, and works in demo mode.
     func testQuietMentionsSetsOneAtATimeAndRevertsOnFailure() async {
+        XCTAssertEqual(QuietMentions.says, "Only @you for major decisions or blockers. Individual channels can override this.")
+        XCTAssertFalse(QuietMentions.says.localizedCaseInsensitiveContains("direct replies"))
         let holder = RoomSettingsHolder(), write = Held()
         await holder.load("") { RoomSettings(safeguardRewind: .stop, holdForDraft: true, quietMentions: false) }
         XCTAssertEqual(holder.quietMentions, false)

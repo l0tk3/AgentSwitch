@@ -834,7 +834,7 @@ public enum RoomQuietOverride: String, CaseIterable, Hashable, Sendable {
             }
             return "Follow node default (Settings › Channels)."
         case .on:
-            return "Only @you for major decisions, blockers, or direct replies."
+            return "Only @you for major decisions or blockers."
         case .off:
             return "Allow normal @you mentions in this channel."
         }
