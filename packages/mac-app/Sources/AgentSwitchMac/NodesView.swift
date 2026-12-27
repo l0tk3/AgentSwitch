@@ -69,10 +69,10 @@ struct NodesView: View {
             while !Task.isCancelled { try? await Task.sleep(for: .seconds(3)); await store.refreshIfDue(model) }
         }
         .sheet(isPresented: $linking) { PairWithLinkSheet().environment(model) }
-        .confirmationDialog("移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button("Remove", role: .destructive) { if let row = removing { Task { await remove(row) } } }
-        } message: {
-            Text(removing?.node != nil ? "两个方向都会断开；对方会把这台 Mac 从它的列表中移除，再次使用需重新配对" : "该设备将立即断开连接，再次使用需重新配对")
+        .confirmationDialog("移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { row in
+            Button("Remove", role: .destructive) { Task { await remove(row) } }
+        } message: { row in
+            Text(row.node != nil ? "两个方向都会断开；对方会把这台 Mac 从它的列表中移除，再次使用需重新配对" : "该设备将立即断开连接，再次使用需重新配对")
         }
     }
 

@@ -159,10 +159,10 @@ struct StorageView: View {
             if let staged { report = staged; kept = stagedKept ?? [:]; return }
             await load()
         }
-        .confirmationDialog(question.title, isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), titleVisibility: .visible) {
-            Button(goWord, role: .destructive) { if let asking { Task { await clear(asking) } } }
-        } message: {
-            Text(question.message)
+        .confirmationDialog(asking.map(question(for:))?.title ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), titleVisibility: .visible, presenting: asking) { ask in
+            Button(goWord(for: ask), role: .destructive) { Task { await clear(ask) } }
+        } message: { ask in
+            Text(question(for: ask).message)
         }
         .sheet(item: $room) { r in
             RoomStorageSheet(client: client, room: r, zh: zh, changed: { Task { await load() } })
@@ -228,18 +228,17 @@ struct StorageView: View {
 
     // MARK: asking, clearing
 
-    private var question: (title: String, message: String) {
-        switch asking {
+    private func question(for ask: Ask) -> (title: String, message: String) {
+        switch ask {
         case .places(let p): StorageWords.clearQuestion(p, zh: zh)
         case .mac(let k):
             StorageView.macQuestion(k, bytes: FilesText.size(k.reduce(0) { $0 + (kept[$1]?.bytes ?? 0) }, short: false), zh: zh)
-        case nil: ("", "")
         }
     }
 
     /// `Move to Trash` when all that goes is the shared folders of deleted rooms.
-    private var goWord: String {
-        if case .places(let p) = asking, !p.isEmpty, p.allSatisfy({ $0.key == "room-folders" }) { return "Move to Trash" }
+    private func goWord(for ask: Ask) -> String {
+        if case .places(let p) = ask, !p.isEmpty, p.allSatisfy({ $0.key == "room-folders" }) { return "Move to Trash" }
         return "Clear"
     }
 
