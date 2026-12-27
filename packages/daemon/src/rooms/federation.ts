@@ -23,7 +23,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { basename, join, relative, sep } from "node:path";
-import type { RemoteCaller } from "../core/caller.js";
+import { fromNode, type RemoteCaller } from "../core/caller.js";
 import { FEDERATION_STATE_DIR, isRoomAttachmentDenied, type ProtectedPaths } from "../core/protected.js";
 import type { FederationDeliveryPhase, FederationDeliveryRow } from "./db.js";
 import type { RoomDelivery } from "./delivery.js";
@@ -169,9 +169,11 @@ export function dialerTransport(dialer: Dialer): PeerTransport {
   };
 }
 
-/** Resolves the authenticated paired peer from an inbound remote caller. Never trusts caller-supplied IDs. */
+/** Resolves the authenticated paired peer from an inbound remote caller. Never trusts caller-supplied IDs.
+ *  Uses `fromNode(caller)` so nodes paired before `devices.role` existed (`role === undefined`, `platform` in
+ *  `macos`/`linux`/`win32`) remain valid while phones (`role === "phone"` or phone platforms) are rejected (#6190). */
 export function resolveCallerPeer(caller: RemoteCaller | null, book: NodeBook): Peer | null {
-  if (!caller || caller.role !== "node") return null;
+  if (!caller || !fromNode(caller)) return null;
   return book.byInbound(caller.deviceId) ?? null;
 }
 
@@ -334,7 +336,10 @@ export class FederationHost {
         contentRev: this.o.store.get(roomId).contentRev ?? 0,
       });
       if (res.status !== 200 || res.body.ok !== true || res.body.member !== seat.member || res.body.leaseEpoch !== seat.remote.leaseEpoch) {
-        const msg = typeof res.body.error === "string" ? res.body.error : `远端节点绑定失败 (${res.status})`;
+        const raw = typeof res.body.error === "string" ? res.body.error : "";
+        const msg = raw === "unpaired_host"
+          ? `节点「${peer.name}」未识别本机为双向配对节点，请确认双方已更新或重新双向配对`
+          : (raw || `远端节点绑定失败 (${res.status})`);
         const st: 400 | 403 | 404 | 409 | 503 = res.status === 400 || res.status === 403 || res.status === 404 || res.status === 409 ? res.status : 503;
         throw new RoomError(st, msg);
       }

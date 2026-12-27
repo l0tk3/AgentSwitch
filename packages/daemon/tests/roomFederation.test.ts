@@ -20,6 +20,7 @@ import {
   dialerTransport,
   FederationHost,
   FederationPeer,
+  resolveCallerPeer,
   sha256Hex,
   TerminalDeliveryArbiter,
   type PeerTransport,
@@ -1978,6 +1979,51 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     m.a.store.remove(id2);
     await m.peerB.onTerminalTurnEnd("one");
     expect(m.peerB.listBindings().some((b) => b.roomId === id2)).toBe(false);
+    m.hostA.close();
+  });
+
+  it("accepts legacy pre-role paired nodes via fromNode while rejecting phones and unpaired devices (#6190)", async () => {
+    const m = createMesh();
+    const aDevOnB = m.pair.callerAOnB.deviceId;
+    // Explicit role="node" works
+    expect(resolveCallerPeer({ deviceId: aDevOnB, role: "node", platform: "macos" }, m.b.book)?.id).toBe(m.pair.peerAOnB.id);
+    // Legacy nodes paired before `devices.role` column existed (`role` undefined, node platform) MUST resolve!
+    expect(resolveCallerPeer({ deviceId: aDevOnB, platform: "macos" }, m.b.book)?.id).toBe(m.pair.peerAOnB.id);
+    expect(resolveCallerPeer({ deviceId: aDevOnB, platform: "linux" }, m.b.book)?.id).toBe(m.pair.peerAOnB.id);
+    expect(resolveCallerPeer({ deviceId: aDevOnB, platform: "win32" }, m.b.book)?.id).toBe(m.pair.peerAOnB.id);
+    // Explicit phone role is strictly rejected even if platform claims macos
+    expect(resolveCallerPeer({ deviceId: aDevOnB, role: "phone", platform: "macos" }, m.b.book)).toBeNull();
+    // Legacy phone platforms (ios/android) or missing platform without role are strictly rejected
+    expect(resolveCallerPeer({ deviceId: aDevOnB, platform: "ios" }, m.b.book)).toBeNull();
+    expect(resolveCallerPeer({ deviceId: aDevOnB, platform: "android" }, m.b.book)).toBeNull();
+    expect(resolveCallerPeer({ deviceId: aDevOnB }, m.b.book)).toBeNull();
+    // Unknown deviceId or null caller rejected
+    expect(resolveCallerPeer({ deviceId: "unknown-dev", role: "node", platform: "macos" }, m.b.book)).toBeNull();
+    expect(resolveCallerPeer(null, m.b.book)).toBeNull();
+
+    // End-to-end bind works when peer B receives a legacy caller (no `role`, `platform: "macos"`)
+    m.b.terminalAlive.set("one", { state: "idle", sessionId: "s1" });
+    const bindRes = m.peerB.handleBind({ deviceId: aDevOnB, platform: "macos" }, {
+      roomId: "legacy-r1",
+      roomName: "Legacy Pair",
+      member: "m-legacy",
+      handle: "worker",
+      leaseEpoch: 1,
+      terminal: "one",
+      hostName: "hostA",
+      hostFingerprint: m.pair.peerAOnB.fingerprint,
+    });
+    expect(bindRes.status).toBe(200);
+    expect(bindRes.body.ok).toBe(true);
+
+    // seatRemoteMember translates raw 403 `unpaired_host` into a clear actionable error message
+    const { id } = m.a.store.create({ name: "unpaired-msg" });
+    m.transportA.json = async () => ({ status: 403, body: { ok: false, error: "unpaired_host" } });
+    await expect(m.hostA.seatRemoteMember(id, {
+      nodeId: m.pair.peerBOnA.id,
+      terminal: "one",
+      was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null },
+    })).rejects.toThrow("未识别本机为双向配对节点");
     m.hostA.close();
   });
 });
