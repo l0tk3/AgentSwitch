@@ -1,0 +1,737 @@
+/** Cross-node Chat Room federation unit + weak-network chaos tests (#6064, covering `check-6064.md`). */
+
+import { createServer } from "node:https";
+import type { AddressInfo } from "node:net";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { RemoteCaller } from "../src/core/caller.js";
+import { defaultProtected, FEDERATION_STATE_DIR, isRoomAttachmentDenied } from "../src/core/protected.js";
+import { NodeBook, type Peer } from "../src/nodes/book.js";
+import { Dialer } from "../src/nodes/dial.js";
+import { ensureTls } from "../src/remote/tls.js";
+import { RoomDelivery } from "../src/rooms/delivery.js";
+import {
+  canonicalJson,
+  dialerTransport,
+  FederationHost,
+  FederationPeer,
+  sha256Hex,
+  TerminalDeliveryArbiter,
+  type PeerTransport,
+} from "../src/rooms/federation.js";
+import { RoomKit } from "../src/rooms/kit.js";
+import type { SeatLive } from "../src/rooms/state.js";
+import { MAX_LISTED, RoomStore } from "../src/rooms/store.js";
+
+const CLEANUP: string[] = [];
+const tempHome = (prefix: string): string => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  CLEANUP.push(dir);
+  return dir;
+};
+
+afterEach(() => {
+  for (const d of CLEANUP.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+type FaultHook = (dir: "A->B" | "B->A", method: string, path: string, body?: unknown) => Promise<{
+  readonly dropAfterHandle?: boolean;
+  readonly failBeforeHandle?: boolean;
+  readonly malformed200?: boolean;
+  readonly hold?: Promise<void>;
+  readonly overrideStatus?: number;
+} | void> | {
+  readonly dropAfterHandle?: boolean;
+  readonly failBeforeHandle?: boolean;
+  readonly malformed200?: boolean;
+  readonly hold?: Promise<void>;
+  readonly overrideStatus?: number;
+} | void;
+
+function makeNode(name: string, fpSeed: string, opts?: { allowExternal?: boolean }) {
+  const home = tempHome(`as-fed-${name}-`);
+  const fp = sha256Hex(fpSeed);
+  const store = new RoomStore(home);
+  const book = new NodeBook(join(home, "nodes"));
+  const prot = defaultProtected({ AGENTSWITCH_HOME: home, SECRET_GATE_HOME: join(home, "gate") });
+  const terminalAlive = new Map<string, { state: SeatLive["state"]; sessionId: string | null }>();
+  const deliveredPrompts: { terminal: string; text: string; mode: string }[] = [];
+  let handoffBehavior: ((terminal: string, text: string, mode: string) => Promise<boolean>) | null = null;
+  const seatLookup = (t: string): SeatLive | null => {
+    const info = terminalAlive.get(t);
+    if (!info) return null;
+    return { state: info.state, card: { agent: "claude-code", name: t, cwd: home, model: null, profile: null, mode: "default", node: null } };
+  };
+  let hostRef: FederationHost | null = null;
+  const delivery = new RoomDelivery({ store, seat: seatLookup, onLook: () => hostRef?.scheduleAll() });
+  const kit = new RoomKit({ store, seat: seatLookup, delivery, protected: prot });
+  const arbiter = new TerminalDeliveryArbiter();
+  return {
+    name,
+    home,
+    fp,
+    store,
+    book,
+    prot,
+    delivery,
+    kit,
+    arbiter,
+    terminalAlive,
+    deliveredPrompts,
+    allowExternal: opts?.allowExternal ?? true,
+    setHandoff(fn: ((terminal: string, text: string, mode: string) => Promise<boolean>) | null) { handoffBehavior = fn; },
+    getHandoff() { return handoffBehavior; },
+    setHost(h: FederationHost) { hostRef = h; },
+  };
+}
+
+function pairNodes(a: ReturnType<typeof makeNode>, b: ReturnType<typeof makeNode>) {
+  const aDevOnB = `dev-${a.name}-on-${b.name}`;
+  const bDevOnA = `dev-${b.name}-on-${a.name}`;
+  const peerBOnA = a.book.put({ name: b.name, kind: "mac", port: 4712, fingerprint: b.fp, lan: ["127.0.0.1"], tailnet: [], last: "127.0.0.1", gate: null, deviceId: aDevOnB, token: "tok-a-to-b", pairedAt: 1, inbound: bDevOnA });
+  const peerAOnB = b.book.put({ name: a.name, kind: "mac", port: 4712, fingerprint: a.fp, lan: ["127.0.0.1"], tailnet: [], last: "127.0.0.1", gate: null, deviceId: bDevOnA, token: "tok-b-to-a", pairedAt: 1, inbound: aDevOnB });
+  const callerAOnB: RemoteCaller = { deviceId: aDevOnB, role: "node", platform: "macos" };
+  const callerBOnA: RemoteCaller = { deviceId: bDevOnA, role: "node", platform: "macos" };
+  return { peerBOnA, peerAOnB, callerAOnB, callerBOnA };
+}
+
+function createMesh(fault?: FaultHook, clock?: { now: () => number }, opts?: { leaseVerifyMs?: number; allowExternal?: boolean }) {
+  const a = makeNode("hostA", "fp-host-A", opts?.allowExternal === undefined ? undefined : { allowExternal: opts.allowExternal });
+  const b = makeNode("peerB", "fp-peer-B");
+  const pair = pairNodes(a, b);
+  const now = clock?.now ?? Date.now;
+
+  let hostA!: FederationHost;
+  let peerB!: FederationPeer;
+
+  const dispatchJson = async (dir: "A->B" | "B->A", method: string, path: string, body?: unknown) => {
+    const f = await fault?.(dir, method, path, body);
+    if (f?.failBeforeHandle) throw new Error("injected_network_failure");
+    if (f?.hold) await f.hold;
+    const url = new URL(`https://peer${path}`);
+    const payload = (body ?? {}) as Record<string, unknown>;
+    let res: { readonly status: number; readonly body: Record<string, unknown> };
+    if (dir === "A->B") {
+      if (url.pathname === "/rooms/federation/bind") res = peerB.handleBind(pair.callerAOnB, payload);
+      else if (url.pathname === "/rooms/federation/unbind") res = peerB.handleUnbind(pair.callerAOnB, payload);
+      else if (url.pathname === "/rooms/federation/deliver") res = peerB.handleDeliver(pair.callerAOnB, payload);
+      else res = { status: 404, body: { ok: false } };
+    } else {
+      if (url.pathname === "/rooms/federation/rpc") res = hostA.handleRpc(pair.callerBOnA, payload);
+      else if (url.pathname === "/rooms/federation/delivery-state") res = hostA.handleDeliveryState(pair.callerBOnA, payload);
+      else if (url.pathname === "/rooms/federation/turn-end") res = hostA.handleTurnEnd(pair.callerBOnA, payload);
+      else if (url.pathname === "/rooms/federation/lease") res = hostA.handleLeaseCheck(pair.callerBOnA, url.searchParams.get("roomId") ?? "", url.searchParams.get("member") ?? "", Number(url.searchParams.get("leaseEpoch") ?? "0"));
+      else if (url.pathname === "/rooms/federation/reconcile") res = hostA.handleReconcile(pair.callerBOnA);
+      else if (/^\/rooms\/federation\/[^/]+\/manifest$/.test(url.pathname)) {
+        const roomId = url.pathname.split("/")[3]!;
+        const sc = (url.searchParams.get("scope") ?? "all") as "record" | "files" | "all";
+        res = hostA.handleManifest(pair.callerBOnA, roomId, url.searchParams.get("member") ?? "", Number(url.searchParams.get("leaseEpoch") ?? "0"), sc);
+      } else res = { status: 404, body: { ok: false } };
+    }
+    if (f?.dropAfterHandle) throw new Error("injected_drop_after_commit");
+    if (f?.malformed200) return { status: 200, body: {} };
+    if (f?.overrideStatus) return { status: f.overrideStatus, body: res.body };
+    return res;
+  };
+
+  const dispatchBytes = async (dir: "A->B" | "B->A", method: string, path: string, reqOpts?: { readonly body?: Buffer }) => {
+    const f = await fault?.(dir, method, path, reqOpts?.body);
+    if (f?.failBeforeHandle) throw new Error("injected_network_failure");
+    if (f?.hold) await f.hold;
+    const url = new URL(`https://peer${path}`);
+    if (dir === "B->A" && /^\/rooms\/federation\/[^/]+\/blob$/.test(url.pathname)) {
+      const roomId = url.pathname.split("/")[3]!;
+      const sc = (url.searchParams.get("scope") ?? "file") as "record" | "file" | "attachment";
+      const out = hostA.handleBlob(pair.callerBOnA, roomId, url.searchParams.get("member") ?? "", Number(url.searchParams.get("leaseEpoch") ?? "0"), sc, url.searchParams.get("path") ?? "");
+      if (f?.dropAfterHandle) throw new Error("injected_drop_after_blob");
+      return { status: out.status, body: out.body, headers: out.headers ?? {} };
+    }
+    if (dir === "B->A" && /^\/rooms\/federation\/[^/]+\/upload$/.test(url.pathname)) {
+      const roomId = url.pathname.split("/")[3]!;
+      const out = hostA.handleUpload(pair.callerBOnA, roomId, url.searchParams.get("member") ?? "", Number(url.searchParams.get("leaseEpoch") ?? "0"), url.searchParams.get("uploadId") ?? "", url.searchParams.get("name") ?? "file.bin", reqOpts?.body ?? Buffer.alloc(0));
+      if (f?.dropAfterHandle) throw new Error("injected_drop_after_upload");
+      return { status: out.status, body: Buffer.from(JSON.stringify(out.body)), headers: {} };
+    }
+    return { status: 404, body: Buffer.alloc(0), headers: {} };
+  };
+
+  const transportA: PeerTransport = {
+    json: (_peer: Peer, method, path, body) => dispatchJson("A->B", method, path, body),
+    bytes: (_peer: Peer, method, path, reqOpts) => dispatchBytes("A->B", method, path, reqOpts),
+  };
+  const transportB: PeerTransport = {
+    json: (_peer: Peer, method, path, body) => dispatchJson("B->A", method, path, body),
+    bytes: (_peer: Peer, method, path, reqOpts) => dispatchBytes("B->A", method, path, reqOpts),
+  };
+
+  hostA = new FederationHost({
+    store: a.store,
+    delivery: a.delivery,
+    kit: a.kit,
+    book: a.book,
+    transport: transportA,
+    selfInfo: () => ({ name: a.name, fingerprint: a.fp }),
+    protected: a.prot,
+    allowExternalAttachment: () => a.allowExternal,
+    now,
+    random: () => 0.5,
+  });
+  a.setHost(hostA);
+
+  const buildPeer = () => new FederationPeer({
+    home: b.home,
+    book: b.book,
+    transport: transportB,
+    arbiter: b.arbiter,
+    protected: b.prot,
+    terminalInfo: (t) => b.terminalAlive.get(t) ?? null,
+    handoffToTerminal: async (terminal, text, mode) => {
+      const custom = b.getHandoff();
+      if (custom) return custom(terminal, text, mode);
+      b.deliveredPrompts.push({ terminal, text, mode });
+      return true;
+    },
+    now,
+    leaseVerifyMs: opts?.leaseVerifyMs ?? 15_000,
+  });
+  peerB = buildPeer();
+  const restartPeer = () => { peerB = buildPeer(); return peerB; };
+
+  return { a, b, pair, hostA, get peerB() { return peerB; }, restartPeer, transportA, transportB };
+}
+
+describe("cross-node room federation & weak-network chaos (#6064)", () => {
+  it("protects rooms/federation in readDenied and never collides remote seats with user seat", async () => {
+    const mesh = createMesh();
+    const fedPath = join(mesh.b.home, "rooms", FEDERATION_STATE_DIR, "bindings.json");
+    expect(isRoomAttachmentDenied(fedPath, join(mesh.b.home, "remote-rooms", mesh.pair.peerAOnB.id, "r1"), mesh.b.prot)).toBe(true);
+
+    const room = mesh.a.store.create({ name: "alpha" });
+    mesh.b.terminalAlive.set("tb1", { state: "idle", sessionId: "sess-1" });
+    const seat = await mesh.hostA.seatRemoteMember(room.id, {
+      nodeId: mesh.pair.peerBOnA.id,
+      terminal: "tb1",
+      was: { agent: "claude-code", name: "worker-b", cwd: "/proj", model: null, profile: null },
+    });
+    expect(seat.terminal).toBeUndefined();
+    expect(seat.remote.leaseEpoch).toBe(1);
+    expect(seat.canAdd).toBe(false);
+    // User seat remains intact with kind:"user" and terminal:undefined.
+    expect(mesh.a.store.get(room.id).seats.find((s) => s.handle === "you")?.kind).toBe("user");
+    // Remote admin is disabled in Phase 1.
+    const binding = mesh.peerB.listBindings("tb1")[0]!;
+    const adminRes = await mesh.peerB.callRpc(binding.key, "room_admin", { action: "rooms" });
+    expect(adminRes.status).toBe(403);
+    expect(adminRes.error).toBe("remote_admin_disabled");
+    mesh.hostA.close();
+  });
+
+  it("deduplicates room_post & room_read across lost replies, rejects payload mismatch (409) and expired op_floor (409)", async () => {
+    let dropNextPost = true;
+    let dropNextRead = true;
+    const mesh = createMesh((dir, _m, path, body) => {
+      const b = body as Record<string, unknown> | undefined;
+      if (dir === "B->A" && path === "/rooms/federation/rpc" && b?.tool === "room_post" && dropNextPost) {
+        dropNextPost = false;
+        return { dropAfterHandle: true };
+      }
+      if (dir === "B->A" && path === "/rooms/federation/rpc" && b?.tool === "room_read" && dropNextRead) {
+        dropNextRead = false;
+        return { dropAfterHandle: true };
+      }
+    });
+
+    const room = mesh.a.store.create({ name: "idempotent-room" });
+    mesh.b.terminalAlive.set("tb1", { state: "idle", sessionId: "s1" });
+    const seat = await mesh.hostA.seatRemoteMember(room.id, {
+      nodeId: mesh.pair.peerBOnA.id, terminal: "tb1",
+      was: { agent: "claude-code", name: "bob", cwd: "/w", model: null, profile: null },
+    });
+    const binding = mesh.peerB.listBindings("tb1")[0]!;
+
+    // 1. room_post drops after commit on attempt 1 -> automatic retry with same opId succeeds with SINGLE seq=1!
+    const postRes = await mesh.peerB.callRpc(binding.key, "room_post", { text: "hello once" }, { opId: "op-post-1", opSeq: 1, retries: 1 });
+    expect(postRes.ok).toBe(true);
+    expect(mesh.a.store.messages(room.id).map((m) => m.seq)).toEqual([1]);
+
+    // 2. Reusing same opId with DIFFERENT text -> 409 Conflict!
+    const conflict = await mesh.peerB.callRpc(binding.key, "room_post", { text: "mutated text" }, { opId: "op-post-1", opSeq: 1, retries: 0 });
+    expect(conflict.status).toBe(409);
+    expect(conflict.error).toBe("op_id_payload_mismatch");
+    expect(mesh.a.store.messages(room.id)).toHaveLength(1);
+
+    // 3. Same text with a NEW opId is allowed (seq=2).
+    const post2 = await mesh.peerB.callRpc(binding.key, "room_post", { text: "hello once" }, { opId: "op-post-2", opSeq: 2, retries: 0 });
+    expect(post2.ok).toBe(true);
+    expect(mesh.a.store.messages(room.id).map((m) => m.seq)).toEqual([1, 2]);
+
+    // 4. room_read drops AFTER markRead ran, then a new message arrives before retry:
+    // Retry with same opId recovers first batch; next fresh read gets the newer message!
+    mesh.a.store.post(room.id, { from: "you", text: "@bob first-unread" });
+    const failedRead = await mesh.peerB.callRpc(binding.key, "room_read", {}, { opId: "op-read-1", opSeq: 3, retries: 0 });
+    expect(failedRead.ok).toBe(false);
+    // Meanwhile a second message arrives!
+    mesh.a.store.post(room.id, { from: "you", text: "@bob second-unread" });
+    const recoveredRead = await mesh.peerB.callRpc(binding.key, "room_read", {}, { opId: "op-read-1", opSeq: 3, retries: 0 });
+    expect(recoveredRead.ok).toBe(true);
+    expect(recoveredRead.answer?.text).toContain("first-unread");
+    const nextRead = await mesh.peerB.callRpc(binding.key, "room_read", {}, { opId: "op-read-2", opSeq: 4, retries: 0 });
+    expect(nextRead.ok).toBe(true);
+    expect(nextRead.answer?.text).toContain("second-unread");
+
+    // 5. Advancing op_floor rejects pruned old opSeq as 409 op_expired instead of re-running!
+    mesh.a.store.federationDb.advanceFederationOpFloor(room.id, seat.member, seat.remote.leaseEpoch, 10);
+    const expired = await mesh.peerB.callRpc(binding.key, "room_post", { text: "old replay" }, { opId: "op-old-5", opSeq: 5, retries: 0 });
+    expect(expired.status).toBe(409);
+    expect(expired.error).toBe("op_expired");
+    mesh.hostA.close();
+  });
+
+  it("enforces frozen batches, malformed-200 rejection, out-of-order monotonic phases, and handing->uncertain crash recovery", async () => {
+    let deliverMode: "drop" | "malformed200" | "ok" = "drop";
+    const mesh = createMesh((dir, _m, path) => {
+      if (dir === "A->B" && path === "/rooms/federation/deliver") {
+        if (deliverMode === "drop") return { dropAfterHandle: true };
+        if (deliverMode === "malformed200") return { malformed200: true };
+      }
+    });
+
+    const room = mesh.a.store.create({ name: "delivery-chaos" });
+    mesh.b.terminalAlive.set("tb1", { state: "idle", sessionId: "s1" });
+    const seat = await mesh.hostA.seatRemoteMember(room.id, {
+      nodeId: mesh.pair.peerBOnA.id, terminal: "tb1",
+      was: { agent: "claude-code", name: "bob", cwd: "/w", model: null, profile: null },
+    });
+    const binding = mesh.peerB.listBindings("tb1")[0]!;
+
+    // Post #1; A sends deliver -> B persists inbox, reply DROPS.
+    mesh.a.store.post(room.id, { from: "you", text: "@bob task-one" });
+    const attempt1 = await mesh.hostA.deliverSeatOnce(room.id, seat.member, seat.remote.leaseEpoch);
+    expect(attempt1.ok).toBe(false);
+    // Receipt MUST stay `sent` (NOT `delivered`) on A!
+    expect(mesh.a.store.get(room.id).receipts["1"]?.bob).toBe("sent");
+    expect(mesh.peerB.inboxOf(binding.key)).toHaveLength(1);
+
+    // Post #2 while batch [1] is still unsettled -> A MUST NOT merge [1] into [1,2]!
+    mesh.a.store.post(room.id, { from: "you", text: "@bob task-two" });
+    // Malformed HTTP 200 `{}` is NOT treated as ACK!
+    deliverMode = "malformed200";
+    const attempt2 = await mesh.hostA.deliverSeatOnce(room.id, seat.member, seat.remote.leaseEpoch);
+    expect(attempt2.ok).toBe(false);
+    expect(attempt2.deliveryId).toBe(attempt1.deliveryId);
+    expect(mesh.a.store.get(room.id).receipts["1"]?.bob).toBe("sent");
+
+    // Now deliver succeeds with SAME deliveryId -> B deduplicates, A advances #1 to `delivered`!
+    deliverMode = "ok";
+    const attempt3 = await mesh.hostA.deliverSeatOnce(room.id, seat.member, seat.remote.leaseEpoch);
+    expect(attempt3.ok).toBe(true);
+    expect(attempt3.deliveryId).toBe(attempt1.deliveryId);
+    expect(attempt3.phase).toBe("peer_accepted");
+    expect(mesh.a.store.get(room.id).receipts["1"]?.bob).toBe("delivered");
+    // #2 is untouched in its own separate batch.
+    expect(mesh.a.store.get(room.id).receipts["2"]?.bob).toBe("sent");
+    expect(mesh.peerB.inboxOf(binding.key)).toHaveLength(1);
+
+    // Pump B's inbox -> hands #1 ONCE to terminal.
+    const pumped = await mesh.peerB.pumpInbox(binding.key);
+    expect(pumped.handed).toEqual([attempt1.deliveryId]);
+    expect(mesh.b.deliveredPrompts).toHaveLength(1);
+
+    // Freeze & deliver batch [2], then settle batch [1] via turn-end -> ONLY #1 clears, #2 stays delivered!
+    const batch2 = await mesh.hostA.deliverSeatOnce(room.id, seat.member, seat.remote.leaseEpoch);
+    expect(batch2.ok).toBe(true);
+    expect(mesh.a.store.get(room.id).receipts["2"]?.bob).toBe("delivered");
+
+    const te = await mesh.peerB.sendTurnEnd(binding.key, [attempt1.deliveryId!]);
+    expect(te.ok).toBe(true);
+    expect(mesh.a.store.get(room.id).receipts["1"]).toBeUndefined();
+    expect(mesh.a.store.get(room.id).receipts["2"]?.bob).toBe("delivered");
+
+    // Out-of-order late `handed` report for already-settled batch [1] MUST NOT regress it back to `delivered`!
+    const lateHanded = mesh.hostA.handleDeliveryState(mesh.pair.callerBOnA, {
+      roomId: room.id, member: seat.member, leaseEpoch: seat.remote.leaseEpoch, deliveryId: attempt1.deliveryId!, phase: "handed",
+    });
+    expect(lateHanded.status).toBe(200);
+    expect(lateHanded.body.phase).toBe("settled");
+    expect(mesh.a.store.get(room.id).receipts["1"]).toBeUndefined();
+
+    // Simulate crash during `handing` on B for batch [2]: write handing and crash (never resolves), then restart B!
+    mesh.b.setHandoff(async () => { throw new Error("simulated_crash_mid_pty"); });
+    // First pump marks batch [2] uncertain (or persist handing directly and restart):
+    const b2Inbox = [...mesh.peerB.inboxOf(binding.key)];
+    const b2Entry = b2Inbox.find((e) => e.deliveryId === batch2.deliveryId)!;
+    b2Entry.phase = "handing";
+    const inboxHash = sha256Hex(`${binding.key}:${binding.leaseEpoch}`).slice(0, 32);
+    writeFileSync(join(mesh.b.home, "rooms", FEDERATION_STATE_DIR, "inbox", `${inboxHash}.json`), JSON.stringify(b2Inbox));
+
+    // Restart peer B -> startup recovery MUST turn `handing` -> `uncertain` and NEVER auto-retype into terminal!
+    mesh.b.setHandoff(null);
+    const restarted = mesh.restartPeer();
+    expect(restarted.inboxOf(binding.key).find((e) => e.deliveryId === batch2.deliveryId)?.phase).toBe("uncertain");
+    const afterRestart = await restarted.pumpInbox(binding.key);
+    expect(afterRestart.handed).toEqual([]);
+    expect(afterRestart.uncertain).toEqual([batch2.deliveryId!]);
+    expect(mesh.b.deliveredPrompts).toHaveLength(1); // Still 1: batch [2] was NOT blindly re-typed!
+    expect(mesh.a.store.federationDb.federationDelivery(batch2.deliveryId!)?.phase).toBe("uncertain");
+    mesh.hostA.close();
+  });
+
+  it("redacts cached reads on delete/clear, enforces leaseEpoch 410 + revoked tombstones + offline-kick pause + ref-counted mirrors", async () => {
+    let fakeNow = 10_000;
+    let blockLeaseCheck = false;
+    const mesh = createMesh((dir, _m, path) => {
+      if (blockLeaseCheck && dir === "B->A" && path.startsWith("/rooms/federation/lease")) {
+        return { failBeforeHandle: true };
+      }
+    }, { now: () => fakeNow }, { leaseVerifyMs: 5_000 });
+
+    const room = mesh.a.store.create({ name: "lifecycle" });
+    mesh.b.terminalAlive.set("tb1", { state: "idle", sessionId: "s1" });
+    mesh.b.terminalAlive.set("tb2", { state: "idle", sessionId: "s2" });
+    const seat1 = await mesh.hostA.seatRemoteMember(room.id, {
+      nodeId: mesh.pair.peerBOnA.id, terminal: "tb1",
+      was: { agent: "claude-code", name: "b1", cwd: "/w", model: null, profile: null },
+    });
+    const seat2 = await mesh.hostA.seatRemoteMember(room.id, {
+      nodeId: mesh.pair.peerBOnA.id, terminal: "tb2",
+      was: { agent: "claude-code", name: "b2", cwd: "/w", model: null, profile: null },
+    });
+    const bind1 = mesh.peerB.listBindings("tb1")[0]!;
+    const bind2 = mesh.peerB.listBindings("tb2")[0]!;
+
+    // 1. Delete bumps contentRev and redacts cached room_read without resurrecting deleted words!
+    const m = mesh.a.store.post(room.id, { from: "you", text: "@b1 secret-to-delete" });
+    const r1 = await mesh.peerB.callRpc(bind1.key, "room_read", {}, { opId: "op-r-del", opSeq: 1 });
+    expect(r1.answer?.text).toContain("secret-to-delete");
+    const revBefore = mesh.a.store.get(room.id).contentRev ?? 0;
+    mesh.a.store.deleteMessage(room.id, m.seq);
+    expect((mesh.a.store.get(room.id).contentRev ?? 0)).toBeGreaterThan(revBefore);
+    const replayAfterDelete = await mesh.peerB.callRpc(bind1.key, "room_read", {}, { opId: "op-r-del", opSeq: 1 });
+    expect(replayAfterDelete.ok).toBe(true);
+    expect(replayAfterDelete.answer?.text).not.toContain("secret-to-delete");
+
+    // 2. Two seats on B share mirror -> unbinding seat1 MUST NOT delete mirror while seat2 is active!
+    writeFileSync(join(mesh.a.store.folder(room.id), "shared.txt"), "hello-shared");
+    await mesh.peerB.syncMirror(bind1.key, "all");
+    const mirrorPath = join(mesh.peerB.mirrorDir(bind1.hostNodeId, room.id), "files", "shared.txt");
+    expect(existsSync(mirrorPath)).toBe(true);
+
+    await mesh.hostA.unseatRemote(room.id, seat1.handle);
+    // Also verify delayed old bind(leaseEpoch:1) CANNOT resurrect seat1 because of revoked tombstone!
+    const lateBind = mesh.peerB.handleBind(mesh.pair.callerAOnB, {
+      roomId: room.id, roomName: room.name, member: seat1.member, handle: seat1.handle, leaseEpoch: 1, terminal: "tb1", hostFingerprint: mesh.a.fp,
+    });
+    expect(lateBind.status).toBe(410);
+    // Mirror MUST still exist for seat2!
+    expect(existsSync(mirrorPath)).toBe(true);
+
+    // 3. Offline-kick boundary: seat2 receives delivery, then goes offline past leaseVerifyMs, while A kicks seat2!
+    mesh.a.store.post(room.id, { from: "you", text: "@b2 offline-msg" });
+    await mesh.hostA.deliverSeatOnce(room.id, seat2.member, seat2.remote.leaseEpoch);
+    // Simulate A kicking seat2 while unbind is lost over network (unseat on store directly).
+    mesh.a.store.unseat(room.id, seat2.handle);
+    fakeNow += 20_000; // Past leaseVerifyMs!
+    blockLeaseCheck = true;
+    // While offline, B MUST pause local handoff!
+    const paused = await mesh.peerB.pumpInbox(bind2.key);
+    expect(paused.handed).toEqual([]);
+    expect(mesh.b.deliveredPrompts).toHaveLength(0);
+    // When network returns, B verifies lease -> gets 410 -> drops inbox, unbinds, and removes mirror (last seat gone)!
+    blockLeaseCheck = false;
+    const afterReconnect = await mesh.peerB.pumpInbox(bind2.key);
+    expect(afterReconnect.revoked).toBe(true);
+    expect(afterReconnect.handed).toEqual([]);
+    expect(mesh.b.deliveredPrompts).toHaveLength(0);
+    expect(existsSync(mesh.peerB.mirrorDir(bind2.hostNodeId, room.id))).toBe(false);
+    mesh.hostA.close();
+  });
+
+  it("isolates multi-host same roomId, catches equal-size/mtime replacements, respects truncated manifest, and enforces upload/FileScope guards", async () => {
+    const mesh1 = createMesh(undefined, undefined, { allowExternal: false });
+    const hostC = makeNode("hostC", "fp-host-C");
+    // Pair hostC with the SAME peerB from mesh1!
+    const pairC = pairNodes(hostC, mesh1.b);
+    let hostCFed!: FederationHost;
+    const transportC: PeerTransport = {
+      json: async (_p, _m, path, body) => {
+        const url = new URL(`https://peer${path}`);
+        if (url.pathname === "/rooms/federation/bind") return mesh1.peerB.handleBind(pairC.callerAOnB, (body ?? {}) as Record<string, unknown>);
+        if (url.pathname === "/rooms/federation/unbind") return mesh1.peerB.handleUnbind(pairC.callerAOnB, (body ?? {}) as Record<string, unknown>);
+        return { status: 404, body: {} };
+      },
+      bytes: async () => ({ status: 404, body: Buffer.alloc(0), headers: {} }),
+    };
+    hostCFed = new FederationHost({
+      store: hostC.store, delivery: hostC.delivery, kit: hostC.kit, book: hostC.book,
+      transport: transportC, selfInfo: () => ({ name: hostC.name, fingerprint: hostC.fp }),
+      protected: hostC.prot,
+    });
+    const roomA = mesh1.a.store.create({ name: "same-id-A" });
+    // Create room on hostC and verify mirror dirs for A and C have distinct hostNodeIds even for identical roomId!
+    expect(mesh1.pair.peerAOnB.id).not.toBe(pairC.peerAOnB.id);
+    expect(mesh1.peerB.mirrorDir(mesh1.pair.peerAOnB.id, roomA.id)).not.toBe(mesh1.peerB.mirrorDir(pairC.peerAOnB.id, roomA.id));
+
+    mesh1.b.terminalAlive.set("tb1", { state: "idle", sessionId: "s1" });
+    const seat = await mesh1.hostA.seatRemoteMember(roomA.id, {
+      nodeId: mesh1.pair.peerBOnA.id, terminal: "tb1",
+      was: { agent: "claude-code", name: "bob", cwd: "/w", model: null, profile: null },
+    });
+    const bind = mesh1.peerB.listBindings("tb1")[0]!;
+
+    // 1. Equal-size, equal-mtime file replacement caught via real SHA-256!
+    const hostFile = join(mesh1.a.store.folder(roomA.id), "a.txt");
+    writeFileSync(hostFile, "first");
+    utimesSync(hostFile, 1700000000, 1700000000);
+    await mesh1.peerB.syncMirror(bind.key, "all");
+    const mirroredFile = join(mesh1.peerB.mirrorDir(bind.hostNodeId, roomA.id), "files", "a.txt");
+    expect(readFileSync(mirroredFile, "utf8")).toBe("first");
+
+    writeFileSync(hostFile, "later"); // Same length (5) and exact same mtime!
+    utimesSync(hostFile, 1700000000, 1700000000);
+    const s2 = await mesh1.peerB.syncMirror(bind.key, "all");
+    expect(s2.downloaded).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(mirroredFile, "utf8")).toBe("later");
+
+    // 2. Truncated manifest (more === true, > MAX_LISTED files) MUST NOT delete previously synced local files!
+    for (let i = 0; i < MAX_LISTED + 2; i++) {
+      writeFileSync(join(mesh1.a.store.folder(roomA.id), `f-${String(i).padStart(4, "0")}.txt`), `v${i}`);
+    }
+    const s3 = await mesh1.peerB.syncMirror(bind.key, "files");
+    expect(s3.complete).toBe(false);
+    expect(s3.deleted).toBe(0);
+    expect(existsSync(mirroredFile)).toBe(true);
+
+    // 3. Remote room_post rejects raw host paths (400) and foreign uploadIds (403); local upload succeeds!
+    const rawHostAttack = mesh1.hostA.handleRpc(mesh1.pair.callerBOnA, {
+      roomId: roomA.id, member: seat.member, leaseEpoch: seat.remote.leaseEpoch,
+      opId: "op-raw", opSeq: 1, tool: "room_post", args: { text: "steal", files: ["/etc/hosts"] },
+    });
+    expect(rawHostAttack.status).toBe(400);
+    const foreignUpload = mesh1.hostA.handleRpc(mesh1.pair.callerBOnA, {
+      roomId: roomA.id, member: seat.member, leaseEpoch: seat.remote.leaseEpoch,
+      opId: "op-for", opSeq: 2, tool: "room_post", args: { text: "forged" }, uploadIds: ["u-nonexistent"],
+    });
+    expect(foreignUpload.status).toBe(403);
+
+    // Legitimate local file upload from B -> A via callRpc!
+    const localShot = join(tempHome("as-user-file-"), "shot.txt");
+    writeFileSync(localShot, "screenshot-bytes");
+    const upPost = await mesh1.peerB.callRpc(bind.key, "room_post", { text: "see attached", files: [localShot] });
+    expect(upPost.ok).toBe(true);
+    const postedMsg = mesh1.a.store.messages(roomA.id).find((m) => m.text === "see attached")!;
+    expect(postedMsg.files).toHaveLength(1);
+    expect(postedMsg.files![0]!.startsWith(mesh1.a.store.folder(roomA.id))).toBe(true);
+
+    // 4. External attachment denied when allowExternalAttachment (FileScope / files-off) returns false!
+    const extDir = tempHome("as-ext-");
+    const extFile = join(extDir, "secret-outside.txt");
+    writeFileSync(extFile, "outside");
+    mesh1.a.store.post(roomA.id, { from: "you", text: "ext", files: [extFile] });
+    const extBlob = mesh1.hostA.handleBlob(mesh1.pair.callerBOnA, roomA.id, seat.member, seat.remote.leaseEpoch, "attachment", extFile);
+    expect(extBlob.status).toBe(403);
+    expect(extBlob.error).toBe("file_scope_denied");
+
+    // 5. Reconcile prunes orphan binding on B that A doesn't recognize!
+    const orphanBind = mesh1.peerB.handleBind(pairC.callerAOnB, {
+      roomId: "orphan1234", roomName: "Orphan", member: "m-orphan", handle: "bob", leaseEpoch: 1, terminal: "tb1", hostFingerprint: hostC.fp,
+    });
+    expect(orphanBind.status).toBe(200);
+    expect(mesh1.peerB.listBindings("tb1")).toHaveLength(2);
+    // Wire B->C reconcile call:
+    const recRes = hostCFed.handleReconcile(pairC.callerBOnA);
+    expect(recRes.body.bindings).toEqual([]);
+
+    mesh1.hostA.close();
+    hostCFed.close();
+  });
+
+  it("handles real loopback HTTPS + Dialer warm-socket ECONNRESET replay with zero duplicate messages (#6070)", async () => {
+    const a = makeNode("tlsA", "fp-tls-A");
+    const b = makeNode("tlsB", "fp-tls-B");
+    const tlsA = ensureTls(tempHome("as-fed-tls-"));
+    const aDevOnB = "dev-tlsA-on-tlsB";
+    const bDevOnA = "dev-tlsB-on-tlsA";
+    const callerBOnA: RemoteCaller = { deviceId: bDevOnA, role: "node", platform: "macos" };
+    const callerAOnB: RemoteCaller = { deviceId: aDevOnB, role: "node", platform: "macos" };
+
+    let hostA!: FederationHost;
+    let hits = 0;
+    const server = createServer({ key: tlsA.key, cert: tlsA.cert }, (req, res) => {
+      if (req.url === "/healthz") { res.end("{}"); return; }
+      let raw = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        if (req.url === "/rooms/federation/rpc") {
+          hits++;
+          const out = hostA.handleRpc(callerBOnA, JSON.parse(raw) as Record<string, unknown>);
+          // Drop connection AFTER hostA committed on the warm socket -> Dialer replays the exact POST automatically!
+          if (hits === 1) { res.destroy(); return; }
+          res.statusCode = out.status;
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify(out.body));
+          return;
+        }
+        res.statusCode = 404;
+        res.end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const dialer = new Dialer();
+    try {
+      const peerBOnA = a.book.put({ name: "tlsB", kind: "mac", port, fingerprint: b.fp, lan: ["127.0.0.1"], tailnet: [], last: "127.0.0.1", gate: null, deviceId: aDevOnB, token: "tok", pairedAt: 1, inbound: bDevOnA });
+      b.book.put({ name: "tlsA", kind: "mac", port, fingerprint: tlsA.fingerprint, lan: ["127.0.0.1"], tailnet: [], last: "127.0.0.1", gate: null, deviceId: bDevOnA, token: "tok", pairedAt: 1, inbound: aDevOnB });
+
+      const peerB = new FederationPeer({
+        home: b.home, book: b.book, transport: dialerTransport(dialer), arbiter: b.arbiter, protected: b.prot,
+        terminalInfo: (t) => b.terminalAlive.get(t) ?? null, handoffToTerminal: async () => true,
+      });
+      hostA = new FederationHost({
+        store: a.store, delivery: a.delivery, kit: a.kit, book: a.book,
+        transport: {
+          json: async (_p, _m, path, body) => path === "/rooms/federation/bind" ? peerB.handleBind(callerAOnB, (body ?? {}) as Record<string, unknown>) : { status: 404, body: {} },
+          bytes: async () => ({ status: 404, body: Buffer.alloc(0), headers: {} }),
+        },
+        selfInfo: () => ({ name: "tlsA", fingerprint: tlsA.fingerprint }),
+        protected: a.prot,
+      });
+
+      const room = a.store.create({ name: "tls-warm" });
+      b.terminalAlive.set("tb1", { state: "idle", sessionId: "s1" });
+      await hostA.seatRemoteMember(room.id, {
+        nodeId: peerBOnA.id, terminal: "tb1",
+        was: { agent: "claude-code", name: "bob", cwd: "/w", model: null, profile: null },
+      });
+      const bind = peerB.listBindings("tb1")[0]!;
+
+      // Warm the pinned keep-alive socket first, then issue ONE callRpc (retries: 0) so Dialer's internal replay triggers!
+      await dialer.json({ host: "127.0.0.1", port, fingerprint: tlsA.fingerprint }, "GET", "/healthz");
+      const res = await peerB.callRpc(bind.key, "room_post", { text: "warm-socket-once" }, { retries: 0 });
+      expect(hits).toBe(2); // Dialer genuinely replayed the POST on the wire!
+      expect(res.ok).toBe(true);
+      expect(a.store.messages(room.id).map((m) => ({ seq: m.seq, text: m.text }))).toEqual([{ seq: 1, text: "warm-socket-once" }]);
+      hostA.close();
+    } finally {
+      dialer.close();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  it("survives all 7 B-side async interleaving races: concurrent deliver during write/ack, unbind/session-change mid-handoff, duplicate/higher bind, and in-flight reconcile (#6080)", async () => {
+    const gate = () => {
+      let open!: () => void;
+      const wait = new Promise<void>((r) => { open = r; });
+      return { open, wait };
+    };
+    const setupPeer = () => {
+      const home = tempHome("as-fed-interleave-");
+      const book = new NodeBook(join(home, "nodes"));
+      const host = book.put({ name: "host", kind: "mac", port: 4712, fingerprint: sha256Hex("a"), lan: ["127.0.0.1"], tailnet: [], last: null, gate: null, deviceId: "B", token: "test", pairedAt: 1, inbound: "A" });
+      const caller: RemoteCaller = { deviceId: "A", role: "node" };
+      const ran: string[] = [];
+      const ctrl = { session: "first", beforeWrite: async () => {}, beforeAck: async () => {}, beforeList: async () => {} };
+      const transport: PeerTransport = {
+        async json(_peer, _method, path, body) {
+          if (path.endsWith("/reconcile")) {
+            await ctrl.beforeList();
+            return { status: 200, body: { ok: true, bindings: [] } };
+          }
+          if (path.endsWith("/delivery-state")) {
+            await ctrl.beforeAck();
+            return { status: 200, body: { ok: true, deliveryId: (body as { deliveryId: string }).deliveryId } };
+          }
+          return { status: 200, body: { ok: true, leaseEpoch: 1, clearedSeq: 0, contentRev: 1 } };
+        },
+        async bytes() { throw new Error("unexpected"); },
+      };
+      const peer = new FederationPeer({
+        home, book, transport, arbiter: new TerminalDeliveryArbiter(), now: () => 1000,
+        terminalInfo: () => ({ state: "idle", sessionId: ctrl.session }),
+        handoffToTerminal: async (_, text) => { ran.push(text); await ctrl.beforeWrite(); return true; },
+      });
+      const seat = { roomId: "abc123", member: "member1", leaseEpoch: 1 };
+      const bind = (epoch = 1) => peer.handleBind(caller, { ...seat, leaseEpoch: epoch, terminal: "terminal1", handle: "bob" });
+      const key = () => peer.listBindings()[0]!.key;
+      const deliver = (n: number) => {
+        const msg = { ...seat, seqs: [n], text: `test${n}`, mode: "wake" };
+        return peer.handleDeliver(caller, { ...msg, deliveryId: `d:abc123:member1:1:${n}`, payloadHash: sha256Hex(canonicalJson(msg)), contentRev: 1, clearedSeq: 0 });
+      };
+      return { peer, host, bind, deliver, key, ran, ctrl, unbind: () => peer.handleUnbind(caller, seat) };
+    };
+
+    // 1 & 2: 200-accepted second entry survives concurrent write AND concurrent delivery-state ack of first entry.
+    for (const phase of ["beforeWrite", "beforeAck"] as const) {
+      const { peer, bind, deliver, key, ctrl, ran } = setupPeer();
+      expect(bind().status).toBe(200);
+      expect(deliver(1).status).toBe(200);
+      const entered = gate(), resume = gate();
+      ctrl[phase] = async () => { entered.open(); await resume.wait; };
+      const p1 = peer.pumpInbox(key());
+      await entered.wait;
+      expect(deliver(2).status).toBe(200);
+      const p2 = phase === "beforeWrite" ? peer.pumpInbox(key()) : Promise.resolve();
+      resume.open();
+      await Promise.all([p1, p2]);
+      await peer.pumpInbox(key());
+      expect(ran).toEqual(["test1", "test2"]);
+    }
+
+    // 3 & 4: Queued second handoff stops after unbind OR session change during first handoff; unbind leaves empty inbox.
+    for (const change of ["unbind", "session"] as const) {
+      const { peer, bind, deliver, key, ctrl, ran, unbind } = setupPeer();
+      expect(bind().status).toBe(200);
+      const original = key();
+      expect(deliver(1).status).toBe(200);
+      expect(deliver(2).status).toBe(200);
+      const entered = gate(), resume = gate();
+      ctrl.beforeWrite = async () => { entered.open(); await resume.wait; };
+      const p1 = peer.pumpInbox(original);
+      await entered.wait;
+      if (change === "unbind") expect(unbind().status).toBe(200);
+      else ctrl.session = "second";
+      resume.open();
+      await p1;
+      expect(ran).toEqual(["test1"]);
+      if (change === "unbind") expect(peer.inboxOf(original)).toHaveLength(0);
+    }
+
+    // 5: Duplicate bind on same leaseEpoch cannot retarget accepted messages to a later session.
+    {
+      const { peer, bind, deliver, key, ctrl, ran } = setupPeer();
+      expect(bind().status).toBe(200);
+      expect(deliver(1).status).toBe(200);
+      ctrl.session = "second";
+      expect(bind().status).toBe(200);
+      await peer.pumpInbox(key());
+      expect(ran).toEqual([]);
+    }
+
+    // 6: Higher leaseEpoch does not inherit previous epoch's inbox.
+    {
+      const { peer, bind, deliver, key, ctrl, ran } = setupPeer();
+      expect(bind().status).toBe(200);
+      expect(deliver(1).status).toBe(200);
+      ctrl.session = "second";
+      expect(bind(2).status).toBe(200);
+      await peer.pumpInbox(key());
+      expect(ran).toEqual([]);
+    }
+
+    // 7: Reconcile started before a new bind cannot erase that newly created binding when returning [].
+    {
+      const { peer, host, ctrl, bind } = setupPeer();
+      const entered = gate(), resume = gate();
+      ctrl.beforeList = async () => { entered.open(); await resume.wait; };
+      const r = peer.reconcileWithHost(host);
+      await entered.wait;
+      expect(bind().status).toBe(200);
+      resume.open();
+      await r;
+      expect(peer.listBindings()).toHaveLength(1);
+    }
+  });
+});

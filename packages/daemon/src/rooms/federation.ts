@@ -1,0 +1,1799 @@
+/** Cross-node Chat Room federation (#6064): host-owned single source of truth (`FederationHost`) + remote seat
+ *  bridge, durable inbox, shared per-terminal arbiter, and per-host/per-room on-demand mirror (`FederationPeer`).
+ *
+ *  Design invariants verified against weak-network chaos (`check-6064.md`):
+ *  - Strict peer authentication via reverse-pairing `NodeBook.byInbound(caller.deviceId)` + full 64-char TLS cert
+ *    fingerprint (`NodeBook.byFingerprint` / `getById`); mutable node names are never used for identity.
+ *  - Every remote seat carries `(roomId, member, leaseEpoch)` with `seat.terminal === undefined` on the host; kick /
+ *    re-add / rebind bumps `leaseEpoch` and rejects late stale RPCs/acks with `410 Gone`.
+ *  - Two-phase delivery: host freezes immutable batches (`federation_deliveries`) before dialing, never merges new
+ *    seqs into an unsettled batch, and marks `receipts = "delivered"` ONLY after peer durably persists `inbox` and
+ *    returns a validated `200 { ok: true, deliveryId }`. Batch phase transitions are strictly monotonic
+ *    (`sending < peer_accepted < handed/uncertain < settled`), immune to out-of-order responses.
+ *  - Crash window on peer: transitions `accepted -> handing` on disk BEFORE writing to a non-idempotent terminal;
+ *    restarting with an entry stuck in `handing` marks it `uncertain` (never blindly re-types) and reports to host.
+ *  - All remote tool RPCs execute synchronously inside a single `store.txRoom` transaction with `federation_ops`
+ *    dedupe + payload-hash conflict check (`409`) + monotonic `op_floor` (`409 op_expired`) + delete/clear redaction.
+ *  - Remote file/record mirrors live under `<home>/remote-rooms/<hostNodeId>/<roomId>/{_room,files}/`, reference-
+ *    counted across seats on the same peer, synced incrementally by SHA-256 with atomic temp+rename, revision guards,
+ *    and truncation safety (`complete: false` never deletes local cached files).
+ */
+
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, join, relative, sep } from "node:path";
+import type { RemoteCaller } from "../core/caller.js";
+import { FEDERATION_STATE_DIR, isRoomAttachmentDenied, type ProtectedPaths } from "../core/protected.js";
+import type { NodeBook, Peer } from "../nodes/book.js";
+import type { Dialer } from "../nodes/dial.js";
+import type { FederationDeliveryPhase, FederationDeliveryRow } from "./db.js";
+import type { RoomDelivery } from "./delivery.js";
+import type { KitAnswer, RoomKit } from "./kit.js";
+import type { SeatLive } from "./state.js";
+import { MAX_PUT, RECORD_DIR, RoomError, type Room, type RoomStore, type Seat, type SeatRemote, type SeatWas } from "./store.js";
+
+export class FederationError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+function errorStatus(err: unknown): number {
+  if (err instanceof FederationError) return err.status;
+  if (err instanceof RoomError) return err.status;
+  return 500;
+}
+
+const SAFE_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+const BACKOFF_BASE_MS = 1_000;
+const BACKOFF_MAX_MS = 15_000;
+const LEASE_VERIFY_MS = 15_000;
+const AUTO_SYNC_MAX_BYTES = 5 * 1024 * 1024;
+const REMOTE_STATE_TTL_MS = 12_000;
+
+const PHASE_RANK: Readonly<Record<FederationDeliveryPhase, number>> = {
+  sending: 0,
+  peer_accepted: 1,
+  handed: 2,
+  uncertain: 2,
+  settled: 3,
+  cancelled: 4,
+};
+
+/** Canonical JSON (sorted object keys) for deterministic SHA-256 payload hashing across retries. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.filter((k) => obj[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+}
+
+export function sha256Hex(data: string | Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a), y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+function atomicWriteJson(file: string, value: unknown): void {
+  mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+function readJsonOr<T>(file: string, fallback: T): T {
+  if (!existsSync(file)) return fallback;
+  try { return JSON.parse(readFileSync(file, "utf8")) as T; } catch { return fallback; }
+}
+
+/** Transport abstraction over `Dialer` so unit & chaos tests can inject drops, reorders, and partitions cleanly. */
+export type PeerTransport = {
+  json(peer: Peer, method: string, path: string, body?: unknown, timeoutMs?: number): Promise<{ readonly status: number; readonly body: Record<string, unknown> }>;
+  bytes(peer: Peer, method: string, path: string, opts?: { readonly body?: Buffer; readonly headers?: Record<string, string>; readonly timeoutMs?: number }): Promise<{ readonly status: number; readonly body: Buffer; readonly headers: Record<string, string> }>;
+};
+
+export function dialerTransport(dialer: Dialer): PeerTransport {
+  const reach = async (peer: Peer): Promise<{ host: string; port: number; fingerprint: string }> => {
+    const host = await dialer.reach({ fingerprint: peer.fingerprint, port: peer.port, last: peer.last, lan: peer.lan, tailnet: peer.tailnet });
+    if (!host) throw new Error(`peer ${peer.id} unreachable`);
+    return { host, port: peer.port, fingerprint: peer.fingerprint };
+  };
+  return {
+    async json(peer, method, path, body, timeoutMs = 10_000) {
+      const target = await reach(peer);
+      return dialer.json(target, method, path, { ...(body === undefined ? {} : { json: body }), token: peer.token, timeoutMs });
+    },
+    async bytes(peer, method, path, opts = {}) {
+      const target = await reach(peer);
+      const res = await dialer.send(target, {
+        method,
+        path,
+        headers: { authorization: `Bearer ${peer.token}`, ...(opts.headers ?? {}) },
+        ...(opts.body ? { body: opts.body } : {}),
+        headTimeoutMs: opts.timeoutMs ?? 20_000,
+      });
+      const chunks: Buffer[] = [];
+      let total = 0;
+      await new Promise<void>((resolve, reject) => {
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > MAX_PUT + 65_536) { res.destroy(new Error("response too large")); return; }
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.once("end", resolve);
+        res.once("error", reject);
+      });
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (typeof v === "string") headers[k.toLowerCase()] = v;
+        else if (Array.isArray(v) && typeof v[0] === "string") headers[k.toLowerCase()] = v[0];
+      }
+      return { status: res.statusCode ?? 0, body: Buffer.concat(chunks), headers };
+    },
+  };
+}
+
+/** Resolves the authenticated paired peer from an inbound remote caller. Never trusts caller-supplied IDs. */
+export function resolveCallerPeer(caller: RemoteCaller | null, book: NodeBook): Peer | null {
+  if (!caller || caller.role !== "node") return null;
+  return book.byInbound(caller.deviceId) ?? null;
+}
+
+export type ManifestEntry = {
+  readonly relPath: string;
+  readonly kind: "record" | "file" | "attachment";
+  readonly size: number;
+  readonly sha256: string;
+};
+
+export type ManifestResponse = {
+  readonly ok: true;
+  readonly revision: number;
+  readonly clearedSeq: number;
+  readonly complete: boolean;
+  readonly entries: readonly ManifestEntry[];
+};
+
+export type RemoteSeatLiveCacheEntry = {
+  readonly state: SeatLive["state"];
+  readonly updatedAt: number;
+  readonly uncertainDeliveryId?: string;
+};
+
+// ============================================================================
+// HOST NODE (A): owns room truth, frozen batches, atomic RPCs, manifest/blobs
+// ============================================================================
+
+export type FederationHostOptions = {
+  readonly store: RoomStore;
+  readonly delivery: RoomDelivery;
+  readonly kit: RoomKit;
+  readonly book: NodeBook;
+  readonly transport: PeerTransport;
+  readonly selfInfo: () => { readonly name: string; readonly fingerprint: string | null };
+  readonly protected?: ProtectedPaths;
+  /** External attachment scope check aligned with `api/rooms.ts` `FileScope` / `files-off` (#6064). */
+  readonly allowExternalAttachment?: (filePath: string, caller: RemoteCaller) => boolean;
+  readonly changed?: (roomId: string) => void;
+  readonly now?: () => number;
+  readonly random?: () => number;
+};
+
+type PeerBackoff = { failures: number; nextAt: number; timer: NodeJS.Timeout | null };
+
+export class FederationHost {
+  private readonly now: () => number;
+  private readonly rand: () => number;
+  private readonly inFlightSeat = new Set<string>();
+  private readonly backoff = new Map<string, PeerBackoff>();
+  private readonly liveCache = new Map<string, RemoteSeatLiveCacheEntry>();
+  private closed = false;
+
+  constructor(private readonly o: FederationHostOptions) {
+    this.now = o.now ?? Date.now;
+    this.rand = o.random ?? Math.random;
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const b of this.backoff.values()) if (b.timer) clearTimeout(b.timer);
+    this.backoff.clear();
+  }
+
+  private seatKey(roomId: string, member: string, leaseEpoch: number): string {
+    return `${roomId}:${member}:${leaseEpoch}`;
+  }
+
+  private activeRemoteSeat(roomId: string, member: string, leaseEpoch: number, peer: Peer): { room: Room; seat: Seat & { readonly remote: SeatRemote } } {
+    const room = this.o.store.get(roomId);
+    const seat = room.seats.find((s) => s.member === member);
+    if (!seat || seat.kind !== "session" || !seat.remote) throw new FederationError(410, "stale_seat_lease");
+    if (!safeEqual(seat.remote.peerFingerprint, peer.fingerprint)) throw new FederationError(403, "wrong_peer");
+    if (seat.left !== undefined || seat.remote.leaseEpoch !== leaseEpoch) throw new FederationError(410, "stale_seat_lease");
+    return { room, seat: seat as Seat & { readonly remote: SeatRemote } };
+  }
+
+  /** Returns cached live state for a remote seat (100% synchronous for RoomView / UI). */
+  remoteLiveState(seat: Seat & { readonly remote: SeatRemote }): SeatLive["state"] {
+    const key = this.seatKey("", seat.member, seat.remote.leaseEpoch);
+    const entry = this.liveCache.get(key);
+    if (!entry || this.now() - entry.updatedAt > REMOTE_STATE_TTL_MS) return "offline";
+    return entry.state;
+  }
+
+  /** Records live state reported by peer B (e.g. via heartbeat or RPC piggyback) and wakes delivery if idle. */
+  noteRemoteState(peer: Peer, member: string, leaseEpoch: number, state: SeatLive["state"], uncertainDeliveryId?: string): void {
+    this.resetBackoff(peer.fingerprint);
+    const key = this.seatKey("", member, leaseEpoch);
+    this.liveCache.set(key, { state, updatedAt: this.now(), ...(uncertainDeliveryId ? { uncertainDeliveryId } : {}) });
+    if (state === "idle") this.scheduleAll();
+  }
+
+  private resetBackoff(fp: string): void {
+    const b = this.backoff.get(fp);
+    if (!b) return;
+    if (b.timer) clearTimeout(b.timer);
+    this.backoff.delete(fp);
+  }
+
+  private scheduleRetry(fp: string): void {
+    if (this.closed) return;
+    const prev = this.backoff.get(fp);
+    const failures = (prev?.failures ?? 0) + 1;
+    const raw = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * Math.pow(2, failures - 1));
+    const jitter = Math.round(raw * (0.75 + this.rand() * 0.5));
+    const nextAt = this.now() + jitter;
+    if (prev?.timer) clearTimeout(prev.timer);
+    const timer = setTimeout(() => {
+      const cur = this.backoff.get(fp);
+      if (cur) { cur.timer = null; cur.nextAt = 0; }
+      this.scheduleAll();
+    }, jitter);
+    timer.unref?.();
+    this.backoff.set(fp, { failures, nextAt, timer });
+  }
+
+  /** Seats a remote terminal from mutually-paired peer `nodeId` into `roomId`. */
+  async seatRemoteMember(roomId: string, o: { readonly nodeId: string; readonly terminal: string; readonly was: SeatWas; readonly by?: string }): Promise<Seat & { readonly remote: SeatRemote }> {
+    const peer = this.o.book.getById(o.nodeId);
+    if (!peer) throw new RoomError(404, `未找到配对节点 ${o.nodeId}`);
+    if (!peer.inbound) throw new RoomError(409, `节点「${peer.name}」尚未完成双向配对，请先双向配对后再拉入群聊`);
+    const room = this.o.store.get(roomId);
+    const seat = this.o.store.seatRemote(roomId, {
+      nodeId: peer.id,
+      nodeName: peer.name,
+      peerFingerprint: peer.fingerprint,
+      terminal: o.terminal,
+      was: o.was,
+      ...(o.by ? { by: o.by } : {}),
+    });
+    const self = this.o.selfInfo();
+    try {
+      const res = await this.o.transport.json(peer, "POST", "/rooms/federation/bind", {
+        roomId: room.id,
+        roomName: room.name,
+        member: seat.member,
+        handle: seat.handle,
+        leaseEpoch: seat.remote.leaseEpoch,
+        terminal: seat.remote.terminal,
+        hostName: self.name,
+        hostFingerprint: self.fingerprint,
+        contentRev: this.o.store.get(roomId).contentRev ?? 0,
+      });
+      if (res.status !== 200 || res.body.ok !== true || res.body.member !== seat.member || res.body.leaseEpoch !== seat.remote.leaseEpoch) {
+        const msg = typeof res.body.error === "string" ? res.body.error : `远端节点绑定失败 (${res.status})`;
+        const st: 400 | 403 | 404 | 409 | 503 = res.status === 400 || res.status === 403 || res.status === 404 || res.status === 409 ? res.status : 503;
+        throw new RoomError(st, msg);
+      }
+      this.noteRemoteState(peer, seat.member, seat.remote.leaseEpoch, "idle");
+      this.o.changed?.(roomId);
+      return seat;
+    } catch (err) {
+      // Roll back host seat cleanly and fire best-effort unbind so B cannot retain an orphan binding.
+      try { this.o.store.unseat(roomId, seat.handle); } catch { /* already gone */ }
+      void this.sendUnbind(peer, roomId, seat.member, seat.remote.leaseEpoch);
+      throw err;
+    }
+  }
+
+  /** Notifies peer B that a remote seat has been removed; B also converges via `410` and `reconcile`. */
+  async sendUnbind(peer: Peer, roomId: string, member: string, leaseEpoch: number): Promise<boolean> {
+    try {
+      const res = await this.o.transport.json(peer, "POST", "/rooms/federation/unbind", {
+        roomId,
+        member,
+        leaseEpoch,
+      }, 8_000);
+      return res.status === 200 && res.body.ok === true && res.body.member === member && res.body.leaseEpoch === leaseEpoch;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Unseats a remote member on A and notifies Peer B. */
+  async unseatRemote(roomId: string, handle: string, by?: string): Promise<boolean> {
+    const room = this.o.store.get(roomId);
+    const seat = room.seats.find((s) => s.handle === handle.replace(/^@/, "").toLowerCase());
+    this.o.store.unseat(roomId, handle, by);
+    let notified = true;
+    if (seat?.remote) {
+      const peer = this.o.book.byFingerprint(seat.remote.peerFingerprint);
+      if (peer) notified = await this.sendUnbind(peer, roomId, seat.member, seat.remote.leaseEpoch);
+    }
+    this.o.changed?.(roomId);
+    return notified;
+  }
+
+  /** Kicks async per-seat delivery workers for all remote seats with pending receipts or frozen batches. */
+  scheduleAll(): void {
+    if (this.closed) return;
+    const now = this.now();
+    for (const { room, seat } of this.o.store.remoteSeats()) {
+      if (room.paused || seat.muted) continue;
+      const b = this.backoff.get(seat.remote.peerFingerprint);
+      if (b && b.nextAt > now) continue;
+      const key = this.seatKey(room.id, seat.member, seat.remote.leaseEpoch);
+      if (this.inFlightSeat.has(key)) continue;
+      if (this.hasWorkForSeat(room, seat)) {
+        void this.deliverSeatOnce(room.id, seat.member, seat.remote.leaseEpoch, "wake");
+      }
+    }
+  }
+
+  private hasWorkForSeat(room: Room, seat: Seat & { readonly remote: SeatRemote }): boolean {
+    const db = this.o.store.federationDb;
+    const frozen = db.activeFederationDeliveriesForSeat(room.id, seat.member, seat.remote.leaseEpoch);
+    if (frozen.some((d) => d.phase === "sending")) return true;
+    // Check if there are `sent` or `queued` receipts not already covered by an active batch.
+    const covered = new Set<number>();
+    for (const d of frozen) {
+      try { for (const s of JSON.parse(d.seqs_json) as number[]) covered.add(s); } catch { /* ignore */ }
+    }
+    for (const [seqStr, of] of Object.entries(room.receipts)) {
+      const r = of[seat.handle];
+      if ((r === "sent" || r === "queued") && !covered.has(Number(seqStr))) return true;
+    }
+    return false;
+  }
+
+  /** Freezes or picks the oldest unsettled batch for one remote seat and dispatches it once. Never merges new seqs
+   *  into an existing unsettled batch (even across restarts). Exposed for deterministic chaos testing. */
+  async deliverSeatOnce(roomId: string, member: string, leaseEpoch: number, mode: "wake" | "poke" = "wake"): Promise<{ readonly ok: boolean; readonly deliveryId?: string; readonly phase?: FederationDeliveryPhase; readonly stale?: boolean }> {
+    const key = this.seatKey(roomId, member, leaseEpoch);
+    if (this.inFlightSeat.has(key)) return { ok: false };
+    this.inFlightSeat.add(key);
+    try {
+      const room = this.o.store.get(roomId);
+      const seat = room.seats.find((s) => s.member === member && s.left === undefined && s.remote?.leaseEpoch === leaseEpoch) as (Seat & { readonly remote: SeatRemote }) | undefined;
+      if (!seat || room.paused || seat.muted) return { ok: false };
+      const peer = this.o.book.byFingerprint(seat.remote.peerFingerprint);
+      if (!peer || !peer.inbound) return { ok: false };
+
+      const db = this.o.store.federationDb;
+      let batch = db.activeFederationDeliveriesForSeat(roomId, member, leaseEpoch).find((d) => d.phase === "sending") ?? null;
+      if (!batch) {
+        batch = this.freezeNextBatch(room, seat, mode);
+        if (!batch) return { ok: true };
+      }
+
+      const seqs = JSON.parse(batch.seqs_json) as number[];
+      let res: { readonly status: number; readonly body: Record<string, unknown> };
+      try {
+        res = await this.o.transport.json(peer, "POST", "/rooms/federation/deliver", {
+          roomId,
+          member,
+          leaseEpoch,
+          deliveryId: batch.delivery_id,
+          seqs,
+          payloadHash: batch.payload_hash,
+          text: batch.text,
+          mode: batch.mode,
+          contentRev: batch.content_rev,
+          clearedSeq: room.cleared?.seq ?? 0,
+        }, 10_000);
+      } catch {
+        this.scheduleRetry(peer.fingerprint);
+        return { ok: false, deliveryId: batch.delivery_id };
+      }
+
+      if (res.status === 410) {
+        // Peer rejected stale lease — cancel any active deliveries for this lease.
+        db.cancelFederationDeliveriesForSeat(roomId, member, leaseEpoch, this.now());
+        return { ok: false, deliveryId: batch.delivery_id, stale: true };
+      }
+
+      // Strict response validation (#6070): HTTP 200 with `{}` or mismatched deliveryId is NEVER treated as ACK!
+      const validAck = res.status === 200
+        && res.body.ok === true
+        && res.body.deliveryId === batch.delivery_id
+        && (res.body.phase === "accepted" || res.body.phase === "handing" || res.body.phase === "handed" || res.body.phase === "uncertain" || res.body.phase === "settled");
+      if (!validAck) {
+        this.scheduleRetry(peer.fingerprint);
+        return { ok: false, deliveryId: batch.delivery_id };
+      }
+
+      this.resetBackoff(peer.fingerprint);
+      const targetPhase: FederationDeliveryPhase =
+        res.body.phase === "settled" ? "settled"
+          : res.body.phase === "handed" ? "handed"
+            : res.body.phase === "uncertain" ? "uncertain"
+              : "peer_accepted";
+
+      // Re-verify active seat lease + monotonic phase before applying delayed response (#6072)!
+      const applied = this.applyMonotonicDeliveryPhase(roomId, member, leaseEpoch, batch.delivery_id, targetPhase);
+      return { ok: true, deliveryId: batch.delivery_id, phase: applied };
+    } finally {
+      this.inFlightSeat.delete(key);
+    }
+  }
+
+  private freezeNextBatch(room: Room, seat: Seat & { readonly remote: SeatRemote }, mode: "wake" | "poke"): FederationDeliveryRow | null {
+    const db = this.o.store.federationDb;
+    const active = db.activeFederationDeliveriesForSeat(room.id, seat.member, seat.remote.leaseEpoch);
+    const covered = new Set<number>();
+    for (const d of active) {
+      try { for (const s of JSON.parse(d.seqs_json) as number[]) covered.add(s); } catch { /* ignore */ }
+    }
+    const seqs: number[] = [];
+    for (const [seqStr, of] of Object.entries(room.receipts)) {
+      const r = of[seat.handle];
+      const n = Number(seqStr);
+      if ((r === "sent" || r === "queued") && !covered.has(n)) seqs.push(n);
+    }
+    if (!seqs.length) return null;
+    seqs.sort((a, b) => a - b);
+    const msgs = this.o.store.messages(room.id, { after: seqs[0]! - 1 }).filter((m) => seqs.includes(m.seq) && !m.deleted);
+    if (!msgs.length) return null;
+    const finalSeqs = msgs.map((m) => m.seq);
+    const text = this.o.delivery.renderRemoteBatch(room, seat, msgs, { firstTime: (room.stats[seat.handle]?.wakes ?? 0) === 0 });
+    const deliveryId = `d:${room.id}:${seat.member}:${seat.remote.leaseEpoch}:${finalSeqs.join(",")}`;
+    const existing = db.federationDelivery(deliveryId);
+    if (existing) return existing.phase === "sending" ? existing : null;
+    const payloadHash = sha256Hex(canonicalJson({ roomId: room.id, member: seat.member, leaseEpoch: seat.remote.leaseEpoch, seqs: finalSeqs, text, mode }));
+    const now = this.now();
+    const row: FederationDeliveryRow = {
+      delivery_id: deliveryId,
+      room_id: room.id,
+      member: seat.member,
+      lease_epoch: seat.remote.leaseEpoch,
+      handle: seat.handle,
+      node_id: seat.remote.nodeId,
+      peer_fingerprint: seat.remote.peerFingerprint,
+      seqs_json: JSON.stringify(finalSeqs),
+      payload_hash: payloadHash,
+      text,
+      mode,
+      phase: "sending",
+      content_rev: room.contentRev ?? 0,
+      created_at: now,
+      updated_at: now,
+    };
+    db.putFederationDelivery(row);
+    return row;
+  }
+
+  /** Strictly monotonic phase transition for one frozen batch; never regresses `settled` back to `delivered`! */
+  private applyMonotonicDeliveryPhase(roomId: string, member: string, leaseEpoch: number, deliveryId: string, nextPhase: FederationDeliveryPhase): FederationDeliveryPhase {
+    return this.o.store.txRoom(roomId, () => {
+      const db = this.o.store.federationDb;
+      const row = db.federationDelivery(deliveryId);
+      if (!row || row.room_id !== roomId || row.member !== member || row.lease_epoch !== leaseEpoch) {
+        return "cancelled";
+      }
+      if (row.phase === "cancelled" || row.phase === "settled") return row.phase;
+      // Re-check seat lease is still active before mutating receipts.
+      const room = this.o.store.get(roomId);
+      const seat = room.seats.find((s) => s.member === member && s.left === undefined && s.remote?.leaseEpoch === leaseEpoch);
+      if (!seat) {
+        db.setFederationDeliveryPhase(deliveryId, "cancelled", this.now());
+        return "cancelled";
+      }
+      const curRank = PHASE_RANK[row.phase];
+      const nextRank = PHASE_RANK[nextPhase];
+      const effective: FederationDeliveryPhase = nextRank > curRank ? nextPhase : row.phase;
+      if (effective !== row.phase) {
+        db.setFederationDeliveryPhase(deliveryId, effective, this.now());
+      }
+      const seqs = JSON.parse(row.seqs_json) as number[];
+      if (effective === "peer_accepted" || effective === "handed" || effective === "uncertain") {
+        // Only mark `delivered` if not already settled/cleared (monotonic receipt!).
+        for (const seq of seqs) {
+          const cur = this.o.store.get(roomId).receipts[String(seq)]?.[seat.handle];
+          if (cur === "sent" || cur === "queued") this.o.store.setReceipt(roomId, seq, seat.handle, "delivered");
+        }
+        if (curRank === 0) {
+          this.o.store.noteQuiet(roomId, seat.handle, this.o.delivery.isQuiet(room));
+          this.o.store.count(roomId, seat.handle, { wakes: 1, chars: row.text.length });
+          this.o.store.markRead(roomId, seat.handle, [seqs[seqs.length - 1]!]);
+        }
+      } else if (effective === "settled") {
+        for (const seq of seqs) {
+          const cur = this.o.store.get(roomId).receipts[String(seq)]?.[seat.handle];
+          if (cur === "sent" || cur === "queued" || cur === "delivered") {
+            this.o.store.setReceipt(roomId, seq, seat.handle, null);
+          }
+        }
+      }
+      return effective;
+    });
+  }
+
+  /** Inbound peer report `POST /rooms/federation/delivery-state` (`handed` / `uncertain`). */
+  handleDeliveryState(caller: RemoteCaller | null, body: Record<string, unknown>): { readonly status: number; readonly body: Record<string, unknown> } {
+    const peer = resolveCallerPeer(caller, this.o.book);
+    if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
+    const roomId = typeof body.roomId === "string" ? body.roomId : "";
+    const member = typeof body.member === "string" ? body.member : "";
+    const leaseEpoch = typeof body.leaseEpoch === "number" ? body.leaseEpoch : 0;
+    const deliveryId = typeof body.deliveryId === "string" ? body.deliveryId : "";
+    const phase = body.phase === "handed" || body.phase === "uncertain" ? body.phase : null;
+    if (!roomId || !member || leaseEpoch < 1 || !deliveryId || !phase) return { status: 400, body: { ok: false, error: "invalid_delivery_state" } };
+    try {
+      this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+    } catch (err) {
+      const code = errorStatus(err);
+      return { status: code, body: { ok: false, error: (err as Error).message } };
+    }
+    const effective = this.applyMonotonicDeliveryPhase(roomId, member, leaseEpoch, deliveryId, phase);
+    if (phase === "uncertain") this.noteRemoteState(peer, member, leaseEpoch, "idle", deliveryId);
+    else this.resetBackoff(peer.fingerprint);
+    this.o.changed?.(roomId);
+    return { status: 200, body: { ok: true, deliveryId, phase: effective } };
+  }
+
+  /** Inbound `POST /rooms/federation/turn-end`: settles ONLY the exact `deliveryIds` of that turn (never wipes all
+   *  receipts like `dealtWith`). Atomic with `federation_ops` idempotency. */
+  handleTurnEnd(caller: RemoteCaller | null, body: Record<string, unknown>): { readonly status: number; readonly body: Record<string, unknown> } {
+    const peer = resolveCallerPeer(caller, this.o.book);
+    if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
+    const roomId = typeof body.roomId === "string" ? body.roomId : "";
+    const member = typeof body.member === "string" ? body.member : "";
+    const leaseEpoch = typeof body.leaseEpoch === "number" ? body.leaseEpoch : 0;
+    const opId = typeof body.opId === "string" ? body.opId : "";
+    const opSeq = typeof body.opSeq === "number" && Number.isSafeInteger(body.opSeq) ? body.opSeq : 0;
+    const deliveryIds = Array.isArray(body.deliveryIds) ? body.deliveryIds.filter((v): v is string => typeof v === "string") : [];
+    if (!roomId || !member || leaseEpoch < 1 || !opId || opSeq < 1) return { status: 400, body: { ok: false, error: "invalid_turn_end" } };
+
+    const reqHash = sha256Hex(canonicalJson({ kind: "turn_end", deliveryIds }));
+    let result: { readonly status: number; readonly body: Record<string, unknown> };
+    try {
+      result = this.o.store.txRoom(roomId, () => {
+        const { room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+        const db = this.o.store.federationDb;
+        const floor = db.federationOpFloor(roomId, member, leaseEpoch);
+        const existing = db.federationOp(roomId, member, leaseEpoch, opId);
+        if (existing) {
+          if (existing.req_hash !== reqHash) return { status: 409, body: { ok: false, error: "op_id_payload_mismatch", opId } };
+          return { status: existing.status, body: JSON.parse(existing.response_json) as Record<string, unknown> };
+        }
+        if (opSeq < floor) return { status: 409, body: { ok: false, error: "op_expired", opId } };
+
+        const settled: string[] = [];
+        for (const dId of deliveryIds) {
+          const row = db.federationDelivery(dId);
+          if (!row || row.room_id !== roomId || row.member !== member || row.lease_epoch !== leaseEpoch) continue;
+          const phase = this.applyMonotonicDeliveryPhase(roomId, member, leaseEpoch, dId, "settled");
+          if (phase === "settled") settled.push(dId);
+        }
+        const responseBody: Record<string, unknown> = { ok: true, opId, settled };
+        db.putFederationOp({
+          room_id: roomId, member, lease_epoch: leaseEpoch, op_id: opId, op_seq: opSeq,
+          req_hash: reqHash, status: 200, response_json: JSON.stringify(responseBody),
+          tool: "turn_end", content_rev: room.contentRev ?? 0, redacted: 0, created_at: this.now(),
+        });
+        return { status: 200, body: responseBody };
+      });
+    } catch (err) {
+      const code = errorStatus(err);
+      return { status: code, body: { ok: false, error: (err as Error).message } };
+    }
+    this.noteRemoteState(peer, member, leaseEpoch, "idle");
+    if (result.status === 200) {
+      this.o.changed?.(roomId);
+      this.o.delivery.look();
+    }
+    return result;
+  }
+
+  /** Inbound `POST /rooms/federation/rpc`: executes a remote seat's tool call atomically inside ONE synchronous
+   *  `store.txRoom` transaction with `federation_ops` dedupe, payload-hash verification, `op_floor`, and delete/clear
+   *  redaction (#6068, #6072, #6075). */
+  handleRpc(caller: RemoteCaller | null, body: Record<string, unknown>): { readonly status: number; readonly body: Record<string, unknown> } {
+    const peer = resolveCallerPeer(caller, this.o.book);
+    if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
+    const roomId = typeof body.roomId === "string" ? body.roomId : "";
+    const member = typeof body.member === "string" ? body.member : "";
+    const leaseEpoch = typeof body.leaseEpoch === "number" ? body.leaseEpoch : 0;
+    const opId = typeof body.opId === "string" ? body.opId : "";
+    const opSeq = typeof body.opSeq === "number" && Number.isSafeInteger(body.opSeq) ? body.opSeq : 0;
+    const tool = typeof body.tool === "string" ? body.tool : "";
+    const args = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};
+    const uploadIds = Array.isArray(body.uploadIds) ? body.uploadIds.filter((v): v is string => typeof v === "string") : [];
+    const mirrorRecordDir = typeof body.mirrorRecordDir === "string" ? body.mirrorRecordDir : undefined;
+    const mirrorFilesDir = typeof body.mirrorFilesDir === "string" ? body.mirrorFilesDir : undefined;
+
+    if (!roomId || !member || leaseEpoch < 1 || !opId || opSeq < 1 || !tool) {
+      return { status: 400, body: { ok: false, error: "invalid_rpc" } };
+    }
+    if (tool === "room_admin") {
+      return { status: 403, body: { ok: false, error: "remote_admin_disabled" } };
+    }
+    // Security (#6075): reject raw host absolute paths passed in `args.files` from a remote peer.
+    if (tool === "room_post" && Array.isArray(args.files) && args.files.length > 0) {
+      return { status: 400, body: { ok: false, error: "remote_post_requires_upload_ids" } };
+    }
+
+    const reqHash = sha256Hex(canonicalJson({ tool, args, uploadIds }));
+    let notifyChanged = false;
+    let out: { readonly status: number; readonly body: Record<string, unknown> };
+    try {
+      out = this.o.store.txRoom(roomId, () => {
+        const { room, seat } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+        const db = this.o.store.federationDb;
+        const floor = db.federationOpFloor(roomId, member, leaseEpoch);
+        const existing = db.federationOp(roomId, member, leaseEpoch, opId);
+        if (existing) {
+          if (existing.req_hash !== reqHash) {
+            return { status: 409, body: { ok: false, error: "op_id_payload_mismatch", opId } };
+          }
+          // Delete/clear occurred after this `room_read` was cached (#6075): do NOT resurrect deleted text!
+          if (existing.redacted === 1 && existing.tool === "room_read") {
+            const latest = this.o.store.get(roomId);
+            const liveAnswer: KitAnswer = { text: `Messages in "${latest.name}" were deleted or cleared after this read; call room_read again for current messages.` };
+            return { status: 200, body: { ok: true, opId, answer: liveAnswer, redacted: true, contentRev: latest.contentRev ?? 0 } };
+          }
+          return { status: existing.status, body: JSON.parse(existing.response_json) as Record<string, unknown> };
+        }
+        if (opSeq < floor) {
+          return { status: 409, body: { ok: false, error: "op_expired", opId } };
+        }
+
+        // Resolve lease-bound uploaded files for `room_post`.
+        const resolvedFiles: string[] = [];
+        if (tool === "room_post" && uploadIds.length > 0) {
+          for (const uid of uploadIds) {
+            const up = db.federationUpload(roomId, member, leaseEpoch, uid);
+            if (!up) throw new RoomError(403, `unknown_or_foreign_upload:${uid}`);
+            resolvedFiles.push(up.abs_path);
+          }
+        }
+
+        const ran = this.o.kit.callForRemoteSeat(room, seat, tool, args, {
+          resolvedFiles,
+          ...(mirrorRecordDir ? { mirrorRecordDir } : {}),
+          ...(mirrorFilesDir ? { mirrorFilesDir } : {}),
+        });
+        notifyChanged = ran.notifyChanged;
+        const latestRoom = this.o.store.get(roomId);
+        const responseBody: Record<string, unknown> = {
+          ok: true,
+          opId,
+          answer: ran.answer,
+          contentRev: latestRoom.contentRev ?? 0,
+        };
+        db.putFederationOp({
+          room_id: roomId, member, lease_epoch: leaseEpoch, op_id: opId, op_seq: opSeq,
+          req_hash: reqHash, status: 200, response_json: JSON.stringify(responseBody),
+          tool, content_rev: latestRoom.contentRev ?? 0, redacted: 0, created_at: this.now(),
+        });
+        return { status: 200, body: responseBody };
+      });
+    } catch (err) {
+      const code = errorStatus(err);
+      return { status: code, body: { ok: false, error: (err as Error).message } };
+    }
+
+    this.resetBackoff(peer.fingerprint);
+    if (notifyChanged) {
+      this.o.changed?.(roomId);
+      this.o.delivery.look();
+    }
+    return out;
+  }
+
+  /** Authoritative lease check `GET /rooms/federation/lease` (used by peer B before delivering after offline gap). */
+  handleLeaseCheck(caller: RemoteCaller | null, roomId: string, member: string, leaseEpoch: number): { readonly status: number; readonly body: Record<string, unknown> } {
+    const peer = resolveCallerPeer(caller, this.o.book);
+    if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
+    try {
+      const { room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+      this.resetBackoff(peer.fingerprint);
+      return { status: 200, body: { ok: true, roomId, member, leaseEpoch, contentRev: room.contentRev ?? 0, clearedSeq: room.cleared?.seq ?? 0 } };
+    } catch (err) {
+      const code = errorStatus(err);
+      return { status: code, body: { ok: false, error: (err as Error).message } };
+    }
+  }
+
+  /** Authoritative active-bindings snapshot `GET /rooms/federation/reconcile` for peer B to prune orphans & verify state. */
+  handleReconcile(caller: RemoteCaller | null): { readonly status: number; readonly body: Record<string, unknown> } {
+    const peer = resolveCallerPeer(caller, this.o.book);
+    if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
+    this.resetBackoff(peer.fingerprint);
+    const bindings = this.o.store.remoteSeats()
+      .filter(({ seat }) => safeEqual(seat.remote.peerFingerprint, peer.fingerprint))
+      .map(({ room, seat }) => ({
+        roomId: room.id,
+        roomName: room.name,
+        member: seat.member,
+        handle: seat.handle,
+        leaseEpoch: seat.remote.leaseEpoch,
+        terminal: seat.remote.terminal,
+        contentRev: room.contentRev ?? 0,
+        clearedSeq: room.cleared?.seq ?? 0,
+      }));
+    return { status: 200, body: { ok: true, bindings } };
+  }
+
+  /** On-demand sync manifest `GET /rooms/federation/:roomId/manifest` with real SHA-256 + `revision` + `complete`. */
+  handleManifest(caller: RemoteCaller | null, roomId: string, member: string, leaseEpoch: number, scope: "record" | "files" | "all"): { readonly status: number; readonly body: Record<string, unknown> } {
+    const peer = resolveCallerPeer(caller, this.o.book);
+    if (!peer || !caller) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
+    let room: Room;
+    try {
+      ({ room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer));
+    } catch (err) {
+      const code = errorStatus(err);
+      return { status: code, body: { ok: false, error: (err as Error).message } };
+    }
+
+    const entries: ManifestEntry[] = [];
+    let complete = true;
+
+    if (scope === "record" || scope === "all") {
+      const recDir = this.o.store.recordDir(roomId);
+      if (existsSync(recDir)) {
+        for (const name of readdirSync(recDir).sort()) {
+          if (name.startsWith(".")) continue;
+          const full = join(recDir, name);
+          try {
+            const st = lstatSync(full);
+            if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_PUT) continue;
+            entries.push({ relPath: name, kind: "record", size: st.size, sha256: sha256Hex(readFileSync(full)) });
+          } catch { /* unreadable */ }
+        }
+      }
+    }
+
+    if (scope === "files" || scope === "all") {
+      const listed = this.o.store.files(roomId);
+      if (listed.more) complete = false;
+      const folder = this.o.store.folderPath(roomId);
+      for (const f of listed.files) {
+        try {
+          const hit = this.o.store.fileAt(roomId, f.path);
+          if (this.o.protected && isRoomAttachmentDenied(hit.real, folder, this.o.protected)) continue;
+          if (hit.size > MAX_PUT) continue;
+          entries.push({ relPath: f.path, kind: "file", size: hit.size, sha256: sha256Hex(readFileSync(hit.real)) });
+        } catch { /* disappeared or unsafe */ }
+      }
+    }
+
+    const body: ManifestResponse = {
+      ok: true,
+      revision: room.contentRev ?? 0,
+      clearedSeq: room.cleared?.seq ?? 0,
+      complete,
+      entries,
+    };
+    return { status: 200, body: body as unknown as Record<string, unknown> };
+  }
+
+  /** On-demand single-file download `GET /rooms/federation/:roomId/blob` enforcing FileScope + isRoomAttachmentDenied. */
+  handleBlob(caller: RemoteCaller | null, roomId: string, member: string, leaseEpoch: number, scope: "record" | "file" | "attachment", reqPath: string): { readonly status: number; readonly body: Buffer; readonly headers?: Record<string, string>; readonly error?: string } {
+    const peer = resolveCallerPeer(caller, this.o.book);
+    if (!peer || !caller) return { status: 403, body: Buffer.alloc(0), error: "unpaired_peer" };
+    let room: Room;
+    try {
+      ({ room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer));
+    } catch (err) {
+      const code = errorStatus(err);
+      return { status: code, body: Buffer.alloc(0), error: (err as Error).message };
+    }
+
+    const folder = this.o.store.folderPath(roomId);
+    let realPath: string;
+    try {
+      if (scope === "record") {
+        if (!reqPath || reqPath.includes("/") || reqPath.includes("\\") || reqPath.startsWith(".") || reqPath === "..") {
+          return { status: 400, body: Buffer.alloc(0), error: "invalid_record_path" };
+        }
+        const recDir = this.o.store.recordDir(roomId);
+        const candidate = join(recDir, reqPath);
+        const st = lstatSync(candidate);
+        if (!st.isFile() || st.isSymbolicLink()) return { status: 404, body: Buffer.alloc(0), error: "not_found" };
+        const realDir = realpathSync(recDir);
+        const realFile = realpathSync(candidate);
+        if (!realFile.startsWith(realDir + sep)) return { status: 403, body: Buffer.alloc(0), error: "forbidden" };
+        realPath = realFile;
+      } else if (scope === "file") {
+        const hit = this.o.store.fileAt(roomId, reqPath);
+        if (this.o.protected && isRoomAttachmentDenied(hit.real, folder, this.o.protected)) {
+          return { status: 403, body: Buffer.alloc(0), error: "protected_path" };
+        }
+        realPath = hit.real;
+      } else {
+        // External attachment referenced in a message: enforce isRoomAttachmentDenied + FileScope/files-off!
+        if (this.o.protected && isRoomAttachmentDenied(reqPath, folder, this.o.protected)) {
+          return { status: 403, body: Buffer.alloc(0), error: "protected_path" };
+        }
+        const hit = this.o.store.attachedAt(roomId, reqPath);
+        if (!hit) return { status: 404, body: Buffer.alloc(0), error: "not_attached" };
+        const insideShared = realpathSync(hit.real).startsWith(realpathSync(this.o.store.folder(roomId)) + sep);
+        if (!insideShared && this.o.allowExternalAttachment && !this.o.allowExternalAttachment(hit.real, caller)) {
+          return { status: 403, body: Buffer.alloc(0), error: "file_scope_denied" };
+        }
+        realPath = hit.real;
+      }
+    } catch {
+      return { status: 404, body: Buffer.alloc(0), error: "not_found" };
+    }
+
+    const st = statSync(realPath);
+    if (st.size > MAX_PUT) return { status: 413, body: Buffer.alloc(0), error: "too_large" };
+    const data = readFileSync(realPath);
+    return {
+      status: 200,
+      body: data,
+      headers: {
+        "x-content-sha256": sha256Hex(data),
+        "x-room-revision": String(room.contentRev ?? 0),
+        "content-type": "application/octet-stream",
+      },
+    };
+  }
+
+  /** Lease-scoped attachment upload `PUT /rooms/federation/:roomId/upload` from peer B into host shared folder. */
+  handleUpload(caller: RemoteCaller | null, roomId: string, member: string, leaseEpoch: number, uploadId: string, filename: string, bytes: Buffer): { readonly status: number; readonly body: Record<string, unknown> } {
+    const peer = resolveCallerPeer(caller, this.o.book);
+    if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
+    if (!SAFE_ID.test(uploadId)) return { status: 400, body: { ok: false, error: "invalid_upload_id" } };
+    if (bytes.length > MAX_PUT) return { status: 413, body: { ok: false, error: "too_large" } };
+    try {
+      return this.o.store.txRoom(roomId, () => {
+        this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+        const db = this.o.store.federationDb;
+        const sha = sha256Hex(bytes);
+        const existing = db.federationUpload(roomId, member, leaseEpoch, uploadId);
+        if (existing) {
+          if (existing.sha256 !== sha) return { status: 409, body: { ok: false, error: "upload_id_payload_mismatch", uploadId } };
+          return { status: 200, body: { ok: true, uploadId, relPath: existing.rel_path, sha256: existing.sha256, size: existing.size } };
+        }
+        const safeName = basename(filename || "upload.bin").replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.bin";
+        const put = this.o.store.putFile(roomId, safeName, bytes);
+        db.putFederationUpload({
+          room_id: roomId, member, lease_epoch: leaseEpoch, upload_id: uploadId,
+          rel_path: put.name, abs_path: put.path, sha256: sha, size: bytes.length, created_at: this.now(),
+        });
+        return { status: 200, body: { ok: true, uploadId, relPath: put.name, sha256: sha, size: bytes.length } };
+      });
+    } catch (err) {
+      const code = errorStatus(err);
+      return { status: code, body: { ok: false, error: (err as Error).message } };
+    }
+  }
+}
+
+// ============================================================================
+// PEER NODE (B): durable inbox, shared terminal arbiter, isolated room mirror
+// ============================================================================
+
+export type RemoteBinding = {
+  readonly key: string;              // `${hostFingerprint}:${roomId}:${member}`
+  readonly hostNodeId: string;       // Peer.id on B (cert-derived lowercase hex)
+  readonly hostFingerprint: string;  // Full 64-char SHA-256 fingerprint of Host A
+  readonly hostName: string;
+  readonly roomId: string;
+  readonly roomName: string;
+  readonly member: string;
+  readonly handle: string;
+  readonly leaseEpoch: number;
+  readonly terminal: string;
+  readonly sessionId?: string;       // Captured terminal session ID so arbiter verifies target identity
+  readonly boundAt: number;
+  lastLeaseVerifiedAt: number;
+  contentRev: number;
+  clearedSeq: number;
+};
+
+export type PeerInboxPhase = "accepted" | "handing" | "handed" | "uncertain" | "settled";
+
+export type PeerInboxEntry = {
+  readonly deliveryId: string;
+  readonly payloadHash: string;
+  readonly seqs: readonly number[];
+  readonly text: string;
+  readonly mode: string;
+  readonly contentRev: number;
+  readonly receivedAt: number;
+  phase: PeerInboxPhase;
+  ackSent: boolean;
+};
+
+/** Shared per-terminal delivery arbiter (#6074): serializes local + remote deliveries for one terminal and verifies
+ *  that the target terminal (and optional sessionId) is still alive and matching before handing off. */
+export class TerminalDeliveryArbiter {
+  private readonly locks = new Map<string, Promise<void>>();
+
+  async run<T>(terminal: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(terminal) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => { release = r; });
+    const tail = prev.then(() => next);
+    this.locks.set(terminal, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.locks.get(terminal) === tail) this.locks.delete(terminal);
+    }
+  }
+}
+
+export type FederationPeerOptions = {
+  readonly home: string;
+  readonly book: NodeBook;
+  readonly transport: PeerTransport;
+  readonly arbiter: TerminalDeliveryArbiter;
+  readonly protected?: ProtectedPaths;
+  /** Checks whether local terminal `terminal` is alive and returns its live state + optional sessionId. */
+  readonly terminalInfo: (terminal: string) => { readonly state: SeatLive["state"]; readonly sessionId?: string | null } | null;
+  /** Hands a delivery prompt to the local terminal (`true` = handed to waiter/hook/PTY, `false` = busy/refused). */
+  readonly handoffToTerminal: (terminal: string, text: string, mode: string) => Promise<boolean>;
+  readonly now?: () => number;
+  readonly leaseVerifyMs?: number;
+};
+
+export class FederationPeer {
+  private readonly stateDir: string;
+  private readonly inboxDir: string;
+  private readonly mirrorRoot: string;
+  private readonly now: () => number;
+  private readonly leaseVerifyMs: number;
+  private bindings = new Map<string, RemoteBinding>();
+  /** Monotonic revoked epochs keyed by `${hostFingerprint}:${roomId}:${terminal}` and `${hostFingerprint}:${roomId}:${member}`. */
+  private revoked = new Map<string, number>();
+  /** Monotonic per-binding `opSeq` counter persisted in `opseq.json`. */
+  private opSeqs = new Map<string, number>();
+  /** Per-room mirror generation & revision guards to reject stale downloads / prevent resurrecting cleaned mirrors. */
+  private readonly mirrorGen = new Map<string, number>();
+  private readonly mirrorRev = new Map<string, number>();
+  private readonly activeSync = new Map<string, Promise<SyncResult>>();
+
+  constructor(private readonly o: FederationPeerOptions) {
+    this.now = o.now ?? Date.now;
+    this.leaseVerifyMs = o.leaseVerifyMs ?? LEASE_VERIFY_MS;
+    this.stateDir = join(o.home, "rooms", FEDERATION_STATE_DIR);
+    this.inboxDir = join(this.stateDir, "inbox");
+    this.mirrorRoot = join(o.home, "remote-rooms");
+    mkdirSync(this.inboxDir, { recursive: true, mode: 0o700 });
+    chmodSync(this.stateDir, 0o700);
+    this.loadState();
+    this.recoverInboxOnStartup();
+  }
+
+  private bindingsFile(): string { return join(this.stateDir, "bindings.json"); }
+  private revokedFile(): string { return join(this.stateDir, "revoked.json"); }
+  private opSeqFile(): string { return join(this.stateDir, "opseq.json"); }
+  /** Epoch-scoped inbox file (#6080): a higher leaseEpoch NEVER inherits a previous epoch's queued deliveries. */
+  private inboxFile(bindingKey: string, leaseEpoch: number): string {
+    return join(this.inboxDir, `${sha256Hex(`${bindingKey}:${leaseEpoch}`).slice(0, 32)}.json`);
+  }
+
+  private roomMirrorKey(hostFingerprint: string, roomId: string): string {
+    return `${hostFingerprint}:${roomId}`;
+  }
+
+  /** Isolated per-host, per-room mirror root: `<home>/remote-rooms/<hostNodeId>/<roomId>`. */
+  mirrorDir(hostNodeId: string, roomId: string): string {
+    if (!SAFE_ID.test(hostNodeId) || !SAFE_ID.test(roomId)) throw new RoomError(400, "invalid_mirror_id");
+    return join(this.mirrorRoot, hostNodeId, roomId);
+  }
+
+  private loadState(): void {
+    const rawBindings = readJsonOr<RemoteBinding[]>(this.bindingsFile(), []);
+    this.bindings = new Map(rawBindings.filter((b) => b && typeof b.key === "string").map((b) => [b.key, b]));
+    const rawRevoked = readJsonOr<Record<string, number>>(this.revokedFile(), {});
+    this.revoked = new Map(Object.entries(rawRevoked).filter(([, v]) => typeof v === "number"));
+    const rawSeqs = readJsonOr<Record<string, number>>(this.opSeqFile(), {});
+    this.opSeqs = new Map(Object.entries(rawSeqs).filter(([, v]) => typeof v === "number"));
+  }
+
+  private saveBindings(): void { atomicWriteJson(this.bindingsFile(), [...this.bindings.values()]); }
+  private saveRevoked(): void { atomicWriteJson(this.revokedFile(), Object.fromEntries(this.revoked)); }
+  private saveOpSeqs(): void { atomicWriteJson(this.opSeqFile(), Object.fromEntries(this.opSeqs)); }
+
+  private loadInbox(bindingKey: string, leaseEpoch: number): PeerInboxEntry[] {
+    return readJsonOr<PeerInboxEntry[]>(this.inboxFile(bindingKey, leaseEpoch), []);
+  }
+
+  private saveInbox(bindingKey: string, leaseEpoch: number, entries: readonly PeerInboxEntry[]): void {
+    atomicWriteJson(this.inboxFile(bindingKey, leaseEpoch), entries);
+  }
+
+  /** Re-reads the active lease's inbox fresh from disk and updates ONLY `deliveryId` (#6080).
+   *  Never clobbers entries appended concurrently across `await`, and never recreates an unbound inbox! */
+  private mutateInboxEntry(bindingKey: string, expectedEpoch: number, deliveryId: string, mutate: (entry: PeerInboxEntry) => void): boolean {
+    const live = this.bindings.get(bindingKey);
+    if (!live || live.leaseEpoch !== expectedEpoch) return false;
+    const entries = this.loadInbox(bindingKey, expectedEpoch);
+    const target = entries.find((e) => e.deliveryId === deliveryId);
+    if (!target) return false;
+    mutate(target);
+    this.saveInbox(bindingKey, expectedEpoch, entries);
+    return true;
+  }
+
+  /** On daemon startup (#6069, #6072): scan ALL inbox entries — any entry interrupted in `handing` becomes
+   *  `uncertain` (NEVER auto-retyped into a non-idempotent PTY!), `handed`/`uncertain` with `!ackSent` are queued for
+   *  re-report to Host A, and `accepted` entries remain ready for guarded handoff. */
+  private recoverInboxOnStartup(): void {
+    for (const binding of this.bindings.values()) {
+      const entries = this.loadInbox(binding.key, binding.leaseEpoch);
+      let dirty = false;
+      for (const e of entries) {
+        if (e.phase === "handing") {
+          e.phase = "uncertain";
+          e.ackSent = false;
+          dirty = true;
+        }
+      }
+      if (dirty) this.saveInbox(binding.key, binding.leaseEpoch, entries);
+    }
+  }
+
+  listBindings(terminal?: string): RemoteBinding[] {
+    const all = [...this.bindings.values()];
+    return terminal ? all.filter((b) => b.terminal === terminal) : all;
+  }
+
+  inboxOf(bindingKey: string): readonly PeerInboxEntry[] {
+    const binding = this.bindings.get(bindingKey);
+    if (!binding) return [];
+    return this.loadInbox(bindingKey, binding.leaseEpoch);
+  }
+
+  private bindingKey(hostFingerprint: string, roomId: string, member: string): string {
+    return `${hostFingerprint}:${roomId}:${member}`;
+  }
+
+  private revokedKeys(hostFingerprint: string, roomId: string, member: string, terminal: string): [string, string] {
+    return [`${hostFingerprint}:${roomId}:m:${member}`, `${hostFingerprint}:${roomId}:t:${terminal}`];
+  }
+
+  private isRevoked(hostFingerprint: string, roomId: string, member: string, terminal: string, leaseEpoch: number): boolean {
+    const [mk, tk] = this.revokedKeys(hostFingerprint, roomId, member, terminal);
+    return (this.revoked.get(mk) ?? 0) >= leaseEpoch || (this.revoked.get(tk) ?? 0) >= leaseEpoch;
+  }
+
+  private recordRevoked(hostFingerprint: string, roomId: string, member: string, terminal: string | undefined, leaseEpoch: number): void {
+    const mk = `${hostFingerprint}:${roomId}:m:${member}`;
+    this.revoked.set(mk, Math.max(this.revoked.get(mk) ?? 0, leaseEpoch));
+    if (terminal) {
+      const tk = `${hostFingerprint}:${roomId}:t:${terminal}`;
+      this.revoked.set(tk, Math.max(this.revoked.get(tk) ?? 0, leaseEpoch));
+    }
+    this.saveRevoked();
+  }
+
+  /** Inbound `POST /rooms/federation/bind` from Host A. Rejects stale/revoked epochs so delayed binds never resurrect. */
+  handleBind(caller: RemoteCaller | null, body: Record<string, unknown>): { readonly status: number; readonly body: Record<string, unknown> } {
+    const hostPeer = resolveCallerPeer(caller, this.o.book);
+    if (!hostPeer) return { status: 403, body: { ok: false, error: "unpaired_host" } };
+    const roomId = typeof body.roomId === "string" ? body.roomId : "";
+    const roomName = typeof body.roomName === "string" ? body.roomName : roomId;
+    const member = typeof body.member === "string" ? body.member : "";
+    const handle = typeof body.handle === "string" ? body.handle : "";
+    const leaseEpoch = typeof body.leaseEpoch === "number" && Number.isSafeInteger(body.leaseEpoch) ? body.leaseEpoch : 0;
+    const terminal = typeof body.terminal === "string" ? body.terminal : "";
+    const hostFingerprint = typeof body.hostFingerprint === "string" ? body.hostFingerprint : "";
+    const contentRev = typeof body.contentRev === "number" ? body.contentRev : 0;
+
+    if (!SAFE_ID.test(roomId) || !SAFE_ID.test(hostPeer.id) || !member || !handle || leaseEpoch < 1 || !terminal) {
+      return { status: 400, body: { ok: false, error: "invalid_bind" } };
+    }
+    if (hostFingerprint && !safeEqual(hostFingerprint, hostPeer.fingerprint)) {
+      return { status: 403, body: { ok: false, error: "fingerprint_mismatch" } };
+    }
+    if (this.isRevoked(hostPeer.fingerprint, roomId, member, terminal, leaseEpoch)) {
+      return { status: 410, body: { ok: false, error: "revoked_lease_epoch" } };
+    }
+    const info = this.o.terminalInfo(terminal);
+    if (!info || info.state === "exited" || info.state === "signed_out") {
+      return { status: 409, body: { ok: false, error: "terminal_not_running" } };
+    }
+
+    const key = this.bindingKey(hostPeer.fingerprint, roomId, member);
+    const existing = this.bindings.get(key);
+    if (existing && existing.leaseEpoch > leaseEpoch) {
+      return { status: 410, body: { ok: false, error: "stale_lease_epoch" } };
+    }
+    const now = this.now();
+    // Same-lease duplicate bind (#6080): NEVER re-capture `sessionId` onto a later session!
+    if (existing && existing.leaseEpoch === leaseEpoch) {
+      if (existing.terminal !== terminal) {
+        return { status: 409, body: { ok: false, error: "terminal_mismatch_for_lease" } };
+      }
+      existing.lastLeaseVerifiedAt = now;
+      if (contentRev > existing.contentRev) existing.contentRev = contentRev;
+      this.saveBindings();
+      return { status: 200, body: { ok: true, member, leaseEpoch, terminal } };
+    }
+    // Higher leaseEpoch supersedes previous epoch: remove old epoch's inbox so new lease never inherits old deliveries!
+    if (existing && existing.leaseEpoch < leaseEpoch) {
+      this.recordRevoked(hostPeer.fingerprint, roomId, member, existing.terminal, existing.leaseEpoch);
+      try { rmSync(this.inboxFile(key, existing.leaseEpoch), { force: true }); } catch { /* absent */ }
+    }
+
+    const binding: RemoteBinding = {
+      key,
+      hostNodeId: hostPeer.id,
+      hostFingerprint: hostPeer.fingerprint,
+      hostName: hostPeer.name,
+      roomId,
+      roomName,
+      member,
+      handle,
+      leaseEpoch,
+      terminal,
+      ...(info.sessionId ? { sessionId: info.sessionId } : {}),
+      boundAt: now,
+      lastLeaseVerifiedAt: now,
+      contentRev,
+      clearedSeq: 0,
+    };
+    this.bindings.set(key, binding);
+    this.saveBindings();
+    return { status: 200, body: { ok: true, member, leaseEpoch, terminal } };
+  }
+
+  /** Inbound `POST /rooms/federation/unbind`: records revoked tombstone, clears ONLY this lease's inbox, and removes
+   *  the shared mirror dir ONLY when the last binding on B for `(hostFingerprint, roomId)` leaves (#6074). */
+  handleUnbind(caller: RemoteCaller | null, body: Record<string, unknown>): { readonly status: number; readonly body: Record<string, unknown> } {
+    const hostPeer = resolveCallerPeer(caller, this.o.book);
+    if (!hostPeer) return { status: 403, body: { ok: false, error: "unpaired_host" } };
+    const roomId = typeof body.roomId === "string" ? body.roomId : "";
+    const member = typeof body.member === "string" ? body.member : "";
+    const leaseEpoch = typeof body.leaseEpoch === "number" && Number.isSafeInteger(body.leaseEpoch) ? body.leaseEpoch : 0;
+    if (!SAFE_ID.test(roomId) || !member || leaseEpoch < 1) return { status: 400, body: { ok: false, error: "invalid_unbind" } };
+
+    this.unbindLocal(hostPeer.fingerprint, hostPeer.id, roomId, member, leaseEpoch);
+    return { status: 200, body: { ok: true, member, leaseEpoch } };
+  }
+
+  /** Cleans up one exact lease `(hostFingerprint, roomId, member, leaseEpoch)`. Never touches a newer lease, and only
+   *  removes `<home>/remote-rooms/<hostNodeId>/<roomId>/` when zero active bindings remain for that room (#6074). */
+  unbindLocal(hostFingerprint: string, hostNodeId: string, roomId: string, member: string, leaseEpoch: number): void {
+    const key = this.bindingKey(hostFingerprint, roomId, member);
+    const existing = this.bindings.get(key);
+    this.recordRevoked(hostFingerprint, roomId, member, existing?.terminal, leaseEpoch);
+    // Late unbind/410 for an older epoch must NOT remove a newer active binding!
+    try { rmSync(this.inboxFile(key, leaseEpoch), { force: true }); } catch { /* absent */ }
+    if (existing && existing.leaseEpoch > leaseEpoch) return;
+    if (existing) {
+      this.bindings.delete(key);
+      this.saveBindings();
+    }
+    // Reference-counted mirror cleanup: keep mirror if another member on B still sits in this exact host room!
+    const remainingForRoom = [...this.bindings.values()].some((b) => safeEqual(b.hostFingerprint, hostFingerprint) && b.roomId === roomId);
+    if (!remainingForRoom) {
+      const mKey = this.roomMirrorKey(hostFingerprint, roomId);
+      this.mirrorGen.set(mKey, (this.mirrorGen.get(mKey) ?? 0) + 1);
+      this.mirrorRev.delete(mKey);
+      if (SAFE_ID.test(hostNodeId) && SAFE_ID.test(roomId)) {
+        try { rmSync(this.mirrorDir(hostNodeId, roomId), { recursive: true, force: true }); } catch { /* absent */ }
+      }
+    }
+  }
+
+  /** Inbound `POST /rooms/federation/deliver` from Host A:
+   *  1) Verifies caller peer + active binding + exact leaseEpoch.
+   *  2) Deduplicates by `deliveryId` (rejects same `deliveryId` with different `payloadHash` as `409`).
+   *  3) Atomically writes `accepted` into durable `inbox` BEFORE returning `200`! */
+  handleDeliver(caller: RemoteCaller | null, body: Record<string, unknown>): { readonly status: number; readonly body: Record<string, unknown> } {
+    const hostPeer = resolveCallerPeer(caller, this.o.book);
+    if (!hostPeer) return { status: 403, body: { ok: false, error: "unpaired_host" } };
+    const roomId = typeof body.roomId === "string" ? body.roomId : "";
+    const member = typeof body.member === "string" ? body.member : "";
+    const leaseEpoch = typeof body.leaseEpoch === "number" ? body.leaseEpoch : 0;
+    const deliveryId = typeof body.deliveryId === "string" ? body.deliveryId : "";
+    const payloadHash = typeof body.payloadHash === "string" ? body.payloadHash : "";
+    const text = typeof body.text === "string" ? body.text : "";
+    const mode = typeof body.mode === "string" ? body.mode : "wake";
+    const seqs = Array.isArray(body.seqs) ? body.seqs.filter((n): n is number => typeof n === "number" && Number.isInteger(n)) : [];
+    const contentRev = typeof body.contentRev === "number" ? body.contentRev : 0;
+    const clearedSeq = typeof body.clearedSeq === "number" ? body.clearedSeq : 0;
+
+    if (!roomId || !member || leaseEpoch < 1 || !deliveryId || !payloadHash || !seqs.length) {
+      return { status: 400, body: { ok: false, error: "invalid_deliver" } };
+    }
+    const key = this.bindingKey(hostPeer.fingerprint, roomId, member);
+    const binding = this.bindings.get(key);
+    if (!binding || binding.leaseEpoch !== leaseEpoch) {
+      return { status: 410, body: { ok: false, error: "stale_seat_lease" } };
+    }
+    binding.lastLeaseVerifiedAt = this.now();
+    if (contentRev > binding.contentRev) binding.contentRev = contentRev;
+    if (clearedSeq > binding.clearedSeq) binding.clearedSeq = clearedSeq;
+
+    const entries = this.loadInbox(key, leaseEpoch);
+    const dup = entries.find((e) => e.deliveryId === deliveryId);
+    if (dup) {
+      if (dup.payloadHash !== payloadHash) {
+        return { status: 409, body: { ok: false, error: "delivery_payload_mismatch", deliveryId } };
+      }
+      return { status: 200, body: { ok: true, deliveryId, phase: dup.phase, duplicate: true } };
+    }
+
+    const entry: PeerInboxEntry = {
+      deliveryId,
+      payloadHash,
+      seqs,
+      text,
+      mode,
+      contentRev,
+      receivedAt: this.now(),
+      phase: "accepted",
+      ackSent: false,
+    };
+    entries.push(entry);
+    this.saveInbox(key, leaseEpoch, entries);
+    return { status: 200, body: { ok: true, deliveryId, phase: "accepted", duplicate: false } };
+  }
+
+  /** Runs local handoff for one binding through the shared `TerminalDeliveryArbiter`:
+   *  - Enforces offline-kick boundary (`now - lastLeaseVerifiedAt > leaseVerifyMs` → re-verify lease on A first!).
+   *  - Re-checks active binding, leaseEpoch, terminal state, and `sessionId` BEFORE EVERY SINGLE ENTRY (#6080).
+   *  - Re-reads inbox fresh after every `await` so concurrent `handleDeliver` entries are NEVER lost (#6080).
+   *  - Never auto-retypes `uncertain` entries! */
+  async pumpInbox(bindingKey: string): Promise<{ readonly handed: string[]; readonly uncertain: string[]; readonly revoked?: boolean }> {
+    const initial = this.bindings.get(bindingKey);
+    if (!initial) return { handed: [], uncertain: [] };
+    const expectedEpoch = initial.leaseEpoch;
+    const hostPeer = this.o.book.byFingerprint(initial.hostFingerprint);
+    if (!hostPeer) return { handed: [], uncertain: [] };
+
+    // 1. Flush any unacknowledged `handed`/`uncertain` delivery-state reports first (also works on startup!).
+    await this.flushDeliveryStates(initial, hostPeer);
+
+    const afterFlush = this.bindings.get(bindingKey);
+    if (!afterFlush || afterFlush.leaseEpoch !== expectedEpoch) return { handed: [], uncertain: [] };
+    const initialEntries = this.loadInbox(bindingKey, expectedEpoch);
+    if (!initialEntries.some((e) => e.phase === "accepted")) {
+      return { handed: [], uncertain: initialEntries.filter((e) => e.phase === "uncertain").map((e) => e.deliveryId) };
+    }
+
+    // 2. Offline-kick guard (#6074): if lease hasn't been confirmed recently, verify against Host A BEFORE waking terminal!
+    if (this.now() - afterFlush.lastLeaseVerifiedAt > this.leaseVerifyMs) {
+      try {
+        const res = await this.o.transport.json(hostPeer, "GET", `/rooms/federation/lease?roomId=${encodeURIComponent(afterFlush.roomId)}&member=${encodeURIComponent(afterFlush.member)}&leaseEpoch=${expectedEpoch}`, undefined, 8_000);
+        if (res.status === 410) {
+          this.unbindLocal(afterFlush.hostFingerprint, afterFlush.hostNodeId, afterFlush.roomId, afterFlush.member, expectedEpoch);
+          return { handed: [], uncertain: [], revoked: true };
+        }
+        if (res.status !== 200 || res.body.ok !== true || res.body.leaseEpoch !== expectedEpoch) {
+          return { handed: [], uncertain: [] };
+        }
+        const curB = this.bindings.get(bindingKey);
+        if (!curB || curB.leaseEpoch !== expectedEpoch) return { handed: [], uncertain: [] };
+        curB.lastLeaseVerifiedAt = this.now();
+        if (typeof res.body.clearedSeq === "number" && res.body.clearedSeq > curB.clearedSeq) {
+          curB.clearedSeq = res.body.clearedSeq;
+        }
+        this.saveBindings();
+      } catch {
+        // Still offline: pause local delivery until Host A confirms seat wasn't kicked while offline!
+        return { handed: [], uncertain: [] };
+      }
+    }
+
+    // 3. Hand off accepted entries one-by-one under the shared terminal arbiter, re-checking binding + session + fresh
+    //    disk inbox before AND after every single await (#6080)!
+    const handed: string[] = [];
+    await this.o.arbiter.run(afterFlush.terminal, async () => {
+      while (true) {
+        const liveBinding = this.bindings.get(bindingKey);
+        if (!liveBinding || liveBinding.leaseEpoch !== expectedEpoch) return;
+        const info = this.o.terminalInfo(liveBinding.terminal);
+        if (!info || info.state === "exited" || info.state === "signed_out") return;
+        if (liveBinding.sessionId && info.sessionId !== liveBinding.sessionId) return;
+
+        const nextItem = this.loadInbox(bindingKey, expectedEpoch).find((e) => e.phase === "accepted");
+        if (!nextItem) return;
+
+        if (liveBinding.clearedSeq > 0 && nextItem.seqs.every((s) => s <= liveBinding.clearedSeq)) {
+          this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => {
+            e.phase = "settled";
+            e.ackSent = true;
+          });
+          continue;
+        }
+
+        // Persist `handing` BEFORE writing to terminal so a crash mid-write turns into `uncertain` on restart!
+        if (!this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => { e.phase = "handing"; })) {
+          return;
+        }
+
+        let ok = false;
+        try {
+          ok = await this.o.handoffToTerminal(liveBinding.terminal, nextItem.text, nextItem.mode);
+        } catch {
+          this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => {
+            e.phase = "uncertain";
+            e.ackSent = false;
+          });
+          continue;
+        }
+
+        if (ok) {
+          // Re-read fresh inbox & update ONLY this deliveryId (and abort without recreating if unbound during await!).
+          if (this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => {
+            e.phase = "handed";
+            e.ackSent = false;
+          })) {
+            handed.push(nextItem.deliveryId);
+          }
+        } else {
+          // Cleanly refused before writing (e.g. terminal busy): revert ONLY this entry to `accepted` and stop.
+          this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => {
+            e.phase = "accepted";
+          });
+          return;
+        }
+      }
+    });
+
+    const latestBinding = this.bindings.get(bindingKey);
+    if (!latestBinding || latestBinding.leaseEpoch !== expectedEpoch) return { handed, uncertain: [] };
+    await this.flushDeliveryStates(latestBinding, hostPeer);
+    const finalBinding = this.bindings.get(bindingKey);
+    if (!finalBinding || finalBinding.leaseEpoch !== expectedEpoch) return { handed, uncertain: [] };
+    const finalEntries = this.loadInbox(bindingKey, expectedEpoch);
+    return { handed, uncertain: finalEntries.filter((e) => e.phase === "uncertain").map((e) => e.deliveryId) };
+  }
+
+  async flushDeliveryStates(binding: RemoteBinding, hostPeer: Peer): Promise<void> {
+    const expectedEpoch = binding.leaseEpoch;
+    const toSend = this.loadInbox(binding.key, expectedEpoch)
+      .filter((e) => (e.phase === "handed" || e.phase === "uncertain") && !e.ackSent)
+      .map((e) => ({ deliveryId: e.deliveryId, phase: e.phase }));
+    for (const item of toSend) {
+      const live = this.bindings.get(binding.key);
+      if (!live || live.leaseEpoch !== expectedEpoch) return;
+      try {
+        const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/delivery-state", {
+          roomId: live.roomId,
+          member: live.member,
+          leaseEpoch: expectedEpoch,
+          deliveryId: item.deliveryId,
+          phase: item.phase,
+        }, 8_000);
+        if (res.status === 410) {
+          this.unbindLocal(live.hostFingerprint, live.hostNodeId, live.roomId, live.member, expectedEpoch);
+          return;
+        }
+        if (res.status === 200 && res.body.ok === true && res.body.deliveryId === item.deliveryId) {
+          // Re-read fresh inbox & mark ONLY this deliveryId ackSent (never clobbers entries appended during await!).
+          this.mutateInboxEntry(binding.key, expectedEpoch, item.deliveryId, (e) => {
+            e.ackSent = true;
+          });
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
+  /** Reconciles bindings for a host peer against Host A's authoritative list (#6074, #6080):
+   *  Snapshots `(key -> leaseEpoch)` BEFORE the network call so a new/upgraded `bind` arriving while `/reconcile` is
+   *  in flight is NEVER erased by an older empty snapshot! */
+  async reconcileWithHost(hostPeer: Peer): Promise<{ readonly pruned: number; readonly active: number }> {
+    const snapshot = new Map<string, number>();
+    for (const b of this.bindings.values()) {
+      if (safeEqual(b.hostFingerprint, hostPeer.fingerprint)) snapshot.set(b.key, b.leaseEpoch);
+    }
+    const res = await this.o.transport.json(hostPeer, "GET", "/rooms/federation/reconcile", undefined, 8_000);
+    if (res.status !== 200 || res.body.ok !== true || !Array.isArray(res.body.bindings)) {
+      throw new Error(`reconcile failed (${res.status})`);
+    }
+    const auth = new Map<string, { leaseEpoch: number; contentRev: number; clearedSeq: number }>();
+    for (const raw of res.body.bindings as Record<string, unknown>[]) {
+      if (typeof raw?.roomId === "string" && typeof raw?.member === "string" && typeof raw?.leaseEpoch === "number") {
+        auth.set(this.bindingKey(hostPeer.fingerprint, raw.roomId, raw.member), {
+          leaseEpoch: raw.leaseEpoch,
+          contentRev: typeof raw.contentRev === "number" ? raw.contentRev : 0,
+          clearedSeq: typeof raw.clearedSeq === "number" ? raw.clearedSeq : 0,
+        });
+      }
+    }
+    let pruned = 0;
+    const now = this.now();
+    for (const [bKey, seenEpoch] of snapshot) {
+      const b = this.bindings.get(bKey);
+      // Skip bindings created or upgraded to a newer epoch while `/reconcile` was in flight (#6080)!
+      if (!b || b.leaseEpoch !== seenEpoch) continue;
+      const hit = auth.get(b.key);
+      if (!hit || hit.leaseEpoch !== b.leaseEpoch) {
+        this.unbindLocal(b.hostFingerprint, b.hostNodeId, b.roomId, b.member, b.leaseEpoch);
+        pruned++;
+      } else {
+        b.lastLeaseVerifiedAt = now;
+        if (hit.contentRev > b.contentRev) b.contentRev = hit.contentRev;
+        if (hit.clearedSeq > b.clearedSeq) b.clearedSeq = hit.clearedSeq;
+      }
+    }
+    this.saveBindings();
+    return { pruned, active: auth.size };
+  }
+
+  private nextOpSeq(bindingKey: string): number {
+    const next = (this.opSeqs.get(bindingKey) ?? 0) + 1;
+    this.opSeqs.set(bindingKey, next);
+    this.saveOpSeqs();
+    return next;
+  }
+
+  /** Calls a tool on Host A for a remote binding with pre-Dialer `opId` + monotonic `opSeq` + bounded retry.
+   *  For `room_post` with local `files`, uploads them via lease-scoped `/upload` first (enforcing B's protected guard). */
+  async callRpc(
+    bindingKey: string,
+    tool: string,
+    args: Record<string, unknown>,
+    opts: { readonly opId?: string; readonly opSeq?: number; readonly retries?: number } = {},
+  ): Promise<{ readonly status: number; readonly ok: boolean; readonly opId: string; readonly answer?: KitAnswer; readonly error?: string }> {
+    const binding = this.bindings.get(bindingKey);
+    if (!binding) return { status: 410, ok: false, opId: opts.opId ?? "", error: "no_binding" };
+    const hostPeer = this.o.book.byFingerprint(binding.hostFingerprint);
+    if (!hostPeer) return { status: 404, ok: false, opId: opts.opId ?? "", error: "host_peer_missing" };
+
+    // Handle `room_info { show: "sync" }` locally by pulling incremental manifest/blobs into B's isolated mirror!
+    if (tool === "room_info" && args.show === "sync") {
+      const synced = await this.syncMirror(bindingKey, "all");
+      return {
+        status: 200,
+        ok: true,
+        opId: opts.opId ?? `sync-${randomBytes(6).toString("hex")}`,
+        answer: { text: `Synced remote room "${binding.roomName}" into ${this.mirrorDir(binding.hostNodeId, binding.roomId)} (rev ${synced.revision}: ${synced.downloaded} updated, ${synced.skipped} unchanged${synced.complete ? "" : ", partial list — skipped deletion"}).` },
+      };
+    }
+
+    // Generate `opId` + `opSeq` BEFORE entering Dialer so even Dialer-level socket replays share the exact opId!
+    const opId = opts.opId ?? `op-${randomBytes(8).toString("hex")}`;
+    const opSeq = opts.opSeq ?? this.nextOpSeq(binding.key);
+    const maxAttempts = Math.max(1, (opts.retries ?? 2) + 1);
+
+    // If `room_post` attaches local files on B, validate & upload them first to get lease-bound `uploadIds`.
+    const uploadIds: string[] = [];
+    const safeArgs: Record<string, unknown> = { ...args };
+    if (tool === "room_post" && Array.isArray(args.files) && args.files.length > 0) {
+      const localFiles = args.files.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+      delete safeArgs.files;
+      const roomMirror = this.mirrorDir(binding.hostNodeId, binding.roomId);
+      for (let i = 0; i < localFiles.length; i++) {
+        const localPath = localFiles[i]!;
+        if (this.o.protected && isRoomAttachmentDenied(localPath, roomMirror, this.o.protected)) {
+          return { status: 403, ok: false, opId, error: "protected_local_file" };
+        }
+        const st = lstatSync(localPath);
+        if (!st.isFile() || st.isSymbolicLink()) return { status: 400, ok: false, opId, error: "invalid_local_file" };
+        if (st.size > MAX_PUT) return { status: 413, ok: false, opId, error: "file_too_large" };
+        const bytes = readFileSync(localPath);
+        const uploadId = `u-${sha256Hex(`${opId}:${i}:${sha256Hex(bytes)}`).slice(0, 20)}`;
+        const upRes = await this.uploadWithRetry(hostPeer, binding, uploadId, basename(localPath), bytes, maxAttempts);
+        if (!upRes.ok) return { status: upRes.status, ok: false, opId, error: upRes.error ?? "upload_failed" };
+        uploadIds.push(uploadId);
+      }
+    }
+
+    const dir = this.mirrorDir(binding.hostNodeId, binding.roomId);
+    let lastError = "unreachable";
+    let lastStatus = 502;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/rpc", {
+          roomId: binding.roomId,
+          member: binding.member,
+          leaseEpoch: binding.leaseEpoch,
+          opId,
+          opSeq,
+          tool,
+          args: safeArgs,
+          uploadIds,
+          mirrorRecordDir: join(dir, RECORD_DIR),
+          mirrorFilesDir: join(dir, "files"),
+        }, 12_000);
+        lastStatus = res.status;
+        if (res.status === 410) {
+          this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, binding.leaseEpoch);
+          return { status: 410, ok: false, opId, error: "stale_seat_lease" };
+        }
+        if (res.status === 409 || res.status === 403 || res.status === 400) {
+          return { status: res.status, ok: false, opId, error: typeof res.body.error === "string" ? res.body.error : `rpc_error_${res.status}` };
+        }
+        if (res.status === 200 && res.body.ok === true && res.body.opId === opId && res.body.answer && typeof (res.body.answer as KitAnswer).text === "string") {
+          binding.lastLeaseVerifiedAt = this.now();
+          if (typeof res.body.contentRev === "number" && res.body.contentRev > binding.contentRev) {
+            binding.contentRev = res.body.contentRev;
+          }
+          this.saveBindings();
+          return { status: 200, ok: true, opId, answer: res.body.answer as KitAnswer };
+        }
+        lastError = "invalid_rpc_response";
+      } catch (err) {
+        lastError = (err as Error).message || "network_error";
+      }
+    }
+    return { status: lastStatus, ok: false, opId, error: lastError };
+  }
+
+  private async uploadWithRetry(peer: Peer, binding: RemoteBinding, uploadId: string, name: string, bytes: Buffer, maxAttempts: number): Promise<{ readonly ok: boolean; readonly status: number; readonly error?: string }> {
+    const query = `member=${encodeURIComponent(binding.member)}&leaseEpoch=${binding.leaseEpoch}&uploadId=${encodeURIComponent(uploadId)}&name=${encodeURIComponent(name)}`;
+    let lastStatus = 502;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const res = await this.o.transport.bytes(peer, "PUT", `/rooms/federation/${encodeURIComponent(binding.roomId)}/upload?${query}`, {
+          body: bytes,
+          headers: { "content-type": "application/octet-stream" },
+          timeoutMs: 30_000,
+        });
+        lastStatus = res.status;
+        if (res.status === 410) {
+          this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, binding.leaseEpoch);
+          return { ok: false, status: 410, error: "stale_seat_lease" };
+        }
+        if (res.status === 200) {
+          try {
+            const parsed = JSON.parse(res.body.toString("utf8")) as Record<string, unknown>;
+            if (parsed.ok === true && parsed.uploadId === uploadId) return { ok: true, status: 200 };
+          } catch { /* malformed JSON: retry */ }
+        } else if (res.status >= 400 && res.status < 500) {
+          return { ok: false, status: res.status, error: `upload_error_${res.status}` };
+        }
+      } catch { /* retry */ }
+    }
+    return { ok: false, status: lastStatus, error: "upload_failed" };
+  }
+
+  /** Reports turn-end to Host A for the exact `deliveryIds` handed to this turn (idempotent via `opId`). */
+  async sendTurnEnd(bindingKey: string, deliveryIds: readonly string[], opts: { readonly opId?: string; readonly opSeq?: number; readonly retries?: number } = {}): Promise<{ readonly ok: boolean; readonly status: number; readonly settled?: readonly string[] }> {
+    const binding = this.bindings.get(bindingKey);
+    if (!binding) return { ok: false, status: 410 };
+    const hostPeer = this.o.book.byFingerprint(binding.hostFingerprint);
+    if (!hostPeer) return { ok: false, status: 404 };
+    const opId = opts.opId ?? `te-${randomBytes(8).toString("hex")}`;
+    const opSeq = opts.opSeq ?? this.nextOpSeq(binding.key);
+    const maxAttempts = Math.max(1, (opts.retries ?? 2) + 1);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/turn-end", {
+          roomId: binding.roomId,
+          member: binding.member,
+          leaseEpoch: binding.leaseEpoch,
+          opId,
+          opSeq,
+          deliveryIds,
+        }, 10_000);
+        if (res.status === 410) {
+          this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, binding.leaseEpoch);
+          return { ok: false, status: 410 };
+        }
+        if (res.status === 200 && res.body.ok === true && res.body.opId === opId && Array.isArray(res.body.settled)) {
+          for (const settledId of res.body.settled as string[]) {
+            this.mutateInboxEntry(bindingKey, binding.leaseEpoch, settledId, (e) => {
+              e.phase = "settled";
+              e.ackSent = true;
+            });
+          }
+          return { ok: true, status: 200, settled: res.body.settled as string[] };
+        }
+        if (res.status >= 400 && res.status < 500) return { ok: false, status: res.status };
+      } catch { /* retry */ }
+    }
+    return { ok: false, status: 502 };
+  }
+
+  /** On-demand incremental sync into `<home>/remote-rooms/<hostNodeId>/<roomId>/{_room,files}/`:
+   *  - Compares real SHA-256 (never trusts equal size+mtime).
+   *  - Writes to temp file + verifies SHA-256 + re-checks active binding, mirror generation, and `revision` BEFORE
+   *    atomic `renameSync` (prevents late stale downloads from overwriting newer versions or resurrecting deleted dirs!).
+   *  - When `manifest.complete === false`, NEVER deletes local cached files based on absence from the truncated list! */
+  async syncMirror(bindingKey: string, scope: "record" | "files" | "all", opts: { readonly maxBytes?: number } = {}): Promise<SyncResult> {
+    const binding = this.bindings.get(bindingKey);
+    if (!binding) throw new FederationError(410, "stale_seat_lease");
+    const mKey = this.roomMirrorKey(binding.hostFingerprint, binding.roomId);
+    const existing = this.activeSync.get(`${mKey}:${scope}`);
+    if (existing) return existing;
+    const run = this.doSyncMirror(binding, scope, opts.maxBytes ?? MAX_PUT).finally(() => {
+      this.activeSync.delete(`${mKey}:${scope}`);
+    });
+    this.activeSync.set(`${mKey}:${scope}`, run);
+    return run;
+  }
+
+  private async doSyncMirror(binding: RemoteBinding, scope: "record" | "files" | "all", maxBytes: number): Promise<SyncResult> {
+    const hostPeer = this.o.book.byFingerprint(binding.hostFingerprint);
+    if (!hostPeer) throw new RoomError(404, "host_peer_missing");
+    const mKey = this.roomMirrorKey(binding.hostFingerprint, binding.roomId);
+    const startGen = this.mirrorGen.get(mKey) ?? 0;
+
+    const mRes = await this.o.transport.json(
+      hostPeer,
+      "GET",
+      `/rooms/federation/${encodeURIComponent(binding.roomId)}/manifest?scope=${scope}&member=${encodeURIComponent(binding.member)}&leaseEpoch=${binding.leaseEpoch}`,
+      undefined,
+      15_000,
+    );
+    if (mRes.status === 410) {
+      this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, binding.leaseEpoch);
+      throw new FederationError(410, "stale_seat_lease");
+    }
+    if (mRes.status !== 200 || mRes.body.ok !== true || !Array.isArray(mRes.body.entries) || typeof mRes.body.revision !== "number") {
+      throw new FederationError(502, "invalid_manifest");
+    }
+    const manifest = mRes.body as unknown as ManifestResponse;
+    // Reject out-of-order stale manifest with lower revision than what we already synced!
+    const prevRev = this.mirrorRev.get(mKey) ?? -1;
+    if (manifest.revision < prevRev) {
+      return { revision: prevRev, complete: manifest.complete, downloaded: 0, skipped: 0, deleted: 0, staleIgnored: true };
+    }
+
+    const baseDir = this.mirrorDir(binding.hostNodeId, binding.roomId);
+    const recDir = join(baseDir, RECORD_DIR);
+    const filesDir = join(baseDir, "files");
+
+    let downloaded = 0, skipped = 0, deleted = 0;
+    const expectedRecord = new Set<string>();
+    const expectedFiles = new Set<string>();
+
+    for (const entry of manifest.entries) {
+      if (entry.size > maxBytes) { skipped++; continue; }
+      if (!entry.relPath || entry.relPath.startsWith("/") || entry.relPath.includes("..") || entry.relPath.includes("\\") || entry.relPath.includes("\0")) continue;
+      const targetRoot = entry.kind === "record" ? recDir : filesDir;
+      const targetPath = join(targetRoot, entry.relPath);
+      if (entry.kind === "record") expectedRecord.add(entry.relPath);
+      else expectedFiles.add(entry.relPath);
+
+      // Compare actual local SHA-256 (catches equal-size / equal-mtime replacements!).
+      if (existsSync(targetPath)) {
+        try {
+          const st = lstatSync(targetPath);
+          if (st.isFile() && !st.isSymbolicLink() && sha256Hex(readFileSync(targetPath)) === entry.sha256) {
+            skipped++;
+            continue;
+          }
+        } catch { /* re-download */ }
+      }
+
+      const bRes = await this.o.transport.bytes(
+        hostPeer,
+        "GET",
+        `/rooms/federation/${encodeURIComponent(binding.roomId)}/blob?scope=${entry.kind === "record" ? "record" : "file"}&path=${encodeURIComponent(entry.relPath)}&member=${encodeURIComponent(binding.member)}&leaseEpoch=${binding.leaseEpoch}`,
+        { timeoutMs: 20_000 },
+      );
+      if (bRes.status === 410) {
+        this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, binding.leaseEpoch);
+        throw new FederationError(410, "stale_seat_lease");
+      }
+      if (bRes.status !== 200) continue;
+      const actualSha = sha256Hex(bRes.body);
+      const headerSha = bRes.headers["x-content-sha256"];
+      if (actualSha !== entry.sha256 || (headerSha && headerSha !== actualSha)) {
+        // Corrupted or mid-update mismatch — drop without writing partial file!
+        continue;
+      }
+
+      // Re-check active binding, mirror generation, and monotonic revision RIGHT BEFORE atomic write (#6075)!
+      if ((this.mirrorGen.get(mKey) ?? 0) !== startGen) {
+        return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted, staleIgnored: true };
+      }
+      if (!this.isRoomStillActive(binding.hostFingerprint, binding.roomId)) {
+        return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted, staleIgnored: true };
+      }
+      if (manifest.revision < (this.mirrorRev.get(mKey) ?? -1)) {
+        return { revision: this.mirrorRev.get(mKey)!, complete: manifest.complete, downloaded, skipped, deleted, staleIgnored: true };
+      }
+
+      mkdirSync(join(targetPath, ".."), { recursive: true, mode: 0o700 });
+      const realRoot = realpathSync(targetRoot);
+      const realParent = realpathSync(join(targetPath, ".."));
+      if (realParent !== realRoot && !realParent.startsWith(realRoot + sep)) continue;
+      const tmp = `${targetPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      try {
+        writeFileSync(tmp, bRes.body, { mode: 0o600 });
+        renameSync(tmp, targetPath);
+        downloaded++;
+      } catch {
+        try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      }
+    }
+
+    // Re-check before pruning removed entries & advancing mirror revision!
+    if ((this.mirrorGen.get(mKey) ?? 0) !== startGen || !this.isRoomStillActive(binding.hostFingerprint, binding.roomId)) {
+      return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted, staleIgnored: true };
+    }
+    if (manifest.revision >= (this.mirrorRev.get(mKey) ?? -1)) {
+      this.mirrorRev.set(mKey, manifest.revision);
+      if ((scope === "record" || scope === "all") && existsSync(recDir)) {
+        deleted += this.pruneExtraFiles(recDir, expectedRecord);
+      }
+      // Only prune local shared-folder mirror when manifest is COMPLETE (`more === false`)!
+      if ((scope === "files" || scope === "all") && manifest.complete && existsSync(filesDir)) {
+        deleted += this.pruneExtraFiles(filesDir, expectedFiles);
+      }
+    }
+
+    return { revision: manifest.revision, complete: manifest.complete, downloaded, skipped, deleted };
+  }
+
+  private isRoomStillActive(hostFingerprint: string, roomId: string): boolean {
+    return [...this.bindings.values()].some((b) => safeEqual(b.hostFingerprint, hostFingerprint) && b.roomId === roomId);
+  }
+
+  private pruneExtraFiles(rootDir: string, expected: ReadonlySet<string>): number {
+    let removed = 0;
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        if (name.startsWith(".") || name.endsWith(".tmp")) continue;
+        const full = join(dir, name);
+        let st;
+        try { st = lstatSync(full); } catch { continue; }
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) { walk(full); continue; }
+        const rel = relative(rootDir, full).split(sep).join("/");
+        if (!expected.has(rel)) {
+          try { rmSync(full, { force: true }); removed++; } catch { /* ignore */ }
+        }
+      }
+    };
+    walk(rootDir);
+    return removed;
+  }
+
+  /** Pulls one explicit message attachment on demand (`scope=attachment`) into `<mirror>/files/`. */
+  async fetchAttachment(bindingKey: string, hostFilePath: string, maxBytes = AUTO_SYNC_MAX_BYTES): Promise<string | null> {
+    const binding = this.bindings.get(bindingKey);
+    if (!binding) return null;
+    const hostPeer = this.o.book.byFingerprint(binding.hostFingerprint);
+    if (!hostPeer) return null;
+    const mKey = this.roomMirrorKey(binding.hostFingerprint, binding.roomId);
+    const startGen = this.mirrorGen.get(mKey) ?? 0;
+
+    const bRes = await this.o.transport.bytes(
+      hostPeer,
+      "GET",
+      `/rooms/federation/${encodeURIComponent(binding.roomId)}/blob?scope=attachment&path=${encodeURIComponent(hostFilePath)}&member=${encodeURIComponent(binding.member)}&leaseEpoch=${binding.leaseEpoch}`,
+      { timeoutMs: 15_000 },
+    );
+    if (bRes.status === 410) {
+      this.unbindLocal(binding.hostFingerprint, binding.hostNodeId, binding.roomId, binding.member, binding.leaseEpoch);
+      return null;
+    }
+    if (bRes.status !== 200 || bRes.body.length > maxBytes) return null;
+    const sha = sha256Hex(bRes.body);
+    const headerSha = bRes.headers["x-content-sha256"];
+    if (headerSha && headerSha !== sha) return null;
+    if ((this.mirrorGen.get(mKey) ?? 0) !== startGen || !this.isRoomStillActive(binding.hostFingerprint, binding.roomId)) return null;
+
+    const filesDir = join(this.mirrorDir(binding.hostNodeId, binding.roomId), "files", "attachments");
+    mkdirSync(filesDir, { recursive: true, mode: 0o700 });
+    const safeName = `${sha.slice(0, 12)}-${basename(hostFilePath).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+    const dest = join(filesDir, safeName);
+    const tmp = `${dest}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    writeFileSync(tmp, bRes.body, { mode: 0o600 });
+    renameSync(tmp, dest);
+    return dest;
+  }
+}
+
+export type SyncResult = {
+  readonly revision: number;
+  readonly complete: boolean;
+  readonly downloaded: number;
+  readonly skipped: number;
+  readonly deleted: number;
+  readonly staleIgnored?: boolean;
+};

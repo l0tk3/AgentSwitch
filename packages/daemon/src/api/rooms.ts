@@ -15,7 +15,8 @@ import { canonicalPath, isWithin, lineage } from "../core/paths.js";
 import { isRoomAttachmentDenied } from "../core/protected.js";
 import { contentType } from "../files/names.js";
 import { readable } from "../files/browse.js";
-import { MAX_NAME, MAX_PUT, MAX_TEXT, MAX_TOPIC, RoomError, type Message, type Room, type Seat, type SeatSession, type SeatStats, type SeatWas } from "../rooms/store.js";
+import { MAX_NAME, MAX_PUT, MAX_TEXT, MAX_TOPIC, RoomError, type Message, type Room, type Seat, type SeatRemote, type SeatSession, type SeatStats, type SeatWas } from "../rooms/store.js";
+import type { FederationHost } from "../rooms/federation.js";
 import type { Running } from "../rooms/follow.js";
 import { resumeEnded, resumeSeat } from "../rooms/kit.js";
 import { YOU } from "../rooms/names.js";
@@ -161,11 +162,29 @@ export function seatLive(info: TerminalInfo | null, waiter: WaiterState = "none"
   };
 }
 
-export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (terminal: string) => boolean, stats?: SeatStats, unread = 0, waiter: WaiterState = "none"): SeatView {
+export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (terminal: string) => boolean, stats?: SeatStats, unread = 0, waiter: WaiterState = "none", fedHost?: FederationHost): SeatView {
   const info = seat.terminal ? host?.get(seat.terminal) ?? null : null;
-  const base = { member: seat.member, handle: seat.handle, kind: seat.kind, terminal: seat.terminal ?? null, face: seat.face, joinedAt: seat.joinedAt, addedBy: seat.addedBy, canAdd: seat.canAdd, byAgent: seat.byAgent, left: seat.left ?? null, muted: seat.muted !== undefined, mutedBy: seat.muted?.by ?? null,
+  const base = { member: seat.member, handle: seat.handle, kind: seat.kind, terminal: seat.terminal ?? seat.remote?.terminal ?? null, face: seat.face, joinedAt: seat.joinedAt, addedBy: seat.addedBy, canAdd: seat.canAdd, byAgent: seat.byAgent, left: seat.left ?? null, muted: seat.muted !== undefined, mutedBy: seat.muted?.by ?? null,
     rewound: seat.rewound ? { at: seat.rewound.at, why: seat.rewound.why, seq: seat.rewound.seq, marked: seat.rewound.marked } : null };
   if (seat.kind === "user") return { ...base, state: null, card: null, kit: null, stats: null, asks: null, unread: null, from: null, compacting: false, failed: null, retrying: null };
+  if (seat.remote) {
+    const remoteSeat = seat as Seat & { readonly remote: SeatRemote };
+    const was = seat.was ?? null;
+    const state: SeatState = seat.left !== undefined ? "exited" : (fedHost?.remoteLiveState(remoteSeat) ?? "offline");
+    return {
+      ...base,
+      from: seat.remote.nodeName,
+      compacting: false,
+      failed: null,
+      retrying: null,
+      state,
+      card: was ? { ...was, mode: null, node: seat.remote.nodeName } : null,
+      kit: true,
+      stats: stats ?? { wakes: 0, chars: 0, posts: 0, calls: 0 },
+      unread,
+      asks: null,
+    };
+  }
   const was = info ? wasOf(info) : seat.was ?? null;
   const from = seat.imported?.node || null;
   const turn = info && seat.terminal ? host?.lastTurn?.(seat.terminal) ?? null : null;
@@ -181,7 +200,7 @@ const Create = z.object({ name: z.string().max(MAX_NAME * 4), topic: z.string().
 // `endsAt`: the room's lifetime (rooms/lifetime.ts, user #252) — null takes it off; a time sets it (5 minutes to 30 days on).
 const Update = z.object({ name: z.string().max(MAX_NAME * 4).optional(), topic: z.string().max(MAX_TOPIC * 4).optional(), paused: z.boolean().optional(), quiet: z.boolean().nullable().optional(), roundsLimit: z.number().int().min(2).max(100).optional(), endsAt: z.number().int().nullable().optional(), pinned: z.boolean().optional() }).strict();
 const ClearRoom = z.object({ after: z.number().int().min(0).optional() }).strict();
-const AddSeat = z.object({ terminal: z.string().min(1).max(100), canAdd: z.boolean().optional() }).strict();
+const AddSeat = z.object({ terminal: z.string().min(1).max(100), nodeId: z.string().min(1).max(64).optional(), canAdd: z.boolean().optional() }).strict();
 const SetSeat = z.object({ canAdd: z.boolean().optional(), muted: z.boolean().optional(), name: z.string().min(1).max(100).optional(), rewindSeen: z.literal(true).optional() }).strict()
   .refine((o) => o.canAdd !== undefined || o.muted !== undefined || o.name !== undefined || o.rewindSeen !== undefined, "nothing to change");
 const Say = z.object({ text: z.string().max(MAX_TEXT * 2), replyTo: z.number().int().positive().optional(), files: z.array(z.string().min(1).max(4096)).max(10).optional(), expects: z.enum(["none", "answer"]).optional(), task: z.number().int().positive().optional(), topic: z.number().int().positive().optional(), alsoRoom: z.boolean().optional() }).strict();
@@ -226,7 +245,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
 
   const waiterOf = (terminal: string | undefined): WaiterState => (terminal ? deps.roomDelivery?.waiterState(terminal) ?? "none" : "none");
   const seatsOf = (room: Room): SeatView[] => { const unread = rooms.unreadCounts(room.id); return room.seats.map((seat) => {
-    const view = { ...seatView(seat, host(), hasKit, room.stats[seat.handle], seat.kind === "session" && seat.left === undefined ? unread.get(seat.handle) ?? 0 : 0, waiterOf(seat.terminal)), avatar: rooms.avatarOf(seat), ...(seat.kind === "user" ? { name: rooms.userName() } : {}),
+    const view = { ...seatView(seat, host(), hasKit, room.stats[seat.handle], seat.kind === "session" && seat.left === undefined ? unread.get(seat.handle) ?? 0 : 0, waiterOf(seat.terminal), deps.roomFederation?.host), avatar: rooms.avatarOf(seat), ...(seat.kind === "user" ? { name: rooms.userName() } : {}),
       // Working, for another room's message or the user's word in its terminal (user #636): not typing here.
       ...(seat.kind === "session" && seat.terminal && deps.roomDelivery && !deps.roomDelivery.workingFor(seat.terminal, room.id) ? { elsewhere: true } : {}) };
     // What it is called now is kept for the day its terminal is gone.
@@ -364,6 +383,163 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     return c.json(deps.roomSettings.set({ ...(body.data.safeguardRewind === undefined ? {} : { safeguardRewind: body.data.safeguardRewind }),
       ...(body.data.holdForDraft === undefined ? {} : { holdForDraft: body.data.holdForDraft }),
       ...(body.data.quietMentions === undefined ? {} : { quietMentions: body.data.quietMentions }) }));
+  });
+
+  // Cross-node room sessions & federation routes (#6064), mounted before `/rooms/:id`.
+  app.get("/rooms/peers", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ peers: [] });
+    const mutual = fed.nodes.book.list().filter((p) => p.inbound !== null);
+    const results = await Promise.all(mutual.map(async (peer) => {
+      try {
+        const reach = await fed.nodes.dialer.reach({ fingerprint: peer.fingerprint, port: peer.port, last: peer.last, lan: peer.lan, tailnet: peer.tailnet });
+        if (!reach) return { id: peer.id, name: peer.name, kind: peer.kind, online: false, terminals: [] as unknown[] };
+        const res = await fed.nodes.dialer.json({ host: reach, port: peer.port, fingerprint: peer.fingerprint }, "GET", "/terminals", { token: peer.token, timeoutMs: 4_000 });
+        if (res.status !== 200 || !Array.isArray(res.body.terminals)) {
+          return { id: peer.id, name: peer.name, kind: peer.kind, online: false, terminals: [] as unknown[] };
+        }
+        const running = (res.body.terminals as Record<string, unknown>[])
+          .filter((t) => t && typeof t.id === "string" && t.status !== "exited" && t.attachedBg !== true)
+          .map((t) => ({
+            id: t.id,
+            name: typeof t.name === "string" ? t.name : t.id,
+            harness: typeof t.harness === "string" ? t.harness : "claude-code",
+            workdir: typeof t.workdir === "string" ? t.workdir : "",
+            status: typeof t.status === "string" ? t.status : "idle",
+            model: typeof t.modelNow === "string" ? t.modelNow : (typeof t.model === "string" ? t.model : null),
+          }));
+        return { id: peer.id, name: peer.name, kind: peer.kind, online: true, terminals: running };
+      } catch {
+        return { id: peer.id, name: peer.name, kind: peer.kind, online: false, terminals: [] as unknown[] };
+      }
+    }));
+    return c.json({ peers: results });
+  });
+
+  app.post("/rooms/federation/bind", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const out = fed.peer.handleBind(remoteCaller(c.env), body);
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.post("/rooms/federation/unbind", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const out = fed.peer.handleUnbind(remoteCaller(c.env), body);
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.post("/rooms/federation/deliver", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const out = fed.peer.handleDeliver(remoteCaller(c.env), body);
+    if (out.status === 200) {
+      for (const b of fed.peer.listBindings()) {
+        if (b.roomId === body.roomId && b.member === body.member) void fed.peer.pumpInbox(b.key);
+      }
+    }
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.post("/rooms/federation/delivery-state", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const out = fed.host.handleDeliveryState(remoteCaller(c.env), body);
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.post("/rooms/federation/turn-end", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const out = fed.host.handleTurnEnd(remoteCaller(c.env), body);
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.post("/rooms/federation/rpc", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const out = fed.host.handleRpc(remoteCaller(c.env), body);
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.get("/rooms/federation/lease", (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const out = fed.host.handleLeaseCheck(
+      remoteCaller(c.env),
+      c.req.query("roomId") ?? "",
+      c.req.query("member") ?? "",
+      Number(c.req.query("leaseEpoch") ?? "0"),
+    );
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.get("/rooms/federation/reconcile", (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const out = fed.host.handleReconcile(remoteCaller(c.env));
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.get("/rooms/federation/:roomId/manifest", (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const rawScope = c.req.query("scope");
+    const scope = rawScope === "record" || rawScope === "files" || rawScope === "all" ? rawScope : "all";
+    const out = fed.host.handleManifest(
+      remoteCaller(c.env),
+      c.req.param("roomId"),
+      c.req.query("member") ?? "",
+      Number(c.req.query("leaseEpoch") ?? "0"),
+      scope,
+    );
+    return c.json(out.body, out.status as 200);
+  });
+
+  app.get("/rooms/federation/:roomId/blob", (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const rawScope = c.req.query("scope");
+    const scope = rawScope === "record" || rawScope === "file" || rawScope === "attachment" ? rawScope : "file";
+    const out = fed.host.handleBlob(
+      remoteCaller(c.env),
+      c.req.param("roomId"),
+      c.req.query("member") ?? "",
+      Number(c.req.query("leaseEpoch") ?? "0"),
+      scope,
+      c.req.query("path") ?? "",
+    );
+    if (out.status !== 200) return c.json({ ok: false, error: out.error ?? "blob_error" }, out.status as 400);
+    return new Response(new Uint8Array(out.body), {
+      status: 200,
+      headers: { "cache-control": "no-store", "x-content-type-options": "nosniff", ...(out.headers ?? {}) },
+    });
+  });
+
+  app.put("/rooms/federation/:roomId/upload", async (c) => {
+    const fed = deps.roomFederation;
+    if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const len = Number(c.req.header("content-length") ?? "0");
+    if (len > MAX_PUT) return c.json({ ok: false, error: "too_large" }, 413);
+    let bytes: Buffer;
+    try { bytes = Buffer.from(await c.req.arrayBuffer()); } catch { return c.json({ ok: false, error: "missing_body" }, 400); }
+    const out = fed.host.handleUpload(
+      remoteCaller(c.env),
+      c.req.param("roomId"),
+      c.req.query("member") ?? "",
+      Number(c.req.query("leaseEpoch") ?? "0"),
+      c.req.query("uploadId") ?? "",
+      c.req.query("name") ?? "upload.bin",
+      bytes,
+    );
+    return c.json(out.body, out.status as 200);
   });
 
   app.post("/rooms", async (c) => {
@@ -699,9 +875,36 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     const body = await parseBody(c, AddSeat);
     if (!body.ok) return c.json({ error: body.error }, 400);
     try {
-      const made = seat(c.req.param("id"), body.data.terminal, body.data.canAdd);
-      deps.roomsChanged?.(c.req.param("id"));
-      return c.json({ seat: seatView(made, host(), hasKit, undefined, 0, waiterOf(made.terminal)) }, 201);
+      const id = c.req.param("id");
+      if (body.data.nodeId) {
+        const fed = deps.roomFederation;
+        if (!fed) throw new RoomError(503, "这个服务不支持跨节点拉人");
+        const peer = fed.nodes.book.getById(body.data.nodeId);
+        if (!peer) throw new RoomError(404, `未找到配对节点 ${body.data.nodeId}`);
+        if (!peer.inbound) throw new RoomError(409, `节点「${peer.name}」尚未完成双向配对`);
+        const reach = await fed.nodes.dialer.reach({ fingerprint: peer.fingerprint, port: peer.port, last: peer.last, lan: peer.lan, tailnet: peer.tailnet });
+        if (!reach) throw new RoomError(503, `节点「${peer.name}」当前离线`);
+        const res = await fed.nodes.dialer.json({ host: reach, port: peer.port, fingerprint: peer.fingerprint }, "GET", "/terminals", { token: peer.token, timeoutMs: 6_000 });
+        if (res.status !== 200 || !Array.isArray(res.body.terminals)) throw new RoomError(503, `无法读取节点「${peer.name}」的会话列表`);
+        const info = (res.body.terminals as Record<string, unknown>[]).find((t) => t?.id === body.data.terminal);
+        if (!info) throw new RoomError(404, "目标节点上没有这个会话");
+        if (info.status === "exited") throw new RoomError(409, "这个远端会话已经结束，恢复之后再拉进来");
+        if (info.attachedBg === true) throw new RoomError(409, "Claude 后台查看终端不能加入群聊");
+        const prof = info.profile as Record<string, unknown> | null | undefined;
+        const was: SeatWas = {
+          agent: typeof info.harness === "string" ? info.harness : "claude-code",
+          name: typeof info.name === "string" ? info.name : body.data.terminal,
+          cwd: typeof info.workdir === "string" ? info.workdir : "",
+          model: typeof info.modelNow === "string" ? info.modelNow : (typeof info.model === "string" ? info.model : null),
+          profile: prof && typeof prof.name === "string" ? prof.name : null,
+          ...(prof && typeof prof.color === "string" ? { color: prof.color } : {}),
+        };
+        const made = await fed.host.seatRemoteMember(id, { nodeId: peer.id, terminal: body.data.terminal, was });
+        return c.json({ seat: seatView(made, host(), hasKit, undefined, 0, "none", fed.host) }, 201);
+      }
+      const made = seat(id, body.data.terminal, body.data.canAdd);
+      deps.roomsChanged?.(id);
+      return c.json({ seat: seatView(made, host(), hasKit, undefined, 0, waiterOf(made.terminal), deps.roomFederation?.host) }, 201);
     } catch (err) { return refused(c, err); }
   });
 
@@ -919,6 +1122,10 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         const how = await closeSeat({ store: rooms, stop: (t, transcript, wait) => org.stop(t, transcript, wait), changed: (r) => deps.roomsChanged?.(r) }, id, handle, YOU, close === "delete", handoff);
         return c.json({ ok: true, closed: how === "closed", handingOver: how === "handing over" });
       }
+      if (seat?.remote && seat.left === undefined && deps.roomFederation) {
+        await deps.roomFederation.host.unseatRemote(id, handle);
+        return c.json({ ok: true, closed: false });
+      }
       if (seat?.left === undefined) rooms.unseat(id, handle);
       deps.roomsChanged?.(id);
       return c.json({ ok: true, closed: false });
@@ -1056,9 +1263,33 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     // Codex and OpenCode list an MCP server's tools when they start and do not list them again when told they
     // changed (2026-11-23: a Codex session seated after it started had no room tools at all): theirs are always there.
     const always = LISTS_ONCE.has(terminals.get(id)?.harness ?? "");
-    if (asked.op === "tools") return c.json({ tools: kit.tools(id, always), version: kit.version(id, always) });
+    const remoteBindings = deps.roomFederation?.peer.listBindings(id) ?? [];
+    const hasRemote = remoteBindings.length > 0;
+    if (asked.op === "tools") {
+      const tools = kit.tools(id, always || hasRemote);
+      const version = `${kit.version(id, always || hasRemote)}${hasRemote ? `:r${remoteBindings.map((b) => b.key).sort().join(",")}` : ""}`;
+      return c.json({ tools, version });
+    }
     if (asked.op === "call") {
-      const answer = await kit.call(id, asked.name, asked.args ?? {});
+      const callArgs = asked.args ?? {};
+      const localSits = rooms.roomsOf(id);
+      const askedRoom = typeof callArgs.room === "string" ? callArgs.room.trim() : "";
+      if (hasRemote) {
+        const matchedRemote = askedRoom
+          ? remoteBindings.find((b) => b.roomId === askedRoom || b.roomName.toLowerCase() === askedRoom.toLowerCase())
+          : (!localSits.length && remoteBindings.length === 1 ? remoteBindings[0] : undefined);
+        if (asked.name === "room_info" && callArgs.show === "rooms") {
+          const localLines = localSits.map((x) => `"${x.room.name}" (${x.room.id}) — you are @${x.seat.handle}${x.seat.canAdd ? ", admin" : ""}`);
+          const remoteLines = remoteBindings.map((b) => `"${b.roomName}" (${b.roomId}) — you are @${b.handle} [remote on ${b.hostName}]`);
+          return c.json({ text: [...localLines, ...remoteLines].join("\n") });
+        }
+        if (matchedRemote) {
+          const out = await deps.roomFederation!.peer.callRpc(matchedRemote.key, asked.name, callArgs);
+          if (out.ok && out.answer) return c.json(out.answer);
+          return c.json({ text: `Remote room call failed (${out.error ?? out.status}).`, isError: true });
+        }
+      }
+      const answer = await kit.call(id, asked.name, callArgs);
       return c.json(answer);
     }
     // Held until the tools this terminal has are others than the ones it knows of, or a while has passed.
@@ -1119,7 +1350,15 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const open = new Set(Object.values(room.receipts).flatMap((of) => Object.entries(of).filter(([, r]) => r === "sent" || r === "queued").map(([h]) => h)));
       const handles = (wanted ?? [...open]).filter((h) => h !== YOU);
       const results = [];
-      for (const handle of handles) results.push({ handle, ...(await delivery.poke(room.id, handle)) });
+      for (const handle of handles) {
+        const targetSeat = room.seats.find((s) => s.handle === handle && s.left === undefined);
+        if (targetSeat?.remote && deps.roomFederation) {
+          const r = await deps.roomFederation.host.deliverSeatOnce(room.id, targetSeat.member, targetSeat.remote.leaseEpoch, "poke");
+          results.push({ handle, given: r.ok, ...(r.ok ? {} : { why: r.stale ? "远端席位已失效" : "远端节点暂时不可达" }) });
+        } else {
+          results.push({ handle, ...(await delivery.poke(room.id, handle)) });
+        }
+      }
       deps.roomsChanged?.(room.id);
       return c.json({ results });
     } catch (err) { return refused(c, err); }

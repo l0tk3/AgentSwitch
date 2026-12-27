@@ -207,6 +207,19 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["PUT", "/rooms/models/:agent/:profile"],
   ["GET", "/rooms/settings"],
   ["PUT", "/rooms/settings"],
+  // Cross-node room sessions & federation (#6064): peer-authenticated routes enforced in api/rooms.ts.
+  ["GET", "/rooms/peers"],
+  ["POST", "/rooms/federation/bind"],
+  ["POST", "/rooms/federation/unbind"],
+  ["POST", "/rooms/federation/deliver"],
+  ["POST", "/rooms/federation/delivery-state"],
+  ["POST", "/rooms/federation/turn-end"],
+  ["POST", "/rooms/federation/rpc"],
+  ["GET", "/rooms/federation/lease"],
+  ["GET", "/rooms/federation/reconcile"],
+  ["GET", "/rooms/federation/:roomId/manifest"],
+  ["GET", "/rooms/federation/:roomId/blob"],
+  ["PUT", "/rooms/federation/:roomId/upload"],
   ["GET", "/rooms/:id"],
   // A room carried from one node to another (rooms/carry.ts, user #328): exported whole, imported as a new room, and a
   // seat with no session running given one of this node's.

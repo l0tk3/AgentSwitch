@@ -104,8 +104,8 @@ const TOOLS: readonly KitTool[] = [
   },
   {
     name: "room_info",
-    description: "`members` (default): who is here and their state. `notes`: the pinned notes. `files`: the shared folder and its files — put long things there. `changing`: files members are changing. `rooms`: yours. `avatars`: the avatar library.",
-    inputSchema: { type: "object", properties: { show: { type: "string", enum: ["members", "notes", "files", "changing", "rooms", "avatars", "stage"] }, room: ROOM_ARG } },
+    description: "`members` (default): who is here. `notes`: pinned notes. `files`: shared folder. `changing`: claimed files. `rooms`: yours. `avatars`: library. `sync`: pull remote room files.",
+    inputSchema: { type: "object", properties: { show: { type: "string", enum: ["members", "notes", "files", "changing", "rooms", "avatars", "stage", "sync"] }, room: ROOM_ARG } },
   },
   {
     name: "room_update",
@@ -424,6 +424,109 @@ export class RoomKit {
     // showed the old ones, the names being the same).
     const tools = this.tools(terminal, always);
     return tools.length ? `${tools.map((t) => t.name).join(",")}#${JSON.stringify(tools).length}` : "";
+  }
+
+  /** Synchronous seat-scoped tool invocation for cross-node federation RPCs (#6064). Executed INSIDE `store.txRoom`
+   *  so `federation_ops` dedupe + room state mutation commit atomically. Does not fire async side effects (`changed`,
+   *  `delivery.look`); caller triggers them strictly after DB commit. Disallows `room_admin` in Phase 1. */
+  callForRemoteSeat(
+    room: Room,
+    seat: Seat,
+    asked: string,
+    given: Record<string, unknown>,
+    opts: { readonly resolvedFiles?: readonly string[]; readonly mirrorRecordDir?: string; readonly mirrorFilesDir?: string } = {},
+  ): { readonly answer: KitAnswer; readonly notifyChanged: boolean } {
+    const [name, args] = ALIASES[asked]?.(given) ?? [asked, given];
+    try {
+      if (name === "room_admin") {
+        throw new RoomError(403, "Remote room members cannot run room_admin in this version.");
+      }
+      if (!TOOLS.some((t) => t.name === name)) {
+        return { answer: { text: `There is no tool ${asked} in the Chatroom Kit.`, isError: true }, notifyChanged: false };
+      }
+      this.o.store.count(room.id, seat.handle, { calls: 1 }, int(args.task) ?? (name === "room_topics" ? (args.legacy === true ? int(args.n) : room.tasks.find((t) => t.topic === int(args.n))?.n) : undefined));
+      switch (name) {
+        case "room_post": {
+          // Security (#6064): remote seats may NEVER pass arbitrary host absolute paths; only pre-uploaded
+          // lease-bound files resolved by FederationHost are accepted.
+          const safeArgs: Record<string, unknown> = { ...args, files: [...(opts.resolvedFiles ?? [])] };
+          return { answer: { text: this.post(room, seat, safeArgs, true) }, notifyChanged: true };
+        }
+        case "room_read":
+          return { answer: { text: this.read(room, seat, args) }, notifyChanged: false };
+        case "room_topics":
+          return { answer: { text: this.tasks(room, seat, args) }, notifyChanged: true };
+        case "room_info": {
+          switch (str(args.show) ?? "members") {
+            case "notes": return { answer: { text: this.notes(room, seat, {}) }, notifyChanged: false };
+            case "files": return { answer: { text: this.files(room, opts.mirrorRecordDir, opts.mirrorFilesDir) }, notifyChanged: false };
+            case "changing": return { answer: { text: this.changing(room, seat, {}) }, notifyChanged: false };
+            case "stage": return { answer: { text: this.stage(room, seat, { action: "list" }) }, notifyChanged: false };
+            case "rooms":
+              return { answer: { text: `"${room.name}" (${room.id}) — you are @${seat.handle} (remote)${room.topic ? ` · ${room.topic}` : ""}` }, notifyChanged: false };
+            case "avatars": {
+              const mine = this.o.store.avatarOf(seat);
+              return { answer: { text: `${LIBRARY_SAYS}\nYours: pixel ${mine?.pixel ? (mine.pixel.kind === "grid" ? mine.pixel.id : mine.pixel.id ?? "drawn") : "your seat's face (unchosen)"}, classic ${mine?.classic?.emoji ?? "your initials (unchosen)"}. Set with room_update { what: "avatar", pixel: "p7", classic: "e3" }.` }, notifyChanged: false };
+            }
+            default: return { answer: { text: this.members(room, seat) }, notifyChanged: false };
+          }
+        }
+        case "room_update": {
+          const what = str(args.what);
+          if (what === "stage") throw new RoomError(403, "Remote room members cannot modify the host stage.");
+          return { answer: { text: this.updateSync(room, seat, args) }, notifyChanged: true };
+        }
+        default:
+          return { answer: { text: `There is no tool ${asked} in the Chatroom Kit.`, isError: true }, notifyChanged: false };
+      }
+    } catch (err) {
+      if (err instanceof RoomError) return { answer: { text: err.message, isError: true }, notifyChanged: false };
+      throw err;
+    }
+  }
+
+  private updateSync(room: Room, seat: Seat, args: Record<string, unknown>): string {
+    switch (str(args.what)) {
+      case "notes":
+        if (typeof args.text !== "string") throw new RoomError(400, "room_update notes needs `text`, the whole new notes.");
+        return this.notes(room, seat, args);
+      case "changing": return this.changing(room, seat, { ...args, paths: Array.isArray(args.paths) ? args.paths : [] });
+      case "handoff": {
+        const file = this.o.store.handoff(room.id, seat.handle, typeof args.text === "string" ? args.text : "");
+        return `Your handover note is kept at ${file}. Whoever takes your work over reads it there; tell them it exists (room_post, expects none) if someone is waiting for it.`;
+      }
+      case "rename": {
+        const was = seat.handle;
+        const now = this.o.store.rename(room.id, seat.handle, seat.handle, typeof args.name === "string" ? args.name : (typeof args.text === "string" ? args.text : ""));
+        return now.handle === was ? `You are @${was} already.` : `You are @${now.handle} in "${room.name}" now (was @${was}; that name still reaches you).`;
+      }
+      case "close_topic": {
+        const asked = int(args.topic);
+        if (asked === undefined) throw new RoomError(400, "close_topic needs `topic`, the number of the message it hangs from.");
+        const topic = this.o.store.topicKey(room.id, asked);
+        const root = this.o.store.find(room.id, { afterSeq: topic - 1 }, 1).messages.find((m) => m.seq === topic);
+        if (root && root.from !== seat.handle && !seat.canAdd) throw new RoomError(403, `Only @${root.from}, who began it, an admin or the user closes topic #${topic}.`);
+        this.o.store.closeTopic(room.id, topic, seat.handle, typeof args.text === "string" ? args.text : "");
+        return `Topic #${topic} is closed: the room shows it as one line with what it came to. A reply in it opens it again.`;
+      }
+      case "avatar": {
+        const change: { pixel?: PixelAvatar; classic?: ClassicAvatar } = {};
+        if (args.pixel !== undefined || args.rows !== undefined) {
+          const p = pixelFrom({ ...(typeof args.pixel === "string" ? { id: args.pixel } : {}), rows: args.rows, color: args.color });
+          if (typeof p === "string") throw new RoomError(400, p);
+          change.pixel = p;
+        }
+        if (args.classic !== undefined || args.emoji !== undefined) {
+          const c = classicFrom({ ...(typeof args.classic === "string" ? { id: args.classic } : {}), ...(typeof args.emoji === "string" ? { emoji: args.emoji } : {}), bg: args.bg }, defaultBg(seat.handle));
+          if (typeof c === "string") throw new RoomError(400, c);
+          change.classic = c;
+        }
+        if (!change.pixel && !change.classic) throw new RoomError(400, `room_update avatar needs \`pixel\` (or \`rows\`) and/or \`classic\` (or \`emoji\`). ${LIBRARY_SAYS}`);
+        if (seat.remote) this.o.store.setRemoteAvatar(seat as Seat & { readonly remote: NonNullable<Seat["remote"]> }, change);
+        return `Avatar updated for @${seat.handle}.`;
+      }
+      default: throw new RoomError(400, "room_update needs `what`: notes, changing, handoff, rename, close_topic, or avatar.");
+    }
   }
 
   /** One call of a tool by a terminal's session. The switch is looked at now, each time: turned off, the next call
@@ -1006,16 +1109,18 @@ export class RoomKit {
     return overlaps.length ? `${mine}\n\nCareful — said before you about the same files:\n${overlaps.map(said).join("\n")}\nTalk to ${overlaps.map((c) => `@${c.handle}`).join(", ")} in the room (room_post) before you change them.` : mine;
   }
 
-  private files(room: Room): string {
+  private files(room: Room, mirrorRecordDir?: string, mirrorFilesDir?: string): string {
     const { folder, files, more } = this.o.store.files(room.id);
     const now = (this.o.now ?? Date.now)();
     const size = (n: number): string => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
-    const record = `The room's own record is in ${this.o.store.recordDir(room.id)} (log.md: everything said; tasks.md; notes.md; members.md; members' handover notes) — read README.md there first if you are new or take work over.`;
-    if (!files.length) return `The shared folder of "${room.name}" is ${folder}\nIt is empty. Write files there with your own file tools; room_post their path.\n${record}`;
-    return [record, `The shared folder of "${room.name}" is ${folder}`, `${files.length} file${files.length === 1 ? "" : "s"}${more ? " (more are not listed)" : ""}, newest first:`, ...files.map((f) => `  ${f.path} · ${size(f.size)} · ${ago(f.modifiedAt, now)}`)].join("\n");
+    const recordDir = mirrorRecordDir ?? this.o.store.recordDir(room.id);
+    const shownFolder = mirrorFilesDir ?? folder;
+    const record = `The room's own record is in ${recordDir} (log.md: everything said; tasks.md; notes.md; members.md; members' handover notes) — read README.md there first if you are new or take work over.`;
+    if (!files.length) return `The shared folder of "${room.name}" is ${shownFolder}\nIt is empty. Write files there with your own file tools; room_post their path.\n${record}`;
+    return [record, `The shared folder of "${room.name}" is ${shownFolder}`, `${files.length} file${files.length === 1 ? "" : "s"}${more ? " (more are not listed)" : ""}, newest first:`, ...files.map((f) => `  ${f.path} · ${size(f.size)} · ${ago(f.modifiedAt, now)}`)].join("\n");
   }
 
-  private post(room: Room, seat: Seat, args: Record<string, unknown>): string {
+  private post(room: Room, seat: Seat, args: Record<string, unknown>, deferNotify = false): string {
     const text = typeof args.text === "string" ? args.text : "";
     const to = Array.isArray(args.to) ? args.to.filter((v): v is string => typeof v === "string") : [];
     const replyTo = int(args.reply_to);
@@ -1032,8 +1137,10 @@ export class RoomKit {
     const task = int(args.task), topic = int(args.topic);
     const quiet = this.o.delivery.isQuiet(room);
     const message = this.o.store.post(room.id, { from: seat.handle, text, to, files, ...(quiet ? { noAutoYou: true as const } : {}), ...(replyTo === undefined ? {} : { replyTo }), ...(expects ? { expects } : {}), ...(task === undefined ? {} : { task }), ...(topic === undefined ? {} : { topic, alsoRoom: args.also_room === true }) });
-    this.o.changed?.(room.id);
-    this.o.delivery.look();
+    if (!deferNotify) {
+      this.o.changed?.(room.id);
+      this.o.delivery.look();
+    }
     const now = this.o.store.get(room.id);
     const where = message.topic === undefined ? `"${room.name}"` : `topic #${message.topic} of "${room.name}"${message.alsoRoom ? " (and the room)" : ""}`;
     if (!message.to.length) {

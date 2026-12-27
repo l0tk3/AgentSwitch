@@ -52,6 +52,12 @@ export type ApiDeps = {
   readonly roomPolicy?: import("../rooms/policy.js").RoomPolicy;
   /** The rooms' own settings (rooms/settings.ts). */
   readonly roomSettings?: import("../rooms/settings.js").RoomSettings;
+  /** Cross-node room federation host + peer bridge (#6064). */
+  readonly roomFederation?: {
+    readonly host: import("../rooms/federation.js").FederationHost;
+    readonly peer: import("../rooms/federation.js").FederationPeer;
+    readonly nodes: import("../nodes/nodes.js").Nodes;
+  };
   readonly terminalSettings?: import("../terminals/bypassAsk.js").TerminalSettings;
   /** This service's own routes, asked in process like a screen's (used to resume the session behind a room seat,
    *  docs/chatroom-v0.md §6.2). Absent: resuming from a room is not available. */

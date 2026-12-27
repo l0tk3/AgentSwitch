@@ -38,6 +38,8 @@ export type DeliveryOptions = {
   readonly settle?: (terminal: string) => boolean;
   /** Global default for reducing @you interruptions in channels (rooms/settings.ts `quietMentions`, user #5424). */
   readonly quietMentions?: () => boolean;
+  /** Optional hook invoked after `look()` so cross-node `FederationHost` can kick its async delivery workers (#6064). */
+  readonly onLook?: () => void;
 };
 
 /** What the program an agent left waiting is told: a text to wake up with; `again`: nothing yet, ask again; `stop`:
@@ -290,6 +292,8 @@ export class RoomDelivery {
         for (const [handle, receipt] of Object.entries(of)) {
           if (receipt !== "sent" && receipt !== "queued") continue;
           const seat = room.seats.find((s) => s.handle === handle && s.left === undefined);
+          // Cross-node remote seats (#6064) have host `terminal === undefined` and are delivered asynchronously by FederationHost.
+          if (seat?.remote) continue;
           const live = seat?.terminal ? this.o.seat(seat.terminal) : null;
           if (!seat?.terminal || !live || live.state === "exited" || live.state === "signed_out") { this.o.store.setReceipt(room.id, Number(seq), handle, "ended"); continue; }
           if (room.paused) continue;
@@ -302,6 +306,7 @@ export class RoomDelivery {
       }
     }
     for (const [terminal, live] of idle) this.give(terminal, live);
+    this.o.onLook?.();
   }
 
   /** A resting session is given what waits for it, by whichever way it has. */
@@ -518,6 +523,19 @@ export class RoomDelivery {
       : "";
     const how = `${whose} ${read} ${routing}${quiet}${given}`;
     return `${this.envelope(last.room, last.message, last.seat)}${before}\n\n---\n\n${how}`;
+  }
+
+  /** Renders a cross-node delivery payload for a remote seat using the exact same envelope, quiet-mode, and topic
+   *  rules as local seats (#6064). Does NOT mutate receipts or `quietSeen`; caller commits state after peer ACK. */
+  renderRemoteBatch(room: Room, seat: Seat, messages: readonly Message[], opts?: { readonly firstTime?: boolean; readonly recordReadme?: string }): string {
+    const waiting = messages.map((message) => ({ room, seat, message }));
+    const terminalKey = seat.remote ? `remote:${seat.remote.peerFingerprint}:${seat.remote.terminal}` : `remote:${seat.member}`;
+    let text = this.textOf(terminalKey, waiting);
+    if (opts?.firstTime) {
+      const rec = opts.recordReadme ?? `${this.o.store.recordDir(room.id)}/README.md`;
+      text += ` Record: ${rec}. Share only task-relevant info (no credentials, accounts, or private data). Delegate heavy reading/parallel checks to subagents; post conclusions and brief progress on long work.`;
+    }
+    return text;
   }
 
   /** One message as its addressee gets it (§3). */

@@ -21,8 +21,50 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_task ON messages (room, task, seq);
 CREATE TABLE IF NOT EXISTS secrets (room TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (room, id));
 CREATE TABLE IF NOT EXISTS avatars (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS federation_ops (
+  room_id TEXT NOT NULL, member TEXT NOT NULL, lease_epoch INTEGER NOT NULL, op_id TEXT NOT NULL,
+  op_seq INTEGER NOT NULL, req_hash TEXT NOT NULL, status INTEGER NOT NULL, response_json TEXT NOT NULL,
+  tool TEXT NOT NULL, content_rev INTEGER NOT NULL, redacted INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  PRIMARY KEY (room_id, member, lease_epoch, op_id)
+);
+CREATE TABLE IF NOT EXISTS federation_op_floors (
+  room_id TEXT NOT NULL, member TEXT NOT NULL, lease_epoch INTEGER NOT NULL, min_op_seq INTEGER NOT NULL,
+  PRIMARY KEY (room_id, member, lease_epoch)
+);
+CREATE TABLE IF NOT EXISTS federation_deliveries (
+  delivery_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, member TEXT NOT NULL, lease_epoch INTEGER NOT NULL,
+  handle TEXT NOT NULL, node_id TEXT NOT NULL, peer_fingerprint TEXT NOT NULL, seqs_json TEXT NOT NULL,
+  payload_hash TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL, phase TEXT NOT NULL,
+  content_rev INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS federation_deliveries_seat ON federation_deliveries (room_id, member, lease_epoch, phase);
+CREATE TABLE IF NOT EXISTS federation_uploads (
+  room_id TEXT NOT NULL, member TEXT NOT NULL, lease_epoch INTEGER NOT NULL, upload_id TEXT NOT NULL,
+  rel_path TEXT NOT NULL, abs_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY (room_id, member, lease_epoch, upload_id)
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_words USING fts5(words, room UNINDEXED, seq UNINDEXED, tokenize = 'trigram');
 `;
+
+export type FederationOpRow = {
+  readonly room_id: string; readonly member: string; readonly lease_epoch: number; readonly op_id: string;
+  readonly op_seq: number; readonly req_hash: string; readonly status: number; readonly response_json: string;
+  readonly tool: string; readonly content_rev: number; readonly redacted: number; readonly created_at: number;
+};
+
+export type FederationDeliveryPhase = "sending" | "peer_accepted" | "handed" | "uncertain" | "settled" | "cancelled";
+
+export type FederationDeliveryRow = {
+  readonly delivery_id: string; readonly room_id: string; readonly member: string; readonly lease_epoch: number;
+  readonly handle: string; readonly node_id: string; readonly peer_fingerprint: string; readonly seqs_json: string;
+  readonly payload_hash: string; readonly text: string; readonly mode: string; readonly phase: FederationDeliveryPhase;
+  readonly content_rev: number; readonly created_at: number; readonly updated_at: number;
+};
+
+export type FederationUploadRow = {
+  readonly room_id: string; readonly member: string; readonly lease_epoch: number; readonly upload_id: string;
+  readonly rel_path: string; readonly abs_path: string; readonly sha256: string; readonly size: number; readonly created_at: number;
+};
 
 /** One message as the store has it; `body` is its JSON. */
 export type StoredMessage = { readonly seq: number; readonly body: string };
@@ -143,6 +185,25 @@ export class RoomDb {
       topicOf: p("SELECT seq, body FROM messages WHERE room = ? AND topic = ? ORDER BY seq"),
       topicRecent: p("SELECT topic, seq, body FROM (SELECT topic, seq, body, ROW_NUMBER() OVER (PARTITION BY topic ORDER BY seq DESC) AS r FROM messages WHERE room = ? AND topic IS NOT NULL) WHERE r <= 2 ORDER BY seq"),
       unreadTopics: p("SELECT DISTINCT topic FROM messages WHERE room = ? AND seq > ? AND topic IS NOT NULL AND sender != 'you'"),
+      fedOpGet: p("SELECT * FROM federation_ops WHERE room_id = ? AND member = ? AND lease_epoch = ? AND op_id = ?"),
+      fedOpPut: p("INSERT INTO federation_ops (room_id, member, lease_epoch, op_id, op_seq, req_hash, status, response_json, tool, content_rev, redacted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+      fedOpRedactReads: p("UPDATE federation_ops SET redacted = 1 WHERE room_id = ? AND tool = 'room_read' AND content_rev < ?"),
+      fedOpFloorGet: p("SELECT min_op_seq FROM federation_op_floors WHERE room_id = ? AND member = ? AND lease_epoch = ?"),
+      fedOpFloorSet: p("INSERT INTO federation_op_floors (room_id, member, lease_epoch, min_op_seq) VALUES (?, ?, ?, ?) ON CONFLICT (room_id, member, lease_epoch) DO UPDATE SET min_op_seq = MAX(federation_op_floors.min_op_seq, excluded.min_op_seq)"),
+      fedOpPrune: p("DELETE FROM federation_ops WHERE room_id = ? AND member = ? AND lease_epoch = ? AND op_seq < ?"),
+      fedOpDropRoom: p("DELETE FROM federation_ops WHERE room_id = ?"),
+      fedFloorDropRoom: p("DELETE FROM federation_op_floors WHERE room_id = ?"),
+      fedDelGet: p("SELECT * FROM federation_deliveries WHERE delivery_id = ?"),
+      fedDelPut: p("INSERT INTO federation_deliveries (delivery_id, room_id, member, lease_epoch, handle, node_id, peer_fingerprint, seqs_json, payload_hash, text, mode, phase, content_rev, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+      fedDelPhase: p("UPDATE federation_deliveries SET phase = ?, updated_at = ? WHERE delivery_id = ?"),
+      fedDelActiveSeat: p("SELECT * FROM federation_deliveries WHERE room_id = ? AND member = ? AND lease_epoch = ? AND phase NOT IN ('settled', 'cancelled') ORDER BY created_at ASC"),
+      fedDelActiveRoom: p("SELECT * FROM federation_deliveries WHERE room_id = ? AND phase NOT IN ('settled', 'cancelled') ORDER BY created_at ASC"),
+      fedDelActiveAll: p("SELECT * FROM federation_deliveries WHERE phase NOT IN ('settled', 'cancelled') ORDER BY created_at ASC"),
+      fedDelCancelSeat: p("UPDATE federation_deliveries SET phase = 'cancelled', updated_at = ? WHERE room_id = ? AND member = ? AND lease_epoch = ? AND phase NOT IN ('settled', 'cancelled')"),
+      fedDelDropRoom: p("DELETE FROM federation_deliveries WHERE room_id = ?"),
+      fedUploadGet: p("SELECT * FROM federation_uploads WHERE room_id = ? AND member = ? AND lease_epoch = ? AND upload_id = ?"),
+      fedUploadPut: p("INSERT OR IGNORE INTO federation_uploads (room_id, member, lease_epoch, upload_id, rel_path, abs_path, sha256, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+      fedUploadDropRoom: p("DELETE FROM federation_uploads WHERE room_id = ?"),
     };
   }
 
@@ -155,7 +216,80 @@ export class RoomDb {
 
   rooms(): string[] { return (this.q.rooms!.all() as { state: string }[]).map((r) => r.state); }
   putRoom(id: string, state: string): void { this.q.putRoom!.run(id, state); }
-  dropRoom(id: string): void { this.tx(() => { this.q.dropRoom!.run(id); this.q.dropMessages!.run(id); this.q.dropWords!.run(id); this.q.dropSecrets!.run(id); }); }
+  dropRoom(id: string): void {
+    this.tx(() => {
+      this.q.dropRoom!.run(id);
+      this.q.dropMessages!.run(id);
+      this.q.dropWords!.run(id);
+      this.q.dropSecrets!.run(id);
+      this.q.fedOpDropRoom!.run(id);
+      this.q.fedFloorDropRoom!.run(id);
+      this.q.fedDelDropRoom!.run(id);
+      this.q.fedUploadDropRoom!.run(id);
+    });
+  }
+
+  // ---- cross-node federation persistence (#6064)
+
+  federationOp(roomId: string, member: string, leaseEpoch: number, opId: string): FederationOpRow | null {
+    return (this.q.fedOpGet!.get(roomId, member, leaseEpoch, opId) as FederationOpRow | undefined) ?? null;
+  }
+
+  putFederationOp(row: FederationOpRow): void {
+    this.q.fedOpPut!.run(row.room_id, row.member, row.lease_epoch, row.op_id, row.op_seq, row.req_hash, row.status, row.response_json, row.tool, row.content_rev, row.redacted, row.created_at);
+  }
+
+  redactFederationReads(roomId: string, nextContentRev: number): void {
+    this.q.fedOpRedactReads!.run(roomId, nextContentRev);
+  }
+
+  federationOpFloor(roomId: string, member: string, leaseEpoch: number): number {
+    const row = this.q.fedOpFloorGet!.get(roomId, member, leaseEpoch) as { min_op_seq: number } | undefined;
+    return row?.min_op_seq ?? 0;
+  }
+
+  advanceFederationOpFloor(roomId: string, member: string, leaseEpoch: number, minOpSeq: number): void {
+    this.tx(() => {
+      this.q.fedOpFloorSet!.run(roomId, member, leaseEpoch, minOpSeq);
+      this.q.fedOpPrune!.run(roomId, member, leaseEpoch, minOpSeq);
+    });
+  }
+
+  federationDelivery(deliveryId: string): FederationDeliveryRow | null {
+    return (this.q.fedDelGet!.get(deliveryId) as FederationDeliveryRow | undefined) ?? null;
+  }
+
+  putFederationDelivery(row: FederationDeliveryRow): void {
+    this.q.fedDelPut!.run(row.delivery_id, row.room_id, row.member, row.lease_epoch, row.handle, row.node_id, row.peer_fingerprint, row.seqs_json, row.payload_hash, row.text, row.mode, row.phase, row.content_rev, row.created_at, row.updated_at);
+  }
+
+  setFederationDeliveryPhase(deliveryId: string, phase: FederationDeliveryPhase, updatedAt: number): void {
+    this.q.fedDelPhase!.run(phase, updatedAt, deliveryId);
+  }
+
+  activeFederationDeliveriesForSeat(roomId: string, member: string, leaseEpoch: number): FederationDeliveryRow[] {
+    return this.q.fedDelActiveSeat!.all(roomId, member, leaseEpoch) as FederationDeliveryRow[];
+  }
+
+  activeFederationDeliveriesForRoom(roomId: string): FederationDeliveryRow[] {
+    return this.q.fedDelActiveRoom!.all(roomId) as FederationDeliveryRow[];
+  }
+
+  activeFederationDeliveries(): FederationDeliveryRow[] {
+    return this.q.fedDelActiveAll!.all() as FederationDeliveryRow[];
+  }
+
+  cancelFederationDeliveriesForSeat(roomId: string, member: string, leaseEpoch: number, updatedAt: number): void {
+    this.q.fedDelCancelSeat!.run(updatedAt, roomId, member, leaseEpoch);
+  }
+
+  federationUpload(roomId: string, member: string, leaseEpoch: number, uploadId: string): FederationUploadRow | null {
+    return (this.q.fedUploadGet!.get(roomId, member, leaseEpoch, uploadId) as FederationUploadRow | undefined) ?? null;
+  }
+
+  putFederationUpload(row: FederationUploadRow): void {
+    this.q.fedUploadPut!.run(row.room_id, row.member, row.lease_epoch, row.upload_id, row.rel_path, row.abs_path, row.sha256, row.size, row.created_at);
+  }
 
   /** All that was said in a room, and its search entries; the room stays. */
   clearMessages(room: string): void { this.tx(() => { this.q.dropMessages!.run(room); this.q.dropWords!.run(room); }); }

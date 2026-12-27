@@ -114,6 +114,21 @@ export class NodeBook {
     return named.length === 1 ? named[0] : undefined;
   }
 
+  /** Strict peer lookup by `Peer.id` only — never falls back to mutable display name (#6064). */
+  getById(id: string): Peer | undefined {
+    return this.peers.find((p) => p.id === id);
+  }
+
+  /** Strict peer lookup by full 64-char SHA-256 TLS certificate fingerprint (#6064). */
+  byFingerprint(fingerprint: string): Peer | undefined {
+    return this.peers.find((p) => same(p.fingerprint, fingerprint));
+  }
+
+  /** Strict reverse-pairing lookup: resolves the paired peer whose inbound `deviceId` authenticated this request (#6064). */
+  byInbound(deviceId: string): Peer | undefined {
+    return this.peers.find((p) => p.inbound !== null && same(p.inbound, deviceId));
+  }
+
   /** A node paired now. One with the same certificate is the same node paired again: the new token and addresses
    *  replace the old, and the other direction is kept unless this pairing brings its own. */
   put(peer: Omit<Peer, "id">): Peer {

@@ -58,8 +58,10 @@ import { Dialer } from "./nodes/dial.js";
 import { tailnetPaths } from "./remote/tailscale.js";
 import { Nodes } from "./nodes/nodes.js";
 import { loadMesh, scopeOf, setScope } from "./nodes/settings.js";
-import { FileAudit, type FileAccess } from "./api/browse.js";
-import { DEFAULT_SCOPE } from "./files/browse.js";
+import { FileAudit, viewerFor, type FileAccess } from "./api/browse.js";
+import { DEFAULT_SCOPE, readable } from "./files/browse.js";
+import { markRemote } from "./core/caller.js";
+import { dialerTransport, FederationHost, FederationPeer, TerminalDeliveryArbiter } from "./rooms/federation.js";
 import { Thumbnails } from "./files/thumbnails.js";
 import { vergeDir } from "./clash/verge.js";
 import { createRemoteApp } from "./remote/app.js";
@@ -506,8 +508,9 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // Every terminal's agent is started with the Kit: what waits for it is typed in when its own program does not take
   // it — not only once its Kit has spoken since this service started (user #878: across an update the Kit's server of
   // a resting session had stopped asking, and it was never woken again).
+  let federationHost: FederationHost | null = null;
   const roomDelivery: RoomDelivery = new RoomDelivery({ store: rooms, seat: (terminal) => roomSeat(terminal), home: homedir(), push: (terminal, text) => roomSay(terminal, text), poke: (terminal, text) => roomPoke(terminal, text), aside: (terminal, question) => roomAside(terminal, question),
-    settle: (terminal) => roomSettle(terminal), quietMentions: () => roomSettings.get().quietMentions });
+    settle: (terminal) => roomSettle(terminal), quietMentions: () => roomSettings.get().quietMentions, onLook: () => federationHost?.scheduleAll() });
   let roomAsk: Ask | null = null;
   // The new dispatch (api/dispatchDesk.ts): a session at the 调度台 room; it may start more sessions than an admin.
   let deskHasSession: ((harness: string, sessionId: string) => boolean) | null = null;
@@ -775,21 +778,6 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     }, 60_000).unref();
   }
   const terminalsTaken = { done: !terminals };
-  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
-  const api = createApp(apiDeps);
-  // What is pushed: this node's own card and notifications, as a paired phone's GET /live has them.
-  const pusher = new Pusher({
-    settings: pushSettings, targets: pushTargets, rooms, mac: () => nodesMade?.self().fingerprint ?? null,
-    snapshot: () => liveSnapshot(terminalHost ?? undefined, Date.now(), rooms, (t) => roomDelivery.turnByRoom(t), (t, room) => roomDelivery.workingFor(t, room), (t) => roomDelivery.turnRoomOf(t)),
-  });
-  pusher.start();
-  // The Kit's organizing tools ask this API itself, as this Mac's own screens would.
-  roomAsk = async (method, path, body) => {
-    const res = await api.request(path, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
-    return { status: res.status, body: await res.json().catch(() => null) };
-  };
-  // The dispatch, while it is on, is kept running (resumed when it ended).
-  if (terminalHost) dispatchDesk.watch();
   const remote = overrides.remote !== undefined ? overrides.remote : cfg.remote ? remoteRuntime({ home: cfg.home, port: cfg.remote.port, ...(cfg.remote.name ? { name: cfg.remote.name } : {}), gate: () => defaultGate() }) : null;
   // docs/mesh-v0.md: this node among the others. What it has is what its screens would show of it.
   const nodes = new Nodes({
@@ -804,11 +792,66 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     }),
   });
   nodesMade = nodes;
+  const fedTransport = dialerTransport(nodes.dialer);
+  const fedArbiter = new TerminalDeliveryArbiter();
+  const fedHost = new FederationHost({
+    store: rooms,
+    delivery: roomDelivery,
+    kit: roomKit,
+    book: nodes.book,
+    transport: fedTransport,
+    selfInfo: () => ({ name: nodes.self().name, fingerprint: nodes.self().fingerprint }),
+    protected: prot,
+    allowExternalAttachment: (filePath, caller) => {
+      const viewer = viewerFor(fileAccess, markRemote(undefined, caller));
+      if (viewer === "files-off") return false;
+      return readable(filePath, viewer).ok;
+    },
+    changed: () => { roomDelivery.look(); modelGate?.changed(); },
+  });
+  federationHost = fedHost;
+  const fedPeer = new FederationPeer({
+    home: cfg.home,
+    book: nodes.book,
+    transport: fedTransport,
+    arbiter: fedArbiter,
+    protected: prot,
+    terminalInfo: (id) => {
+      const t = terminalHost?.get(id);
+      if (!t) return null;
+      return { state: seatLive(t, roomDelivery.waiterState(id))?.state ?? "exited", sessionId: t.agentSessionId ?? null };
+    },
+    handoffToTerminal: async (id, text, mode) => {
+      if (!terminalHost) return false;
+      if (mode === "poke") return (await terminalHost.poke(id, text)).given;
+      return terminalHost.say(id, text);
+    },
+  });
+  const roomFedTick = setInterval(() => {
+    fedHost.scheduleAll();
+    for (const b of fedPeer.listBindings()) void fedPeer.pumpInbox(b.key);
+  }, 5_000);
+  roomFedTick.unref();
+  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
+  const api = createApp(apiDeps);
+  // What is pushed: this node's own card and notifications, as a paired phone's GET /live has them.
+  const pusher = new Pusher({
+    settings: pushSettings, targets: pushTargets, rooms, mac: () => nodesMade?.self().fingerprint ?? null,
+    snapshot: () => liveSnapshot(terminalHost ?? undefined, Date.now(), rooms, (t) => roomDelivery.turnByRoom(t), (t, room) => roomDelivery.workingFor(t, room), (t) => roomDelivery.turnRoomOf(t)),
+  });
+  pusher.start();
+  // The Kit's organizing tools ask this API itself, as this Mac's own screens would.
+  roomAsk = async (method, path, body) => {
+    const res = await api.request(path, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+  // The dispatch, while it is on, is kept running (resumed when it ended).
+  if (terminalHost) dispatchDesk.watch();
   const fileScopes = { get: (id: string) => scopeOf(cfg.home, id), set: (id: string, scope: Parameters<typeof setScope>[2]) => setScope(cfg.home, id, scope) };
   const app = mountNodes(mountRemoteAdmin(new Hono().route("/", api), { store: devices, remote, onRevoke: (id) => { nodes.inboundGone(id); pushTargets.forget(id); }, fileScopes }), { nodes, home: cfg.home });
   return { app, api, remote, nodes, devices, targets, clash, clashPhone, terminals: terminalHost, terminalsTaken, modelGate, leftovers, sessions: sessions ?? null, browser: browser?.host ?? null, setLocalPort: (port) => { localPort = port; }, deviceGone: (id) => pushTargets.forget(id),
     stopBrowser: async () => { await Promise.all([profileBrowsers?.stop(), browser?.shutdown()]); },
-    close: () => { clearInterval(roomLooks); clearInterval(roomEnds); modelGate?.stop(); dispatchDesk.close(); sessionTitles.flush(); nodes.close(); thumbnails.close(); leftovers?.stop(); terminalHost?.closeAll(); void profileBrowsers?.stop(); void exits.stop(); void browser?.shutdown(); pusher.stop(); devices.close(); pushTargets.close(); } };
+    close: () => { clearInterval(roomLooks); clearInterval(roomEnds); clearInterval(roomFedTick); fedHost.close(); modelGate?.stop(); dispatchDesk.close(); sessionTitles.flush(); nodes.close(); thumbnails.close(); leftovers?.stop(); terminalHost?.closeAll(); void profileBrowsers?.stop(); void exits.stop(); void browser?.shutdown(); pusher.stop(); devices.close(); pushTargets.close(); } };
 }
 
 /** The port a proxy's address names, or undefined. */

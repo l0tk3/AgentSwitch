@@ -132,6 +132,17 @@ export type Seat = {
   readonly lastActiveAt?: number;
   /** Optional per-seat idle cleanup timeout (ms): `null` pins off even in 调度台; `undefined` uses room default (#5556). */
   readonly idleTtlMs?: number | null;
+  /** Cross-node remote seat hosted on another paired node (#6064): `terminal` on this host is ALWAYS undefined so it
+   *  never collides with local terminals; `leaseEpoch` increments on every seat/revive/rebind to reject stale RPCs. */
+  readonly remote?: SeatRemote;
+};
+
+export type SeatRemote = {
+  readonly nodeId: string;
+  readonly nodeName: string;
+  readonly terminal: string;
+  readonly peerFingerprint: string;
+  readonly leaseEpoch: number;
 };
 
 export type SeatImported = { readonly node: string; readonly at: number; readonly avatar?: Avatar };
@@ -305,6 +316,10 @@ export type Room = {
   readonly seats: readonly Seat[];
   /** The last message's number; 0 before the first. */
   readonly lastSeq: number;
+  /** Monotonic content revision bumped on every post, delete, clear, notes/task/handoff update (#6064). Unlike
+   *  `lastSeq`, deleting or clearing messages always advances `contentRev` so remote mirrors and caches never serve
+   *  or resurrect deleted content. */
+  readonly contentRev?: number;
   /** The last one the user has seen. */
   readonly readSeq: number;
   /** Messages from one session to another, in a row with no word from the user, at which the user is told (§7). */
@@ -424,6 +439,7 @@ export class RoomStore {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, `handoff-${seat.handle}.md`);
     writeFileSync(file, `# Handover note of @${seat.handle}\n\nWritten ${stamp(this.now())}.\n\n${clean}\n`, { mode: 0o600 });
+    this.save({ ...room, contentRev: (room.contentRev ?? 0) + 1 });
     return file;
   }
 
@@ -694,6 +710,17 @@ export class RoomStore {
     const next: Avatar = { pixel: change.pixel === undefined ? was.pixel : change.pixel, classic: change.classic === undefined ? was.classic : change.classic };
     const session = seats.find((s) => s.session?.id)?.session?.id ?? null;
     for (const key of avatarKeys({ session, terminal })) this.db.putAvatar(key, JSON.stringify(next));
+    return next;
+  }
+
+  /** Sets the avatar for a remote seat keyed by its remote peer + terminal (#6064). */
+  setRemoteAvatar(seat: Seat & { readonly remote: SeatRemote }, change: { readonly pixel?: Avatar["pixel"]; readonly classic?: Avatar["classic"] }): Avatar {
+    const key = `r:${seat.remote.peerFingerprint}:${seat.remote.terminal}`;
+    let was: Avatar = { pixel: null, classic: null };
+    const raw = this.db.avatar(key);
+    if (raw) { try { was = JSON.parse(raw) as Avatar; } catch { /* torn */ } }
+    const next: Avatar = { pixel: change.pixel === undefined ? was.pixel : change.pixel, classic: change.classic === undefined ? was.classic : change.classic };
+    this.db.putAvatar(key, JSON.stringify(next));
     return next;
   }
 
@@ -973,10 +1000,102 @@ export class RoomStore {
 
   // ---- seats
 
+  /** Exposes the underlying SQLite room DB for atomic federation persistence (#6064). */
+  get federationDb(): RoomDb { return this.db; }
+
+  /** Runs `fn` inside a single synchronous SQLite transaction for room `id`, deferring `_room/` record writes until
+   *  commit and restoring the in-memory room snapshot on rollback (#6064). */
+  txRoom<T>(id: string, fn: () => T): T {
+    const before = this.all().get(id);
+    const outer = this.inTx;
+    this.inTx = true;
+    try {
+      const out = this.db.tx(fn);
+      if (!outer) {
+        this.inTx = false;
+        const queued = this.pendingRecords.splice(0);
+        for (const item of queued) this.writeRecord(item.room, item.said);
+      }
+      return out;
+    } catch (err) {
+      if (!outer) {
+        this.inTx = false;
+        this.pendingRecords.length = 0;
+        if (before) this.all().set(id, before);
+        else this.all().delete(id);
+      }
+      throw err;
+    }
+  }
+
+  /** Lists all active cross-node remote seats, optionally filtered to a single room (#6064). */
+  remoteSeats(id?: string): { readonly room: Room; readonly seat: Seat & { readonly remote: SeatRemote } }[] {
+    const rooms = id ? [this.get(id)] : this.list();
+    const out: { readonly room: Room; readonly seat: Seat & { readonly remote: SeatRemote } }[] = [];
+    for (const room of rooms) {
+      for (const seat of room.seats) {
+        if (seat.kind === "session" && seat.left === undefined && seat.remote) {
+          out.push({ room, seat: seat as Seat & { readonly remote: SeatRemote } });
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Seats a remote session hosted on another paired node (#6064). Strictly separate from local `seat()`: NEVER
+   *  matches `terminal === undefined` user seats, always keeps host `terminal: undefined`, and bumps `leaseEpoch` +
+   *  `member` on revive so stale late RPCs from prior leases are rejected with 410 Gone. */
+  seatRemote(id: string, o: { readonly nodeId: string; readonly nodeName: string; readonly peerFingerprint: string; readonly terminal: string; readonly was: SeatWas; readonly by?: string }): Seat & { readonly remote: SeatRemote } {
+    const room = this.get(id);
+    const old = room.seats.find((s) => s.kind === "session" && s.remote?.peerFingerprint === o.peerFingerprint && s.remote?.terminal === o.terminal);
+    if (old && old.left === undefined) throw new RoomError(409, `这个远端会话已经在房间里了（@${old.handle}）`);
+    if (room.seats.filter((s) => s.left === undefined).length >= MAX_SEATS) throw new RoomError(409, `一个房间最多 ${MAX_SEATS} 个成员`);
+    const now = this.now();
+    if (old) {
+      const { left: _left, idleTtlMs: _oldTtl, terminal: _t, ...rest } = old;
+      const nextEpoch = (old.remote?.leaseEpoch ?? 0) + 1;
+      const remote: SeatRemote = { nodeId: o.nodeId, nodeName: o.nodeName, terminal: o.terminal, peerFingerprint: o.peerFingerprint, leaseEpoch: nextEpoch };
+      const back: Seat & { readonly remote: SeatRemote } = {
+        ...rest,
+        member: newMember(),
+        joinedAt: now,
+        lastActiveAt: now,
+        addedBy: o.by ?? YOU,
+        was: o.was,
+        canAdd: false,
+        byAgent: false,
+        remote,
+      };
+      this.save({ ...room, seats: room.seats.map((s) => (s === old ? back : s)) });
+      return back;
+    }
+    const wanted = handleFrom(o.was.name, handleFrom(o.was.agent));
+    const handle = freeHandle(wanted, new Set([...room.seats.filter((s) => s.left === undefined).map((s) => s.handle), ...Object.keys(room.renames).filter((h) => !this.gone(room, room.renames[h]!))]));
+    this.freeName(id, handle);
+    const fresh = this.get(id);
+    const face = faceOf(handle, fresh.seats.flatMap((s) => (s.face && s.left === undefined ? [s.face] : [])));
+    const remote: SeatRemote = { nodeId: o.nodeId, nodeName: o.nodeName, terminal: o.terminal, peerFingerprint: o.peerFingerprint, leaseEpoch: 1 };
+    const seat: Seat & { readonly remote: SeatRemote } = {
+      member: newMember(),
+      handle,
+      kind: "session",
+      face,
+      joinedAt: now,
+      lastActiveAt: now,
+      addedBy: o.by ?? YOU,
+      canAdd: false,
+      byAgent: false,
+      was: o.was,
+      remote,
+    };
+    this.save({ ...fresh, seats: [...fresh.seats, seat] });
+    return seat;
+  }
+
   /** A session takes a seat. One that sat here before takes its old seat again, name and face as they were. */
   seat(id: string, o: { readonly terminal: string; readonly was: SeatWas; readonly by?: string; readonly canAdd?: boolean; readonly byAgent?: boolean; readonly starter?: string; readonly preexisting?: boolean; readonly idleTtlMs?: number | null }): Seat {
     const room = this.get(id);
-    const old = room.seats.find((s) => s.terminal === o.terminal);
+    const old = room.seats.find((s) => s.kind === "session" && !s.remote && s.terminal === o.terminal);
     if (old && old.left === undefined) throw new RoomError(409, `这个会话已经在房间里了（@${old.handle}）`);
     if (room.seats.filter((s) => s.left === undefined).length >= MAX_SEATS) throw new RoomError(409, `一个房间最多 ${MAX_SEATS} 个成员`);
     const existingDeskAdmin = room.desk ? room.seats.find((s) => s.kind === "session" && s.canAdd && s.left === undefined && s.terminal !== o.terminal) : undefined;
@@ -1059,13 +1178,17 @@ export class RoomStore {
     this.manager(room, by, seat);
     // What it was doing is free again, and it changes no files any more.
     const tasks = room.tasks.map((t) => (t.owner === seat.handle && t.state === "doing" ? (({ owner: _owner, ...rest }) => ({ ...rest, state: "todo" as const, updatedAt: this.now() }))(t) : t));
-    this.save({ ...room, seats: room.seats.map((s) => {
-      if (s !== seat) return s;
-      const { muted: _was, ...rest } = s;
-      return { ...rest, left: this.now() };
-    }), receipts: without(room.receipts, seat.handle), tasks, claims: room.claims.filter((c) => c.handle !== seat.handle),
-    // Its tab and its terminal leave the stage with it: they are not the room's to look at any more.
-    ...(room.stage ? { stage: room.stage.filter((s) => s.handle !== seat.handle) } : {}) });
+    const now = this.now();
+    this.txRoom(id, () => {
+      if (seat.remote) this.db.cancelFederationDeliveriesForSeat(id, seat.member, seat.remote.leaseEpoch, now);
+      this.save({ ...room, seats: room.seats.map((s) => {
+        if (s !== seat) return s;
+        const { muted: _was, ...rest } = s;
+        return { ...rest, left: now };
+      }), receipts: without(room.receipts, seat.handle), tasks, claims: room.claims.filter((c) => c.handle !== seat.handle),
+      // Its tab and its terminal leave the stage with it: they are not the room's to look at any more.
+      ...(room.stage ? { stage: room.stage.filter((s) => s.handle !== seat.handle) } : {}) });
+    });
   }
 
   /** Muted or unmuted by the user or an admin (`by`): it reads and works all the same, but may not post or write the
@@ -1689,7 +1812,7 @@ export class RoomStore {
     if (seat.muted) throw new RoomError(403, `@${seat.handle} is muted by @${seat.muted.by}: it can not write the notes until it is unmuted.`);
     const clean = text.replace(/\r\n?/g, "\n").trimEnd();
     if (clean.length > MAX_NOTES) throw new RoomError(400, `置顶笔记太长（最多 ${MAX_NOTES} 字）`);
-    return this.save({ ...room, notes: clean ? { text: clean, at: this.now(), by: seat.handle } : null });
+    return this.save({ ...room, contentRev: (room.contentRev ?? 0) + 1, notes: clean ? { text: clean, at: this.now(), by: seat.handle } : null });
   }
 
   post(id: string, o: { readonly from: string; readonly text: string; readonly to?: readonly string[]; readonly replyTo?: number; readonly files?: readonly string[]; readonly expects?: "none" | "answer"; readonly task?: number; readonly aside?: true; readonly topic?: number; readonly alsoRoom?: boolean; readonly relayed?: true; readonly quiet?: true; readonly nobody?: true; readonly noAutoYou?: true; readonly cid?: string }): Message {
@@ -1779,7 +1902,7 @@ export class RoomStore {
       ? room.seats.map((s) => (s.kind === "session" && s.left === undefined && touched.has(s.handle) ? { ...s, lastActiveAt: Math.max(s.lastActiveAt ?? s.joinedAt, message.at) } : s))
       : room.seats;
     const next = this.merged({
-      ...room, seats, lastSeq: message.seq,
+      ...room, seats, lastSeq: message.seq, contentRev: (room.contentRev ?? 0) + 1,
       // What the user says, the user has seen.
       readSeq: from.kind === "user" ? message.seq : room.readSeq,
       receipts: waiting.length ? { ...room.receipts, [message.seq]: Object.fromEntries(waiting.map((h) => [h, "sent" as Receipt])) } : room.receipts,
@@ -1799,7 +1922,8 @@ export class RoomStore {
     // Once (review #2513): the record's files with this message's line — added to the log, or the log written whole
     // where it is not there. Written first without it as well, a log not there was written with it and then had it
     // added again.
-    this.writeRecord(next, message);
+    if (this.inTx) this.pendingRecords.push({ room: next, said: message });
+    else this.writeRecord(next, message);
     return message;
   }
 
@@ -1947,8 +2071,23 @@ export class RoomStore {
     }
     const all = (of: "reached" | "withdrawn"): string[] => [...new Set(Object.values(each).flatMap((e) => e[of]))];
     if (deleted.length) {
-      const next = this.merged({ ...room, receipts });
-      this.db.tx(() => { for (const m of deleted) this.db.add(id, m, JSON.stringify(m)); this.db.putRoom(id, JSON.stringify(next)); });
+      const nextRev = (room.contentRev ?? 0) + 1;
+      const deletedSet = new Set(deleted.map((m) => m.seq));
+      const next = this.merged({ ...room, receipts, contentRev: nextRev });
+      const now = this.now();
+      this.db.tx(() => {
+        for (const m of deleted) this.db.add(id, m, JSON.stringify(m));
+        this.db.putRoom(id, JSON.stringify(next));
+        this.db.redactFederationReads(id, nextRev);
+        for (const d of this.db.activeFederationDeliveriesForRoom(id)) {
+          try {
+            const dSeqs = JSON.parse(d.seqs_json) as number[];
+            if (Array.isArray(dSeqs) && dSeqs.some((s) => deletedSet.has(s))) {
+              this.db.setFederationDeliveryPhase(d.delivery_id, "cancelled", now);
+            }
+          } catch { /* malformed seqs */ }
+        }
+      });
       this.all().set(id, next);
       this.rewriteLog(next);
     }
@@ -1962,13 +2101,22 @@ export class RoomStore {
     const room = this.get(id);
     if (!room.lastSeq || room.cleared?.seq === room.lastSeq) return room;
     const sent = [...(room.cleared?.sent ?? []), ...this.db.sentByYou(id, CLEARED_SENT)].slice(-CLEARED_SENT);
+    const nextRev = (room.contentRev ?? 0) + 1;
+    const now = this.now();
     const next: Room = {
-      ...room, cleared: { at: this.now(), seq: room.lastSeq, ...(sent.length ? { sent } : {}) },
+      ...room, contentRev: nextRev, cleared: { at: now, seq: room.lastSeq, ...(sent.length ? { sent } : {}) },
       readSeq: room.lastSeq, roundsFrom: room.lastSeq, readsFrom: room.lastSeq, reads: {}, receipts: {}, topics: {},
       tasks: room.tasks.map(({ topic: _topic, ...t }) => t),
     };
     // Together: a room left with receipts of messages that are gone, or the other way about, is neither.
-    this.db.tx(() => { this.db.clearMessages(id); this.db.putRoom(id, JSON.stringify(next)); });
+    this.db.tx(() => {
+      this.db.clearMessages(id);
+      this.db.putRoom(id, JSON.stringify(next));
+      this.db.redactFederationReads(id, nextRev);
+      for (const d of this.db.activeFederationDeliveriesForRoom(id)) {
+        this.db.setFederationDeliveryPhase(d.delivery_id, "cancelled", now);
+      }
+    });
     this.all().set(id, next);
     this.rewriteLog(next);
     this.topicsFor(id);
@@ -2204,6 +2352,8 @@ export class RoomStore {
   // ---- the room's record, in its shared folder
 
   private readonly recorded = new Map<string, string>();
+  private inTx = false;
+  private readonly pendingRecords: { readonly room: Room; readonly said?: Message }[] = [];
 
   /** The room as files in its shared folder, `_room/` (user, 2026-11-23: a session that takes the work over must be
    *  able to at any time): what was said, the tasks, the pinned notes, who sits here — kept as they change, read
@@ -2263,7 +2413,8 @@ export class RoomStore {
     const room = this.merged(given);
     this.all().set(room.id, room);
     this.db.putRoom(room.id, JSON.stringify(room));
-    this.writeRecord(room);
+    if (this.inTx) this.pendingRecords.push({ room });
+    else this.writeRecord(room);
     return room;
   }
 
@@ -2327,16 +2478,21 @@ function seatFrom(v: unknown): Seat | null {
     ? { at: r.at, why: r.why, seq: r.seq, record: r.record, line: r.line, marked: r.marked === true, ...(str(r.agent) ? { agent: r.agent } : {}) } as SeatRewound : undefined;
   const i = o.imported as Record<string, unknown> | undefined;
   const imported = i && str(i.node) && num(i.at) ? { node: i.node, at: i.at, ...(avatarFrom(i.avatar) ? { avatar: avatarFrom(i.avatar)! } : {}) } : undefined;
+  const rm = o.remote as Record<string, unknown> | undefined;
+  const remote: SeatRemote | undefined = rm && str(rm.nodeId) && str(rm.nodeName) && str(rm.terminal) && str(rm.peerFingerprint) && num(rm.leaseEpoch) && rm.leaseEpoch >= 1
+    ? { nodeId: rm.nodeId, nodeName: rm.nodeName, terminal: rm.terminal, peerFingerprint: rm.peerFingerprint, leaseEpoch: Math.floor(rm.leaseEpoch) }
+    : undefined;
   return {
     member: str(o.member) && o.member ? o.member : newMember(),
-    handle: o.handle, kind: o.kind, ...(str(o.terminal) ? { terminal: o.terminal } : {}), face, joinedAt: o.joinedAt,
-    addedBy: str(o.addedBy) ? o.addedBy : YOU, canAdd: o.canAdd === true, byAgent: o.byAgent === true,
+    handle: o.handle, kind: o.kind, ...(!remote && str(o.terminal) ? { terminal: o.terminal } : {}), face, joinedAt: o.joinedAt,
+    addedBy: str(o.addedBy) ? o.addedBy : YOU, canAdd: remote ? false : o.canAdd === true, byAgent: o.byAgent === true,
     ...(num(o.left) ? { left: o.left } : {}), ...(was ? { was } : {}), ...(str(o.starter) ? { starter: o.starter } : {}),
     ...(o.preexisting === true ? { preexisting: true as const } : {}),
     ...(muted ? { muted } : {}), ...(session ? { session } : {}), ...(rewound ? { rewound } : {}), ...(imported ? { imported } : {}),
     ...(o.quietSeen === true ? { quietSeen: true as const } : {}),
     ...(num(o.lastActiveAt) ? { lastActiveAt: o.lastActiveAt } : {}),
     ...(o.idleTtlMs === null ? { idleTtlMs: null } : num(o.idleTtlMs) ? { idleTtlMs: o.idleTtlMs } : {}),
+    ...(remote ? { remote } : {}),
   };
 }
 
@@ -2393,7 +2549,7 @@ export function roomFrom(v: unknown): Room | null {
   return {
     ...(stage.length ? { stage } : {}),
     id: o.id, name: o.name, topic: str(o.topic) ? o.topic : "", createdAt: num(o.createdAt) ? o.createdAt : 0, createdBy: str(o.createdBy) ? o.createdBy : YOU,
-    paused: o.paused === true, ...(typeof o.quiet === "boolean" ? { quiet: o.quiet } : {}), ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), ...(num(o.pinnedAt) ? { pinnedAt: o.pinnedAt } : {}), ...(num(o.endsAt) && o.desk !== true ? { endsAt: o.endsAt, ...(o.endsTold === true ? { endsTold: true as const } : {}) } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, readSeq: num(o.readSeq) ? o.readSeq : 0,
+    paused: o.paused === true, ...(typeof o.quiet === "boolean" ? { quiet: o.quiet } : {}), ...(o.desk === true ? { desk: true as const } : {}), ...(o.byDesk === true ? { byDesk: true as const } : {}), ...(num(o.pinnedAt) ? { pinnedAt: o.pinnedAt } : {}), ...(num(o.endsAt) && o.desk !== true ? { endsAt: o.endsAt, ...(o.endsTold === true ? { endsTold: true as const } : {}) } : {}), seats, lastSeq: num(o.lastSeq) ? o.lastSeq : 0, ...(num(o.contentRev) ? { contentRev: o.contentRev } : {}), readSeq: num(o.readSeq) ? o.readSeq : 0,
     roundsLimit: num(o.roundsLimit) ? o.roundsLimit : ROUNDS_LIMIT, roundsFrom: num(o.roundsFrom) ? o.roundsFrom : 0, receipts,
     notes: n && str(n.text) && num(n.at) ? { text: n.text, at: n.at, by: str(n.by) ? n.by : YOU } : null,
     tasks, lastTask: Math.max(num(o.lastTask) ? o.lastTask : 0, ...tasks.map((t) => t.n)), claims, stats, taskStats: statsFrom(o.taskStats), readsFrom: num(o.readsFrom) ? o.readsFrom : (num(o.lastSeq) ? o.lastSeq : 0), reads: Object.fromEntries(Object.entries((o.reads ?? {}) as Record<string, unknown>).filter(([seq, v]) => /^\d+$/.test(seq) && Array.isArray(v)).map(([seq, v]) => [seq, (v as unknown[]).filter(str)])), renames: Object.fromEntries(Object.entries((o.renames ?? {}) as Record<string, unknown>).filter((e): e is [string, string] => str(e[1]))),

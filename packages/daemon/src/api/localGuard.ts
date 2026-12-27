@@ -27,6 +27,8 @@ const JSON_TYPE = "application/json";
 const UPLOAD = { method: "POST", path: /^(?:\/nodes\/[^/]+)?\/uploads$/, type: "multipart/form-data" } as const;
 /** A file sent into a folder (docs/files-v0.md §12.8), as its bytes; here or on another node. */
 const FILE_IN = { method: "PUT", path: /^(?:\/nodes\/[^/]+)?(?:\/rooms\/[^/]+)?\/files\/content$/, type: "application/octet-stream" } as const;
+/** Cross-node room federation attachment upload (#6064). */
+const FED_UPLOAD = { method: "PUT", path: /^\/rooms\/federation\/[^/]+\/upload$/, type: "application/octet-stream" } as const;
 
 const mediaType = (value: string | undefined): string => (value ?? "").split(";")[0]!.trim().toLowerCase();
 
@@ -41,7 +43,7 @@ export function localRefusal(req: LocalRequest, port: number | undefined): Local
   }
   if (STATE_CHANGING.has(req.method.toUpperCase()) && req.hasBody) {
     const type = mediaType(req.contentType);
-    const upload = [UPLOAD, FILE_IN].some((u) => req.method.toUpperCase() === u.method && u.path.test(req.path) && type === u.type);
+    const upload = [UPLOAD, FILE_IN, FED_UPLOAD].some((u) => req.method.toUpperCase() === u.method && u.path.test(req.path) && type === u.type);
     if (type !== JSON_TYPE && !upload) return { status: 415, error: `request body must be ${JSON_TYPE}` };
   }
   return null;
