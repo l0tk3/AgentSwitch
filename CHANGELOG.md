@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.1
+
+- **Legacy Paired Nodes Compatibility**: Fixes `403: unpaired_host` when inviting sessions from nodes paired before `devices.role` was introduced (`role === NULL`), aligning room federation peer authentication with `fromNode(caller)` while keeping strict rejection of phones and non-mutual pairings, and clarifies the error message when a peer is genuinely unpaired.
+
 ## v1.7.0
 
 - **Cross-Node Room Sessions**: Invite active agent sessions from mutually paired peer nodes into a Chat Room on the host node over TLS-pinned mutual authentication, with isolated per-host/per-room mirror storage (`remote-rooms/<hostNodeId>/<roomId>/`), on-demand SHA-256 incremental sync, and automatic reference-counted cleanup on leave or room dissolve.
