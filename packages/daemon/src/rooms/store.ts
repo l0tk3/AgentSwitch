@@ -1408,7 +1408,11 @@ export class RoomStore {
     for (const [seq, of] of Object.entries(room.receipts)) {
       receipts[seq] = of[seat.handle] === "delivered" || of[seat.handle] === "ended" ? { ...of, [seat.handle]: "sent" } : of;
     }
-    const nextStage = room.stage?.map((st) => (st.kind === "terminal" && st.handle === seat.handle && st.terminal === prevTerminal ? { ...st, terminal: o.terminal } : st));
+    // Update terminal stage items to the new terminal; drop old browser tab stage items since switching profiles
+    // closes the previous profile's browser context (#6229).
+    const nextStage = room.stage
+      ?.filter((st) => !(st.kind === "tab" && st.handle === seat.handle && st.terminal === prevTerminal))
+      .map((st) => (st.kind === "terminal" && st.handle === seat.handle && st.terminal === prevTerminal ? { ...st, terminal: o.terminal } : st));
     this.txRoom(id, () => {
       this.db.cancelFederationDeliveriesForSeat(id, seat.member, prevLeaseEpoch, now);
       this.save({

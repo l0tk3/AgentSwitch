@@ -379,8 +379,9 @@ export class FederationHost {
   }
 
   /** Rebinds an active remote seat (and any sibling remote seats on Host A sharing the same peer+terminal) to a new
-   *  terminal after `Continue As` switches profiles on the peer, bumping `leaseEpoch` and re-binding on Peer B (#6229). */
-  async rebindRemoteSeat(roomId: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas }): Promise<Seat & { readonly remote: SeatRemote }> {
+   *  terminal after `Continue As` switches profiles on the peer, bumping `leaseEpoch`, re-binding on Peer B, and
+   *  refreshing live `card` metadata across all rebound rooms (#6229). */
+  async rebindRemoteSeat(roomId: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas; readonly cardPatch?: Partial<SeatCard> }): Promise<Seat & { readonly remote: SeatRemote }> {
     const { seat: orig, peer } = this.peerForRemoteSeat(roomId, handle);
     const prevTerminal = orig.remote.terminal;
     const targets: { readonly roomId: string; readonly handle: string }[] = [{ roomId, handle: orig.handle }];
@@ -424,8 +425,9 @@ export class FederationHost {
           this.noteRemoteState(peer, bound.seat.member, bound.seat.remote.leaseEpoch, "idle", undefined, bindHbSeq || undefined);
         }
       } catch {
-        // Peer B reconcile will converge if transient network hiccup occurs; new terminal is already live on Peer B.
+        // Peer B `reconcileWithHost` upgrades in-place when `hit.leaseEpoch > b.leaseEpoch` and `hit.terminal` is alive (#6229).
       }
+      if (o.cardPatch) this.patchRemoteCard(target.roomId, bound.seat, o.cardPatch);
       this.o.changed?.(target.roomId);
     }
     return primary!;
@@ -1595,7 +1597,9 @@ export class FederationPeer {
       ...(info.failed !== undefined ? { failed: elsewhere ? null : info.failed } : {}),
       ...(info.retrying !== undefined ? { retrying: elsewhere ? null : info.retrying } : {}),
       ...(info.asks !== undefined ? { asks: elsewhere ? null : info.asks } : {}),
-      ...(info.sayBlocked !== undefined ? { sayBlocked: elsewhere ? null : info.sayBlocked } : {}),
+      // While idle, `sayBlocked` (e.g. unsent draft or `/model` picker) blocks delivery from every room; only suppress
+      // waiting-state `sayBlocked` (e.g. agyRating) when `elsewhere === true` (#6229).
+      ...(info.sayBlocked !== undefined ? { sayBlocked: elsewhere && info.state !== "idle" ? null : info.sayBlocked } : {}),
       ...(info.card !== undefined ? { card: info.card } : {}),
     };
   }
@@ -2228,11 +2232,14 @@ export class FederationPeer {
     if (res.status !== 200 || res.body.ok !== true || !Array.isArray(res.body.bindings)) {
       throw new Error(`reconcile failed (${res.status})`);
     }
-    const auth = new Map<string, { leaseEpoch: number; contentRev: number; deleteRev: number; clearedSeq: number }>();
+    const auth = new Map<string, { leaseEpoch: number; terminal: string; handle: string; roomName: string; contentRev: number; deleteRev: number; clearedSeq: number }>();
     for (const raw of res.body.bindings as Record<string, unknown>[]) {
       if (typeof raw?.roomId === "string" && typeof raw?.member === "string" && typeof raw?.leaseEpoch === "number") {
         auth.set(this.bindingKey(hostPeer.fingerprint, raw.roomId, raw.member), {
           leaseEpoch: raw.leaseEpoch,
+          terminal: typeof raw.terminal === "string" ? raw.terminal : "",
+          handle: typeof raw.handle === "string" ? raw.handle : "",
+          roomName: typeof raw.roomName === "string" ? raw.roomName : "",
           contentRev: typeof raw.contentRev === "number" ? raw.contentRev : 0,
           deleteRev: typeof raw.deleteRev === "number" ? raw.deleteRev : 0,
           clearedSeq: typeof raw.clearedSeq === "number" ? raw.clearedSeq : 0,
@@ -2246,6 +2253,36 @@ export class FederationPeer {
       // Skip bindings created or upgraded to a newer epoch while `/reconcile` was in flight (#6080)!
       if (!b || b.leaseEpoch !== seenEpoch) continue;
       const hit = auth.get(b.key);
+      if (hit && hit.leaseEpoch > b.leaseEpoch && hit.terminal && !this.isRevoked(b.hostFingerprint, b.roomId, b.member, hit.terminal, hit.leaseEpoch)) {
+        // Authoritative epoch upgrade (e.g. `Continue As` rebound on Host A while `/bind` dropped transiently; #6229):
+        // if the new terminal is alive on this peer, upgrade in-place instead of unbinding!
+        const tInfo = this.o.terminalInfo(hit.terminal);
+        if (tInfo && tInfo.state !== "exited" && tInfo.state !== "signed_out") {
+          this.recordRevoked(b.hostFingerprint, b.roomId, b.member, b.terminal, b.leaseEpoch);
+          try { rmSync(this.inboxFile(b.key, b.leaseEpoch), { force: true }); } catch { /* absent */ }
+          const beforeTe = this.pendingTurnEnds.length;
+          this.pendingTurnEnds = this.pendingTurnEnds.filter((t) => !(t.bindingKey === b.key && t.leaseEpoch <= b.leaseEpoch));
+          if (this.pendingTurnEnds.length !== beforeTe) this.saveTurnEnds();
+          const beforePr = this.pendingReads.length;
+          this.pendingReads = this.pendingReads.filter((pr) => !(pr.bindingKey === b.key && pr.leaseEpoch <= b.leaseEpoch));
+          if (this.pendingReads.length !== beforePr) this.savePendingReads();
+          const { sessionId: _oldSid, ...baseB } = b;
+          const upgraded: RemoteBinding = {
+            ...baseB,
+            roomName: hit.roomName || b.roomName,
+            handle: hit.handle || b.handle,
+            leaseEpoch: hit.leaseEpoch,
+            terminal: hit.terminal,
+            ...(tInfo.sessionId ? { sessionId: tInfo.sessionId } : {}),
+            lastLeaseVerifiedAt: now,
+            contentRev: Math.max(b.contentRev, hit.contentRev),
+            deleteRev: Math.max(b.deleteRev ?? 0, hit.deleteRev),
+          };
+          this.bindings.set(b.key, upgraded);
+          if (hit.clearedSeq > upgraded.clearedSeq) this.advanceClearedSeq(upgraded, hit.clearedSeq);
+          continue;
+        }
+      }
       if (!hit || hit.leaseEpoch !== b.leaseEpoch) {
         this.unbindLocal(b.hostFingerprint, b.hostNodeId, b.roomId, b.member, b.leaseEpoch);
         pruned++;

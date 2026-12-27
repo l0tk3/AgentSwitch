@@ -184,7 +184,9 @@ export function seatView(seat: Seat, host: TerminalHost | undefined, kit?: (term
       ? { ...live.card, node: seat.remote.nodeName }
       : (was ? { ...was, mode: null, node: seat.remote.nodeName } : null);
     const asks = !elsewhere && state !== "exited" && state !== "offline" ? (live?.asks ?? null) : null;
-    const sayBlocked = !elsewhere && (state === "idle" || state === "waiting") ? (live?.sayBlocked ?? null) : null;
+    // While idle, `sayBlocked` (unsent draft, `/model` picker, waiter reconnecting) blocks every room; only suppress
+    // waiting-state `sayBlocked` when `elsewhere === true` (#6229).
+    const sayBlocked = state === "idle" ? (live?.sayBlocked ?? null) : (!elsewhere && state === "waiting" ? (live?.sayBlocked ?? null) : null);
     const compacting = !elsewhere && state === "busy" && live?.compacting === true;
     const failed = !elsewhere && state !== "busy" && state !== "exited" && state !== "offline" ? (live?.failed ?? null) : null;
     const retrying = !elsewhere && state !== "exited" && state !== "offline" ? (live?.retrying ?? null) : null;
@@ -281,6 +283,10 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     const localElsewhere = seat.kind === "session" && !!seat.terminal && !!deps.roomDelivery && !deps.roomDelivery.workingFor(seat.terminal, room.id);
     const cleaned = localElsewhere
       ? (() => {
+        // Keep `sayBlocked` while `idle` (unsent draft / `/model` picker blocks every room); only suppress while `waiting` (#6229).
+        if (raw.state === "idle") {
+          return { ...raw, asks: null, compacting: false, failed: null, retrying: null, elsewhere: true as const };
+        }
         const { sayBlocked: _sb, ...rest } = raw;
         return { ...rest, asks: null, compacting: false, failed: null, retrying: null, elsewhere: true as const };
       })()
@@ -1247,7 +1253,8 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const agentSessionId = typeof info?.agentSessionId === "string" ? info.agentSessionId : "";
       if (!harness || !cwd || !agentSessionId) throw new RoomError(409, "这个远端会话还没有记录对话 ID，暂时无法切换配置");
       const title = typeof info?.name === "string" ? info.name : undefined;
-      const mode = body.data.mode ?? (typeof info?.modeNow === "string" ? info.modeNow : (typeof info?.mode === "string" ? info.mode : undefined));
+      // Omit `mode` unless explicitly provided so `/terminals/resume` inherits via `goesOnWith(switchFrom)` instead of
+      // rejecting raw agent-specific `modeNow` strings like `"default"`/`"acceptEdits"` against `PERMISSION_MODES` (#6229).
       const payload: Record<string, unknown> = {
         harness,
         cwd,
@@ -1256,7 +1263,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         switchFrom: seat.remote.terminal,
         allowContextTransfer: body.data.allowContextTransfer ?? true,
         ...(title ? { title } : {}),
-        ...(mode ? { mode } : {}),
+        ...(body.data.mode ? { mode: body.data.mode } : {}),
         ...(body.data.model ? { model: body.data.model } : {}),
         ...(body.data.effort ? { effort: body.data.effort } : {}),
       };
@@ -1274,16 +1281,16 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         profile: prof && typeof prof.name === "string" ? prof.name : null,
         ...(prof && typeof prof.color === "string" ? { color: prof.color } : {}),
       };
-      const updated = newId !== seat.remote.terminal
-        ? await fed.host.rebindRemoteSeat(id, seat.handle, { terminal: newId, was: newWas })
-        : seat;
-      fed.host.patchRemoteCard(id, updated, {
+      const cardPatch: Partial<SeatCard> = {
         ...newWas,
         mode: typeof newTerm?.modeNow === "string" ? newTerm.modeNow : (typeof newTerm?.mode === "string" ? newTerm.mode : null),
         ...(typeof newTerm?.effort === "string" ? { effort: newTerm.effort } : {}),
         ...(prof && typeof prof.id === "string" ? { profileId: prof.id } : {}),
         ...(newTerm?.sets === true ? { sets: true } : {}),
-      });
+      };
+      const updated = newId !== seat.remote.terminal
+        ? await fed.host.rebindRemoteSeat(id, seat.handle, { terminal: newId, was: newWas, cardPatch })
+        : (fed.host.patchRemoteCard(id, seat, cardPatch), seat);
       return c.json({ seat: seatView(updated, host(), hasKit, undefined, 0, "none", fed.host), terminal: newTerm }, rRes.status as 201);
     } catch (err) { return refused(c, err); }
   });

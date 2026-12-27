@@ -2063,6 +2063,7 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       asks?: { title: string; options: string[]; selected: number; trust: boolean } | null;
       compacting?: boolean;
       failed?: { at: number; line: string; session: string | null } | null;
+      sayBlocked?: string | null;
       card?: { agent: string; name: string; cwd: string; model: string | null; profile: string | null; mode: string | null; node: null; effort?: string; profileId?: string; sets?: boolean };
     } = {
       state: "idle",
@@ -2074,17 +2075,21 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       book: m.b.book,
       transport: m.transportB,
       arbiter: new TerminalDeliveryArbiter(),
-      terminalInfo: (tid) => (tid === "one" || tid === "two" ? bTermState : null),
+      terminalInfo: (tid) => (tid === "one" || tid === "two" || tid === "three" ? bTermState : null),
       activeOwnerOf: (tid) => m.b.delivery.turnOwnerOf(tid),
       onHandoff: (tid, bindingKey) => m.b.delivery.markRemoteTurn(tid, bindingKey),
-      terminalScreen: (tid) => (tid === "one" || tid === "two" ? { rows: [`screen:${tid}`, "ready >"], cols: 80, status: bTermState.state === "busy" ? "working" : bTermState.state } : null),
-      terminalBrowser: (tid) => (tid === "one" || tid === "two" ? { browser: "claude-code.p2", tabs: [{ id: "tab-9", title: "Preview App", url: "http://localhost:3000" }] } : null),
+      terminalScreen: (tid) => (tid === "one" || tid === "two" || tid === "three" ? { rows: [`screen:${tid}`, "ready >"], cols: 80, status: bTermState.state === "busy" ? "working" : bTermState.state } : null),
+      terminalBrowser: (tid) => (tid === "one" || tid === "two" || tid === "three" ? { browser: "claude-code.p2", tabs: [{ id: "tab-9", title: "Preview App", url: "http://localhost:3000" }] } : null),
       handoffToTerminal: async () => true,
     });
     // Point transportA to peerB2 for federation endpoints
     const origAJson = m.transportA.json;
+    let dropBind = false;
     m.transportA.json = async (peer, method, path, body, timeoutMs) => {
-      if (path === "/rooms/federation/bind") return peerB2.handleBind(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
+      if (path === "/rooms/federation/bind") {
+        if (dropBind) throw new Error("transient_bind_network_drop");
+        return peerB2.handleBind(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
+      }
       if (path === "/rooms/federation/unbind") return peerB2.handleUnbind(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
       if (path === "/rooms/federation/deliver") return peerB2.handleDeliver(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
       return origAJson(peer, method, path, body, timeoutMs);
@@ -2104,7 +2109,10 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       json: async (_target: unknown, method: string, path: string, opts?: { json?: unknown }) => {
         callsOnB.push({ method, path, json: opts?.json });
         if (method === "GET" && path === "/terminals/one") {
-          return { status: 200, body: { terminal: { id: "one", harness: "claude-code", cwd: m.b.home, workdir: m.b.home, name: "worker", agentSessionId: "sess-b1", mode: "default", modeNow: "default", model: currentRemoteModel, modelNow: currentRemoteModel, effort: currentRemoteEffort, sets: true, profile: { id: "default", name: "Default" }, status: "idle" } } };
+          return { status: 200, body: { terminal: { id: "one", harness: "claude-code", cwd: m.b.home, workdir: m.b.home, name: "worker", agentSessionId: "sess-b1", mode: "manual", modeNow: "acceptEdits", model: currentRemoteModel, modelNow: currentRemoteModel, effort: currentRemoteEffort, sets: true, profile: { id: "default", name: "Default" }, status: "idle" } } };
+        }
+        if (method === "GET" && path === "/terminals/two") {
+          return { status: 200, body: { terminal: { id: "two", harness: "claude-code", cwd: m.b.home, workdir: m.b.home, name: "worker", agentSessionId: "sess-b2", mode: "manual", modeNow: "default", model: "claude-opus-4-7", modelNow: "claude-opus-4-7", effort: "high", sets: true, profile: { id: "p2prof", name: "Work" }, status: "idle" } } };
         }
         if (method === "GET" && path === "/terminals") {
           return { status: 200, body: { terminals: [{ id: "one", harness: "claude-code", model: currentRemoteModel, effort: currentRemoteEffort, sets: true }], models: { "claude-code": [{ id: "claude-opus-4-7", name: "Opus 4.7" }] }, defaults: {}, efforts: { "claude-code": ["low", "medium", "high"] }, effortDefaults: {}, daybreak: {}, profileModels: {} } };
@@ -2114,7 +2122,13 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
         if (method === "POST" && path === "/terminals/one/effort") { currentRemoteEffort = String((opts?.json as { effort?: string })?.effort ?? currentRemoteEffort); return { status: 200, body: { ok: true } }; }
         if (method === "GET" && path === "/profiles") return { status: 200, body: { profiles: { "claude-code": { current: "default", profiles: [{ id: "default", name: "Default" }, { id: "p2prof", name: "Work" }] } } } };
         if (method === "POST" && path === "/terminals/resume") {
-          return { status: 201, body: { terminal: { id: "two", harness: "claude-code", cwd: m.b.home, workdir: m.b.home, name: "worker", agentSessionId: "sess-b2", mode: "default", modeNow: "default", model: "claude-opus-4-7", modelNow: "claude-opus-4-7", effort: "high", sets: true, profile: { id: "p2prof", name: "Work", color: "blue" }, status: "idle" } } };
+          const payload = (opts?.json ?? {}) as Record<string, unknown>;
+          // Enforce real `ResumeTerminal` schema rule on `mode`: only `manual | auto | bypass` or omitted (#6229)!
+          if (payload.mode !== undefined && payload.mode !== "manual" && payload.mode !== "auto" && payload.mode !== "bypass") {
+            return { status: 400, body: { error: `invalid mode: ${String(payload.mode)}` } };
+          }
+          const nextId = payload.switchFrom === "two" ? "three" : "two";
+          return { status: 201, body: { terminal: { id: nextId, harness: "claude-code", cwd: m.b.home, workdir: m.b.home, name: "worker", agentSessionId: `sess-b-${nextId}`, mode: "manual", modeNow: "default", model: "claude-opus-4-7", modelNow: "claude-opus-4-7", effort: "high", sets: true, profile: { id: String(payload.profile ?? "p2prof"), name: "Work", color: "blue" }, status: "idle" } } };
         }
         if (method === "GET" && path.startsWith("/rooms/federation/terminal-screen?")) {
           const u = new URL(`http://x${path}`);
@@ -2177,6 +2191,16 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     expect(seatL2.elsewhere).toBeUndefined();
     expect(seatL2.asks).toMatchObject({ title: "Allow tool?" });
 
+    // Local idle `sayBlocked` (e.g. unsent draft) MUST be preserved even when `elsewhere=true` (#6229)!
+    localTerm.status = "idle";
+    localTerm.choices = null as never;
+    localTerm.sayBlocked = "输入框里有未发送的内容";
+    const viewL1Idle = (await (await appA.request(`/rooms/${rLocal1.id}`)).json()) as { seats: Record<string, unknown>[] };
+    expect(viewL1Idle.seats.find((s) => s.handle === "localw")?.sayBlocked).toBe("输入框里有未发送的内容");
+    localTerm.status = "waiting";
+    localTerm.choices = { title: "Allow tool?", options: [{ label: "Yes" }, { label: "No" }], selected: 0, own: false };
+    localTerm.sayBlocked = "waiting for approval";
+
     // 2. Deliver message in Fed-1 -> Peer B hands off -> markRemoteTurn sets B-Local workingFor=false, immediate handed marks Fed-1 busy & Fed-2 elsewhere=true!
     m.a.store.post(rFed1.id, { from: "you", text: "@worker run check" });
     await m.hostA.deliverSeatOnce(rFed1.id, sFed1.member, sFed1.remote.leaseEpoch);
@@ -2193,10 +2217,11 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     expect(m.hostA.remoteLive(sFed1).elsewhere).toBe(false);
     expect(m.hostA.remoteLive(sFed2).elsewhere).toBe(true);
 
-    // 3. Peer B enters `waiting` with `asks` during Fed-1's turn and reconciles -> ONLY Fed-1 shows waiting/asks/attention (with nodeId), Fed-2 stays elsewhere=true & asks=null!
+    // 3. Peer B enters `waiting` with `asks` & `sayBlocked` during Fed-1's turn and reconciles -> ONLY Fed-1 shows waiting/asks/sayBlocked/attention (with nodeId), Fed-2 stays elsewhere=true & asks=null & sayBlocked=undefined!
     bTermState = {
       ...bTermState,
       state: "waiting",
+      sayBlocked: "waiting for rating",
       asks: { title: "Trust remote folder?", options: ["Yes, proceed", "No"], selected: 0, trust: true },
     };
     expect(peerB2.hasActiveBindings()).toBe(true);
@@ -2208,12 +2233,21 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     const seatF1 = viewF1.seats.find((s) => s.handle === "worker")!;
     expect(seatF1.nodeId).toBe(m.pair.peerBOnA.id);
     expect(seatF1.elsewhere).toBeUndefined();
+    expect(seatF1.sayBlocked).toBe("waiting for rating");
     expect(seatF1.asks).toMatchObject({ title: "Trust remote folder?", trust: true });
     expect(seatF1.card).toMatchObject({ sets: true, effort: "medium", profileId: "default", node: m.pair.peerBOnA.name });
     const viewF2 = (await (await appA.request(`/rooms/${rFed2.id}`)).json()) as { seats: Record<string, unknown>[] };
     const seatF2 = viewF2.seats.find((s) => s.handle === "worker")!;
     expect(seatF2.elsewhere).toBe(true);
     expect(seatF2.asks).toBeNull();
+    expect(seatF2.sayBlocked).toBeUndefined();
+
+    // Remote idle `sayBlocked` MUST be preserved on BOTH Fed-1 and Fed-2 even while Fed-2 has `elsewhere=true` (#6229)!
+    bTermState = { ...bTermState, state: "idle", asks: null, sayBlocked: "输入框里有未发送的内容" };
+    await peerB2.reconcileWithHost(m.pair.peerAOnB);
+    const viewF2Idle = (await (await appA.request(`/rooms/${rFed2.id}`)).json()) as { seats: Record<string, unknown>[] };
+    expect(viewF2Idle.seats.find((s) => s.handle === "worker")?.sayBlocked).toBe("输入框里有未发送的内容");
+    bTermState = { ...bTermState, sayBlocked: null };
 
     // 4. Proxy routes: terminal, record (200 + 304 ETag), retry, models, model, effort, profiles
     expect((await appA.request(`/rooms/${rFed1.id}/seats/worker/terminal`)).status).toBe(200);
@@ -2247,21 +2281,52 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     expect(streamRes.status).toBe(200);
     expect(await streamRes.text()).toContain("event: frame");
 
-    // 6. Continue As atomically rebinds BOTH Fed-1 AND sibling Fed-2 from terminal "one" -> "two" with bumped leaseEpoch, updates terminal stage item, and rejects old leaseEpoch on screen!
+    // 6. Continue As omits raw `modeNow: "acceptEdits"` (passes real `ResumeTerminal` schema), atomically rebinds BOTH
+    //    Fed-1 AND sibling Fed-2 from "one" -> "two" with bumped leaseEpoch & refreshed card, drops old `tab` stage while
+    //    updating `terminal` stage to "two", and rejects old leaseEpoch=1 with 410!
     const contRes = await appA.request(`/rooms/${rFed1.id}/seats/worker/continue-as`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ profile: "p2prof" }),
     });
     expect(contRes.status).toBe(201);
+    const resumeCall = callsOnB.find((c) => c.path === "/terminals/resume");
+    expect(resumeCall?.json).not.toHaveProperty("mode");
     const updated1 = m.a.store.get(rFed1.id).seats.find((s) => s.handle === "worker")!;
     const updated2 = m.a.store.get(rFed2.id).seats.find((s) => s.handle === "worker")!;
     expect(updated1.remote).toMatchObject({ terminal: "two", leaseEpoch: 2 });
     expect(updated2.remote).toMatchObject({ terminal: "two", leaseEpoch: 2 });
-    // Stage terminal item updated to "two" and reads new terminal screen cleanly
+    // Sibling Fed-2 card also refreshed immediately without waiting for reconcile (#6229)
+    expect(m.hostA.remoteLive(updated2 as typeof sFed2).card).toMatchObject({ profileId: "p2prof", model: "claude-opus-4-7", effort: "high" });
+    // Old `tab` stage item removed (previous profile browser gone), while `terminal` stage item points to "two"
+    const stageAfter = m.a.store.get(rFed1.id).stage ?? [];
+    expect(stageAfter.some((st) => st.id === stTab.id)).toBe(false);
+    expect(stageAfter.find((st) => st.id === stTerm.id)?.terminal).toBe("two");
     const screenAfter = (await (await appA.request(`/rooms/${rFed1.id}/stage/${stTerm.id}/screen`)).json()) as { rows: string[] };
     expect(screenAfter.rows).toEqual(["screen:two", "ready >"]);
     // Old leaseEpoch=1 rejected with 410 on Peer B
     expect(peerB2.handleTerminalScreen(m.pair.callerAOnB, rFed1.id, updated1.member, 1).status).toBe(410);
-    expect(callsOnB.some((c) => c.path === "/terminals/resume")).toBe(true);
+
+    // 7. Transient `/bind` network drop during `continue-as` -> Peer B `reconcileWithHost` upgrades in-place to
+    //    `leaseEpoch: 3, terminal: "three"` instead of unbinding permanently, and next reconcile restores online state (#6229)!
+    dropBind = true;
+    bTermState = { ...bTermState, state: "idle", sessionId: "sess-b-three" };
+    const contDropRes = await appA.request(`/rooms/${rFed1.id}/seats/worker/continue-as`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ profile: "p2prof", mode: "auto" }),
+    });
+    expect(contDropRes.status).toBe(201);
+    expect(callsOnB.filter((c) => c.path === "/terminals/resume").at(-1)?.json).toMatchObject({ mode: "auto", switchFrom: "two" });
+    dropBind = false;
+    // Peer B is still at epoch 2 until reconcile runs; reconcile MUST upgrade in-place (pruned === 0)
+    expect(peerB2.listBindings().find((b) => b.roomId === rFed1.id)?.leaseEpoch).toBe(2);
+    const rec1 = await peerB2.reconcileWithHost(m.pair.peerAOnB);
+    expect(rec1.pruned).toBe(0);
+    expect(peerB2.listBindings().find((b) => b.roomId === rFed1.id)).toMatchObject({ leaseEpoch: 3, terminal: "three", sessionId: "sess-b-three" });
+    expect(peerB2.listBindings().find((b) => b.roomId === rFed2.id)).toMatchObject({ leaseEpoch: 3, terminal: "three" });
+    // Second reconcile reports live state on epoch 3 -> Host A sees `idle` online on both Fed-1 and Fed-2!
+    await peerB2.reconcileWithHost(m.pair.peerAOnB);
+    const u1After = m.a.store.get(rFed1.id).seats.find((s) => s.handle === "worker")! as typeof sFed1;
+    const u2After = m.a.store.get(rFed2.id).seats.find((s) => s.handle === "worker")! as typeof sFed2;
+    expect(m.hostA.remoteLiveState(u1After)).toBe("idle");
+    expect(m.hostA.remoteLiveState(u2After)).toBe("idle");
     m.hostA.close();
   });
 });
