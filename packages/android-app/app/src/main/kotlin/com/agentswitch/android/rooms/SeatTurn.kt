@@ -259,7 +259,7 @@ private fun TurnLines(turn: SeatTurn, seat: RoomSeat, opens: Boolean) {
         }
         items.lastOrNull { it.kind == RecordItem.Kind.Answer || it.kind == RecordItem.Kind.Work }?.let { last ->
             if (last.kind == RecordItem.Kind.Work) {
-                Text(RecordDisplay.summary(last, running = turn.working && last.id == items.last().id), color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(RecordDisplay.summary(last, running = !seat.elsewhere && turn.working && last.id == items.last().id), color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
             } else {
                 Text(flat(last.text), color = Theme.secondaryInk, style = plain(13), maxLines = 3, overflow = TextOverflow.Ellipsis)
             }

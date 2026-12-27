@@ -108,12 +108,23 @@ class SeatCardControlsTest {
         assertTrue(SeatCardModelControls.canToggleAdmin(agyIdle))
         assertTrue(SeatCardModelControls.canEndSeat(agyIdle))
 
-        // Remote offline or elsewhere seat disables live editing.
+        // Remote offline disables live editing; idle + elsewhere stays editable while busy/waiting + elsewhere stay disabled (#6248).
         val remoteOffline = remoteSeat.copy(stateName = "offline")
         assertFalse(SeatCardModelControls.canLiveSet(remoteOffline, remoteCard))
-        val remoteElsewhere = remoteSeat.copy(stateName = "busy", elsewhere = true)
-        assertFalse(SeatCardModelControls.canEditModel(remoteElsewhere, remoteCard, agyOptions))
-        assertFalse(SeatCardModelControls.canEditEffort(remoteElsewhere, remoteCard, levels))
+        val localIdleElsewhere = agyIdle.copy(elsewhere = true, asks = SeatAsks(title = "Other room"))
+        assertTrue(SeatCardModelControls.canEditModel(localIdleElsewhere, agyCard, agyOptions))
+        assertTrue(SeatCardModelControls.canEditEffort(localIdleElsewhere, agyCard, levels))
+        val remoteIdleElsewhere = remoteSeat.copy(elsewhere = true)
+        assertTrue(SeatCardModelControls.canEditModel(remoteIdleElsewhere, remoteCard, agyOptions))
+        assertTrue(SeatCardModelControls.canEditEffort(remoteIdleElsewhere, remoteCard, levels))
+        val remoteBusyElsewhere = remoteSeat.copy(stateName = "busy", elsewhere = true)
+        assertFalse(SeatCardModelControls.canEditModel(remoteBusyElsewhere, remoteCard, agyOptions))
+        assertFalse(SeatCardModelControls.canEditEffort(remoteBusyElsewhere, remoteCard, levels))
+        val remoteWaitingElsewhere = remoteSeat.copy(stateName = "waiting", elsewhere = true)
+        assertFalse(SeatCardModelControls.canEditModel(remoteWaitingElsewhere, remoteCard, agyOptions))
+        assertFalse(SeatCardModelControls.canEditEffort(remoteWaitingElsewhere, remoteCard, levels))
+        val claudeBusyElsewhere = claudeBusy.copy(elsewhere = true)
+        assertFalse(SeatCardModelControls.canEditEffort(claudeBusyElsewhere, claudeCard, levels))
 
         // Remote Claude busy (not elsewhere): Model disabled, Effort enabled.
         val remoteClaudeCard = claudeCard.copy(node = "Mac Studio")

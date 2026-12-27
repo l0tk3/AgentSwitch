@@ -231,10 +231,10 @@ internal object SeatCardModelControls {
         !seat.isUser && seat.here && !seat.isRemote
 
     fun canEditModel(seat: RoomSeat, card: SeatCard, options: List<TerminalModelOption>): Boolean =
-        canLiveSet(seat, card) && options.isNotEmpty() && !seat.elsewhere && seat.state == SeatState.Idle && seat.asks == null
+        canLiveSet(seat, card) && options.isNotEmpty() && !seat.busyElsewhere && seat.state == SeatState.Idle && seat.visibleAsks == null
 
     fun canEditEffort(seat: RoomSeat, card: SeatCard, levels: List<String>): Boolean {
-        if (!canLiveSet(seat, card) || levels.isEmpty() || seat.elsewhere || seat.asks != null) return false
+        if (!canLiveSet(seat, card) || levels.isEmpty() || seat.busyElsewhere || seat.visibleAsks != null) return false
         if (seat.state == SeatState.Idle) return true
         val whileWorking = TerminalModelMenu.levelTakenWhileWorking(card.agent, card.sets)
         return whileWorking == true && seat.state == SeatState.Busy
@@ -270,10 +270,11 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
     var pickerMenu by remember { mutableStateOf<SeatPickerMenu?>(null) }
     var remoteModels by remember(seat?.handle, seat?.terminal, seat?.isRemote) { mutableStateOf<RemoteSeatModels?>(null) }
     // Ensure terminal model/effort offers are loaded for both local seats and cross-node remote seats (#5259, #5260, #6229).
-    LaunchedEffect(seat?.handle, seat?.terminal, seat?.isRemote, app.api, demo) {
+    LaunchedEffect(seat?.handle, seat?.terminal, seat?.isRemote, seat?.state == SeatState.Offline, app.api, demo) {
         val current = seat ?: return@LaunchedEffect
         if (!current.here || current.terminal == null) return@LaunchedEffect
         if (current.isRemote) {
+            if (current.state == SeatState.Offline) return@LaunchedEffect
             if (demo && BuildConfig.DEBUG) {
                 remoteModels = DemoRooms.remoteModels(current.handle)
             } else {
