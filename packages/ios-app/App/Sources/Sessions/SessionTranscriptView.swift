@@ -58,7 +58,7 @@ struct SessionTranscriptView: View {
                                 changes: hasChanges ? { changes = Changes(work: item.id) } : nil,
                                 pictures: RecordPictureSource(harness: session.harness, session: session.sessionId),
                                 subagents: subagentsModel.subagents,
-                                onOpenSubagent: { subId in viewingSubagent = SubagentPresentation(id: subId) }
+                                onOpenSubagent: { subId, scope in viewingSubagent = SubagentPresentation(id: subId, scope: scope) }
                             )
                         }
                     } else if record.error == nil {
@@ -118,7 +118,8 @@ struct SessionTranscriptView: View {
                 SubagentSheet(
                     harness: session.harness,
                     sessionId: session.sessionId,
-                    initialSubagentId: presentation.id,
+                    initialSubagentId: presentation.subagentId,
+                    scope: presentation.scope,
                     subagentsModel: subagentsModel
                 )
                 .followsLook()

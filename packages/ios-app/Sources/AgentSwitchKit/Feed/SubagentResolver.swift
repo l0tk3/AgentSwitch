@@ -1,12 +1,27 @@
 import Foundation
 
-/// Pure matching, merging, and tree-navigation helpers for Simple View sub-agents (`#5887`).
+/// Which subset of top-level sub-agents the Option A modal header exposes (`#5984`).
+public enum SubagentScope: Hashable, Sendable {
+    /// Opened from the bottom `N subagents running` strip (or live `NowLine` row):
+    /// locks the initial running IDs so finishing sub-agents stay visible while reading,
+    /// dynamically merges newly started running sub-agents, and never mixes in older history.
+    case running(initialIds: [String])
+    /// Opened from a timeline `.agent` step inside a `RecordItem`:
+    /// shows only peers from the same `RecordItem` plus any sibling sharing a non-empty `batchId`.
+    case turn(peerIds: [String])
+    /// Full session list (e.g. from the explicit `⋯ › Subagents` overflow menu).
+    case all
+}
+
+/// Pure matching, merging, and tree-navigation helpers for Simple View sub-agents (`#5887`, `#5984`).
 public enum SubagentResolver {
     /// Summary for the pinned bottom running-subagents strip.
     public struct RunningBanner: Equatable, Sendable {
         public let count: Int
         public let namesText: String
         public let firstId: String
+        /// Ordered IDs of every currently running sub-agent counted by `count` (`#5984`).
+        public let ids: [String]
 
         public var title: String {
             count == 1 ? "1 subagent running" : "\(count) subagents running"
@@ -68,7 +83,8 @@ public enum SubagentResolver {
                     steps: existing.steps,
                     summary: updatedSummary,
                     model: existing.model,
-                    activity: existing.activity
+                    activity: existing.activity,
+                    batchId: existing.batchId
                 )
             } else {
                 let name = !a.name.isEmpty ? a.name : (!a.type.isEmpty ? a.type : a.id)
@@ -100,6 +116,57 @@ public enum SubagentResolver {
         let parent = selected.parentId
         let group = subagents.filter { $0.parentId == parent }
         return group.isEmpty ? [selected] : group
+    }
+
+    /// Scoped sibling tabs for the Option A modal header (`#5984`):
+    /// - Nested sub-agents (`parentId` is another sub-agent) always show direct children of that parent (with breadcrumbs).
+    /// - Top-level sub-agents respect `scope`:
+    ///   - `.running(initialIds)`: locked initial IDs (kept even after finishing) + any newly running sub-agents, never old history.
+    ///   - `.turn(peerIds)`: same-`RecordItem` peers + siblings sharing a non-empty `batchId`, never old unrelated turns.
+    ///   - `.all`: all top-level siblings.
+    public static func scopedSiblings(of selectedId: String, scope: SubagentScope, in subagents: [SubagentSummary], rootSessionId: String) -> [SubagentSummary] {
+        let byId = Dictionary(uniqueKeysWithValues: subagents.map { ($0.id, $0) })
+        if let selected = byId[selectedId],
+           !selected.parentId.isEmpty,
+           selected.parentId != rootSessionId,
+           byId[selected.parentId] != nil {
+            let nested = subagents.filter { $0.parentId == selected.parentId }
+            return nested.isEmpty ? [selected] : nested
+        }
+
+        switch scope {
+        case .all:
+            return siblings(of: selectedId, in: subagents, rootSessionId: rootSessionId)
+
+        case .running(let initialIds):
+            let locked = Set(initialIds)
+            var matched = subagents.filter { candidate in
+                if locked.contains(candidate.id) { return true }
+                guard candidate.isRunning else { return false }
+                return candidate.parentId.isEmpty || candidate.parentId == rootSessionId || byId[candidate.parentId] == nil
+            }
+            if let selected = byId[selectedId], !matched.contains(where: { $0.id == selected.id }) {
+                matched.insert(selected, at: 0)
+            }
+            return matched
+
+        case .turn(let peerIds):
+            var allowed = Set(peerIds)
+            allowed.insert(selectedId)
+            var sharedBatches = Set<String>()
+            for id in allowed {
+                if let batch = byId[id]?.batchId, !batch.isEmpty { sharedBatches.insert(batch) }
+            }
+            let targetParent = byId[selectedId]?.parentId
+            let matched = subagents.filter { candidate in
+                if allowed.contains(candidate.id) { return true }
+                guard let batch = candidate.batchId, !batch.isEmpty, sharedBatches.contains(batch) else { return false }
+                if let targetParent { return candidate.parentId == targetParent }
+                return candidate.parentId.isEmpty || candidate.parentId == rootSessionId
+            }
+            if !matched.isEmpty { return matched }
+            return byId[selectedId].map { [$0] } ?? []
+        }
     }
 
     /// Ancestor chain from the outermost sub-agent down to `selectedId` (count > 1 only for nested sub-agents).
@@ -143,7 +210,7 @@ public enum SubagentResolver {
         } else {
             shownNames = "\(running[0].name), \(running[1].name) +\(running.count - 2)"
         }
-        return RunningBanner(count: running.count, namesText: shownNames, firstId: first.id)
+        return RunningBanner(count: running.count, namesText: shownNames, firstId: first.id, ids: running.map(\.id))
     }
 }
 

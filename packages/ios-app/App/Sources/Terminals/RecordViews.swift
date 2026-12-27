@@ -24,8 +24,8 @@ struct RecordItemRow: View {
     var onRetry: (() -> Void)? = nil
     /// Discovered sub-agents for inline `.agent` timeline rows (`#5887`).
     var subagents: [SubagentSummary] = []
-    /// Opens the Option A sub-agent viewer for a sub-agent id (`#5887`).
-    var onOpenSubagent: ((String) -> Void)? = nil
+    /// Opens the Option A sub-agent viewer with its narrowed modal scope (`#5887`, `#5984`).
+    var onOpenSubagent: ((String, SubagentScope) -> Void)? = nil
 
     var body: some View {
         switch item.kind {
@@ -119,7 +119,7 @@ private struct WorkRow: View {
     /// Where a step is read whole (absent before the session is known).
     let source: RecordPictureSource?
     let subagents: [SubagentSummary]
-    let onOpenSubagent: ((String) -> Void)?
+    let onOpenSubagent: ((String, SubagentScope) -> Void)?
     @State private var open = false
 
     private var linkedSubagents: [(offset: Int, summary: SubagentSummary)] {
@@ -172,9 +172,10 @@ private struct WorkRow: View {
                 }
             }
             if !linked.isEmpty, let onOpenSubagent {
+                let peerIds = linked.map(\.summary.id)
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(linked, id: \.summary.id) { entry in
-                        SubagentTimelineRow(summary: entry.summary) { onOpenSubagent(entry.summary.id) }
+                        SubagentTimelineRow(summary: entry.summary) { onOpenSubagent(entry.summary.id, .turn(peerIds: peerIds)) }
                     }
                 }
             }
@@ -360,11 +361,12 @@ struct NowLine: View {
     /// What it waits for before it tries its service again: said in place of the tool, with the countdown, in the
     /// waiting colour (user #943: 只看到它在转、不知道卡在网络重试).
     var retry: TerminalRetry? = nil
-    /// Opens Option A sub-agent viewer when tapping a running sub-agent row (`#5887`).
-    var onOpenSubagent: ((String) -> Void)? = nil
+    /// Opens Option A sub-agent viewer when tapping a running sub-agent row (`#5887`, `#5984`).
+    var onOpenSubagent: ((String, SubagentScope) -> Void)? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let runningIds = subagents.map(\.id)
+        return VStack(alignment: .leading, spacing: 6) {
             if let retry { retryRow(retry) } else { workRow }
             ForEach(subagents) { agent in
                 if let onOpenSubagent {
@@ -377,7 +379,7 @@ struct NowLine: View {
                             status: .running,
                             summary: agent.doing.isEmpty ? nil : agent.doing
                         ),
-                        onOpen: { onOpenSubagent(agent.id) }
+                        onOpen: { onOpenSubagent(agent.id, .running(initialIds: runningIds)) }
                     )
                 } else {
                     HStack(spacing: 7) {

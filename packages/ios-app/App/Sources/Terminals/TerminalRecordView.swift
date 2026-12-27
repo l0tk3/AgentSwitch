@@ -34,8 +34,8 @@ struct TerminalRecordView: View {
     let verbose: Bool
     /// Merged sub-agents (disk + live) for inline timeline rows (`#5887`).
     var subagents: [SubagentSummary] = []
-    /// Opens Option A sub-agent viewer (`#5887`).
-    var onOpenSubagent: ((String) -> Void)? = nil
+    /// Opens Option A sub-agent viewer with narrowed modal scope (`#5887`, `#5984`).
+    var onOpenSubagent: ((String, SubagentScope) -> Void)? = nil
     /// To the program's own screen (a prompt it drew itself).
     let openTerminal: () -> Void
     @Environment(AppModel.self) private var model

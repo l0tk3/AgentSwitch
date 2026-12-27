@@ -140,7 +140,8 @@ struct TerminalPage: View {
                     SubagentSheet(
                         harness: listed.harness,
                         sessionId: session,
-                        initialSubagentId: presentation.id,
+                        initialSubagentId: presentation.subagentId,
+                        scope: presentation.scope,
                         subagentsModel: subagentsModel,
                         liveSubagents: liveSubagents,
                         verbose: verbose
@@ -197,7 +198,7 @@ struct TerminalPage: View {
                     git: model.terminals.git[workdir]?.said,
                     verbose: verbose,
                     subagents: mergedSubagents,
-                    onOpenSubagent: recordSession != nil ? { subId in viewingSubagent = SubagentPresentation(id: subId) } : nil
+                    onOpenSubagent: recordSession != nil ? { subId, scope in viewingSubagent = SubagentPresentation(id: subId, scope: scope) } : nil
                 ) { show(.terminal) }
                     // An answer's file: this page's Files browser over it, the file's preview on top (§5.16).
                     .environment(\.openMacFile) { file in browsing = MacBrowse(start: file.folder, file: file.path) }
@@ -259,7 +260,7 @@ struct TerminalPage: View {
                     if !mergedSubagents.isEmpty, recordSession != nil {
                         Button("Subagents (\(mergedSubagents.count))", systemImage: "arrow.triangle.branch") {
                             if let first = runningSubagentsBanner?.firstId ?? mergedSubagents.first?.id {
-                                viewingSubagent = SubagentPresentation(id: first)
+                                viewingSubagent = SubagentPresentation(id: first, scope: .all)
                             }
                         }
                     }
@@ -421,7 +422,9 @@ struct TerminalPage: View {
             case "terminalslash": reply = "/co"
             // What the last turn changed, as the menu's Changes would open it.
             case "simplechanges": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { lastTurnChanges = true }
-            case "simplesubagentssheet": DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { viewingSubagent = SubagentPresentation(id: "sub-api-auditor") }
+            case "simplesubagentssheet": DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                viewingSubagent = SubagentPresentation(id: "sub-api-auditor", scope: .running(initialIds: ["sub-api-auditor", "sub-ui-reviewer"]))
+            }
             case "simpleeffort": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { choosingEffort = true }
             case "terminalkeyboard": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { replying = true }
             case "terminalclose": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { confirmClose = true }
@@ -665,7 +668,7 @@ struct TerminalPage: View {
             if simple { TasksRow(plan: record.plan) }
             if simple, let banner = runningSubagentsBanner, recordSession != nil {
                 PinnedSubagentsRow(banner: banner, showsTopHairline: RecordDisplay.plan(record.plan) != nil) {
-                    viewingSubagent = SubagentPresentation(id: banner.firstId)
+                    viewingSubagent = SubagentPresentation(id: banner.firstId, scope: .running(initialIds: banner.ids))
                 }
             }
             if !simple || showKeys || prompting {

@@ -3,17 +3,26 @@ import SwiftUI
 
 // MARK: - Status Mark
 
-/// Restrained single-dot status indicator (Classic) or crisp mono glyph (Pixel) matching `RecordNoteView`.
+/// Restrained single-dot status indicator (Classic) or crisp mono glyph (Pixel) matching Mac & `RecordNoteView`.
 struct SubagentStatusMark: View {
     let status: SubagentStatus
     @Environment(\.interfaceLook) private var look
     @Environment(\.paletteSignature) private var paletteSignature
 
-    private var tone: Color {
+    private var classicFill: Color {
         switch status {
-        case .running: Theme.busy
-        case .done: Theme.done
-        case .error: Theme.failed
+        case .running: Theme.busy.opacity(0.80)
+        // Neutral muted gray dot matching Mac `Look.faint` so finished sub-agents are never mistaken for running (#5984).
+        case .done: Theme.inkDim.opacity(0.75)
+        case .error: Theme.failed.opacity(0.75)
+        }
+    }
+
+    private var pixelInk: Color {
+        switch status {
+        case .running: Theme.busy.opacity(0.82)
+        case .done: Theme.inkDim
+        case .error: Theme.failed.opacity(0.82)
         }
     }
 
@@ -21,12 +30,12 @@ struct SubagentStatusMark: View {
         let _ = paletteSignature
         if look.isClassic {
             Circle()
-                .fill(tone.opacity(status == .running ? 0.78 : 0.72))
+                .fill(classicFill)
                 .frame(width: 6, height: 6)
         } else {
             Text(status == .running ? "[~]" : status == .done ? "[✓]" : "[!]")
                 .mono(10.5, weight: .semibold)
-                .foregroundStyle(tone.opacity(0.82))
+                .foregroundStyle(pixelInk)
         }
     }
 }
@@ -166,6 +175,7 @@ struct SubagentSheet: View {
     let harness: String
     let sessionId: String
     let initialSubagentId: String
+    let scope: SubagentScope
     let subagentsModel: SessionSubagentsModel
     let liveSubagents: [TerminalSubagent]
     let verbose: Bool
@@ -187,11 +197,12 @@ struct SubagentSheet: View {
 
     private static let endId = "subagent-end"
 
-    init(harness: String, sessionId: String, initialSubagentId: String, subagentsModel: SessionSubagentsModel,
-         liveSubagents: [TerminalSubagent] = [], verbose: Bool = false) {
+    init(harness: String, sessionId: String, initialSubagentId: String, scope: SubagentScope = .all,
+         subagentsModel: SessionSubagentsModel, liveSubagents: [TerminalSubagent] = [], verbose: Bool = false) {
         self.harness = harness
         self.sessionId = sessionId
         self.initialSubagentId = initialSubagentId
+        self.scope = scope
         self.subagentsModel = subagentsModel
         self.liveSubagents = liveSubagents
         self.verbose = verbose
@@ -208,7 +219,7 @@ struct SubagentSheet: View {
     }
 
     private var siblings: [SubagentSummary] {
-        SubagentResolver.siblings(of: selectedId, in: allSubagents, rootSessionId: sessionId)
+        SubagentResolver.scopedSiblings(of: selectedId, scope: scope, in: allSubagents, rootSessionId: sessionId)
     }
 
     private var breadcrumbs: [SubagentSummary] {
@@ -416,6 +427,11 @@ struct SubagentSheet: View {
                         BrailleSpinner(color: .secondary)
                             .frame(maxWidth: .infinity)
                             .padding(.top, Theme.Space.xl)
+                    } else if record.notFound && record.items.isEmpty {
+                        Text("Update Mac to v1.6.0+ to inspect subagent details")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.inkDim)
+                            .padding(.top, Theme.Space.m)
                     } else if record.items.isEmpty && activeSummary?.isRunning != true {
                         Text("还没有记录。")
                             .font(.footnote)
@@ -433,7 +449,7 @@ struct SubagentSheet: View {
                                 changes: canShowChanges ? { changesWork = ChangesRequest(work: item.id) } : nil,
                                 pictures: RecordPictureSource(harness: harness, session: sessionId, subagentId: selectedId),
                                 subagents: allSubagents,
-                                onOpenSubagent: { nestedId in selectedId = nestedId }
+                                onOpenSubagent: { nestedId, _ in selectedId = nestedId }
                             )
                         }
                     }

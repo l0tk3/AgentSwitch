@@ -623,12 +623,14 @@ public struct SubagentSummary: Decodable, Sendable, Hashable, Identifiable {
     public let summary: String?
     public let model: String?
     public let activity: TerminalActivity?
+    /// Same-turn / same-dispatch batch identifier when reported by the daemon (`#5984`; nil on older daemons).
+    public let batchId: String?
 
     public var isRunning: Bool { status == .running }
 
     public init(id: String, parentId: String, name: String, type: String = "subagent", status: SubagentStatus = .done,
                 startedAt: Int64 = 0, updatedAt: Int64 = 0, steps: Int? = nil, summary: String? = nil,
-                model: String? = nil, activity: TerminalActivity? = nil) {
+                model: String? = nil, activity: TerminalActivity? = nil, batchId: String? = nil) {
         self.id = id
         self.parentId = parentId
         self.name = name
@@ -640,10 +642,11 @@ public struct SubagentSummary: Decodable, Sendable, Hashable, Identifiable {
         self.summary = summary.flatMap { $0.isEmpty ? nil : $0 }
         self.model = model.flatMap { $0.isEmpty ? nil : $0 }
         self.activity = activity
+        self.batchId = batchId.flatMap { let s = $0.trimmingCharacters(in: .whitespacesAndNewlines); return s.isEmpty ? nil : s }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, parentId, name, type, status, startedAt, updatedAt, steps, summary, model, activity
+        case id, parentId, name, type, status, startedAt, updatedAt, steps, summary, model, activity, batchId
     }
 
     public init(from decoder: Decoder) throws {
@@ -661,6 +664,10 @@ public struct SubagentSummary: Decodable, Sendable, Hashable, Identifiable {
         summary = (try? c.decodeIfPresent(String.self, forKey: .summary)).flatMap { $0.isEmpty ? nil : $0 }
         model = (try? c.decodeIfPresent(String.self, forKey: .model)).flatMap { $0.isEmpty ? nil : $0 }
         activity = (try? c.decodeIfPresent(TerminalActivity.self, forKey: .activity)).flatMap { $0 }
+        batchId = (try? c.decodeIfPresent(String.self, forKey: .batchId)).flatMap {
+            let s = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? nil : s
+        }
     }
 
     /// Elapsed duration in seconds when timestamps are known.

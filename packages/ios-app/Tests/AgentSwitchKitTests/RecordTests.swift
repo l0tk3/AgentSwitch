@@ -797,4 +797,68 @@ final class RecordTests: XCTestCase {
         XCTAssertEqual(gate.begin(), genA2)
         gate.end(genA2)
     }
+
+    /// #5984: `batchId` decoding + `running`/`turn` modal header scope narrowing + nested drill-down preservation.
+    func testSubagentBatchIdAndScopedSiblings() throws {
+        // 1) batchId decoding (present, whitespace-only -> nil, omitted -> nil) and preservation across live merge
+        let withBatch = try JSONDecoder().decode(SubagentSummary.self, from: Data(#"{"id":"s1","parentId":"root","name":"A","type":"Explore","status":"done","startedAt":1000,"updatedAt":2000,"batchId":"turn-42"}"#.utf8))
+        XCTAssertEqual(withBatch.batchId, "turn-42")
+        let emptyBatch = try JSONDecoder().decode(SubagentSummary.self, from: Data(#"{"id":"s2","parentId":"root","name":"B","type":"Explore","status":"done","startedAt":1000,"updatedAt":2000,"batchId":"   "}"#.utf8))
+        XCTAssertNil(emptyBatch.batchId)
+        let noBatch = try JSONDecoder().decode(SubagentSummary.self, from: Data(#"{"id":"s3","parentId":"root","name":"C","type":"Explore","status":"done","startedAt":1000,"updatedAt":2000}"#.utf8))
+        XCTAssertNil(noBatch.batchId)
+
+        let merged = SubagentResolver.merged(
+            disk: [withBatch],
+            live: [TerminalSubagent(id: "s1", type: "Explore", name: "A", doing: "Grep foo")],
+            parentSessionId: "root",
+            nowMs: 3000
+        )
+        XCTAssertEqual(merged.first?.batchId, "turn-42")
+
+        // 2) Running scope: locks initial running IDs even after one finishes, merges newly running, excludes old history
+        let oldDone = SubagentSummary(id: "old-1", parentId: "root", name: "Old Done", status: .done, startedAt: 100, updatedAt: 200, batchId: "b-old")
+        let runAFinished = SubagentSummary(id: "run-a", parentId: "root", name: "Run A", status: .done, startedAt: 1000, updatedAt: 1500, batchId: "b-now")
+        let runBStill = SubagentSummary(id: "run-b", parentId: "root", name: "Run B", status: .running, startedAt: 1001, updatedAt: 1600, batchId: "b-now")
+        let runCNew = SubagentSummary(id: "run-c", parentId: "root", name: "Run C", status: .running, startedAt: 1700, updatedAt: 1700, batchId: "b-now")
+        let nestedChild = SubagentSummary(id: "child-1", parentId: "run-a", name: "Child 1", status: .done, startedAt: 1200, updatedAt: 1300)
+        let nestedChild2 = SubagentSummary(id: "child-2", parentId: "run-a", name: "Child 2", status: .running, startedAt: 1250, updatedAt: 1400)
+        let all = [oldDone, runAFinished, runBStill, runCNew, nestedChild, nestedChild2]
+
+        let banner = SubagentResolver.runningBanner(live: [], all: [oldDone, runBStill, runCNew])
+        XCTAssertEqual(banner?.ids, ["run-b", "run-c"])
+
+        let runningScope = SubagentScope.running(initialIds: ["run-a", "run-b"])
+        XCTAssertEqual(
+            SubagentResolver.scopedSiblings(of: "run-a", scope: runningScope, in: all, rootSessionId: "root").map(\.id),
+            ["run-a", "run-b", "run-c"],
+            "retains finished run-a, dynamically includes newly running run-c, excludes old-1"
+        )
+
+        // 3) Turn scope: same RecordItem peers + same non-empty batchId, never pulls unrelated old subagents
+        let soloNilBatch = SubagentSummary(id: "solo", parentId: "root", name: "Solo", status: .done, startedAt: 500, updatedAt: 600, batchId: nil)
+        let otherNilBatch = SubagentSummary(id: "other-nil", parentId: "root", name: "Other", status: .done, startedAt: 400, updatedAt: 450, batchId: nil)
+        let turnPool = [oldDone, otherNilBatch, soloNilBatch, runAFinished, runBStill, runCNew]
+
+        XCTAssertEqual(
+            SubagentResolver.scopedSiblings(of: "solo", scope: .turn(peerIds: ["solo"]), in: turnPool, rootSessionId: "root").map(\.id),
+            ["solo"],
+            "single timeline subagent without shared batchId shows only itself"
+        )
+        XCTAssertEqual(
+            SubagentResolver.scopedSiblings(of: "run-a", scope: .turn(peerIds: ["run-a", "run-b"]), in: turnPool, rootSessionId: "root").map(\.id),
+            ["run-a", "run-b", "run-c"],
+            "same-RecordItem peers plus same non-empty batchId sibling, excluding oldDone and otherNilBatch"
+        )
+
+        // 4) Nested drill-down shows parent's direct children + breadcrumbs regardless of top-level scope
+        XCTAssertEqual(
+            SubagentResolver.scopedSiblings(of: "child-1", scope: runningScope, in: all, rootSessionId: "root").map(\.id),
+            ["child-1", "child-2"]
+        )
+        XCTAssertEqual(
+            SubagentResolver.breadcrumbs(for: "child-1", in: all, rootSessionId: "root").map(\.id),
+            ["run-a", "child-1"]
+        )
+    }
 }

@@ -299,11 +299,24 @@ enum DemoData {
                              usage: RecordUsage(model: daybreak ? codexModel : "claude-opus-5-5", used: 124_000, window: 200_000, effort: "medium"), mode: daybreak ? nil : "acceptEdits")
     }
 
-    /// Demo sub-agents for `#5887` (`simplesubagents` / `simplesubagentssheet`).
+    /// Demo sub-agents for `#5887` / `#5984` (`simplesubagents` / `simplesubagentssheet`).
     static func sessionSubagents(harness: String, id: String) -> [SubagentSummary] {
         let demo = UserDefaults.standard.string(forKey: "uiDemoScreen")
         guard demo == "simplesubagents" || demo == "simplesubagentssheet" else { return [] }
         return [
+            SubagentSummary(
+                id: "sub-old-history",
+                parentId: id,
+                name: "Earlier History Agent",
+                type: "Explore",
+                status: .done,
+                startedAt: ago(3600),
+                updatedAt: ago(3540),
+                steps: 6,
+                summary: "Completed earlier turn audit",
+                model: "claude-sonnet-4-6",
+                batchId: "batch-old"
+            ),
             SubagentSummary(
                 id: "sub-api-auditor",
                 parentId: id,
@@ -315,7 +328,8 @@ enum DemoData {
                 steps: 3,
                 summary: "Grep subagent route scoping in sessions.ts",
                 model: "claude-sonnet-4-6",
-                activity: TerminalActivity(tool: "Grep", target: "packages/daemon/src/api/sessions.ts")
+                activity: TerminalActivity(tool: "Grep", target: "packages/daemon/src/api/sessions.ts"),
+                batchId: "batch-now"
             ),
             SubagentSummary(
                 id: "sub-ui-reviewer",
@@ -328,7 +342,8 @@ enum DemoData {
                 steps: 2,
                 summary: "Read TerminalPage.swift composer layout",
                 model: "claude-sonnet-4-6",
-                activity: TerminalActivity(tool: "Read", target: "App/Sources/Terminals/TerminalPage.swift")
+                activity: TerminalActivity(tool: "Read", target: "App/Sources/Terminals/TerminalPage.swift"),
+                batchId: "batch-now"
             ),
             SubagentSummary(
                 id: "sub-test-runner",
@@ -339,8 +354,9 @@ enum DemoData {
                 startedAt: ago(95),
                 updatedAt: ago(48),
                 steps: 4,
-                summary: "All 755 Kit tests passed",
-                model: "claude-haiku-4-5"
+                summary: "All 757 Kit tests passed",
+                model: "claude-haiku-4-5",
+                batchId: "batch-now"
             ),
         ]
     }

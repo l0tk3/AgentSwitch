@@ -2,9 +2,16 @@ import AgentSwitchKit
 import Foundation
 import Observation
 
-/// Sheet presentation item for opening the Option A sub-agent viewer (`#5887`).
+/// Sheet presentation item for opening the Option A sub-agent viewer (`#5887`, `#5984`).
 struct SubagentPresentation: Identifiable, Hashable {
-    let id: String
+    let subagentId: String
+    let scope: SubagentScope
+    var id: String { subagentId }
+
+    init(id: String, scope: SubagentScope = .all) {
+        self.subagentId = id
+        self.scope = scope
+    }
 }
 
 /// Discovered sub-agents for one parent session (`GET /sessions/:harness/:id/subagents`, `#5887`).
@@ -72,6 +79,8 @@ final class SubagentRecordModel {
     private(set) var more = false
     private(set) var loaded = false
     private(set) var loadingEarlier = false
+    /// True when the daemon answered 404 for the sub-agent record route (older Mac predating v1.6.0, `#5968`).
+    private(set) var notFound = false
     var error: String?
     @ObservationIgnored private var cursor: Int64 = 0
     @ObservationIgnored private var harness = ""
@@ -95,6 +104,7 @@ final class SubagentRecordModel {
         cursor = 0
         loaded = false
         loadingEarlier = false
+        notFound = false
         error = nil
     }
 
@@ -126,9 +136,11 @@ final class SubagentRecordModel {
                 let page = try await api.subagentRecord(harness: targetHarness, id: targetSession, subId: targetSub)
                 guard gate.isCurrent(gen) else { return }
                 take(page)
+                notFound = false
                 error = nil
             } catch APIError.http(status: 404, message: _) {
                 guard gate.isCurrent(gen) else { return }
+                notFound = true
                 loaded = true
             } catch is CancellationError {
                 return
