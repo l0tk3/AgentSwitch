@@ -1314,6 +1314,7 @@ export class RoomStore {
     const room = this.get(id);
     const seat = this.seatOf(room, handle);
     if (seat.kind === "user") throw new RoomError(400, "用户没有会话");
+    if (seat.remote) throw new RoomError(409, "远端席位不能直接由本机终端接手，请先移出再拉入本机终端");
     if (seat.left !== undefined && !opts?.revive) throw new RoomError(403, "这个席位已经离开房间");
     if (room.seats.some((s) => s !== seat && s.left === undefined && s.terminal === terminal)) throw new RoomError(409, "这个会话已经在房间里了");
     // A seat brought from another node is this session's now; the avatar it came with stays its own until it chooses.

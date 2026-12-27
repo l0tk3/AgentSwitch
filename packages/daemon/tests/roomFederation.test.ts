@@ -1070,4 +1070,173 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       m.hostA.close();
     }
   });
+
+  // All 9 adversarial cases from @代码审计's Review6087-append.ts + Review6087Seats-append.ts (#6089, #6090)
+  it("passes all 9 #6089/#6090 adversarial cases: offline Stop survival, cross-room Stop isolation, slow attachment after clear, 100x burst, session swap RPC refusal, idle reconcile presence, revoked pairing handoff block, and local rebind refusal", async () => {
+    const barrier = () => {
+      let go!: () => void;
+      const wait = new Promise<void>((resolve) => { go = resolve; });
+      return { go, wait };
+    };
+    const lab = () => {
+      let now = 1800000000000;
+      const m = createMesh(undefined, { now: () => now });
+      const { id } = m.a.store.create({ name: "review6087" });
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "first" });
+      const enroll = () => m.hostA.seatRemoteMember(id, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null } });
+      const advance = () => { now += 60000; };
+      const say = (text: string) => m.a.store.post(id, { from: "you", text: `@worker ${text}` });
+      const key = () => m.peerB.listBindings()[0]!.key;
+      const dispatch = () => { const b = m.peerB.listBindings()[0]!; return m.hostA.deliverSeatOnce(id, b.member, b.leaseEpoch); };
+      return { m, id, enroll, advance, say, key, dispatch };
+    };
+
+    // 1. Stop while offline survives restart and reconnect without another user turn
+    {
+      const { m, id, enroll, say, dispatch, key, advance } = lab();
+      await enroll();
+      const item = say("offline6087"); await dispatch(); await m.peerB.pumpInbox(key());
+      const orig = m.transportB.json;
+      m.transportB.json = async (...a) => {
+        if (a[2].endsWith("/turn-end")) throw new Error("offline");
+        return orig(...a);
+      };
+      await m.peerB.onTerminalTurnEnd("one");
+      m.transportB.json = orig; advance(); m.restartPeer();
+      for (let n = 0; n < 3; n++) { await m.peerB.reconcileAllHosts(); await m.peerB.pumpInbox(key()); advance(); }
+      expect(m.b.deliveredPrompts).toHaveLength(1);
+      expect(m.a.store.get(id).receipts[String(item.seq)]?.worker).toBeUndefined();
+      m.hostA.close();
+    }
+
+    // 2. Stop for room 1 must not settle later delivery in room 2 sharing a terminal
+    {
+      const { m, enroll, say, dispatch, key } = lab();
+      await enroll();
+      const id2 = m.a.store.create({ name: "other" }).id;
+      const other = await m.hostA.seatRemoteMember(id2, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null } });
+      say("first6087"); await dispatch(); await m.peerB.pumpInbox(key());
+      const entered = barrier(), release = barrier();
+      const orig = m.transportB.json;
+      m.transportB.json = async (...a) => {
+        if (a[2].endsWith("/turn-end")) { entered.go(); await release.wait; }
+        return orig(...a);
+      };
+      const done = m.peerB.onTerminalTurnEnd("one"); await entered.wait;
+      const item = m.a.store.post(id2, { from: "you", text: "@worker second6087" });
+      await m.hostA.deliverSeatOnce(id2, other.member, other.remote.leaseEpoch);
+      const k2 = m.peerB.listBindings().find((x) => x.roomId === id2)!.key;
+      await m.peerB.pumpInbox(k2);
+      expect(m.b.deliveredPrompts).toHaveLength(2);
+      release.go(); await done;
+      expect(m.a.store.get(id2).receipts[String(item.seq)]?.worker).toBe("delivered");
+      m.hostA.close();
+    }
+
+    // 3. Slow attachment download cannot proceed with stale prompt after clear has been observed
+    {
+      const { m, id, enroll, dispatch, key } = lab();
+      await enroll();
+      const file = m.a.store.putFile(id, "obsolete.txt", Buffer.from("obsolete6087"));
+      m.a.store.post(id, { from: "you", text: "@worker discard6087", files: [file.path] });
+      await dispatch();
+      const entered = barrier(), release = barrier();
+      const orig = m.transportB.bytes;
+      m.transportB.bytes = async (...a) => {
+        const result = await orig(...a);
+        if (a[2].includes("scope=attachment")) { entered.go(); await release.wait; }
+        return result;
+      };
+      const run = m.peerB.pumpInbox(key()); await entered.wait;
+      m.a.store.clearMessages(id); await m.peerB.reconcileAllHosts();
+      expect(m.peerB.listBindings()[0]!.clearedSeq).toBe(1);
+      release.go(); await run;
+      expect(m.b.deliveredPrompts).toHaveLength(0);
+      m.hostA.close();
+    }
+
+    // 4. Stop after first delivery, followup during outage settles only the first
+    {
+      const { m, id, enroll, say, dispatch, key } = lab();
+      await enroll();
+      say("first6087"); await dispatch(); await m.peerB.pumpInbox(key());
+      const entered = barrier(), release = barrier();
+      const orig = m.transportB.json;
+      m.transportB.json = async (...a) => {
+        if (a[2].endsWith("/turn-end")) { entered.go(); await release.wait; }
+        return orig(...a);
+      };
+      const done = m.peerB.onTerminalTurnEnd("one"); await entered.wait;
+      const item = say("second6087"); await dispatch(); await m.peerB.pumpInbox(key());
+      release.go(); await done;
+      expect(m.a.store.get(id).receipts[String(item.seq)]?.worker).toBe("delivered");
+      m.hostA.close();
+    }
+
+    // 5. 100 concurrent posts with reordering and every 3rd reply dropped
+    {
+      const { m, id, enroll, key } = lab();
+      await enroll();
+      const orig = m.transportB.json;
+      const seen = new Set<number>();
+      m.transportB.json = async (...a) => {
+        const seq = (a[3] as { opSeq: number }).opSeq;
+        if (seq % 2 === 1) await new Promise<void>((r) => setImmediate(r));
+        const result = await orig(...a);
+        if (seq % 3 === 0 && !seen.has(seq)) { seen.add(seq); throw new Error("dropped reply"); }
+        return result;
+      };
+      const calls = Array.from({ length: 100 }, (_, i) => m.peerB.callRpc(key(), "room_post", { text: `@you burst6087-${i}` }));
+      const res = await Promise.all(calls);
+      expect(res.filter((x) => x.ok && !x.answer?.isError)).toHaveLength(100);
+      const messages = m.a.store.messages(id);
+      expect(messages).toHaveLength(100);
+      expect(new Set(messages.map((x) => x.text)).size).toBe(100);
+      m.hostA.close();
+    }
+
+    // 6. Different session in same terminal must not post as previous remote member
+    {
+      const { m, enroll, key, id } = lab();
+      await enroll();
+      const k = key();
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "later" });
+      const r = await m.peerB.callRpc(k, "room_post", { text: "@you fromLater" });
+      expect(m.a.store.messages(id)).toHaveLength(0);
+      expect(r.ok && !r.answer?.isError).toBe(false);
+      m.hostA.close();
+    }
+
+    // 7. Healthy idle seat with successful reconciliation stays online
+    {
+      const { m, enroll, advance } = lab();
+      const s = await enroll();
+      expect(m.hostA.remoteLiveState(s)).toBe("idle");
+      advance(); await m.peerB.reconcileAllHosts();
+      expect(m.hostA.remoteLiveState(s)).not.toBe("offline");
+      m.hostA.close();
+    }
+
+    // 8. Revoked pairing must not hand off even on a still-warm lease
+    {
+      const { m, enroll, key, say, dispatch } = lab();
+      await enroll();
+      say("stalePair"); await dispatch();
+      m.b.book.inboundGone(m.pair.callerAOnB.deviceId);
+      await m.peerB.pumpInbox(key());
+      expect(m.b.deliveredPrompts).toHaveLength(0);
+      m.hostA.close();
+    }
+
+    // 9. Local rebind on active remote seat is refused with 409
+    {
+      const { m, enroll, id } = lab();
+      const s = await enroll();
+      let status = 0;
+      try { m.a.store.rebind(id, s.handle, "localTerminal", { agent: "codex", cwd: m.a.home, profile: null, model: null, name: "other" }); }
+      catch (err) { status = (err as { status: number }).status; }
+      expect(status).toBe(409);
+      m.hostA.close();
+    }
+  });
 });
