@@ -70,6 +70,7 @@ import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.android.terminals.TerminalStatusMark
+import com.agentswitch.kit.api.RemoteSeatModels
 import com.agentswitch.kit.api.RoomClaim
 import com.agentswitch.kit.api.RoomPeer
 import com.agentswitch.kit.api.RoomPeerSearch
@@ -84,11 +85,14 @@ import com.agentswitch.kit.api.TerminalModelOption
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.createRoom
 import com.agentswitch.kit.api.endSeat
+import com.agentswitch.kit.api.remoteSeatModels
 import com.agentswitch.kit.api.renameSeat
 import com.agentswitch.kit.api.resumeSeat
 import com.agentswitch.kit.api.RoomCarry
 import com.agentswitch.kit.api.roomPeers
 import com.agentswitch.kit.api.takeSeat
+import com.agentswitch.kit.api.setRemoteSeatEffort
+import com.agentswitch.kit.api.setRemoteSeatModel
 import com.agentswitch.kit.api.setSeatMuted
 import com.agentswitch.kit.api.seat
 import com.agentswitch.kit.api.setRoomNotes
@@ -165,8 +169,8 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
         Text("@${seat.handle}", color = Theme.ink, style = if (classic) plain(15, FontWeight.SemiBold) else mono(15, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
             androidx.compose.ui.text.buildAnnotatedString {
-                pushStyle(androidx.compose.ui.text.SpanStyle(color = seat.state.wordColor()))
-                append(seat.waitingSays ?: seat.state?.word(look) ?: "—")
+                pushStyle(androidx.compose.ui.text.SpanStyle(color = seat.wordColor()))
+                append(seat.statusWord(look))
                 pop()
                 if (seat.blockedSays != null && seat.waitingSays == null) {
                     pushStyle(androidx.compose.ui.text.SpanStyle(color = if (seat.mark == SeatState.Mark.Amber) Theme.waiting else Theme.secondaryInk))
@@ -214,10 +218,11 @@ private fun androidx.compose.foundation.layout.RowScope.MemberRow(seat: RoomSeat
     seat.card?.color?.let { ProfileDot(it) }
 }
 
-/** Pure rules for live Model & Effort menus and Admin toggle on a room member's card (#5259, #5260, #6064). */
+/** Pure rules for live Model & Effort menus and Admin/End visibility on a room member's card (#5259, #5260, #6064, #6229). */
 internal object SeatCardModelControls {
     fun canLiveSet(seat: RoomSeat, card: SeatCard): Boolean =
-        seat.here && seat.terminal != null && card.sets == true && seat.state != SeatState.Exited && !seat.waitsForSession && !seat.isRemote
+        seat.here && seat.terminal != null && card.sets == true &&
+            seat.state != SeatState.Exited && seat.state != SeatState.Offline && !seat.waitsForSession
 
     fun canToggleAdmin(seat: RoomSeat): Boolean =
         !seat.isUser && seat.here && !seat.isRemote
@@ -226,10 +231,10 @@ internal object SeatCardModelControls {
         !seat.isUser && seat.here && !seat.isRemote
 
     fun canEditModel(seat: RoomSeat, card: SeatCard, options: List<TerminalModelOption>): Boolean =
-        canLiveSet(seat, card) && options.isNotEmpty() && seat.state == SeatState.Idle && seat.asks == null
+        canLiveSet(seat, card) && options.isNotEmpty() && !seat.elsewhere && seat.state == SeatState.Idle && seat.asks == null
 
     fun canEditEffort(seat: RoomSeat, card: SeatCard, levels: List<String>): Boolean {
-        if (!canLiveSet(seat, card) || levels.isEmpty() || seat.asks != null) return false
+        if (!canLiveSet(seat, card) || levels.isEmpty() || seat.elsewhere || seat.asks != null) return false
         if (seat.state == SeatState.Idle) return true
         val whileWorking = TerminalModelMenu.levelTakenWhileWorking(card.agent, card.sets)
         return whileWorking == true && seat.state == SeatState.Busy
@@ -252,6 +257,7 @@ private data class SeatPickerMenu(val head: String?, val anchor: Rect, val actio
 private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back: () -> Unit, mention: (String) -> Unit, close: () -> Unit) {
     val app = LocalAppModel.current
     val nav = LocalNav.current
+    val demo = LocalDemo.current
     val look = LocalLook.current
     val classic = look.isClassic
     val scope = rememberCoroutineScope()
@@ -262,9 +268,25 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
     var confirmResetAvatar by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<String?>(null) }
     var pickerMenu by remember { mutableStateOf<SeatPickerMenu?>(null) }
-    // Ensure terminal model/effort offers are loaded so Model displays canonical names and live pickers work (#5259, #5260).
-    LaunchedEffect(seat?.terminal, app.api) {
-        if (seat?.here == true && seat.terminal != null && app.terminals.list == null) {
+    var remoteModels by remember(seat?.handle, seat?.terminal, seat?.isRemote) { mutableStateOf<RemoteSeatModels?>(null) }
+    // Ensure terminal model/effort offers are loaded for both local seats and cross-node remote seats (#5259, #5260, #6229).
+    LaunchedEffect(seat?.handle, seat?.terminal, seat?.isRemote, app.api, demo) {
+        val current = seat ?: return@LaunchedEffect
+        if (!current.here || current.terminal == null) return@LaunchedEffect
+        if (current.isRemote) {
+            if (demo && BuildConfig.DEBUG) {
+                remoteModels = DemoRooms.remoteModels(current.handle)
+            } else {
+                val api = app.api ?: return@LaunchedEffect
+                remoteModels = try {
+                    api.remoteSeatModels(model.id, current.handle)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } else if (app.terminals.list == null) {
             app.refreshTerminals()
         }
     }
@@ -317,8 +339,8 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
         val gone = seat.left != null
         // Brought with the room from another node (user #328): no session here, nothing to resume; one is given below.
         val brought = seat.waitsForSession
-        // What it is at this turn (#1045, gap 3.2), before what it is (local sessions only).
-        if (!gone && !brought && !seat.isUser && !seat.isRemote) seat.terminal?.let { SeatTurnSection(model, seat, it) }
+        // What it is at this turn (#1045, gap 3.2; cross-node remote proxy #6229), before what it is.
+        if (!gone && !brought && !seat.isUser) seat.terminal?.let { SeatTurnSection(model, seat, it) }
         FormSection(footer = (if (brought) RoomCarry.cardSays(seat.from) else if (!gone) seat.state?.says else null) ?: if (seat.noKit) "这个会话启动时还没有 Chatroom Kit：恢复一次之后，它才能在房间里说话、被消息叫醒。" else null) {
             var first = true
             @Composable fun line(label: String, value: String, mono: Boolean = false, color: Color = Theme.secondaryInk) {
@@ -329,7 +351,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                 first = false
             }
             seat.card?.let { c ->
-                val terminalList = app.terminals.list
+                val terminalList = if (seat.isRemote) remoteModels?.asTerminalList() else app.terminals.list
                 val profileId = c.profileId ?: "default"
                 val modelOptions = terminalList?.profileModelList(c.agent, profileId)?.models
                     ?: terminalList?.models?.get(c.agent)
@@ -346,12 +368,15 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                     val tid = terminalId ?: return
                     scope.launch {
                         busy = true
-                        val ok = run { it.setTerminalModel(tid, option.id) }
+                        val ok = run {
+                            if (seat.isRemote) it.setRemoteSeatModel(model.id, handle, option.id)
+                            else it.setTerminalModel(tid, option.id)
+                        }
                         busy = false
                         if (ok) {
                             delay(600)
                             model.refresh(app.api)
-                            app.terminals.refreshList(app.api)
+                            if (!seat.isRemote) app.terminals.refreshList(app.api)
                         }
                     }
                 }
@@ -360,12 +385,15 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                     val tid = terminalId ?: return
                     scope.launch {
                         busy = true
-                        val ok = run { it.setTerminalEffort(tid, level) }
+                        val ok = run {
+                            if (seat.isRemote) it.setRemoteSeatEffort(model.id, handle, level)
+                            else it.setTerminalEffort(tid, level)
+                        }
                         busy = false
                         if (ok) {
                             delay(600)
                             model.refresh(app.api)
-                            app.terminals.refreshList(app.api)
+                            if (!seat.isRemote) app.terminals.refreshList(app.api)
                         }
                     }
                 }
@@ -440,7 +468,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
                 line("Folder", PathDisplay.short(c.cwd), mono = true)
                 c.mode?.let { line("Mode", lookWord(it)) }
             }
-            line("State", if (gone) "Left" else seat.state?.word(look) ?: "—", color = if (gone) Theme.secondaryInk else seat.state.wordColor())
+            line("State", if (gone) "Left" else seat.statusWord(look), color = if (gone) Theme.secondaryInk else seat.wordColor())
             // A message for it waits: for what (the service's `sayBlocked`), in a line that shows it whole.
             if (!gone) seat.blockedOnCard?.let { why ->
                 FormRow { Text(why, Modifier.weight(1f), color = if (seat.mark == SeatState.Mark.Amber) Theme.waiting else Theme.secondaryInk, style = plain(14)) }
@@ -450,7 +478,7 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
             if (seat.muted) line("Muted", "by @${seat.mutedBy ?: "?"}", color = Theme.waiting)
             line("Seated By", RoomWords.who(seat.addedBy))
             if (!gone) seat.unread?.let { line("Unread", if (it == 0) "全部已读" else "$it 条") }
-            seat.asks?.let { line("Asks", it.title, color = Theme.waiting) }
+            seat.visibleAsks?.let { line("Asks", it.title, color = Theme.waiting) }
             seat.stats?.let { line("Room Cost", it.says) }
         }
         // What it says it is changing (§9): every path it named, and until when.
@@ -511,12 +539,14 @@ private fun SeatCardPage(model: RoomPageModel, handle: String, drawn: Int, back:
             }
         }
         if (!gone) {
-            FormSection(footer = if (seat.isRemote) "Remote node members cannot be set as Admin." else null) {
-                val can = !busy && SeatCardModelControls.canToggleAdmin(seat)
-                fun set(on: Boolean) { scope.launch { busy = true; run { it.setSeat(handle, model.id, on) }; busy = false } }
-                FormRow(Modifier.alpha(if (can) 1f else 0.4f), first = true, onClick = if (can) ({ set(!seat.canAdd) }) else null) {
-                    Text("Admin", Modifier.weight(1f), color = Theme.ink, style = plain(16))
-                    com.agentswitch.android.design.LookSwitch(checked = seat.canAdd, onCheckedChange = if (can) ({ on: Boolean -> set(on) }) else null, enabled = can)
+            if (!seat.isRemote) {
+                FormSection {
+                    val can = !busy && SeatCardModelControls.canToggleAdmin(seat)
+                    fun set(on: Boolean) { scope.launch { busy = true; run { it.setSeat(handle, model.id, on) }; busy = false } }
+                    FormRow(Modifier.alpha(if (can) 1f else 0.4f), first = true, onClick = if (can) ({ set(!seat.canAdd) }) else null) {
+                        Text("Admin", Modifier.weight(1f), color = Theme.ink, style = plain(16))
+                        com.agentswitch.android.design.LookSwitch(checked = seat.canAdd, onCheckedChange = if (can) ({ on: Boolean -> set(on) }) else null, enabled = can)
+                    }
                 }
             }
             // What goes on with it: mention, its terminal, its name here, back from an end, its voice.

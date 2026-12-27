@@ -246,6 +246,10 @@ fun SeatState?.wordColor(): Color = when (this?.mark) {
     else -> Theme.secondaryInk
 }
 
+/** State word colour for a room seat: neutral when busy/waiting in another room (#6229). */
+@Composable
+fun RoomSeat.wordColor(): Color = if (busyElsewhere) Theme.secondaryInk else state.wordColor()
+
 /**
  * Chat Room's own 1-bit pictures (the concept page's): people, a reply's arrow, the Files folder of the Terminals
  * page's top bar, and the dithered key of a seat that only waits.

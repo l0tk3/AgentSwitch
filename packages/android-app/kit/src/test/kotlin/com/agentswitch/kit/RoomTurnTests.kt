@@ -14,8 +14,15 @@ import com.agentswitch.kit.api.RoomTurn
 import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.TurnRead
+import com.agentswitch.kit.api.lastRemoteTurn
 import com.agentswitch.kit.api.lastTurn
+import com.agentswitch.kit.api.remoteSeatModels
+import com.agentswitch.kit.api.remoteSeatTerminal
+import com.agentswitch.kit.api.retryRemoteSeatTurn
+import com.agentswitch.kit.api.setRemoteSeatEffort
+import com.agentswitch.kit.api.setRemoteSeatModel
 import com.agentswitch.kit.api.terminal
+import com.agentswitch.kit.feed.EffortDisplay
 import com.agentswitch.kit.support.KitJson
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -156,5 +163,87 @@ class RoomTurnTests {
         // Cleared, or a later failure: over.
         ledger = ledger.settle("mac-a", listOf(failing("t1", null), failing("t2", 9)), askedAt = 11)
         assertEquals(0, ledger.count)
+    }
+
+    @Test
+    fun retryLedgerIsolatesLocalAndRemoteTerminalIds() {
+        val localKey = RetryLedger.Key("mac-a", RoomTurn.Failure("t1", "s1", 7))
+        val remoteKey = RetryLedger.Key("mac-a", RoomTurn.Failure("t1", "s2", 7, node = "node-studio"))
+        var ledger = assertNotNull(RetryLedger().begin(localKey)).end(localKey, RetryLedger.State.Sent, at = 10)
+        ledger = assertNotNull(ledger.begin(remoteKey)).end(remoteKey, RetryLedger.State.Sent, at = 10)
+
+        val remoteCleared = seat(""","from":"Mac Studio","nodeId":"node-studio"""", terminal = "t1")
+        val localStillFailed = seat(""","failed":{"at":7,"line":"500"}""", terminal = "t1")
+        // Remote seat with same terminal id settles only remoteKey, never localKey.
+        ledger = ledger.settle("mac-a", listOf(remoteCleared, localStillFailed), askedAt = 11)
+        assertEquals(RetryLedger.State.Sent, ledger.state(localKey))
+        assertNull(ledger.state(remoteKey))
+
+        // Local seat clearing settles localKey.
+        val localCleared = seat("", terminal = "t1")
+        ledger = ledger.settle("mac-a", listOf(localCleared), askedAt = 12)
+        assertEquals(0, ledger.count)
+    }
+
+    @Test
+    fun remoteSeatProxyRoutesUseRoomScopedEndpointsAndHonorEtag304() = runTest {
+        val seenHeaders = mutableListOf<Map<String, String>>()
+        val sent = mutableListOf<String>()
+        var recordCalls = 0
+        val transport = FakeTransport({ req, _ ->
+            val path = java.net.URI(req.url).path
+            val query = java.net.URI(req.url).rawQuery
+            seenHeaders += req.headers
+            sent += "${req.method} $path${query?.let { "?$it" } ?: ""}${req.body?.let { " " + String(it) } ?: ""}"
+            when {
+                path == "/rooms/r1/seats/gpu/terminal" ->
+                    """{"terminal":{"id":"term-9a","harness":"claude-code","cwd":"/ml","name":"gpu","status":"working","createdAt":1,"lastOutputAt":2,"agentSessionId":"s-gpu"}}""".toByteArray() to httpResponse(req.url)
+                path == "/rooms/r1/seats/gpu/record" -> {
+                    recordCalls += 1
+                    if (req.headers["If-None-Match"] == "\"v1\"") {
+                        ByteArray(0) to HTTPResponse(304, mapOf("ETag" to "\"v1\""))
+                    } else {
+                        """{"session":{"harness":"claude-code","id":"s-gpu","cwd":"/ml","title":"t","lastText":"","updatedAt":1,"active":true},"items":[{"id":"1","type":"user","ts":1,"text":"run eval"},{"id":"2","type":"answer","ts":2,"text":"done"}],"more":false,"cursor":0,"rev":"r"}""".toByteArray() to
+                            HTTPResponse(200, mapOf("Content-Type" to "application/json", "ETag" to "\"v1\""))
+                    }
+                }
+                path == "/rooms/r1/seats/gpu/retry" ->
+                    """{"ok":true}""".toByteArray() to httpResponse(req.url)
+                path == "/rooms/r1/seats/gpu/models" ->
+                    """{"terminal":{"id":"term-9a","harness":"claude-code","cwd":"/ml","name":"gpu","status":"idle","createdAt":1,"lastOutputAt":2},"models":{"claude-code":[{"id":"opus","name":"Opus 5.5","efforts":["low","high","xhigh"]}]},"efforts":{"claude-code":["low","high"]},"profileModels":{"claude-code":{"p1":{"models":[{"id":"opus-p1","name":"Opus P1","efforts":["high","max"]}],"default":"opus-p1"}}}}""".toByteArray() to httpResponse(req.url)
+                path == "/rooms/r1/seats/gpu/model" || path == "/rooms/r1/seats/gpu/effort" ->
+                    """{"ok":true}""".toByteArray() to httpResponse(req.url)
+                else -> error("unexpected path: $path")
+            }
+        })
+        val client = api(transport)
+
+        val term = client.remoteSeatTerminal("r1", "gpu")
+        assertEquals("s-gpu", term.agentSessionId)
+
+        val turn1 = client.lastRemoteTurn("r1", "gpu", "claude-code", "s-gpu")
+        assertEquals(2, turn1.items.size)
+        assertEquals("\"v1\"", turn1.etag)
+
+        // Second poll passes If-None-Match and returns cached TurnRead on 304.
+        val turn2 = client.lastRemoteTurn("r1", "gpu", "claude-code", "s-gpu", previous = turn1)
+        assertEquals(turn1, turn2)
+        assertEquals("\"v1\"", seenHeaders.last()["If-None-Match"])
+        assertEquals(2, recordCalls)
+
+        val retried = client.retryRemoteSeatTurn("r1", "gpu", RoomTurn.Failure("term-9a", "s-gpu", 99, node = "node-studio"))
+        assertEquals(RoomTurn.Retried.Sent, retried)
+
+        val models = client.remoteSeatModels("r1", "gpu")
+        val list = models.asTerminalList()
+        assertEquals("Opus P1", list.profileModelList("claude-code", "p1")?.models?.single()?.name)
+        assertEquals(listOf("low", "high", "xhigh"), EffortDisplay.levelsCurrent(list, "claude-code", "opus"))
+
+        client.setRemoteSeatModel("r1", "gpu", "opus")
+        client.setRemoteSeatEffort("r1", "gpu", "xhigh")
+
+        assertTrue(sent.any { it == """POST /rooms/r1/seats/gpu/retry {"session":"s-gpu","failedAt":99}""" })
+        assertTrue(sent.any { it == """POST /rooms/r1/seats/gpu/model {"model":"opus"}""" })
+        assertTrue(sent.any { it == """POST /rooms/r1/seats/gpu/effort {"effort":"xhigh"}""" })
     }
 }

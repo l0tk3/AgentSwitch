@@ -95,14 +95,30 @@ class SeatCardControlsTest {
         assertFalse(SeatCardModelControls.canEditModel(agyIdle.copy(card = noSets), noSets, agyOptions))
         assertFalse(SeatCardModelControls.canEditEffort(agyIdle.copy(card = noSets), noSets, levels))
 
-        // Federated remote seat (#6064): cannot live-edit model/effort, cannot toggle Admin, and cannot End locally.
+        // Federated remote seat (#6064, #6229): supports live Model/Effort via Host A proxy when online & not elsewhere,
+        // while keeping Admin and End strictly disabled.
         val remoteCard = agyCard.copy(node = "Mac Studio")
-        val remoteSeat = RoomSeat(handle = "gpu", terminal = "term-9a", from = "Mac Studio", stateName = "idle", card = remoteCard)
+        val remoteSeat = RoomSeat(handle = "gpu", terminal = "term-9a", from = "Mac Studio", nodeId = "node-studio", stateName = "idle", card = remoteCard)
         assertTrue(remoteSeat.isRemote)
-        assertFalse(SeatCardModelControls.canLiveSet(remoteSeat, remoteCard))
+        assertTrue(SeatCardModelControls.canLiveSet(remoteSeat, remoteCard))
+        assertTrue(SeatCardModelControls.canEditModel(remoteSeat, remoteCard, agyOptions))
+        assertTrue(SeatCardModelControls.canEditEffort(remoteSeat, remoteCard, levels))
         assertFalse(SeatCardModelControls.canToggleAdmin(remoteSeat))
         assertFalse(SeatCardModelControls.canEndSeat(remoteSeat))
         assertTrue(SeatCardModelControls.canToggleAdmin(agyIdle))
         assertTrue(SeatCardModelControls.canEndSeat(agyIdle))
+
+        // Remote offline or elsewhere seat disables live editing.
+        val remoteOffline = remoteSeat.copy(stateName = "offline")
+        assertFalse(SeatCardModelControls.canLiveSet(remoteOffline, remoteCard))
+        val remoteElsewhere = remoteSeat.copy(stateName = "busy", elsewhere = true)
+        assertFalse(SeatCardModelControls.canEditModel(remoteElsewhere, remoteCard, agyOptions))
+        assertFalse(SeatCardModelControls.canEditEffort(remoteElsewhere, remoteCard, levels))
+
+        // Remote Claude busy (not elsewhere): Model disabled, Effort enabled.
+        val remoteClaudeCard = claudeCard.copy(node = "Mac Studio")
+        val remoteClaudeBusy = RoomSeat(handle = "gpu-c", terminal = "term-9c", from = "Mac Studio", nodeId = "node-studio", stateName = "busy", card = remoteClaudeCard)
+        assertFalse(SeatCardModelControls.canEditModel(remoteClaudeBusy, remoteClaudeCard, claudeOptions))
+        assertTrue(SeatCardModelControls.canEditEffort(remoteClaudeBusy, remoteClaudeCard, levels))
     }
 }

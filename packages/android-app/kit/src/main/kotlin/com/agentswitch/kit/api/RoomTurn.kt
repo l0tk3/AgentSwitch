@@ -21,8 +21,11 @@ object RoomTurn {
     const val pages = 5
     const val pageSize = 40
 
-    /** The failure Retry was pressed on, as the room said it then. */
-    data class Failure(val terminal: String, val session: String?, val at: Long)
+    /**
+     * The failure Retry was pressed on, as the room said it then.
+     * [node] is non-null for cross-node remote seats (#6229) so remote terminal IDs never collide with local ones.
+     */
+    data class Failure(val terminal: String, val session: String?, val at: Long, val node: String? = null)
 
     /** What became of a Retry. */
     sealed interface Retried {
@@ -44,10 +47,20 @@ object RoomTurn {
  * still that failure in that session, at rest, its input box empty, and takes the same failure once. Never `/input` in
  * its place: that types whatever is there now (review #4309).
  */
-suspend fun AgentSwitchAPI.retryFailedTurn(failure: RoomTurn.Failure): RoomTurn.Retried {
+suspend fun AgentSwitchAPI.retryFailedTurn(failure: RoomTurn.Failure): RoomTurn.Retried =
+    postRetry(listOf("terminals", failure.terminal, "retry"), failure)
+
+/**
+ * Cross-node remote seat proxy: retry a failed turn (`POST /rooms/:id/seats/:handle/retry`, #6229).
+ * Uses the same body and safety/error classification as [retryFailedTurn].
+ */
+suspend fun AgentSwitchAPI.retryRemoteSeatTurn(room: String, handle: String, failure: RoomTurn.Failure): RoomTurn.Retried =
+    postRetry(listOf("rooms", room, "seats", handle, "retry"), failure)
+
+private suspend fun AgentSwitchAPI.postRetry(path: List<String>, failure: RoomTurn.Failure): RoomTurn.Retried {
     val body = JsonObject(mapOf("session" to JsonPrimitive(failure.session), "failedAt" to JsonPrimitive(failure.at)))
     return try {
-        send("POST", listOf("terminals", failure.terminal, "retry"), body, JsonObject.serializer(), OKReply.serializer(), timeout = retryTimeout)
+        send("POST", path, body, JsonObject.serializer(), OKReply.serializer(), timeout = retryTimeout)
         RoomTurn.Retried.Sent
     } catch (e: APIError) {
         when {
@@ -65,9 +78,9 @@ private val retryTimeout = 20.seconds
 
 /**
  * A member's last turn as read from its session's record: which session it is of — what is shown is never another's
- * (review #1205) — and whether its start was further back than was read ([cut]).
+ * (review #1205) — whether its start was further back than was read ([cut]), and optional [etag] for `If-None-Match`.
  */
-data class TurnRead(val harness: String, val session: String, val items: List<RecordItem>, val cut: Boolean) {
+data class TurnRead(val harness: String, val session: String, val items: List<RecordItem>, val cut: Boolean, val etag: String? = null) {
     fun isOf(harness: String, session: String?): Boolean = this.harness == harness && this.session == session
 }
 
@@ -98,6 +111,43 @@ suspend fun AgentSwitchAPI.lastTurn(
         read += 1
     }
     return TurnRead(harness, session, RoomTurn.last(items), cut = !asked(items) && page.more)
+}
+
+/**
+ * Cross-node remote seat's last turn via `GET /rooms/:id/seats/:handle/record` (#6229), honoring `If-None-Match` / `304`
+ * on the first page when polling the same harness & session.
+ */
+suspend fun AgentSwitchAPI.lastRemoteTurn(
+    room: String,
+    handle: String,
+    harness: String,
+    session: String,
+    previous: TurnRead? = null,
+    pageSize: Int = RoomTurn.pageSize,
+    pages: Int = RoomTurn.pages,
+): TurnRead {
+    fun asked(items: List<RecordItem>) = items.any { it.kind == RecordItem.Kind.User }
+    val sameSessionPrev = previous?.takeIf { it.isOf(harness, session) }
+    val first = remoteSeatRecord(room, handle, limit = pageSize, etag = sameSessionPrev?.etag)
+        ?: return sameSessionPrev ?: TurnRead(harness, session, emptyList(), cut = false)
+    var (page, etag) = first
+    if (!asked(page.items) && sameSessionPrev != null) {
+        val at = page.items.firstOrNull()?.let { f -> sameSessionPrev.items.indexOfFirst { it.id == f.id } } ?: -1
+        if (at >= 0) {
+            val joined = sameSessionPrev.items.take(at) + page.items
+            val most = pageSize * pages
+            return TurnRead(harness, session, joined.takeLast(most), cut = sameSessionPrev.cut || joined.size > most, etag = etag)
+        }
+    }
+    var items = page.items
+    var read = 1
+    while (!asked(items) && page.more && read < pages) {
+        val older = remoteSeatRecord(room, handle, limit = pageSize, before = page.cursor) ?: break
+        page = older.first
+        items = page.items + items
+        read += 1
+    }
+    return TurnRead(harness, session, RoomTurn.last(items), cut = !asked(items) && page.more, etag = etag)
 }
 
 /**
@@ -144,7 +194,10 @@ class RetryLedger private constructor(private val states: Map<Key, Entry>) {
         val left = states.filterNot { (key, entry) ->
             val ended = entry.endedAt
             if (key.mac != mac || entry.state == State.Sending || ended == null || askedAt - ended <= 0) return@filterNot false
-            val seat = seats.firstOrNull { it.terminal == key.failure.terminal } ?: return@filterNot false
+            val seat = seats.firstOrNull { s ->
+                if (key.failure.node == null) !s.isRemote && s.terminal == key.failure.terminal
+                else s.isRemote && s.terminal == key.failure.terminal && (s.nodeId ?: s.remoteNode) == key.failure.node
+            } ?: return@filterNot false
             val failed = seat.failed ?: return@filterNot true
             val pressed = key.failure.at
             // The same failure, or one from before it: not over.

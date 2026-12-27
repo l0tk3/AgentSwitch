@@ -1316,8 +1316,13 @@ internal fun MentionPicker(offers: List<String>, seats: List<RoomSeat>, pick: (S
                             if (waits != null) {
                                 pushStyle(androidx.compose.ui.text.SpanStyle(color = Theme.waiting)); append(waits); pop()
                             }
+                            val stateWord = when {
+                                seat == null || waits != null -> null
+                                seat.busyElsewhere -> "在别的群忙"
+                                else -> seat.state?.word(LocalLook.current)
+                            }
                             val rest = listOfNotNull(
-                                seat?.card?.let { RoomArt.agentName(it.agent) }, if (waits == null) seat?.state?.word(LocalLook.current) else null,
+                                seat?.card?.let { RoomArt.agentName(it.agent) }, stateWord,
                                 if (waits == null) seat?.blockedSays else null, if (seat?.muted == true) "Muted" else null,
                             ).joinToString(" · ")
                             if (waits != null && rest.isNotEmpty()) append(" · ")

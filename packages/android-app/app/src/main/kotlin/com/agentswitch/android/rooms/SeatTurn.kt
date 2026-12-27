@@ -46,8 +46,11 @@ import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.TerminalPermission
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.TurnRead
+import com.agentswitch.kit.api.lastRemoteTurn
 import com.agentswitch.kit.api.lastTurn
+import com.agentswitch.kit.api.remoteSeatTerminal
 import com.agentswitch.kit.api.retryFailedTurn
+import com.agentswitch.kit.api.retryRemoteSeatTurn
 import com.agentswitch.kit.api.terminal
 import com.agentswitch.kit.feed.RecordDisplay
 import kotlinx.coroutines.CancellationException
@@ -71,6 +74,7 @@ class SeatTurn(
     private val room: String, val handle: String, val terminal: String, private val mac: String?,
     private val api: () -> AgentSwitchAPI?, private val session: () -> Int, private val scope: CoroutineScope,
     private val rooms: RoomsStore, private val on: Int, private val refresh: suspend (AgentSwitchAPI) -> Unit,
+    val isRemote: Boolean = false,
 ) {
     /** Its last turn as read, with the session it is of. */
     private var read by mutableStateOf<TurnRead?>(null)
@@ -103,11 +107,13 @@ class SeatTurn(
         read = TurnRead(info.harness, info.agentSessionId ?: "", RoomTurn.last(items), cut = false)
     }
 
-    /** The failure shown, as Retry would be pressed on it: its Mac, terminal, session and time; null: none, or no time to tell it by. */
+    /** The failure shown, as Retry would be pressed on it: its Mac, terminal, session and time; null: none, elsewhere, or no time to tell it by. */
     fun failure(seat: RoomSeat): RetryLedger.Key? {
+        if (seat.elsewhere) return null
         val at = seat.failed?.at ?: return null
         if (seat.terminal != terminal) return null
-        return RetryLedger.Key(mac, RoomTurn.Failure(terminal, seat.failed?.session?.id, at))
+        val node = if (isRemote || seat.isRemote) (seat.nodeId ?: seat.remoteNode) else null
+        return RetryLedger.Key(mac, RoomTurn.Failure(terminal, seat.failed?.session?.id, at, node = node))
     }
 
     /** Retry may be pressed: the Mac is still the one, and none is on its way on this failure, from here or a card opened earlier. */
@@ -115,7 +121,7 @@ class SeatTurn(
 
     /** What became of a Retry on this failure (review #1238). */
     fun retrySays(seat: RoomSeat): String? = failure(seat)?.let { key -> when (rooms.retries.state(key)) {
-        RetryLedger.State.Unsure -> "可能已经重试，请先打开终端查看。"
+        RetryLedger.State.Unsure -> if (isRemote) "可能已经重试，请稍候刷新查看。" else "可能已经重试，请先打开终端查看。"
         RetryLedger.State.Sent -> "已重试。"
         RetryLedger.State.Sending, null -> said?.takeIf { it.first == key }?.second
     } }
@@ -123,11 +129,11 @@ class SeatTurn(
     /** Another failure, or none: what was said of the last one goes. */
     fun failureChanged() { said = null }
 
-    /** Read once: its terminal, then its session's last turn. */
+    /** Read once: its terminal, then its session's last turn (using Host A proxy routes for cross-node remote seats; #6229). */
     suspend fun look() {
         val api = own() ?: return
         try {
-            val now = api.terminal(terminal)
+            val now = if (isRemote) api.remoteSeatTerminal(room, handle) else api.terminal(terminal)
             if (!live()) return
             info = now
             // Another session in the terminal (a /resume): the other's turn goes at once, before this one is read.
@@ -140,7 +146,10 @@ class SeatTurn(
             }
             // A session just begun has no record until something is said in it: nothing done yet, not a fault. One that
             // was read and is gone since is said below (stale).
-            val fresh = try { api.lastTurn(now.harness, session, previous = read) } catch (e: APIError.Http) {
+            val fresh = try {
+                if (isRemote) api.lastRemoteTurn(room, handle, now.harness, session, previous = read)
+                else api.lastTurn(now.harness, session, previous = read)
+            } catch (e: APIError.Http) {
                 if (e.status != 404 || e.detail != "no such session" || shown?.items?.isNotEmpty() == true) throw e
                 TurnRead(now.harness, session, emptyList(), cut = false)
             }
@@ -170,7 +179,9 @@ class SeatTurn(
             // Broken off, it may have gone.
             var came: RetryLedger.State? = RetryLedger.State.Unsure
             try {
-                when (val went = api.retryFailedTurn(key.failure)) {
+                val went = if (isRemote) api.retryRemoteSeatTurn(room, handle, key.failure)
+                else api.retryFailedTurn(key.failure)
+                when (went) {
                     RoomTurn.Retried.Sent -> came = RetryLedger.State.Sent
                     RoomTurn.Retried.Unsure -> Unit
                     is RoomTurn.Retried.Refused -> {
@@ -198,28 +209,32 @@ fun SeatTurnSection(model: RoomPageModel, seat: RoomSeat, terminal: String) {
     val nav = LocalNav.current
     val demo = LocalDemo.current
     val screen = LocalDemoScreen.current
-    val turn = remember(model, seat.handle, terminal) {
-        SeatTurn(model.id, seat.handle, terminal, app.profile?.fingerprint, { app.api }, { app.session }, app.scope, app.rooms, model.opened, { model.refresh(it) })
-            .also { t -> if (demo) DemoRooms.turn(seat.handle, screen)?.let { (info, items) -> t.demo(info, items) } }
+    val turn = remember(model, seat.handle, terminal, seat.isRemote) {
+        SeatTurn(
+            model.id, seat.handle, terminal, app.profile?.fingerprint, { app.api }, { app.session },
+            app.scope, app.rooms, model.opened, { model.refresh(it) }, isRemote = seat.isRemote,
+        ).also { t -> if (demo) DemoRooms.turn(seat.handle, screen)?.let { (info, items) -> t.demo(info, items) } }
     }
     if (!demo) WhileStarted(turn) { while (true) { turn.look(); delay(SeatTurn.pollIntervalMs) } }
     LaunchedEffect(turn, seat.failed?.at) { turn.failureChanged() }
 
-    // Its terminal's page, the simple view the Terminals tab opens, over the card: every step is there, and a
-    // permission or a question is answered there (user #1522, #1525).
-    val page = turn.info ?: if (turn.live()) app.terminals.terminals.firstOrNull { it.id == terminal } else null
+    // Its terminal's page, the simple view the Terminals tab opens, over the card: local seats only (remote seats
+    // keep Open Terminal hidden on phone; #6229).
+    val page = if (seat.isRemote) null else (turn.info ?: if (turn.live()) app.terminals.terminals.firstOrNull { it.id == terminal } else null)
     val open: (() -> Unit)? = page?.let { t -> { if (turn.live()) nav.push("terminal/${t.id}") { TerminalPage(t, from = "Back") } } }
 
     FormSection("This Turn") {
         var first = true
-        val failed = seat.failed
+        val failed = seat.visibleFailed
         if (failed != null && seat.state != SeatState.Exited) {
             FormRow(first = first) { FailedTurn(failed.line.orEmpty(), turn.retrySays(seat), demo || turn.canRetry(seat)) { turn.retry(seat) } }
             first = false
         }
-        turn.asks.firstOrNull()?.let { ask ->
-            FormRow(Modifier.semantics(mergeDescendants = true) {}, first = first, onClick = open) { Asks(ask, turn.asks.size - 1) }
-            first = false
+        if (!seat.elsewhere) {
+            turn.asks.firstOrNull()?.let { ask ->
+                FormRow(Modifier.semantics(mergeDescendants = true) {}, first = first, onClick = open) { Asks(ask, turn.asks.size - 1, opens = open != null, remoteNode = seat.remoteNode) }
+                first = false
+            }
         }
         FormRow(first = first, onClick = open) { TurnLines(turn, seat, opens = open != null) }
     }
@@ -249,10 +264,10 @@ private fun TurnLines(turn: SeatTurn, seat: RoomSeat, opens: Boolean) {
                 Text(flat(last.text), color = Theme.secondaryInk, style = plain(13), maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
         }
-        // What it is at now: trying its service again, compacting, or the tool in hand; nothing once it has stopped.
+        // What it is at now: trying its service again, compacting, or the tool in hand; suppressed when working elsewhere (#6229).
         val info = turn.info
-        if (info != null && turn.working) {
-            if (seat.compacting && info.retry == null) {
+        if (!seat.elsewhere && info != null && turn.working) {
+            if (seat.visibleCompacting && info.retry == null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
                     BrailleSpinner()
                     Text("正在压缩上下文…", color = Theme.secondaryInk, style = plain(13))
@@ -283,12 +298,18 @@ private fun FailedTurn(line: String, said: String?, can: Boolean, retry: () -> U
     }
 }
 
-/** Its terminal waits for the user (user #1525): what it asks, answered on its terminal's page. */
+/** Its terminal waits for the user (user #1525): what it asks, answered on its terminal's page (read-only for remote seats). */
 @Composable
-private fun Asks(ask: TerminalPermission, more: Int) {
+private fun Asks(ask: TerminalPermission, more: Int, opens: Boolean, remoteNode: String?) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(if (ask.isQuestion) "等你回答" else "等你确认权限", color = Theme.waiting, style = strong())
         if (ask.summary.isNotEmpty()) Text(ask.summary, color = Theme.ink, style = plain(13), maxLines = 3, overflow = TextOverflow.Ellipsis)
-        Text(if (more > 0) "还有 $more 个 · 点开处理" else "点开处理", color = Theme.inkDim, style = mono(11))
+        val hint = if (opens) {
+            if (more > 0) "还有 $more 个 · 点开处理" else "点开处理"
+        } else {
+            val where = remoteNode ?: "远端节点"
+            if (more > 0) "还有 $more 个 · 在 $where 上处理" else "在 $where 上处理"
+        }
+        Text(hint, color = Theme.inkDim, style = mono(11))
     }
 }

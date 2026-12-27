@@ -1,6 +1,7 @@
 package com.agentswitch.kit.api
 
 import com.agentswitch.kit.support.KitJson
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -141,6 +142,43 @@ internal fun addSeatBody(terminal: String, nodeId: String? = null, canAdd: Boole
 /** A session running on the Mac asked (or a mutually-paired remote peer via [nodeId]) takes a seat. */
 suspend fun AgentSwitchAPI.seat(terminal: String, room: String, canAdd: Boolean? = null, nodeId: String? = null): RoomSeat =
     post(listOf("rooms", room, "seats"), addSeatBody(terminal, nodeId = nodeId, canAdd = canAdd), JsonObject.serializer(), SeatReply.serializer()).seat
+
+/** Cross-node remote seat proxy: terminal info (`GET /rooms/:id/seats/:handle/terminal`, #6229). */
+suspend fun AgentSwitchAPI.remoteSeatTerminal(room: String, handle: String): TerminalInfo =
+    get(listOf("rooms", room, "seats", handle, "terminal"), TerminalEnvelope.serializer(), alone = true).terminal
+
+/**
+ * Cross-node remote seat proxy: session record page (`GET /rooms/:id/seats/:handle/record?limit=&before=`, #6229).
+ * Sends `If-None-Match` when [etag] is given; returns null on 304 Not Modified.
+ */
+suspend fun AgentSwitchAPI.remoteSeatRecord(
+    room: String,
+    handle: String,
+    limit: Int = RoomTurn.pageSize,
+    before: Long? = null,
+    etag: String? = null,
+): Pair<SessionRecord, String?>? {
+    val query = mutableListOf(URLQueryItem("limit", limit.toString()))
+    if (before != null) query.add(URLQueryItem("before", before.toString()))
+    return versioned(listOf("rooms", room, "seats", handle, "record"), query, etag, SessionRecord.serializer(), alone = true)
+}
+
+/** Cross-node remote seat proxy: model & effort offers (`GET /rooms/:id/seats/:handle/models`, #6229). */
+suspend fun AgentSwitchAPI.remoteSeatModels(room: String, handle: String): RemoteSeatModels =
+    get(listOf("rooms", room, "seats", handle, "models"), RemoteSeatModels.serializer(), alone = true)
+
+/** Cross-node remote seat proxy: switch model (`POST /rooms/:id/seats/:handle/model`, #6229). */
+suspend fun AgentSwitchAPI.setRemoteSeatModel(room: String, handle: String, model: String) {
+    send("POST", listOf("rooms", room, "seats", handle, "model"), ModelBody(model), ModelBody.serializer(), OKReply.serializer(), timeout = remoteSeatWriteTimeout)
+}
+
+/** Cross-node remote seat proxy: switch thinking effort (`POST /rooms/:id/seats/:handle/effort`, #6229). */
+suspend fun AgentSwitchAPI.setRemoteSeatEffort(room: String, handle: String, effort: String) {
+    send("POST", listOf("rooms", room, "seats", handle, "effort"), EffortBody(effort), EffortBody.serializer(), OKReply.serializer(), timeout = remoteSeatWriteTimeout)
+}
+
+/** Host A waits up to 20 s for Peer B on proxied model/effort writes; give the phone request headroom above that. */
+private val remoteSeatWriteTimeout = 25.seconds
 
 /** `Can Add Sessions` for one seat. */
 suspend fun AgentSwitchAPI.setSeat(handle: String, room: String, canAdd: Boolean): RoomSeat =

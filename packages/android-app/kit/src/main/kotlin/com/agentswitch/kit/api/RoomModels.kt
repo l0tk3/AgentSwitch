@@ -158,6 +158,8 @@ data class RoomSeat(
      * here. Such a member has no terminal and shows `exited` until a session of this node takes its seat.
      */
     val from: String? = null,
+    /** Paired peer node id for a live cross-node remote seat (#6229); null for local seats. */
+    val nodeId: String? = null,
     /** The user's seat only: the name the user goes by, the same in every room (user #591); null: "You". */
     val name: String? = null,
     /**
@@ -207,31 +209,58 @@ data class RoomSeat(
     /** It waits to try its service again (the iPhone's `retrying`). */
     val retrying: Boolean get() = retryingSaid != null && retryingSaid !is JsonNull
 
+    /** Whether this seat's busy/waiting turn belongs to another room or direct terminal (#6229). */
+    val busyElsewhere: Boolean get() = elsewhere && (state == SeatState.Busy || state == SeatState.Waiting)
+
+    /** Failure shown in this room: suppressed when the active turn belongs elsewhere (#6229). */
+    val visibleFailed: Failed? get() = if (elsewhere) null else failed
+
+    /** Screen prompt shown in this room: suppressed when the active turn belongs elsewhere (#6229). */
+    val visibleAsks: SeatAsks? get() = if (elsewhere) null else asks
+
+    /** Compacting indicator for this room: suppressed when the active turn belongs elsewhere (#6229). */
+    val visibleCompacting: Boolean get() = !elsewhere && compacting
+
+    /** Retrying indicator for this room: suppressed when the active turn belongs elsewhere (#6229). */
+    val visibleRetrying: Boolean get() = !elsewhere && retrying
+
     /** At rest and a message cannot be typed in: the user's to see to, drawn as what waits on the user (the Mac's `sayHeld`). */
     val sayHeld: Boolean get() = state == SeatState.Idle && !sayBlocked.isNullOrEmpty() && sayBlocked != sayTrying
 
     /**
      * Why it cannot take a message now, as the Mac says it: `打不进去：输入框里有字` at rest, `正在尝试投递` while one is on its
-     * way, what it waits on the user for when the service names it (agy asking to be rated). Null in any other state.
+     * way, what it waits on the user for when the service names it (agy asking to be rated). Null in any other state,
+     * and suppressed for `Waiting` when `elsewhere` is true (#6229; preserved for `Idle`).
      */
     val blockedSays: String?
         get() {
             val why = sayBlocked?.takeIf { it.isNotEmpty() } ?: return null
             return when (state) {
                 SeatState.Idle -> if (why == sayTrying) why else "打不进去：$why"
-                SeatState.Waiting -> why
+                SeatState.Waiting -> if (elsewhere) null else why
                 else -> null
             }
         }
 
     /** Waiting on the user for what the service names: said in place of `Waiting`, before all else (the Mac's list). */
-    val waitingSays: String? get() = if (state == SeatState.Waiting) blockedSays else null
+    val waitingSays: String? get() = if (state == SeatState.Waiting && !elsewhere) blockedSays else null
 
     /** [blockedSays] for its card, unless the card's `Asks` line says the same (review #4536). */
-    val blockedOnCard: String? get() = blockedSays?.takeIf { it != asks?.title }
+    val blockedOnCard: String? get() = blockedSays?.takeIf { it != visibleAsks?.title }
 
-    /** How its mark is drawn: as what waits on the user while it is held at rest, else as its state. */
-    val mark: SeatState.Mark? get() = if (sayHeld) SeatState.Mark.Amber else state?.mark
+    /** How its mark is drawn: held while idle & blocked, muted when busy/waiting elsewhere (#6229), else its state. */
+    val mark: SeatState.Mark?
+        get() = when {
+            sayHeld -> SeatState.Mark.Amber
+            busyElsewhere -> SeatState.Mark.Held
+            else -> state?.mark
+        }
+
+    /** Status word for this room: shows neutral `"在别的群忙"` when busy/waiting elsewhere (#6229). */
+    fun statusWord(look: InterfaceLook): String = when {
+        busyElsewhere -> "在别的群忙"
+        else -> waitingSays ?: state?.word(look) ?: "—"
+    }
 
     /** How a member was taken back (the iPhone's `RoomSeat.Rewound`). */
     @Serializable
@@ -248,8 +277,8 @@ data class RoomSeat(
     /** Name of the remote node this seat belongs to (federated cross-node seat or carried-over seat), if any. */
     val remoteNode: String? get() = (from ?: card?.node)?.takeIf { it.isNotBlank() }
 
-    /** Live cross-node federated seat running on a mutually-paired peer (#6064): has both a remote node and a terminal id. */
-    val isRemote: Boolean get() = !isUser && terminal != null && remoteNode != null
+    /** Live cross-node federated seat running on a mutually-paired peer (#6064, #6229): has both a remote node and a terminal id. */
+    val isRemote: Boolean get() = !isUser && terminal != null && (remoteNode != null || !nodeId.isNullOrBlank())
 
     /** Brought with the room from another node and still in it: no session here yet, nothing to resume (the Mac's `waitsForSession`). */
     val waitsForSession: Boolean get() = from != null && terminal == null && here && !isUser
@@ -735,6 +764,8 @@ data class RoomAttentionItem(
     val kind: String = "",
     val handle: String? = null,
     val terminal: String? = null,
+    /** Paired peer node id when the item belongs to a cross-node remote seat (#6229); null for local seats. */
+    val nodeId: String? = null,
     val task: Int? = null,
     /** For one `blocked`: the topic whose status it is (user #837) — a tap opens it. */
     val topic: Int? = null,

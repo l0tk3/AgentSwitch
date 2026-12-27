@@ -175,7 +175,7 @@ private fun OwnerRows(detail: RoomDetail?, owner: String?, enabled: Boolean, pic
             PickMark(on)
             RoomAvatarView(seat, side = 22.dp)
             Text("@${seat.handle}", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(seat.state?.word(LocalLook.current) ?: "—", color = seat.state.wordColor(), style = mono(11), maxLines = 1)
+            Text(seat.statusWord(LocalLook.current), color = seat.wordColor(), style = mono(11), maxLines = 1)
         }
     }
 }

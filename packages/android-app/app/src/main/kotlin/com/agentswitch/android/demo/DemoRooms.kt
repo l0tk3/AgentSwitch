@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import com.agentswitch.kit.api.ClassicAvatar
+import com.agentswitch.kit.api.RemoteSeatModels
 import com.agentswitch.kit.api.RoomAvatar
 import com.agentswitch.kit.api.RoomAvatarLibrary
 import com.agentswitch.kit.api.RoomClaim
@@ -27,9 +28,11 @@ import com.agentswitch.kit.api.RoomTaskCounts
 import com.agentswitch.kit.api.RoomTopicInfo
 import com.agentswitch.kit.api.RecordItem
 import com.agentswitch.kit.api.RecordStep
+import com.agentswitch.kit.api.SeatAsks
 import com.agentswitch.kit.api.SeatCard
 import com.agentswitch.kit.api.TerminalActivity
 import com.agentswitch.kit.api.TerminalInfo
+import com.agentswitch.kit.api.TerminalModelOption
 import com.agentswitch.kit.api.TerminalPermission
 import com.agentswitch.kit.api.TerminalStatus
 
@@ -88,11 +91,26 @@ object DemoRooms {
 
     /**
      * The first member's turn on its card (`roomcard`), as it failed (`roomturnfailed`) or waits for a permission
-     * (`roomturnasks`): its terminal, and its record's items.
+     * (`roomturnasks`), plus the cross-node remote seat's turn (`roomcardremote`; #6229): its terminal and record items.
      */
     fun turn(handle: String, screen: String?): Pair<TerminalInfo, List<RecordItem>>? {
-        if (handle != "daemon") return null
         fun ago(seconds: Int): Long = System.currentTimeMillis() - seconds * 1000L
+        if (handle == "gpu-worker" && screen == "roomcardremote") {
+            val info = TerminalInfo(
+                id = "term-9a", harness = "claude-code", cwd = "/Users/dev/ml-train", name = "gpu-worker",
+                status = TerminalStatus.Idle, createdAt = ago(2700), lastOutputAt = ago(12),
+                agentSessionId = "s-gpu", statusSince = ago(45),
+            )
+            val items = listOf(
+                RecordItem(id = "r1", kind = RecordItem.Kind.User, at = ago(95), text = "@gpu-worker 跑一轮 eval benchmark，把延迟分位数发回频道。"),
+                RecordItem(id = "r2", kind = RecordItem.Kind.Work, at = ago(50), seconds = 42, steps = listOf(
+                    RecordStep(kind = RecordStep.Kind.Read, text = "scripts/eval_bench.py"),
+                    RecordStep(kind = RecordStep.Kind.Run, text = "python3 scripts/eval_bench.py --batch 32"),
+                )),
+            )
+            return info to items
+        }
+        if (handle != "daemon") return null
         val failed = screen == "roomturnfailed"
         val asks = screen == "roomturnasks"
         val info = TerminalInfo(
@@ -122,18 +140,36 @@ object DemoRooms {
             if (it.handle == "daemon") it.copy(stateName = "idle", failed = RoomSeat.Failed(at = ago(1), line = "API Error: 529 overloaded_error", session = RoomSeat.Failed.Session("demo"))) else it
         })
 
-    /** [detail] with live & offline cross-node remote seats (`roommembersremote`, `roomcardremote`; #6064). */
+    /** Sample remote model/effort offers (`GET /rooms/:id/seats/:handle/models`; #6229) for `roomcardremote`. */
+    fun remoteModels(handle: String): RemoteSeatModels? {
+        if (handle != "gpu-worker") return null
+        return RemoteSeatModels(
+            models = mapOf(
+                "claude-code" to listOf(
+                    TerminalModelOption(id = "claude-opus-5-5", name = "Opus 5.5", efforts = listOf("low", "medium", "high", "xhigh", "max")),
+                    TerminalModelOption(id = "claude-sonnet-4-6", name = "Sonnet 4.6", efforts = listOf("low", "medium", "high")),
+                ),
+            ),
+            efforts = mapOf("claude-code" to listOf("low", "medium", "high", "xhigh", "max")),
+        )
+    }
+
+    /** [detail] with live & offline cross-node remote seats plus an `elsewhere` seat (`roommembersremote`, `roomcardremote`; #6064, #6229). */
     val remoteDetail: RoomDetail
         get() = detail.copy(
-            seats = detail.seats + listOf(
+            seats = detail.seats.map {
+                if (it.handle == "web") it.copy(stateName = "waiting", elsewhere = true, asks = SeatAsks(title = "Other room permission"))
+                else it
+            } + listOf(
                 RoomSeat(
                     handle = "gpu-worker", terminal = "term-9a", face = webFace, joinedAt = ago(45),
-                    from = "Mac Studio", stateName = "busy", kit = true,
-                    card = SeatCard(agent = "claude-code", name = "gpu-worker", cwd = "/Users/dev/ml-train", model = "claude-opus-5-5", node = "Mac Studio"),
+                    from = "Mac Studio", nodeId = "node-studio", stateName = "idle", kit = true,
+                    failed = RoomSeat.Failed(at = ago(1), line = "API Error: 529 overloaded_error", session = RoomSeat.Failed.Session("s-gpu")),
+                    card = SeatCard(agent = "claude-code", name = "gpu-worker", cwd = "/Users/dev/ml-train", model = "claude-opus-5-5", effort = "high", node = "Mac Studio", sets = true),
                 ),
                 RoomSeat(
                     handle = "linux-eval", terminal = "term-8b", face = docsFace, joinedAt = ago(90),
-                    from = "Linux GPU", stateName = "offline", kit = true,
+                    from = "Linux GPU", nodeId = "node-linux", stateName = "offline", kit = true,
                     card = SeatCard(agent = "codex", name = "linux-eval", cwd = "/srv/eval", model = "gpt-6-luna", node = "Linux GPU"),
                 ),
             ),

@@ -1,5 +1,6 @@
 package com.agentswitch.kit
 
+import com.agentswitch.kit.api.RoomAttentionItem
 import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomInfo
 import com.agentswitch.kit.api.RoomSeat
@@ -9,6 +10,7 @@ import com.agentswitch.kit.api.RoomTitleMembers
 import com.agentswitch.kit.api.SeatState
 import com.agentswitch.kit.api.dot
 import com.agentswitch.kit.api.strip
+import com.agentswitch.kit.design.InterfaceLook
 import com.agentswitch.kit.support.KitJson
 import kotlinx.serialization.json.JsonNull
 import kotlin.test.Test
@@ -118,5 +120,66 @@ class RoomPresenceTests {
             assertTrue((way.text.contains("Paused") || way.text.startsWith("‖")) && way.text.contains("后解散"), way.toString())
         }
         assertEquals("+2 · 2 个等你 · Paused · 5 小时后解散", RoomTitleLine.spoken(six, 6, paused = true, life = "5 小时后解散"))
+    }
+
+    @Test
+    fun elsewhereSuppressesWaitingBusyAsksFailedCompactingWhilePreservingIdleSayBlocked() {
+        val waitingElsewhere = seat(
+            """{"handle":"w","state":"waiting","elsewhere":true,"sayBlocked":"等你选","asks":{"title":"Trust?","options":["Yes"],"trust":true},"failed":{"at":5,"line":"500"},"compacting":true,"retrying":{"at":9}}""",
+        )
+        assertEquals(SeatState.Mark.Held, waitingElsewhere.dot)
+        assertEquals(SeatState.Mark.Held, waitingElsewhere.mark)
+        assertTrue(waitingElsewhere.busyElsewhere)
+        assertNull(waitingElsewhere.waitingSays)
+        assertNull(waitingElsewhere.blockedSays)
+        assertNull(waitingElsewhere.blockedOnCard)
+        assertNull(waitingElsewhere.visibleAsks)
+        assertNull(waitingElsewhere.visibleFailed)
+        assertFalse(waitingElsewhere.visibleCompacting)
+        assertFalse(waitingElsewhere.visibleRetrying)
+        assertEquals("在别的群忙", waitingElsewhere.statusWord(InterfaceLook.Classic))
+        assertEquals("在别的群忙", waitingElsewhere.statusWord(InterfaceLook.Pixel))
+
+        val busyElsewhere = seat("""{"handle":"b","state":"busy","elsewhere":true,"compacting":true,"retrying":{"at":3}}""")
+        assertEquals(SeatState.Mark.Held, busyElsewhere.dot)
+        assertEquals(SeatState.Mark.Held, busyElsewhere.mark)
+        assertFalse(busyElsewhere.visibleCompacting)
+        assertEquals("在别的群忙", busyElsewhere.statusWord(InterfaceLook.Classic))
+
+        // Idle + elsewhere still preserves sayBlocked (打不进去), while suppressing failed badge.
+        val idleElsewhere = seat("""{"handle":"i","state":"idle","elsewhere":true,"sayBlocked":"输入框里有字","failed":{"at":8,"line":"502"}}""")
+        assertTrue(idleElsewhere.sayHeld)
+        assertEquals("打不进去：输入框里有字", idleElsewhere.blockedSays)
+        assertEquals("打不进去：输入框里有字", idleElsewhere.blockedOnCard)
+        assertEquals(SeatState.Mark.Amber, idleElsewhere.mark)
+        assertEquals(SeatState.Mark.Ready, idleElsewhere.dot)
+        assertNull(idleElsewhere.visibleFailed)
+        assertFalse(idleElsewhere.busyElsewhere)
+
+        // RoomTitleMembers must not count elsewhere waiting/busy seats as 等你 or 工作中.
+        assertEquals("2 位成员", RoomTitleMembers.words(listOf(waitingElsewhere, busyElsewhere)))
+        assertEquals("3 位成员", RoomTitleMembers.words(listOf(waitingElsewhere, busyElsewhere, idleElsewhere)))
+    }
+
+    @Test
+    fun seatAndAttentionDecodeNodeId() {
+        val remoteSeat = seat("""{"handle":"gpu","terminal":"t9","from":"Mac Studio","nodeId":"node-studio","state":"idle"}""")
+        assertEquals("node-studio", remoteSeat.nodeId)
+        assertTrue(remoteSeat.isRemote)
+
+        val localSeat = seat("""{"handle":"local","terminal":"t1","state":"idle"}""")
+        assertNull(localSeat.nodeId)
+        assertFalse(localSeat.isRemote)
+
+        val remoteAttention = KitJson.decodeFromString(
+            RoomAttentionItem.serializer(),
+            """{"room":"r1","roomName":"Dev","kind":"permission","handle":"gpu","terminal":"t9","nodeId":"node-studio","text":"Bash"}""",
+        )
+        assertEquals("node-studio", remoteAttention.nodeId)
+        val localAttention = KitJson.decodeFromString(
+            RoomAttentionItem.serializer(),
+            """{"room":"r1","roomName":"Dev","kind":"permission","handle":"dev","terminal":"t1","text":"Bash"}""",
+        )
+        assertNull(localAttention.nodeId)
     }
 }

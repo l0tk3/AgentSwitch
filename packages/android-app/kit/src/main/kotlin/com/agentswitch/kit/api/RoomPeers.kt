@@ -2,6 +2,9 @@ package com.agentswitch.kit.api
 
 import com.agentswitch.kit.support.KitJson
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
@@ -103,4 +106,45 @@ object RoomPeerSearch {
             words.all { it in hay }
         }
     }
+}
+
+/**
+ * Model and effort offers fetched via Host A for a cross-node remote seat (`GET /rooms/:id/seats/:handle/models`, #6229).
+ * Exposes [asTerminalList] so [com.agentswitch.kit.feed.EffortDisplay] and `profileModelList` work identically to local seats.
+ */
+@Serializable(with = RemoteSeatModelsSerializer::class)
+data class RemoteSeatModels(
+    val terminal: TerminalInfo? = null,
+    val models: Map<String, List<TerminalModelOption>> = emptyMap(),
+    val defaults: Map<String, String> = emptyMap(),
+    val efforts: Map<String, List<String>> = emptyMap(),
+    val effortDefaults: Map<String, String> = emptyMap(),
+    val daybreak: Map<String, Boolean> = emptyMap(),
+    val profileModels: Map<String, Map<String, ProfileModelList>> = emptyMap(),
+) {
+    fun asTerminalList(): TerminalList = TerminalList(
+        terminals = listOfNotNull(terminal),
+        agents = emptyList(),
+        models = models,
+        defaults = defaults,
+        efforts = efforts,
+        effortDefaults = effortDefaults,
+        daybreak = daybreak,
+        profileModels = profileModels,
+    )
+}
+
+internal object RemoteSeatModelsSerializer : ObjectReader<RemoteSeatModels>("RemoteSeatModels") {
+    override fun read(o: JsonObject): RemoteSeatModels = RemoteSeatModels(
+        terminal = o.lenient("terminal", TerminalInfo.serializer()),
+        models = o.lenient("models", MapSerializer(String.serializer(), ListSerializer(TerminalModelOption.serializer()))) ?: emptyMap(),
+        defaults = o.lenient("defaults", MapSerializer(String.serializer(), String.serializer())) ?: emptyMap(),
+        efforts = o.lenient("efforts", MapSerializer(String.serializer(), ListSerializer(String.serializer()))) ?: emptyMap(),
+        effortDefaults = o.lenient("effortDefaults", MapSerializer(String.serializer(), String.serializer())) ?: emptyMap(),
+        daybreak = o.lenient("daybreak", MapSerializer(String.serializer(), Boolean.serializer())) ?: emptyMap(),
+        profileModels = o.lenient(
+            "profileModels",
+            MapSerializer(String.serializer(), MapSerializer(String.serializer(), ProfileModelList.serializer())),
+        ) ?: emptyMap(),
+    )
 }

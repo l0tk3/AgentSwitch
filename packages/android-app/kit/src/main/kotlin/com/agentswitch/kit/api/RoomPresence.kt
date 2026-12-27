@@ -3,10 +3,20 @@ package com.agentswitch.kit.api
 // Who is in a room and what each is at, under the room's name (user #3113; concept #2470): the members' faces, each
 // ringed in its state's colour, and the one word that matters most. The iPhone's `RoomPresence.swift`.
 
-/** The mark on its face: what it is at, as [SeatState.mark]; red once its last turn failed, at work while it retries. */
+/**
+ * The mark on its face: what it is at, as [SeatState.mark]; red once its last turn failed, at work while it retries.
+ * When [RoomSeat.elsewhere] is true, active turn badges (`waiting`/`busy`/`failed`/`retrying`) belong to another room
+ * and are suppressed here (#6229).
+ */
 val RoomSeat.dot: SeatState.Mark
     get() {
         if (!here) return SeatState.Mark.Ended
+        if (elsewhere) {
+            return when (state) {
+                SeatState.Busy, SeatState.Waiting -> SeatState.Mark.Held
+                else -> state?.mark ?: SeatState.Mark.Ended
+            }
+        }
         if (failed != null && state != SeatState.Exited) return SeatState.Mark.Red
         if (retrying && state == SeatState.Busy) return SeatState.Mark.Spinner
         return state?.mark ?: SeatState.Mark.Ended
@@ -41,10 +51,10 @@ object RoomTitleMembers {
         return if (more > 0) "+$more · ${word(seats)}" else word(seats)
     }
 
-    /** What matters most of [seats]: `2 个等你`, else `2 个工作中`, else `3 位成员`. */
+    /** What matters most of [seats]: `2 个等你`, else `2 个工作中`, else `3 位成员` (ignores `elsewhere` seats; #6229). */
     fun word(seats: List<RoomSeat>): String {
-        val needs = seats.count { it.dot == SeatState.Mark.Amber || it.dot == SeatState.Mark.Red }
-        val busy = seats.count { it.dot == SeatState.Mark.Spinner }
+        val needs = seats.count { !it.elsewhere && (it.dot == SeatState.Mark.Amber || it.dot == SeatState.Mark.Red) }
+        val busy = seats.count { !it.elsewhere && it.dot == SeatState.Mark.Spinner }
         return when {
             needs > 0 -> "$needs 个等你"
             busy > 0 -> "$busy 个工作中"

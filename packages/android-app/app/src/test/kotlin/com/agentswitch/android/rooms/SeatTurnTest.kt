@@ -48,14 +48,18 @@ class SeatTurnTest {
             val body = when {
                 path.endsWith("/input") -> error("never typed blindly")
                 path.endsWith("/retry") -> { inputs += String(assertNotNull(request.body)); if (inputLost) throw APIError.Transport("lost"); """{"ok":true}""" }
-                path.endsWith("/record") -> """{"session":{"harness":"codex","id":"$session","cwd":"/w","title":"t","lastText":"","updatedAt":1,"active":true},"items":[{"id":"1","type":"user","ts":1,"text":"go $session"}],"more":false,"cursor":0,"rev":"r"}"""
-                path.startsWith("/terminals/") -> """{"terminal":{"id":"t1","harness":"codex","cwd":"/w","name":"x","status":"$status","createdAt":1,"lastOutputAt":2,"agentSessionId":"$session"}}"""
+                path.endsWith("/record") -> {
+                    if (request.headers["If-None-Match"] == "\"e1\"") return ByteArray(0) to HTTPResponse(304, mapOf("ETag" to "\"e1\""))
+                    """{"session":{"harness":"codex","id":"$session","cwd":"/w","title":"t","lastText":"","updatedAt":1,"active":true},"items":[{"id":"1","type":"user","ts":1,"text":"go $session"}],"more":false,"cursor":0,"rev":"r"}"""
+                }
+                path.startsWith("/terminals/") || path.endsWith("/terminal") -> """{"terminal":{"id":"t1","harness":"codex","cwd":"/w","name":"x","status":"$status","createdAt":1,"lastOutputAt":2,"agentSessionId":"$session"}}"""
                 else -> """{"room":{"id":"r","name":"dev","lastSeq":0,"readSeq":0},"seats":[{"handle":"a","terminal":"t1","state":"idle"${failedAt?.let { ""","failed":{"at":$it,"line":"529","session":"s1"}""" } ?: ""}}],"messages":[]}"""
             }
             gates.entries.firstOrNull { path.endsWith(it.key) }?.value?.await()
-            recordRefusal?.takeIf { path.startsWith("/sessions/") }?.let { (status, words) -> return words.toByteArray() to HTTPResponse(status, mapOf("Content-Type" to "application/json")) }
+            recordRefusal?.takeIf { path.startsWith("/sessions/") || path.endsWith("/record") }?.let { (status, words) -> return words.toByteArray() to HTTPResponse(status, mapOf("Content-Type" to "application/json")) }
             refusal?.takeIf { path.endsWith("/retry") }?.let { (status, words) -> return words.toByteArray() to HTTPResponse(status, mapOf("Content-Type" to "application/json")) }
-            return body.toByteArray() to HTTPResponse(200, mapOf("Content-Type" to "application/json"))
+            val headers = if (path.endsWith("/record")) mapOf("Content-Type" to "application/json", "ETag" to "\"e1\"") else mapOf("Content-Type" to "application/json")
+            return body.toByteArray() to HTTPResponse(200, headers)
         }
         override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T = error("not used")
     }
@@ -66,7 +70,7 @@ class SeatTurnTest {
         var refreshed = 0
         /** As the room was opened: a card opened later from its page is still of that Mac. */
         var opened = 1
-        fun card() = SeatTurn("r", "a", "t1", "mac-a", { mac.api }, { session }, scope, rooms, opened) { refreshed += 1 }
+        fun card(isRemote: Boolean = false) = SeatTurn("r", "a", "t1", "mac-a", { mac.api }, { session }, scope, rooms, opened, { refreshed += 1 }, isRemote = isRemote)
         fun switch(to: Mac) { mac = to; session += 1 }
         fun reopen() { opened = session }
     }
@@ -284,5 +288,34 @@ class SeatTurnTest {
         settle()
         assertTrue(card.retrySays(seat)!!.contains("终端已经不在"))
         assertEquals(listOf("/terminals/t1/retry","/terminals/t1/retry"), a.asked)
+    }
+
+    @Test
+    fun remoteSeatUsesRoomScopedProxyRoutesAndRespectsElsewhere() = run { mac, phone ->
+        val remoteSeat = seat.copy(from = "Mac Studio", nodeId = "node-studio")
+        val card = phone.card(isRemote = true)
+        card.look()
+        assertEquals("go s1", card.shown?.items?.single()?.text)
+        // Second look hits ETag 304 and keeps shown intact.
+        card.look()
+        assertEquals("go s1", card.shown?.items?.single()?.text)
+        // Remote retry uses room-scoped /rooms/r/seats/a/retry.
+        card.retry(remoteSeat)
+        settle()
+        assertEquals("已重试。", card.retrySays(remoteSeat))
+        assertEquals(
+            listOf(
+                "/rooms/r/seats/a/terminal",
+                "/rooms/r/seats/a/record",
+                "/rooms/r/seats/a/terminal",
+                "/rooms/r/seats/a/record",
+                "/rooms/r/seats/a/retry",
+            ),
+            mac.asked,
+        )
+        // Elsewhere suppresses failure & retry on the seat.
+        val elsewhereSeat = remoteSeat.copy(elsewhere = true)
+        assertNull(card.failure(elsewhereSeat))
+        assertFalse(card.canRetry(elsewhereSeat))
     }
 }
