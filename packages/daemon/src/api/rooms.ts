@@ -472,11 +472,13 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
   app.get("/rooms/federation/lease", (c) => {
     const fed = deps.roomFederation;
     if (!fed) return c.json({ ok: false, error: "federation_unavailable" }, 503);
+    const deliveryIds = c.req.queries("deliveryId") ?? [];
     const out = fed.host.handleLeaseCheck(
       remoteCaller(c.env),
       c.req.query("roomId") ?? "",
       c.req.query("member") ?? "",
       Number(c.req.query("leaseEpoch") ?? "0"),
+      deliveryIds,
     );
     return c.json(out.body, out.status as 200);
   });

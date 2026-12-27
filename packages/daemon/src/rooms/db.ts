@@ -187,7 +187,7 @@ export class RoomDb {
       unreadTopics: p("SELECT DISTINCT topic FROM messages WHERE room = ? AND seq > ? AND topic IS NOT NULL AND sender != 'you'"),
       fedOpGet: p("SELECT * FROM federation_ops WHERE room_id = ? AND member = ? AND lease_epoch = ? AND op_id = ?"),
       fedOpPut: p("INSERT INTO federation_ops (room_id, member, lease_epoch, op_id, op_seq, req_hash, status, response_json, tool, content_rev, redacted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-      fedOpRedactReads: p("UPDATE federation_ops SET redacted = 1 WHERE room_id = ? AND tool = 'room_read' AND content_rev < ?"),
+      fedOpRedactReads: p("UPDATE federation_ops SET redacted = 1, response_json = '{\"redacted\":true}' WHERE room_id = ? AND tool = 'room_read' AND content_rev < ?"),
       fedOpFloorGet: p("SELECT min_op_seq FROM federation_op_floors WHERE room_id = ? AND member = ? AND lease_epoch = ?"),
       fedOpFloorSet: p("INSERT INTO federation_op_floors (room_id, member, lease_epoch, min_op_seq) VALUES (?, ?, ?, ?) ON CONFLICT (room_id, member, lease_epoch) DO UPDATE SET min_op_seq = MAX(federation_op_floors.min_op_seq, excluded.min_op_seq)"),
       fedOpPrune: p("DELETE FROM federation_ops WHERE room_id = ? AND member = ? AND lease_epoch = ? AND op_seq < ?"),
@@ -196,10 +196,12 @@ export class RoomDb {
       fedDelGet: p("SELECT * FROM federation_deliveries WHERE delivery_id = ?"),
       fedDelPut: p("INSERT INTO federation_deliveries (delivery_id, room_id, member, lease_epoch, handle, node_id, peer_fingerprint, seqs_json, payload_hash, text, mode, phase, content_rev, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
       fedDelPhase: p("UPDATE federation_deliveries SET phase = ?, updated_at = ? WHERE delivery_id = ?"),
+      fedDelScrubCancel: p("UPDATE federation_deliveries SET phase = 'cancelled', text = '', updated_at = ? WHERE delivery_id = ?"),
+      fedDelScrubRoom: p("UPDATE federation_deliveries SET phase = 'cancelled', text = '', updated_at = ? WHERE room_id = ?"),
       fedDelActiveSeat: p("SELECT * FROM federation_deliveries WHERE room_id = ? AND member = ? AND lease_epoch = ? AND phase NOT IN ('settled', 'cancelled') ORDER BY created_at ASC"),
       fedDelActiveRoom: p("SELECT * FROM federation_deliveries WHERE room_id = ? AND phase NOT IN ('settled', 'cancelled') ORDER BY created_at ASC"),
       fedDelActiveAll: p("SELECT * FROM federation_deliveries WHERE phase NOT IN ('settled', 'cancelled') ORDER BY created_at ASC"),
-      fedDelCancelSeat: p("UPDATE federation_deliveries SET phase = 'cancelled', updated_at = ? WHERE room_id = ? AND member = ? AND lease_epoch = ? AND phase NOT IN ('settled', 'cancelled')"),
+      fedDelCancelSeat: p("UPDATE federation_deliveries SET phase = 'cancelled', text = '', updated_at = ? WHERE room_id = ? AND member = ? AND lease_epoch = ? AND phase NOT IN ('settled', 'cancelled')"),
       fedDelDropRoom: p("DELETE FROM federation_deliveries WHERE room_id = ?"),
       fedUploadGet: p("SELECT * FROM federation_uploads WHERE room_id = ? AND member = ? AND lease_epoch = ? AND upload_id = ?"),
       fedUploadPut: p("INSERT OR IGNORE INTO federation_uploads (room_id, member, lease_epoch, upload_id, rel_path, abs_path, sha256, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
@@ -265,6 +267,16 @@ export class RoomDb {
 
   setFederationDeliveryPhase(deliveryId: string, phase: FederationDeliveryPhase, updatedAt: number): void {
     this.q.fedDelPhase!.run(phase, updatedAt, deliveryId);
+  }
+
+  /** Cancels a delivery and physically scrubs its stored text (#6086). */
+  scrubCancelFederationDelivery(deliveryId: string, updatedAt: number): void {
+    this.q.fedDelScrubCancel!.run(updatedAt, deliveryId);
+  }
+
+  /** Cancels and physically scrubs text from ALL deliveries of a cleared room (#6086). */
+  scrubCancelFederationDeliveriesForRoom(roomId: string, updatedAt: number): void {
+    this.q.fedDelScrubRoom!.run(updatedAt, roomId);
   }
 
   activeFederationDeliveriesForSeat(roomId: string, member: string, leaseEpoch: number): FederationDeliveryRow[] {

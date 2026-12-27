@@ -125,7 +125,10 @@ function createMesh(fault?: FaultHook, clock?: { now: () => number }, opts?: { l
       if (url.pathname === "/rooms/federation/rpc") res = hostA.handleRpc(pair.callerBOnA, payload);
       else if (url.pathname === "/rooms/federation/delivery-state") res = hostA.handleDeliveryState(pair.callerBOnA, payload);
       else if (url.pathname === "/rooms/federation/turn-end") res = hostA.handleTurnEnd(pair.callerBOnA, payload);
-      else if (url.pathname === "/rooms/federation/lease") res = hostA.handleLeaseCheck(pair.callerBOnA, url.searchParams.get("roomId") ?? "", url.searchParams.get("member") ?? "", Number(url.searchParams.get("leaseEpoch") ?? "0"));
+      else if (url.pathname === "/rooms/federation/lease") {
+        const deliveryIds = url.searchParams.getAll("deliveryId");
+        res = hostA.handleLeaseCheck(pair.callerBOnA, url.searchParams.get("roomId") ?? "", url.searchParams.get("member") ?? "", Number(url.searchParams.get("leaseEpoch") ?? "0"), deliveryIds);
+      }
       else if (url.pathname === "/rooms/federation/reconcile") res = hostA.handleReconcile(pair.callerBOnA);
       else if (/^\/rooms\/federation\/[^/]+\/manifest$/.test(url.pathname)) {
         const roomId = url.pathname.split("/")[3]!;
@@ -904,6 +907,167 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       await mesh.peerB.reconcileAllHosts();
       expect(mesh.peerB.listBindings("tb1")).toHaveLength(1);
       mesh.hostA.close();
+    }
+  });
+
+  // All 10 adversarial chaos cases from @代码审计's Review6083-append.ts (#6085, #6086)
+  it("passes all 10 #6085/#6086 adversarial chaos cases: bind race rollback, delete/clear/remove reconnect, late deliver lease bypass, durable scrub, 50x concurrency + reopen, read-vs-accepted, uncertain restart, and partial-delete dedupe", async () => {
+    const barrier6083 = () => {
+      let go!: () => void;
+      const wait = new Promise<void>((resolve) => { go = resolve; });
+      return { go, wait };
+    };
+    const lab6083 = () => {
+      let now = 1800000000000;
+      const m = createMesh(undefined, { now: () => now });
+      const { id } = m.a.store.create({ name: "review6083" });
+      m.b.terminalAlive.set("one", { state: "idle", sessionId: "first" });
+      const enroll = () => m.hostA.seatRemoteMember(id, { nodeId: m.pair.peerBOnA.id, terminal: "one", was: { agent: "codex", name: "worker", cwd: m.b.home, model: null, profile: null } });
+      const advance = () => { now += 60000; };
+      const say = (text: string) => m.a.store.post(id, { from: "you", text: `@worker ${text}` });
+      const key = () => m.peerB.listBindings()[0]!.key;
+      const dispatch = () => { const b = m.peerB.listBindings()[0]!; return m.hostA.deliverSeatOnce(id, b.member, b.leaseEpoch); };
+      return { m, id, enroll, advance, say, key, dispatch };
+    };
+
+    // 1. Late failed bind must not evict a newer seat with the same handle
+    {
+      const { m, id, enroll } = lab6083();
+      const entered = barrier6083(), release = barrier6083();
+      const orig = m.transportA.json;
+      let trap = true;
+      m.transportA.json = async (...a) => {
+        const r = await orig(...a);
+        if (trap && a[2].endsWith("/bind")) { trap = false; entered.go(); await release.wait; throw new Error("reply lost"); }
+        return r;
+      };
+      const old = enroll().catch(() => null);
+      await entered.wait;
+      await m.hostA.unseatRemote(id, "worker");
+      const newer = await enroll();
+      release.go(); await old;
+      expect(m.a.store.remoteSeats(id).map((x) => x.seat.member)).toEqual([newer.member]);
+      m.hostA.close();
+    }
+
+    // 2-4. Pending delivery after delete / clear / remove and reconnect
+    for (const change of ["delete", "clear", "remove"] as const) {
+      const { m, id, enroll, say, dispatch, advance, key } = lab6083();
+      await enroll();
+      const { seq } = say("discard6083");
+      expect((await dispatch()).ok).toBe(true);
+      const bkey = key();
+      if (change === "delete") m.a.store.deleteMessage(id, seq);
+      else if (change === "clear") m.a.store.clearMessages(id);
+      else m.a.store.remove(id);
+      advance(); m.restartPeer();
+      await m.peerB.pumpInbox(bkey);
+      expect(m.b.deliveredPrompts.map((p) => p.text.includes("discard6083"))).toEqual([]);
+      if (change === "remove") expect(m.peerB.listBindings()).toHaveLength(0);
+      m.hostA.close();
+    }
+
+    // 5. Late original delivery cannot refresh a revoked lease after offline kick
+    {
+      const { m, id, enroll, say, dispatch, advance, key } = lab6083();
+      await enroll();
+      const bkey = key();
+      const entered = barrier6083(), release = barrier6083();
+      const orig = m.transportA.json;
+      m.transportA.json = async (...a) => {
+        if (a[2].endsWith("/deliver")) { entered.go(); await release.wait; }
+        if (a[2].endsWith("/unbind")) throw new Error("unreachable");
+        return orig(...a);
+      };
+      say("obsolete6083");
+      const prior = dispatch(); await entered.wait;
+      await m.hostA.unseatRemote(id, "worker");
+      advance(); release.go(); await prior;
+      await m.peerB.pumpInbox(bkey);
+      expect(m.b.deliveredPrompts).toHaveLength(0);
+      m.hostA.close();
+    }
+
+    // 6. Clearing must physically scrub deleted text from durable federation copies on A
+    {
+      const { m, id, enroll, say, dispatch, key } = lab6083();
+      const s = await enroll();
+      const forget = say("forget6083");
+      const { deliveryId } = await dispatch();
+      const ans = await m.peerB.callRpc(key(), "room_read", { seq: forget.seq }, { opId: "read6083", opSeq: 1 });
+      expect(ans.answer?.text).toContain("forget6083");
+      m.a.store.clearMessages(id);
+      const db = m.a.store.federationDb;
+      expect(db.federationOp(id, s.member, s.remote.leaseEpoch, "read6083")?.response_json ?? "").not.toContain("forget6083");
+      expect(db.federationDelivery(deliveryId!)?.text ?? "").not.toContain("forget6083");
+      m.hostA.close();
+    }
+
+    // 7. 50 simultaneous retries + host reopen keep one message and original receipt
+    {
+      const { m, id, enroll, key } = lab6083();
+      const s = await enroll();
+      const call = () => m.peerB.callRpc(key(), "room_post", { text: "@you once6083" }, { opId: "once6083", opSeq: 1 });
+      const replies = await Promise.all(Array.from({ length: 50 }, call));
+      expect(replies.every((r) => r.ok && r.answer?.text === replies[0]?.answer?.text)).toBe(true);
+      m.hostA.close(); m.a.store.federationDb.close();
+      const restarted = new RoomStore(m.a.home);
+      expect(restarted.remoteSeats(id)[0]?.seat.member).toBe(s.member);
+      expect(restarted.messages(id).filter((x) => x.text.includes("once6083"))).toHaveLength(1);
+      expect(restarted.federationDb.federationOp(id, s.member, s.remote.leaseEpoch, "once6083")?.status).toBe(200);
+      restarted.federationDb.close();
+    }
+
+    // 8. Peer acceptance alone is not a terminal read
+    {
+      const { m, id, enroll, say, dispatch, key } = lab6083();
+      await enroll();
+      const item = say("read6083");
+      await dispatch();
+      expect(m.peerB.inboxOf(key())[0]?.phase).toBe("accepted");
+      expect(m.b.deliveredPrompts).toHaveLength(0);
+      expect(m.a.store.get(id).reads[String(item.seq)] ?? []).not.toContain("worker");
+      // Once actually handed to terminal, now it is marked read!
+      await m.peerB.pumpInbox(key());
+      expect(m.a.store.get(id).reads[String(item.seq)] ?? []).toContain("worker");
+      m.hostA.close();
+    }
+
+    // 9. Ambiguous handoff does not auto-repeat on restart
+    {
+      const { m, id, enroll, say, dispatch, key } = lab6083();
+      await enroll();
+      say("uncertain6083"); await dispatch();
+      let count = 0;
+      m.b.setHandoff(async () => { count++; throw new Error("result unknown"); });
+      const k = key();
+      await m.peerB.pumpInbox(k);
+      m.restartPeer();
+      await m.peerB.pumpInbox(k);
+      expect(count).toBe(1);
+      expect(m.peerB.inboxOf(k)[0]?.phase).toBe("uncertain");
+      expect(m.a.store.federationDb.activeFederationDeliveriesForRoom(id)[0]?.phase).toBe("uncertain");
+      m.hostA.close();
+    }
+
+    // 10. ACK lost after two-message batch, deleting #1 before retry must not duplicate #2 or deliver #1
+    {
+      const { m, id, enroll, say, dispatch, key, advance } = lab6083();
+      await enroll();
+      const first = say("obsolete6083"); say("keep6083");
+      const orig = m.transportA.json; let trap = true;
+      m.transportA.json = async (...a) => {
+        const result = await orig(...a);
+        if (trap && a[2].endsWith("/deliver")) { trap = false; throw new Error("ack lost"); }
+        return result;
+      };
+      expect((await dispatch()).ok).toBe(false);
+      m.a.store.deleteMessage(id, first.seq);
+      advance(); await dispatch();
+      await m.peerB.pumpInbox(key());
+      expect(m.b.deliveredPrompts.filter((p) => p.text.includes("keep6083"))).toHaveLength(1);
+      expect(m.b.deliveredPrompts.some((p) => p.text.includes("obsolete6083"))).toBe(false);
+      m.hostA.close();
     }
   });
 });

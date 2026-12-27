@@ -2083,7 +2083,7 @@ export class RoomStore {
           try {
             const dSeqs = JSON.parse(d.seqs_json) as number[];
             if (Array.isArray(dSeqs) && dSeqs.some((s) => deletedSet.has(s))) {
-              this.db.setFederationDeliveryPhase(d.delivery_id, "cancelled", now);
+              this.db.scrubCancelFederationDelivery(d.delivery_id, now);
             }
           } catch { /* malformed seqs */ }
         }
@@ -2113,9 +2113,7 @@ export class RoomStore {
       this.db.clearMessages(id);
       this.db.putRoom(id, JSON.stringify(next));
       this.db.redactFederationReads(id, nextRev);
-      for (const d of this.db.activeFederationDeliveriesForRoom(id)) {
-        this.db.setFederationDeliveryPhase(d.delivery_id, "cancelled", now);
-      }
+      this.db.scrubCancelFederationDeliveriesForRoom(id, now);
     });
     this.all().set(id, next);
     this.rewriteLog(next);

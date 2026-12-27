@@ -287,12 +287,21 @@ export class FederationHost {
         const st: 400 | 403 | 404 | 409 | 503 = res.status === 400 || res.status === 403 || res.status === 404 || res.status === 409 ? res.status : 503;
         throw new RoomError(st, msg);
       }
+      // Re-verify this exact (member, leaseEpoch) is still active after await (#6085)!
+      const still = this.o.store.get(roomId).seats.find((s) => s.member === seat.member && s.left === undefined && s.remote?.leaseEpoch === seat.remote.leaseEpoch);
+      if (!still) {
+        void this.sendUnbind(peer, roomId, seat.member, seat.remote.leaseEpoch);
+        throw new RoomError(409, "远端席位已在绑定期间被移出");
+      }
       this.noteRemoteState(peer, seat.member, seat.remote.leaseEpoch, "idle");
       this.o.changed?.(roomId);
       return seat;
     } catch (err) {
-      // Roll back host seat cleanly and fire best-effort unbind so B cannot retain an orphan binding.
-      try { this.o.store.unseat(roomId, seat.handle); } catch { /* already gone */ }
+      // Roll back ONLY if this exact (member, leaseEpoch) is still active — NEVER evict a newer seat with the same handle (#6085)!
+      try {
+        const cur = this.o.store.get(roomId).seats.find((s) => s.member === seat.member && s.left === undefined && s.remote?.leaseEpoch === seat.remote.leaseEpoch);
+        if (cur) this.o.store.unseat(roomId, cur.handle);
+      } catch { /* already gone */ }
       void this.sendUnbind(peer, roomId, seat.member, seat.remote.leaseEpoch);
       throw err;
     }
@@ -448,7 +457,7 @@ export class FederationHost {
     if (!msgs.length) return null;
     const finalSeqs = msgs.map((m) => m.seq);
     const text = this.o.delivery.renderRemoteBatch(room, seat, msgs, { firstTime: (room.stats[seat.handle]?.wakes ?? 0) === 0 });
-    const deliveryId = `d:${room.id}:${seat.member}:${seat.remote.leaseEpoch}:${finalSeqs.join(",")}`;
+    const deliveryId = `d:${room.id}:${seat.member}:${seat.remote.leaseEpoch}:${finalSeqs.join("-")}`;
     const existing = db.federationDelivery(deliveryId);
     if (existing) return existing.phase === "sending" ? existing : null;
     const payloadHash = sha256Hex(canonicalJson({ roomId: room.id, member: seat.member, leaseEpoch: seat.remote.leaseEpoch, seqs: finalSeqs, text, mode }));
@@ -503,12 +512,18 @@ export class FederationHost {
           const cur = this.o.store.get(roomId).receipts[String(seq)]?.[seat.handle];
           if (cur === "sent" || cur === "queued") this.o.store.setReceipt(roomId, seq, seat.handle, "delivered");
         }
-        if (curRank === 0) {
+        // Only count wake + markRead once the prompt was actually handed to the terminal (NOT on peer_accepted alone; #6086)!
+        if (effective === "handed" && curRank < 2) {
           this.o.store.noteQuiet(roomId, seat.handle, this.o.delivery.isQuiet(room));
           this.o.store.count(roomId, seat.handle, { wakes: 1, chars: row.text.length });
           this.o.store.markRead(roomId, seat.handle, [seqs[seqs.length - 1]!]);
         }
       } else if (effective === "settled") {
+        if (curRank < 2) {
+          this.o.store.noteQuiet(roomId, seat.handle, this.o.delivery.isQuiet(room));
+          this.o.store.count(roomId, seat.handle, { wakes: 1, chars: row.text.length });
+          this.o.store.markRead(roomId, seat.handle, [seqs[seqs.length - 1]!]);
+        }
         for (const seq of seqs) {
           const cur = this.o.store.get(roomId).receipts[String(seq)]?.[seat.handle];
           if (cur === "sent" || cur === "queued" || cur === "delivered") {
@@ -693,17 +708,33 @@ export class FederationHost {
     return out;
   }
 
-  /** Authoritative lease check `GET /rooms/federation/lease` (used by peer B before delivering after offline gap). */
-  handleLeaseCheck(caller: RemoteCaller | null, roomId: string, member: string, leaseEpoch: number): { readonly status: number; readonly body: Record<string, unknown> } {
+  /** Authoritative lease & batch validity check `GET /rooms/federation/lease` (#6085, #6086):
+   *  Returns `410 Gone` both when the seat lease is stale AND when the room itself was dissolved/deleted, and
+   *  explicitly reports `cancelledDeliveryIds` for any requested batches cancelled by single-message delete or clear! */
+  handleLeaseCheck(caller: RemoteCaller | null, roomId: string, member: string, leaseEpoch: number, deliveryIds: readonly string[] = []): { readonly status: number; readonly body: Record<string, unknown> } {
     const peer = resolveCallerPeer(caller, this.o.book);
     if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
     try {
       const { room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
       this.resetBackoff(peer.fingerprint);
-      return { status: 200, body: { ok: true, roomId, member, leaseEpoch, contentRev: room.contentRev ?? 0, clearedSeq: room.cleared?.seq ?? 0 } };
+      const db = this.o.store.federationDb;
+      const cancelledDeliveryIds: string[] = [];
+      for (const dId of deliveryIds) {
+        if (!dId) continue;
+        const row = db.federationDelivery(dId);
+        if (!row || row.room_id !== roomId || row.member !== member || row.lease_epoch !== leaseEpoch || row.phase === "cancelled" || row.phase === "settled") {
+          cancelledDeliveryIds.push(dId);
+        }
+      }
+      return {
+        status: 200,
+        body: { ok: true, roomId, member, leaseEpoch, contentRev: room.contentRev ?? 0, clearedSeq: room.cleared?.seq ?? 0, cancelledDeliveryIds },
+      };
     } catch (err) {
-      const code = errorStatus(err);
-      return { status: code, body: { ok: false, error: (err as Error).message } };
+      // Room deleted/dissolved (`RoomError(404)`) is an authoritative revocation (`410`) for remote bindings (#6086)!
+      const raw = errorStatus(err);
+      const code = raw === 404 ? 410 : raw;
+      return { status: code, body: { ok: false, error: raw === 404 ? "room_deleted" : (err as Error).message } };
     }
   }
 
@@ -1217,7 +1248,8 @@ export class FederationPeer {
     if (!binding || binding.leaseEpoch !== leaseEpoch) {
       return { status: 410, body: { ok: false, error: "stale_seat_lease" } };
     }
-    binding.lastLeaseVerifiedAt = this.now();
+    // Security (#6085): a delayed inbound `deliver` MUST NEVER refresh `lastLeaseVerifiedAt` — it cannot self-attest
+    // that the lease is still active! Only a synchronous B->A round-trip (`bind`, `/lease`, `/reconcile`, `/rpc`) does.
     if (contentRev > binding.contentRev) binding.contentRev = contentRev;
     if (clearedSeq > binding.clearedSeq) binding.clearedSeq = clearedSeq;
 
@@ -1264,15 +1296,39 @@ export class FederationPeer {
     const afterFlush = this.bindings.get(bindingKey);
     if (!afterFlush || afterFlush.leaseEpoch !== expectedEpoch) return { handed: [], uncertain: [] };
     const initialEntries = this.loadInbox(bindingKey, expectedEpoch);
-    if (!initialEntries.some((e) => e.phase === "accepted")) {
+    const acceptedEntries = initialEntries.filter((e) => e.phase === "accepted");
+    if (!acceptedEntries.length) {
       return { handed: [], uncertain: initialEntries.filter((e) => e.phase === "uncertain").map((e) => e.deliveryId) };
     }
 
-    // 2. Offline-kick guard (#6074): if lease hasn't been confirmed recently, verify against Host A BEFORE waking terminal!
-    if (this.now() - afterFlush.lastLeaseVerifiedAt > this.leaseVerifyMs) {
+    // Check if any accepted entry overlaps seqs with another accepted/handed entry (e.g. [1,2] cancelled after #1
+    // deleted, followed by fresh [2]) OR if leaseVerifyMs elapsed OR contentRev advanced (#6085, #6086).
+    const seenSeqs = new Set<number>();
+    let hasSeqOverlap = false;
+    for (const e of initialEntries) {
+      if (e.phase === "settled") continue;
+      for (const s of e.seqs) {
+        if (seenSeqs.has(s)) { hasSeqOverlap = true; break; }
+        seenSeqs.add(s);
+      }
+      if (hasSeqOverlap) break;
+    }
+    const needsVerify = this.now() - afterFlush.lastLeaseVerifiedAt > this.leaseVerifyMs
+      || hasSeqOverlap
+      || acceptedEntries.some((e) => e.contentRev < afterFlush.contentRev);
+
+    // 2. Offline-kick & batch-validity guard (#6074, #6085, #6086): verify lease AND exact deliveryIds against Host A
+    //    BEFORE waking terminal! Authoritative 410 OR 404 (room deleted) unbinds and drops queued messages cleanly.
+    if (needsVerify) {
+      const qs = new URLSearchParams({
+        roomId: afterFlush.roomId,
+        member: afterFlush.member,
+        leaseEpoch: String(expectedEpoch),
+      });
+      for (const e of acceptedEntries) qs.append("deliveryId", e.deliveryId);
       try {
-        const res = await this.o.transport.json(hostPeer, "GET", `/rooms/federation/lease?roomId=${encodeURIComponent(afterFlush.roomId)}&member=${encodeURIComponent(afterFlush.member)}&leaseEpoch=${expectedEpoch}`, undefined, 8_000);
-        if (res.status === 410) {
+        const res = await this.o.transport.json(hostPeer, "GET", `/rooms/federation/lease?${qs.toString()}`, undefined, 8_000);
+        if (res.status === 410 || res.status === 404) {
           this.unbindLocal(afterFlush.hostFingerprint, afterFlush.hostNodeId, afterFlush.roomId, afterFlush.member, expectedEpoch);
           return { handed: [], uncertain: [], revoked: true };
         }
@@ -1282,12 +1338,26 @@ export class FederationPeer {
         const curB = this.bindings.get(bindingKey);
         if (!curB || curB.leaseEpoch !== expectedEpoch) return { handed: [], uncertain: [] };
         curB.lastLeaseVerifiedAt = this.now();
+        if (typeof res.body.contentRev === "number" && res.body.contentRev > curB.contentRev) {
+          curB.contentRev = res.body.contentRev;
+        }
         if (typeof res.body.clearedSeq === "number" && res.body.clearedSeq > curB.clearedSeq) {
           curB.clearedSeq = res.body.clearedSeq;
         }
         this.saveBindings();
+        // Scrub & drop any batches cancelled on A (single-message delete or room clear; #6085, #6086)!
+        const cancelledSet = new Set(Array.isArray(res.body.cancelledDeliveryIds) ? (res.body.cancelledDeliveryIds as string[]) : []);
+        if (cancelledSet.size > 0 || curB.clearedSeq > 0) {
+          const freshInbox = this.loadInbox(bindingKey, expectedEpoch);
+          const kept = freshInbox.filter((e) => {
+            if (cancelledSet.has(e.deliveryId)) return false;
+            if (e.phase === "accepted" && curB.clearedSeq > 0 && e.seqs.every((s) => s <= curB.clearedSeq)) return false;
+            return true;
+          });
+          if (kept.length !== freshInbox.length) this.saveInbox(bindingKey, expectedEpoch, kept);
+        }
       } catch {
-        // Still offline: pause local delivery until Host A confirms seat wasn't kicked while offline!
+        // Still offline: pause local delivery until Host A confirms seat & batches are still valid!
         return { handed: [], uncertain: [] };
       }
     }
@@ -1307,10 +1377,9 @@ export class FederationPeer {
         if (!nextItem) return;
 
         if (liveBinding.clearedSeq > 0 && nextItem.seqs.every((s) => s <= liveBinding.clearedSeq)) {
-          this.mutateInboxEntry(bindingKey, expectedEpoch, nextItem.deliveryId, (e) => {
-            e.phase = "settled";
-            e.ackSent = true;
-          });
+          // Physically remove cleared entry from B's inbox instead of leaving deleted text on disk (#6086).
+          const curInbox = this.loadInbox(bindingKey, expectedEpoch).filter((e) => e.deliveryId !== nextItem.deliveryId);
+          this.saveInbox(bindingKey, expectedEpoch, curInbox);
           continue;
         }
 
@@ -1450,7 +1519,13 @@ export class FederationPeer {
       } else {
         b.lastLeaseVerifiedAt = now;
         if (hit.contentRev > b.contentRev) b.contentRev = hit.contentRev;
-        if (hit.clearedSeq > b.clearedSeq) b.clearedSeq = hit.clearedSeq;
+        if (hit.clearedSeq > b.clearedSeq) {
+          b.clearedSeq = hit.clearedSeq;
+          // Scrub cleared entries from B's durable inbox immediately on reconcile (#6086).
+          const curInbox = this.loadInbox(b.key, b.leaseEpoch);
+          const kept = curInbox.filter((e) => !e.seqs.every((s) => s <= hit.clearedSeq));
+          if (kept.length !== curInbox.length) this.saveInbox(b.key, b.leaseEpoch, kept);
+        }
       }
     }
     this.saveBindings();
