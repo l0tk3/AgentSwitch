@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.3
+
+- **Cross-Node Room Seat Controls & Stage**: Enables live Thinking/Record inspection (with ETag `304`) and Retry, Model & Thinking Effort switching, Mac Open Terminal jump, Continue As profile switching (with atomic cross-room federation rebind and in-place reconcile epoch upgrade), and Mac Stage terminal screen & remote browser tab streaming for cross-node room members across Mac, iOS, and Android.
+- **Multi-Room Active-Session Attribution**: Scopes waiting/working/asks/attention indicators strictly to the active room across local and cross-node federated sessions (suppressing stale `elsewhere` badges while preserving idle draft `sayBlocked` notices), fixes `GET /live` multi-room seat attribution and remote-node `withNodes` metadata, and speeds up active federation reconcile to 5s.
+- **Remote Member Status in Room Kit**: Fixes `room_post` and `room_info { show: "members" }` misreporting active cross-node members as `"its session has ended"` by reading real federated live state.
+
 ## v1.7.2
 
 - **Node Pairing & Removal Fixes**: Re-pairing a peer now locally revokes any replaced inbound device bound to the same certificate fingerprint (preventing duplicate one-way ghost rows); Settings › Nodes now polls inbound devices alongside outbound nodes, immediately refreshes outbound nodes when pairing completes, and treats HTTP 404 on node/device removal idempotently.
