@@ -72,6 +72,7 @@ final class PairingSession {
                     self.paired = device
                     self.pairing = nil
                     self.qr = nil
+                    await model.nodes.refresh(model)
                     return
                 }
             }
