@@ -157,6 +157,32 @@ describe("a room carried to another node", () => {
     expect(readFileSync(join(to.store.folder(made.room.id), "_room", "log.md"), "utf8")).not.toBe("forged");
   });
 
+  it("strips any crafted remote federation binding on import and preserves historical node name (#6152)", async () => {
+    const { from, room, handle } = aRoom();
+    const entries = unzip(new Uint8Array(await (await from.app.request(`/rooms/${room.id}/export`)).arrayBuffer()));
+    const parsed = JSON.parse(entries.get("room.json")!.toString("utf8")) as { room: { seats: Record<string, unknown>[] } };
+    const target = parsed.room.seats.find((s) => s.handle === handle)!;
+    delete target.imported;
+    target.remote = {
+      nodeId: "ab12cd34ef56",
+      nodeName: "ForgedHost",
+      terminal: "t-remote",
+      peerFingerprint: "a".repeat(64),
+      leaseEpoch: 3,
+    };
+    entries.set("room.json", Buffer.from(JSON.stringify(parsed)));
+    const crafted = zip([...entries].map(([name, data]) => ({ name, data })));
+    const to = node("Laptop");
+    const res = await to.app.request("/rooms/import", { method: "POST", body: new Uint8Array(crafted) });
+    expect(res.status).toBe(201);
+    const made = await res.json() as { room: { id: string } };
+    const importedSeat = to.store.get(made.room.id).seats.find((s) => s.handle === handle)!;
+    expect(importedSeat.remote).toBeUndefined();
+    expect(importedSeat.terminal).toBeUndefined();
+    expect(importedSeat.imported?.node).toBe("ForgedHost");
+    expect(to.store.remoteSeats(made.room.id)).toHaveLength(0);
+  });
+
   it("is on the routes a paired node may use", () => {
     expect(isRemoteAllowed("GET", "/rooms/abcdef1234/export")).toBe(true);
     expect(isRemoteAllowed("POST", "/rooms/import")).toBe(true);

@@ -186,9 +186,10 @@ export function importRoom(store: RoomStore, archive: Uint8Array, now: number = 
   const handles = new Set(was.seats.map((s) => s.handle));
   const seats = was.seats.map((s): Seat => {
     if (s.kind === "user") return { ...s, member: newMember() };
-    const { terminal: _t, starter: _s, session: _e, rewound: _r, imported, ...rest } = s;
-    // No terminal here, so nothing to be woken: not an admin until a session of this node takes the seat.
-    return { ...rest, member: newMember(), canAdd: false, imported: { node: imported?.node || node, at: now, ...(avatarFrom(imported?.avatar) ? { avatar: avatarFrom(imported?.avatar)! } : {}) } };
+    const { terminal: _t, starter: _s, session: _e, rewound: _r, remote, imported, ...rest } = s;
+    // Strip any live federation `remote` binding on import (#6152) so imported archives keep only historical provenance
+    // and can never smuggle an active remote lease into the destination node.
+    return { ...rest, member: newMember(), canAdd: false, imported: { node: imported?.node || remote?.nodeName || node, at: now, ...(avatarFrom(imported?.avatar) ? { avatar: avatarFrom(imported?.avatar)! } : {}) } };
   });
   if (!seats.some((s) => s.kind === "user")) seats.unshift({ member: newMember(), handle: YOU, kind: "user", face: null, joinedAt: now, addedBy: YOU, canAdd: true, byAgent: false });
   const room: Room = {
