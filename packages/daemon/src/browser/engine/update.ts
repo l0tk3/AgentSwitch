@@ -7,11 +7,14 @@
 import { createHash } from "node:crypto";
 import { createReadStream, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { EnginePart, EngineStore } from "./store.js";
+import type { EnginePart, EngineStore, Installed } from "./store.js";
 
 /** One thing to install: where its archive is and what it must hash to (`sha256:<hex>` as GitHub publishes a release
  *  asset's, or `sha512-<base64>` as the npm registry does). */
 export type EngineSource = { readonly part: EnginePart; readonly version: string; readonly url: string; readonly bytes: number; readonly digest: string };
+
+/** An already-cached copy on disk ready to activate without re-downloading (#6027). */
+export type CachedActivation = { readonly part: EnginePart; readonly folder: string; readonly dir: string; readonly note: Installed };
 
 export type UpdatePhase = "download" | "verify" | "unpack" | "check" | "switch";
 
@@ -67,25 +70,34 @@ export class EngineUpdater {
     return this.finished;
   }
 
-  start(sources: readonly EngineSource[]): { ok: true } | { ok: false; reason: "busy" | "nothing" } {
+  start(
+    sources: readonly EngineSource[],
+    opts: { readonly cached?: readonly CachedActivation[]; readonly bundled?: boolean; readonly keepPrevious?: boolean } = {},
+  ): { ok: true } | { ok: false; reason: "busy" | "nothing" } {
     if (this.current.running) return { ok: false, reason: "busy" };
-    if (!sources.length) return { ok: false, reason: "nothing" };
-    const to = Object.fromEntries(sources.map((s) => [s.part, s.version])) as Partial<Record<EnginePart, string>>;
+    const cached = opts.cached ?? [];
+    const bundled = opts.bundled === true;
+    if (!sources.length && !cached.length && !bundled) return { ok: false, reason: "nothing" };
+    const to: Partial<Record<EnginePart, string>> = {
+      ...Object.fromEntries(sources.map((s) => [s.part, s.version])),
+      ...Object.fromEntries(cached.map((c) => [c.part, c.note.version])),
+      ...(bundled ? { playwright: "bundled" } : {}),
+    };
     this.abort = new AbortController();
     this.current = { running: true, to };
-    this.finished = this.run(sources, to, this.abort.signal);
+    this.finished = this.run(sources, cached, to, this.abort.signal, bundled, opts.keepPrevious === true);
     return { ok: true };
   }
 
   /** Back to the Playwright that comes with the service, as an update goes (review #1145): the pair it makes with the
    *  Camoufox in use checks itself, and the switch is made around the browsers; a pair that fails leaves things as
    *  they were. */
-  startBundled(): { ok: true } | { ok: false; reason: "busy" } {
+  startBundled(opts: { readonly keepPrevious?: boolean } = {}): { ok: true } | { ok: false; reason: "busy" } {
     if (this.current.running) return { ok: false, reason: "busy" };
     const to = { playwright: "bundled" };
     this.abort = new AbortController();
     this.current = { running: true, to };
-    this.finished = this.run([], to, this.abort.signal, true);
+    this.finished = this.run([], [], to, this.abort.signal, true, opts.keepPrevious === true);
     return { ok: true };
   }
 
@@ -97,9 +109,17 @@ export class EngineUpdater {
     this.current = { ...this.current, ...patch };
   }
 
-  private async run(sources: readonly EngineSource[], to: Partial<Record<EnginePart, string>>, signal: AbortSignal, bundled = false): Promise<UpdateState> {
+  private async run(
+    sources: readonly EngineSource[],
+    cached: readonly CachedActivation[],
+    to: Partial<Record<EnginePart, string>>,
+    signal: AbortSignal,
+    bundled = false,
+    keepPrevious = false,
+  ): Promise<UpdateState> {
     const { store } = this.deps;
     const folders = new Map<EnginePart, string>();
+    const cachedByPart = new Map<EnginePart, CachedActivation>(cached.map((c) => [c.part, c]));
     /** The list is written: a cancel no longer undoes anything (review #1180). */
     let committed = false;
     const end = (patch: Partial<UpdateState>): UpdateState => {
@@ -127,7 +147,11 @@ export class EngineUpdater {
         signal.throwIfAborted();
       }
       this.at({ part: undefined, phase: "check", received: undefined, total: undefined });
-      const checked = await this.deps.selfCheck({ camoufox: folders.get("camoufox") ?? null, playwright: folders.get("playwright") ?? null, ...(bundled ? { bundled } : {}) }, signal);
+      const checked = await this.deps.selfCheck({
+        camoufox: folders.get("camoufox") ?? cachedByPart.get("camoufox")?.dir ?? null,
+        playwright: bundled ? null : (folders.get("playwright") ?? cachedByPart.get("playwright")?.dir ?? null),
+        ...(bundled ? { bundled } : {}),
+      }, signal);
       signal.throwIfAborted();
       if (!checked.ok) return end({ ok: false, error: checked.reason });
       this.at({ phase: "switch" });
@@ -135,10 +159,16 @@ export class EngineUpdater {
       const apply = (): void => {
         // Cancelled while the browsers stopped: nothing is switched.
         signal.throwIfAborted();
-        if (bundled) store.remove("playwright");
-        else {
+        if (bundled && !sources.length && !cached.length) {
+          store.remove("playwright");
+        } else {
           const installedAt = this.deps.now();
-          store.switchTo(sources.map((source) => ({ part: source.part, from: folders.get(source.part)!, note: { version: source.version, digest: source.digest, bytes: source.bytes, installedAt } })));
+          store.switchPair({
+            changes: sources.map((source) => ({ part: source.part, from: folders.get(source.part)!, note: { version: source.version, digest: source.digest, bytes: source.bytes, installedAt } })),
+            existing: cached.map((c) => ({ part: c.part, folder: c.folder, note: c.note })),
+            ...(bundled ? { removeParts: ["playwright" as const] } : {}),
+            keepPrevious,
+          });
           folders.clear();
         }
         committed = true;

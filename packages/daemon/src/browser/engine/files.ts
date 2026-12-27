@@ -47,9 +47,12 @@ export async function unpackArchive(part: EnginePart, archive: string, into: str
   renameSync(join(modules, "package"), join(modules, "playwright-core"));
 }
 
-/** The program to start in an unpacked Camoufox, or null when it is not there. */
+/** The program to start in an unpacked Camoucat/Camoufox copy, or null when it is not there (#6027). */
 export function camoufoxExecutable(dir: string, platform: string = process.platform): string | null {
-  const file = platform === "darwin" ? join(dir, "Camoufox.app", "Contents", "MacOS", "camoufox")
-    : platform === "win32" ? join(dir, "camoufox.exe") : join(dir, "camoufox-bin");
-  return existsSync(file) ? file : null;
+  const candidates = platform === "darwin"
+    ? [join(dir, "Camoucat.app", "Contents", "MacOS", "camoucat"), join(dir, "Camoufox.app", "Contents", "MacOS", "camoufox")]
+    : platform === "win32"
+      ? [join(dir, "camoucat.exe"), join(dir, "camoufox.exe")]
+      : [join(dir, "camoucat-bin"), join(dir, "camoufox-bin")];
+  return candidates.find((file) => existsSync(file)) ?? null;
 }

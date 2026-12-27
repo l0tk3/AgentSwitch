@@ -7,8 +7,8 @@ import type { EngineSource } from "./update.js";
 
 export type CamoufoxRelease = EngineSource & { readonly part: "camoufox"; readonly prerelease: boolean; readonly publishedAt: number };
 
-/** An asset's name: `camoufox-<version>-<system>.<arch>.zip`. */
-const ASSET = /^camoufox-(.+)-(mac|lin|win)\.(arm64|x86_64|i686)\.zip$/;
+/** An asset's name: `camoucat-<version>-<system>.<arch>.zip` or legacy `camoufox-<version>-<system>.<arch>.zip` (#6027). */
+const ASSET = /^(?:camoucat|camoufox)-(.+)-(mac|lin|win)\.(arm64|x86_64|i686)\.zip$/;
 const SYSTEM: Readonly<Record<string, string>> = { darwin: "mac", linux: "lin", win32: "win" };
 const ARCH: Readonly<Record<string, string>> = { arm64: "arm64", x64: "x86_64", ia32: "i686" };
 
@@ -43,6 +43,17 @@ export const MIN_CAMOUFOX_BUILD = 39;
 export function camoufoxSupported(version: string): boolean {
   const n = build(version);
   return n === null || n >= MIN_CAMOUFOX_BUILD;
+}
+
+/** The oldest Camoufox/Camoucat build that accepts Playwright 1.65+ `downloadOptions.legacyInterceptor` (daijro/camoucat
+ *  commit `5683489`, shipped from `v159.0-beta.45` onward; #6025, #6027). */
+export const MIN_PLAYWRIGHT_165_BUILD = 45;
+
+/** Whether a Camoufox/Camoucat build supports Playwright >= 1.65 (`legacyInterceptor`). Builds without a `beta.N` suffix
+ *  (future stable tags) or `beta.45+` are supported; older `beta.39..44` builds are not. */
+export function camoufoxSupportsPlaywright165(version: string): boolean {
+  const n = build(version);
+  return n === null || n >= MIN_PLAYWRIGHT_165_BUILD;
 }
 
 /** The newest build of Firefox `firefox` (as Playwright names it: `156.0`) that this service works with. One GitHub

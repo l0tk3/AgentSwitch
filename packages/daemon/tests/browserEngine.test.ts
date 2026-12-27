@@ -484,7 +484,7 @@ describe("the engine as the service has it (GET /browser/engine, POST /browser/e
   it("a check lists the newest build of the Firefox in use; pre-releases only when asked", async () => {
     const { kit: k, asked } = kit();
     expect((await k.check()).available).toEqual({ camoufox: { version: `${MAJOR}.0.1-beta.39`, bytes: `camoufox ${MAJOR}.0.1-beta.39`.length, prerelease: false }, checkedAt: 5000 });
-    expect(asked).toEqual(["https://api.github.com/repos/daijro/camoufox/releases?per_page=30"]);
+    expect(asked).toEqual(["https://api.github.com/repos/daijro/camoucat/releases?per_page=40"]);
     expect((await k.check({ prerelease: true })).available?.camoufox?.version).toBe(`${MAJOR}.0.1-beta.40`);
   });
 
@@ -970,5 +970,155 @@ describe("the version table (GET /browser/engine/versions)", () => {
     expect(r.status).toBe(200);
     const body = await r.json() as { rows: unknown[] };
     expect(body.rows.length).toBe(5);
+  });
+
+  it("supports Camoucat assets/binaries, unlocks Playwright 1.65+ for beta.45+, persists prerelease toggle, caches fast rollback, prunes unused binaries safely, and restricts remote routes to Mac nodes (#6018, #6027)", async () => {
+    const { markRemote } = await import("../src/core/caller.js");
+
+    // 1. Camoucat zip asset parsing + executable detection on macOS/Linux/Windows.
+    const parsed = camoufoxReleases([
+      {
+        tag_name: "v159.0-beta.52", prerelease: true, published_at: "2026-12-21T15:22:13Z",
+        assets: [{ name: "camoucat-159.0-beta.52-mac.arm64.zip", size: 1_310_000_000, digest: "sha256:beta52", browser_download_url: "https://github.test/camoucat-52.zip" }],
+      },
+      {
+        tag_name: "v159.0-beta.48", prerelease: false, published_at: "2026-12-14T11:33:17Z",
+        assets: [{ name: "camoucat-159.0-beta.48-mac.arm64.zip", size: 1_300_000_000, digest: "sha256:beta48", browser_download_url: "https://github.test/camoucat-48.zip" }],
+      },
+    ], { platform: "darwin", arch: "arm64" });
+    expect(parsed.map((r) => [r.version, r.prerelease])).toEqual([
+      ["159.0-beta.52", true],
+      ["159.0-beta.48", false],
+    ]);
+
+    const binDir = realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-camoucat-bin-")));
+    mkdirSync(join(binDir, "Camoucat.app", "Contents", "MacOS"), { recursive: true });
+    writeFileSync(join(binDir, "Camoucat.app", "Contents", "MacOS", "camoucat"), "#!/bin/sh\n");
+    writeFileSync(join(binDir, "camoucat-bin"), "#!/bin/sh\n");
+    writeFileSync(join(binDir, "camoucat.exe"), "mz");
+    expect(camoufoxExecutable(binDir, "darwin")).toBe(join(binDir, "Camoucat.app", "Contents", "MacOS", "camoucat"));
+    expect(camoufoxExecutable(binDir, "linux")).toBe(join(binDir, "camoucat-bin"));
+    expect(camoufoxExecutable(binDir, "win32")).toBe(join(binDir, "camoucat.exe"));
+
+    // 2. End-to-end EngineKit with Camoucat beta.48 (stable) + beta.52 (prerelease) + Playwright 1.65.2 + sibling profile data.
+    const M = Number(MAJOR);
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-6027-")));
+    const engineDir = join(home, "browser", "engine");
+    const profileCookie = join(home, "browser", "profiles", "default", "cookies.sqlite");
+    mkdirSync(join(home, "browser", "profiles", "default"), { recursive: true });
+    writeFileSync(profileCookie, "precious-cookie-data");
+
+    const downloads: string[] = [];
+    const foxReleases = [
+      { tag_name: "v52", prerelease: true, published_at: "2026-12-21T00:00:00Z", assets: [{ name: `camoucat-${M + 3}.0-beta.52-mac.arm64.zip`, size: 1_310_000_000, digest: sha256("fox52"), browser_download_url: "https://github.test/52.zip" }] },
+      { tag_name: "v48", prerelease: false, published_at: "2026-12-14T00:00:00Z", assets: [{ name: `camoucat-${M + 3}.0-beta.48-mac.arm64.zip`, size: 1_300_000_000, digest: sha256("fox48"), browser_download_url: "https://github.test/48.zip" }] },
+      { tag_name: "v44", prerelease: true, published_at: "2026-12-04T00:00:00Z", assets: [{ name: `camoufox-${M + 3}.0-beta.44-mac.arm64.zip`, size: 1_295_000_000, digest: sha256("fox44"), browser_download_url: "https://github.test/44.zip" }] },
+      { tag_name: "v39", prerelease: true, published_at: "2026-10-15T00:00:00Z", assets: [{ name: `camoufox-${M}.0.1-beta.39-mac.arm64.zip`, size: 1_290_000_000, digest: sha256("fox39"), browser_download_url: "https://github.test/39.zip" }] },
+    ];
+    const pwBytes: Record<string, string> = { "1.65.2": "pw-1652" };
+    const registry = { versions: { "1.65.2": { dist: { tarball: "https://registry.test/playwright-core-1.65.2.tgz", integrity: sha512(pwBytes["1.65.2"]!), unpackedSize: 12_000_000 } } } };
+
+    const k = new EngineKit({
+      root: engineDir, platform: "darwin", arch: "arm64", now: () => 100,
+      firefoxCache: join(home, "browser", "playwright-firefox.json"),
+      fetchJson: async (url) => (url.includes("github") ? foxReleases : registry),
+      fetchBytes: async () => tarball({ "package/package.json": "{}", "package/browsers.json": browsersFor(`${M + 3}.0`) }),
+      download: async (src, file) => {
+        downloads.push(`${src.part}:${src.version}`);
+        const content = src.part === "playwright" ? pwBytes[src.version]! : src.version.endsWith(".52") ? "fox52" : src.version.endsWith(".48") ? "fox48" : "fox39";
+        writeFileSync(file, content);
+      },
+      unpack: async (part, _archive, into) => {
+        if (part === "camoufox") {
+          mkdirSync(join(into, "Camoucat.app", "Contents", "MacOS"), { recursive: true });
+          writeFileSync(join(into, "Camoucat.app", "Contents", "MacOS", "camoucat"), "#!/bin/sh\n");
+        } else {
+          mkdirSync(join(into, "node_modules", "playwright-core"), { recursive: true });
+          writeFileSync(join(into, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.65.2" }));
+          writeFileSync(join(into, "node_modules", "playwright-core", "browsers.json"), browsersFor(`${M + 3}.0`));
+        }
+      },
+      selfCheck: async () => ({ ok: true }),
+    });
+
+    // Seed old 156.0.1-beta.39 as currently installed.
+    const oldIncoming = k.store.incoming("camoufox");
+    mkdirSync(join(oldIncoming, "Camoufox.app", "Contents", "MacOS"), { recursive: true });
+    writeFileSync(join(oldIncoming, "Camoufox.app", "Contents", "MacOS", "camoufox"), "#!/bin/sh\n");
+    k.store.switchTo([{ part: "camoufox", from: oldIncoming, note: { version: `${M}.0.1-beta.39`, digest: sha256("fox39"), bytes: 1_290_000_000, installedAt: 10 } }]);
+
+    // Versions table: beta.52 & beta.48 pair with Playwright 1.65.2; old beta.44 stays blocked.
+    const ver = await k.versions();
+    expect(ver.includePrerelease).toBe(false);
+    expect(ver.rows.map((r) => [r.version, r.playwright, r.reason ?? null])).toEqual([
+      [`${M + 3}.0-beta.52`, "1.65.2", null],
+      [`${M + 3}.0-beta.48`, "1.65.2", null],
+      [`${M + 3}.0-beta.44`, null, "等 Camoufox 支持"],
+      [`${M}.0.1-beta.39`, "current", null],
+    ]);
+
+    // Default check (includePrerelease: false) offers stable beta.48 + Playwright 1.65.2; enabling prerelease offers beta.52.
+    const stableCheck = await k.check();
+    expect(stableCheck.available).toMatchObject({
+      camoufox: { version: `${M + 3}.0-beta.48`, prerelease: false },
+      playwright: { version: "1.65.2" },
+    });
+    k.setSettings({ includePrerelease: true });
+    expect(k.start()).toEqual([]); // sweep preserves settings.json and active engine!
+    expect(k.settings()).toEqual({ includePrerelease: true });
+    const betaCheck = await k.check();
+    expect(betaCheck.available?.camoufox?.version).toBe(`${M + 3}.0-beta.52`);
+    k.setSettings({ includePrerelease: false });
+
+    // Upgrade via `latest` installs stable beta.48 + Playwright 1.65.2 and keeps old beta.39 cached on disk.
+    expect(await k.update({ camoufox: "latest" })).toEqual({ ok: true });
+    expect(await k.settled()).toMatchObject({ ok: true });
+    expect(k.status().camoufox.installed?.version).toBe(`${M + 3}.0-beta.48`);
+    expect(k.status().playwright.version).toBe("1.65.2");
+    expect(k.status().cached.unusedCount).toBe(1);
+    expect(k.status().cached.unusedBytes).toBe(1_290_000_000);
+    expect(downloads).toEqual([`camoufox:${M + 3}.0-beta.48`, "playwright:1.65.2"]);
+
+    // Versions table marks cached old version and pairs it with "bundled" Playwright for one-click rollback!
+    const verAfter = await k.versions();
+    const row39 = verAfter.rows.find((r) => r.version === `${M}.0.1-beta.39`)!;
+    expect(row39).toMatchObject({ installed: false, cached: true, playwright: "bundled" });
+
+    // Switch BACK to cached beta.39 + bundled Playwright: 0 new downloads!
+    const dlCount = downloads.length;
+    expect(await k.update({ camoufox: `${M}.0.1-beta.39`, playwright: "bundled" })).toEqual({ ok: true });
+    expect(await k.settled()).toMatchObject({ ok: true });
+    expect(downloads.length).toBe(dlCount);
+    expect(k.status().camoufox.installed?.version).toBe(`${M}.0.1-beta.39`);
+    expect(k.status().playwright.active).toBe("bundled");
+    expect(k.status().cached.unusedCount).toBe(2); // beta.48 + playwright 1.65.2 cached
+
+    // Switch forward again to cached beta.48 + cached 1.65.2: still 0 new downloads!
+    expect(await k.update({ camoufox: `${M + 3}.0-beta.48`, playwright: "1.65.2" })).toEqual({ ok: true });
+    expect(await k.settled()).toMatchObject({ ok: true });
+    expect(downloads.length).toBe(dlCount);
+    expect(k.status().camoufox.installed?.version).toBe(`${M + 3}.0-beta.48`);
+    expect(k.status().playwright.version).toBe("1.65.2");
+
+    // Prune unused removes ONLY old beta.39, keeps active beta.48 + 1.65.2, and never touches browser/profiles cookies!
+    const app = new Hono();
+    mountBrowserEngine(app, { engineKit: k } as unknown as ApiDeps);
+    const phone = markRemote({}, { deviceId: "iphone-1", platform: "ios" });
+    const mac = markRemote({}, { deviceId: "mac-2", platform: "macos" });
+    expect((await app.request("/browser/engine", {}, phone)).status).toBe(403);
+    expect((await app.request("/browser/engine/prune", { method: "POST" }, phone)).status).toBe(403);
+    expect((await app.request("/browser/engine", {}, mac)).status).toBe(200);
+    const putSet = await app.request("/browser/engine/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ includePrerelease: true }) }, mac);
+    expect(putSet.status).toBe(200);
+    expect(((await putSet.json()) as { settings: { includePrerelease: boolean } }).settings.includePrerelease).toBe(true);
+
+    const pruned = await app.request("/browser/engine/prune", { method: "POST" }, mac);
+    expect(pruned.status).toBe(200);
+    const pruneBody = await pruned.json() as { ok: boolean; removed: { part: string; version: string }[]; freedBytes: number; cached: { unusedCount: number } };
+    expect(pruneBody.ok).toBe(true);
+    expect(pruneBody.removed).toEqual([{ part: "camoufox", version: `${M}.0.1-beta.39`, bytes: 1_290_000_000 }]);
+    expect(pruneBody.freedBytes).toBe(1_290_000_000);
+    expect(pruneBody.cached.unusedCount).toBe(0);
+    expect(readFileSync(profileCookie, "utf8")).toBe("precious-cookie-data");
   });
 });

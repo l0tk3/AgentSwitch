@@ -29,12 +29,24 @@ export type Installed = { readonly version: string; readonly digest: string; rea
 /** A new copy for `switchTo`: the unpacked folder and what it is. */
 export type EngineChange = { readonly part: EnginePart; readonly from: string; readonly note: Installed };
 
+/** One validly installed copy on disk (active or cached for fast version switching / user cleanup; #6027). */
+export type CachedCopy = { readonly part: EnginePart; readonly folder: string; readonly installed: Installed; readonly active: boolean };
+
+/** Summary of cached engine copies on disk, excluding active copies from `unusedCount`/`unusedBytes` (#6027). */
+export type CachedSummary = {
+  readonly camoufox: readonly { readonly version: string; readonly bytes: number; readonly active: boolean }[];
+  readonly playwright: readonly { readonly version: string; readonly bytes: number; readonly active: boolean }[];
+  readonly unusedCount: number;
+  readonly unusedBytes: number;
+};
+
 /** A folder kept for a part. `installed` null: a copy from before the list that does not say what it is — not in use,
  *  but not taken for leftovers either (review #1144); it goes when the part is switched or removed. */
 type Entry = { readonly folder: string; readonly installed: Installed | null };
 type Active = Partial<Record<EnginePart, Entry>>;
 
 const LIST = "active.json";
+export const ENGINE_SETTINGS_FILE = "settings.json";
 const LEGACY = "current";
 const NOTE = "installed.json";
 const INCOMING = "incoming-";
@@ -135,8 +147,9 @@ export class EngineStore {
 
   /** The unpacked copies become the ones in use, all together or none: each is moved to a folder of its own, then the
    *  list is written once. Anything failing before that leaves the pair in use as it was (the copies moved are
-   *  removed). After, the Camoufox replaced goes; a Playwright replaced stays until the service next starts. */
-  switchTo(changes: readonly EngineChange[]): void {
+   *  removed). When `keepPrevious` is false (default), the replaced Camoufox goes at once; when `keepPrevious` is
+   *  true (#6027), replaced copies stay cached for instant rollback until the user prunes them. */
+  switchTo(changes: readonly EngineChange[], opts: { readonly keepPrevious?: boolean; readonly removeParts?: readonly EnginePart[] } = {}): void {
     const before = this.read();
     if (before === null) throw new Error(this.problem() ?? "引擎目录的记录读不出来，没有切换。");
     const placed: string[] = [];
@@ -151,15 +164,135 @@ export class EngineStore {
         placed.push(join(home, folder));
         next[change.part] = { folder, installed: change.note };
       }
+      for (const part of opts.removeParts ?? []) delete next[part];
       this.write(next);
     } catch (err) {
       for (const dir of placed) try { rmSync(dir, RM); } catch { /* swept at the next start */ }
       throw err;
     }
-    const old = before.camoufox;
-    if (old && next.camoufox && old.folder !== next.camoufox.folder) {
-      try { rmSync(join(this.root, "camoufox", old.folder), RM); } catch { /* the switch is done; swept at the next start */ }
+    if (!opts.keepPrevious) {
+      const old = before.camoufox;
+      if (old && next.camoufox && old.folder !== next.camoufox.folder) {
+        try { rmSync(join(this.root, "camoufox", old.folder), RM); } catch { /* the switch is done; swept at the next start */ }
+      }
     }
+  }
+
+  /** Atomically activates a mix of freshly unpacked copies (`changes`), already-cached folders (`existing`), and/or
+   *  part removals (`removeParts`, e.g. returning Playwright to `bundled`) in one `active.json` write (#6027). */
+  switchPair(spec: {
+    readonly changes?: readonly EngineChange[];
+    readonly existing?: readonly { readonly part: EnginePart; readonly folder: string; readonly note: Installed }[];
+    readonly removeParts?: readonly EnginePart[];
+    readonly keepPrevious?: boolean;
+  }): void {
+    const before = this.read();
+    if (before === null) throw new Error(this.problem() ?? "引擎目录的记录读不出来，没有切换。");
+    for (const item of spec.existing ?? []) {
+      if (!FOLDER.test(item.folder) || item.folder === "." || item.folder === ".." || !this.present(item.part, item.folder)) {
+        throw new Error(`已缓存的 ${item.part} ${item.note.version} 不存在，无法切换。`);
+      }
+    }
+    const placed: string[] = [];
+    const next: { -readonly [P in EnginePart]?: Entry } = { ...before };
+    try {
+      for (const change of spec.changes ?? []) {
+        const home = join(this.root, change.part);
+        mkdirSync(home, { recursive: true, mode: 0o700 });
+        const folder = `${change.note.version.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80)}-${randomBytes(4).toString("hex")}`;
+        writeFileSync(join(change.from, NOTE), JSON.stringify(change.note));
+        renameSync(change.from, join(home, folder));
+        placed.push(join(home, folder));
+        next[change.part] = { folder, installed: change.note };
+      }
+      for (const item of spec.existing ?? []) next[item.part] = { folder: item.folder, installed: item.note };
+      for (const part of spec.removeParts ?? []) delete next[part];
+      this.write(next);
+    } catch (err) {
+      for (const dir of placed) try { rmSync(dir, RM); } catch { /* swept at the next start */ }
+      throw err;
+    }
+    if (!spec.keepPrevious) {
+      const old = before.camoufox;
+      if (old && next.camoufox && old.folder !== next.camoufox.folder) {
+        try { rmSync(join(this.root, "camoufox", old.folder), RM); } catch { /* swept at the next start */ }
+      }
+    }
+  }
+
+  /** All validly installed copies of `part` on disk (each having a readable `installed.json`), newest first (#6027). */
+  cached(part: EnginePart): CachedCopy[] {
+    const active = this.read();
+    if (active === null) return [];
+    const activeFolder = active[part]?.folder;
+    const base = join(this.root, part);
+    const out: CachedCopy[] = [];
+    for (const folder of list(base)) {
+      if (!FOLDER.test(folder) || folder === "." || folder === "..") continue;
+      try { if (!lstatSync(join(base, folder)).isDirectory()) continue; } catch { continue; }
+      let installed: Installed | null = null;
+      try { installed = installedOf(JSON.parse(readFileSync(join(base, folder, NOTE), "utf8"))); } catch { continue; }
+      if (!installed) continue;
+      out.push({ part, folder, installed, active: folder === activeFolder });
+    }
+    return out.sort((a, b) => Number(b.active) - Number(a.active) || b.installed.installedAt - a.installed.installedAt || a.folder.localeCompare(b.folder));
+  }
+
+  /** Finds a cached copy of `(part, version)` on disk (preferring the active copy if versions match; #6027). */
+  findCached(part: EnginePart, version: string): { readonly folder: string; readonly dir: string; readonly installed: Installed } | null {
+    const hit = this.cached(part).find((c) => c.installed.version === version);
+    return hit ? { folder: hit.folder, dir: join(this.root, part, hit.folder), installed: hit.installed } : null;
+  }
+
+  /** Summary of cached versions on disk, reporting unused count & bytes separately from active copies (#6027). */
+  cachedSummary(): CachedSummary {
+    const fox = this.cached("camoufox");
+    const pw = this.cached("playwright");
+    const unused = [...fox, ...pw].filter((c) => !c.active);
+    return {
+      camoufox: fox.map((c) => ({ version: c.installed.version, bytes: c.installed.bytes, active: c.active })),
+      playwright: pw.map((c) => ({ version: c.installed.version, bytes: c.installed.bytes, active: c.active })),
+      unusedCount: unused.length,
+      unusedBytes: unused.reduce((sum, c) => sum + (Number.isFinite(c.installed.bytes) && c.installed.bytes > 0 ? c.installed.bytes : 0), 0),
+    };
+  }
+
+  /** Deletes only non-active engine folders under `<root>/{camoufox,playwright}` — never touches cookies, fingerprints,
+   *  or profile data (#6027). Honors the same unreadable-list and case-collision guards as `sweep()`. */
+  pruneUnused(): { readonly removed: readonly { readonly part: EnginePart; readonly version: string; readonly bytes: number }[]; readonly freedBytes: number } {
+    const active = this.read();
+    if (active === null) return { removed: [], freedBytes: 0 };
+    for (const part of ENGINE_PARTS) {
+      const entry = active[part];
+      if (entry && !this.present(part, entry.folder)) return { removed: [], freedBytes: 0 };
+    }
+    const twin = (name: string, kept: readonly string[]): boolean => kept.some((k) => k !== name && k.toLowerCase() === name.toLowerCase());
+    const top = list(this.root);
+    for (const name of top) {
+      if (twin(name, [LIST, ENGINE_SETTINGS_FILE, ...ENGINE_PARTS])) return { removed: [], freedBytes: 0 };
+    }
+    const plan: { readonly part: EnginePart; readonly path: string; readonly version: string; readonly bytes: number }[] = [];
+    for (const part of ENGINE_PARTS) {
+      const keep = active[part]?.folder;
+      const base = join(this.root, part);
+      for (const inner of list(base)) {
+        if (inner === keep) continue;
+        if (twin(inner, keep !== undefined ? [keep] : [LEGACY])) return { removed: [], freedBytes: 0 };
+        let installed: Installed | null = null;
+        try { installed = installedOf(JSON.parse(readFileSync(join(base, inner, NOTE), "utf8"))); } catch { /* stray */ }
+        plan.push({ part, path: join(base, inner), version: installed?.version ?? inner, bytes: installed?.bytes ?? 0 });
+      }
+    }
+    const removed: { readonly part: EnginePart; readonly version: string; readonly bytes: number }[] = [];
+    let freedBytes = 0;
+    for (const item of plan) {
+      try {
+        rmSync(item.path, RM);
+        removed.push({ part: item.part, version: item.version, bytes: item.bytes });
+        if (Number.isFinite(item.bytes) && item.bytes > 0) freedBytes += item.bytes;
+      } catch { /* in use or gone */ }
+    }
+    return { removed, freedBytes };
   }
 
   /** `part` no longer in use (Playwright back to the bundled copy). Its folder goes when the service next starts. */
@@ -182,9 +315,10 @@ export class EngineStore {
     }
   }
 
-  /** Clears what is not a copy in use: updates that never finished, copies replaced, stray files. Nothing when the
-   *  list cannot be read (what is in use is not known then). Answers what went. */
-  sweep(): string[] {
+  /** Clears what is not a copy in use: updates that never finished, copies replaced, stray files. When `preserveCached`
+   *  is true (#6027), validly installed non-active copies (with readable `installed.json`) are kept for fast rollback
+   *  until the user runs `pruneUnused()`. Nothing when the list cannot be read. Answers what went. */
+  sweep(opts: { readonly preserveCached?: boolean } = {}): string[] {
     const active = this.read();
     if (active === null) return [];
     // A copy the list names that is not there: the list may be wrong about the others too (review #1179). Nothing is
@@ -199,8 +333,8 @@ export class EngineStore {
     const going: string[] = [];
     const top = list(this.root);
     for (const name of top) {
-      if (name === LIST) continue;
-      if (twin(name, [LIST, ...ENGINE_PARTS])) return [];
+      if (name === LIST || name === ENGINE_SETTINGS_FILE) continue;
+      if (twin(name, [LIST, ENGINE_SETTINGS_FILE, ...ENGINE_PARTS])) return [];
       if (!(ENGINE_PARTS as readonly string[]).includes(name)) { going.push(join(this.root, name)); continue; }
       const keep = active[name as EnginePart]?.folder;
       for (const inner of list(join(this.root, name))) {
@@ -208,6 +342,14 @@ export class EngineStore {
         // Where no copy is listed, a `Current` may be the old `current` in use: on a disk that tells case apart it was
         // not found by that name, so whether it is cannot be told (review #1218).
         if (twin(inner, keep !== undefined ? [keep] : [LEGACY])) return [];
+        if (opts.preserveCached) {
+          let validCached = false;
+          try {
+            validCached = lstatSync(join(this.root, name, inner)).isDirectory()
+              && installedOf(JSON.parse(readFileSync(join(this.root, name, inner, NOTE), "utf8"))) !== null;
+          } catch { validCached = false; }
+          if (validCached) continue;
+        }
         going.push(join(this.root, name, inner));
       }
     }

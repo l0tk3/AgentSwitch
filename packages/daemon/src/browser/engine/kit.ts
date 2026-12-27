@@ -3,21 +3,28 @@
  *  the task engine and the agents' MCP engine; people see "Engine". Nothing here starts a browser except the check a
  *  new pair runs on itself. */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { camoufoxExecutable, downloadArchive, unpackArchive } from "./files.js";
-import { activePlaywright, bundledPlaywright, firefoxVersion, type PlaywrightCopy } from "./loader.js";
-import { browsersInTarball, camoufoxReleases, camoufoxSupported, firefoxOf, isNewerCamoufox, MIN_CAMOUFOX_BUILD, newestCamoufox, playwrightRelease, stablePlaywrights, type CamoufoxRelease } from "./releases.js";
-import { EngineStore, type Installed } from "./store.js";
-import { EngineUpdater, type EngineSource, type UpdateDeps, type UpdateState } from "./update.js";
+import { activePlaywright, bundledPlaywright, firefoxVersion, playwrightIn, type PlaywrightCopy } from "./loader.js";
+import { browsersInTarball, camoufoxReleases, camoufoxSupported, camoufoxSupportsPlaywright165, firefoxOf, isNewerCamoufox, MIN_CAMOUFOX_BUILD, newestCamoufox, playwrightRelease, stablePlaywrights, type CamoufoxRelease } from "./releases.js";
+import { ENGINE_SETTINGS_FILE, EngineStore, type CachedSummary, type EnginePart, type Installed } from "./store.js";
+import { EngineUpdater, type CachedActivation, type EngineSource, type UpdateDeps, type UpdateState } from "./update.js";
 
-export const CAMOUFOX_RELEASES_URL = "https://api.github.com/repos/daijro/camoufox/releases?per_page=30";
+export const CAMOUFOX_RELEASES_URL = "https://api.github.com/repos/daijro/camoucat/releases?per_page=40";
 export const PLAYWRIGHT_REGISTRY_URL = "https://registry.npmjs.org/playwright-core";
 
+export type EngineSettings = {
+  /** Whether to include pre-release/beta builds in version checks and the versions list (default: false; #6027). */
+  readonly includePrerelease: boolean;
+};
+
 export type EngineAvailable = {
-  /** The newest build for the Firefox in use that is not the one installed; null: none, or it is installed already. */
+  /** The newest compatible build that is not the one installed; null: none, or it is installed already. */
   readonly camoufox: { readonly version: string; readonly bytes: number; readonly prerelease: boolean } | null;
+  /** Companion Playwright version required when the available Camoufox/Camoucat build targets a newer Firefox major (#6027). */
+  readonly playwright?: { readonly version: string; readonly bytes: number } | null;
   readonly checkedAt: number;
   readonly problem?: string;
 };
@@ -30,10 +37,14 @@ export type EngineStatus = {
   readonly update: UpdateState & { readonly held?: "tabs" };
   /** Since the last check. */
   readonly available?: EngineAvailable;
+  /** Engine update preferences (`includePrerelease`; #6027). */
+  readonly settings: EngineSettings;
+  /** Cached engine binaries on disk (unused copies can be pruned without touching cookies/fingerprints/profiles; #6027). */
+  readonly cached: CachedSummary;
 };
 
-/** One row of the version table (`GET /browser/engine/versions`): a Camoufox build this service works with, and the
- *  Playwright it goes with. */
+/** One row of the version table (`GET /browser/engine/versions`): a Camoufox/Camoucat build this service works with,
+ *  and the Playwright it goes with. */
 export type EngineVersionRow = {
   readonly version: string;
   /** The Firefox it is of: the version's first number (`159`). */
@@ -41,19 +52,21 @@ export type EngineVersionRow = {
   readonly prerelease: boolean;
   readonly publishedAt: number;
   readonly bytes: number;
-  /** It is the one installed. */
+  /** It is the one installed (currently active). */
   readonly installed: boolean;
-  /** `current`: the Playwright in use drives its Firefox; a version: the newest released playwright-core that does,
-   *  installed with it; null: none does (it cannot be installed). */
-  readonly playwright: "current" | string | null;
+  /** Already cached on disk for instant switching without re-downloading (#6027). */
+  readonly cached?: boolean;
+  /** `current`: the Playwright in use drives its Firefox; `bundled`: the app's bundled Playwright drives it; a version:
+   *  the newest released playwright-core that does, installed with it; null: none does (it cannot be installed). */
+  readonly playwright: "current" | "bundled" | string | null;
   /** The size of that playwright-core, when one comes with it. */
   readonly playwrightBytes?: number;
-  /** Why a row cannot be selected yet (e.g. Playwright >= 1.65 requires Camoufox `legacyInterceptor` support; #1368 step 4). */
+  /** Why a row cannot be selected yet (e.g. Playwright >= 1.65 requires Camoucat `beta.45+` `legacyInterceptor` support). */
   readonly reason?: string;
 };
 
-/** Playwright 1.65+ sends `legacyInterceptor` in `Browser.setDownloadOptions`, which Camoufox's Juggler does not yet
- *  accept; under Option A (#1365, #1368 step 4) we no longer patch playwright-core and instead wait for Camoufox support. */
+/** Playwright 1.65+ sends `legacyInterceptor` in `Browser.setDownloadOptions`, which Camoufox builds older than
+ *  `beta.45` reject; `beta.45+` (Camoucat) supports it natively without patching playwright-core (#1368 step 4, #6027). */
 export const PLAYWRIGHT_WAITING_FOR_CAMOUFOX = "1.65.0";
 export const WAITING_FOR_CAMOUFOX_REASON = "等 Camoufox 支持";
 
@@ -70,6 +83,8 @@ export type EngineVersions = {
   /** The Playwright in use and the Firefox it drives. */
   readonly playwright: { readonly version: string; readonly active: "bundled" | "installed"; readonly firefox: string | null };
   readonly checkedAt: number;
+  /** Current pre-release toggle preference (#6027). */
+  readonly includePrerelease: boolean;
   /** What could not be read (GitHub, the registry); said as it is. */
   readonly problem?: string;
 };
@@ -288,9 +303,37 @@ export class EngineKit {
     this.available = { camoufox: this.available?.camoufox ?? null, checkedAt: this.now(), problem: reason };
   }
 
-  /** As the service starts: what an interrupted update left is cleared. */
+  /** As the service starts: broken/interrupted leftovers are cleared while valid cached versions stay for rollback (#6027). */
   start(): string[] {
-    return this.store.sweep();
+    return this.store.sweep({ preserveCached: true });
+  }
+
+  settings(): EngineSettings {
+    const file = join(this.store.root, ENGINE_SETTINGS_FILE);
+    if (!existsSync(file)) return { includePrerelease: false };
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as { includePrerelease?: unknown };
+      return { includePrerelease: raw?.includePrerelease === true };
+    } catch { return { includePrerelease: false }; }
+  }
+
+  setSettings(next: EngineSettings): EngineSettings {
+    const clean: EngineSettings = { includePrerelease: next.includePrerelease === true };
+    mkdirSync(this.store.root, { recursive: true, mode: 0o700 });
+    const file = join(this.store.root, ENGINE_SETTINGS_FILE);
+    const part = `${file}.part`;
+    writeFileSync(part, JSON.stringify(clean), { mode: 0o600 });
+    renameSync(part, file);
+    return clean;
+  }
+
+  /** Deletes non-active cached engine binaries under `<root>/{camoufox,playwright}` without touching cookies/fingerprints/profiles (#6027). */
+  prune(): { readonly ok: true; readonly removed: readonly { readonly part: EnginePart; readonly version: string; readonly bytes: number }[]; readonly freedBytes: number } | { readonly ok: false; readonly status: 409; readonly error: string } {
+    if (this.updater.state().running) return { ok: false, status: 409, error: "引擎正在更新中，请稍后再清理旧版本。" };
+    const unreadable = this.store.problem();
+    if (unreadable) return { ok: false, status: 409, error: unreadable };
+    const result = this.store.pruneUnused();
+    return { ok: true, ...result };
   }
 
   /** The Playwright to use now. */
@@ -310,12 +353,18 @@ export class EngineKit {
       playwright: { bundled: bundledPlaywright().version, installed: this.store.installed("playwright"), active: active.from, version: active.version, firefox: firefoxVersion(active) },
       update: { ...this.updater.state(), ...(this.holding ? { held: "tabs" as const } : {}) },
       ...(this.available ? { available: this.notInstalled(this.available) } : {}),
+      settings: this.settings(),
+      cached: this.store.cachedSummary(),
     };
   }
 
   /** What a check found, without the build that has been installed since. */
   private notInstalled(available: EngineAvailable): EngineAvailable {
-    return available.camoufox?.version === this.store.installed("camoufox")?.version ? { ...available, camoufox: null } : available;
+    if (available.camoufox && available.camoufox.version === this.store.installed("camoufox")?.version) {
+      const { playwright: _pw, ...rest } = available;
+      return { ...rest, camoufox: null };
+    }
+    return available;
   }
 
   /** Once the update under way (or the last one) is over. */
@@ -332,28 +381,106 @@ export class EngineKit {
     return camoufoxReleases(await this.fetchJson(CAMOUFOX_RELEASES_URL), { platform: this.platform, arch: this.arch });
   }
 
-  /** Asks what could be installed. */
+  /** Resolves newest compatible Playwright versions from npm for each wanted Firefox major (`any` includes >= 1.65 for
+   *  Camoucat `beta.45+`; `legacy` holds `< 1.65` for older `beta.39..44` builds; #6027). */
+  private async resolvePlaywrightPairs(wanted: readonly number[]): Promise<{
+    readonly any: Map<number, { readonly version: string; readonly bytes: number }>;
+    readonly legacy: Map<number, { readonly version: string; readonly bytes: number }>;
+    readonly problem?: string;
+  }> {
+    const any = new Map<number, { readonly version: string; readonly bytes: number }>();
+    const legacy = new Map<number, { readonly version: string; readonly bytes: number }>();
+    if (!wanted.length) return { any, legacy };
+    let problem: string | undefined;
+    const major = (v: string | null | undefined): number => Number((v ?? "").split(".")[0]) || 0;
+    try {
+      const registry = await this.fetchJson(PLAYWRIGHT_REGISTRY_URL);
+      const known = this.readFirefoxCache();
+      let learned = false;
+      const least = Math.min(...wanted);
+      for (const version of stablePlaywrights(registry, PLAYWRIGHTS_LOOKED_AT)) {
+        let drives: string | null | undefined = known[version];
+        if (drives === undefined) {
+          const source = playwrightRelease(registry, version);
+          if (!source) continue;
+          try {
+            drives = firefoxOf(browsersInTarball(await this.fetchBytes(source.url), (d) => gunzipSync(d)));
+          } catch (err) {
+            problem ??= `无法读取 playwright-core ${version}：${(err as Error).message}`;
+            continue;
+          }
+          if (drives === null) continue;
+          known[version] = drives;
+          learned = true;
+        }
+        const m = major(drives);
+        if (wanted.includes(m)) {
+          const entry = { version, bytes: playwrightRelease(registry, version)?.bytes ?? 0 };
+          if (!any.has(m)) any.set(m, entry);
+          if (!playwrightNeedsCamoufoxSupport(version) && !legacy.has(m)) legacy.set(m, entry);
+        }
+        if (m < least || (any.size === wanted.length && legacy.size === wanted.length)) break;
+      }
+      if (learned) this.writeFirefoxCache(known);
+    } catch (err) {
+      problem ??= `无法读取 Playwright 的版本：${(err as Error).message}`;
+    }
+    return { any, legacy, ...(problem ? { problem } : {}) };
+  }
+
+  /** Picks the best installable `(camoufox, playwright)` upgrade candidate across current and newer Firefox majors (#6027). */
+  private async pickLatest(list: readonly CamoufoxRelease[], includePrerelease: boolean): Promise<{
+    readonly camoufox: CamoufoxRelease | null;
+    readonly playwright: { readonly version: string; readonly bytes: number } | null;
+  }> {
+    const firefox = firefoxVersion(this.playwright());
+    const major = (v: string | null | undefined): number => Number((v ?? "").split(".")[0]) || 0;
+    const mine = major(firefox);
+    const usable = list.filter((r) => camoufoxSupported(r.version) && !/-alpha\./.test(r.version));
+    const newerMajors = [...new Set(usable.map((r) => major(r.version)).filter((m) => m > mine && (includePrerelease || usable.some((x) => major(x.version) === m && !x.prerelease))))];
+    if (newerMajors.length > 0) {
+      const resolved = await this.resolvePlaywrightPairs(newerMajors);
+      const match = (r: CamoufoxRelease) => {
+        const m = major(r.version);
+        return camoufoxSupportsPlaywright165(r.version) ? resolved.any.get(m) ?? null : resolved.legacy.get(m) ?? null;
+      };
+      const eligible = usable.filter((r) => major(r.version) > mine && (includePrerelease || !r.prerelease) && match(r) !== null);
+      if (eligible.length > 0) {
+        const best = eligible[0]!;
+        return { camoufox: best, playwright: match(best) };
+      }
+    }
+    const same = firefox ? newestCamoufox(usable, { firefox, ...(includePrerelease ? { prerelease: true } : {}) }) : null;
+    return { camoufox: same, playwright: null };
+  }
+
+  /** Asks what could be installed (respecting `settings.includePrerelease` when `opts.prerelease` is omitted; #6027). */
   async check(opts: { readonly prerelease?: boolean | undefined } = {}): Promise<EngineStatus> {
     try {
-      const firefox = firefoxVersion(this.playwright());
+      const includePre = opts.prerelease ?? this.settings().includePrerelease;
       const list = await this.releases();
-      const newest = firefox ? newestCamoufox(list, { firefox, ...(opts.prerelease ? { prerelease: true } : {}) }) : null;
+      const picked = await this.pickLatest(list, includePre);
       // Only a build after the one installed is an update: the newest that is not a pre-release may be an older one.
-      const fresh = newest && isNewerCamoufox(newest, this.store.installed("camoufox")?.version, list) ? newest : null;
-      this.available = { camoufox: fresh && { version: fresh.version, bytes: fresh.bytes, prerelease: fresh.prerelease }, checkedAt: this.now() };
+      const fresh = picked.camoufox && isNewerCamoufox(picked.camoufox, this.store.installed("camoufox")?.version, list) ? picked.camoufox : null;
+      this.available = {
+        camoufox: fresh && { version: fresh.version, bytes: fresh.bytes, prerelease: fresh.prerelease },
+        ...(fresh && picked.playwright ? { playwright: picked.playwright } : {}),
+        checkedAt: this.now(),
+      };
     } catch (err) {
       this.available = { camoufox: null, checkedAt: this.now(), problem: `无法读取可用的版本：${(err as Error).message}` };
     }
     return this.status();
   }
 
-  /** Every Camoufox build this service works with (beta.${MIN_CAMOUFOX_BUILD} or later), newest first, each with the
-   *  Playwright it goes with: the one in use when it drives that Firefox, else the newest released playwright-core
-   *  that does (read from its own `browsers.json`, kept once found). Only GitHub and the npm registry are asked. */
+  /** Every Camoufox/Camoucat build this service works with (beta.${MIN_CAMOUFOX_BUILD} or later), newest first, each with
+   *  the Playwright it goes with. Only GitHub and the npm registry are asked. */
   async versions(): Promise<EngineVersions> {
     const active = this.playwright();
     const firefox = firefoxVersion(active);
-    const head = { playwright: { version: active.version, active: active.from, firefox }, checkedAt: this.now() };
+    const bundledFirefox = firefoxVersion(bundledPlaywright());
+    const includePrerelease = this.settings().includePrerelease;
+    const head = { playwright: { version: active.version, active: active.from, firefox }, checkedAt: this.now(), includePrerelease };
     let list: CamoufoxRelease[];
     try {
       // An `-alpha.N` build is of Camoufox's older line (146–152 on 2026-12-09): its number is not a beta's, so
@@ -364,55 +491,31 @@ export class EngineKit {
     }
     const major = (v: string | null | undefined): number => Number((v ?? "").split(".")[0]) || 0;
     const mine = major(firefox);
-    const wanted = [...new Set(list.map((r) => major(r.version)).filter((m) => m !== mine))];
-    let problem: string | undefined;
-    const pairs = new Map<number, { version: string; bytes: number }>();
-    const waiting = new Set<number>();
-    if (wanted.length > 0) {
-      try {
-        const registry = await this.fetchJson(PLAYWRIGHT_REGISTRY_URL);
-        const known = this.readFirefoxCache();
-        let learned = false;
-        const least = Math.min(...wanted);
-        // Newest first: the first compatible Playwright (< 1.65) that drives a Firefox is the newest usable for it.
-        // Versions >= 1.65 are noted as waiting for Camoufox support and left unselectable (#1368 step 4).
-        for (const version of stablePlaywrights(registry, PLAYWRIGHTS_LOOKED_AT)) {
-          let drives: string | null | undefined = known[version];
-          if (drives === undefined) {
-            const source = playwrightRelease(registry, version);
-            if (!source) continue;
-            try {
-              drives = firefoxOf(browsersInTarball(await this.fetchBytes(source.url), (d) => gunzipSync(d)));
-            } catch (err) {
-              problem ??= `无法读取 playwright-core ${version}：${(err as Error).message}`;
-              continue;
-            }
-            if (drives === null) continue;
-            known[version] = drives;
-            learned = true;
-          }
-          const m = major(drives);
-          if (wanted.includes(m) && !pairs.has(m)) {
-            if (playwrightNeedsCamoufoxSupport(version)) waiting.add(m);
-            else pairs.set(m, { version, bytes: playwrightRelease(registry, version)?.bytes ?? 0 });
-          }
-          if (m < least || pairs.size === wanted.length) break;
-        }
-        if (learned) this.writeFirefoxCache(known);
-      } catch (err) {
-        problem ??= `无法读取 Playwright 的版本：${(err as Error).message}`;
-      }
-    }
+    const bundledMajor = major(bundledFirefox);
+    const wanted = [...new Set(list.map((r) => major(r.version)).filter((m) => m !== mine && !(active.from === "installed" && m === bundledMajor)))];
+    const resolved = await this.resolvePlaywrightPairs(wanted);
     const installed = this.store.installed("camoufox")?.version;
+    const cachedVersions = new Set(this.store.cached("camoufox").map((c) => c.installed.version));
     const rows = list.map((r): EngineVersionRow => {
       const m = major(r.version);
       const isCurrent = m === mine && mine > 0;
-      const pair = isCurrent ? null : pairs.get(m);
-      const waitReason = !isCurrent && !pair && waiting.has(m) ? WAITING_FOR_CAMOUFOX_REASON : undefined;
-      return { version: r.version, firefox: m, prerelease: r.prerelease, publishedAt: r.publishedAt, bytes: r.bytes, installed: r.version === installed,
-        playwright: isCurrent ? "current" : pair?.version ?? null, ...(pair ? { playwrightBytes: pair.bytes } : {}), ...(waitReason ? { reason: waitReason } : {}) };
+      const isBundled = !isCurrent && active.from === "installed" && m === bundledMajor && bundledMajor > 0;
+      const pair = isCurrent || isBundled
+        ? null
+        : (camoufoxSupportsPlaywright165(r.version) ? resolved.any.get(m) ?? null : resolved.legacy.get(m) ?? null);
+      const waitReason = !isCurrent && !isBundled && !pair && !camoufoxSupportsPlaywright165(r.version) && resolved.any.has(m)
+        ? WAITING_FOR_CAMOUFOX_REASON
+        : undefined;
+      return {
+        version: r.version, firefox: m, prerelease: r.prerelease, publishedAt: r.publishedAt, bytes: r.bytes,
+        installed: r.version === installed,
+        ...(cachedVersions.has(r.version) && r.version !== installed ? { cached: true } : {}),
+        playwright: isCurrent ? "current" : isBundled ? "bundled" : pair?.version ?? null,
+        ...(pair ? { playwrightBytes: pair.bytes } : {}),
+        ...(waitReason ? { reason: waitReason } : {}),
+      };
     });
-    return { ...head, rows, ...(problem ? { problem } : {}) };
+    return { ...head, rows, ...(resolved.problem ? { problem: resolved.problem } : {}) };
   }
 
   private readFirefoxCache(): Record<string, string> {
@@ -436,57 +539,94 @@ export class EngineKit {
     }
   }
 
-  /** Starts an update; the answer says whether it began (its progress is in `status().update`). */
+  /** Starts an update or cached version switch; the answer says whether it began (its progress is in `status().update`). */
   async update(req: EngineUpdateRequest): Promise<EngineUpdateAnswer> {
     const refuse = (error: string, status: 400 | 409 | 502 = 400): EngineUpdateAnswer => ({ ok: false, status, error });
     if (this.updater.state().running) return refuse("引擎正在更新中。", 409);
     if (!req.camoufox && !req.playwright) return refuse("未指定要更新的内容。");
     const unreadable = this.store.problem();
     if (unreadable) return refuse(unreadable, 409);
-    if (req.playwright === "bundled") {
-      if (req.camoufox) return refuse("改回应用自带的 Playwright 时不能同时更新 Camoufox。");
+    if (req.playwright === "bundled" && !req.camoufox) {
       if (!this.store.listed("playwright")) return { ok: true };
       // As an update goes: the pair checks itself, the browsers stop and come back around the switch (review #1145).
       this.quiet = false;
       this.abandoned = false;
-      return this.updater.startBundled().ok ? { ok: true } : refuse("引擎正在更新中。", 409);
+      return this.updater.startBundled({ keepPrevious: true }).ok ? { ok: true } : refuse("引擎正在更新中。", 409);
     }
     const sources: EngineSource[] = [];
+    const cached: CachedActivation[] = [];
+    let wantBundled = req.playwright === "bundled";
+    let targetPlaywright = req.playwright && req.playwright !== "bundled" ? req.playwright : undefined;
+    let targetCamoufoxVersion: string | undefined;
     try {
-      if (req.playwright) {
-        if (playwrightNeedsCamoufoxSupport(req.playwright)) {
-          return refuse(`playwright-core ${req.playwright} 需要${WAITING_FOR_CAMOUFOX_REASON}，暂不能安装。`);
-        }
-        // Which Firefox a new Playwright drives is known only once it is unpacked: the build is named outright then,
-        // and the pair's own check decides whether they go together.
-        if (req.camoufox === "latest") return refuse("同时更新 Playwright 时请指定 Camoufox 的版本。");
-        const source = playwrightRelease(await this.fetchJson(PLAYWRIGHT_REGISTRY_URL), req.playwright);
-        if (!source) return refuse(`未找到 playwright-core ${req.playwright}。`);
-        sources.push(source);
-      }
       if (req.camoufox) {
-        const list = await this.releases();
-        const firefox = firefoxVersion(this.playwright());
-        const source = req.camoufox === "latest"
-          ? (firefox ? newestCamoufox(list, { firefox, ...(req.prerelease ? { prerelease: true } : {}) }) : null)
-          : list.find((r) => r.version === req.camoufox) ?? null;
-        if (source && !camoufoxSupported(source.version)) return refuse(`Camoufox ${source.version} 过旧：需要 beta.${MIN_CAMOUFOX_BUILD} 或更新的构建。`);
-        // `latest` never goes back: a build named outright may (that is how one returns to an older build).
-        if (source && req.camoufox === "latest" && !isNewerCamoufox(source, this.store.installed("camoufox")?.version, list)) {
-          return refuse(`已安装的 Camoufox ${this.store.installed("camoufox")?.version ?? ""} 不比可用的 ${source.version} 旧，无需更新。`);
+        if (req.camoufox === "latest" && targetPlaywright) return refuse("同时更新 Playwright 时请指定 Camoufox 的版本。");
+        if (req.camoufox !== "latest") {
+          const cachedFox = this.store.findCached("camoufox", req.camoufox);
+          if (cachedFox && camoufoxExecutable(cachedFox.dir, this.platform) !== null) {
+            if (!camoufoxSupported(cachedFox.installed.version)) return refuse(`Camoufox ${cachedFox.installed.version} 过旧：需要 beta.${MIN_CAMOUFOX_BUILD} 或更新的构建。`);
+            targetCamoufoxVersion = cachedFox.installed.version;
+            cached.push({ part: "camoufox", folder: cachedFox.folder, dir: cachedFox.dir, note: cachedFox.installed });
+          }
         }
-        if (!source) return refuse(req.camoufox === "latest" ? `没有适用于 Firefox ${firefox ?? "?"} 的 Camoufox 构建。` : `未找到 Camoufox ${req.camoufox}（或它没有公布校验值）。`);
-        if (!req.playwright && firefox && source.version.split(".")[0] !== firefox.split(".")[0]) {
-          return refuse(`Camoufox ${source.version} 与当前的 Playwright 不相容：它驱动的是 Firefox ${firefox.split(".")[0]}。`);
+        if (!targetCamoufoxVersion) {
+          const list = await this.releases();
+          const includePre = req.prerelease ?? this.settings().includePrerelease;
+          let source: CamoufoxRelease | null = null;
+          if (req.camoufox === "latest") {
+            const picked = await this.pickLatest(list, includePre);
+            source = picked.camoufox;
+            if (picked.playwright) targetPlaywright = picked.playwright.version;
+          } else {
+            source = list.find((r) => r.version === req.camoufox) ?? null;
+          }
+          if (source && !camoufoxSupported(source.version)) return refuse(`Camoufox ${source.version} 过旧：需要 beta.${MIN_CAMOUFOX_BUILD} 或更新的构建。`);
+          // `latest` never goes back: a build named outright may (that is how one returns to an older build).
+          if (source && req.camoufox === "latest" && !isNewerCamoufox(source, this.store.installed("camoufox")?.version, list)) {
+            return refuse(`已安装的 Camoufox ${this.store.installed("camoufox")?.version ?? ""} 不比可用的 ${source.version} 旧，无需更新。`);
+          }
+          const firefox = firefoxVersion(this.playwright());
+          if (!source) return refuse(req.camoufox === "latest" ? `没有适用于 Firefox ${firefox ?? "?"} 的 Camoufox 构建。` : `未找到 Camoufox ${req.camoufox}（或它没有公布校验值）。`);
+          targetCamoufoxVersion = source.version;
+          const cachedHit = this.store.findCached("camoufox", source.version);
+          if (cachedHit && camoufoxExecutable(cachedHit.dir, this.platform) !== null) {
+            cached.push({ part: "camoufox", folder: cachedHit.folder, dir: cachedHit.dir, note: cachedHit.installed });
+          } else {
+            sources.unshift(source);
+          }
         }
-        sources.unshift(source);
+        if (!targetPlaywright && !wantBundled) {
+          const firefox = firefoxVersion(this.playwright());
+          if (firefox && targetCamoufoxVersion.split(".")[0] !== firefox.split(".")[0]) {
+            const bundledFx = firefoxVersion(bundledPlaywright());
+            if (this.playwright().from === "installed" && bundledFx && targetCamoufoxVersion.split(".")[0] === bundledFx.split(".")[0]) {
+              wantBundled = true;
+            } else {
+              return refuse(`Camoufox ${targetCamoufoxVersion} 与当前的 Playwright 不相容：它驱动的是 Firefox ${firefox.split(".")[0]}。`);
+            }
+          }
+        }
+      }
+      if (targetPlaywright) {
+        const foxForCheck = targetCamoufoxVersion ?? this.store.installed("camoufox")?.version ?? "";
+        if (playwrightNeedsCamoufoxSupport(targetPlaywright) && (!foxForCheck || !camoufoxSupportsPlaywright165(foxForCheck))) {
+          return refuse(`playwright-core ${targetPlaywright} 需要${WAITING_FOR_CAMOUFOX_REASON}，暂不能安装。`);
+        }
+        const cachedPw = this.store.findCached("playwright", targetPlaywright);
+        if (cachedPw && playwrightIn(cachedPw.dir) !== null) {
+          cached.push({ part: "playwright", folder: cachedPw.folder, dir: cachedPw.dir, note: cachedPw.installed });
+        } else {
+          const source = playwrightRelease(await this.fetchJson(PLAYWRIGHT_REGISTRY_URL), targetPlaywright);
+          if (!source) return refuse(`未找到 playwright-core ${targetPlaywright}。`);
+          sources.push(source);
+        }
       }
     } catch (err) {
       return refuse(`无法读取可用的版本：${(err as Error).message}`, 502);
     }
     this.quiet = false;
     this.abandoned = false;
-    const started = this.updater.start(sources);
+    const started = this.updater.start(sources, { cached, bundled: wantBundled, keepPrevious: true });
     return started.ok ? { ok: true } : refuse("引擎正在更新中。", 409);
   }
 }

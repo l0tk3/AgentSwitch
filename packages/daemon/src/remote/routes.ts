@@ -142,6 +142,14 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["GET", "/browser/identity"],
   ["PUT", "/browser/identity"],
   ["POST", "/browser/identity/restart"],
+  // The browser engine on a paired Mac node (refused to phones in api/browserEngine.ts; #6018, #6027).
+  ["GET", "/browser/engine"],
+  ["GET", "/browser/engine/versions"],
+  ["PUT", "/browser/engine/settings"],
+  ["POST", "/browser/engine/update"],
+  ["POST", "/browser/engine/switch"],
+  ["POST", "/browser/engine/cancel"],
+  ["POST", "/browser/engine/prune"],
   // Clash Integration (docs/clash-v0.md §9). What Clash Verge and its core fetch (`/clash/sub.yaml`, `/clash/rules/…`,
   // `/clash/nodes/…`, `/clash/providers/…`) is not here: that is this Mac's loopback alone.
   ["GET", "/clash"],
