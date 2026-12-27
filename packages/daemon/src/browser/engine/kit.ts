@@ -318,12 +318,14 @@ export class EngineKit {
   }
 
   setSettings(next: EngineSettings): EngineSettings {
+    const prev = this.settings();
     const clean: EngineSettings = { includePrerelease: next.includePrerelease === true };
     mkdirSync(this.store.root, { recursive: true, mode: 0o700 });
     const file = join(this.store.root, ENGINE_SETTINGS_FILE);
     const part = `${file}.part`;
     writeFileSync(part, JSON.stringify(clean), { mode: 0o600 });
     renameSync(part, file);
+    if (prev.includePrerelease !== clean.includePrerelease) this.available = undefined;
     return clean;
   }
 
@@ -477,8 +479,9 @@ export class EngineKit {
    *  the Playwright it goes with. Only GitHub and the npm registry are asked. */
   async versions(): Promise<EngineVersions> {
     const active = this.playwright();
+    const bundledCopy = bundledPlaywright();
     const firefox = firefoxVersion(active);
-    const bundledFirefox = firefoxVersion(bundledPlaywright());
+    const bundledFirefox = firefoxVersion(bundledCopy);
     const includePrerelease = this.settings().includePrerelease;
     const head = { playwright: { version: active.version, active: active.from, firefox }, checkedAt: this.now(), includePrerelease };
     let list: CamoufoxRelease[];
@@ -492,20 +495,24 @@ export class EngineKit {
     const major = (v: string | null | undefined): number => Number((v ?? "").split(".")[0]) || 0;
     const mine = major(firefox);
     const bundledMajor = major(bundledFirefox);
-    const wanted = [...new Set(list.map((r) => major(r.version)).filter((m) => m !== mine && !(active.from === "installed" && m === bundledMajor)))];
+    const activeNeeds165 = playwrightNeedsCamoufoxSupport(active.version);
+    const bundledNeeds165 = playwrightNeedsCamoufoxSupport(bundledCopy.version);
+    const canUseCurrent = (r: CamoufoxRelease): boolean => major(r.version) === mine && mine > 0 && (!activeNeeds165 || camoufoxSupportsPlaywright165(r.version));
+    const canUseBundled = (r: CamoufoxRelease): boolean => !canUseCurrent(r) && active.from === "installed" && major(r.version) === bundledMajor && bundledMajor > 0 && (!bundledNeeds165 || camoufoxSupportsPlaywright165(r.version));
+    const wanted = [...new Set(list.filter((r) => !canUseCurrent(r) && !canUseBundled(r)).map((r) => major(r.version)).filter((m) => m > 0))];
     const resolved = await this.resolvePlaywrightPairs(wanted);
     const installed = this.store.installed("camoufox")?.version;
     const cachedVersions = new Set(this.store.cached("camoufox").map((c) => c.installed.version));
     const rows = list.map((r): EngineVersionRow => {
       const m = major(r.version);
-      const isCurrent = m === mine && mine > 0;
-      const isBundled = !isCurrent && active.from === "installed" && m === bundledMajor && bundledMajor > 0;
+      const isCurrent = canUseCurrent(r);
+      const isBundled = canUseBundled(r);
       const pair = isCurrent || isBundled
         ? null
         : (camoufoxSupportsPlaywright165(r.version) ? resolved.any.get(m) ?? null : resolved.legacy.get(m) ?? null);
-      const waitReason = !isCurrent && !isBundled && !pair && !camoufoxSupportsPlaywright165(r.version) && resolved.any.has(m)
-        ? WAITING_FOR_CAMOUFOX_REASON
-        : undefined;
+      const blockedBy165 = !isCurrent && !isBundled && !pair && !camoufoxSupportsPlaywright165(r.version)
+        && (resolved.any.has(m) || (m === mine && activeNeeds165) || (m === bundledMajor && bundledNeeds165));
+      const waitReason = blockedBy165 ? WAITING_FOR_CAMOUFOX_REASON : undefined;
       return {
         version: r.version, firefox: m, prerelease: r.prerelease, publishedAt: r.publishedAt, bytes: r.bytes,
         installed: r.version === installed,
@@ -607,11 +614,12 @@ export class EngineKit {
           }
         }
       }
+      const effectivePw = wantBundled ? bundledPlaywright().version : (targetPlaywright ?? this.playwright().version);
+      const effectiveFox = targetCamoufoxVersion ?? this.store.installed("camoufox")?.version ?? "";
+      if (playwrightNeedsCamoufoxSupport(effectivePw) && (!effectiveFox || !camoufoxSupportsPlaywright165(effectiveFox))) {
+        return refuse(`playwright-core ${effectivePw} 需要${WAITING_FOR_CAMOUFOX_REASON}，暂不能安装。`);
+      }
       if (targetPlaywright) {
-        const foxForCheck = targetCamoufoxVersion ?? this.store.installed("camoufox")?.version ?? "";
-        if (playwrightNeedsCamoufoxSupport(targetPlaywright) && (!foxForCheck || !camoufoxSupportsPlaywright165(foxForCheck))) {
-          return refuse(`playwright-core ${targetPlaywright} 需要${WAITING_FOR_CAMOUFOX_REASON}，暂不能安装。`);
-        }
         const cachedPw = this.store.findCached("playwright", targetPlaywright);
         if (cachedPw && playwrightIn(cachedPw.dir) !== null) {
           cached.push({ part: "playwright", folder: cachedPw.folder, dir: cachedPw.dir, note: cachedPw.installed });

@@ -1069,6 +1069,9 @@ describe("the version table (GET /browser/engine/versions)", () => {
     const betaCheck = await k.check();
     expect(betaCheck.available?.camoufox?.version).toBe(`${M + 3}.0-beta.52`);
     k.setSettings({ includePrerelease: false });
+    // Toggling includePrerelease clears stale beta offer immediately (#6035).
+    expect(k.status().available).toBeUndefined();
+    expect(k.notice()).toBeNull();
 
     // Upgrade via `latest` installs stable beta.48 + Playwright 1.65.2 and keeps old beta.39 cached on disk.
     expect(await k.update({ camoufox: "latest" })).toEqual({ ok: true });
@@ -1079,8 +1082,17 @@ describe("the version table (GET /browser/engine/versions)", () => {
     expect(k.status().cached.unusedBytes).toBe(1_290_000_000);
     expect(downloads).toEqual([`camoufox:${M + 3}.0-beta.48`, "playwright:1.65.2"]);
 
-    // Versions table marks cached old version and pairs it with "bundled" Playwright for one-click rollback!
+    // While running on Playwright 1.65.2 (same Firefox major M+3), old beta.44 must STILL stay blocked in versions() and update() (#6035)!
     const verAfter = await k.versions();
+    const row44After = verAfter.rows.find((r) => r.version === `${M + 3}.0-beta.44`)!;
+    expect(row44After).toMatchObject({ playwright: null, reason: "等 Camoufox 支持" });
+    const dlBeforeBlocked = downloads.length;
+    expect(await k.update({ camoufox: `${M + 3}.0-beta.44` })).toEqual({
+      ok: false, status: 400, error: "playwright-core 1.65.2 需要等 Camoufox 支持，暂不能安装。",
+    });
+    expect(downloads.length).toBe(dlBeforeBlocked);
+
+    // Versions table marks cached old version and pairs it with "bundled" Playwright for one-click rollback!
     const row39 = verAfter.rows.find((r) => r.version === `${M}.0.1-beta.39`)!;
     expect(row39).toMatchObject({ installed: false, cached: true, playwright: "bundled" });
 
