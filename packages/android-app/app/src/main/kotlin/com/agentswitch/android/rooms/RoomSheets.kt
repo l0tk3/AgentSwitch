@@ -755,7 +755,7 @@ fun RoomEditSheet(model: RoomPageModel) {
         RoomQuiet.Default -> globalQuiet?.let {
             "Follows this Mac's global setting (currently ${if (it) "On" else "Off"})."
         } ?: "Follows this Mac's global Reduce Interruptions setting."
-        RoomQuiet.On -> "Agents only @you for key decisions, blockers, or direct replies in this channel."
+        RoomQuiet.On -> "Agents only @you for key decisions or blockers in this channel."
         RoomQuiet.Off -> "Agents @you normally in this channel, even when Reduce Interruptions is on globally."
     }
     FormPage(

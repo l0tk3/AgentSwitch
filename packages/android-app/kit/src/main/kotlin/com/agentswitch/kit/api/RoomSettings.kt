@@ -76,8 +76,8 @@ data class RoomSettings(
 
         /** Short description under the global Reduce Interruptions switch. */
         fun quietSays(on: Boolean): String =
-            if (on) "Agents only @you for key decisions, blockers, or direct replies. Individual channels can override this."
-            else "Agents @you whenever they want your input. Turn on to limit @you to key decisions, blockers, or direct replies."
+            if (on) "Agents only @you for key decisions or blockers. Individual channels can override this."
+            else "Agents @you whenever they want your input. Turn on to limit @you to key decisions or blockers."
     }
 }
 

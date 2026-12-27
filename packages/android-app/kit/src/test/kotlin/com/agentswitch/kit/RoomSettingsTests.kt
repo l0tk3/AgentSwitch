@@ -72,8 +72,8 @@ class RoomSettingsTests {
         assertEquals("Messages wait while an agent's input box has text you haven't sent.", RoomSettings.holdSays(true))
         assertEquals("Messages are typed in right away, and text you haven't sent goes out with them. An unsent / command still holds them.", RoomSettings.holdSays(false))
         assertEquals("Reduce Interruptions", RoomSettings.quietWord)
-        assertEquals("Agents only @you for key decisions, blockers, or direct replies. Individual channels can override this.", RoomSettings.quietSays(true))
-        assertEquals("Agents @you whenever they want your input. Turn on to limit @you to key decisions, blockers, or direct replies.", RoomSettings.quietSays(false))
+        assertEquals("Agents only @you for key decisions or blockers. Individual channels can override this.", RoomSettings.quietSays(true))
+        assertEquals("Agents @you whenever they want your input. Turn on to limit @you to key decisions or blockers.", RoomSettings.quietSays(false))
         assertEquals(listOf("After Stop", "On Fallback"), RoomSettings.SafeguardRewind.entries.map { it.word })
         // In English, as Settings is (user #4061, lead #4169).
         assertEquals(
