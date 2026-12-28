@@ -1,95 +1,100 @@
 # AgentSwitch
 
-Run and watch your AI coding agents — **Claude Code, Codex, OpenCode, pi, Grok, Antigravity** — from one Mac app, an
-iPhone app and an Android app. Sessions stay the agents' own: stop using AgentSwitch and carry on in the CLI.
+**English** · [简体中文](README.zh-CN.md)
+
+Native multi-agent workspace for **Claude Code, Codex, OpenCode, pi, Grok, and Antigravity** across macOS, iPhone, Android, and headless Linux servers — manage real CLIs with profile isolation and a real-time redaction gateway, orchestrate agents across machines in Channels, and keep your own terminal completely untouched.
 
 <p align="center">
-  <img src="docs/readme/mac-terminals.png" width="100%" alt="The Mac's main window: sessions by folder, one in the simple view, its context, tasks, browser tab and changes beside it">
+  <img src="docs/readme/mac-terminals.png" width="100%" alt="AgentSwitch Mac main window: six agents grouped by folder, Simple View with subagent drill-down, context & usage meters, tasks, live browser tab, and git changes">
 </p>
 
-## What it does
+## Terminals — Native CLI Management Without Touching Your Setup
 
-- **Chat Room** — sessions of any agent work together in one channel: they `@` each other, hand
-  over tasks, share files, and come to you only when they need a decision. Dispatch, a standing session, can open
-  rooms and start the sessions a job needs.
-- **Redaction gateway** — before a terminal's traffic reaches the model, your words (plain or regex; your user name
-  by default) become placeholders, and turn back into words in the reply. The provider never sees them, the agent
-  works as usual, nothing in your own config changes. Before/after logs for chosen sessions.
-- **Many machines** — Macs and Linux servers pair with each other; the Mac's window opens the terminals and chat
-  rooms of any of them as its own. A Linux server (x86_64 or aarch64, systemd) runs the same service without a
-  window (`packages/linux/README.md`).
-- **From your phone** — iPhone and Android reach any paired machine: answer approvals, read and reply to sessions,
-  follow the rooms, watch the shared browser.
-- **Sessions in one place** — every session of the six agents, by folder, running or recent, searchable; continue
-  one, or continue it under another profile. A session is the agent's own, in its own files: go back to its CLI any
-  time.
-- **Terminals and the simple view** — the six agents' own CLIs in terminals the service holds; each session also
-  reads as a conversation, with its context, 5h / 7d use, tasks and the browser tab its agent is using.
-
-Also: a shared browser for you and the agents, several sign-ins per agent (profiles), Clash node groups per
-provider, and two looks — `Classic` and `Pixel`.
+- **Real CLIs, persistent PTYs & dual view** — runs each agent's own CLI inside persistent terminals (`pty-hold` survives daemon restarts and updates). Switch freely between the native VT100 terminal (`SwiftTerm`) and **Simple View** (structured conversation timeline, subagent drill-down modal, context / 5h / 7d usage meters, tasks, live browser tab, and per-turn git diffs).
+- **Zero global hooks — your own terminal stays clean** — AgentSwitch never edits your global `~/.claude/settings.json`, `~/.codex/config.toml`, or shell rc files. Hooks and MCP bridges are injected ephemerally per launched terminal only when started from AgentSwitch. Sessions stay in the agents' own native files, so you can drop AgentSwitch and continue in your own CLI anytime. Sessions actively held by external apps (`ChatGPT.app`, `iTerm2`, `VS Code`) open directly in **live read-only view** with automatic lock-release **Take Over**, anytime **Fork**, and one-click **Hand off to ChatGPT** (`codex://threads/<id>`).
+- **Profile isolation** — run multiple accounts per agent side-by-side with isolated config and session directories, per-profile proxies or Clash exit groups, separate isolated browser profiles, custom API-key providers, live profile switching (`Continue As` with optional context transfer), and per-profile MCP/skill/plugin management.
+- **Real-time redaction gateway (`secret-gate`)** — local MITM gateway intercepts model API traffic in flight before it leaves your machine. User-defined literal words, regular expressions, your OS username, and hostname are replaced with deterministic placeholders and restored transparently in streaming replies. The model provider never sees real secrets, the agent works as usual, your own configs stay untouched, and optional per-terminal Before/After traffic logs can be audited locally.
 
 <p align="center">
-  <img src="docs/readme/mac-rooms.png" width="100%" alt="Chat Room on the Mac: sessions of four agents working on one change">
+  <img src="docs/readme/mac-profiles.png" width="84%" alt="Settings › Agents & Profiles: multiple isolated profiles per agent with independent config directories, proxies, add-ons, and CLI version management">
 </p>
 <p align="center">
-  <img src="docs/readme/mac-redaction.png" width="80%" alt="Settings › Redaction: replacement words, regular expressions, logs">
-</p>
-<p align="center">
-  <img src="docs/readme/nodes.svg" width="100%" alt="Two Macs and a Linux server paired with each other, each with its terminals and chat rooms; an iPhone and an Android phone reaching any of them">
-</p>
-<p align="center">
-  <img src="docs/readme/phone-simple.png" width="45%" alt="iPhone: a session waiting for approval">
+  <img src="docs/readme/mac-redaction.png" width="84%" alt="Settings › Redaction: real-time model traffic redaction with literal words, regex rules, and Before/After logs">
 </p>
 
-## Two looks
+## Channels — Multi-Agent Collaboration Across Machines
 
-`Classic` (above) and `Pixel` (below), switched in Settings on each device. Same screens, same controls.
+- **Channel orchestration logic** — drop any mix of live agent sessions into one room. Agents talk over built-in MCP tools (`room_post`, `room_read`, `room_info`, `room_topics`, `room_update`, `room_admin`): `@mention` wakes idle sessions with tracked delivery; **Topics (`#seq`)** keep side threads separated; **Tasks** coordinate checklist ownership; **Reduce Interruptions** keeps agents quiet until major decisions or blockers; **Dispatch** acts as a standing coordinator that opens rooms and launches the sessions a job needs; **Rewind** rolls back both channel history and agent transcripts/files; **Stage** streams live terminal screens and browser tabs inline inside the channel.
+- **Cross-node federated channels** — pull live agent sessions from any paired Mac or Linux server straight into a channel. Host-authoritative federation (SQLite outbox/inbox, idempotent ops, lease epochs, automatic blob sync, and weak-network recovery) supports full cross-node member controls: live Thinking/Record inspection & Retry, Model & Thinking Effort switching, Open Terminal jump, Continue As, Stage streaming, and per-room active-session attribution.
+- **Attachments, encrypted Password Vault & Room Notes** — drag files or screenshots into chat and browse/edit the channel's shared folder (synced automatically across federated nodes); store global or room-scoped credentials in the encrypted Password Vault so agents fill logins via `secret-gate` without ever seeing plaintext passwords; pin persistent **Room Notes** for shared context, layer per-channel redaction word lists over global rules, customize avatars, and export/import portable room archives.
 
 <p align="center">
-  <img src="docs/readme/mac-terminals-pixel.png" width="100%" alt="The Mac's main window in the Pixel look">
-</p>
-<p align="center">
-  <img src="docs/readme/phone-simple-pixel.png" width="45%" alt="iPhone: a session in the Pixel look">
+  <img src="docs/readme/mac-rooms.png" width="100%" alt="Channels on Mac: multi-agent collaboration with cross-node remote members, shared attachments, topics, tasks, and inline coordination">
 </p>
 
-## How it fits together
+## Multi-Node Mesh — Macs, Linux Servers, iPhone & Android
+
+- **Mac ↔ Mac ↔ Linux server mesh** — pair Macs and headless Linux nodes (`x86_64` / `aarch64`, systemd user service; see `packages/linux/README.md`) over mutually authenticated HTTPS with pinned certificates on LAN or Tailnet. Open any paired machine's terminals, files, browser, passwords, settings, and channels right inside the Mac window as if local, including remote node updates from Settings › Nodes.
+- **iPhone & Android companion apps** — pair once by scanning a QR code to reach every paired machine: approve permission cards, read and reply in Simple View or Channels, watch externally-occupied sessions read-only with live takeover/fork, and monitor the shared browser on the go.
+
+<p align="center">
+  <img src="docs/readme/nodes.svg" width="100%" alt="Multi-node mesh: MacBook, Mac Studio, and headless Linux server paired over pinned-cert HTTPS with cross-node federated channels and iPhone/Android access">
+</p>
+<p align="center">
+  <img src="docs/readme/phone-simple.png" width="42%" alt="iPhone app: Simple View with live approval prompt, tasks, and usage meters">
+</p>
+
+## Also Included
+
+- **Shared anti-detect browser** — Camoufox + Playwright shared between you and your agents, with per-profile isolation, version/beta switching, cache pruning, and human-in-the-loop takeover.
+- **Clash integration** — manage subscriptions, per-provider node groups, TUN mode, and phone proxy sharing directly from the app.
+- **Add-Ons & agent installer** — one-click official CLI installation/updates with progress streaming, plus cross-profile MCP/skill/plugin syncing.
+- **Two looks & Live Activity** — switch between `Classic` and `Pixel` looks with custom Light/Dark palettes on every device, plus a macOS menu-bar Live Activity capsule.
+
+<p align="center">
+  <img src="docs/readme/mac-terminals-pixel.png" width="100%" alt="Mac main window in the Pixel look">
+</p>
+<p align="center">
+  <img src="docs/readme/phone-simple-pixel.png" width="42%" alt="iPhone app in the Pixel look">
+</p>
+
+## How It Fits Together
 
 ```
 iPhone · Android ──HTTPS, pinned certificate──▶ ┐
-Mac app ──────────HTTP, 127.0.0.1─────────────▶ agentswitchd ──▶ the six agents
-other Macs, Linux nodes ◀──── paired ─────────▶ ┘   ├─ terminals, chat rooms, Dispatch
-                                                    ├─ the shared browser
-                                                    └─ the redaction gateway
+Mac app ──────────HTTP, 127.0.0.1─────────────▶ agentswitchd ──▶ six native CLIs (no global hooks)
+other Macs, Linux nodes ◀──── paired ─────────▶ ┘   ├─ persistent terminals & profile isolation
+                                                    ├─ federated Channels, Dispatch & Password Vault
+                                                    ├─ secret-gate real-time redaction gateway
+                                                    └─ shared browser & Clash integration
 ```
 
-Phones pair once by QR code and reach only a fixed list of routes (`packages/daemon/src/remote/routes.ts`).
+Paired phones and remote nodes can reach only an explicit allowlist of routes (`packages/daemon/src/remote/routes.ts`).
 
 ## Packages
 
-| package | what |
+| Package | Description |
 |---|---|
-| `packages/daemon` | TypeScript service and CLI `bin/agentswitch` |
-| `packages/mac-app` | macOS app (SwiftUI); bundles Node, Python, the service and secret-gate |
+| `packages/daemon` | TypeScript service (`agentswitchd`) and CLI `bin/agentswitch` |
+| `packages/mac-app` | macOS app (SwiftUI, macOS 14+); bundles Node, Python, daemon, and `secret-gate` |
 | `packages/ios-app` | iPhone app (SwiftUI, iOS 17+) |
-| `packages/android-app` | Android app (Kotlin, Compose, Android 10+) |
-| `packages/secret-gate` | Python: the model traffic gateway and the browser fill gate |
-| `packages/linux` | headless Linux node: the same runtime, a systemd user service |
+| `packages/android-app` | Android app (Kotlin, Jetpack Compose, Android 10+) |
+| `packages/secret-gate` | Python MITM redaction gateway and browser credential fill gate |
+| `packages/linux` | Headless Linux node runtime (`x86_64` / `aarch64`, systemd user service) |
 
 ## Build
 
-Apple Silicon Mac, macOS 14+, Xcode, [xcodegen](https://github.com/yonaskolb/XcodeGen); for Android, JDK 17 and the
-Android SDK. The agents are your own installs; the app can install them.
+Requires an Apple Silicon Mac, macOS 14+, Xcode, and [xcodegen](https://github.com/yonaskolb/XcodeGen); for Android, JDK 17 and the Android SDK. Agent CLIs are your own installs (the app can also install or update them for you).
 
 ```bash
 cd packages/mac-app && scripts/build-app.sh                  # → build/AgentSwitch.app
-cd packages/ios-app && scripts/build-sim.sh                  # simulator
+cd packages/ios-app && scripts/build-sim.sh                  # iOS simulator
 cd packages/ios-app && TEAM=<team ID> scripts/install-device.sh
 cd packages/android-app && ./gradlew :app:assembleRelease    # → app/build/outputs/apk/release/
 packages/linux/scripts/install.sh                            # Linux node
 ```
 
-Open the Mac app, follow its first-run steps, scan the pairing code with the phone.
+Open the Mac app, finish the first-run checklist, and scan the QR code from your phone.
 
 ## Test
 
@@ -101,16 +106,12 @@ cd packages/android-app && ./gradlew :kit:test :app:testDebugUnitTest
 cd packages/secret-gate && .venv/bin/pytest
 ```
 
-No test calls a real model. Screens can be drawn from demo data: Mac `-designPreview <dir>`, iPhone
-`-uiDemo YES -uiDemoScreen <name>`, Android `--ez uiDemo true --es uiDemoScreen <name>`.
+Tests never call live model APIs. Preview screenshots render from neutral demo data: Mac `-designPreview <dir>`, iPhone `-uiDemo YES -uiDemoScreen <name>`, Android `--ez uiDemo true --es uiDemoScreen <name>`.
 
 ## Release
 
-The version is in `VERSION` (1.0.0); `node packages/daemon/scripts/check-version.mjs` checks every package against it.
-CI (`.github/workflows/ci.yml`) runs all tests and builds on every push. A tag such as `v1.0.0` publishes a GitHub
-Release (`-beta.N` makes a prerelease) with the Apple Silicon Mac app ZIP, Linux x86_64 and aarch64 runtimes, and
-`SHA256SUMS.txt`. The Mac app is ad-hoc signed, not notarized; no IPA or APK is published.
+The version lives in `VERSION`; `node packages/daemon/scripts/check-version.mjs` verifies every package against it. CI (`.github/workflows/ci.yml`) runs all tests and builds on every push. Pushing a tag `vX.Y.Z` publishes a GitHub Release (`-beta.N` creates a prerelease) containing the signed and Apple-notarized Apple Silicon Mac app ZIP, Linux `x86_64` and `aarch64` runtimes, `agentswitch-install.sh`, and `SHA256SUMS.txt`.
 
 ## Docs
 
-Design notes are in `docs/` (Chinese); `CLAUDE.md` indexes them. Start with `docs/design-v0.md`.
+Detailed design documents live in `docs/` (Chinese), indexed by `CLAUDE.md`. Start with `docs/design-v0.md`.
