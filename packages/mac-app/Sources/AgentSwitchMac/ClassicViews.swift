@@ -249,8 +249,8 @@ struct ClassicDot: View {
     }
 }
 
-/// The system's spinner at the size of a line's mark; a still ring while it is not seen or under Reduce Motion
-/// (ui-v0 §7.4: nothing turns for nobody).
+/// A GPU-driven ring spinner at the size of a line's mark; a still ring while off-screen or under Reduce Motion
+/// (ui-v0 §7.4, `#6270`: Core Animation `TurningRing` avoids AppKit/SwiftUI main-thread layout ticks).
 struct ClassicSpinner: View {
     /// The glyph size of the braille spinner it stands for: 12 in a line of words.
     var size: CGFloat = 12
@@ -259,21 +259,16 @@ struct ClassicSpinner: View {
 
     var body: some View {
         let side = max(8, (size * 0.85).rounded())
-        Group {
-            if onScreen, !reduceMotion {
-                ProgressView().controlSize(.small).scaleEffect(side / 16)
-            } else {
-                Circle().trim(from: 0.12, to: 0.88).stroke(Color.secondary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                    .padding(1)
-            }
-        }
-        .frame(width: side, height: side)
-        .accessibilityLabel("Working")
+        TurningRing(color: NSColor(Look.ink2), lineWidth: max(1.25, side * 0.14), turning: onScreen && !reduceMotion,
+                    paletteVersion: PaletteColorTokens.shared.version)
+            .padding(1)
+            .frame(width: side, height: side)
+            .accessibilityLabel("Working")
     }
 }
 
-/// Waiting for you: an amber dot whose ring breathes (BlinkingSquare's classic side); still under Reduce Motion and
-/// while it is not seen.
+/// Waiting for you: an amber dot whose ring breathes in Core Animation (`PulsingDot`, `#6270`) with zero SwiftUI
+/// main-thread ticks; still under Reduce Motion and while off-screen.
 struct ClassicWaitingDot: View {
     var color: Color = .waiting
     var side: CGFloat = 8
@@ -281,22 +276,9 @@ struct ClassicWaitingDot: View {
     @Environment(\.onScreen) private var onScreen
 
     var body: some View {
-        Group {
-            if reduceMotion || !onScreen {
-                dot(out: false)
-            } else {
-                TimelineView(.periodic(from: Motion.epoch, by: Motion.blink)) { timeline in
-                    dot(out: Motion.step(at: timeline.date, every: Motion.blink) % 2 == 1)
-                        .animation(.easeInOut(duration: Motion.blink), value: Motion.step(at: timeline.date, every: Motion.blink))
-                }
-            }
-        }
-        .frame(width: side, height: side)
-    }
-
-    private func dot(out: Bool) -> some View {
-        Circle().fill(color)
-            .overlay(Circle().stroke(color.opacity(out ? 0 : 0.5), lineWidth: max(1, side * 0.16)).scaleEffect(out ? 1.9 : 1.3))
+        PulsingDot(color: NSColor(color), lineWidth: max(1, side * 0.16), pulsing: onScreen && !reduceMotion,
+                   paletteVersion: PaletteColorTokens.shared.version)
+            .frame(width: side, height: side)
     }
 }
 

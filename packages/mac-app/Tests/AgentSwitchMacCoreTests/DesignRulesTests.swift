@@ -81,6 +81,45 @@ final class DesignRulesTests: XCTestCase {
         XCTAssertEqual(missing, [], "Optional-backed .confirmationDialog/.alert must pass `presenting:` so the action closure receives the confirmed value (#6199)")
     }
 
+    /// Regression guard (`#6270`): unbounded `TimelineView(.animation)` (or `.animation(...)` missing `minimumInterval:`/`paused:`)
+    /// and SwiftUI `.repeatForever(` drive 120 Hz ProMotion `NSHostingView.layout()` + `DefaultCombiningAnimation` main-thread spin;
+    /// use Core Animation in `LayerMotion.swift` instead.
+    func testNoUnboundedAnimationTimelineViewOrSwiftUIRepeatForever() {
+        let callRegex = try! NSRegularExpression(pattern: #"TimelineView\(\s*\.animation\b"#)
+        var violations: [String] = []
+        for (path, text) in Self.sources {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            let code = lines.map { $0.trimmingCharacters(in: .whitespaces).hasPrefix("//") ? "" : String($0) }.joined(separator: "\n")
+            let ns = code as NSString
+            let matches = callRegex.matches(in: code, range: NSRange(location: 0, length: ns.length))
+            for match in matches {
+                let openIdx = ns.range(of: "(", range: NSRange(location: match.range.location, length: match.range.length)).location
+                guard openIdx != NSNotFound else { continue }
+                var depth = 0
+                var idx = openIdx
+                while idx < ns.length {
+                    let ch = ns.character(at: idx)
+                    if ch == 40 { depth += 1 }
+                    else if ch == 41 {
+                        depth -= 1
+                        if depth == 0 { break }
+                    }
+                    idx += 1
+                }
+                guard depth == 0 else { continue }
+                let args = ns.substring(with: NSRange(location: openIdx, length: idx - openIdx + 1))
+                if !args.contains("minimumInterval:") || !args.contains("paused:") {
+                    let lineNum = ns.substring(to: match.range.location).split(separator: "\n", omittingEmptySubsequences: false).count
+                    violations.append("\(path):\(lineNum) \(args)")
+                }
+            }
+        }
+        XCTAssertEqual(violations, [], "TimelineView(.animation) must specify both `minimumInterval:` and `paused:` (or move to Core Animation, #6270)")
+
+        let repeatForever = count(#"\.repeatForever\("#)
+        XCTAssertEqual(repeatForever.total, 0, "SwiftUI .repeatForever( drives 120 Hz DefaultCombiningAnimation on main thread (#6270); use Core Animation: \(repeatForever.where)")
+    }
+
     // What stood on 2026-11-26 (tightened in UI Phase 2/3 & #5201 on 2026-12-24). Lower these as the old ones are cleaned up; never raise them without the rules.
     private static let rawColours = 32
     private static let rawCorners = 20

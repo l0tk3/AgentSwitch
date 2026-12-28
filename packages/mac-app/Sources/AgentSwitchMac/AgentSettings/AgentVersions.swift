@@ -228,43 +228,22 @@ struct AgentProgressBar: View {
     }
 }
 
-/// Sliding linear indeterminate progress bar (rounded in Classic, square in Pixel; GPU-driven Core Animation, paused off-screen / Reduce Motion).
+/// Sliding linear indeterminate progress bar (rounded in Classic, square in Pixel; GPU-driven Core Animation `GPUIndeterminateBar`, paused off-screen / Reduce Motion, `#6270`).
 private struct IndeterminateProgressBar: View {
     let height: CGFloat
     let cornerRadius: CGFloat
     let trackOpacity: Double
     let animate: Bool
-    @State private var atEnd = false
 
     var body: some View {
-        GeometryReader { geo in
-            let width = max(1, geo.size.width)
-            let runner = max(32, min(110, width * 0.28))
-            let travel = max(0, width - runner)
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Look.line.opacity(trackOpacity))
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color.signal)
-                    .frame(width: runner, height: height)
-                    .offset(x: animate ? (atEnd ? travel : 0) : travel * 0.35)
-            }
-            .clipped()
-            .onAppear { startAnimationIfNeeded() }
-            .onChange(of: animate) { _, _ in startAnimationIfNeeded() }
-        }
+        GPUIndeterminateBar(
+            trackColor: NSColor(Look.line.opacity(trackOpacity)),
+            runnerColor: NSColor(Color.signal),
+            cornerRadius: cornerRadius,
+            animate: animate,
+            paletteVersion: PaletteColorTokens.shared.version
+        )
         .frame(height: height)
-    }
-
-    private func startAnimationIfNeeded() {
-        if animate {
-            atEnd = false
-            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
-                atEnd = true
-            }
-        } else {
-            withAnimation(.none) { atEnd = false }
-        }
     }
 }
 

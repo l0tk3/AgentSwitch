@@ -23,7 +23,9 @@ struct BrowserPage: View {
     /// The page as the window's container holds it: in the window's look — dark, or the system's when the pages
     /// follow it (`MainPage.followSystem`).
     static func host(_ model: BrowserPageModel) -> NSView {
-        NSHostingView(rootView: BrowserPage(model: model).followsWindow())
+        let view = NSHostingView(rootView: BrowserPage(model: model).followsWindow())
+        view.sizingOptions = []
+        return view
     }
 
     var body: some View {

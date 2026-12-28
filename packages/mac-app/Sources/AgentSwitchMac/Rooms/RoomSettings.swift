@@ -262,33 +262,27 @@ struct TypingMark: View {
     }
 }
 
-/// Words with a light passing over them, every 1.6 s; still where motion is turned down or the page is away.
+/// Words with a light passing over them, driven by GPU `ShimmerBand` (`#6270`); still where motion is turned down or the page is away.
 struct ShimmerText: View {
     let text: String
     var size: CGFloat = 12
     var color: Color = Look.ink2
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.onScreen) private var onScreen
+    @Environment(\.interfaceLook) private var look
 
     var body: some View {
         let label = Text(text).font(.system(size: size)).foregroundStyle(color)
         if reduceMotion || !onScreen {
             label
         } else {
-            TimelineView(.animation) { t in
-                let phase = t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) / 1.6
-                label
-                    .opacity(0.55)
-                    .overlay {
-                        label.mask {
-                            GeometryReader { g in
-                                LinearGradient(colors: [.clear, .white, .clear], startPoint: .leading, endPoint: .trailing)
-                                    .frame(width: g.size.width * 0.5)
-                                    .offset(x: (phase * 1.5 - 0.5) * g.size.width)
-                            }
-                        }
-                    }
-            }
+            label
+                .opacity(0.55)
+                .overlay {
+                    ShimmerBand(classic: look.isClassic, paletteVersion: PaletteColorTokens.shared.version, tint: NSColor(color))
+                        .mask { label }
+                        .allowsHitTesting(false)
+                }
         }
     }
 }

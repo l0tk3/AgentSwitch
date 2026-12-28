@@ -22,6 +22,7 @@ struct EffortSlider: View {
     let choose: (String) -> Void
     @Environment(\.interfaceLook) private var look
     @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.onScreen) private var onScreen
     @State private var dragging: Int?
     @FocusState private var focused: Bool
 
@@ -38,7 +39,7 @@ struct EffortSlider: View {
             GeometryReader { geo in
                 let inset = inset(geo.size.width)
                 let width = Double(geo.size.width - inset * 2)
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still || !enabled || (at ?? 0) == 0)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !onScreen || still || !enabled || (at ?? 0) == 0)) { context in
                     Canvas { g, size in
                         draw(&g, size: size, at: at, firm: dragging != nil || chosen != nil, time: context.date.timeIntervalSinceReferenceDate)
                     }
@@ -81,7 +82,7 @@ struct EffortSlider: View {
         func x(_ index: Int) -> CGFloat { inset + CGFloat(EffortScale.place(of: index, width: width, count: count)) }
         let knob = at.map(x)
         let heat = at.map { EffortScale.heat($0, count: count) } ?? 0
-        let moving = !still && enabled && heat > 0
+        let moving = onScreen && !still && enabled && heat > 0
         let top = heat >= 1 && count > 1
         let colour = top ? Look.top : Color.signal
         /// A number in 0 ..< 1 that is always the same for the same star.

@@ -67,28 +67,17 @@ struct IslandRoomPicture: View {
     }
 }
 
-/// At work: three bars rising and falling, as a player's "now playing". Still when drawn into a picture.
+/// At work: three bars rising and falling in Core Animation (`GPUIslandBars`, `#6270`), still off-screen or under Reduce Motion.
 struct IslandBars: View {
     var color: Color = LiveLook.busy
     var still = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.onScreen) private var onScreen
 
     var body: some View {
-        if still || reduceMotion {
-            bars(at: 0.3)
-        } else {
-            TimelineView(.animation(minimumInterval: 1 / 20)) { t in bars(at: t.date.timeIntervalSinceReferenceDate) }
-        }
-    }
-
-    private func bars(at t: Double) -> some View {
-        HStack(alignment: .center, spacing: 2) {
-            ForEach(0..<3, id: \.self) { i in
-                let h = 0.35 + 0.65 * abs(sin(t * 3.1 + Double(i) * 1.3))
-                Capsule().fill(color).frame(width: 2.6, height: 11 * h)
-            }
-        }
-        .frame(width: 13, height: 12)
+        GPUIslandBars(color: NSColor(color), animating: !still && !reduceMotion && onScreen,
+                      paletteVersion: PaletteColorTokens.shared.version)
+            .frame(width: 13, height: 12)
     }
 }
 

@@ -319,6 +319,7 @@ final class MainWindowController: NSObject {
         }
         // The Dispatch page: the 调度台 room (RoomsPage as the desk).
         let dispatch = NSHostingView(rootView: RoomsPage(state: state, desk: true).environment(model))
+        dispatch.sizingOptions = []
         let kept: UserDefaults? = node == nil ? .standard : nil
         let browser = BrowserPageModel(service: { [model] in model.client(on: node) }, state: state, defaults: kept,
                                        vaultSealer: { [model] request in try await model.client(on: node).vaultSeal(request.value) })
@@ -338,9 +339,13 @@ final class MainWindowController: NSObject {
             // The browser on the page: the shared one, or the profile's own that was chosen (docs/profiles-v0.md §5.2).
             BrowserFront.activate(agentswitchHome: model.paths.agentswitchHome, browser: browser.browserKey)
         }
+        let clash = NSHostingView(rootView: ClashPage(state: state).environment(model))
+        clash.sizingOptions = []
+        let rooms = NSHostingView(rootView: RoomsPage(state: state).environment(model))
+        rooms.sizingOptions = []
         let container = PageContainer(pages: [.dispatch: dispatch, .terminals: terminals.pageView, .browser: BrowserPage.host(browser),
-                                              .clash: NSHostingView(rootView: ClashPage(state: state).environment(model)),
-                                              .rooms: NSHostingView(rootView: RoomsPage(state: state).environment(model))])
+                                              .clash: clash,
+                                              .rooms: rooms])
         // The Files column (docs/files-v0.md): the node's own files, remembered by node.
         let files = FilesColumn(node: node, nodeName: state.node?.name ?? "这台 Mac", client: { [model] in model.client(on: node) }, defaults: Self.filesDefaults)
         files.target = { [weak self] in self?.filesTarget() }

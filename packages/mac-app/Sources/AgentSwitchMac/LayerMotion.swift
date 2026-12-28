@@ -25,6 +25,12 @@ final class TurningRingView: NSView {
     var color: NSColor = .controlAccentColor { didSet { paint() } }
     var lineWidth: CGFloat = 1.5 { didSet { if lineWidth != oldValue { needsLayout = true } } }
     var turning = false { didSet { if turning != oldValue { move() } } }
+    var paletteVersion = 0 { didSet { if paletteVersion != oldValue { paint() } } }
+
+    var hasActiveAnimation: Bool { ring.animation(forKey: Self.key) != nil }
+    var activeAnimation: CAAnimation? { ring.animation(forKey: Self.key) }
+    var currentStrokeColor: CGColor? { ring.strokeColor }
+    var currentContentsScale: CGFloat { ring.contentsScale }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -34,7 +40,7 @@ final class TurningRingView: NSView {
         ring.strokeStart = 0.1
         ring.strokeEnd = 0.8
         // Placed and painted at once: a layer of our own would ease into every change.
-        ring.actions = ["position": NSNull(), "bounds": NSNull(), "path": NSNull(), "strokeColor": NSNull(), "lineWidth": NSNull()]
+        ring.actions = ["position": NSNull(), "bounds": NSNull(), "path": NSNull(), "strokeColor": NSNull(), "lineWidth": NSNull(), "contentsScale": NSNull()]
         layer?.addSublayer(ring)
     }
 
@@ -44,6 +50,7 @@ final class TurningRingView: NSView {
 
     override func layout() {
         super.layout()
+        updateScale()
         let side = min(bounds.width, bounds.height)
         ring.bounds = CGRect(x: 0, y: 0, width: side, height: side)
         ring.position = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -56,12 +63,24 @@ final class TurningRingView: NSView {
     /// A layer that leaves its window loses what moved it.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateScale()
         move()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         paint()
+    }
+
+    private func updateScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        ring.contentsScale = scale
     }
 
     private func paint() {
@@ -70,7 +89,7 @@ final class TurningRingView: NSView {
 
     /// Turning or still, as told; asked again whenever the view is drawn again (an animation may have been dropped).
     func move() {
-        guard turning, window != nil else { return ring.removeAnimation(forKey: Self.key) }
+        guard turning, window != nil else { return ring.removeAllAnimations() }
         guard ring.animation(forKey: Self.key) == nil else { return }
         let turn = CABasicAnimation(keyPath: "transform.rotation.z")
         turn.fromValue = 0
@@ -105,12 +124,22 @@ final class BreathingLightView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateScale()
         move()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         paint()
+    }
+
+    private func updateScale() {
+        layer?.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
     }
 
     private func paint() {
@@ -119,8 +148,8 @@ final class BreathingLightView: NSView {
 
     func move(afresh: Bool = false) {
         guard let layer else { return }
-        if afresh { layer.removeAnimation(forKey: Self.key) }
-        guard let breath, window != nil else { return layer.removeAnimation(forKey: Self.key) }
+        if afresh { layer.removeAllAnimations() }
+        guard let breath, window != nil else { return layer.removeAllAnimations() }
         guard layer.animation(forKey: Self.key) == nil else { return }
         let breathe = CAKeyframeAnimation(keyPath: "opacity")
         breathe.values = breath.strengths
@@ -167,6 +196,7 @@ struct TurningRing: NSViewRepresentable {
     var color: NSColor
     var lineWidth: CGFloat = 1.5
     var turning = true
+    var paletteVersion: Int = 0
 
     func makeNSView(context: Context) -> TurningRingView { TurningRingView() }
 
@@ -174,10 +204,392 @@ struct TurningRing: NSViewRepresentable {
         view.color = color
         view.lineWidth = lineWidth
         view.turning = turning
+        view.paletteVersion = paletteVersion
         view.move()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: TurningRingView, context: Context) -> CGSize? { proposal.replacingUnspecifiedDimensions() }
+}
+
+/// Waiting dot (`ClassicWaitingDot`): filled center circle + concentric halo ring pulsing purely in Core Animation
+/// (WindowServer GPU) with zero SwiftUI main-thread layout/ShapeStyle ticks (`#6270`).
+final class PulsingDotView: NSView {
+    private let dotLayer = CAShapeLayer()
+    private let ringLayer = CAShapeLayer()
+    var color: NSColor = .systemOrange { didSet { paint() } }
+    var lineWidth: CGFloat = 1.28 { didSet { if lineWidth != oldValue { needsLayout = true } } }
+    var pulsing = false { didSet { if pulsing != oldValue { move() } } }
+    var paletteVersion = 0 { didSet { if paletteVersion != oldValue { paint() } } }
+
+    var hasActiveAnimation: Bool { ringLayer.animation(forKey: Self.key) != nil }
+    var activeAnimation: CAAnimation? { ringLayer.animation(forKey: Self.key) }
+    var currentDotColor: CGColor? { dotLayer.fillColor }
+    var currentContentsScale: CGFloat { ringLayer.contentsScale }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        let noActions: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "path": NSNull(), "fillColor": NSNull(), "strokeColor": NSNull(), "lineWidth": NSNull(), "transform": NSNull(), "opacity": NSNull(), "contentsScale": NSNull()]
+        dotLayer.actions = noActions
+        ringLayer.fillColor = nil
+        ringLayer.actions = noActions
+        ringLayer.transform = CATransform3DMakeScale(1.3, 1.3, 1)
+        ringLayer.opacity = 0.5
+        layer?.addSublayer(ringLayer)
+        layer?.addSublayer(dotLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        updateScale()
+        let side = min(bounds.width, bounds.height)
+        guard side > 0 else { return }
+        let rect = CGRect(x: 0, y: 0, width: side, height: side)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let circle = CGPath(ellipseIn: rect, transform: nil)
+        dotLayer.bounds = rect
+        dotLayer.position = center
+        dotLayer.path = circle
+        ringLayer.bounds = rect
+        ringLayer.position = center
+        ringLayer.path = circle
+        ringLayer.lineWidth = lineWidth
+        paint()
+        move()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateScale()
+        move()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        paint()
+    }
+
+    private func updateScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        dotLayer.contentsScale = scale
+        ringLayer.contentsScale = scale
+    }
+
+    private func paint() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let cg = color.cgColor
+            dotLayer.fillColor = cg
+            ringLayer.strokeColor = cg
+        }
+    }
+
+    func move() {
+        guard pulsing, window != nil else {
+            ringLayer.removeAllAnimations()
+            ringLayer.transform = CATransform3DMakeScale(1.3, 1.3, 1)
+            ringLayer.opacity = 0.5
+            return
+        }
+        guard ringLayer.animation(forKey: Self.key) == nil else { return }
+        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+        scale.values = [1.3, 1.9, 1.3]
+        scale.keyTimes = [0, 0.5, 1]
+        scale.timingFunctions = [CAMediaTimingFunction(name: .easeInEaseOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [0.5, 0.0, 0.5]
+        fade.keyTimes = [0, 0.5, 1]
+        fade.timingFunctions = [CAMediaTimingFunction(name: .easeInEaseOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = Motion.blink * 2
+        ringLayer.add(group.keepingTime(), forKey: Self.key)
+    }
+
+    private static let key = "pulse"
+}
+
+struct PulsingDot: NSViewRepresentable {
+    var color: NSColor
+    var lineWidth: CGFloat = 1.28
+    var pulsing = true
+    var paletteVersion: Int = 0
+
+    func makeNSView(context: Context) -> PulsingDotView { PulsingDotView() }
+
+    func updateNSView(_ view: PulsingDotView, context: Context) {
+        view.color = color
+        view.lineWidth = lineWidth
+        view.pulsing = pulsing
+        view.paletteVersion = paletteVersion
+        view.move()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PulsingDotView, context: Context) -> CGSize? { proposal.replacingUnspecifiedDimensions() }
+}
+
+/// Three vertical equalizer bars for Live Island (`IslandBars`), driven purely by GPU `CALayer` scale animations
+/// instead of a 20 Hz SwiftUI layout `TimelineView` (`#6270`).
+final class IslandBarsView: NSView {
+    private let barLayers: [CALayer] = (0..<3).map { _ in CALayer() }
+    var color: NSColor = .systemBlue { didSet { paint() } }
+    var animating = false { didSet { if animating != oldValue { move() } } }
+    var paletteVersion = 0 { didSet { if paletteVersion != oldValue { paint() } } }
+
+    var hasActiveAnimation: Bool { barLayers.contains { $0.animation(forKey: Self.key) != nil } }
+    var activeAnimations: [CAAnimation] { barLayers.compactMap { $0.animation(forKey: Self.key) } }
+    var currentBarColor: CGColor? { barLayers.first?.backgroundColor }
+    var currentContentsScale: CGFloat { barLayers.first?.contentsScale ?? 0 }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        let noActions: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "backgroundColor": NSNull(), "cornerRadius": NSNull(), "transform": NSNull(), "contentsScale": NSNull()]
+        for (i, bar) in barLayers.enumerated() {
+            bar.actions = noActions
+            let h = 0.35 + 0.65 * abs(sin(0.3 * 3.1 + Double(i) * 1.3))
+            bar.transform = CATransform3DMakeScale(1, CGFloat(h), 1)
+            layer?.addSublayer(bar)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        updateScale()
+        let barW: CGFloat = 2.6
+        let spacing: CGFloat = 2
+        let fullH = min(11, bounds.height)
+        let totalW = barW * 3 + spacing * 2
+        let startX = (bounds.width - totalW) / 2 + barW / 2
+        let midY = bounds.midY
+        for (i, bar) in barLayers.enumerated() {
+            bar.bounds = CGRect(x: 0, y: 0, width: barW, height: fullH)
+            bar.position = CGPoint(x: startX + CGFloat(i) * (barW + spacing), y: midY)
+            bar.cornerRadius = barW / 2
+        }
+        paint()
+        move()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateScale()
+        move()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        paint()
+    }
+
+    private func updateScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        for bar in barLayers { bar.contentsScale = scale }
+    }
+
+    private func paint() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let cg = color.cgColor
+            for bar in barLayers { bar.backgroundColor = cg }
+        }
+    }
+
+    func move() {
+        guard animating, window != nil else {
+            for (i, bar) in barLayers.enumerated() {
+                bar.removeAllAnimations()
+                let h = 0.35 + 0.65 * abs(sin(0.3 * 3.1 + Double(i) * 1.3))
+                bar.transform = CATransform3DMakeScale(1, CGFloat(h), 1)
+            }
+            return
+        }
+        let duration: CFTimeInterval = 1.05
+        let now = CACurrentMediaTime()
+        for (i, bar) in barLayers.enumerated() {
+            guard bar.animation(forKey: Self.key) == nil else { continue }
+            let anim = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            anim.values = [0.35, 1.0, 0.35]
+            anim.keyTimes = [0, 0.5, 1]
+            anim.timingFunctions = [CAMediaTimingFunction(name: .easeInEaseOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+            anim.duration = duration
+            anim.repeatCount = .infinity
+            anim.isRemovedOnCompletion = false
+            anim.timeOffset = (now + Double(i) * 0.28).truncatingRemainder(dividingBy: duration)
+            bar.add(anim, forKey: Self.key)
+        }
+    }
+
+    private static let key = "bars"
+}
+
+struct GPUIslandBars: NSViewRepresentable {
+    var color: NSColor
+    var animating = true
+    var paletteVersion: Int = 0
+
+    func makeNSView(context: Context) -> IslandBarsView { IslandBarsView() }
+
+    func updateNSView(_ view: IslandBarsView, context: Context) {
+        view.color = color
+        view.animating = animating
+        view.paletteVersion = paletteVersion
+        view.move()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: IslandBarsView, context: Context) -> CGSize? { proposal.replacingUnspecifiedDimensions() }
+}
+
+/// Sliding indeterminate linear progress bar driven purely by Core Animation (`position.x`), replacing SwiftUI `.repeatForever` (`#6270`).
+final class IndeterminateBarView: NSView {
+    private let trackLayer = CALayer()
+    private let runnerLayer = CALayer()
+    var trackColor: NSColor = .separatorColor { didSet { paint() } }
+    var runnerColor: NSColor = .controlAccentColor { didSet { paint() } }
+    var cornerRadius: CGFloat = 2.5 { didSet { if cornerRadius != oldValue { needsLayout = true } } }
+    var animate = false { didSet { if animate != oldValue { move(reset: true) } } }
+    var paletteVersion = 0 { didSet { if paletteVersion != oldValue { paint() } } }
+    private var lastWidth: CGFloat = -1
+
+    var hasActiveAnimation: Bool { runnerLayer.animation(forKey: Self.key) != nil }
+    var activeAnimation: CAAnimation? { runnerLayer.animation(forKey: Self.key) }
+    var currentRunnerColor: CGColor? { runnerLayer.backgroundColor }
+    var currentContentsScale: CGFloat { runnerLayer.contentsScale }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        let noActions: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "backgroundColor": NSNull(), "cornerRadius": NSNull(), "contentsScale": NSNull()]
+        trackLayer.actions = noActions
+        trackLayer.masksToBounds = true
+        runnerLayer.actions = noActions
+        layer?.addSublayer(trackLayer)
+        trackLayer.addSublayer(runnerLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        updateScale()
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 0, height > 0 else { return }
+        let runnerW = min(width, max(32, min(110, width * 0.28)))
+        trackLayer.frame = bounds
+        trackLayer.cornerRadius = cornerRadius
+        runnerLayer.bounds = CGRect(x: 0, y: 0, width: runnerW, height: height)
+        runnerLayer.cornerRadius = cornerRadius
+        paint()
+        let widthChanged = abs(width - lastWidth) > 0.5
+        lastWidth = width
+        move(reset: widthChanged)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateScale()
+        move(reset: window == nil)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        paint()
+    }
+
+    private func updateScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        trackLayer.contentsScale = scale
+        runnerLayer.contentsScale = scale
+    }
+
+    private func paint() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            trackLayer.backgroundColor = trackColor.cgColor
+            runnerLayer.backgroundColor = runnerColor.cgColor
+        }
+    }
+
+    func move(reset: Bool = false) {
+        if reset { runnerLayer.removeAllAnimations() }
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 0, height > 0 else {
+            runnerLayer.removeAllAnimations()
+            return
+        }
+        let runnerW = runnerLayer.bounds.width
+        let travel = max(0, width - runnerW)
+        let midY = height / 2
+        guard animate, window != nil, travel > 0 else {
+            runnerLayer.removeAllAnimations()
+            runnerLayer.position = CGPoint(x: travel * 0.35 + runnerW / 2, y: midY)
+            return
+        }
+        guard runnerLayer.animation(forKey: Self.key) == nil else { return }
+        runnerLayer.position = CGPoint(x: runnerW / 2, y: midY)
+        let slide = CABasicAnimation(keyPath: "position.x")
+        slide.fromValue = runnerW / 2
+        slide.toValue = width - runnerW / 2
+        slide.duration = 1.05
+        slide.autoreverses = true
+        slide.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        slide.repeatCount = .infinity
+        slide.isRemovedOnCompletion = false
+        runnerLayer.add(slide, forKey: Self.key)
+    }
+
+    private static let key = "slide"
+}
+
+struct GPUIndeterminateBar: NSViewRepresentable {
+    var trackColor: NSColor
+    var runnerColor: NSColor
+    var cornerRadius: CGFloat
+    var animate: Bool
+    var paletteVersion: Int = 0
+
+    func makeNSView(context: Context) -> IndeterminateBarView { IndeterminateBarView() }
+
+    func updateNSView(_ view: IndeterminateBarView, context: Context) {
+        view.trackColor = trackColor
+        view.runnerColor = runnerColor
+        view.cornerRadius = cornerRadius
+        view.animate = animate
+        view.paletteVersion = paletteVersion
+        view.move()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: IndeterminateBarView, context: Context) -> CGSize? { proposal.replacingUnspecifiedDimensions() }
 }
 
 /// A light in SwiftUI: breathing as `breath` says, still without one.

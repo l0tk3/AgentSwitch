@@ -15,6 +15,7 @@ struct Shimmer: ViewModifier {
     let on: Bool
     @Environment(\.interfaceLook) private var look
     @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.onScreen) private var onScreen
 
     /// One pass across the words.
     static let lap = 1.9
@@ -22,7 +23,7 @@ struct Shimmer: ViewModifier {
     static let steps = 18
 
     func body(content: Content) -> some View {
-        if on, !still {
+        if on, !still, onScreen {
             content.overlay {
                 ShimmerBand(classic: look.isClassic, paletteVersion: PaletteColorTokens.shared.version)
                     .mask { content }
@@ -49,14 +50,20 @@ struct Shimmer: ViewModifier {
 }
 
 /// The band's layer under the words' shape.
-private struct ShimmerBand: NSViewRepresentable {
+struct ShimmerBand: NSViewRepresentable {
     let classic: Bool
     let paletteVersion: Int
+    var tint: NSColor? = nil
 
     func makeNSView(context: Context) -> ShimmerBandView { ShimmerBandView() }
     func updateNSView(_ view: ShimmerBandView, context: Context) {
         view.classic = classic
+        view.tint = tint
         view.paletteVersion = paletteVersion
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ShimmerBandView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
 }
 
@@ -65,12 +72,20 @@ final class ShimmerBandView: NSView {
     var classic = false {
         didSet { if classic != oldValue { restart() } }
     }
+    var tint: NSColor? {
+        didSet { if tint != oldValue { colour() } }
+    }
     var paletteVersion = 0 {
         didSet { if paletteVersion != oldValue { colour() } }
     }
     private let band = CAGradientLayer()
-    /// The width the pass was made for.
-    private var made: CGFloat = -1
+    /// The size the pass was made for.
+    private var madeSize: CGSize = .init(width: -1, height: -1)
+
+    var hasActiveAnimation: Bool { band.animation(forKey: "pass") != nil }
+    var activeAnimation: CAAnimation? { band.animation(forKey: "pass") }
+    var currentBandColors: [Any]? { band.colors }
+    var currentContentsScale: CGFloat { band.contentsScale }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -87,12 +102,19 @@ final class ShimmerBandView: NSView {
 
     override func layout() {
         super.layout()
-        if bounds.width != made { restart() }
+        updateScale()
+        if bounds.size != madeSize { restart() }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateScale()
         restart()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -100,9 +122,18 @@ final class ShimmerBandView: NSView {
         colour()
     }
 
+    private func updateScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contentsScale = scale
+        band.contentsScale = scale
+        CATransaction.commit()
+    }
+
     private func colour() {
         var ink = NSColor.black.cgColor
-        effectiveAppearance.performAsCurrentDrawingAppearance { ink = NSColor(Look.ink).cgColor }
+        effectiveAppearance.performAsCurrentDrawingAppearance { ink = (tint ?? NSColor(Look.ink)).cgColor }
         let clear = ink.copy(alpha: 0) ?? ink
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -112,9 +143,10 @@ final class ShimmerBandView: NSView {
 
     /// The pass made again for the view's width and look, from where every band is in its pass now.
     private func restart() {
-        band.removeAnimation(forKey: "pass")
-        made = bounds.width
+        band.removeAllAnimations()
+        madeSize = bounds.size
         guard window != nil, bounds.width > 0 else { return }
+        updateScale()
         let width = Shimmer.band(width: bounds.width, classic: classic)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
