@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { claudeFacts, claudeMessages } from "./claude.js";
 import { codexFacts, codexMessages, codexProviderOf, codexThreadName } from "./codex.js";
 import { GROK_RECORD, grokChildren, grokFacts, grokHome, grokMessages } from "./grok.js";
-import { agyDelete, agyFacts, agyHome, agyMessagesIn, agySessions, agyTranscript } from "./agy.js";
+import { agyDelete, agyFacts, agyHome, agyMessagesIn, agyReadableTranscript, agySessions, agyTranscript } from "./agy.js";
 import { openCodeMessages, openCodeSessions, type OpenCodeDelete } from "./opencode.js";
 import { piFacts, piMessages } from "./pi.js";
 import type { KeptPictures } from "./pictures.js";
@@ -122,7 +122,7 @@ export class SessionMonitor {
     // Antigravity's conversations are listed in its own index, each with the title it gave it; what was said is in a
     // transcript of its own, which stands for the conversation where a file is asked for.
     const agy = this.sources.agyHome ? agySessions(this.sources.agyHome, this.scanFiles).map((s) => {
-      this.files.set(`agy:${s.id}`, agyTranscript(this.sources.agyHome!, s.id));
+      this.files.set(`agy:${s.id}`, agyReadableTranscript(agyTranscript(this.sources.agyHome!, s.id)));
       return this.summary("agy", { ...s, named: true }, now);
     }) : [];
     const own = this.sources.ownIds?.() ?? new Set<string>();
@@ -342,7 +342,14 @@ export class SessionMonitor {
     if (harness === "opencode" || !SESSION_ID.test(id)) return null;
     const key = `${harness}:${id}`;
     const known = this.files.get(key);
-    if (known && existsSync(known)) return known;
+    if (known && existsSync(known)) {
+      if (harness === "agy") {
+        const upgraded = agyReadableTranscript(known);
+        if (upgraded !== known) this.files.set(key, upgraded);
+        return upgraded;
+      }
+      return known;
+    }
     let found: string | null = null;
     // A Codex thread in pages: the newest page.
     let foundAt = -1;
@@ -369,8 +376,8 @@ export class SessionMonitor {
         if (existsSync(file)) { found = file; break; }
       }
     } else if (harness === "agy") {
-      // Its transcript, which a conversation has once something was said in it.
-      const file = this.sources.agyHome ? agyTranscript(this.sources.agyHome, id) : "";
+      // Its transcript, preferring the untruncated companion file once written (#6290).
+      const file = this.sources.agyHome ? agyReadableTranscript(agyTranscript(this.sources.agyHome, id)) : "";
       if (file && existsSync(file)) found = file;
     } else if (harness === "pi" && this.sources.piSessions) {
       for (const dir of safeDirs(this.sources.piSessions)) {

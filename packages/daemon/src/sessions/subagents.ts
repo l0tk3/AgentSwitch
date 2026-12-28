@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { OWN_OPENCODE_AGENTS } from "../core/probes.js";
-import { agyFolder, agyPrompt, agyTime, agyTranscript } from "./agy.js";
+import { agyFolder, agyPrompt, agyReadableTranscript, agyTime, agyTranscript } from "./agy.js";
 import { GROK_RECORD, grokChildren } from "./grok.js";
 import { headLines, isTypedText, obj, str, tailLines, time, unwrapPastes, type Json } from "./jsonl.js";
 import { oneLine } from "./types.js";
@@ -611,7 +611,7 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
   for (const r of rows) {
     const id = str(r.conversation_id);
     const parentId = str(r.parent_conversation_id);
-    const path = agyTranscript(home, id);
+    const path = agyReadableTranscript(agyTranscript(home, id));
     const hasTranscript = existsSync(path);
     const dbPath = join(home, "conversations", `${id}.db`);
     const hasDb = existsSync(dbPath);

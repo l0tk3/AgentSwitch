@@ -9,7 +9,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agyErrors, agyPrompt } from "./agy.js";
+import { agyErrors, agyPrompt, agyReadableTranscript } from "./agy.js";
 import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js";
 import { codexLimits, type UsageLimit } from "./usageLimits.js";
 import { errorNote, type SessionMessage } from "./types.js";
@@ -813,19 +813,24 @@ function build(harness: RecordHarness, lines: readonly Line[], cwd: string, path
   return hasItems(lines) ? codexBuild(lines, cwd) : null;
 }
 
+function resolveRecordPath(harness: RecordHarness, path: string): string {
+  return harness === "agy" ? agyReadableTranscript(path) : path;
+}
+
 /** The last `limit` items before `before` (the file's end without it). Null when the file holds no record this reads
  *  (an older Codex rollout): the caller falls back to the coarse messages. */
 export function readRecord(harness: RecordHarness, path: string, o: { limit?: number; before?: number; cwd?: string; includeSidechain?: boolean } = {}): SessionRecord | null {
-  const { rev, size } = fileRev(path);
+  const effective = resolveRecordPath(harness, path);
+  const { rev, size } = fileRev(effective);
   const limit = Math.max(1, Math.min(o.limit ?? RECORD_LIMIT, MAX_RECORD_LIMIT));
   const end = Math.max(0, Math.min(o.before ?? size, size));
   let built: Builder | null = null;
   let from = end;
   for (const window of WINDOWS) {
     const start = Math.max(0, end - window);
-    const read = readLines(path, start, end);
+    const read = readLines(effective, start, end);
     from = read.from;
-    built = build(harness, read.lines, o.cwd ?? "", path, o.before === undefined, o.includeSidechain === true);
+    built = build(harness, read.lines, o.cwd ?? "", effective, o.before === undefined, o.includeSidechain === true);
     // One more than asked for: the first may be a run of work the window cut in two.
     if (start === 0 || (built && built.items.length > limit)) break;
     // A rollout with no items in its last megabytes has none earlier either.
@@ -845,19 +850,20 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
 
 /** What changed, file by file: in one run of work (`work`, its id), else in the last turn (since the user last spoke). */
 export function readChanges(harness: RecordHarness, path: string, o: { work?: string; cwd?: string; includeSidechain?: boolean } = {}): FileDiff[] | null {
-  const { size } = fileRev(path);
+  const effective = resolveRecordPath(harness, path);
+  const { size } = fileRev(effective);
   let works: Extract<Built, { type: "work" }>[];
   if (o.work !== undefined) {
     const at = Number(o.work.split(".")[0]);
     if (!Number.isInteger(at) || at < 0 || at >= size) return null;
-    const built = build(harness, readLines(path, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
+    const built = build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
     const all = built?.items ?? [];
     const i = ids(all).indexOf(o.work);
     const hit = all[i];
     if (!hit || hit.type !== "work" || hit.at !== at) return null;
     works = [hit];
   } else {
-    const built = build(harness, readLines(path, Math.max(0, size - WINDOWS[1]!), size).lines, o.cwd ?? "", undefined, true, o.includeSidechain === true);
+    const built = build(harness, readLines(effective, Math.max(0, size - WINDOWS[1]!), size).lines, o.cwd ?? "", undefined, true, o.includeSidechain === true);
     if (!built) return null;
     const last = built.items.findLastIndex((it) => it.type === "user" && !it.queued);
     works = built.items.slice(last + 1).filter((it): it is Extract<Built, { type: "work" }> => it.type === "work");
@@ -907,10 +913,11 @@ export function readStep(harness: RecordHarness, path: string, o: { work: string
 }
 
 function stepOf(harness: RecordHarness, path: string, o: { work: string; n: number; cwd?: string; includeSidechain?: boolean }): Step | null {
-  const { size } = fileRev(path);
+  const effective = resolveRecordPath(harness, path);
+  const { size } = fileRev(effective);
   const at = Number(o.work.split(".")[0]);
   if (!Number.isInteger(at) || at < 0 || at >= size || !Number.isInteger(o.n) || o.n < 0) return null;
-  const built = build(harness, readLines(path, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
+  const built = build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
   const all = built?.items ?? [];
   const hit = all[ids(all).indexOf(o.work)];
   if (!hit || hit.type !== "work" || hit.at !== at) return null;
@@ -938,10 +945,11 @@ export type PictureReader = (file: string) => RecordImage | null;
  *  the line itself; Codex keeps where the file is (`local_image`), which `file` reads — by default the file itself,
  *  if it is still there and a picture by its name. Null: no such message, no such picture, or one too large. */
 export function readImage(harness: RecordHarness, path: string, item: string, n: number, file: PictureReader = pictureFile): RecordImage | null {
+  const effective = resolveRecordPath(harness, path);
   const at = Number(item.split(".")[0]);
-  const { size } = fileRev(path);
+  const { size } = fileRev(effective);
   if (!Number.isInteger(at) || at < 0 || at >= size || !Number.isInteger(n) || n < 0) return null;
-  const line = readLines(path, at, Math.min(size, at + IMAGE_LINE_BYTES)).lines.find((l) => l.at === at)?.value;
+  const line = readLines(effective, at, Math.min(size, at + IMAGE_LINE_BYTES)).lines.find((l) => l.at === at)?.value;
   if (!line) return null;
   const pictures: Json[] = harness === "claude-code"
     ? (line.type === "attachment" ? (Array.isArray(obj(line.attachment).prompt) ? (obj(line.attachment).prompt as unknown[]).map(obj) : []) : parts(line)).filter((p) => p.type === "image")
@@ -974,11 +982,12 @@ export function codexPictureFiles(line: Json): { sent: string[]; seen: string[] 
  *  read, if it is still there and a picture by its name. Null: no such step, no such picture, or one too large. */
 export function readStepImage(harness: RecordHarness, path: string, o: { work: string; n: number; k: number; cwd?: string }, file: PictureReader = pictureFile): RecordImage | null {
   if (!Number.isInteger(o.k) || o.k < 0) return null;
-  const shots = stepOf(harness, path, o)?.shots;
+  const effective = resolveRecordPath(harness, path);
+  const shots = stepOf(harness, effective, o)?.shots;
   if (!shots) return null;
   if ("file" in shots) return o.k === 0 ? file(shots.file) : null;
   if ("files" in shots) return shots.files[o.k] ? file(shots.files[o.k]!) : null;
-  const line = readLines(path, shots.at, Math.min(fileRev(path).size, shots.at + IMAGE_LINE_BYTES)).lines.find((l) => l.at === shots.at)?.value;
+  const line = readLines(effective, shots.at, Math.min(fileRev(effective).size, shots.at + IMAGE_LINE_BYTES)).lines.find((l) => l.at === shots.at)?.value;
   const result = line && parts(line).find((p) => p.type === "tool_result" && str(p.tool_use_id) === shots.id);
   const picture = (Array.isArray(result?.content) ? result.content.map(obj) : []).filter((p) => p.type === "image")[o.k];
   const source = obj(picture?.source);

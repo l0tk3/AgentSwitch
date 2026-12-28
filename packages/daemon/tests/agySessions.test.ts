@@ -3,8 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { agyDelete, agyFacts, agyFolder, agyMessages, agyPrompt, agySaid, agySessions, agyTime, agyTranscript } from "../src/sessions/agy.js";
-import { recordFromMessages } from "../src/sessions/record.js";
+import { agyDelete, agyFacts, agyFolder, agyFullTranscript, agyMessages, agyPrompt, agyReadableTranscript, agySaid, agySessions, agyTime, agyTouched, agyTranscript } from "../src/sessions/agy.js";
+import { SessionMonitor } from "../src/sessions/monitor.js";
+import { readRecord, readStep, recordFromMessages } from "../src/sessions/record.js";
+import { agySubagents } from "../src/sessions/subagents.js";
 
 /** A home as Antigravity CLI 1.5.17 leaves it: the index, a conversation's own file, its transcript. */
 function home(): string {
@@ -87,5 +89,80 @@ describe("Antigravity CLI conversations", () => {
   it("has nothing where the program was never run", () => {
     expect(agySessions(join(tmpdir(), "agentswitch-agy-none"), 10)).toEqual([]);
     expect(agyMessages(join(tmpdir(), "agentswitch-agy-none"), A, 10)).toEqual([]);
+  });
+
+  it("prefers transcript_full.jsonl over compact transcript.jsonl to avoid <truncated N bytes> (#6290)", () => {
+    const dir = home();
+    const compactPath = agyTranscript(dir, A);
+    const fullPath = agyFullTranscript(dir, A);
+    const fullBody = "每月两次付款压力大：附件 3\n中间完整段落内容不会被截断\n中几乎不会对联通造成实质不利影响：";
+    const compactBody = "每月两次付款压力大：附件 3\n<truncated 4015 bytes>\n中几乎不会对联通造成实质不利影响：";
+
+    // Start with only compact transcript.jsonl (and an empty 0-byte transcript_full.jsonl): falls back to compact.
+    conversation(dir, A, {
+      title: "Full Transcript Test",
+      cwd: "/w/a",
+      at: "2026-12-28 07:18:00+00:00",
+      lines: [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: "2026-12-28T07:17:00Z", content: "<USER_REQUEST>审一下合同</USER_REQUEST>" },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:17:30Z", model: "gemini-4-neon-high", tool_calls: [{ name: "run_command", args: { CommandLine: "\"echo ok\"" } }] },
+        { step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", exit_code: 0, created_at: "2026-12-28T07:17:35Z", content: "<truncated 200 bytes>" },
+        { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:18:00Z", model: "gemini-4-neon-high", content: compactBody, truncated_fields: ["content"] },
+      ],
+    });
+    expect(agyReadableTranscript(compactPath)).toBe(compactPath);
+    writeFileSync(fullPath, "");
+    expect(agyReadableTranscript(compactPath)).toBe(compactPath);
+
+    // Cache compact path in SessionMonitor first to prove locate() upgrades once transcript_full.jsonl is written.
+    const mon = new SessionMonitor({ agyHome: dir, claudeProjects: join(dir, "no-claude"), codexSessions: join(dir, "no-codex"), opencodeDb: join(dir, "no-opencode.db"), excluded: [] });
+    expect(mon.locate("agy", A)).toBe(compactPath);
+
+    // Write complete companion transcript_full.jsonl.
+    writeFileSync(fullPath, [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: "2026-12-28T07:17:00Z", content: "<USER_REQUEST>审一下合同</USER_REQUEST>" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:17:30Z", model: "gemini-4-neon-high", tool_calls: [{ name: "run_command", args: { CommandLine: "\"echo ok\"" } }] },
+      { step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", exit_code: 0, created_at: "2026-12-28T07:17:35Z", content: "full command output" },
+      { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:18:00Z", model: "gemini-4-neon-high", content: fullBody },
+    ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+    expect(agyReadableTranscript(compactPath)).toBe(fullPath);
+    expect(mon.locate("agy", A)).toBe(fullPath);
+    expect(agyTouched(dir, A)).toBeGreaterThan(0);
+
+    // Messages, facts, sessions list, record, and step detail all read untruncated content even when given compactPath.
+    const msgs = agyMessages(dir, A, 10);
+    expect(msgs.find((m) => m.role === "assistant")?.text).toBe(fullBody);
+    expect(agyFacts(dir, A)?.lastText).toBe(fullBody);
+    expect(agySessions(dir, 10)[0]?.lastText).toBe(fullBody);
+
+    const rec = readRecord("agy", compactPath, { cwd: "/w/a" });
+    const answer = rec?.items.find((it) => it.type === "answer");
+    expect(answer?.type === "answer" ? answer.text : "").toBe(fullBody);
+    const work = rec?.items.find((it) => it.type === "work");
+    expect(work?.type).toBe("work");
+    if (work?.type === "work") {
+      expect(readStep("agy", compactPath, { work: work.id, n: 0, cwd: "/w/a" })?.out).toBe("full command output");
+    }
+
+    // Child subagent also resolves to transcript_full.jsonl.
+    conversation(dir, C, {
+      title: "Child Subagent",
+      cwd: "/w/a",
+      at: "2026-12-28 07:18:10+00:00",
+      parent: A,
+      lines: [
+        { step_index: 0, type: "USER_INPUT", created_at: "2026-12-28T07:18:05Z", content: "<USER_REQUEST>subtask</USER_REQUEST>" },
+        { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:18:10Z", content: compactBody, truncated_fields: ["content"] },
+      ],
+    });
+    const childFull = agyFullTranscript(dir, C);
+    writeFileSync(childFull, [
+      { step_index: 0, type: "USER_INPUT", created_at: "2026-12-28T07:18:05Z", content: "<USER_REQUEST>subtask</USER_REQUEST>" },
+      { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:18:10Z", content: fullBody },
+    ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+    const subs = agySubagents(dir, A, "/w/a", Date.now());
+    expect(subs).toHaveLength(1);
+    expect(subs[0]?.path).toBe(childFull);
   });
 });

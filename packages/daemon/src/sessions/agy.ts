@@ -87,6 +87,22 @@ export function agyTranscript(home: string, id: string): string {
   return join(home, "brain", id, ".system_generated", "logs", "transcript.jsonl");
 }
 
+/** Antigravity's untruncated companion transcript beside `transcript.jsonl`. */
+export function agyFullTranscript(home: string, id: string): string {
+  return join(home, "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
+}
+
+/** Prefer `transcript_full.jsonl` beside `transcript.jsonl` when present and non-empty so long replies/prompts are not
+ *  cut by agy's compact `<truncated N bytes>` placeholders; fall back cleanly to `transcript.jsonl` (#6290). */
+export function agyReadableTranscript(path: string): string {
+  if (basename(path) !== "transcript.jsonl") return path;
+  const full = join(dirname(path), "transcript_full.jsonl");
+  try {
+    if (statSync(full).size > 0) return full;
+  } catch { /* older agy or full transcript not written yet */ }
+  return path;
+}
+
 /** What the user typed, out of the wrapping the program puts around it. */
 export function agyPrompt(content: string): string {
   const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
@@ -125,21 +141,28 @@ const AGY_META_CACHE = new Map<string, AgyTranscriptMeta>();
 const AGY_META_CACHE_MAX = 512;
 
 function agyTranscriptMeta(path: string): AgyTranscriptMeta | null {
+  const effective = agyReadableTranscript(path);
   let st;
-  try { st = statSync(path); } catch { return null; }
-  const cached = AGY_META_CACHE.get(path);
+  try { st = statSync(effective); } catch { return null; }
+  const cached = AGY_META_CACHE.get(effective);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-  const tail = [...tailLines(path).map(obj)].reverse(), head = headLines(path).map(obj);
-  const model = tail.map((l) => str(l.model)).find(Boolean);
-  const startedAt = head.map((l) => time(l.created_at)).find((t) => t > 0);
-  const firstUser = head.map(userText).find((t) => t !== null) ?? null;
-  const lastText = tail.map(replyText).find((t) => t !== null) ?? "";
+  const tail = [...tailLines(effective).map(obj)].reverse(), head = headLines(effective).map(obj);
+  let model = tail.map((l) => str(l.model)).find(Boolean);
+  let startedAt = head.map((l) => time(l.created_at)).find((t) => t > 0);
+  let firstUser = head.map(userText).find((t) => t !== null) ?? null;
+  let lastText = tail.map(replyText).find((t) => t !== null) ?? "";
+  // If a huge trailing tool block in `transcript_full.jsonl` pushed the latest reply out of TAIL_BYTES, fall back to compact `transcript.jsonl`.
+  if (effective !== path && (!lastText || !model)) {
+    const compactTail = [...tailLines(path).map(obj)].reverse();
+    if (!model) model = compactTail.map((l) => str(l.model)).find(Boolean);
+    if (!lastText) lastText = compactTail.map(replyText).find((t) => t !== null) ?? "";
+  }
   const entry: AgyTranscriptMeta = { mtimeMs: st.mtimeMs, size: st.size, firstUser, lastText, ...(startedAt ? { startedAt } : {}), ...(model ? { model } : {}) };
   if (AGY_META_CACHE.size >= AGY_META_CACHE_MAX) {
     const first = AGY_META_CACHE.keys().next().value;
     if (first !== undefined) AGY_META_CACHE.delete(first);
   }
-  AGY_META_CACHE.set(path, entry);
+  AGY_META_CACHE.set(effective, entry);
   return entry;
 }
 
@@ -177,9 +200,17 @@ export function agyFacts(home: string, id: string): AgyFacts | null {
     const r = db.prepare("SELECT conversation_id, title, preview, last_modified_time, workspace_uris FROM conversation_summaries WHERE conversation_id = ?").get(id) as Record<string, unknown> | undefined;
     const cwd = r ? agyFolder(r.workspace_uris) : "";
     if (!r || !cwd) return null;
-    const tail = [...tailLines(agyTranscript(home, id)).map(obj)].reverse();
-    const model = tail.map((l) => str(l.model)).find(Boolean);
-    return { id, cwd, title: str(r.title).trim() || str(r.preview).trim(), lastText: tail.map(replyText).find((t) => t !== null) ?? "", updatedAt: agyTime(r.last_modified_time), ...(model ? { model } : {}) };
+    const compact = agyTranscript(home, id);
+    const effective = agyReadableTranscript(compact);
+    const tail = [...tailLines(effective).map(obj)].reverse();
+    let model = tail.map((l) => str(l.model)).find(Boolean);
+    let lastText = tail.map(replyText).find((t) => t !== null) ?? "";
+    if (effective !== compact && (!lastText || !model)) {
+      const compactTail = [...tailLines(compact).map(obj)].reverse();
+      if (!model) model = compactTail.map((l) => str(l.model)).find(Boolean);
+      if (!lastText) lastText = compactTail.map(replyText).find((t) => t !== null) ?? "";
+    }
+    return { id, cwd, title: str(r.title).trim() || str(r.preview).trim(), lastText, updatedAt: agyTime(r.last_modified_time), ...(model ? { model } : {}) };
   });
 }
 
@@ -261,10 +292,11 @@ export function agyMessages(home: string, id: string, limit: number, chars = MES
   return ID.test(id) ? agyMessagesIn(agyTranscript(home, id), limit, chars) : [];
 }
 
-/** The same, from a transcript's own file. */
+/** The same, from a transcript's own file (upgrading compact `transcript.jsonl` to `transcript_full.jsonl` when present). */
 export function agyMessagesIn(path: string, limit: number, chars = MESSAGE_CHARS): SessionMessage[] {
+  const effective = agyReadableTranscript(path);
   const out: SessionMessage[] = [];
-  for (const line of tailLines(path).map(obj)) {
+  for (const line of tailLines(effective).map(obj)) {
     const ts = time(line.created_at), at = typeof line.step_index === "number" ? line.step_index : undefined;
     const where = at === undefined ? {} : { at };
     const user = userText(line);
@@ -281,7 +313,7 @@ export function agyMessagesIn(path: string, limit: number, chars = MESSAGE_CHARS
       out.push({ role: "tool", tool: type.toLowerCase(), text: clipText(str(line.content), chars), ts, ...where });
     }
   }
-  return withErrors(out, path).slice(-limit);
+  return withErrors(out, effective).slice(-limit);
 }
 
 /** The error steps of the conversation whose transcript is `path` (`<home>/brain/<id>/.system_generated/logs/…`), each
@@ -299,7 +331,11 @@ function withErrors(out: SessionMessage[], path: string): SessionMessage[] {
 
 /** Whether its record is being written now: the index says when it was last touched, the transcript may be newer. */
 export function agyTouched(home: string, id: string): number {
-  try { return statSync(agyTranscript(home, id)).mtimeMs; } catch { return 0; }
+  let latest = 0;
+  for (const p of [agyFullTranscript(home, id), agyTranscript(home, id)]) {
+    try { latest = Math.max(latest, statSync(p).mtimeMs); } catch { /* absent */ }
+  }
+  return latest;
 }
 
 /** A conversation gone: its own file, its folder of artefacts and transcript, its title and its presence mark. The
