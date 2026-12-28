@@ -37,6 +37,31 @@ extension AgentSwitchAPI {
         }
     }
 
+    /// ETag/`304`-aware read of a session's record (`GET /sessions/:harness/:id/record`, `#6312`).
+    /// Returns `nil` when HTTP `304 Not Modified` matches `etag`; falls back to coarse `session` on 404 when `before == nil`.
+    public func sessionRecordVersioned(harness: String, id: String, limit: Int = 60, before: Int64? = nil, etag: String? = nil) async throws -> (record: SessionRecord, etag: String?)? {
+        var query = [URLQueryItem(name: "limit", value: String(limit))]
+        if let before { query.append(URLQueryItem(name: "before", value: String(before))) }
+        do {
+            guard let got: (folder: SessionRecord, etag: String?) = try await versioned(["sessions", harness, id, "record"], query: query, etag: etag, alone: true) else {
+                return nil
+            }
+            return (got.folder, got.etag)
+        } catch APIError.http(status: 404, message: _) where before == nil {
+            return (SessionRecord(coarse: try await session(harness: harness, id: id, limit: 200)), nil)
+        }
+    }
+
+    /// External-program lock/ownership status (`GET /sessions/:harness/:id/elsewhere`, `#6312`).
+    /// Returns `nil` silently on HTTP `404` (older daemon that predates the route).
+    public func sessionElsewhere(harness: String, id: String) async throws -> SessionElsewhereStatus? {
+        do {
+            return try await get(["sessions", harness, id, "elsewhere"], alone: true)
+        } catch APIError.http(status: 404, message: _) {
+            return nil
+        }
+    }
+
     /// What a session changed, file by file: in one run of work (`work`, the item's id), else in its last turn. None
     /// when the Mac has no changes for it (an agent read coarsely, an older Mac).
     public func sessionChanges(harness: String, id: String, work: String? = nil) async throws -> [FileDiff] {

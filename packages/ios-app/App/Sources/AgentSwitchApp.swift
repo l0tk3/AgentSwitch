@@ -53,7 +53,7 @@ struct AgentSwitchApp: App {
             case "settings", "settingstopics", "settingsrooms", "safeguardrewind", "appearance", "holidaythemes", "customlight", "customdark", "about", "licenses", "mac", "offlinemac", "macappupdate", "macappchangelog", "sessions", "transcript", "transcriptfiles",
                  "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "clashhelp", "clashhelpzh", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile", "storage", "storageroom",
                  "passwords", "passwordimport", "password", "passwordshown", "passwordedit": model.tab = .settings
-            case "terminals", "terminalsconnecting", "terminalmenu", "terminalmenuprofile", "terminaldelete", "terminalselect", "terminaldeletemany", "terminalsearch", "terminalprofiles": model.tab = .terminals
+            case "terminals", "terminalsconnecting", "terminalmenu", "terminalmenuprofile", "terminaldelete", "terminalselect", "terminaldeletemany", "terminalsearch", "terminalprofiles", "sessionelsewhere", "sessiontakeover": model.tab = .terminals
             // A long tree read again as the Mac's is (TerminalsListProbe).
             case "terminalsmany": model.tab = .terminals; TerminalsListProbe.start(model)
             case "terminal", "terminalsealed", "terminalslash", "terminalclose", "terminalkeyboard", "terminalquestion", "terminallink", "terminalpath",

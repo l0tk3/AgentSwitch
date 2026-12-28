@@ -535,4 +535,99 @@ final class TerminalSearchTests: XCTestCase {
         XCTAssertEqual(TerminalSearch.near("池", in: "连接池太小"), "连接池太小")
         XCTAssertNotNil(TerminalSearch.match("KEY", in: "a key here"))
     }
+
+    /// `#6312`: `409 elsewhere` decodes `forkable`, `GET /sessions/:harness/:id/elsewhere` handles locked/released/openTerminalId/404,
+    /// `sessionRecordVersioned` honors `If-None-Match`/`304`, and `SessionElsewhereState` transitions cleanly across all states.
+    func testSessionElsewhereRoutesAndStateMachine() async throws {
+        let lan = APIEndpoint(host: "192.168.1.5", port: 4713, kind: .lan)
+
+        // 1) POST /terminals/resume 409 with forkable true / false / omitted
+        let resumeReplies: [(Int, String)] = [
+            (409, #"{"error":"会话正在ChatGPT中运行","elsewhere":{"pid":63697,"app":"ChatGPT"},"forkable":true}"#),
+            (409, #"{"error":"会话正在Antigravity中运行","elsewhere":{"pid":99,"app":"Antigravity"},"forkable":false}"#),
+            (409, #"{"error":"会话正在iTerm2中运行","elsewhere":{"pid":12,"app":null}}"#),
+        ]
+        let resumeTransport = FakeTransport { req, n in (Data(resumeReplies[n].1.utf8), httpResponse(req.url, status: resumeReplies[n].0)) }
+        let resumeApi = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: resumeTransport, token: "tok")
+        let req = ResumeTerminalRequest(harness: "codex", cwd: "/w", agentSessionId: "s1", mode: "auto")
+        let r1 = try await resumeApi.resumeTerminal(req)
+        let r2 = try await resumeApi.resumeTerminal(req)
+        let r3 = try await resumeApi.resumeTerminal(req)
+        XCTAssertEqual(r1, .elsewhere(app: "ChatGPT", pid: 63697, forkable: true))
+        XCTAssertEqual(r2, .elsewhere(app: "Antigravity", pid: 99, forkable: false))
+        XCTAssertEqual(r3, .elsewhere(app: nil, pid: 12, forkable: nil))
+
+        // 2) GET /sessions/:harness/:id/elsewhere: locked, released, openTerminalId, and older daemon 404 -> nil
+        let statusReplies: [(Int, String)] = [
+            (200, #"{"elsewhere":{"pid":63697,"app":"ChatGPT"},"openTerminalId":null,"forkable":true,"checked":true}"#),
+            (200, #"{"elsewhere":null,"openTerminalId":null,"forkable":true,"checked":true}"#),
+            (200, #"{"elsewhere":null,"openTerminalId":"t-abc","forkable":true,"checked":true}"#),
+            (404, #"{"error":"not found"}"#),
+        ]
+        let statusTransport = FakeTransport { req, n in (Data(statusReplies[n].1.utf8), httpResponse(req.url, status: statusReplies[n].0)) }
+        let statusApi = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: statusTransport, token: "tok")
+
+        let s1Raw = try await statusApi.sessionElsewhere(harness: "codex", id: "s1")
+        let s1 = try XCTUnwrap(s1Raw)
+        XCTAssertEqual(s1.elsewhere?.app, "ChatGPT")
+        XCTAssertEqual(s1.elsewhere?.pid, 63697)
+        XCTAssertNil(s1.openTerminalId)
+        XCTAssertTrue(s1.forkable)
+        XCTAssertTrue(s1.checked)
+
+        let s2Raw = try await statusApi.sessionElsewhere(harness: "codex", id: "s1")
+        let s2 = try XCTUnwrap(s2Raw)
+        XCTAssertNil(s2.elsewhere)
+        XCTAssertNil(s2.openTerminalId)
+        XCTAssertTrue(s2.checked)
+
+        let s3Raw = try await statusApi.sessionElsewhere(harness: "codex", id: "s1")
+        let s3 = try XCTUnwrap(s3Raw)
+        XCTAssertEqual(s3.openTerminalId, "t-abc")
+
+        let s4 = try await statusApi.sessionElsewhere(harness: "codex", id: "s1")
+        XCTAssertNil(s4, "older daemon 404 degrades gracefully to nil")
+        XCTAssertEqual(statusTransport.requests.first?.url?.path, "/sessions/codex/s1/elsewhere")
+
+        // 3) GET /sessions/:harness/:id/record versioned with ETag / 304
+        let recTransport = FakeTransport { req, _ in
+            if req.value(forHTTPHeaderField: "If-None-Match") == "\"r1\"" {
+                let res = HTTPURLResponse(url: req.url!, statusCode: 304, httpVersion: nil, headerFields: ["ETag": "\"r1\""])!
+                return (Data(), res)
+            }
+            let body = #"{"session":{"harness":"codex","id":"s1","cwd":"/w","title":"T","lastText":"","updatedAt":1,"active":true},"items":[{"id":"1","type":"user","ts":1,"text":"hi"}],"more":false,"cursor":0,"rev":"r1"}"#
+            let res = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "\"r1\""])!
+            return (Data(body.utf8), res)
+        }
+        let recApi = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: recTransport, token: "tok")
+        let firstPageRaw = try await recApi.sessionRecordVersioned(harness: "codex", id: "s1")
+        let firstPage = try XCTUnwrap(firstPageRaw)
+        XCTAssertEqual(firstPage.etag, "\"r1\"")
+        XCTAssertEqual(firstPage.record.items.count, 1)
+        let unchanged = try await recApi.sessionRecordVersioned(harness: "codex", id: "s1", etag: firstPage.etag)
+        XCTAssertNil(unchanged, "304 Not Modified returns nil")
+        XCTAssertEqual(recTransport.requests.last?.value(forHTTPHeaderField: "If-None-Match"), "\"r1\"")
+
+        // 4) SessionElsewhereState transitions
+        let lockedCodex = SessionElsewhereState.fromConflict(app: "ChatGPT", forkable: nil, harness: "codex")
+        XCTAssertEqual(lockedCodex, .locked(app: "ChatGPT", forkable: true, unsupported: false))
+        XCTAssertEqual(lockedCodex.displayApp, "ChatGPT")
+
+        let lockedAgy = SessionElsewhereState.fromConflict(app: nil, forkable: nil, harness: "agy")
+        XCTAssertEqual(lockedAgy, .locked(app: nil, forkable: false, unsupported: false))
+        XCTAssertEqual(lockedAgy.displayApp, "another app")
+
+        let available = lockedCodex.applying(s2, harness: "codex")
+        XCTAssertEqual(available, .available(forkable: true))
+
+        // Race back into 409 during Take Over reverts smoothly to State A
+        let relocked = SessionElsewhereState.fromConflict(app: "ChatGPT", forkable: true, harness: "codex")
+        XCTAssertEqual(relocked, .locked(app: "ChatGPT", forkable: true, unsupported: false))
+
+        let switched = available.applying(s3, harness: "codex")
+        XCTAssertEqual(switched, .openedInApp(terminalId: "t-abc"))
+
+        let olderDaemon = lockedCodex.applying(nil, harness: "codex")
+        XCTAssertEqual(olderDaemon, .locked(app: "ChatGPT", forkable: true, unsupported: true))
+    }
 }

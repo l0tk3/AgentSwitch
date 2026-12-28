@@ -3,11 +3,12 @@ import AgentSwitchLive
 import AgentSwitchLiveUI
 import SwiftUI
 
-/// Where the terminals tab leads by value: one terminal, one of the Mac's other sessions (read only, with resume).
+/// Where the terminals tab leads by value: one terminal, one of the Mac's other sessions (read only, with resume or
+/// live externally-occupied viewing & takeover, `#6312`).
 enum TerminalRoute: Hashable {
     case terminal(TerminalInfo)
     /// With the Mac whose list it was opened from: what its page asks is asked of that one.
-    case session(SessionSummary, MacCall?)
+    case session(SessionSummary, MacCall?, elsewhere: SessionElsewhereState? = nil, mode: String? = nil)
 }
 
 /// The terminals tab (docs/terminal-v0.md §1): a directory tree of the Mac's terminals and its earlier sessions, as the
@@ -21,9 +22,8 @@ enum TerminalRoute: Hashable {
 struct TerminalsTab: View {
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
-    @State private var path = NavigationPath()
+    @State private var path: [TerminalRoute] = []
     @State private var creating = false
-    @State private var elsewhere: Elsewhere?
     @State private var opening: String?
     /// Folded folders and parents, by path, one per line.
     @AppStorage("terminals.folded") private var foldedRaw = ""
@@ -161,7 +161,16 @@ struct TerminalsTab: View {
         .navigationDestination(for: TerminalRoute.self) { route in
             switch route {
             case .terminal(let t): TerminalPage(terminal: t)
-            case .session(let s, let call): SessionTranscriptView(session: s, resuming: opening == s.id, resume: { resume(s, on: call) })
+            case .session(let s, let call, let initialElsewhere, let mode):
+                SessionTranscriptView(
+                    session: s,
+                    call: call,
+                    initialElsewhere: initialElsewhere,
+                    resolvedMode: mode,
+                    resuming: opening == s.id,
+                    resume: initialElsewhere == nil ? { resume(s, on: call) } : nil,
+                    onSwitchToTerminal: { t in replaceTopWithTerminal(t) }
+                )
             }
         }
         .refreshable { await model.refreshTerminals(sessions: true) }
@@ -191,6 +200,16 @@ struct TerminalsTab: View {
                     selecting = true
                     picked = Set(folders.flatMap(\.allSessions).prefix(3).dropFirst().map(\.recordID))
                 case "terminaldeletemany": deletingMany = SessionBatch(sessions: Array(folders.flatMap(\.allSessions).prefix(5)), call: model.macCall)
+                case "sessionelsewhere":
+                    let target = folders.flatMap(\.allSessions).first(where: { $0.harness == "codex" }) ?? first
+                    if path.isEmpty {
+                        path = [.session(target, model.macCall, elsewhere: .locked(app: "ChatGPT", forkable: true, unsupported: false), mode: target.mode)]
+                    }
+                case "sessiontakeover":
+                    let target = folders.flatMap(\.allSessions).first(where: { $0.harness == "codex" }) ?? first
+                    if path.isEmpty {
+                        path = [.session(target, model.macCall, elsewhere: .available(forkable: true), mode: target.mode)]
+                    }
                 default: break
                 }
             }
@@ -264,17 +283,6 @@ struct TerminalsTab: View {
                 PixelBox(head: "Bypass", tone: .amber, message: "「\(r.session.displayTitle)」上次以 Bypass 运行。\(NewTerminalSheet.bypassNote)",
                          actions: [.init(label: "Auto") { Task { await goOn(Resuming(session: r.session, going: r.going.inMode("auto"))) } },
                                    .init(label: "Bypass", role: .primary) { Task { await goOn(r) } }])
-            }
-            .pixelBox(item: $elsewhere) { e in
-                let canFork = TerminalModelMenu.canFork(e.resuming.session.harness)
-                return PixelBox(head: "In Use", tone: .amber,
-                                message: canFork
-                                    ? "「\(e.resuming.session.displayTitle)」正在 \(e.app) 中运行。同一会话同时只能由一个程序写入。请先在 \(e.app) 中退出，或创建分支：新会话包含全部历史，原会话保持不变。"
-                                    : "「\(e.resuming.session.displayTitle)」正在 \(e.app) 中运行。同一会话同时只能由一个程序写入。请先在 \(e.app) 中退出后再继续。",
-                                cancel: canFork ? "Cancel" : "OK",
-                                actions: canFork
-                                    ? [.init(label: "Fork", role: .primary) { Task { await goOn(Resuming(session: e.resuming.session, going: e.resuming.going.forked())) } }]
-                                    : [])
             }
     }
 
@@ -708,16 +716,22 @@ struct TerminalsTab: View {
         if id == "new" { model.openTerminalRequest = nil; creating = true; return }
         guard let list = model.terminals.list else { return }
         model.openTerminalRequest = nil
-        if let t = list.terminals.first(where: { $0.id == id }) { path = NavigationPath([TerminalRoute.terminal(t)]) }
+        if let t = list.terminals.first(where: { $0.id == id }) { path = [.terminal(t)] }
+    }
+
+    /// Seamlessly swaps the active read-only live session route with a live writable terminal (`#6312`).
+    private func replaceTopWithTerminal(_ t: TerminalInfo) {
+        model.terminals.add(t)
+        unfold(t.cwd)
+        if !path.isEmpty {
+            path[path.count - 1] = .terminal(t)
+        } else {
+            path.append(.terminal(t))
+        }
     }
 
     /// What going on under another profile takes along (lead #4187: the same words on both phones).
     private static let contextGoesAlong = "The old context goes along: messages, code, paths and tool output. The session may get a new ID. Your work files are not touched."
-
-    private struct Elsewhere: Equatable {
-        let resuming: Resuming
-        let app: String
-    }
 
     /// A running terminal goes on under another profile: asked first, then as `goOn`, the old one let go.
     private func continueAs(_ target: ContinueTarget) async {
@@ -764,9 +778,20 @@ struct TerminalsTab: View {
         case .success(.started(let t)), .success(.existing(let t)):
             model.terminals.add(t)
             unfold(t.cwd)
-            path.append(TerminalRoute.terminal(t))
-        case .success(.elsewhere(let app, _)):
-            elsewhere = Elsewhere(resuming: r, app: app ?? "其他程序")
+            if case .session(let current, _, _, _) = path.last, current.id == r.session.id {
+                path[path.count - 1] = .terminal(t)
+            } else {
+                path.append(.terminal(t))
+            }
+        case .success(.elsewhere(let app, _, let forkable)):
+            // Externally occupied (`#6312`): open Read-Only Live View immediately instead of a blocking modal dialog.
+            let state = SessionElsewhereState.fromConflict(app: app, forkable: forkable, harness: r.session.harness)
+            let route = TerminalRoute.session(r.session, r.going.call, elsewhere: state, mode: r.going.request.mode)
+            if case .session(let current, _, _, _) = path.last, current.id == r.session.id {
+                path[path.count - 1] = route
+            } else {
+                path.append(route)
+            }
         case .success(.folderGone(let cwd, let alike, let near)):
             if let picking { movedFolder = picking.picked(r.going.request.cwd) }
             else { movedFolder = MovedFolder(session: r.session, cwd: cwd, alike: alike, near: near, going: r.going) }
@@ -786,13 +811,13 @@ struct TerminalsTab: View {
         let turn = model.rooms.turn.ticket
         guard settled != turn else { return }
         settled = turn
-        contextTransfer = nil; continueTarget = nil; bypassResume = nil; elsewhere = nil; movedFolder = nil
+        contextTransfer = nil; continueTarget = nil; bypassResume = nil; movedFolder = nil
         menuFor = nil; resumeAsFor = nil; deletingSession = nil; deletingMany = nil
         restartAsk = nil; failure = nil; leftSaid = nil
         opening = nil
         wiping = []; gone = []
         endSelecting()
-        path = NavigationPath()
+        path = []
     }
 }
 

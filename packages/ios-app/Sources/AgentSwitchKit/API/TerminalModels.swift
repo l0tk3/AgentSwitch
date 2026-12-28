@@ -716,7 +716,7 @@ public struct ResumeTerminalRequest: Encodable, Sendable, Equatable {
 public enum ResumeOutcome: Sendable, Equatable {
     case started(TerminalInfo)
     case existing(TerminalInfo)
-    case elsewhere(app: String?, pid: Int?)
+    case elsewhere(app: String?, pid: Int?, forkable: Bool? = nil)
     case folderGone(cwd: String, alike: [String], near: String?)
 }
 

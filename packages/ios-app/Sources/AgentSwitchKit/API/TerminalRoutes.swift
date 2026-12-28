@@ -7,6 +7,7 @@ private struct TerminalEnvelope: Decodable { let terminal: TerminalInfo; let exi
 private struct ElsewhereReply: Decodable {
     struct Place: Decodable { let app: String?; let pid: Int? }
     let elsewhere: Place?
+    let forkable: Bool?
 }
 private struct GoneReply: Decodable {
     let folderGone: String?
@@ -92,8 +93,8 @@ extension AgentSwitchAPI {
             if error.isNetworkFailure { await endpoints.reportFailure(lease) }
             throw error
         }
-        if response.statusCode == 409, let place = (try? JSONDecoder().decode(ElsewhereReply.self, from: reply))?.elsewhere {
-            return .elsewhere(app: place.app, pid: place.pid)
+        if response.statusCode == 409, let parsed = try? JSONDecoder().decode(ElsewhereReply.self, from: reply), let place = parsed.elsewhere {
+            return .elsewhere(app: place.app, pid: place.pid, forkable: parsed.forkable)
         }
         if response.statusCode == 422, let gone = try? JSONDecoder().decode(GoneReply.self, from: reply), let cwd = gone.folderGone {
             return .folderGone(cwd: cwd, alike: gone.alike ?? [], near: gone.near)

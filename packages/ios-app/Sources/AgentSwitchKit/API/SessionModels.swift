@@ -159,3 +159,94 @@ public enum SessionGroups {
         return order.map { Group(folder: $0, sessions: byFolder[$0] ?? []) }
     }
 }
+
+/// External-program lock/ownership status returned by `GET /sessions/:harness/:id/elsewhere` (`#6312`).
+public struct SessionElsewhereStatus: Decodable, Sendable, Hashable {
+    public struct Place: Decodable, Sendable, Hashable {
+        public let pid: Int?
+        public let app: String?
+
+        public init(pid: Int? = nil, app: String? = nil) {
+            self.pid = pid
+            self.app = app
+        }
+    }
+
+    public let elsewhere: Place?
+    public let openTerminalId: String?
+    public let forkable: Bool
+    public let checked: Bool
+
+    private enum CodingKeys: String, CodingKey { case elsewhere, openTerminalId, forkable, checked }
+
+    public init(elsewhere: Place? = nil, openTerminalId: String? = nil, forkable: Bool = true, checked: Bool = true) {
+        self.elsewhere = elsewhere
+        self.openTerminalId = openTerminalId
+        self.forkable = forkable
+        self.checked = checked
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        elsewhere = (try? c.decodeIfPresent(Place.self, forKey: .elsewhere)).flatMap { $0 }
+        openTerminalId = (try? c.decodeIfPresent(String.self, forKey: .openTerminalId)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
+        forkable = (try? c.decodeIfPresent(Bool.self, forKey: .forkable)) ?? false
+        checked = (try? c.decodeIfPresent(Bool.self, forKey: .checked)) ?? false
+    }
+}
+
+/// Pure state machine for the externally-occupied read-only live view bottom bar (`#6312`).
+public enum SessionElsewhereState: Sendable, Hashable {
+    /// State A — Locked by an external program (`unsupported == true` when older daemon returned 404 on `/elsewhere`).
+    case locked(app: String?, forkable: Bool, unsupported: Bool)
+    /// State B — External lock released (`elsewhere == nil && openTerminalId == nil && checked == true`).
+    case available(forkable: Bool)
+    /// State C — Already opened as a live AgentSwitch terminal (`openTerminalId != nil`).
+    case openedInApp(terminalId: String)
+
+    /// Display app name with fallback (`"another app"`).
+    public var displayApp: String {
+        if case .locked(let app, _, _) = self, let app, !app.trimmingCharacters(in: .whitespaces).isEmpty {
+            return app
+        }
+        return "another app"
+    }
+
+    public var forkable: Bool {
+        switch self {
+        case .locked(_, let f, _), .available(let f): return f
+        case .openedInApp: return false
+        }
+    }
+
+    /// Initial locked state constructed from a `409 elsewhere` response (falling back to `TerminalModelMenu.canFork` on older daemons).
+    public static func fromConflict(app: String?, forkable: Bool?, harness: String) -> SessionElsewhereState {
+        .locked(app: app, forkable: forkable ?? TerminalModelMenu.canFork(harness), unsupported: false)
+    }
+
+    /// Transitions state after polling `GET /sessions/:harness/:id/elsewhere` (`nil` means older daemon returned HTTP 404).
+    public func applying(_ status: SessionElsewhereStatus?, harness: String) -> SessionElsewhereState {
+        guard let status else {
+            let currentApp: String?
+            let currentForkable: Bool
+            switch self {
+            case .locked(let app, let f, _): currentApp = app; currentForkable = f
+            case .available(let f): currentApp = nil; currentForkable = f
+            case .openedInApp: currentApp = nil; currentForkable = TerminalModelMenu.canFork(harness)
+            }
+            return .locked(app: currentApp, forkable: currentForkable, unsupported: true)
+        }
+        if let tid = status.openTerminalId, !tid.isEmpty {
+            return .openedInApp(terminalId: tid)
+        }
+        if let place = status.elsewhere {
+            return .locked(app: place.app, forkable: status.forkable, unsupported: false)
+        }
+        if status.checked {
+            return .available(forkable: status.forkable)
+        }
+        let currentApp: String?
+        if case .locked(let app, _, _) = self { currentApp = app } else { currentApp = nil }
+        return .locked(app: currentApp, forkable: status.forkable, unsupported: true)
+    }
+}

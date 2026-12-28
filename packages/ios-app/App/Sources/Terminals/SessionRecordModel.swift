@@ -22,6 +22,8 @@ final class SessionRecordModel {
     @ObservationIgnored private var cursor: Int64 = 0
     @ObservationIgnored private var harness = ""
     @ObservationIgnored private var sessionId: String?
+    @ObservationIgnored private var etag: String?
+    @ObservationIgnored private var generation = 0
     @ObservationIgnored private var reading = false
     @ObservationIgnored private var again = false
 
@@ -31,6 +33,10 @@ final class SessionRecordModel {
         guard harness != self.harness || session != sessionId else { return }
         self.harness = harness
         sessionId = session
+        etag = nil
+        generation += 1
+        reading = false
+        again = false
         items = []
         plan = []
         usage = nil
@@ -44,14 +50,17 @@ final class SessionRecordModel {
 
     var hasSession: Bool { sessionId != nil }
 
-    /// The latest page. Asked for again while one is on its way, it is read once more after that one.
+    /// The latest page (using ETag/`304` so unchanged polls do no redundant decoding or view churn, `#6312`).
+    /// Asked for again while one is on its way, it is read once more after that one.
     func refresh(_ api: AgentSwitchAPI?) async {
         guard let id = sessionId else { return }
+        let gen = generation
         if reading { again = true; return }
         reading = true
-        defer { reading = false }
+        defer { if gen == generation { reading = false } }
         repeat {
             again = false
+            guard gen == generation else { return }
             guard let api else {
                 #if DEBUG
                 take(DemoData.sessionRecord(harness: harness, id: id))
@@ -61,35 +70,43 @@ final class SessionRecordModel {
             // The record as it was last time, while this read is on its way (ResponseCache).
             if !loaded, let kept = api.cached(["sessions", harness, id, "record"], as: SessionRecord.self) { take(kept.value) }
             do {
-                let page = try await api.sessionRecord(harness: harness, id: id)
-                guard id == sessionId else { return }
-                take(page)
+                if let got = try await api.sessionRecordVersioned(harness: harness, id: id, etag: etag) {
+                    guard gen == generation, id == sessionId else { return }
+                    etag = got.etag
+                    take(got.record)
+                } else {
+                    guard gen == generation, id == sessionId else { return }
+                    loaded = true
+                }
                 error = nil
             } catch APIError.http(status: 404, message: _) {
+                guard gen == generation, id == sessionId else { return }
                 // Not listed yet (a session seconds old), or gone.
                 loaded = true
             } catch is CancellationError {
                 return
             } catch {
+                guard gen == generation, id == sessionId else { return }
                 if !loaded { self.error = error.localizedDescription }
             }
-        } while again
+        } while again && gen == generation
     }
 
     /// The page before the earliest shown.
     func earlier(_ api: AgentSwitchAPI?) async {
         guard let api, let id = sessionId, more, !loadingEarlier else { return }
+        let gen = generation
         loadingEarlier = true
-        defer { loadingEarlier = false }
+        defer { if gen == generation { loadingEarlier = false } }
         do {
             let page = try await api.sessionRecord(harness: harness, id: id, limit: 80, before: cursor)
-            guard id == sessionId else { return }
+            guard gen == generation, id == sessionId else { return }
             let known = Set(items.map(\.id))
             items = page.items.filter { !known.contains($0.id) } + items
             cursor = page.cursor
             more = page.more
         } catch {
-            self.error = error.localizedDescription
+            if gen == generation { self.error = error.localizedDescription }
         }
     }
 
