@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.5
+
+- **External Session Read-Only Live View, Lock-Release Takeover & ChatGPT Handoff**: Sessions currently held by an external app (ChatGPT, iTerm2, VS Code, etc.) now open directly into a live read-only Simple View across Mac, iOS, and Android (polling `/record` with ETag `304` and `/sessions/:harness/:id/elsewhere` only while visible), automatically enabling one-click **Take Over** once the external lock releases (plus **Fork** anytime and automatic switching if already opened in AgentSwitch). On Mac, local default-profile Codex terminals also offer one-click **Hand off to ChatGPT**, awaiting `codex app-server` lock release (`DELETE /terminals/:id?wait=1`) before deep-linking directly to `codex://threads/<id>`.
+- **Claude Code / Hidden-Cursor TUI IME Positioning**: Keeps `SwiftTerm` `caretView.frame` synchronized to the logical cursor cell even when `terminal.cursorHidden` is active (preserving `#5358` zero-flash cursor attachment) and resolves inline marked text and IME candidate rectangles from the live cursor cell so Pinyin/CJK composition stays at the prompt instead of jumping to `(0, 0)`.
+- **Antigravity Full Transcripts**: Daemon now prefers `transcript_full.jsonl` over compact `transcript.jsonl` across Simple View, messages, subagent viewer, search hot-upgrade, and SSE `watchRecord` (with safe fallback to compact transcripts when trailing tool output exceeds `512KB`), eliminating `<truncated N bytes>` placeholders in long replies.
+
 ## v1.7.4
 
 - **Mac 120Hz CPU & Idle Heat Fix**: Moves five continuous main-thread SwiftUI animations (`ClassicWaitingDot`, `ClassicSpinner`, `ShimmerText`, `IslandBars`, and `IndeterminateProgressBar`) to GPU-composited Core Animation `CALayer`s that automatically pause off-screen or under Reduce Motion, wires off-screen pausing into `EffortSlider` and terminal `Shimmer`, and disables intrinsic `sizingOptions` on fixed-frame `PageContainer` hosting views to eliminate 120Hz ProMotion AppKit layout cascades.
