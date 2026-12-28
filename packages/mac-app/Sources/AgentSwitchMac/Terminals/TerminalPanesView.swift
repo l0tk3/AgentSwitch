@@ -161,7 +161,7 @@ struct TerminalPaneView: View {
 
     var body: some View {
         let state = model.panes[placed.id]
-        let record = state?.simple == true && state?.session != nil && !making
+        let record = ((state?.simple == true && state?.session != nil) || state?.readOnly != nil) && !making
         // The simple view's look: a record, and a pane that waits as one (split off a record) — its empty state and
         // the new-terminal panel over it with it.
         let light = model.isLight(pane: placed.id)
@@ -193,7 +193,7 @@ struct TerminalPaneView: View {
                 }
                 if making {
                     TerminalCreatePanel(model: model, compact: model.many)
-                } else if state?.session == nil {
+                } else if state?.session == nil && state?.readOnly == nil {
                     EmptyPane(pane: placed.id, model: model)
                 }
                 // On a terminal's screen, files that may hold a password are asked about over its foot (files-v0 §4).
@@ -245,6 +245,7 @@ struct PaneHeader: View {
     var body: some View {
         let session = making ? nil : state?.session
         let info = session?.info
+        let readOnly = making ? nil : state?.readOnly
         HStack(spacing: 8) {
             PaneNumber(number: number, focused: focused)
             if let info {
@@ -254,12 +255,18 @@ struct PaneHeader: View {
                 case "exited": StatusMark(level: .off)
                 default: StatusMark(level: .ok)
                 }
+            } else if let readOnly {
+                StatusMark(level: readOnly.state.isAvailable ? .ok : .warning)
             }
             if making {
                 Text("New Terminal").font(.system(size: 12.5, weight: .semibold))
             } else if let info {
                 Text(info.name).font(.system(size: 12.5, weight: .semibold)).layoutPriority(1)
                 Text([session?.folder ?? "", session?.gitWords ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.system(size: 11, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Look.faint)
+            } else if let readOnly {
+                Text(readOnly.summary.title.isEmpty ? "(Untitled)" : readOnly.summary.title).font(.system(size: 12.5, weight: .semibold)).layoutPriority(1)
+                Text([TerminalWindowText.folder(readOnly.summary.cwd), "Read-only"].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 11, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Look.faint)
             } else {
                 Text("Empty").font(.system(size: 11, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Look.faint)
@@ -273,6 +280,7 @@ struct PaneHeader: View {
                 Text(ClassicWords.word("[!] Approval", in: look)).font(.system(size: 11, design: look.isClassic ? .default : .monospaced)).foregroundStyle(Color.waiting)
             }
             if let info { AgentSprite(harness: info.harness).opacity(0.75) }
+            else if let readOnly { AgentSprite(harness: readOnly.summary.harness).opacity(0.75) }
             // Its folder in the code editor (docs/terminal-v0.md §1 Mac "在编辑器中打开").
             if let info {
                 Button { model.openInEditor(info) } label: {
@@ -310,6 +318,11 @@ struct PaneHeader: View {
                 }
                 .buttonStyle(.plain)
                 .help("Close Pane")
+            }
+        }
+        .contextMenu {
+            if let info, model.canHandOffToChatGPT(info) {
+                Button("Hand off to ChatGPT") { model.handOffToChatGPT(info) }
             }
         }
         .lineLimit(1)

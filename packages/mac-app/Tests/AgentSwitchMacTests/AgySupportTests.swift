@@ -43,22 +43,21 @@ final class AgySupportTests: XCTestCase {
 
         for harness in ["agy", "opencode", "claude-code"] {
             let model = TerminalsModel(client: { client }, defaults: nil)
+            defer { model.stop() }
             let session = SessionSummary(harness: harness, id: "s1", cwd: "/tmp/demo", title: "Demo", updatedAt: 1)
             model.resume(session)
             for _ in 0..<200 {
-                if model.sheet != nil { break }
+                if model.readOnlyPanes[1] != nil { break }
                 try await Task.sleep(for: .milliseconds(5))
             }
-            let sheet = try XCTUnwrap(model.sheet, "expected elsewhere sheet for \(harness)")
+            XCTAssertNil(model.sheet, "409 elsewhere must open read-only live view instead of blocking modal (#6312)")
+            let ro = try XCTUnwrap(model.readOnlyPanes[1], "expected read-only live view for \(harness)")
+            XCTAssertEqual(ro.state.appName, "Antigravity")
             if harness == "claude-code" {
-                XCTAssertEqual(sheet.confirm, "Fork")
-                XCTAssertFalse(sheet.told)
+                XCTAssertTrue(ro.state.canFork, "claude-code should keep Fork enabled")
             } else {
-                XCTAssertEqual(sheet.confirm, "OK")
-                XCTAssertTrue(sheet.told, "\(harness) does not support --fork and should not show Fork")
-                XCTAssertFalse(sheet.body.contains("分支"))
+                XCTAssertFalse(ro.state.canFork, "\(harness) does not support --fork and should hide Fork")
             }
-            model.answerSheet(ok: false)
         }
     }
 

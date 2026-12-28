@@ -363,7 +363,7 @@ public struct ResumeTerminalRequest: Encodable, Sendable, Equatable {
 public enum ResumeOutcome: Sendable, Equatable {
     case started(TerminalInfo)
     case existing(TerminalInfo)
-    case elsewhere(app: String?, pid: Int?)
+    case elsewhere(app: String?, pid: Int?, forkable: Bool)
     case folderGone(cwd: String, alike: [String], near: String?)
 }
 
@@ -424,7 +424,7 @@ extension DaemonClient {
     /// open (409), or its folder gone (422) — each an outcome, not an error.
     public func resumeTerminal(_ body: ResumeTerminalRequest) async throws -> ResumeOutcome {
         struct Reply: Decodable { let terminal: TerminalInfo; let existing: Bool? }
-        struct Elsewhere: Decodable { struct Place: Decodable { let app: String?; let pid: Int? }; let elsewhere: Place? }
+        struct Elsewhere: Decodable { let elsewhere: SessionElsewherePlace?; let forkable: Bool? }
         struct Gone: Decodable { let folderGone: String?; let alike: [String]?; let near: String? }
         var request = request("POST", "/terminals/resume")
         request.httpBody = try JSONEncoder().encode(body)
@@ -438,13 +438,29 @@ extension DaemonClient {
             let reply = try decode(Reply.self, data)
             return reply.existing == true ? .existing(reply.terminal) : .started(reply.terminal)
         case 409:
-            if let place = (try? JSONDecoder().decode(Elsewhere.self, from: data))?.elsewhere { return .elsewhere(app: place.app, pid: place.pid) }
+            if let decoded = try? JSONDecoder().decode(Elsewhere.self, from: data), let place = decoded.elsewhere {
+                let forkable = decoded.forkable ?? SessionElsewhereStatus.defaultForkable(for: body.harness)
+                return .elsewhere(app: place.app, pid: place.pid, forkable: forkable)
+            }
         case 422:
             if let gone = try? JSONDecoder().decode(Gone.self, from: data), let cwd = gone.folderGone { return .folderGone(cwd: cwd, alike: gone.alike ?? [], near: gone.near) }
         default:
             break
         }
         throw DaemonError.http(status: response.statusCode, message: Self.errorMessage(data))
+    }
+
+    /// `GET /sessions/:harness/:id/elsewhere` (`#6312`): external lock status and live AgentSwitch terminal id.
+    /// Returns `nil` when an older daemon does not support this route (HTTP 404).
+    public func sessionElsewhere(harness: String, id: String) async throws -> SessionElsewhereStatus? {
+        do {
+            let data = try await call("GET", "/sessions/\(Self.segment(harness))/\(Self.segment(id))/elsewhere")
+            return try decode(SessionElsewhereStatus.self, data)
+        } catch DaemonError.notSupported {
+            return nil
+        } catch DaemonError.http(status: 404, _) {
+            return nil
+        }
     }
 
     /// `PATCH /terminals/:id`: the user's own name for it; nil goes back to the derived one.
@@ -455,9 +471,13 @@ extension DaemonClient {
     }
 
     /// `DELETE /terminals/:id`: the program ended and the terminal off the list; `deleteRecord`: the agent's own record
-    /// of its session too, for good.
-    public func closeTerminal(id: String, deleteRecord: Bool = false) async throws {
-        _ = try await call("DELETE", "/terminals/\(Self.segment(id))" + (deleteRecord ? "?transcript=1" : ""))
+    /// of its session too, for good; `wait`: await full process & companion lock release before returning (`#6312`).
+    public func closeTerminal(id: String, deleteRecord: Bool = false, wait: Bool = false) async throws {
+        var params: [String] = []
+        if deleteRecord { params.append("transcript=1") }
+        if wait { params.append("wait=1") }
+        let query = params.isEmpty ? "" : "?" + params.joined(separator: "&")
+        _ = try await call("DELETE", "/terminals/\(Self.segment(id))\(query)", timeout: wait ? 20 : nil)
     }
 }
 

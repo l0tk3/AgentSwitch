@@ -2,6 +2,13 @@ import AgentSwitchMacCore
 import AppKit
 import SwiftUI
 
+/// An externally-occupied session currently viewed in a pane in read-only live record mode (`#6312`).
+struct ReadOnlySession: Equatable {
+    let summary: SessionSummary
+    var state: ReadOnlyElsewhereState
+    var profile: String? = nil
+}
+
 /// One pane of the Terminals page (docs/terminal-v0.md §1 分屏): its native screen — its own stream and screen id, so
 /// each pane holds its terminal's size — and, while it shows a terminal, that terminal's model: the requests it waits
 /// on, the sealed reply, where it is in use when not here (the same model a terminal's own window has).
@@ -12,8 +19,10 @@ final class TerminalPaneState: Identifiable {
     @ObservationIgnored let screen: TerminalScreenController
     @ObservationIgnored let stage: ItemTerminalStage
     @ObservationIgnored private let client: () -> DaemonClient
-    /// The terminal it shows now; none in an empty pane.
+    /// The terminal it shows now; none in an empty pane or read-only session pane.
     private(set) var session: TerminalWindowModel?
+    /// Externally-occupied session viewed in read-only live mode (`#6312`); mutually exclusive with `session`.
+    private(set) var readOnly: ReadOnlySession?
     /// `Starting Claude Code`, `Opening 「…」`: said over the screen until the agent has drawn something.
     private(set) var loading: String?
     /// The screen's grid, as it fits its pane.
@@ -83,8 +92,18 @@ final class TerminalPaneState: Identifiable {
         if simple { record.attach(picks: picks) } else { screen.give(picks) }
     }
 
+    /// Shows an externally-occupied session in read-only live record mode (`#6312`), with no PTY stream.
+    func showReadOnly(_ next: ReadOnlySession) {
+        if session != nil { leave() }
+        screen.show(nil)
+        if readOnly != next { readOnly = next }
+        if !simple { simple = true }
+        record.followReadOnly(harness: next.summary.harness, session: next.summary.sessionId, client: client)
+    }
+
     /// The terminal the pane shows (nil: none), with what the list knows of it now; `simple`: as its record.
     func show(_ terminal: TerminalInfo?, git: FolderGit?, simple: Bool = false) {
+        if readOnly != nil { readOnly = nil }
         guard let terminal else {
             if session != nil { leave() }
             if self.simple { self.simple = false }
@@ -147,6 +166,7 @@ final class TerminalPaneState: Identifiable {
     }
 
     func stop() {
+        readOnly = nil
         leave()
         record.stop()
         screen.stop()

@@ -47,6 +47,7 @@ struct TerminalRecordPane: View {
     var body: some View {
         let record = state.record
         let info = state.session?.info
+        let readOnly = info == nil ? state.readOnly : nil
         let working = info?.status == "working"
         let requests = state.session?.requests ?? []
         let source = record.sessionId.map { RecordSource(harness: record.agent, session: $0, client: model.client) }
@@ -66,6 +67,7 @@ struct TerminalRecordPane: View {
                             // (2026-10-13). The record shows few enough items to lay them all out (`PaneRecord.shown`).
                             VStack(alignment: .leading, spacing: 14) {
                                 if let info { header(info, record) }
+                                else if let readOnly { readOnlyHeader(readOnly, record) }
                                 if record.earlierWaits {
                                     Button { record.earlier() } label: {
                                         HStack(spacing: 6) {
@@ -114,7 +116,7 @@ struct TerminalRecordPane: View {
                                 }
                                 let shownItems = record.shown(working: working)
                                 let latestErrorId = RecordNoteDisplay.latestUnrecoveredErrorId(in: shownItems)
-                                let canRetryTurn = info != nil && info?.status != "exited" && !working && record.retry == nil && requests.isEmpty
+                                let canRetryTurn = readOnly == nil && info != nil && info?.status != "exited" && !working && record.retry == nil && requests.isEmpty
                                 let allSubagents = record.allSubagents
                                 ForEach(shownItems) { item in
                                     RecordRow(
@@ -217,9 +219,15 @@ struct TerminalRecordPane: View {
                                     .frame(maxWidth: Self.column)
                                     .padding(.horizontal, 24).padding(.top, 8)
                                 }
-                                RecordDock(state: state, model: model, focused: focused, working: working, waiting: !requests.isEmpty || info?.status == "waiting",
-                                           beside: side != nil, sideShown: $sideShown) {
-                                    if let session = record.sessionId { changes = ChangesRequest(harness: record.agent, session: session, work: nil) }
+                                if let readOnly {
+                                    ReadOnlyRecordDock(readOnly: readOnly, paneId: state.id, record: record, model: model, sideShown: $sideShown) {
+                                        if let session = record.sessionId { changes = ChangesRequest(harness: record.agent, session: session, work: nil) }
+                                    }
+                                } else {
+                                    RecordDock(state: state, model: model, focused: focused, working: working, waiting: !requests.isEmpty || info?.status == "waiting",
+                                               beside: side != nil, sideShown: $sideShown) {
+                                        if let session = record.sessionId { changes = ChangesRequest(harness: record.agent, session: session, work: nil) }
+                                    }
                                 }
                             }
                             .background(GeometryReader { g in Color.clear.preference(key: RecordFootEdge.self, value: g.frame(in: .named(Self.space)).minY) })
@@ -246,6 +254,24 @@ struct TerminalRecordPane: View {
             }
             // The agent's tabs are asked for while a side could stand here and the pane is seen.
             .task(id: "\(info?.id ?? "")|\(room != nil && onScreen)") { browser.follow(terminal: info?.id, client: model.client, on: room != nil && onScreen) }
+            // Read-only live record polling (`#6312`): ETag 304 every ~2s strictly while visible on screen.
+            .task(id: readOnly.map { "rec|\($0.summary.harness)|\($0.summary.sessionId)|\(onScreen)" } ?? "") {
+                guard readOnly != nil, onScreen, !record.isStaged else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    await record.refreshReadOnlyIfChanged()
+                }
+            }
+            // External lock-release polling (`#6312`): `/elsewhere` every ~2.5s strictly while visible on screen.
+            .task(id: readOnly.map { "lock|\($0.summary.harness)|\($0.summary.sessionId)|\(onScreen)" } ?? "") {
+                guard readOnly != nil, onScreen, !record.isStaged else { return }
+                while !Task.isCancelled {
+                    let keepPolling = await model.pollReadOnlyElsewhere(pane: state.id)
+                    guard keepPolling, !Task.isCancelled else { return }
+                    try? await Task.sleep(for: .milliseconds(2500))
+                }
+            }
         }
         .onDisappear { browser.stop() }
         .background {
@@ -256,7 +282,7 @@ struct TerminalRecordPane: View {
         }
         // Files dropped anywhere on the record are the reply's (on a terminal's screen they are typed at once).
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
-            guard info != nil, info?.status != "exited" else { return false }
+            guard readOnly == nil, info != nil, info?.status != "exited" else { return false }
             RecordPage.load(providers) { urls in
                 model.focus(pane: state.id)
                 record.attach(urls: urls)
@@ -310,16 +336,55 @@ struct TerminalRecordPane: View {
     private func header(_ info: TerminalInfo, _ record: PaneRecord) -> some View {
         let baseModels = model.profileModels[info.harness]?[info.profileId ?? "default"]?.models ?? model.models[info.harness] ?? []
         let modelName = RecordDisplay.modelLabel(RecordDisplay.model(now: record.modelNow ?? info.modelNow, record: record.usage?.model, started: info.model), in: baseModels)
+        let canHandoff = model.canHandOffToChatGPT(info)
         return HStack(alignment: .top, spacing: 12) {
-        // The mark alone, no frame round it (user #535).
-        AgentLogo(harness: info.harness, size: 34, bare: true).padding(.top, 4)
-        VStack(alignment: .leading, spacing: 5) {
-            Text(info.name).font(.system(size: 17, weight: .semibold)).foregroundStyle(Look.ink).textSelection(.enabled).lineLimit(2)
-            Text([TerminalListText.agentName(info.harness), modelName, state.session?.gitWords].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                .mono(Look.size(11.5, look)).foregroundStyle(Look.ink2).lineLimit(1)
-            Text(DisplayPath.short(info.workdir, home: NSHomeDirectory())).font(.system(size: Look.size(11.5, look), design: .monospaced)).foregroundStyle(Look.ink2)
-                .lineLimit(1).truncationMode(.middle)
+            // The mark alone, no frame round it (user #535).
+            AgentLogo(harness: info.harness, size: 34, bare: true).padding(.top, 4)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(info.name).font(.system(size: 17, weight: .semibold)).foregroundStyle(Look.ink).textSelection(.enabled).lineLimit(2)
+                Text([TerminalListText.agentName(info.harness), modelName, state.session?.gitWords].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                    .mono(Look.size(11.5, look)).foregroundStyle(Look.ink2).lineLimit(1)
+                Text(DisplayPath.short(info.workdir, home: NSHomeDirectory())).font(.system(size: Look.size(11.5, look), design: .monospaced)).foregroundStyle(Look.ink2)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            if canHandoff {
+                Spacer(minLength: 8)
+                MenuButton(entries: {
+                    [
+                        MenuEntry(title: "Hand off to ChatGPT", symbol: "arrow.up.forward.app", action: { model.handOffToChatGPT(info) }),
+                        .separator,
+                        MenuEntry(title: record.verbose ? "Transcript: Normal" : "Transcript: Verbose", action: { record.verbose.toggle() }),
+                        MenuEntry(title: sideShown ? "Hide Side Pane" : "Show Side Pane", action: { sideShown.toggle() }),
+                    ]
+                }, help: "Session Actions") {
+                    LookGlyph(glyph: "⋯", symbol: "ellipsis", size: 13)
+                        .foregroundStyle(Look.ink2)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.handingOff.contains(info.id))
+                .padding(.top, 2)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, 2)
+    }
+
+    private func readOnlyHeader(_ readOnly: ReadOnlySession, _ record: PaneRecord) -> some View {
+        let summary = readOnly.summary
+        let baseModels = model.models[summary.harness] ?? []
+        let modelName = RecordDisplay.modelLabel(record.usage?.model, in: baseModels)
+        let title = summary.title.isEmpty ? "(Untitled)" : summary.title
+        return HStack(alignment: .top, spacing: 12) {
+            AgentLogo(harness: summary.harness, size: 34, bare: true).padding(.top, 4)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.system(size: 17, weight: .semibold)).foregroundStyle(Look.ink).textSelection(.enabled).lineLimit(2)
+                Text([TerminalListText.agentName(summary.harness), modelName, "Read-only"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                    .mono(Look.size(11.5, look)).foregroundStyle(Look.ink2).lineLimit(1)
+                Text(DisplayPath.short(summary.cwd, home: NSHomeDirectory())).font(.system(size: Look.size(11.5, look), design: .monospaced)).foregroundStyle(Look.ink2)
+                    .lineLimit(1).truncationMode(.middle)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, 2)
@@ -764,6 +829,110 @@ private struct UsageFoot: View {
     }
 }
 
+/// Bottom action bar replacing the composer while viewing an externally-occupied session in read-only live mode (`#6312`).
+private struct ReadOnlyRecordDock: View {
+    let readOnly: ReadOnlySession
+    let paneId: Int
+    let record: PaneRecord
+    let model: TerminalsModel
+    @Binding var sideShown: Bool
+    let lastTurnChanges: () -> Void
+    @Environment(\.interfaceLook) private var look
+    @Environment(\.onScreen) private var onScreen
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let state = readOnly.state
+        let acting = model.readOnlyActing.contains(paneId)
+        let cardRadius: CGFloat = look.isClassic ? Look.cardRadius : 0
+        let btnRadius: CGFloat = look.isClassic ? Look.controlRadius : 0
+        VStack(alignment: .leading, spacing: 6) {
+            if let error = record.error {
+                DockErrorBanner(message: error, onDismiss: { record.dismissError() })
+            }
+            if !record.runningSubagents.isEmpty {
+                SubagentRunningBar(subagents: record.runningSubagents) { id in
+                    record.openRunningSubagent(id)
+                }
+            }
+            HStack(spacing: 10) {
+                if state.isAvailable {
+                    StatusMark(level: .ok)
+                } else if look.isClassic {
+                    PulsingDot(color: NSColor(Color.waiting), lineWidth: 1.1, pulsing: onScreen && !reduceMotion,
+                               paletteVersion: PaletteColorTokens.shared.version)
+                        .frame(width: 7, height: 7)
+                } else {
+                    StatusMark(level: .warning)
+                }
+                Text(state.statusText)
+                    .font(look.isClassic ? .system(size: 12.5, weight: state.isAvailable ? .medium : .regular) : .system(size: 12, design: .monospaced))
+                    .foregroundStyle(state.isAvailable ? Look.ink : Look.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                if acting {
+                    HStack(spacing: 6) {
+                        BrailleSpinner(size: 12).foregroundStyle(Look.ink2)
+                        Text("Opening…").mono(Look.size(11.5, look)).foregroundStyle(Look.faint)
+                    }
+                } else {
+                    if state.canFork {
+                        Button { model.forkReadOnly(pane: paneId) } label: {
+                            Text(look.isClassic ? "Fork" : "[ Fork ]")
+                                .font(look.isClassic ? .system(size: 12, weight: .medium) : .system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(state.isAvailable ? Look.ink2 : Look.ink)
+                                .padding(.horizontal, look.isClassic ? 11 : 6)
+                                .padding(.vertical, look.isClassic ? 5 : 4)
+                                .background(RoundedRectangle(cornerRadius: btnRadius, style: .continuous).fill(look.isClassic && !state.isAvailable ? Look.raised : Color.clear))
+                                .overlay(RoundedRectangle(cornerRadius: btnRadius, style: .continuous).strokeBorder(look.isClassic ? Look.line : Color.clear, lineWidth: 1))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.opening != nil)
+                    }
+                    if state.canTakeOver {
+                        Button { model.takeOverReadOnly(pane: paneId) } label: {
+                            Text(look.isClassic ? state.takeOverLabel : "[ \(state.takeOverLabel) ]")
+                                .font(look.isClassic ? .system(size: 12, weight: .semibold) : .system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(state.isAvailable ? (look.isClassic ? Color.white : Look.ground) : Look.ink)
+                                .padding(.horizontal, look.isClassic ? 12 : 7)
+                                .padding(.vertical, look.isClassic ? 5 : 4)
+                                .background(RoundedRectangle(cornerRadius: btnRadius, style: .continuous)
+                                    .fill(state.isAvailable ? (look.isClassic ? Color.signal : Look.ink) : (look.isClassic ? Look.raised : Color.clear)))
+                                .overlay(RoundedRectangle(cornerRadius: btnRadius, style: .continuous)
+                                    .strokeBorder(!state.isAvailable && look.isClassic ? Look.line : Color.clear, lineWidth: 1))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.opening != nil)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .grounded(Look.panel, radius: cardRadius)
+            .framed(Look.line, radius: cardRadius)
+            .lifted()
+            .shadow(color: .black.opacity(look.isClassic ? 0.05 : 0), radius: 3, y: 1)
+        }
+        .frame(maxWidth: TerminalRecordPane.column, alignment: .leading)
+        .padding(.horizontal, 24).padding(.top, RecordDock.fade - 8).padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
+        .background {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [Look.ground.opacity(0), Look.ground], startPoint: .top, endPoint: .bottom).frame(height: RecordDock.fade)
+                Look.ground
+            }
+        }
+        .contextMenu {
+            Button(record.verbose ? "Transcript: Normal" : "Transcript: Verbose") { record.verbose.toggle() }
+            if record.hasSession, record.agent == "claude-code" || record.agent == "codex" { Button("Changes of the Last Turn", action: lastTurnChanges) }
+            Button(sideShown ? "Hide Side Pane" : "Show Side Pane") { sideShown.toggle() }
+        }
+    }
+}
+
 private struct RecordDock: View {
     let state: TerminalPaneState
     let model: TerminalsModel
@@ -935,6 +1104,10 @@ private struct RecordDock: View {
         }
         .onChange(of: record.draft) { record.keepDraftFiles() }
         .contextMenu {
+            if let info, model.canHandOffToChatGPT(info) {
+                Button("Hand off to ChatGPT") { model.handOffToChatGPT(info) }
+                Divider()
+            }
             Button(record.verbose ? "Transcript: Normal" : "Transcript: Verbose") { record.verbose.toggle() }
             if record.hasSession, record.agent == "claude-code" || record.agent == "codex" { Button("Changes of the Last Turn", action: lastTurnChanges) }
             Button(sideShown ? "Hide Side Pane" : "Show Side Pane") { sideShown.toggle() }

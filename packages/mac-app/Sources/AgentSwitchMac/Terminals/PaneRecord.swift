@@ -147,6 +147,14 @@ final class PaneRecord {
     private(set) var stagedSubagentRecords: [String: SubagentRecordResponse] = [:]
     #endif
 
+    /// The pane is viewing an externally-occupied session in read-only live mode (`#6312`).
+    private(set) var readOnly = false
+    /// Last ETag returned by `GET /sessions/:harness/:id/record` for 304 conditional polling (`#6312`).
+    @ObservationIgnored private var recordVersion: String?
+    /// Monotonic generation guarding read-only ETag refreshes against session/pane switches.
+    @ObservationIgnored private var readOnlyGen = 0
+
+    var isStaged: Bool { staged }
     var hasSession: Bool { session != nil }
     var sessionId: String? { session }
     var agent: String { harness }
@@ -262,10 +270,49 @@ final class PaneRecord {
         if case .begin(let harness, let id) = step { begin(harness: harness, session: id) }
     }
 
+    /// Follows an externally-occupied session in read-only live record mode (no PTY stream; polled while visible, `#6312`).
+    func followReadOnly(harness: String, session id: String, client: @escaping () -> DaemonClient) {
+        if staged { return }
+        self.client = client
+        if readOnly, terminal == nil, self.harness == harness, self.session == id { return }
+        stop()
+        readOnly = true
+        begin(harness: harness, session: id)
+    }
+
+    /// Conditional ETag refresh (`304 Not Modified` is a no-op) used by read-only live polling (`#6312`).
+    func refreshReadOnlyIfChanged() async {
+        guard !staged, readOnly, let id = session else { return }
+        let gen = readOnlyGen
+        let harness = harness
+        let version = recordVersion
+        let fetchClient = client
+        do {
+            let answer = try await fetchClient().sessionRecord(harness: harness, id: id, unless: version)
+            guard !Task.isCancelled, gen == readOnlyGen, readOnly, id == session else { return }
+            if let answer {
+                recordVersion = answer.version
+                take(answer.value)
+            } else if !loaded {
+                loaded = true
+            }
+        } catch {
+            guard !Task.isCancelled, gen == readOnlyGen, readOnly, id == session else { return }
+            if !loaded { loaded = true }
+        }
+    }
+
+    /// Sets or clears a transient error banner above the dock.
+    func setError(_ message: String?) {
+        error = message
+    }
+
     /// The record of `session` from its start: what was shown of another is gone.
     private func begin(harness: String, session id: String?) {
         self.harness = harness
         session = id
+        recordVersion = nil
+        readOnlyGen += 1
         items = []; plan = []; usage = nil; mode = nil; more = false; cursor = 0; error = nil; effortAsked = nil; start = nil
         openFiles = []; diffs = [:]
         fetchedSubagents = []; openSubagentId = nil; openSubagentScope = .running(pinnedIds: []); subagentsVersion = nil; subagentsFetchGen += 1
@@ -285,6 +332,9 @@ final class PaneRecord {
         subagentsTask = nil
         subagentsFetchGen += 1
         subagentsVersion = nil
+        recordVersion = nil
+        readOnlyGen += 1
+        readOnly = false
         reads.restart()
         terminal = nil
         session = nil
@@ -921,6 +971,7 @@ final class PaneRecord {
         following?.cancel()
         following = nil
         staged = true
+        readOnly = false
         self.terminal = terminal.id
         harness = terminal.harness
         session = terminal.agentSessionId ?? "preview"
@@ -935,6 +986,29 @@ final class PaneRecord {
         self.sent = sent
         self.choices = choices
         more = true
+        loaded = true
+    }
+
+    /// The design preview's: a read-only externally-occupied session record (`#6312`).
+    func stageReadOnly(session: SessionSummary, items: [RecordItem], plan: [PlanEntry] = [], usage: RecordUsage? = nil) {
+        following?.cancel()
+        following = nil
+        staged = true
+        readOnly = true
+        self.terminal = nil
+        harness = session.harness
+        self.session = session.sessionId
+        self.items = items
+        self.plan = plan
+        self.usage = usage
+        self.mode = session.mode
+        activity = nil
+        activitySince = nil
+        progress = nil
+        retry = nil
+        sent = []
+        choices = nil
+        more = false
         loaded = true
     }
 

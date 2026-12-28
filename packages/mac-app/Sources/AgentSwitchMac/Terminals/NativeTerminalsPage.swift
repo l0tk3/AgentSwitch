@@ -192,14 +192,22 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
         }
         let terminal = model.current
         let session = model.focused?.session
-        let name = terminal.map { TerminalWindowText.folder($0.workdir) } ?? ""
-        let git = terminal.flatMap { model.gits[$0.workdir] }.map(TerminalWindowText.git) ?? ""
-        let help = terminal.map { [$0.name, DisplayPath.short($0.workdir, home: NSHomeDirectory())].filter { !$0.isEmpty }.joined(separator: " · ") } ?? ""
+        let readOnly = terminal == nil && !model.creating ? model.focused?.readOnly : nil
+        let folderPath = terminal?.workdir ?? readOnly?.summary.cwd
+        let name = folderPath.map { TerminalWindowText.folder($0) } ?? ""
+        let git = folderPath.flatMap { model.gits[$0] }.map(TerminalWindowText.git) ?? ""
+        let help: String = if let terminal {
+            [terminal.name, DisplayPath.short(terminal.workdir, home: NSHomeDirectory())].filter { !$0.isEmpty }.joined(separator: " · ")
+        } else if let readOnly {
+            [readOnly.summary.title.isEmpty ? "(Untitled)" : readOnly.summary.title,
+             DisplayPath.short(readOnly.summary.cwd, home: NSHomeDirectory()),
+             "Read-only"].filter { !$0.isEmpty }.joined(separator: " · ")
+        } else { "" }
         if head.name != name { head.name = name }
         if head.git != git { head.git = git }
         if head.help != help { head.help = help }
         if head.status != terminal?.status { head.status = terminal?.status }
-        if head.folder != terminal?.workdir { head.folder = terminal?.workdir }
+        if head.folder != folderPath { head.folder = folderPath }
         let mark = TerminalListText.mark(model.terminals)
         let state = PixelArt.MarkState(page: mark.state)
         if head.mark != state { head.mark = state }
@@ -215,7 +223,15 @@ final class NativeTerminalsPage: NSObject, TerminalsPage {
         if head.context != context { head.context = context }
         let width = model.sideClosed ? 0 : model.sideWidth + 1
         if head.sideWidth != width { head.sideWidth = width }
-        let next = model.creating || terminal == nil ? "New Terminal" : TerminalWindowText.title(folder: name, name: terminal?.name ?? "")
+        let next: String = if model.creating {
+            "New Terminal"
+        } else if let terminal {
+            TerminalWindowText.title(folder: name, name: terminal.name)
+        } else if let readOnly {
+            TerminalWindowText.title(folder: name, name: readOnly.summary.title.isEmpty ? "Read-only" : readOnly.summary.title)
+        } else {
+            "New Terminal"
+        }
         if title != next {
             title = next
             onTitle()

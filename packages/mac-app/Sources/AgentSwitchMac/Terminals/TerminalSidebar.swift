@@ -729,6 +729,10 @@ private struct TerminalRow: View {
         if TerminalRewind.agents.contains(terminal.harness), terminal.agentSessionId != nil, terminal.status != "exited" {
             Button("Rewind…") { model.startRewind(terminal) }
         }
+        if model.canHandOffToChatGPT(terminal) {
+            Button("Hand off to ChatGPT") { model.handOffToChatGPT(terminal) }
+                .disabled(model.handingOff.contains(terminal.id))
+        }
         Button("Show in Files") { model.files?.show(folder: terminal.workdir) }
         // What was attached to it, in the system's temporary folder (user #1015).
         if model.files?.local == true, let folder = TerminalAttachments.existing(of: terminal.id) {
@@ -804,9 +808,10 @@ private struct SessionRow: View {
     private var resumable: Bool { TerminalListText.resumable.contains(session.harness) }
     private var opening: Bool { model.opening == session.sessionId }
     private var picked: Bool { model.selecting && model.picked.contains(session.recordID) }
+    private var viewingReadOnly: Bool { !model.creating && model.focused?.readOnly?.summary.recordID == session.recordID }
 
     var body: some View {
-        RowFrame(twig: twig, depth: depth, selected: picked, dimmed: opening) {
+        RowFrame(twig: twig, depth: depth, selected: model.selecting ? picked : viewingReadOnly, dimmed: opening) {
             // While sessions are picked from, the row's mark is its box.
             if model.selecting {
                 if look.isClassic {

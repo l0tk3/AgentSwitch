@@ -89,6 +89,20 @@ final class TerminalsModel {
     var focusPane = 1
     var zoomed = false
     private(set) var panes: [Int: TerminalPaneState] = [:]
+    /// Externally-occupied sessions viewed in read-only live mode, keyed by pane id (`#6312`).
+    var readOnlyPanes: [Int: ReadOnlySession] = [:]
+    /// Panes currently executing `Take Over` or `Fork` from read-only mode (`#6312`).
+    var readOnlyActing: Set<Int> = []
+    /// Per-pane generation guarding async `/elsewhere` poll responses against pane/session switches (`#6312`).
+    @ObservationIgnored var readOnlyPollGen: [Int: Int] = [:]
+    /// Terminals currently executing "Hand off to ChatGPT" (`#6312`).
+    var handingOff: Set<String> = []
+    /// Injectable check for `codex://` handler availability on this Mac (overridden in unit tests, `#6312`).
+    @ObservationIgnored var isCodexAppInstalled: () -> Bool = {
+        NSWorkspace.shared.urlForApplication(toOpen: ChatGPTHandoff.probeURL) != nil
+    }
+    /// Injectable external URL opener for `codex://threads/<id>` (overridden in unit tests, `#6312`).
+    @ObservationIgnored var openExternalURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     /// The panes' area as it was laid out last: whether a pane has room to be split, which pane is next door.
     @ObservationIgnored var area = CGSize(width: 900, height: 600)
     /// A line between panes is being dragged: each pane says its grid.
@@ -333,6 +347,10 @@ final class TerminalsModel {
         searchTask?.cancel()
         noticeTask?.cancel()
         answerSheet(ok: false)
+        readOnlyPanes = [:]
+        readOnlyActing = []
+        readOnlyPollGen = [:]
+        handingOff = []
         for pane in panes.values { pane.stop() }
         panes = [:]
     }
@@ -460,6 +478,11 @@ final class TerminalsModel {
         defaults?.set(focusPane, forKey: Keys.focus)
     }
 
+    /// Matching running terminal for a session strictly by `harness` and `agentSessionId` (`#6315`, excludes forks).
+    func liveTerminal(for session: SessionSummary) -> TerminalInfo? {
+        terminals.first { $0.running && $0.harness == session.harness && $0.agentSessionId == session.sessionId }
+    }
+
     /// Each pane's screen on its terminal, the screens of panes that are gone taken away (their streams end, and with
     /// them their hold on the size).
     func syncPanes() {
@@ -468,9 +491,27 @@ final class TerminalsModel {
         for pane in all {
             let state = panes[pane.id] ?? makePane(pane.id)
             let shown = terminal(pane.term).flatMap { here($0.id) ? $0 : nil }
-            state.show(shown, git: shown.flatMap { gits[$0.workdir] }, simple: simpleMode)
+            if let shown {
+                readOnlyPanes.removeValue(forKey: pane.id)
+                state.show(shown, git: gits[shown.workdir], simple: simpleMode)
+            } else if let ro = readOnlyPanes[pane.id] {
+                if let live = liveTerminal(for: ro.summary), here(live.id) {
+                    readOnlyPanes.removeValue(forKey: pane.id)
+                    readOnlyPollGen[pane.id, default: 0] += 1
+                    let nextLayout = TerminalPanes.show(layout, pane.id, live.id)
+                    if nextLayout != layout { setLayout(nextLayout) }
+                    state.show(live, git: gits[live.workdir], simple: simpleMode)
+                } else {
+                    state.showReadOnly(ro)
+                }
+            } else {
+                state.show(nil, git: nil, simple: simpleMode)
+            }
         }
         for (id, state) in panes where !all.contains(where: { $0.id == id }) {
+            readOnlyPanes.removeValue(forKey: id)
+            readOnlyActing.remove(id)
+            readOnlyPollGen.removeValue(forKey: id)
             state.stop()
             panes[id] = nil
         }
@@ -571,12 +612,12 @@ final class TerminalsModel {
     }
 
     /// The pane in focus shows its terminal's record (its keys are the record's: esc stops the agent, ⌘⇧E goes back).
-    var focusedSimple: Bool { !creating && (focused?.simple ?? false) && focused?.session != nil }
+    var focusedSimple: Bool { !creating && ((focused?.simple == true && focused?.session != nil) || focused?.readOnly != nil) }
 
     /// A pane of the simple view's look — the system's light or dark, where a terminal's pane is its dark block: one
     /// that shows a record (also while the new-terminal panel is over it), and one that waits as the simple view.
     func isLight(pane id: Int) -> Bool {
-        (panes[id]?.simple == true && panes[id]?.session != nil) || simplePanes.contains(id)
+        (panes[id]?.simple == true && panes[id]?.session != nil) || panes[id]?.readOnly != nil || simplePanes.contains(id)
     }
 
     /// The window takes that look with the pane in focus.

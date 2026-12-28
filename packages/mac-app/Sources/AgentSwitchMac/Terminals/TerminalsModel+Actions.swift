@@ -15,8 +15,12 @@ extension TerminalsModel {
         guard here(id) else { return onRaise(id) }
         if let shown = TerminalPanes.paneShowing(layout, id) {
             focusPane = shown.id
+            readOnlyPanes.removeValue(forKey: shown.id)
+            readOnlyPollGen[shown.id, default: 0] += 1
             setLayout(layout)
         } else {
+            readOnlyPanes.removeValue(forKey: focusPane)
+            readOnlyPollGen[focusPane, default: 0] += 1
             setLayout(TerminalPanes.show(layout, focusPane, id))
         }
         creating = false
@@ -69,6 +73,9 @@ extension TerminalsModel {
 
     func closePane(_ id: Int) {
         guard many else { return }
+        readOnlyPanes.removeValue(forKey: id)
+        readOnlyActing.remove(id)
+        readOnlyPollGen.removeValue(forKey: id)
         setLayout(TerminalPanes.close(layout, id))
         focus(pane: focusPane, force: true)
     }
@@ -187,9 +194,9 @@ extension TerminalsModel {
 
     // MARK: a new terminal
 
-    /// One can leave the panel: there is a terminal to go back to.
+    /// One can leave the panel: there is a terminal or read-only session to go back to.
     var canLeaveCreate: Bool {
-        TerminalPanes.pane(layout, focusPane)?.term != nil || paneList.contains { $0.term != nil } || many
+        TerminalPanes.pane(layout, focusPane)?.term != nil || paneList.contains { $0.term != nil } || !readOnlyPanes.isEmpty || many
     }
 
     /// The new-terminal panel in the pane in focus; `folder`: started from a folder's `+`.
@@ -344,19 +351,9 @@ extension TerminalsModel {
                         unfold(terminal.cwd)
                         await refresh()
                         return select(terminal.id)
-                    case .elsewhere(let app, _):
-                        let app = app ?? "其他程序"
-                        if ["agy", "opencode"].contains(session.harness) {
-                            _ = await ask(TerminalSheet(title: "「\(name)」正在 \(app) 中运行",
-                                                        body: "同一会话同时只能由一个程序写入，否则记录会分叉。请先在 \(app) 中退出该会话后再继续。",
-                                                        confirm: "OK", told: true))
-                            return left()
-                        }
-                        let answer = await ask(TerminalSheet(title: "「\(name)」正在 \(app) 中运行",
-                                                             body: "同一会话同时只能由一个程序写入，否则记录会分叉。请先在 \(app) 中退出该会话后再继续，或创建分支：新会话包含全部历史，原会话保持不变。",
-                                                             confirm: "Fork"))
-                        guard answer.ok, body.fork != true else { return left() }
-                        body = body.forking()
+                    case .elsewhere(let app, let pid, let forkable):
+                        openReadOnly(session, app: app, pid: pid, forkable: forkable, profile: profile, in: focusPane)
+                        return
                     case .folderGone(let cwd, let alike, let near):
                         let was = first ?? (cwd, alike, near)
                         first = was
@@ -379,8 +376,229 @@ extension TerminalsModel {
     /// Going on was left or failed: the pane shows what it held, else the first terminal, else the panel.
     private func left() {
         focused?.say(nil)
-        if TerminalPanes.pane(layout, focusPane)?.term != nil || many { return focus(pane: focusPane, force: true) }
+        if TerminalPanes.pane(layout, focusPane)?.term != nil || readOnlyPanes[focusPane] != nil || many { return focus(pane: focusPane, force: true) }
         if let first = order.first(where: here) { select(first) } else { showCreate() }
+    }
+
+    // MARK: read-only live view & external lock release (`#6312`)
+
+    /// Opens an externally-occupied session in Read-Only Live Record View instead of blocking with a modal dialog (`#6312`).
+    func openReadOnly(_ session: SessionSummary, app: String?, pid: Int?, forkable: Bool, profile: String? = nil, in paneId: Int) {
+        let next = ReadOnlySession(
+            summary: session,
+            state: .locked(app: app, pid: pid, forkable: forkable, unsupported: false),
+            profile: profile
+        )
+        if let existing = readOnlyPanes.first(where: { $0.value.summary.recordID == session.recordID })?.key {
+            focusPane = existing
+            readOnlyPanes[existing] = next
+            readOnlyPollGen[existing, default: 0] += 1
+        } else {
+            focusPane = paneId
+            setLayout(TerminalPanes.show(layout, paneId, nil))
+            readOnlyPanes[paneId] = next
+            readOnlyPollGen[paneId, default: 0] += 1
+        }
+        creating = false
+        createError = ""
+        focused?.say(nil)
+        syncPanes()
+    }
+
+    /// Polls `GET /sessions/:harness/:id/elsewhere` for a read-only pane while visible.
+    /// Returns `false` when polling should stop (e.g. older daemon 404, pane switched away, or live terminal adopted).
+    @discardableResult
+    func pollReadOnlyElsewhere(pane id: Int) async -> Bool {
+        guard !stopped, let ro = readOnlyPanes[id] else { return false }
+        let gen = (readOnlyPollGen[id] ?? 0) + 1
+        readOnlyPollGen[id] = gen
+        let c = client()
+        do {
+            let status = try await c.sessionElsewhere(harness: ro.summary.harness, id: ro.summary.sessionId)
+            guard !Task.isCancelled, !stopped, readOnlyPollGen[id] == gen,
+                  let current = readOnlyPanes[id], current.summary.recordID == ro.summary.recordID else { return false }
+            guard let status else {
+                // Older daemon (HTTP 404): gracefully keep read-only viewing with manual Try Take Over / Fork.
+                let degraded = current.state.applying(nil)
+                if degraded != current.state {
+                    readOnlyPanes[id]?.state = degraded
+                    syncPanes()
+                }
+                return false
+            }
+            if let openId = status.openTerminalId {
+                await adoptOpenTerminal(openId, replacingReadOnlyIn: id)
+                return false
+            }
+            let updated = current.state.applying(status)
+            if updated != current.state {
+                readOnlyPanes[id]?.state = updated
+                syncPanes()
+            }
+            return true
+        } catch {
+            // Transient network errors do not show an error banner during background lock polling.
+            return !Task.isCancelled && !stopped && readOnlyPanes[id]?.summary.recordID == ro.summary.recordID
+        }
+    }
+
+    /// Seamlessly replaces a read-only pane with an already-open live AgentSwitch terminal (`openTerminalId`, `#6312`).
+    func adoptOpenTerminal(_ terminalId: String, replacingReadOnlyIn paneId: Int) async {
+        guard !stopped else { return }
+        await refresh()
+        guard !stopped, terminal(terminalId) != nil else { return }
+        readOnlyPanes.removeValue(forKey: paneId)
+        readOnlyPollGen[paneId, default: 0] += 1
+        guard here(terminalId) else {
+            syncPanes()
+            onRaise(terminalId)
+            return
+        }
+        focusPane = paneId
+        if let shown = TerminalPanes.paneShowing(layout, terminalId), shown.id != paneId {
+            focusPane = shown.id
+            setLayout(layout)
+        } else {
+            setLayout(TerminalPanes.show(layout, paneId, terminalId))
+        }
+        creating = false
+        createError = ""
+        syncPanes()
+        defaults?.set(terminalId, forKey: Keys.last)
+        onFocusScreen(focusPane)
+    }
+
+    /// Takes over a read-only session once its external lock is released (or manually retried on older daemons, `#6312`).
+    func takeOverReadOnly(pane id: Int) {
+        resumeReadOnly(pane: id, fork: false)
+    }
+
+    /// Forks a read-only session into a new writable terminal (`#6312`).
+    func forkReadOnly(pane id: Int) {
+        resumeReadOnly(pane: id, fork: true)
+    }
+
+    private func resumeReadOnly(pane id: Int, fork: Bool) {
+        guard !stopped, let ro = readOnlyPanes[id], !readOnlyActing.contains(id), opening == nil else { return }
+        if fork, !ro.state.canFork { return }
+        let session = ro.summary
+        let name = TerminalListText.brief(session.title)
+        let c = client()
+        readOnlyActing.insert(id)
+        opening = session.sessionId
+        panes[id]?.record.setError(nil)
+        Task {
+            defer {
+                readOnlyActing.remove(id)
+                opening = nil
+            }
+            do {
+                let picked = TerminalListText.modes.contains { $0.id == pickedMode } ? pickedMode : nil
+                var body = ResumeTerminalRequest(
+                    harness: session.harness,
+                    cwd: session.cwd,
+                    agentSessionId: session.sessionId,
+                    title: session.title.isEmpty ? nil : session.title,
+                    mode: session.mode ?? picked,
+                    fork: fork ? true : nil,
+                    cols: gridHere?.cols,
+                    rows: gridHere?.rows,
+                    profile: ro.profile,
+                    allowContextTransfer: ro.profile != nil ? true : nil
+                )
+                var first: (cwd: String, alike: [String], near: String?)?
+                while true {
+                    switch try await c.resumeTerminal(body) {
+                    case .started(let terminal):
+                        unfold(terminal.cwd)
+                        readOnlyPanes.removeValue(forKey: id)
+                        readOnlyPollGen[id, default: 0] += 1
+                        await refresh()
+                        guard !stopped else { return }
+                        focusPane = id
+                        setLayout(TerminalPanes.show(layout, id, terminal.id))
+                        syncPanes()
+                        focused?.say("Opening 「\(name)」")
+                        defaults?.set(terminal.id, forKey: Keys.last)
+                        onFocusScreen(focusPane)
+                        return
+                    case .existing(let terminal):
+                        unfold(terminal.cwd)
+                        readOnlyPanes.removeValue(forKey: id)
+                        readOnlyPollGen[id, default: 0] += 1
+                        await refresh()
+                        guard !stopped else { return }
+                        focusPane = id
+                        setLayout(TerminalPanes.show(layout, id, terminal.id))
+                        syncPanes()
+                        defaults?.set(terminal.id, forKey: Keys.last)
+                        onFocusScreen(focusPane)
+                        return
+                    case .elsewhere(let app, let pid, let forkable):
+                        // External app re-acquired the lock during Take Over race: smoothly revert to State A.
+                        if readOnlyPanes[id]?.summary.recordID == session.recordID {
+                            readOnlyPanes[id]?.state = .locked(app: app, pid: pid, forkable: forkable, unsupported: false)
+                            syncPanes()
+                        }
+                        say("Still running in \(app ?? "another app")")
+                        return
+                    case .folderGone(let cwd, let alike, let near):
+                        let was = first ?? (cwd, alike, near)
+                        first = was
+                        let again = cwd != was.cwd
+                        let offers = was.alike + (was.near.map { [$0] } ?? [])
+                        let answer = await ask(TerminalSheet(
+                            title: "「\(name)」的文件夹已不存在",
+                            body: "这段会话原来在 \(TerminalTree.tilde(was.cwd))，该文件夹可能已被移动、改名或删除。\(again ? "所选的 \(TerminalTree.tilde(cwd)) 也不存在。" : "")请选择一个文件夹，会话将在那里继续。",
+                            confirm: "Resume", offers: offers
+                        ), folder: again ? cwd : was.alike.first ?? "")
+                        guard answer.ok, !answer.folder.isEmpty else { return }
+                        body = body.continuing(in: answer.folder)
+                    }
+                }
+            } catch {
+                panes[id]?.record.setError(Self.reason(error))
+            }
+        }
+    }
+
+    // MARK: AS -> ChatGPT handoff (`#6312`, Mac-only)
+
+    /// True only for local Mac, default-profile `codex` terminals with a valid session id and installed `codex://` app.
+    func canHandOffToChatGPT(_ terminal: TerminalInfo) -> Bool {
+        ChatGPTHandoff.isEligible(terminal: terminal, isRemote: client().isRemote, isAppInstalled: isCodexAppInstalled)
+    }
+
+    /// Stops the AgentSwitch Codex terminal (awaiting full lock release via `?wait=1`) and opens it in ChatGPT (`codex://threads/<id>`).
+    func handOffToChatGPT(_ terminal: TerminalInfo) {
+        guard !stopped, canHandOffToChatGPT(terminal), let url = ChatGPTHandoff.url(sessionId: terminal.agentSessionId) else { return }
+        guard !handingOff.contains(terminal.id) else { return }
+        let c = client()
+        Task {
+            if ChatGPTHandoff.needsConfirmation(status: terminal.status) {
+                let answer = await ask(TerminalSheet(
+                    title: "Hand off 「\(terminal.name)」 to ChatGPT?",
+                    body: "This will stop the active turn in AgentSwitch and open the session in ChatGPT.",
+                    confirm: "Hand off"
+                ))
+                guard answer.ok, !stopped else { return onFocusScreen(focusPane) }
+            }
+            handingOff.insert(terminal.id)
+            defer { handingOff.remove(terminal.id) }
+            do {
+                let wait = terminal.status != "exited"
+                try await c.closeTerminal(id: terminal.id, deleteRecord: false, wait: wait)
+            } catch {
+                say("Hand off failed: \(Self.reason(error))")
+                return
+            }
+            await refresh()
+            await refreshSessions()
+            afterRemoval()
+            if !openExternalURL(url) {
+                say("Could not open ChatGPT for this session.")
+            }
+        }
     }
 
     // MARK: restarted on the new version
