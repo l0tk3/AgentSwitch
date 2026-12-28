@@ -121,11 +121,19 @@ computed the final cell. Even inside `updateCursorPosition()`, upstream called `
 
 - `Mac/MacTerminalView.swift` & `iOS/iOSTerminalView.swift`: `showCursor(source:)` and `hideCursor(source:)` now defer
   to `queuePendingDisplay()` instead of synchronously adding or removing `caretView`.
-- `Apple/AppleTerminalView.swift`, `updateCursorPosition()`: detach and return early when `terminal.cursorHidden` is
-  true or the cursor row is outside the visible viewport; when visible, set `caretView.frame.origin`, width, and text
-  before calling `addSubview(caretView)`.
+- `Apple/AppleTerminalView.swift`: extracts `cursorCellFrame()` (handling macOS/iOS coordinates, wide CJK glyphs, and
+  BiDi visual columns independent of `terminal.cursorHidden`); `updateCursorPosition()` updates `caretView.frame`
+  before detaching when `terminal.cursorHidden` is true (so TUI apps such as Claude Code that hide the hardware cursor
+  with `\x1b[?25l` while moving the logical cursor for IME never leave `caretView.frame` stuck at `(0, 0)`, #6285), and
+  when visible sets `caretView.frame` and text before calling `addSubview(caretView)`.
+- `Mac/MacTerminalView.swift`: `updateMarkedTextOverlay()` and `firstRect(forCharacterRange:actualRange:)` use
+  `imeCursorFrame()` — preferring live `cursorCellFrame()?.frame` and clamping the `caretView.frame` fallback within
+  `bounds` when scrolled out of the viewport — so IME marked text and candidate windows stay anchored to the logical
+  cursor cell even when the hardware cursor is hidden or before the coalesced 60fps `updateDisplay()` tick fires.
 - `Tests/AgentSwitchPatchTests/CursorVisibilityTests.swift`: verifies synchronized output (`?2026h/l`), single-feed
-  coalescing, positioning before `addSubview`, and standalone `?25l`/`?25h` scheduling without text updates.
+  coalescing, positioning before `addSubview`, standalone `?25l`/`?25h` scheduling without text updates, hidden-cursor
+  IME `setMarkedText`/`firstRect` positioning (both after `updateDisplay()` and before a pending display flush), and
+  out-of-viewport `yDisp` bounds clamping.
 
 To take a newer SwiftTerm: replace `Sources/SwiftTerm` with its library sources, then apply the changes above again (or
 drop them once upstream draws marked text inline and joins rows more strictly, draws these cells from its colour

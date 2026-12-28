@@ -1705,6 +1705,19 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         updateMarkedTextOverlay()
     }
 
+    /// Cell frame for IME overlay/candidate placement: prefers the live logical cursor cell (even while hidden or
+    /// before a coalesced display tick, `#6285`), falling back to `caretView.frame` clamped within `bounds` when the
+    /// cursor row is scrolled out of the viewport.
+    private func imeCursorFrame() -> NSRect {
+        if let live = cursorCellFrame()?.frame { return live }
+        var fallback = caretView.frame
+        let maxX = max(0, bounds.width - cellDimension.width)
+        let maxY = max(0, bounds.height - cellDimension.height)
+        fallback.origin.x = min(max(0, fallback.origin.x), maxX)
+        fallback.origin.y = min(max(0, fallback.origin.y), maxY)
+        return fallback
+    }
+
     /// AgentSwitch patch (PATCHES.md): an input method's marked text drawn inline on the cell grid at the cursor (a wide
     /// character over two cells, underlined, a thin caret at the input method's insertion point), the block caret hidden
     /// while it composes — as Terminal and iTerm do. Upstream floated a padded text field beside the block caret.
@@ -1740,7 +1753,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
         overlay.baseline = ceil(CTFontGetDescent(fontSet.normal) + CTFontGetLeading(fontSet.normal))
 
         // On the cursor's cell, one row high; pulled left when it would run past the right edge.
-        let caret = caretView.frame
+        let caret = imeCursorFrame()
         var frame = NSRect(x: caret.minX, y: caret.minY, width: overlay.fittingWidth, height: cellDimension.height)
         if frame.maxX > bounds.maxX { frame.origin.x = max(0, bounds.maxX - frame.width) }
         overlay.frame = frame
@@ -2185,8 +2198,8 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     open func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
         actualRange?.pointee = range
         // AgentSwitch patch: the character the input method asks about, inside the marked text where it is drawn (the
-        // candidate window sits under it), else the cursor's cell.
-        var rect = markedTextOverlay?.frame ?? caretView.frame
+        // candidate window sits under it), else the live cursor's cell (even while hidden or before the next display tick, #6285).
+        var rect = markedTextOverlay?.frame ?? imeCursorFrame()
         rect.size = CGSize(width: cellDimension.width, height: cellDimension.height)
         if let marked = markedTextStorage, range.location != NSNotFound, range.location <= marked.length {
             rect.origin.x += CGFloat(MarkedTextView.columns(of: marked.string, before: range.location)) * cellDimension.width

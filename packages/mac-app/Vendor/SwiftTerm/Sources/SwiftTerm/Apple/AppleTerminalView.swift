@@ -2294,28 +2294,20 @@ extension TerminalView {
         }
     }
     
-    func updateCursorPosition()
+    /// Computes the cell frame (in view coordinates) and character under the logical cursor,
+    /// independent of `terminal.cursorHidden`, returning `nil` when the cursor row is outside the
+    /// visible viewport (AgentSwitch PATCHES.md, `#6285`).
+    func cursorCellFrame() -> (frame: CGRect, char: CharData)?
     {
-        guard let caretView else { return }
-        // AgentSwitch (PATCHES.md, cursor visibility deferred to the coalesced display frame):
-        // Detach and return early when the cursor is hidden or scrolled out of view; when visible, apply the
-        // final frame and cell text before adding `caretView` as a subview so it never flashes at a stale origin.
-        if terminal.cursorHidden {
-            if caretView.superview != nil {
-                caretView.removeFromSuperview()
-            }
-            return
-        }
+        guard let terminal else { return nil }
         let buffer = terminal.displayBuffer
         let vy = buffer.yBase + buffer.y
 
-        if vy < buffer.yDisp || vy >= buffer.yDisp + buffer.rows || vy < 0 || vy >= buffer.lines.count {
-            if caretView.superview != nil {
-                caretView.removeFromSuperview()
-            }
-            return
+        guard vy >= buffer.yDisp, vy < buffer.yDisp + buffer.rows, vy >= 0, vy < buffer.lines.count else {
+            return nil
         }
-        let doublePosition = buffer.lines [vy].renderMode == .single ? 1.0 : 2.0
+        let line = buffer.lines [vy]
+        let doublePosition: CGFloat = line.renderMode == .single ? 1.0 : 2.0
         #if os(iOS) || os(visionOS)
         let offset = (cellDimension.height * (CGFloat(buffer.y+(buffer.yBase))))
         let lineOrigin = CGPoint(x: 0, y: offset)
@@ -2323,24 +2315,48 @@ extension TerminalView {
         let offset = (cellDimension.height * (CGFloat(buffer.y-(buffer.yDisp-buffer.yBase)+1)))
         let lineOrigin = CGPoint(x: 0, y: frame.height - offset)
         #endif
-        let charUnderCursor = buffer.lines [vy][buffer.x]
+        let logicalCol = max(0, buffer.x)
+        let charUnderCursor = line [logicalCol]
         // Span the caret across the full character so a block cursor covers a
         // full-width (CJK) glyph instead of only its left half.
         let cursorColumnWidth = max(1, Int(charUnderCursor.width))
         // In BiDi rows the caret is drawn at the visual column of the logical
         // cursor position.
-        var caretCol = buffer.x
-        if vy >= 0, vy < buffer.lines.count,
-           let bidiLayout = TerminalBidi.layout(row: vy, buffer: buffer,
+        var caretCol = logicalCol
+        if let bidiLayout = TerminalBidi.layout(row: vy, buffer: buffer,
                                                 cols: terminal.cols, terminal: terminal,
                                                 font: fontSet.normal,
                                                 hostPolicy: bidiHostPolicy),
            caretCol >= 0, caretCol < bidiLayout.logicalToVisualCol.count {
             caretCol = bidiLayout.logicalToVisualCol[caretCol]
         }
-        caretView.frame.origin = CGPoint(x: lineOrigin.x + (cellDimension.width * doublePosition * CGFloat(caretCol)), y: lineOrigin.y)
-        caretView.frame.size.width = cellDimension.width * doublePosition * CGFloat(cursorColumnWidth)
-        caretView.setText (ch: charUnderCursor)
+        let origin = CGPoint(x: lineOrigin.x + (cellDimension.width * doublePosition * CGFloat(caretCol)), y: lineOrigin.y)
+        let size = CGSize(width: cellDimension.width * doublePosition * CGFloat(cursorColumnWidth), height: cellDimension.height)
+        return (CGRect(origin: origin, size: size), charUnderCursor)
+    }
+
+    func updateCursorPosition()
+    {
+        guard let caretView else { return }
+        // AgentSwitch (PATCHES.md, #5358 + #6285):
+        // Keep `caretView.frame` updated to the logical cursor cell even when `terminal.cursorHidden` is true
+        // (TUI apps such as Claude Code hide the hardware cursor via `\x1b[?25l` while positioning the logical
+        // cursor at their input field for IME), while detaching and never calling `addSubview(caretView)` while
+        // hidden or scrolled out of view so it never flashes at a stale origin.
+        guard let cell = cursorCellFrame() else {
+            if caretView.superview != nil {
+                caretView.removeFromSuperview()
+            }
+            return
+        }
+        caretView.frame = cell.frame
+        if terminal.cursorHidden {
+            if caretView.superview != nil {
+                caretView.removeFromSuperview()
+            }
+            return
+        }
+        caretView.setText (ch: cell.char)
         if caretView.superview != self {
             addSubview(caretView)
         }
