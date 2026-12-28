@@ -11,7 +11,7 @@ Native multi-agent workspace for **Claude Code, Codex, OpenCode, pi, Grok, and A
 ## Terminals — Native CLI Management Without Touching Your Setup
 
 - **Real CLIs, persistent PTYs & dual view** — runs each agent's own CLI inside persistent terminals (`pty-hold` survives daemon restarts and updates). Switch freely between the native VT100 terminal (`SwiftTerm`) and **Simple View** (structured conversation timeline, subagent drill-down modal, context / 5h / 7d usage meters, tasks, live browser tab, and per-turn git diffs).
-- **Zero global hooks — your own terminal stays clean** — AgentSwitch never edits your global `~/.claude/settings.json`, `~/.codex/config.toml`, or shell rc files. Hooks and MCP bridges are injected ephemerally per launched terminal only when started from AgentSwitch. Sessions stay in the agents' own native files, so you can drop AgentSwitch and continue in your own CLI anytime. Sessions actively held by external apps (`ChatGPT.app`, `iTerm2`, `VS Code`) open directly in **live read-only view** with automatic lock-release **Take Over**, anytime **Fork**, and one-click **Hand off to ChatGPT** (`codex://threads/<id>`).
+- **Your own terminal stays untouched** — AgentSwitch never edits your shell rc files or global `~/.claude/settings.json`. CLIs that accept per-launch flags receive hooks and MCP bridges ephemerally per terminal (Codex only records a hook trust hash and its own isolated layer); CLIs that require config files (`grok`, `agy`) register dedicated entries gated on AgentSwitch terminal environment variables so they stay silent no-ops outside AgentSwitch. Sessions stay in the agents' own native files, so you can drop AgentSwitch and continue in your own CLI anytime. Sessions actively held by external apps (`ChatGPT.app`, `iTerm2`, `VS Code`) open directly in **live read-only view** with automatic lock-release **Take Over**, anytime **Fork**, and one-click **Hand off to ChatGPT** (`codex://threads/<id>`).
 - **Profile isolation** — run multiple accounts per agent side-by-side with isolated config and session directories, per-profile proxies or Clash exit groups, separate isolated browser profiles, custom API-key providers, live profile switching (`Continue As` with optional context transfer), and per-profile MCP/skill/plugin management.
 - **Real-time redaction gateway (`secret-gate`)** — local MITM gateway intercepts model API traffic in flight before it leaves your machine. User-defined literal words, regular expressions, your OS username, and hostname are replaced with deterministic placeholders and restored transparently in streaming replies. The model provider never sees real secrets, the agent works as usual, your own configs stay untouched, and optional per-terminal Before/After traffic logs can be audited locally.
 
@@ -62,7 +62,7 @@ Native multi-agent workspace for **Claude Code, Codex, OpenCode, pi, Grok, and A
 
 ```
 iPhone · Android ──HTTPS, pinned certificate──▶ ┐
-Mac app ──────────HTTP, 127.0.0.1─────────────▶ agentswitchd ──▶ six native CLIs (no global hooks)
+Mac app ──────────HTTP, 127.0.0.1─────────────▶ agentswitchd ──▶ six native CLIs (no external CLI impact)
 other Macs, Linux nodes ◀──── paired ─────────▶ ┘   ├─ persistent terminals & profile isolation
                                                     ├─ federated Channels, Dispatch & Password Vault
                                                     ├─ secret-gate real-time redaction gateway

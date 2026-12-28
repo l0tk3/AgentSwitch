@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-面向 **Claude Code、Codex、OpenCode、pi、Grok、Antigravity** 六大原生 AI 编程 CLI 的跨端工作台（macOS、iPhone、Android、无头 Linux 服务器）——原生托管终端、零全局 Hook 不干扰外部 CLI、多账号 Profile 隔离、网关实时脱敏、跨节点群聊编排与多机互联。
+面向 **Claude Code、Codex、OpenCode、pi、Grok、Antigravity** 六大原生 AI 编程 CLI 的跨端工作台（macOS、iPhone、Android、无头 Linux 服务器）——原生托管终端、外部终端无感零干扰、多账号 Profile 隔离、网关实时脱敏、跨节点群聊编排与多机互联。
 
 <p align="center">
   <img src="docs/readme/mac-terminals.png" width="100%" alt="AgentSwitch Mac 主窗口：按目录分组管理六大 Agent 会话，简略视图展示子代理、上下文与额度、任务列表、实时浏览器标签和代码改动">
@@ -11,7 +11,7 @@
 ## 终端 —— 原生管理 CLI，零侵入不改你的本机环境
 
 - **原生 CLI 托管与双视图（原始终端 / 简略视图）**：直接运行六大 Agent 自己的原生 CLI，配合 `pty-hold` 持久化 PTY（Daemon 重启/升级不断连）。随时在原生 VT100 终端（`SwiftTerm`）与**简略视图**之间切换，后者以对话流呈现回答、子代理下钻弹窗、上下文与 5h/7d 额度、任务清单、实时浏览器画面与每轮代码 Diff。
-- **外部终端正常使用、零全局 Hook**：AgentSwitch **绝不修改你的全局 `~/.claude/settings.json`、`~/.codex/config.toml` 或 shell 配置**。所有 Hook 与 MCP 桥接仅在 AgentSwitch 拉起的单个终端内按次临时注入；会话文件仍保存在各 Agent 自己的原生目录里，随时退出 AgentSwitch 直接回到自己的命令行继续。正在 `ChatGPT.app`、`iTerm2`、`VS Code` 等外部程序中运行的会话，在 AgentSwitch 中点开即可进入**只读实时观看**，外部放锁后自动亮起一键 **Take Over** 无缝接管，也可随时 **Fork** 分支；本机 Codex 会话还支持一键 **Hand off to ChatGPT**（等待放锁后直达 `codex://threads/<id>`）。
+- **外部终端正常使用、零干扰**：AgentSwitch **绝不修改你的 shell 配置或全局 `~/.claude/settings.json`**。支持单次启动参数的 CLI 按终端临时注入 Hook 与 MCP 桥接（Codex 仅登记 hook 信任哈希与独立配置层）；需配置文件的 CLI（`grok`、`agy`）仅写入带 AgentSwitch 终端环境变量门控的专用条目，在外部终端自动静默空转、零干扰。会话文件仍保存在各 Agent 自己的原生目录里，随时退出 AgentSwitch 直接回到自己的命令行继续。正在 `ChatGPT.app`、`iTerm2`、`VS Code` 等外部程序中运行的会话，在 AgentSwitch 中点开即可进入**只读实时观看**，外部放锁后自动亮起一键 **Take Over** 无缝接管，也可随时 **Fork** 分支；本机 Codex 会话还支持一键 **Hand off to ChatGPT**（等待放锁后直达 `codex://threads/<id>`）。
 - **多账号 Profile 隔离**：同一 Agent 可建多个相互隔离的 Profile——独立配置与会话目录、独立代理或 Clash 节点组、独立浏览器 Profile、自定义 API Key 供应方、在线切换配置（`Continue As` 可选上下文迁移）以及按 Profile 管理 MCP / Skill / Plugin。
 - **网关实时脱敏（`secret-gate`）**：本地 MITM 网关在模型流量离开本机前实时拦截替换——将自定义敏感词、正则表达式、系统用户名和主机名替换为确定性占位符，并在流式回复中透明还原。模型服务商全程看不到真实敏感信息，Agent 正常工作且无需改任何本机配置，支持按终端开关查看脱敏前后（Before / After）审计日志。
 
@@ -62,7 +62,7 @@
 
 ```
 iPhone · Android ──HTTPS, 固定证书────────────▶ ┐
-Mac 应用 ─────────HTTP, 127.0.0.1─────────────▶ agentswitchd ──▶ 六大原生 CLI（零全局 Hook）
+Mac 应用 ─────────HTTP, 127.0.0.1─────────────▶ agentswitchd ──▶ 六大原生 CLI（不干扰外部终端）
 其他 Mac / Linux 节点 ◀──── 双向配对 ─────────▶ ┘   ├─ 持久化终端与多 Profile 隔离
                                                     ├─ 跨节点联邦 Channels、Dispatch 与密码本
                                                     ├─ secret-gate 实时脱敏网关
