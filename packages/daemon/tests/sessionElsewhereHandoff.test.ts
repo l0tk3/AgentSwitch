@@ -103,6 +103,22 @@ describe("external session elsewhere status & handoff lock release (#6312)", () 
       checked: false,
     });
 
+    // 5b) Forking an externally-occupied session (`fork: true` sets `resumedFrom: "sess-1"` without claiming `agentSessionId: "sess-1"`)
+    // MUST NOT mask `sess-1`'s external lock or return the fork terminal as `openTerminalId` (#6315).
+    const forked = await app.request("/terminals/resume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ harness: "codex", cwd, agentSessionId: "sess-1", fork: true }),
+    });
+    expect(forked.status).toBe(201);
+    const afterFork = await app.request("/sessions/codex/sess-1/elsewhere");
+    expect(await afterFork.json()).toEqual({
+      elsewhere: { pid: 63697, app: "ChatGPT" },
+      openTerminalId: null,
+      forkable: true,
+      checked: true,
+    });
+
     // 6) External lock released -> elsewhere becomes null, ready to take over.
     external = null;
     const releasedRes = await app.request("/sessions/codex/sess-1/elsewhere");

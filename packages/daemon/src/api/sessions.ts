@@ -152,7 +152,7 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
     if (!HARNESSES.has(harness)) return c.json({ error: "unknown harness" }, 404);
     if (!SAFE_SESSION_ID.test(id) || id.includes("..")) return c.json({ error: "invalid session id" }, 400);
     const forkable = FORKS.has(harness as SessionHarness);
-    const open = deps.terminals?.host.list().find((t) => t.status !== "exited" && t.harness === harness && (t.agentSessionId === id || t.resumedFrom === id)) ?? null;
+    const open = deps.terminals?.host.list().find((t) => t.status !== "exited" && t.harness === harness && t.agentSessionId === id) ?? null;
     const checked = !UNSEEN.has(harness) && Boolean(deps.terminals?.elsewhere);
     if (open) return c.json({ elsewhere: null, openTerminalId: open.id, forkable, checked });
     const ours = deps.terminals?.host.list().flatMap((x) => (x.pid && x.status !== "exited" ? [x.pid] : [])) ?? [];
