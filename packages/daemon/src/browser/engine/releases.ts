@@ -46,11 +46,12 @@ export function camoufoxSupported(version: string): boolean {
 }
 
 /** The oldest Camoufox/Camoucat build that accepts Playwright 1.65+ `downloadOptions.legacyInterceptor` (daijro/camoucat
- *  commit `5683489`, shipped from `v159.0-beta.45` onward; #6025, #6027). */
-export const MIN_PLAYWRIGHT_165_BUILD = 45;
+ *  commit `5683489` in `browser/additions/juggler/protocol/Protocol.js`, first tagged in `v159.0-beta.51`; `beta.45..50`
+ *  including `v159.0-beta.48` did not include it; #6025, #6027, #6266). */
+export const MIN_PLAYWRIGHT_165_BUILD = 51;
 
 /** Whether a Camoufox/Camoucat build supports Playwright >= 1.65 (`legacyInterceptor`). Builds without a `beta.N` suffix
- *  (future stable tags) or `beta.45+` are supported; older `beta.39..44` builds are not. */
+ *  (future stable tags) or `beta.51+` are supported; older `beta.39..50` builds are not. */
 export function camoufoxSupportsPlaywright165(version: string): boolean {
   const n = build(version);
   return n === null || n >= MIN_PLAYWRIGHT_165_BUILD;

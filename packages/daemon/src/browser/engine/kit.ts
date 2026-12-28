@@ -61,12 +61,12 @@ export type EngineVersionRow = {
   readonly playwright: "current" | "bundled" | string | null;
   /** The size of that playwright-core, when one comes with it. */
   readonly playwrightBytes?: number;
-  /** Why a row cannot be selected yet (e.g. Playwright >= 1.65 requires Camoucat `beta.45+` `legacyInterceptor` support). */
+  /** Why a row cannot be selected yet (e.g. Playwright >= 1.65 requires Camoucat `beta.51+` `legacyInterceptor` support). */
   readonly reason?: string;
 };
 
-/** Playwright 1.65+ sends `legacyInterceptor` in `Browser.setDownloadOptions`, which Camoufox builds older than
- *  `beta.45` reject; `beta.45+` (Camoucat) supports it natively without patching playwright-core (#1368 step 4, #6027). */
+/** Playwright 1.65+ sends `legacyInterceptor` in `Browser.setDownloadOptions`, which Camoufox/Camoucat builds older than
+ *  `beta.51` (including `beta.48`) reject; `beta.51+` supports it natively without patching playwright-core (#1368, #6027, #6266). */
 export const PLAYWRIGHT_WAITING_FOR_CAMOUFOX = "1.65.0";
 export const WAITING_FOR_CAMOUFOX_REASON = "等 Camoufox 支持";
 
@@ -384,7 +384,7 @@ export class EngineKit {
   }
 
   /** Resolves newest compatible Playwright versions from npm for each wanted Firefox major (`any` includes >= 1.65 for
-   *  Camoucat `beta.45+`; `legacy` holds `< 1.65` for older `beta.39..44` builds; #6027). */
+   *  Camoucat `beta.51+`; `legacy` holds `< 1.65` for older `beta.39..50` builds; #6027, #6266). */
   private async resolvePlaywrightPairs(wanted: readonly number[]): Promise<{
     readonly any: Map<number, { readonly version: string; readonly bytes: number }>;
     readonly legacy: Map<number, { readonly version: string; readonly bytes: number }>;
