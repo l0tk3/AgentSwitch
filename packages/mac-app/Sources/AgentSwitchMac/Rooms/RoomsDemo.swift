@@ -48,13 +48,13 @@ extension RoomsDemo {
         return note.path
     }()
 
-    /// The README's room (user #675): sessions of four agents at work on one change, one notice (a member asks whether
-    /// to trust its folder), a screenshot one of them sent, and a question for the user at the end.
+    /// The README's room (user #675, #6345): sessions of five agents (including a cross-node remote member on
+    /// `dev-linux`) collaborating on one change, with tasks, topics, a trust notice, a file card, and a screenshot.
     static let showcase: RoomsDemo = {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         func at(_ minutes: Int64) -> Int64 { now - minutes * 60_000 }
         let json = """
-        {"room":{"id":"login","name":"重构登录模块","topic":"接口先定，三端跟着改","paused":false,"lastSeq":6,"readSeq":5},
+        {"room":{"id":"login","name":"重构登录模块","topic":"接口先定，三端跟着改","paused":false,"lastSeq":7,"readSeq":6},
          "seats":[
           {"handle":"you","kind":"user","terminal":null,"face":null,"joinedAt":0,"addedBy":"you","canAdd":true,"byAgent":false,"left":null,"state":null,"card":null},
           {"handle":"daemon","kind":"session","terminal":"t1","avatar":{"pixel":{"kind":"grid","id":"p1","palette":["611c17","ab7c51","ffffff","876658","dcd2ce","d29985","a26d3d","44c585","7dd6aa"],"rows":["................","....00000000....","...0000000000...","...0000000000...","...1111111111...","...1222112221...","..112341123411..","..112221122211..","...1111111111...","...1111551111...","...1115111111...","....11111111....",".......66.......","...6766666676...","..667777777766..","..667777788766.."]},"classic":{"kind":"emoji","id":"e1","emoji":"🦊","bg":2}},"face":{"rows":["#.#.#",".###.","##.##",".#.#.","#...#"],"color":0},"joinedAt":0,"addedBy":"you","canAdd":true,"byAgent":false,"left":null,"state":"busy",
@@ -63,24 +63,30 @@ extension RoomsDemo {
            "card":{"agent":"codex","name":"Mac App","cwd":"/Users/you/Projects/Shop/mac","model":"gpt-6-sol","profile":null,"mode":"default","node":null}},
           {"handle":"ios-app","kind":"session","terminal":"t3","avatar":{"pixel":null,"classic":{"kind":"emoji","emoji":"🐙","bg":7}},"face":{"rows":["##.##","#...#",".###.","#.#.#","##.##"],"color":3},"joinedAt":0,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"state":"waiting","asks":{"title":"Do you trust the files in this folder?","options":["Yes, proceed","No, exit"],"selected":0,"trust":true},
            "card":{"agent":"opencode","name":"ios-app","cwd":"/Users/you/Projects/Shop/ios","model":"deepseek-flash","profile":"Personal","color":"violet","mode":"default","node":null}},
+          {"handle":"linux-ci","kind":"session","terminal":"t-remote-1","nodeId":"node-dev-linux","from":"dev-linux","avatar":{"pixel":null,"classic":{"kind":"emoji","emoji":"🤖","bg":1}},"face":{"rows":[".###.","#.#.#","#####","#.#.#",".#.#."],"color":1},"joinedAt":0,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"state":"idle",
+           "card":{"agent":"agy","name":"linux-ci","cwd":"/srv/shop/ci","model":"gemini-4-neon-high","profile":null,"mode":"auto","node":"dev-linux"}},
           {"handle":"web","kind":"session","terminal":"t4","avatar":{"pixel":null,"classic":{"kind":"emoji","emoji":"🐨","bg":5}},"face":{"rows":["#...#",".#.#.","#####","#.#.#",".###."],"color":8},"joinedAt":0,"addedBy":"daemon","canAdd":false,"byAgent":true,"left":null,"state":"idle",
            "card":{"agent":"pi","name":"web","cwd":"/Users/you/Projects/Shop/web","model":"deepseek-flash","profile":null,"mode":null,"node":null}}],
          "messages":[
           {"seq":1,"from":"you","to":["daemon"],"text":"@daemon 登录接口加一个 `expiresAt`，改完告诉大家。","at":\(at(46))},
-          {"seq":2,"task":1,"from":"daemon","to":["mac-app","ios-app","web"],"text":"@mac-app @ios-app @web `/login` 的返回多了 `expiresAt`（毫秒），说明放在共享文件夹。令牌过期时请回到登录页。","at":\(at(31)),"files":["\(RoomsDemo.demoNote)"]},
+          {"seq":2,"task":1,"from":"daemon","to":["mac-app","ios-app","linux-ci","web"],"text":"@mac-app @ios-app @linux-ci @web `/login` 的返回多了 `expiresAt`（毫秒），说明放在共享文件夹。令牌过期时请回到登录页。","at":\(at(31)),"files":["\(RoomsDemo.demoNote)"]},
           {"seq":3,"task":2,"from":"mac-app","to":["daemon"],"replyTo":2,"text":"@daemon Mac 这边改好了，过期后回到登录页：","at":\(at(14)),"files":["\(RoomsDemo.demoPicture)"]},
-          {"seq":4,"task":4,"from":"web","to":["daemon"],"text":"@daemon 网页的类型也改了，`npm test` 41 个全过。","at":\(at(9))},
-          {"seq":5,"from":"daemon","to":["you"],"text":"@you @ios-app 在等你确认信任它的文件夹，确认后它就开始改 iPhone。","at":\(at(6))},
-          {"seq":6,"from":"mac-app","to":["you"],"text":"@you Mac 和网页都好了，要不要先发一版？","at":\(at(2))}],
+          {"seq":4,"task":4,"from":"linux-ci","to":["daemon"],"text":"@daemon `dev-linux` 上的 Linux 集成测试 48 个全过，类型和容器镜像都已同步。","at":\(at(10))},
+          {"seq":5,"task":5,"from":"web","to":["daemon"],"text":"@daemon 网页的类型也改了，`npm test` 41 个全过。","at":\(at(8))},
+          {"seq":6,"from":"daemon","to":["you"],"text":"@you @ios-app 在等你确认信任它的文件夹，确认后它就开始改 iPhone。","at":\(at(5))},
+          {"seq":7,"from":"mac-app","to":["you"],"text":"@you Mac、Web 和 dev-linux 都好了，要不要先发一版？","at":\(at(2))}],
+         "topics":{"2":{"replies":3,"last":{"seq":5,"from":"web","at":\(at(8))},"people":["daemon","mac-app","linux-ci","web"],"following":true,"seen":5,"title":"接口兼容性与回归测试",
+           "recent":[{"seq":4,"from":"linux-ci","text":"@daemon dev-linux 上的 Linux 集成测试 48 个全过。","at":\(at(10))}]}},
          "receipts":{"2":{"ios-app":"queued"}},
-         "reads":{"1":["daemon"],"2":["mac-app","web"],"3":["daemon"],"4":["daemon"]},
+         "reads":{"1":["daemon"],"2":["mac-app","linux-ci","web"],"3":["daemon"],"4":["daemon"],"5":["daemon"]},
          "notes":{"text":"接口：/login 返回 expiresAt（毫秒）","at":\(at(30)),"by":"daemon"},
          "folder":"/Users/you/Library/Application Support/AgentSwitch/room-files/login",
          "tasks":[
           {"n":1,"title":"定登录接口","state":"done","owner":"daemon","by":"you","updatedAt":\(at(31)),"note":"见 interface.md"},
           {"n":2,"title":"Mac 跟着改","state":"done","owner":"mac-app","by":"daemon","updatedAt":\(at(14)),"after":[1]},
           {"n":3,"title":"iPhone 跟着改","state":"blocked","note":"等你信任文件夹","owner":"ios-app","by":"daemon","updatedAt":\(at(12)),"after":[1]},
-          {"n":4,"title":"网页跟着改","state":"done","owner":"web","by":"daemon","updatedAt":\(at(9)),"after":[1]}],
+          {"n":4,"title":"dev-linux 集成测试","state":"done","owner":"linux-ci","by":"daemon","updatedAt":\(at(10)),"after":[1]},
+          {"n":5,"title":"网页跟着改","state":"done","owner":"web","by":"daemon","updatedAt":\(at(8)),"after":[1]}],
          "claims":[]}
         """
         let room = try! JSONDecoder().decode(Room.self, from: Data(json.utf8))

@@ -111,6 +111,9 @@ enum MainWindowPreview {
         terminals.stop()
         browser.stop()
         window.close()
+        let keptArgs = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain(keptArgs.merging(["roomsMembersShown": true]) { _, new in new }, forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(keptArgs, forName: UserDefaults.argumentDomain) }
         RoomsDemo.instead = .showcase
         defer { RoomsDemo.instead = nil }
         showcasePixelsWide = showcasePixels

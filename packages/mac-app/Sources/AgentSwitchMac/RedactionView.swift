@@ -378,7 +378,7 @@ enum RedactionDemo {
     static func make() -> Data? {
         func decode<T: Decodable>(_ t: T.Type, _ json: String) -> T? { try? JSONDecoder().decode(t, from: Foundation.Data(json.utf8)) }
         guard let state = decode(RedactionState.self, """
-            {"settings":{"enabled":true,"username":true,"host":false,"log":true,"keepDays":3,"hosts":[]},
+            {"settings":{"enabled":true,"username":true,"host":true,"log":true,"keepDays":3,"hosts":[]},
              "words":[{"id":"a1","value":"sk-live-51Hx••••9fQ","restore":true,"addedAt":0},
                       {"id":"a2","value":"张三丰","replace":"PERSON_A","restore":true,"addedAt":0},
                       {"id":"a3","value":"13800138000","replace":"A","restore":false,"addedAt":0},

@@ -283,10 +283,17 @@ enum DesignPreview {
                     exit(0)
                 }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "showcase" {
+                    let look = InterfaceLook.current.isClassic ? "classic" : "pixel"
                     try await MainWindowPreview.renderShowcase(model: model, into: directory)
                     RedactionDemo.current = RedactionDemo.make()
                     try await renderSettings(.redaction, model: model, appearance: NSAppearance(named: .aqua), height: 880,
-                                             to: directory.appendingPathComponent("showcase-redaction-\(InterfaceLook.current.isClassic ? "classic" : "pixel").png"))
+                                             activeSwitches: true,
+                                             to: directory.appendingPathComponent("showcase-redaction-\(look).png"))
+                    let healthy = try JSONDecoder().decode(ProfileHealth.self, from: Data(#"{"status":"healthy","checkedAt":1794630000000,"message":"Connected","windows":[{"label":"5h","usedPercent":23,"resetsAt":1794640000},{"label":"7d","usedPercent":61,"resetsAt":1794700000}]}"#.utf8))
+                    let health = ["claude-code.default": healthy, "claude-code.abc123def0": healthy, "claude-code.abc123def1": healthy]
+                    try await renderSettings(.agents, place: .agent("claude-code"), health: health, model: model, appearance: NSAppearance(named: .aqua), height: 1050,
+                                             activeSwitches: true,
+                                             to: directory.appendingPathComponent("showcase-profiles-\(look).png"))
                     FileHandle.standardError.write(Data("design preview (the README's windows) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
@@ -585,9 +592,24 @@ enum DesignPreview {
     /// `-designPreviewTall YES`: every page again, 1500 pt high, to see a whole page at once.
     private static var tall: Bool { UserDefaults.standard.bool(forKey: "designPreviewTall") }
 
+    /// Off-screen `NSApp.setActivationPolicy(.prohibited)` leaves AppKit's `NSSwitch` in inactive grey even when ON;
+    /// showcase captures opt into active-accent switch rendering so ON toggles read unambiguously.
+    static var useActiveSwitches = false
+
+    @ViewBuilder static func wrapSettings<V: View>(_ view: V) -> some View {
+        if useActiveSwitches {
+            view.toggleStyle(PreviewActiveSwitchStyle())
+        } else {
+            view
+        }
+    }
+
     /// One page in the settings window.
     static func renderSettings(_ tab: SettingsTab, place: AgentPlace = .list, appearanceSubpage: SettingsNavigation.AppearanceSubpage = .root, deskNode: String? = nil, health: [String: ProfileHealth] = [:], model: AppModel, appearance: NSAppearance?, pressGenerate: Bool = true,
-                               height: CGFloat? = nil, to file: URL) async throws {
+                               height: CGFloat? = nil, activeSwitches: Bool = false, to file: URL) async throws {
+        let prevSwitches = useActiveSwitches
+        useActiveSwitches = activeSwitches
+        defer { useActiveSwitches = prevSwitches }
         let navigation = SettingsNavigation(wizardStore: SetupWizardStore(defaults: nil))
         navigation.tab = tab
         navigation.appearanceSubpage = appearanceSubpage
@@ -596,6 +618,10 @@ enum DesignPreview {
         let window = SettingsWindowController.makeWindow(model: model, navigation: navigation, windowClass: PreviewWindow.self,
                                                          appearance: appearance)
         if let height { window.setContentSize(NSSize(width: SettingsWindowController.contentSize.width, height: height)) }
+        if tab == .agents {
+            await navigation.agents.loadProfiles(model.client(on: navigation.agents.node))
+            await model.bypassAllow.load(navigation.agents.node ?? "", model.client(on: navigation.agents.node))
+        }
         try await settle()
         if !health.isEmpty { navigation.agents.showDemo(health: health); try await settle() }
         if InterfaceLook.current.isClassic { try checkSidebar(window) }
@@ -684,6 +710,27 @@ final class PreviewWindow: NSWindow {
     override var isKeyWindow: Bool { true }
     override var isMainWindow: Bool { true }
     override var canBecomeKey: Bool { true }
+}
+
+private struct PreviewActiveSwitchStyle: ToggleStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 12) {
+            configuration.label
+            Spacer(minLength: 12)
+            ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+                Capsule()
+                    .fill(configuration.isOn ? Color.signal : Look.ink.opacity(0.16))
+                Circle()
+                    .fill(Color.white)
+                    .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
+                    .padding(2)
+            }
+            .frame(width: 30, height: 18)
+            .opacity(enabled ? 1 : 0.4)
+        }
+    }
 }
 
 private struct PreviewError: LocalizedError {

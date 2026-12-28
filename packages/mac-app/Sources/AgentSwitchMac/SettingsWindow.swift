@@ -252,7 +252,12 @@ final class SettingsWindowController {
     /// under a unified toolbar that carries the page title and the page's own actions (SwiftUI bridges both).
     static func makeWindow(model: AppModel, navigation: SettingsNavigation, windowClass: NSWindow.Type = NSWindow.self,
                            appearance: NSAppearance? = nil) -> NSWindow {
-        let root = SettingsView().environment(model).environment(navigation).followsWindow()
+        let base = SettingsView().environment(model).environment(navigation).followsWindow()
+        #if DEBUG
+        let root = DesignPreview.wrapSettings(base)
+        #else
+        let root = base
+        #endif
         let window = windowClass.init(contentRect: NSRect(origin: .zero, size: contentSize),
                                       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                       backing: .buffered, defer: false)

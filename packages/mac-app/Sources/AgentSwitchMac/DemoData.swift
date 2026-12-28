@@ -249,6 +249,13 @@ struct DemoTransport: HTTPTransport {
         // A fresh Mac has no paired phone; its usage has no readings either.
         case ("GET", "/quota"): body = DemoData.quotaJSON(now: now, fresh: !backend.hasPairedDevices)
         case ("GET", "/settings/workdir"): body = backend.workDirJSON
+        case ("GET", "/settings/acp"):
+            body = ["agents": [
+                "claude-code": ["on": false, "ready": true, "needs": NSNull(), "version": "0.14.2"],
+                "codex": ["on": false, "ready": true, "needs": NSNull(), "version": "0.11.0"],
+            ]]
+        case ("GET", "/settings/terminals"):
+            body = ["bypassAllow": true]
         // Settings › General › App Updates: a release downloaded and verified, waiting for the user's go-ahead.
         case ("GET", "/update/release"): body = ["current": "0.9.0", "supported": true, "phase": "ready", "available": "0.9.1", "staged": "0.9.1"] as [String: Any]
         case ("PUT", "/settings/workdir"): (status, body) = backend.saveWorkDir(sent["path"] as? String)
@@ -306,9 +313,13 @@ extension DemoData {
         func relay(_ id: String, _ api: [String: Any]) -> [String: Any] { ["id": id, "name": "Relay", "kind": "api", "createdAt": 0, "color": "violet", "api": api] }
         let claude: [[String: Any]] = [
             ["id": "default", "name": "Default", "kind": "subscription", "createdAt": 0, "account": "me@example.com"],
-            ["id": "abc123def0", "name": "work", "kind": "subscription", "createdAt": 0, "color": "violet", "isolated": true, "account": "work@example.com"],
-            ["id": "abc123def1", "name": "lab", "kind": "subscription", "createdAt": 0, "color": "mint", "isolated": true],
-            ["id": "abc123def2", "name": "relay", "kind": "api", "createdAt": 0, "color": "sand", "api": ["baseUrl": "https://relay.example.com", "model": "model-a"]],
+            ["id": "abc123def0", "name": "work", "kind": "subscription", "createdAt": 0, "color": "violet", "isolated": true, "account": "work@example.com",
+             "proxy": ["server": "http://proxy.example.com:8080", "username": "work", "sealed": true],
+             "exit": ["ip": "203.0.113.9", "place": "Tokyo"], "sessionKey": true, "telemetry": false],
+            ["id": "abc123def1", "name": "lab", "kind": "subscription", "createdAt": 0, "color": "mint", "isolated": true, "account": "lab@example.com",
+             "proxy": ["server": "socks5://eu-proxy.example.com:1080", "sealed": false],
+             "exit": ["ip": "198.51.100.24", "place": "Frankfurt"]],
+            ["id": "abc123def2", "name": "relay", "kind": "api", "createdAt": 0, "color": "sand", "api": ["baseUrl": "https://relay.example.com", "model": "claude-opus-5-5"]],
         ]
         let codex: [[String: Any]] = [
             ["id": "default", "name": "Default", "kind": "subscription", "createdAt": 0, "account": "me@example.com"],

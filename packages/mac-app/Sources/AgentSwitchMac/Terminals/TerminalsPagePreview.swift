@@ -418,12 +418,13 @@ enum TerminalsPagePreview {
             TerminalInfo(id: "t5", harness: "codex", cwd: project, model: "gpt-6-sol", mode: "manual", name: "查一处越界读", status: "idle", createdAt: 40, effort: "high", sets: true, daybreak: true),
             TerminalInfo(id: "t6", harness: "claude-code", cwd: project, model: "claude-opus-5-5", mode: "auto", name: "看一遍改动", status: "idle", createdAt: 50).under(profile: "side", color: .sand),
             TerminalInfo(id: "t7", harness: "pi", cwd: "\(home)/Projects/demo-app", model: "local-model", name: "接着做导出", status: "idle", createdAt: 60),
+            TerminalInfo(id: "t8", harness: "agy", cwd: project, model: "gemini-4-neon-high", mode: "auto", name: "核对跨节点协议", status: "idle", createdAt: 70),
         ]
         let sessions = [
             session("s1", project, "完成未完成的部分 gate-next", ago: 0, active: true), session("s2", project, "简单看一下项目内容", "codex", ago: 13),
-            session("s3", project, "discovery.ts 职责一句话", "opencode", ago: 300), session("s4", project, "登录超时排查", ago: 400), session("s5", project, "给健康检查加缓存", ago: 500),
+            session("s3", project, "discovery.ts 职责一句话", "opencode", ago: 300), session("s4", project, "登录超时排查", "agy", ago: 400), session("s5", project, "给健康检查加缓存", "grok", ago: 500),
             session("s6", "\(project)/packages/secret-gate", "Retrieving 6-digit one-time codes", "opencode", ago: 380),
-            session("s7", "\(home)/Projects/demo-app", "给首页加暗色模式", ago: 150),
+            session("s7", "\(home)/Projects/demo-app", "给首页加暗色模式", "grok", ago: 150),
             session("s8", "\(home)/Projects/notes", "整理周报模板", ago: 1),
             // One Codex session id with three records (the service lists each): three rows.
             session("c1", "\(home)/Projects/notes", "润色 README 的英文", "codex", ago: 500),
@@ -445,8 +446,7 @@ enum TerminalsPagePreview {
         // Antigravity's: a model once, by the variant its list names first, with its levels.
         models["agy"] = [TerminalModelOption(id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen", efforts: grok), TerminalModelOption(id: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash", efforts: ["low", "medium", "high"]),
                          TerminalModelOption(id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6 (Thinking)", efforts: [])]
-        // pi is the one that is not installed here: its tile says so.
-        model.stage(terminals: terminals, sessions: sessions, gits: gits, agents: ["claude-code", "codex", "opencode", "grok", "agy"], models: models, efforts: ["claude-code": five, "grok": grok, "agy": grok])
+        model.stage(terminals: terminals, sessions: sessions, gits: gits, agents: ["claude-code", "codex", "opencode", "pi", "grok", "agy"], models: models, efforts: ["claude-code": five, "grok": grok, "agy": grok])
         model.area = CGSize(width: size.width - 291, height: size.height)
         return model
     }
