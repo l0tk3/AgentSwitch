@@ -611,7 +611,8 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
   for (const r of rows) {
     const id = str(r.conversation_id);
     const parentId = str(r.parent_conversation_id);
-    const path = agyReadableTranscript(agyTranscript(home, id));
+    const compactPath = agyTranscript(home, id);
+    const path = agyReadableTranscript(compactPath);
     const hasTranscript = existsSync(path);
     const dbPath = join(home, "conversations", `${id}.db`);
     const hasDb = existsSync(dbPath);
@@ -624,54 +625,68 @@ export function agySubagents(home: string, rootId: string, cwd: string, now: num
       try { const st = statSync(dbPath); stMtime = st.mtimeMs; stBorn = st.birthtimeMs || st.ctimeMs; } catch { /* gone */ }
     }
     const head = hasTranscript ? headLines(path).map(obj) : [];
-    const tail = hasTranscript ? tailLines(path).map(obj) : [];
-    const last = [...tail].reverse();
-
-    const firstPrompt = agyFirstTask(head);
-    const model = last.map((l) => str(l.model)).find(Boolean);
-    let steps = 0;
-    for (const l of tail) {
-      if (l.type === "PLANNER_RESPONSE" && Array.isArray(l.tool_calls)) steps += l.tool_calls.length;
-    }
-
-    let summary = "";
-    let status: SubagentStatus = "done";
-    let finished = false;
-    let activity: SubagentActivity | null = null;
-    for (const l of last) {
-      const t = str(l.type);
-      // A newer turn's prompt arrived after an earlier reply: never fall through to a prior turn's PLANNER_RESPONSE (#5928).
-      if (t === "USER_INPUT") break;
-      if (t === "ERROR_MESSAGE" || (l.status === "ERROR" && str(l.error).trim())) {
-        status = "error";
-        finished = true;
-        summary = str(l.error).trim() || str(l.content).trim();
-        break;
+    const fullTail = hasTranscript ? tailLines(path).map(obj) : [];
+    const scanTail = (lines: readonly Json[]) => {
+      const last = [...lines].reverse();
+      const model = last.map((l) => str(l.model)).find(Boolean);
+      let steps = 0;
+      for (const l of lines) {
+        if (l.type === "PLANNER_RESPONSE" && Array.isArray(l.tool_calls)) steps += l.tool_calls.length;
       }
-      if (t === "PLANNER_RESPONSE") {
-        const calls = Array.isArray(l.tool_calls) ? l.tool_calls.map(obj) : [];
-        const reply = str(l.content).trim();
-        if (calls.length) {
-          const c = calls[calls.length - 1]!;
-          const tool = str(c.name) || "tool";
-          const args = obj(c.args);
-          const target = argStr(args.CommandLine) || argStr(args.Path) || argStr(args.AbsolutePath) || argStr(args.Query) || argStr(args.toolSummary);
-          activity = { tool, target: oneLine(target, 120) };
-          summary = reply || [tool, activity.target].filter(Boolean).join(" ");
-        } else if (reply) {
+      let summary = "";
+      let status: SubagentStatus = "done";
+      let finished = false;
+      let activity: SubagentActivity | null = null;
+      let sawTurn = false;
+      for (const l of last) {
+        const t = str(l.type);
+        // A newer turn's prompt arrived after an earlier reply: never fall through to a prior turn's PLANNER_RESPONSE (#5928).
+        if (t === "USER_INPUT") { sawTurn = true; break; }
+        if (t === "ERROR_MESSAGE" || (l.status === "ERROR" && str(l.error).trim())) {
+          sawTurn = true;
+          status = "error";
           finished = true;
-          summary = reply;
+          summary = str(l.error).trim() || str(l.content).trim();
+          break;
         }
-        break;
+        if (t === "PLANNER_RESPONSE") {
+          sawTurn = true;
+          const calls = Array.isArray(l.tool_calls) ? l.tool_calls.map(obj) : [];
+          const reply = str(l.content).trim();
+          if (calls.length) {
+            const c = calls[calls.length - 1]!;
+            const tool = str(c.name) || "tool";
+            const args = obj(c.args);
+            const target = argStr(args.CommandLine) || argStr(args.Path) || argStr(args.AbsolutePath) || argStr(args.Query) || argStr(args.toolSummary);
+            activity = { tool, target: oneLine(target, 120) };
+            summary = reply || [tool, activity.target].filter(Boolean).join(" ");
+          } else if (reply) {
+            finished = true;
+            summary = reply;
+          }
+          break;
+        }
+        if (t === "GENERIC" && str(l.source) !== "SYSTEM") {
+          // Tool finished, planner is still thinking next step.
+          continue;
+        }
       }
-      if (t === "GENERIC" && str(l.source) !== "SYSTEM") {
-        // Tool finished, planner is still thinking next step.
-        continue;
-      }
-    }
+      const tailTime = last.map((l) => time(l.created_at)).find((t) => t > 0) || 0;
+      return { model, steps, summary, status, finished, activity, sawTurn, tailTime };
+    };
+
+    const primary = scanTail(fullTail);
+    const fallback = hasTranscript && path !== compactPath && (!primary.sawTurn || !primary.model) && existsSync(compactPath)
+      ? scanTail(tailLines(compactPath).map(obj))
+      : null;
+    const state = !primary.sawTurn && fallback ? fallback : primary;
+    const model = state.model || fallback?.model;
+    const steps = Math.max(state.steps, fallback?.steps ?? 0);
+    const { summary, status, finished, activity } = state;
+    const firstPrompt = agyFirstTask(head);
 
     const dbTime = agyTime(r.last_modified_time);
-    const tailTime = last.map((l) => time(l.created_at)).find((t) => t > 0) || 0;
+    const tailTime = Math.max(primary.tailTime, fallback?.tailTime ?? 0);
     const updatedAt = Math.round(Math.max(dbTime, stMtime, tailTime));
     const rawStarted = Math.round(head.map((l) => time(l.created_at)).find((t) => t > 0) || stBorn || updatedAt);
     const startedAt = rawStarted > 0 && updatedAt > 0 ? Math.min(rawStarted, updatedAt) : rawStarted || updatedAt;

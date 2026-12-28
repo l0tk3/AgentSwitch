@@ -5,8 +5,11 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { agyDelete, agyFacts, agyFolder, agyFullTranscript, agyMessages, agyPrompt, agyReadableTranscript, agySaid, agySessions, agyTime, agyTouched, agyTranscript } from "../src/sessions/agy.js";
 import { SessionMonitor } from "../src/sessions/monitor.js";
-import { readRecord, readStep, recordFromMessages } from "../src/sessions/record.js";
+import { fileRev, readRecord, readStep, recordFromMessages } from "../src/sessions/record.js";
+import { SessionSearch } from "../src/sessions/search.js";
 import { agySubagents } from "../src/sessions/subagents.js";
+import { watchRecord } from "../src/api/terminals.js";
+import type { TerminalHost } from "../src/terminals/host.js";
 
 /** A home as Antigravity CLI 1.5.17 leaves it: the index, a conversation's own file, its transcript. */
 function home(): string {
@@ -164,5 +167,87 @@ describe("Antigravity CLI conversations", () => {
     const subs = agySubagents(dir, A, "/w/a", Date.now());
     expect(subs).toHaveLength(1);
     expect(subs[0]?.path).toBe(childFull);
+  });
+
+  it("handles search/watchRecord hot-upgrade and >512KB trailing GENERIC fallback cleanly (#6290, #6294)", async () => {
+    const dir = home();
+    const compactPath = agyTranscript(dir, A);
+    const fullPath = agyFullTranscript(dir, A);
+    const compactReply = "前文\n<truncated 4015 bytes>\n后文";
+    const fullReply = "前文\n隐藏在中间的唯一关键词XYZZY\n后文";
+
+    conversation(dir, A, {
+      title: "Hot Upgrade",
+      cwd: "/w/a",
+      at: "2026-12-28 07:20:00+00:00",
+      lines: [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: "2026-12-28T07:19:00Z", content: "<USER_REQUEST>找一下</USER_REQUEST>" },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:20:00Z", model: "gemini-4-neon-high", content: compactReply, truncated_fields: ["content"] },
+      ],
+    });
+
+    const mon = new SessionMonitor({ agyHome: dir, claudeProjects: join(dir, "no-claude"), codexSessions: join(dir, "no-codex"), opencodeDb: join(dir, "no-opencode.db"), excluded: [] });
+    const search = new SessionSearch(mon);
+
+    // 1) Search caches compact transcript.jsonl first (sees `<truncated`, misses middle keyword).
+    expect((await search.search("truncated")).map((h) => h.id)).toEqual([A]);
+    expect(await search.search("XYZZY")).toEqual([]);
+
+    // 2) watchRecord starts watching compact transcript.jsonl.
+    const fakeHost = {
+      get: (id: string) => (id === "t1" ? { id: "t1", harness: "agy", agentSessionId: A } : undefined),
+      recordFileOf: () => null,
+    } as unknown as TerminalHost;
+    const revs: string[] = [];
+    const stop = watchRecord(fakeHost, mon, "t1", (rev) => { revs.push(rev); }, 20);
+    try {
+      expect(revs).toEqual([fileRev(compactPath).rev]);
+
+      // Write transcript_full.jsonl AFTER search & watchRecord already cached compactPath.
+      writeFileSync(fullPath, [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: "2026-12-28T07:19:00Z", content: "<USER_REQUEST>找一下</USER_REQUEST>" },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:20:00Z", model: "gemini-4-neon-high", content: fullReply },
+      ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+      // Search must re-read fullPath from offset 0 (no stale `<truncated`, finds XYZZY cleanly).
+      expect((await search.search("XYZZY")).map((h) => h.id)).toEqual([A]);
+      expect(await search.search("truncated")).toEqual([]);
+
+      // watchRecord must upgrade to fullPath and emit its rev.
+      await new Promise((r) => setTimeout(r, 80));
+      expect(revs[revs.length - 1]).toBe(fileRev(fullPath).rev);
+    } finally {
+      stop();
+    }
+
+    // 3) >512KB trailing GENERIC output in transcript_full.jsonl: agyMessages & agySubagents fall back to compact transcript.jsonl.
+    const giantOutput = "X".repeat(600 * 1024);
+    conversation(dir, B, {
+      title: "Giant Tail",
+      cwd: "/w/a",
+      at: "2026-12-28 07:25:00+00:00",
+      parent: A,
+      lines: [
+        { step_index: 0, type: "USER_INPUT", created_at: "2026-12-28T07:24:00Z", content: "<USER_REQUEST>run huge</USER_REQUEST>" },
+        { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:24:30Z", model: "gemini-4-neon-high", content: "已完成核查" },
+        { step_index: 2, type: "GENERIC", source: "MODEL", created_at: "2026-12-28T07:25:00Z", content: "<truncated 600000 bytes>" },
+      ],
+    });
+    const fullB = agyFullTranscript(dir, B);
+    writeFileSync(fullB, [
+      { step_index: 0, type: "USER_INPUT", created_at: "2026-12-28T07:24:00Z", content: "<USER_REQUEST>run huge</USER_REQUEST>" },
+      { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-28T07:24:30Z", model: "gemini-4-neon-high", content: "已完成核查" },
+      { step_index: 2, type: "GENERIC", source: "MODEL", created_at: "2026-12-28T07:25:00Z", content: giantOutput },
+    ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+    const msgsB = agyMessages(dir, B, 10);
+    expect(msgsB.find((m) => m.role === "assistant")?.text).toBe("已完成核查");
+
+    const subs = agySubagents(dir, A, "/w/a", Date.parse("2026-12-28T07:25:05Z"), true);
+    const subB = subs.find((s) => s.info.id === B);
+    expect(subB?.path).toBe(fullB);
+    expect(subB?.info.status).toBe("done");
+    expect(subB?.info.model).toBe("gemini-4-neon-high");
+    expect(subB?.info.summary).toBe("已完成核查");
   });
 });

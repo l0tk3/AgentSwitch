@@ -292,11 +292,9 @@ export function agyMessages(home: string, id: string, limit: number, chars = MES
   return ID.test(id) ? agyMessagesIn(agyTranscript(home, id), limit, chars) : [];
 }
 
-/** The same, from a transcript's own file (upgrading compact `transcript.jsonl` to `transcript_full.jsonl` when present). */
-export function agyMessagesIn(path: string, limit: number, chars = MESSAGE_CHARS): SessionMessage[] {
-  const effective = agyReadableTranscript(path);
+function parseAgyMessages(lines: readonly Json[], chars: number): SessionMessage[] {
   const out: SessionMessage[] = [];
-  for (const line of tailLines(effective).map(obj)) {
+  for (const line of lines) {
     const ts = time(line.created_at), at = typeof line.step_index === "number" ? line.step_index : undefined;
     const where = at === undefined ? {} : { at };
     const user = userText(line);
@@ -313,6 +311,15 @@ export function agyMessagesIn(path: string, limit: number, chars = MESSAGE_CHARS
       out.push({ role: "tool", tool: type.toLowerCase(), text: clipText(str(line.content), chars), ts, ...where });
     }
   }
+  return out;
+}
+
+/** The same, from a transcript's own file (upgrading compact `transcript.jsonl` to `transcript_full.jsonl` when present). */
+export function agyMessagesIn(path: string, limit: number, chars = MESSAGE_CHARS): SessionMessage[] {
+  const effective = agyReadableTranscript(path);
+  let out = parseAgyMessages(tailLines(effective).map(obj), chars);
+  // If a huge trailing GENERIC tool output in `transcript_full.jsonl` pushed messages out of TAIL_BYTES, fall back to compact `transcript.jsonl`.
+  if (!out.length && effective !== path) out = parseAgyMessages(tailLines(path).map(obj), chars);
   return withErrors(out, effective).slice(-limit);
 }
 

@@ -22,8 +22,8 @@ export type SessionHit = {
   readonly excerpt: string;
 };
 
-/** A session's words as far as read: `offset` is where its file was read up to (a whole line). */
-type Words = { offset: number; updatedAt: number; text: string; lower: string };
+/** A session's words as far as read: `offset` is where `source` was read up to (a whole line). */
+type Words = { source: string; offset: number; updatedAt: number; text: string; lower: string };
 
 /** At most this much of a session's words is kept (the latest). */
 const KEEP_CHARS = 1_000_000;
@@ -67,23 +67,24 @@ export class SessionSearch {
     const had = this.words.get(key);
     try {
       if (s.harness === "opencode") {
-        if (had && had.updatedAt === s.updatedAt) return had;
+        if (had && had.source === source && had.updatedAt === s.updatedAt) return had;
         const read = openCodeMessages(source, s.id, 5000);
         if (!read) throw new Error("the database could not be read just now");   // not kept as a session with no words
         const text = keep(read.filter((m) => m.role === "user" || m.role === "assistant").map((m) => m.text).join("\n"));
-        return this.store(key, { offset: 0, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
+        return this.store(key, { source, offset: 0, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
       }
       const size = statSync(source).size;
-      if (had && had.offset === size) return had;
-      // Grown: only what was added. Shorter than read before: rewritten (compacted, restored), read again.
-      const grown = had !== undefined && had.offset < size;
+      const sameSource = had !== undefined && had.source === source;
+      if (sameSource && had.offset === size) return had;
+      // Grown: only what was added. Source changed (e.g. agy compact -> full transcript) or shorter: read afresh.
+      const grown = sameSource && had.offset < size;
       const from = grown ? had.offset : Math.max(0, size - FIRST_READ_BYTES);
       const said = s.harness === "claude-code" ? claudeSaid : s.harness === "pi" ? piSaid : s.harness === "grok" ? grokSaid : s.harness === "agy" ? agySaid : codexSaid;
       const { lines, end } = readLines(source, from, size, !grown && from > 0);
       const added = lines.map((line) => lineSaid(line, s.harness, said)).filter((t): t is string => !!t).join("\n");
       const base = grown ? had.text : "";
       const text = keep(base && added ? `${base}\n${added}` : base || added);
-      return this.store(key, { offset: end, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
+      return this.store(key, { source, offset: end, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
     } catch {
       return had ?? null;
     }

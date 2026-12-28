@@ -236,6 +236,10 @@ export function watchRecord(host: TerminalHost, sessions: SessionMonitor, id: st
         if (!told) { told = true; changed("", session); }
         return;
       }
+    } else if (t.harness === "agy") {
+      // Upgrade cached compact `transcript.jsonl` to `transcript_full.jsonl` once written so SSE rev matches `readRecord` (#6290).
+      const upgraded = sessions.locate(t.harness, session);
+      if (upgraded && upgraded !== path) { path = upgraded; last = null; }
     }
     try { const { rev } = fileRev(path); if (rev !== last) { last = rev; told = true; changed(rev, session); } } catch { path = null; }
   };
