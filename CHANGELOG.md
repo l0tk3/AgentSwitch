@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.7.4
+
+- **Mac 120Hz CPU & Idle Heat Fix**: Moves five continuous main-thread SwiftUI animations (`ClassicWaitingDot`, `ClassicSpinner`, `ShimmerText`, `IslandBars`, and `IndeterminateProgressBar`) to GPU-composited Core Animation `CALayer`s that automatically pause off-screen or under Reduce Motion, wires off-screen pausing into `EffortSlider` and terminal `Shimmer`, and disables intrinsic `sizingOptions` on fixed-frame `PageContainer` hosting views to eliminate 120Hz ProMotion AppKit layout cascades.
+- **Browser Engine Compatibility Gate**: Raises the minimum Camoufox/Camoucat build required for Playwright `1.65+` from `beta.45` to `beta.51` (the first release shipping `legacyInterceptor` / `Browser.setDownloadOptions`), preventing `159.0-beta.48`..`beta.50` from being recommended or downloaded alongside Playwright `1.65.2`.
+
 ## v1.7.3
 
 - **Cross-Node Room Seat Controls & Stage**: Enables live Thinking/Record inspection (with ETag `304`) and Retry, Model & Thinking Effort switching, Mac Open Terminal jump, Continue As profile switching (with atomic cross-room federation rebind and in-place reconcile epoch upgrade), and Mac Stage terminal screen & remote browser tab streaming for cross-node room members across Mac, iOS, and Android.
