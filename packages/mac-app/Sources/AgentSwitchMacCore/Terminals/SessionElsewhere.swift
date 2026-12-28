@@ -67,6 +67,11 @@ public enum ReadOnlyElsewhereState: Equatable, Sendable {
         return false
     }
 
+    public var isUnsupported: Bool {
+        if case .locked(_, _, _, let unsupported) = self { return unsupported }
+        return false
+    }
+
     public var appName: String? {
         if case .locked(let app, _, _, _) = self { return app }
         return nil

@@ -293,6 +293,7 @@ final class PaneRecord {
             if let answer {
                 recordVersion = answer.version
                 take(answer.value)
+                refreshSubagents()
             } else if !loaded {
                 loaded = true
             }

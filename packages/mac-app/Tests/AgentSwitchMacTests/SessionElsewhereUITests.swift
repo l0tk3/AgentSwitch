@@ -161,6 +161,9 @@ final class SessionElsewhereUITests: XCTestCase {
 
         let transport = ScriptedTransport { req in
             let url = req.url!
+            if req.httpMethod == "POST", url.path == "/terminals/resume" {
+                return ScriptedTransport.json(url, status: 409, #"{"error":"会话正在ChatGPT中运行","elsewhere":{"pid":999,"app":"ChatGPT"},"forkable":true}"#)
+            }
             if url.path.hasSuffix("/elsewhere") {
                 if return404.get() { return ScriptedTransport.json(url, status: 404, "Not Found") }
                 return ScriptedTransport.json(url, status: 200, #"{"elsewhere":null,"openTerminalId":"t-open-as","forkable":true,"checked":true}"#)
@@ -183,6 +186,14 @@ final class SessionElsewhereUITests: XCTestCase {
         XCTAssertFalse(keepAfter404, "404 should stop /elsewhere polling")
         XCTAssertEqual(model.readOnlyPanes[1]?.state, .locked(app: "ChatGPT", pid: 100, forkable: true, unsupported: true))
         XCTAssertNil(model.panes[1]?.record.error, "404 must not show an error banner")
+
+        // Regression (`#6331`): clicking `Try Take Over` on an older daemon and hitting 409 must keep `unsupported == true`
+        // so the manual `Try Take Over` button never disappears.
+        model.takeOverReadOnly(pane: 1)
+        await waitUntil { model.readOnlyPanes[1]?.state == .locked(app: "ChatGPT", pid: 999, forkable: true, unsupported: true) && model.readOnlyActing.isEmpty }
+        XCTAssertTrue(model.readOnlyPanes[1]?.state.isUnsupported == true)
+        XCTAssertTrue(model.readOnlyPanes[1]?.state.canTakeOver == true)
+        XCTAssertEqual(model.readOnlyPanes[1]?.state.takeOverLabel, "Try Take Over")
 
         // State C: `openTerminalId != null` automatically switches pane to the live terminal.
         return404.set(false)

@@ -535,9 +535,10 @@ extension TerminalsModel {
                         onFocusScreen(focusPane)
                         return
                     case .elsewhere(let app, let pid, let forkable):
-                        // External app re-acquired the lock during Take Over race: smoothly revert to State A.
-                        if readOnlyPanes[id]?.summary.recordID == session.recordID {
-                            readOnlyPanes[id]?.state = .locked(app: app, pid: pid, forkable: forkable, unsupported: false)
+                        // External app still holds or re-acquired the lock: revert to State A while preserving
+                        // `unsupported` on older daemons where `/elsewhere` 404 stopped lock polling (`#6331`).
+                        if let current = readOnlyPanes[id], current.summary.recordID == session.recordID {
+                            readOnlyPanes[id]?.state = .locked(app: app, pid: pid, forkable: forkable, unsupported: current.state.isUnsupported)
                             syncPanes()
                         }
                         say("Still running in \(app ?? "another app")")
