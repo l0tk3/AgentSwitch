@@ -22,10 +22,7 @@ import kotlinx.serialization.Serializable
 internal class TerminalEnvelope(val terminal: TerminalInfo, val existing: Boolean? = null)
 
 @Serializable
-internal class ElsewhereReply(val elsewhere: Place? = null) {
-    @Serializable
-    class Place(val app: String? = null, val pid: Int? = null)
-}
+internal class ElsewhereReply(val elsewhere: SessionElsewherePlace? = null, val forkable: Boolean? = null)
 
 @Serializable
 internal class GoneReply(val folderGone: String? = null, val alike: List<String>? = null, val near: String? = null)
@@ -154,8 +151,9 @@ suspend fun AgentSwitchAPI.resumeTerminal(body: ResumeTerminalRequest): ResumeOu
     }
     val text = String(reply, Charsets.UTF_8)
     if (response.statusCode == 409) {
-        val place = try { KitJson.decodeFromString(ElsewhereReply.serializer(), text).elsewhere } catch (e: Exception) { null }
-        if (place != null) return ResumeOutcome.Elsewhere(app = place.app, pid = place.pid)
+        val reply409 = try { KitJson.decodeFromString(ElsewhereReply.serializer(), text) } catch (e: Exception) { null }
+        val place = reply409?.elsewhere
+        if (place != null) return ResumeOutcome.Elsewhere(app = place.app, pid = place.pid, forkable = reply409.forkable)
     }
     if (response.statusCode == 422) {
         val gone = try { KitJson.decodeFromString(GoneReply.serializer(), text) } catch (e: Exception) { null }

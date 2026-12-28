@@ -166,4 +166,24 @@ class SessionResumesTest {
             assertNull(phone.resumes.movedFolder)
         }
     }
+
+    @Test
+    fun elsewhereCarriesAppFallbackAndForkable() = run {
+        val chatgpt = 409 to """{"elsewhere":{"app":"ChatGPT","pid":63697},"forkable":true}"""
+        val anon = 409 to """{"elsewhere":{"app":null,"pid":12},"forkable":false}"""
+        val a = Mac(chatgpt, anon)
+        val phone = Phone(a, this)
+        phone.resumes.resume(session(), 1)
+        phone.settled()
+        val first = assertNotNull(phone.resumes.elsewhere)
+        assertEquals("ChatGPT", first.displayApp)
+        assertEquals(true, first.canFork)
+
+        phone.resumes.elsewhere = null
+        phone.resumes.resume(SessionSummary("agy", "s2", "/w", "agy", updatedAt = 1), 1)
+        phone.settled()
+        val second = assertNotNull(phone.resumes.elsewhere)
+        assertEquals("another app", second.displayApp)
+        assertEquals(false, second.canFork)
+    }
 }

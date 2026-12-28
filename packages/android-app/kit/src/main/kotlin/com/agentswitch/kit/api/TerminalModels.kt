@@ -679,7 +679,9 @@ data class ResumeTerminalRequest(
 sealed class ResumeOutcome {
     data class Started(val terminal: TerminalInfo) : ResumeOutcome()
     data class Existing(val terminal: TerminalInfo) : ResumeOutcome()
-    data class Elsewhere(val app: String?, val pid: Int?) : ResumeOutcome()
+    data class Elsewhere(val app: String?, val pid: Int?, val forkable: Boolean? = null) : ResumeOutcome() {
+        fun canFork(harness: String): Boolean = forkable ?: SessionLockState.defaultForkable(harness)
+    }
     data class FolderGone(val cwd: String, val alike: List<String>, val near: String?) : ResumeOutcome()
 }
 

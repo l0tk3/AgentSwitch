@@ -163,7 +163,7 @@ object Demo {
             }
             // One terminal's page, in the view its name says.
             screen in terminalPageScreens || screen.startsWith("simple") -> { model.tab = MainTab.Terminals; model.openTerminalRequest = "a1b2c3d4" }
-            screen.startsWith("terminal") || screen.startsWith("newterminal") -> model.tab = MainTab.Terminals
+            screen.startsWith("terminal") || screen.startsWith("newterminal") || screen.startsWith("session") -> model.tab = MainTab.Terminals
             screen.startsWith("files") -> { model.tab = MainTab.Terminals; model.filesShown = true }
             screen.startsWith("browser") -> { model.tab = MainTab.Browser; model.openBrowserRequest = DemoBrowser.openRequest(screen) }
         }

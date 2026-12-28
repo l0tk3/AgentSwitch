@@ -12,6 +12,7 @@ import com.agentswitch.kit.api.RecordUsage
 import com.agentswitch.kit.api.SessionRecord
 import com.agentswitch.kit.api.SessionSummary
 import com.agentswitch.kit.api.sessionRecord
+import com.agentswitch.kit.api.sessionRecordVersioned
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -47,6 +48,7 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
     var error: String? by mutableStateOf(null)
 
     private var cursor: Long = 0
+    private var etag: String? = null
     private var harness = ""
     private var sessionId: String? = null
     private var reading = false
@@ -67,31 +69,44 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
         this.session = null
         more = false
         cursor = 0
+        etag = null
         loaded = session == null
         error = null
     }
 
     val hasSession: Boolean get() = sessionId != null
 
-    /** The latest page. Asked for again while one is on its way, it is read once more after that one. */
-    suspend fun refresh(api: AgentSwitchAPI?) {
-        val id = sessionId ?: return
-        if (reading) { again = true; return }
+    /**
+     * The latest page (with ETag / `304 Not Modified`; #6312). Asked for again while one is on its way, it is read
+     * once more after that one. Returns `true` when new data was applied, `false` on `304` or no update.
+     */
+    suspend fun refresh(api: AgentSwitchAPI?): Boolean {
+        val id = sessionId ?: return false
+        if (reading) { again = true; return false }
         reading = true
+        var updated = false
         try {
             do {
                 again = false
                 if (api == null) {
-                    demo?.let { take(it(harness, id)) }
-                    return
+                    demo?.let { take(it(harness, id)); updated = true }
+                    return updated
                 }
                 // The record as it was last time, while this read is on its way (ResponseCache).
                 if (!loaded) api.cached(listOf("sessions", harness, id, "record"), com.agentswitch.kit.api.SessionRecord.serializer())?.let { take(it.first) }
                 try {
-                    val page = api.sessionRecord(harness, id)
-                    if (id != sessionId) return
-                    take(page)
-                    error = null
+                    val reply = api.sessionRecordVersioned(harness, id, etag = etag)
+                    if (id != sessionId) return updated
+                    if (reply == null) {
+                        // 304 Not Modified: keep current items and clear any transient error.
+                        loaded = true
+                        error = null
+                    } else {
+                        etag = reply.second
+                        take(reply.first)
+                        error = null
+                        updated = true
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: APIError.Http) {
@@ -104,6 +119,7 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
         } finally {
             reading = false
         }
+        return updated
     }
 
     /** The page before the earliest shown. */

@@ -15,15 +15,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -31,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -40,29 +44,43 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentswitch.android.BuildConfig
 import com.agentswitch.android.LocalAppModel
+import com.agentswitch.android.LocalCovered
+import com.agentswitch.android.LocalLeaving
 import com.agentswitch.android.LocalNav
 import com.agentswitch.android.WhileStarted
 import com.agentswitch.android.demo.DemoData
+import com.agentswitch.android.demo.LocalDemo
 import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.BrailleSpinner
+import com.agentswitch.android.design.HairRule
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.NavBar
 import com.agentswitch.android.design.PixelBox
 import com.agentswitch.android.design.PixelBoxEffect
+import com.agentswitch.android.design.PixelSprite
 import com.agentswitch.android.design.SquareButton
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.lookShape
 import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
+import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RecordItem
 import com.agentswitch.kit.api.RecordStep
+import com.agentswitch.kit.api.ResumeOutcome
+import com.agentswitch.kit.api.ResumeTerminalRequest
+import com.agentswitch.kit.api.SessionLockState
 import com.agentswitch.kit.api.SessionSummary
 import com.agentswitch.kit.api.SubagentDisplay
 import com.agentswitch.kit.api.SubagentSummary
+import com.agentswitch.kit.api.TerminalInfo
+import com.agentswitch.kit.api.resumeTerminal
+import com.agentswitch.kit.api.sessionElsewhere
 import com.agentswitch.kit.api.sessionSubagents
+import com.agentswitch.kit.api.terminal
+import com.agentswitch.kit.design.PixelArt
 import com.agentswitch.kit.feed.MessageDisplay
 import com.agentswitch.kit.feed.ModelName
 import com.agentswitch.kit.support.PathDisplay
@@ -76,22 +94,42 @@ private val resumable = setOf("claude-code", "codex", "opencode", "pi", "grok", 
 /** A running session is read again this often (the iPhone's `SessionsView.activePoll`). */
 private const val activePollMs = 10_000L
 
+/** Live read-only record poll interval while externally held (#6312; ETag / 304). */
+private const val liveRecordPollMs = 2_000L
+
+/** External lock-status poll interval while watching an externally-held session (#6312). */
+private const val liveElsewherePollMs = 2_500L
+
 /**
- * One coding session, read only (control-v0 §3; terminal-v0 §1 second round; simple-view-v0 §0): its record, oldest
- * first — what you wrote on the right under its time, the agent's answers laid out as Markdown, each run of work on
- * one line that opens into its steps, with what it changed beside it. The same rows as a running terminal's simple
- * view: `Resume` goes on with it in a terminal here, which opens as that view. A running session is read again every
- * 10 s. `resuming`: opening it in a terminal is under way (the button turns). A page: push it with `LocalNav`.
+ * One coding session, read only (control-v0 §3; terminal-v0 §1 second round; simple-view-v0 §0; #6312): its record,
+ * oldest first — what you wrote on the right under its time, the agent's answers laid out as Markdown, each run of work
+ * on one line that opens into its steps, with what it changed beside it.
  *
- * `Show in Files` goes to the session's folder on the Files tab (the iPhone laid the Files browser over this page).
- * Left out: pull to refresh (the page reads again on its own while the session runs).
+ * When a session is held by an external app (`409 elsewhere`, or detected via `GET /sessions/:harness/:id/elsewhere`),
+ * this page runs in **Read-Only Live Mode**: polling `/record` (ETag 304) every 2 s and `/elsewhere` every 2.5 s only
+ * while visible on screen, replacing the composer with a restrained lock/takeover bar (`Running in <app> · Read-only`
+ * + `Fork`, flipping to `Available to take over` + `Take Over` once released, or auto-switching when `openTerminalId`
+ * appears).
  */
 @Composable
-fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, resume: (() -> Unit)? = null) {
+fun SessionTranscriptView(
+    session: SessionSummary,
+    resuming: Boolean = false,
+    resume: (() -> Unit)? = null,
+    initialLock: SessionLockState? = null,
+    initialRequest: ResumeTerminalRequest? = null,
+    modeAlreadyChosen: Boolean = false,
+    onOpenedTerminal: ((TerminalInfo) -> Unit)? = null,
+    onFolderGone: ((MovedFolder) -> Unit)? = null,
+) {
     val model = LocalAppModel.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
+    val demo = LocalDemo.current
     val screen = LocalDemoScreen.current
+    val covered = LocalCovered.current
+    val leaving = LocalLeaving.current
+    val openedMac = remember(session.id) { model.session }
     val record = remember(session.id) {
         SessionRecordModel(demo = if (BuildConfig.DEBUG) ({ h, id -> DemoData.sessionRecord(h, id, screen) }) else null)
     }
@@ -102,6 +140,89 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
     var anchor by remember { mutableStateOf<Rect?>(null) }
     var subagents by remember(session.id) { mutableStateOf<List<SubagentSummary>>(emptyList()) }
     var openSubagent by remember(session.id) { mutableStateOf<SubagentOpenRequest?>(null) }
+
+    // External-lock live-view state (#6312).
+    var lockState by remember(session.id, initialLock) { mutableStateOf(initialLock) }
+    var watchEpoch by remember(session.id) { mutableIntStateOf(0) }
+    var acting by remember(session.id) { mutableStateOf(false) }
+    var actionError by remember(session.id) { mutableStateOf<String?>(null) }
+    var bypassPendingFork by remember(session.id) { mutableStateOf<Boolean?>(null) }
+    var switchedToTerminal by remember(session.id) { mutableStateOf(false) }
+    val effectiveRequest = remember(session, initialRequest) {
+        initialRequest ?: ResumeTerminalRequest(
+            harness = session.harness,
+            cwd = session.cwd,
+            agentSessionId = session.sessionId,
+            title = session.title.ifEmpty { null },
+            mode = session.mode,
+        )
+    }
+    val canInteract = onOpenedTerminal != null && session.harness in resumable
+    val visible = !covered && !leaving && !switchedToTerminal && openSubagent == null
+
+    fun handOffTerminal(t: TerminalInfo) {
+        if (switchedToTerminal || model.session != openedMac) return
+        switchedToTerminal = true
+        onOpenedTerminal?.invoke(t)
+    }
+
+    suspend fun switchToOpenTerminal(terminalId: String, api: AgentSwitchAPI) {
+        if (switchedToTerminal || model.session != openedMac || !model.isCurrent(api)) return
+        model.terminals.refreshList(api)
+        val found = model.terminals.terminals.firstOrNull { it.id == terminalId }
+            ?: try { api.terminal(terminalId) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        if (found != null && model.session == openedMac && model.isCurrent(api)) {
+            handOffTerminal(found)
+        }
+    }
+
+    fun runResume(fork: Boolean, chosenMode: String? = null) {
+        if (acting || switchedToTerminal || model.session != openedMac) return
+        if (demo) return
+        if (chosenMode == null && !modeAlreadyChosen && effectiveRequest.mode == "bypass") {
+            bypassPendingFork = fork
+            return
+        }
+        val api = model.api ?: return
+        val req = effectiveRequest.copy(
+            fork = if (fork) true else null,
+            mode = chosenMode ?: effectiveRequest.mode,
+        )
+        acting = true
+        actionError = null
+        scope.launch {
+            try {
+                val outcome = api.resumeTerminal(req)
+                if (model.session != openedMac || !model.isCurrent(api)) return@launch
+                when (outcome) {
+                    is ResumeOutcome.Started -> handOffTerminal(outcome.terminal)
+                    is ResumeOutcome.Existing -> handOffTerminal(outcome.terminal)
+                    is ResumeOutcome.Elsewhere -> {
+                        // External app holds (or re-acquired) the lock: enter/revert to State A smoothly.
+                        lockState = SessionLockState.fromElsewhere409(session.harness, outcome.app, outcome.forkable)
+                        watchEpoch += 1
+                    }
+                    is ResumeOutcome.FolderGone -> {
+                        val handler = onFolderGone
+                        if (handler != null) {
+                            val r = Resuming(api, openedMac, session.id, session.displayTitle, req, modeChosen = chosenMode != null || modeAlreadyChosen)
+                            handler(MovedFolder(session.displayTitle, outcome.cwd, outcome.alike, outcome.near, null, r))
+                        } else {
+                            actionError = "会话所在的文件夹已不存在。"
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (model.session == openedMac && model.isCurrent(api)) {
+                    actionError = e.message ?: e.javaClass.simpleName
+                }
+            } finally {
+                acting = false
+            }
+        }
+    }
 
     suspend fun loadSubagents() {
         val api = model.api
@@ -117,16 +238,56 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
         }
     }
 
-    suspend fun load() {
+    // Record polling: ETag / 304 every 2 s while in live-lock mode (or 10 s while active), paused whenever hidden/covered.
+    val liveWatching = lockState != null
+    WhileStarted(listOf("record", session.id, model.api, visible, liveWatching)) {
+        if (!visible) return@WhileStarted
         record.follow(session.harness, session.sessionId)
         record.refresh(model.api)
         loadSubagents()
+        if (demo) return@WhileStarted
+        while (true) {
+            val pollMs = when {
+                lockState != null -> liveRecordPollMs
+                (record.session ?: session).active -> activePollMs
+                else -> break
+            }
+            delay(pollMs)
+            if (model.session != openedMac) break
+            val changed = record.refresh(model.api)
+            if (changed) loadSubagents()
+        }
     }
-    WhileStarted(session.id) {
-        load()
-        while ((record.session ?: session).active) {
-            delay(activePollMs)
-            load()
+
+    // External lock-status polling: every 2.5 s while visible & watching; stops on older daemon 404 or unlocked history.
+    WhileStarted(listOf("elsewhere", session.id, model.api, visible, canInteract, watchEpoch)) {
+        if (demo || !visible || !canInteract) return@WhileStarted
+        val api = model.api ?: return@WhileStarted
+        while (true) {
+            val status = try {
+                api.sessionElsewhere(session.harness, session.sessionId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (lockState == null) break
+                delay(liveElsewherePollMs)
+                continue
+            }
+            if (model.session != openedMac || !model.isCurrent(api)) break
+            val next = SessionLockState.reduce(lockState, session.harness, status)
+            lockState = next
+            when (next) {
+                is SessionLockState.Opened -> {
+                    switchToOpenTerminal(next.terminalId, api)
+                    break
+                }
+                is SessionLockState.Locked -> {
+                    if (next.unsupported) break
+                }
+                is SessionLockState.Available -> Unit
+                null -> break
+            }
+            delay(liveElsewherePollMs)
         }
     }
     // The latest is what matters: opened at the end, and following it as it grows.
@@ -146,6 +307,16 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
     }
     PixelBoxEffect(menu, onDismiss = { menu = false }) {
         PixelBox(anchor = anchor, cancel = null, actions = listOf(PixelBox.Action("Show in Files") { showInFiles() }))
+    }
+    PixelBoxEffect(bypassPendingFork, onDismiss = { bypassPendingFork = null }) { pendingFork ->
+        PixelBox(
+            head = "Bypass", tone = PixelBox.Tone.Amber,
+            message = "「${shown.displayTitle}」上次以 Bypass 运行。确认以哪种权限模式继续：",
+            actions = listOf(
+                PixelBox.Action("Auto") { runResume(fork = pendingFork, chosenMode = "auto") },
+                PixelBox.Action("Bypass", PixelBox.Action.Role.Primary) { runResume(fork = pendingFork, chosenMode = "bypass") },
+            ),
+        )
     }
 
     val unmatchedTopSubagents = remember(record.items, subagents) {
@@ -229,15 +400,29 @@ fun SessionTranscriptView(session: SessionSummary, resuming: Boolean = false, re
                 }
                 item(key = "end") { Spacer(Modifier.height(1.dp)) }
             }
-            if (resume != null && session.harness in resumable) {
-                Box(Modifier.fillMaxWidth().background(Theme.base).windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = Theme.Space.l, vertical = Theme.Space.s)) {
-                    if (resuming) {
-                        Box(
-                            Modifier.fillMaxWidth().background(Theme.fill, lookShape(10.dp)).padding(vertical = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) { BrailleSpinner(color = if (LocalLook.current.isClassic) Theme.onFill else Theme.base) }
-                    } else {
-                        SquareButton("Resume", resume, prominent = true)
+            val currentLock = lockState
+            when {
+                currentLock is SessionLockState.Locked || currentLock is SessionLockState.Available -> {
+                    ReadOnlyLockBar(
+                        state = currentLock,
+                        acting = acting,
+                        error = actionError,
+                        onTakeOver = { runResume(fork = false) },
+                        onFork = { runResume(fork = true) },
+                    )
+                }
+                (canInteract || resume != null) && session.harness in resumable -> {
+                    val busy = resuming || acting
+                    Column(Modifier.fillMaxWidth().background(Theme.base).windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = Theme.Space.l, vertical = Theme.Space.s), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        actionError?.let { Text(it, color = Theme.failed, style = plain(12), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                        if (busy) {
+                            Box(
+                                Modifier.fillMaxWidth().background(Theme.fill, lookShape(10.dp)).padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) { BrailleSpinner(color = if (LocalLook.current.isClassic) Theme.onFill else Theme.base) }
+                        } else {
+                            SquareButton("Resume", { if (canInteract) runResume(fork = false) else resume?.invoke() }, prominent = true)
+                        }
                     }
                 }
             }
@@ -275,6 +460,80 @@ private fun Header(s: SessionSummary) {
         }
         if (s.cwd.isNotEmpty()) {
             Text(PathDisplay.short(s.cwd), color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+        }
+    }
+}
+
+/**
+ * Restrained bottom action bar replacing the composer while a session is externally occupied or ready for takeover (#6312).
+ * Zero colored boxes/borders/pills and zero 120Hz animations; respects Classic & Pixel tokens.
+ */
+@Composable
+private fun ReadOnlyLockBar(
+    state: SessionLockState,
+    acting: Boolean,
+    error: String?,
+    onTakeOver: () -> Unit,
+    onFork: () -> Unit,
+) {
+    val classic = LocalLook.current.isClassic
+    val locked = state as? SessionLockState.Locked
+    val available = state is SessionLockState.Available
+    val dotColor = if (available) Theme.done else Theme.waiting.copy(alpha = 0.85f)
+    val statusText = when (state) {
+        is SessionLockState.Locked -> state.statusText
+        is SessionLockState.Available -> state.statusText
+        is SessionLockState.Opened -> ""
+    }
+    Column(Modifier.fillMaxWidth().background(if (classic) Theme.panel else Theme.base)) {
+        HairRule()
+        Column(
+            Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = Theme.Space.l, vertical = Theme.Space.m),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            error?.let {
+                Text(it, color = Theme.failed, style = plain(12), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (classic) {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                } else {
+                    PixelSprite(PixelArt.square, pixel = 2.dp, color = dotColor)
+                }
+                Text(
+                    statusText,
+                    Modifier.weight(1f),
+                    color = if (available) Theme.ink else Theme.secondaryInk,
+                    style = if (classic) plain(13, if (available) FontWeight.Medium else FontWeight.Normal) else mono(12, if (available) FontWeight.Medium else FontWeight.Normal),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (acting) {
+                    BrailleSpinner(color = Theme.secondaryInk)
+                } else {
+                    when {
+                        available -> {
+                            if (state.forkable) {
+                                SquareButton("Fork", onFork, prominent = false, expand = false)
+                            }
+                            SquareButton("Take Over", onTakeOver, prominent = true, expand = false)
+                        }
+                        locked != null -> {
+                            if (locked.unsupported) {
+                                SquareButton("Try Take Over", onTakeOver, prominent = false, expand = false)
+                            }
+                            if (locked.forkable) {
+                                SquareButton("Fork", onFork, prominent = false, expand = false)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

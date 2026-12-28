@@ -94,7 +94,9 @@ import com.agentswitch.kit.api.RestartAsked
 import com.agentswitch.kit.api.RestartPlan
 import com.agentswitch.kit.api.RestartWords
 import com.agentswitch.kit.api.ProfileChoice
+import com.agentswitch.kit.api.ResumeTerminalRequest
 import com.agentswitch.kit.api.SessionDeleteWords
+import com.agentswitch.kit.api.SessionLockState
 import com.agentswitch.kit.api.SessionSummary
 import com.agentswitch.kit.api.TerminalInfo
 import com.agentswitch.kit.api.TerminalStatus
@@ -126,9 +128,6 @@ import kotlinx.coroutines.launch
 
 /** The agents whose running terminal can go on under another profile (`Continue As`, as the iPhone/Mac). */
 private val continuable = setOf("claude-code", "codex", "agy")
-
-/** Agents whose sessions cannot be forked by the daemon (`agy`, `opencode`). */
-private val noFork = setOf("agy", "antigravity", "opencode")
 
 /** The sessions are read every this many rounds (20 s, as the web page). */
 private const val sessionsEvery = 5
@@ -236,10 +235,48 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
 
     fun pushTerminal(t: TerminalInfo) = nav.push("terminal/${t.id}") { TerminalPage(t) }
 
-    fun pushSession(s: SessionSummary) {
-        // Its page goes on with it on this Mac only (review #4185).
-        val turn = model.session
-        nav.push("session/${s.id}") { SessionTranscriptView(s, resuming = resumes.opening?.id == s.id, resume = { resumes.resume(s, turn) }) }
+    fun pushSession(
+        s: SessionSummary,
+        initialLock: SessionLockState? = null,
+        initialRequest: ResumeTerminalRequest? = null,
+        modeAlreadyChosen: Boolean = false,
+    ) {
+        val key = "session/${s.id}"
+        if (initialLock != null && nav.shows(key)) nav.close(key)
+        nav.push(key) {
+            SessionTranscriptView(
+                session = s,
+                resuming = resumes.opening?.id == s.id,
+                initialLock = initialLock,
+                initialRequest = initialRequest,
+                modeAlreadyChosen = modeAlreadyChosen,
+                onOpenedTerminal = { terminal ->
+                    nav.close(key)
+                    opened(terminal)
+                },
+                onFolderGone = { moved -> resumes.movedFolder = moved },
+            )
+        }
+    }
+
+    /** Opens an externally-occupied session directly in Read-Only Live View instead of a dead blocking dialog (#6312). */
+    fun openElsewhereSession(e: SessionResumes.Elsewhere) {
+        val req = e.resuming.request
+        val summary = model.terminals.sessions.firstOrNull { it.harness == req.harness && it.sessionId == req.agentSessionId }
+            ?: SessionSummary(
+                harness = req.harness,
+                sessionId = req.agentSessionId,
+                cwd = req.cwd,
+                title = e.resuming.title,
+                updatedAt = System.currentTimeMillis(),
+                mode = req.mode,
+            )
+        pushSession(
+            summary,
+            initialLock = SessionLockState.fromElsewhere409(summary.harness, e.app, e.forkable),
+            initialRequest = req,
+            modeAlreadyChosen = e.resuming.modeChosen,
+        )
     }
 
     /** Another Mac now: nothing asked about the one before stays. */
@@ -519,6 +556,8 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
     private fun opened(t: TerminalInfo) {
         model.terminals.add(t)
         unfold(t.cwd)
+        val matchIds = setOfNotNull(t.agentSessionId, t.resumedFrom).map { "${t.harness}:$it" }
+        for (sid in matchIds) if (nav.shows("session/$sid")) nav.close("session/$sid")
         pushTerminal(t)
     }
 }
@@ -622,6 +661,13 @@ fun TerminalsTab() {
                 state.picked = firstSessions.take(3).drop(1).map { it.recordID }.toSet()
             }
             "terminaldeletemany" -> state.deletingMany = SessionBatch(firstSessions.take(5))
+            // External-occupied read-only live view & lock-released takeover demos (#6312).
+            "sessionlocked" -> (firstSessions.firstOrNull { it.harness == "codex" } ?: first).let { s ->
+                state.pushSession(s, initialLock = SessionLockState.Locked(app = "ChatGPT", forkable = true))
+            }
+            "sessiontakeover" -> (firstSessions.firstOrNull { it.harness == "codex" } ?: first).let { s ->
+                state.pushSession(s, initialLock = SessionLockState.Available(forkable = true))
+            }
         }
     }
     // The restart's question as the Mac would answer for the sample list (`terminalrestart`), and a terminal's menu
@@ -694,18 +740,11 @@ fun TerminalsTab() {
             actions = listOf(PixelBox.Action("Delete", PixelBox.Action.Role.Primary) { state.deleteSessions(batch.sessions) }),
         )
     }
-    PixelBoxEffect(resumes.elsewhere?.takeIf { it.resuming.turn == session }, onDismiss = { resumes.elsewhere = null }) { e ->
-        val canFork = e.resuming.request.harness !in noFork
-        PixelBox(
-            head = "In Use", tone = PixelBox.Tone.Amber,
-            message = if (canFork) "「${e.resuming.title}」正在 ${e.app} 中运行。同一会话同时只能由一个程序写入。请先在 ${e.app} 中退出，或创建分支：新会话包含全部历史，原会话保持不变。"
-            else "「${e.resuming.title}」正在 ${e.app} 中运行。同一会话同时只能由一个程序写入。请先在 ${e.app} 中退出。",
-            cancel = if (canFork) "Cancel" else null,
-            actions = listOf(
-                if (canFork) PixelBox.Action("Fork", PixelBox.Action.Role.Primary) { resumes.fork(e.resuming) }
-                else PixelBox.Action("OK", PixelBox.Action.Role.Primary) {},
-            ),
-        )
+    // `409 elsewhere`: open read-only live view immediately instead of a blocking dialog (#6312).
+    LaunchedEffect(resumes.elsewhere, session) {
+        val e = resumes.elsewhere?.takeIf { it.resuming.turn == session } ?: return@LaunchedEffect
+        resumes.elsewhere = null
+        state.openElsewhereSession(e)
     }
     PixelBoxEffect(resumes.ask?.takeIf { it.resuming.turn == session }, onDismiss = { resumes.ask = null }) { a ->
         PixelBox(

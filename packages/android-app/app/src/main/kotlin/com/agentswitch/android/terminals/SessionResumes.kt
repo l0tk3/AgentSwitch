@@ -54,7 +54,10 @@ class SessionResumes(
         val ends: Boolean get() = resuming.request.switchFrom != null
     }
 
-    class Elsewhere(val resuming: Resuming, val app: String)
+    class Elsewhere(val resuming: Resuming, val app: String?, val forkable: Boolean? = null) {
+        val displayApp: String get() = app?.takeIf { it.isNotBlank() } ?: "another app"
+        val canFork: Boolean get() = forkable ?: com.agentswitch.kit.api.SessionLockState.defaultForkable(resuming.request.harness)
+    }
 
     var ask by mutableStateOf<Ask?>(null)
 
@@ -143,7 +146,7 @@ class SessionResumes(
             is ResumeOutcome.Existing -> started(outcome.terminal, running)
             is ResumeOutcome.Elsewhere ->
                 if (running != null) failed("The session is open in another program. Quit it there first.")
-                else elsewhere = Elsewhere(r, outcome.app ?: "其他程序")
+                else elsewhere = Elsewhere(r, outcome.app, outcome.forkable)
             is ResumeOutcome.FolderGone ->
                 if (running != null) failed("The session's folder is gone. Resume it from its earlier session and pick a folder.")
                 // The one picked is missing too: the same question, that said.

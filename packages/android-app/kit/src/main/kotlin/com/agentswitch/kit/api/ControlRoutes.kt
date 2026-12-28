@@ -30,6 +30,17 @@ suspend fun AgentSwitchAPI.session(harness: String, id: String, limit: Int = 80)
     get(listOf("sessions", harness, id), SessionDetail.serializer(), query = listOf(URLQueryItem("limit", limit.toString())))
 
 /**
+ * External-program lock & open-terminal status (`GET /sessions/:harness/:id/elsewhere`, #6312).
+ * Returns null silently on older Macs that answer 404.
+ */
+suspend fun AgentSwitchAPI.sessionElsewhere(harness: String, id: String): SessionElsewhereStatus? =
+    try {
+        get(listOf("sessions", harness, id, "elsewhere"), SessionElsewhereStatus.serializer(), alone = true)
+    } catch (e: APIError.Http) {
+        if (e.status == 404) null else throw e
+    }
+
+/**
  * A session's record for the simple view (docs/simple-view-v0.md §4): the last `limit` items, or the ones before
  * a page's `cursor`. A Mac from before this route gives the session's messages instead: the same record, coarser
  * (one line per tool, no changes, no plan).
@@ -41,6 +52,26 @@ suspend fun AgentSwitchAPI.sessionRecord(harness: String, id: String, limit: Int
         get(listOf("sessions", harness, id, "record"), SessionRecord.serializer(), query = query)
     } catch (e: APIError.Http) {
         if (e.status == 404 && before == null) SessionRecord.coarse(session(harness, id, limit = 200)) else throw e
+    }
+}
+
+/**
+ * Versioned session record read (`GET /sessions/:harness/:id/record` with `If-None-Match` -> null on 304; #6312).
+ * Falls back to coarse `session()` when an older Mac returns 404 on the first page (`before == null`).
+ */
+suspend fun AgentSwitchAPI.sessionRecordVersioned(
+    harness: String,
+    id: String,
+    limit: Int = 60,
+    before: Long? = null,
+    etag: String? = null,
+): Pair<SessionRecord, String?>? {
+    val query = mutableListOf(URLQueryItem("limit", limit.toString()))
+    if (before != null) query.add(URLQueryItem("before", before.toString()))
+    return try {
+        versioned(listOf("sessions", harness, id, "record"), query, etag, SessionRecord.serializer(), alone = true)
+    } catch (e: APIError.Http) {
+        if (e.status == 404 && before == null) SessionRecord.coarse(session(harness, id, limit = 200)) to null else throw e
     }
 }
 
