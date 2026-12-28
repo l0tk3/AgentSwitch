@@ -339,6 +339,8 @@ export type Companion = {
   attach(link: CompanionLink): void;
   /** The program has ended or the terminal is gone (called once or more). */
   stop(): void;
+  /** Stops the companion and resolves once its server process has exited and released any writer locks (#6312). */
+  stopAndWait?(): Promise<void>;
   /** The service stops and the terminal is held (docs/terminal-v0.md §10): stop reporting, leave the server running. */
   detach?(): void;
   /** What the next daemon needs to reach the server again (its `meta.json`); null: it cannot (the terminal is taken up
@@ -2920,16 +2922,26 @@ export class TerminalHost {
   }
 
   /** Ends the program and resolves once it has exited (at once if it had), or after the kill grace and a moment more. */
-  stopped(id: string): Promise<void> {
+  /** Ends the program (and awaits companion server exit so writer locks are released before returning; #6312). */
+  async stopped(id: string): Promise<void> {
     const s = this.need(id);
-    if (!s.proc || s.status === "exited") return Promise.resolve();
-    return new Promise((resolve) => {
-      const done = () => { clearTimeout(timer); s.listeners.delete(listener); resolve(); };
-      const listener: Listener = (ev) => { if (ev.type === "exit") done(); };
-      const timer = setTimeout(done, this.o.killGraceMs + 1000);
-      s.listeners.add(listener);
-      this.kill(id);
-    });
+    if (s.proc && s.status !== "exited") {
+      await new Promise<void>((resolve) => {
+        const done = () => { clearTimeout(timer); s.listeners.delete(listener); resolve(); };
+        const listener: Listener = (ev) => { if (ev.type === "exit") done(); };
+        const timer = setTimeout(done, this.o.killGraceMs + 1000);
+        s.listeners.add(listener);
+        this.kill(id);
+      });
+    }
+    if (s.companion?.stopAndWait) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        s.companion.stopAndWait().catch(() => undefined),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, this.o.killGraceMs + 1000); }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
   }
 
   /** Ends the program if it still runs and forgets the terminal. */

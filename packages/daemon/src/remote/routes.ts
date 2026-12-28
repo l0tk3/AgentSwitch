@@ -32,6 +32,7 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["POST", "/uploads"],
   ["GET", "/sessions"],
   ["GET", "/sessions/:harness/:id"],
+  ["GET", "/sessions/:harness/:id/elsewhere"],
   ["GET", "/sessions/:harness/:id/record"],
   ["GET", "/sessions/:harness/:id/changes"],
   ["GET", "/sessions/:harness/:id/images/:item/:n"],

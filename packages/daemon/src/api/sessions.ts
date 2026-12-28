@@ -13,12 +13,14 @@ import { join } from "node:path";
 import { remoteCaller } from "../core/caller.js";
 import { TerminalAudit } from "../terminals/audit.js";
 import { limitParam, parseBody, versionedJson, type ApiDeps } from "./shared.js";
+import { FORKS } from "./terminals.js";
 import { typedFolder } from "../sessions/shownFolders.js";
 
 const HARNESSES: ReadonlySet<string> = new Set<SessionHarness>(["claude-code", "codex", "opencode", "pi", "grok", "agy"]);
 /** Agents that keep no register of a running session and no writer lock (docs/terminal-v0.md §5): a session written in
  *  the last 90 seconds may be open in another program. */
 const UNSEEN: ReadonlySet<string> = new Set<SessionHarness>(["opencode", "pi"]);
+const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
 /** How many sessions one `POST /sessions/delete` takes: more than the list ever holds for one agent (400). */
 const MAX_BATCH = 500;
 /** What `limit` means when it is not a number (older phones ask for 80). */
@@ -142,6 +144,20 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
     if (work !== undefined && !/^\d{1,15}(\.\d{1,4})?$/.test(work)) return c.json({ error: "work: an item's id" }, 400);
     const files = monitor.subagentChanges(harness as SessionHarness, id, subId, work, ours(id));
     return files ? c.json({ files }) : c.json({ error: "no changes recorded" }, 404);
+  });
+  // External-program lock/ownership status for read-only live viewing & lock-release takeover (#6312).
+  app.get("/sessions/:harness/:id/elsewhere", async (c) => {
+    const harness = c.req.param("harness");
+    const id = c.req.param("id");
+    if (!HARNESSES.has(harness)) return c.json({ error: "unknown harness" }, 404);
+    if (!SAFE_SESSION_ID.test(id) || id.includes("..")) return c.json({ error: "invalid session id" }, 400);
+    const forkable = FORKS.has(harness as SessionHarness);
+    const open = deps.terminals?.host.list().find((t) => t.status !== "exited" && t.harness === harness && (t.agentSessionId === id || t.resumedFrom === id)) ?? null;
+    const checked = !UNSEEN.has(harness) && Boolean(deps.terminals?.elsewhere);
+    if (open) return c.json({ elsewhere: null, openTerminalId: open.id, forkable, checked });
+    const ours = deps.terminals?.host.list().flatMap((x) => (x.pid && x.status !== "exited" ? [x.pid] : [])) ?? [];
+    const elsewhere = checked ? await deps.terminals!.elsewhere(harness as SessionHarness, id, ours).catch(() => null) : null;
+    return c.json({ elsewhere, openTerminalId: null, forkable, checked });
   });
   // The simple view's record (docs/simple-view-v0.md §4): what was said and each run of work as its steps, the last
   // `limit` items before `before` (a page's `cursor`). Asked again with the version it has, an unchanged one is a 304.

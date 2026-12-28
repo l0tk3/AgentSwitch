@@ -148,7 +148,8 @@ export class CodexCompanion implements Companion {
   readonly daybreak?: (session?: string | null) => Promise<boolean>;
   private server: CodexServer | null = null;
   private proc: ServerProcess | null = null;
-  private stopped = false;
+  private stoppedFlag = false;
+  private stopDone: Promise<void> | null = null;
   private client: { rpc: AppServerClient; ws: WsLines } | null = null;
   /** The thread this client follows for what is written, and what it does with what it is told. */
   private followed: string | null = null;
@@ -179,8 +180,8 @@ export class CodexCompanion implements Companion {
 
   /** The service stops; the terminal is held: its server runs on, with the TUI its client. */
   detach(): void {
-    if (this.stopped) return;
-    this.stopped = true;
+    if (this.stoppedFlag) return;
+    this.stoppedFlag = true;
     this.client?.ws.close();
     this.client = null;
     this.proc?.detach();
@@ -198,7 +199,7 @@ export class CodexCompanion implements Companion {
         if (read.ephemeral === true) continue;
         return { thread: id, now: read };
       }
-      if (Date.now() > end || this.stopped) return { now: {} };
+      if (Date.now() > end || this.stoppedFlag) return { now: {} };
       await new Promise((r) => setTimeout(r, 300));
     }
   }
@@ -225,8 +226,8 @@ export class CodexCompanion implements Companion {
       log(`codex terminal: its server did not start, the TUI runs on its own: ${(err as Error).message}`);
       return null;
     }
-    if (this.stopped) { void this.proc?.stop(STOP_GRACE_MS); return null; }
-    this.proc?.onExit(() => { if (!this.stopped) log("codex terminal: its server exited"); });
+    if (this.stoppedFlag) { this.stopDone = this.proc?.stop(STOP_GRACE_MS).catch(() => undefined) ?? null; return null; }
+    this.proc?.onExit(() => { if (!this.stoppedFlag) log("codex terminal: its server exited"); });
     return { args: [...tui, "--remote", this.server.url, "--remote-auth-token-env", CODEX_REMOTE_TOKEN_ENV], env: { ...this.o.env, [CODEX_REMOTE_TOKEN_ENV]: this.server.token } };
   }
 
@@ -254,7 +255,7 @@ export class CodexCompanion implements Companion {
       else if ((method === "item/completed" && ["agentMessage", "reasoning"].includes(String((params.item as Json | undefined)?.type))) || method === "turn/completed") { feed.clear(); written.reset(); }
     };
     const look = async () => {
-      if (this.stopped) return;
+      if (this.stoppedFlag) return;
       try {
         const rpc = await this.rpc();
         const { thread } = await this.thread(rpc, link.current?.() ?? null, 0);
@@ -264,24 +265,30 @@ export class CodexCompanion implements Companion {
           feed.clear(); written.reset();
         }
       } catch { /* no thread yet, or one not begun: looked at again */ }
-      if (!this.stopped) this.following = setTimeout(() => void look(), FOLLOW_MS);
+      if (!this.stoppedFlag) this.following = setTimeout(() => void look(), FOLLOW_MS);
     };
     void look();
   }
 
   stop(): void {
-    if (this.stopped) return;
-    this.stopped = true;
+    if (this.stoppedFlag) return;
+    this.stoppedFlag = true;
     if (this.following) clearTimeout(this.following);
     this.client?.ws.close();
     this.client = null;
-    if (this.proc) void this.proc.stop(STOP_GRACE_MS);
+    if (this.proc) this.stopDone = this.proc.stop(STOP_GRACE_MS).catch(() => undefined);
+  }
+
+  /** Stops the companion and resolves once its app-server process has exited and released writer locks (#6312). */
+  stopAndWait(): Promise<void> {
+    this.stop();
+    return this.stopDone ?? Promise.resolve();
   }
 
   /** A second client on the terminal's server, kept while it answers. */
   private async rpc(): Promise<AppServerClient> {
     if (this.client) return this.client.rpc;
-    if (!this.server || this.stopped) throw new Error("its server is not running");
+    if (!this.server || this.stoppedFlag) throw new Error("its server is not running");
     const ws = await connectWsLines(this.server.url, { token: this.server.token, timeoutMs: CALL_TIMEOUT_MS });
     const rpc = new AppServerClient(ws.input, ws.output, async () => ({}), (method, params) => this.onNote?.(method, (params ?? {}) as Json));
     // A new connection follows no thread yet.

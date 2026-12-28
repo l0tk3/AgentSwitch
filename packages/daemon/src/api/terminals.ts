@@ -173,7 +173,7 @@ const Raw = z.object({ data: z.string().min(1).max(MAX_INPUT) });
 const STATUS: Record<TerminalError["code"], 400 | 403 | 404 | 409> = { not_found: 404, exited: 409, unavailable: 400, forbidden: 403, invalid: 400, busy: 409 };
 /** Agents that can go on with a session, and those that can fork one (docs/terminal-v0.md §5). */
 const RESUMES: ReadonlySet<TerminalHarness> = new Set(["claude-code", "codex", "opencode", "pi", "grok", "agy"]);
-const FORKS: ReadonlySet<TerminalHarness> = new Set(["claude-code", "codex", "pi", "grok"]);
+export const FORKS: ReadonlySet<TerminalHarness> = new Set(["claude-code", "codex", "pi", "grok"]);
 /** Events a stalled screen may fall behind by before its stream is ended (it reconnects to a fresh snapshot). */
 const MAX_QUEUED = 5_000;
 
@@ -607,8 +607,15 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       if (open) return c.json({ terminal: open, existing: true });
       const ours = host.list().flatMap((x) => (x.pid && x.status !== "exited" ? [x.pid] : []));
       const other = await t.elsewhere(body.data.harness, agentSessionId, ours).catch(() => null);
-      // (An agent that cannot fork — Antigravity — is offered none: the screens take `elsewhere` for the choice to.)
-      if (other) return c.json(FORKS.has(body.data.harness) ? { error: `会话正在${other.app ?? "其他程序"}中运行`, elsewhere: other } : { error: `会话正在${other.app ?? "其他程序"}中运行，请先在那里退出。` }, 409);
+      // Always include `elsewhere` and `forkable` so clients can open read-only live view and gate Fork accurately (#6312).
+      if (other) {
+        const forkable = FORKS.has(body.data.harness);
+        return c.json({
+          error: forkable ? `会话正在${other.app ?? "其他程序"}中运行` : `会话正在${other.app ?? "其他程序"}中运行，请先在那里退出。`,
+          elsewhere: other,
+          forkable,
+        }, 409);
+      }
       // Checked again with nothing awaited before the spawn: two screens resuming at once get one terminal.
       const raced = openHere();
       if (raced) return c.json({ terminal: raced, existing: true });
