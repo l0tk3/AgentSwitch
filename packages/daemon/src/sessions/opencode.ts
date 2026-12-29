@@ -33,31 +33,128 @@ function withDb<T>(path: string, fallback: T, read: (db: DatabaseSync) => T): T 
   }
 }
 
-function replyText(data: unknown): string {
-  const parts = obj(data).content;
-  return Array.isArray(parts) ? parts.map(obj).filter((p) => p.type === "text").map((p) => str(p.text)).join("\n").trim() : "";
+function tableColumns(db: DatabaseSync, table: string): Set<string> {
+  try {
+    return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+  } catch {
+    return new Set();
+  }
+}
+
+function hasSessionPartTable(db: DatabaseSync): boolean {
+  try {
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_part'").get());
+  } catch {
+    return false;
+  }
+}
+
+function partsFromTable(db: DatabaseSync, sessionId: string, messageIds: readonly string[]): Map<string, Record<string, unknown>[]> {
+  const out = new Map<string, Record<string, unknown>[]>();
+  if (!messageIds.length || !hasSessionPartTable(db)) return out;
+  const cols = tableColumns(db, "session_part");
+  if (!cols.has("message_id") || !cols.has("data")) return out;
+  const typeCol = cols.has("type") ? "type" : "'' AS type";
+  const orderCol = cols.has("ordinal") ? "ordinal ASC" : "rowid ASC";
+  for (let i = 0; i < messageIds.length; i += 400) {
+    const chunk = messageIds.slice(i, i + 400);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = db.prepare(`SELECT message_id, ${typeCol}, data FROM session_part WHERE session_id = ? AND message_id IN (${placeholders}) ORDER BY message_id ASC, ${orderCol}`)
+      .all(sessionId, ...chunk) as { message_id: string; type: string; data: string }[];
+    for (const row of rows) {
+      const parsed = obj(parse(row.data));
+      const part: Record<string, unknown> = { ...parsed, type: str(parsed.type) || str(row.type) };
+      const list = out.get(row.message_id);
+      if (list) list.push(part); else out.set(row.message_id, [part]);
+    }
+  }
+  return out;
+}
+
+function assistantParts(data: Record<string, unknown>, messageId: string, byMessage: ReadonlyMap<string, Record<string, unknown>[]>): Record<string, unknown>[] {
+  if (Array.isArray(data.content) && data.content.length > 0) return data.content.map(obj);
+  const fromTable = messageId ? byMessage.get(messageId) : undefined;
+  if (fromTable && fromTable.length > 0) return fromTable;
+  const plain = str(data.text).trim();
+  return plain ? [{ type: "text", text: plain }] : [];
+}
+
+function partText(part: Record<string, unknown>): string {
+  return str(part.text) || (typeof part.content === "string" ? part.content : "");
+}
+
+function replyTextFromParts(parts: readonly Record<string, unknown>[]): string {
+  return parts.filter((p) => p.type === "text").map(partText).join("\n").trim();
 }
 
 function parse(json: string): unknown {
   try { return JSON.parse(json); } catch { return {}; }
 }
 
+function buildFacts(db: DatabaseSync, r: Record<string, unknown>, lastStmt: ReturnType<DatabaseSync["prepare"]>): OpenCodeFacts {
+  const sid = String(r.id);
+  const msgRows = lastStmt.all(sid) as { id?: string | null; data: string }[];
+  const parsedRows = msgRows.map((m) => ({ id: typeof m.id === "string" ? m.id : "", data: obj(parse(m.data)) }));
+  const needParts = parsedRows.filter((m) => m.id && !(Array.isArray(m.data.content) && m.data.content.length > 0) && !str(m.data.text).trim()).map((m) => m.id);
+  const byMessage = partsFromTable(db, sid, needParts);
+  const replies = parsedRows.map((m) => replyTextFromParts(assistantParts(m.data, m.id, byMessage))).filter(Boolean);
+  const model = str(obj(parse(str(r.model))).id);
+  return { id: sid, cwd: str(r.directory), title: str(r.title), lastText: replies[0] ?? "", updatedAt: Number(r.time_updated) || 0, ...(Number(r.time_created) ? { startedAt: Number(r.time_created) } : {}), ...(model ? { model } : {}) };
+}
+
 export function openCodeSessions(path: string, limit: number): OpenCodeFacts[] {
   return withDb(path, [] as OpenCodeFacts[], (db) => {
     // Older OpenCode builds have no `agent` column: then nothing tells our model calls apart here.
-    const columns = (db.prepare("PRAGMA table_info(session_v2)").all() as { name: string }[]).map((c) => c.name);
-    const hasAgent = columns.includes("agent");
+    const columns = tableColumns(db, "session_v2");
+    const hasAgent = columns.has("agent");
     // When it began (the tree's fixed order); a build without the column says only when it was last touched.
-    const created = columns.includes("time_created") ? "time_created" : "NULL AS time_created";
+    const created = columns.has("time_created") ? "time_created" : "NULL AS time_created";
     const notOurs = hasAgent ? ` AND (agent IS NULL OR agent NOT IN (${OWN_OPENCODE_AGENTS.map(() => "?").join(", ")}))` : "";
     const rows = db.prepare(`SELECT id, directory, title, model, ${created}, time_updated FROM session_v2 WHERE parent_id IS NULL${notOurs} ORDER BY time_updated DESC LIMIT ?`)
       .all(...(hasAgent ? OWN_OPENCODE_AGENTS : []), limit) as Record<string, unknown>[];
-    const last = db.prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 5");
-    return rows.map((r) => {
-      const replies = (last.all(String(r.id)) as { data: string }[]).map((m) => replyText(parse(m.data))).filter(Boolean);
-      const model = str(obj(parse(str(r.model))).id);
-      return { id: String(r.id), cwd: str(r.directory), title: str(r.title), lastText: replies[0] ?? "", updatedAt: Number(r.time_updated) || 0, ...(Number(r.time_created) ? { startedAt: Number(r.time_created) } : {}), ...(model ? { model } : {}) };
-    });
+    const msgId = tableColumns(db, "session_message").has("id") ? "id" : "NULL AS id";
+    const last = db.prepare(`SELECT ${msgId}, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 5`);
+    return rows.map((r) => buildFacts(db, r, last));
+  });
+}
+
+/** Direct primary-key lookup for one OpenCode session owned by a terminal (even before it is titled or listed, `#6398`). */
+export function openCodeFacts(path: string, id: string): OpenCodeFacts | null {
+  return withDb(path, null as OpenCodeFacts | null, (db) => {
+    const columns = tableColumns(db, "session_v2");
+    const hasAgent = columns.has("agent");
+    const created = columns.has("time_created") ? "time_created" : "NULL AS time_created";
+    const notOurs = hasAgent ? ` AND (agent IS NULL OR agent NOT IN (${OWN_OPENCODE_AGENTS.map(() => "?").join(", ")}))` : "";
+    const row = db.prepare(`SELECT id, directory, title, model, ${created}, time_updated FROM session_v2 WHERE id = ? AND parent_id IS NULL${notOurs}`)
+      .get(id, ...(hasAgent ? OWN_OPENCODE_AGENTS : [])) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const msgId = tableColumns(db, "session_message").has("id") ? "id" : "NULL AS id";
+    const last = db.prepare(`SELECT ${msgId}, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 5`);
+    return buildFacts(db, row, last);
+  });
+}
+
+/** Lightweight indexed revision string for one OpenCode session so SSE `watchRecord` and HTTP ETag detect new messages
+ *  and `session_part` writes without scanning the database (`#6398`). Null when the DB or session row is absent. */
+export function openCodeRevision(path: string, id: string): string | null {
+  return withDb(path, null as string | null, (db) => {
+    const sess = db.prepare("SELECT time_updated FROM session_v2 WHERE id = ?").get(id) as { time_updated?: number } | undefined;
+    if (!sess) return null;
+    const msgCols = tableColumns(db, "session_message");
+    const msgUpd = msgCols.has("time_updated") ? "MAX(time_updated)" : "MAX(time_created)";
+    const msg = db.prepare(`SELECT MAX(seq) AS maxSeq, ${msgUpd} AS msgUpdated, COUNT(*) AS msgCount FROM session_message WHERE session_id = ?`)
+      .get(id) as { maxSeq?: number | null; msgUpdated?: number | null; msgCount?: number } | undefined;
+    let partCount = 0;
+    let partUpdated = 0;
+    if (hasSessionPartTable(db)) {
+      const partCols = tableColumns(db, "session_part");
+      const partUpd = partCols.has("time_updated") ? "MAX(time_updated)" : partCols.has("time_created") ? "MAX(time_created)" : "0";
+      const part = db.prepare(`SELECT COUNT(*) AS partCount, ${partUpd} AS partUpdated FROM session_part WHERE session_id = ?`)
+        .get(id) as { partCount?: number; partUpdated?: number | null } | undefined;
+      partCount = Number(part?.partCount) || 0;
+      partUpdated = Number(part?.partUpdated) || 0;
+    }
+    return `oc:${Number(sess.time_updated) || 0}:${Number(msg?.maxSeq) || 0}:${Number(msg?.msgUpdated) || 0}:${Number(msg?.msgCount) || 0}:${partCount}:${partUpdated}`;
   });
 }
 
@@ -66,10 +163,19 @@ export function openCodeSessions(path: string, limit: number): OpenCodeFacts[] {
  *  says where it stands (`at`: its row and its part), so the same one is the same one at the next read. */
 export function openCodeMessages(path: string, id: string, limit: number, chars = MESSAGE_CHARS): SessionMessage[] | null {
   return withDb(path, null as SessionMessage[] | null, (db) => {
-    const rows = db.prepare("SELECT seq, type, data, time_created FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant', 'idle') ORDER BY seq DESC LIMIT ?").all(id, limit * 3) as { seq: number; type: string; data: string; time_created: number }[];
+    const msgId = tableColumns(db, "session_message").has("id") ? "id" : "NULL AS id";
+    const rows = db.prepare(`SELECT ${msgId}, seq, type, data, time_created FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant', 'idle') ORDER BY seq DESC LIMIT ?`).all(id, limit * 3) as { id?: string | null; seq: number; type: string; data: string; time_created: number }[];
+    const ordered = rows.reverse().map((row) => ({ ...row, id: typeof row.id === "string" ? row.id : "", parsed: obj(parse(row.data)) }));
+    const needParts = ordered
+      .filter((r) => r.id && (
+        (r.type === "assistant" && !(Array.isArray(r.parsed.content) && r.parsed.content.length > 0))
+        || (r.type === "user" && !str(r.parsed.text).trim())
+      ))
+      .map((r) => r.id);
+    const byMessage = partsFromTable(db, id, needParts);
     const out: SessionMessage[] = [];
-    for (const row of rows.reverse()) {
-      const data = obj(parse(row.data)), base = Number(row.seq) * PARTS;
+    for (const row of ordered) {
+      const data = row.parsed, base = Number(row.seq) * PARTS;
       // How its turn ended (`idle`, OpenCode 2: `outcome` succeeded | failed | interrupted, with the API's `error`
       // when it failed): a note of the record when it did not end well.
       if (row.type === "idle") {
@@ -78,14 +184,16 @@ export function openCodeMessages(path: string, id: string, limit: number, chars 
         continue;
       }
       if (row.type === "user") {
-        const text = str(data.text).split("\n\nUser environment context")[0]!.trim();
+        const rawText = str(data.text) || replyTextFromParts(byMessage.get(row.id) ?? []);
+        const text = rawText.split("\n\nUser environment context")[0]!.trim();
         if (text) out.push({ role: "user", text: clipText(text, chars), ts: row.time_created, at: base });
         continue;
       }
-      (Array.isArray(data.content) ? data.content : []).map(obj).forEach((part, n) => {
+      assistantParts(data, row.id, byMessage).forEach((part, n) => {
         const at = base + Math.min(n, PARTS - 1);
-        if (part.type === "text" && str(part.text).trim()) out.push({ role: "assistant", text: clipText(str(part.text), chars), ts: row.time_created, at });
-        if (part.type === "tool" || part.type === "tool-call") {
+        const text = partText(part);
+        if (part.type === "text" && text.trim()) out.push({ role: "assistant", text: clipText(text, chars), ts: row.time_created, at });
+        if (part.type === "tool" || part.type === "tool-call" || part.type === "tool_call") {
           const input = obj(part.input ?? obj(part.state).input);
           out.push({ role: "tool", tool: str(part.tool) || str(part.name), text: clipText(str(input.command) || str(input.filePath) || str(input.path) || JSON.stringify(input), chars), ts: row.time_created, at });
         }

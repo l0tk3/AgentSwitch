@@ -12,6 +12,7 @@ import { mountSessions } from "../src/api/sessions.js";
 import type { ApiDeps } from "../src/api/shared.js";
 import { watchRecord } from "../src/api/terminals.js";
 import { SessionMonitor, type SessionSources } from "../src/sessions/monitor.js";
+import { openCodeMessages, openCodeRevision, openCodeSessions } from "../src/sessions/opencode.js";
 import { codexCitations, codexError, DIFF_LINES, OUTPUT_CHARS, readChanges, readImage, readRecord, readStep, readStepImage, recordFromMessages, shortPath, STEP_TEXT_CHARS, TEXT_CHARS, unifiedHunks, type RecordItem } from "../src/sessions/record.js";
 import { MESSAGE_CHARS } from "../src/sessions/types.js";
 import type { TerminalHost } from "../src/terminals/host.js";
@@ -760,6 +761,62 @@ describe("a terminal's record, watched", () => {
       await new Promise((r) => setTimeout(r, 40));
       expect(told).toHaveLength(3);
     } finally { stop(); }
+  });
+
+  it("watches OpenCode sessions via indexed DB revision, reads session_part rows, and opens unlisted own sessions (#6398)", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-oc-6398-")));
+    const dbPath = join(dir, "opencode.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, agent TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));
+    `);
+    const now = Date.now();
+    // Brand-new untitled OpenCode session (not listed by list() until titled/replied), owned by our terminal (`ours=true`).
+    db.prepare("INSERT INTO session_v2 VALUES ('ses_oc1', NULL, ?, '', ?, 'build', ?, ?)").run(REPO, JSON.stringify({ id: "deepseek-flash" }), now, now);
+    db.prepare("INSERT INTO session_message VALUES ('m1', 'ses_oc1', 1, 'user', ?, ?, ?)").run(JSON.stringify({ text: "hello" }), now + 1, now + 1);
+    db.prepare("INSERT INTO session_message VALUES ('m2', 'ses_oc1', 2, 'assistant', ?, ?, ?)").run(JSON.stringify({ model: { id: "deepseek-flash" } }), now + 2, now + 2);
+    db.prepare("INSERT INTO session_part VALUES ('m2', 'ses_oc1', 0, 'text', NULL, ?, ?, ?)").run(now + 2, now + 2, JSON.stringify({ type: "text", text: "Hi there!" }));
+    db.prepare("INSERT INTO session_part VALUES ('m2', 'ses_oc1', 1, 'tool', 'call_1', ?, ?, ?)").run(now + 3, now + 3, JSON.stringify({ type: "tool", tool: "read", input: { filePath: "README.md" } }));
+
+    // session_part fallback works for both openCodeMessages and openCodeSessions (lastText).
+    const msgs = openCodeMessages(dbPath, "ses_oc1", 50)!;
+    expect(msgs.map((m) => [m.role, m.text])).toEqual([
+      ["user", "hello"],
+      ["assistant", "Hi there!"],
+      ["tool", "README.md"],
+    ]);
+    expect(openCodeSessions(dbPath, 10)[0]?.lastText).toBe("Hi there!");
+
+    const sources: SessionSources = { claudeProjects: join(dir, "c"), codexSessions: join(dir, "x"), opencodeDb: dbPath, excluded: [] };
+    const monitor = new SessionMonitor(sources);
+    // Even if excluded/unlisted in list(), ours=true opens it via openCodeFacts.
+    const unlistedId = "ses_oc_empty";
+    db.prepare("INSERT INTO session_v2 VALUES (?, NULL, ?, '', NULL, 'build', ?, ?)").run(unlistedId, REPO, now, now);
+    db.prepare("INSERT INTO session_message VALUES ('m_u', ?, 1, 'user', ?, ?, ?)").run(unlistedId, JSON.stringify({ text: "ping" }), now + 1, now + 1);
+    expect(monitor.find("opencode", unlistedId)).toBeNull();
+    const ownRec = monitor.record("opencode", unlistedId, {}, true);
+    expect(ownRec?.record.items.map((i) => i.type)).toEqual(["user"]);
+    expect(monitor.record("opencode", unlistedId, {}, false)).toBeNull();
+
+    // watchRecord emits initial revision and emits again when a new OpenCode message / session_part is written.
+    const host = { get: () => ({ harness: "opencode", agentSessionId: "ses_oc1" }), recordFileOf: () => null } as unknown as TerminalHost;
+    const revs: string[] = [];
+    const stop = watchRecord(host, monitor, "t_oc", (rev, of) => { expect(of).toBe("ses_oc1"); revs.push(rev); }, 10);
+    try {
+      await until(() => revs.length === 1);
+      expect(revs[0]).toBe(openCodeRevision(dbPath, "ses_oc1"));
+      db.prepare("INSERT INTO session_message VALUES ('m3', 'ses_oc1', 3, 'assistant', ?, ?, ?)").run(JSON.stringify({}), now + 10, now + 10);
+      db.prepare("INSERT INTO session_part VALUES ('m3', 'ses_oc1', 0, 'text', NULL, ?, ?, ?)").run(now + 10, now + 10, JSON.stringify({ type: "text", text: "Follow-up reply" }));
+      await until(() => revs.length === 2);
+      expect(revs[1]).not.toBe(revs[0]);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(revs).toHaveLength(2);
+    } finally {
+      stop();
+      db.close();
+    }
   });
 });
 

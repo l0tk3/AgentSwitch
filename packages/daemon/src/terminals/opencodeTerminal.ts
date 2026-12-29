@@ -137,6 +137,8 @@ export class OpenCodeCompanion implements Companion {
   /** Number of in-flight `say()` HTTP requests, and the outcome of the last attempt (`#2903`). */
   private saying = 0;
   private sayOutcome: "none" | "ok" | "failed" = "none";
+  /** Session ids currently being resolved from live SSE events (`#6398`). */
+  private readonly observing = new Set<string>();
 
   constructor(private readonly o: OpenCodeCompanionOptions) {
     this.loc = `directory=${encodeURIComponent(o.cwd)}`;
@@ -224,7 +226,33 @@ export class OpenCodeCompanion implements Companion {
   attach(link: CompanionLink): void {
     this.link = link;
     this.schedule(0);
-    if (link.writing || link.failed) void this.followWriting(link.writing?.bind(link) ?? (() => undefined));
+    if (link.writing || link.failed || link.session) void this.followWriting(link.writing?.bind(link) ?? (() => undefined));
+  }
+
+  /** Resolves a session id observed on this terminal's own SSE stream so fast turns (finishing between 500 ms
+   *  `/api/session/active` polls, e.g. DeepSeek Flash) still bind `agentSessionId` without letting sub-agents hijack
+   *  `lastActive` (`#6398`). */
+  private async observeSession(sid: string): Promise<void> {
+    if (this.stopped || !sid || this.observing.has(sid)) return;
+    this.observing.add(sid);
+    try {
+      let at = sid;
+      for (let depth = 0; depth < MAX_DEPTH; depth++) {
+        if (!this.known.has(at)) await this.learn([at]);
+        if (this.stopped) return;
+        const parent = this.known.get(at)?.parent;
+        if (parent === undefined) return;
+        if (parent === null) break;
+        at = parent;
+      }
+      if (this.known.get(at)?.parent !== null) return;
+      if (this.lastActive !== at) {
+        this.lastActive = at;
+        this.tellSession();
+      }
+    } finally {
+      this.observing.delete(sid);
+    }
   }
 
   /** What it is writing (docs/simple-view-v0.md §5.14): its server's event stream, whose pieces of an answer are there
@@ -239,7 +267,11 @@ export class OpenCodeCompanion implements Companion {
       try {
         await followEventStream(`${this.server.url}/api/event`, basicAuth(this.server.password), (event) => {
           const sid = String(((event.data ?? {}) as Json).sessionID ?? "");
-          if (!sid || this.known.get(sid)?.parent) return;
+          if (!sid) return;
+          if (sid !== this.lastActive && /^session\.(execution|step|text|reasoning|message|part|status)\./.test(String(event.type ?? ""))) {
+            void this.observeSession(sid);
+          }
+          if (this.known.get(sid)?.parent) return;
           const w = openCodeWriting(event, sid, written);
           if (w === null) feed.clear(); else if (w) feed.set(w);
           // A step ended: what it wrote is in its messages, and so in the record.
@@ -340,12 +372,17 @@ export class OpenCodeCompanion implements Companion {
     return at;
   }
 
-  /** The terminal is told the session the TUI is on (the one last seen running, else the one it was started on) when
-   *  that is first known or changes, and the sub-agents that run when that list changes. */
-  private tell(running: readonly string[]): void {
+  /** Reports the bound session id to the terminal host without touching sub-agents. */
+  private tellSession(): void {
     const at = this.o.args.indexOf("--session");
     const session = this.lastActive ?? (at >= 0 ? this.o.args[at + 1] ?? null : null);
     if (session && session !== this.told) { this.told = session; this.link?.session?.(session); }
+  }
+
+  /** The terminal is told the session the TUI is on (the one last seen running, else the one it was started on) when
+   *  that is first known or changes, and the sub-agents that run when that list changes. */
+  private tell(running: readonly string[]): void {
+    this.tellSession();
     const agents = running.filter((id) => this.known.get(id)?.parent).map((id) => { const k = this.known.get(id)!; return { id, type: k.agent || "agent", name: k.title || k.agent || "agent" }; });
     const ids = agents.map((a) => a.id).join(" ");
     if (ids !== this.toldAgents) { this.toldAgents = ids; this.link?.subagents?.(agents); }

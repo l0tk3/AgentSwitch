@@ -13,7 +13,7 @@ import { claudeFacts, claudeMessages } from "./claude.js";
 import { codexFacts, codexMessages, codexProviderOf, codexThreadName } from "./codex.js";
 import { GROK_RECORD, grokChildren, grokFacts, grokHome, grokMessages } from "./grok.js";
 import { agyDelete, agyFacts, agyHome, agyMessagesIn, agyReadableTranscript, agySessions, agyTranscript } from "./agy.js";
-import { openCodeMessages, openCodeSessions, type OpenCodeDelete } from "./opencode.js";
+import { openCodeFacts, openCodeMessages, openCodeRevision, openCodeSessions, type OpenCodeDelete } from "./opencode.js";
 import { piFacts, piMessages } from "./pi.js";
 import type { KeptPictures } from "./pictures.js";
 import { MAX_RECORD_LIMIT, readChanges, readImage, readRecord, readStep, readStepImage, recordFromMessages, type FileDiff, type RecordImage, type SessionRecord, type StepDetail } from "./record.js";
@@ -216,7 +216,13 @@ export class SessionMonitor {
     // folder, nothing said yet): read through the list alone, such a terminal's simple view had no record (pi's and
     // Grok's; found with scripts/grok_terminal_probe.ts, 2026-11-11). OpenCode's are all in its one database.
     const messages = harness === "opencode" ? openCodeMessages(this.sources.opencodeDb, id, MAX_RECORD_LIMIT, Infinity) : path ? messagesOf(harness, path, MAX_RECORD_LIMIT, Infinity) : null;
-    return messages ? { session, record: recordFromMessages(messages, `u${session.updatedAt.toString(36)}`) } : null;
+    const rev = harness === "opencode" ? (openCodeRevision(this.sources.opencodeDb, id) ?? `u${session.updatedAt.toString(36)}`) : `u${session.updatedAt.toString(36)}`;
+    return messages ? { session, record: recordFromMessages(messages, rev) } : null;
+  }
+
+  /** Lightweight indexed revision string for one OpenCode session (`watchRecord` SSE polling, `#6398`). */
+  openCodeRev(id: string): string | null {
+    return SESSION_ID.test(id) ? openCodeRevision(this.sources.opencodeDb, id) : null;
   }
 
   /** One step of a run of work, whole: its command as written and all it printed. */
@@ -314,6 +320,10 @@ export class SessionMonitor {
     const listed = this.find(harness, id);
     if (listed) return { session: listed, path: this.files.get(`${harness}:${id}`) };
     if (!ours) return null;
+    if (harness === "opencode") {
+      const facts = openCodeFacts(this.sources.opencodeDb, id);
+      return facts ? { session: this.summary("opencode", { ...facts, named: true }, this.now()), path: undefined } : null;
+    }
     const path = this.locate(harness, id);
     if (!path) return null;
     try {

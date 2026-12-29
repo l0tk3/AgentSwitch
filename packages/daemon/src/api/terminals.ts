@@ -212,17 +212,26 @@ function confirmSent(host: TerminalHost, sessions: SessionMonitor, id: string): 
   } catch { /* unreadable just now: the next change looks again */ }
 }
 
-/** Calls `changed` with the version of the terminal's session file and the session it is of, now and each time the
- *  file changes; a session the terminal goes to (a `/clear`, another one resumed) is told at once, with no version
- *  while it has no file yet — a screen need not wait for the terminals' list to know it. OpenCode keeps its sessions
- *  in one database, which says nothing of one session: its screens ask again on their own. Returns the stop. */
+/** Calls `changed` with the version of the terminal's session file (or OpenCode's indexed session revision, `#6398`)
+ *  and the session it is of, now and each time it changes; a session the terminal goes to (a `/clear`, another one
+ *  resumed) is told at once, with no version while it has no file/row yet — a screen need not wait for the terminals'
+ *  list to know it. Returns the stop. */
 export function watchRecord(host: TerminalHost, sessions: SessionMonitor, id: string, changed: (rev: string, session: string) => void, everyMs = RECORD_WATCH_MS): () => void {
   let path: string | null = null, of: string | null = null, last: string | null = null, looked = 0, told = false, named: string | null = null;
   const look = () => {
     const t = host.get(id);
     const session = t?.agentSessionId;
-    if (!t || !session || t.harness === "opencode") return;
+    if (!t || !session) return;
     if (of !== session) { of = session; path = null; last = null; looked = 0; told = false; named = null; }
+    if (t.harness === "opencode") {
+      const rev = sessions.openCodeRev(session);
+      if (!rev) {
+        if (!told) { told = true; changed("", session); }
+        return;
+      }
+      if (rev !== last) { last = rev; told = true; changed(rev, session); }
+      return;
+    }
     if (!path) {
       // Where its hooks said it writes: there now, it is looked for at once (once for each file named).
       const file = host.recordFileOf(id);

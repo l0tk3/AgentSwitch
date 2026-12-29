@@ -2,7 +2,7 @@
  *  answering OpenCode's routes, the companion's status and permission cards, and the host starting a program with
  *  what a companion says. No OpenCode and no model. */
 
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -39,12 +39,24 @@ async function fakeServer(password: string) {
       { id: "retired", providerID: "opencode", enabled: false, variants: [] },
     ] as { id: string; providerID: string; enabled: boolean; variants: { id: string }[] }[],
     sessions: [] as { id: string; time: { created: number }; model?: { id: string; providerID: string; variant?: string }; parentID?: string; title?: string; agent?: string }[],
-    switches: [] as { session: string; model: unknown }[] };
+    switches: [] as { session: string; model: unknown }[],
+    sseClients: [] as ServerResponse[],
+    emit: (event: Record<string, unknown>) => {
+      const frame = `data: ${JSON.stringify(event)}\n\n`;
+      for (const client of state.sseClients) client.write(frame);
+    } };
   const body = (req: IncomingMessage) => new Promise<unknown>((ok) => { let t = ""; req.on("data", (d) => { t += d; }); req.on("end", () => ok(t ? JSON.parse(t) : null)); });
   const server = createServer(async (req, res) => {
     if (req.headers.authorization !== basicAuth(password)) { state.unauthorized++; res.writeHead(401).end(); return; }
     const path = (req.url ?? "").split("?")[0]!;
     const json = (v: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(v));
+    if (req.method === "GET" && path === "/api/event") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write(": ok\n\n");
+      state.sseClients.push(res);
+      req.on("close", () => { state.sseClients = state.sseClients.filter((c) => c !== res); });
+      return;
+    }
     if (req.method === "GET" && path === "/api/session/active") return json({ data: state.active });
     if (req.method === "GET" && path === "/api/permission/request") return json({ data: state.requests });
     if (req.method === "GET" && path === "/api/form") return json({ data: state.forms });
@@ -479,5 +491,28 @@ describe("terminal host with a companion", () => {
     await expect(starting).rejects.toThrow(/deleted while it started/);
     expect(companion.stops).toBe(1);
     expect(host.list()).toEqual([]);
+  });
+
+  it("binds agentSessionId from live SSE events even when a fast turn finishes between /api/session/active polls (#6398)", async () => {
+    const { state, url } = await fakeServer("pw_fast");
+    state.sessions.push(
+      { id: "ses_fast", time: { created: Date.now() }, title: "Greeting", agent: "build" },
+      { id: "ses_sub", parentID: "ses_fast", time: { created: Date.now() }, title: "Explore", agent: "explore" },
+    );
+    const c = new OpenCodeCompanion({ binary: "/bin/opencode", cwd: tmpdir(), env: {}, args: [], asks: false, pollMs: 5_000, serve: fakeServe(url, "pw_fast") });
+    closers.push(() => c.stop());
+    await c.start();
+    const screens = fakeLink();
+    c.attach(screens.link);
+    await until(() => state.sseClients.length > 0);
+    // /api/session/active stays empty (fast model completed between polls), yet SSE fires execution events.
+    state.emit({ type: "session.execution.started", data: { sessionID: "ses_fast" } });
+    state.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_fast" } });
+    await until(() => screens.sessions.includes("ses_fast"));
+    expect(screens.sessions).toEqual(["ses_fast"]);
+    // A sub-agent event must resolve to its parent and never hijack agentSessionId.
+    state.emit({ type: "session.execution.started", data: { sessionID: "ses_sub" } });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(screens.sessions).toEqual(["ses_fast"]);
   });
 });
